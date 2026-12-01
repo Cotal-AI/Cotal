@@ -1,18 +1,19 @@
 // After building, run with pnpm exec tsx implementations/cli/smoke/update-runtime-entry.smoke.ts.
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import type { ExtensionsManifest } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
 
 const currentClosure = /installed package closure is current/;
 
-function run(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<{ status: number | null; output: string; stdout: string }> {
+function run(args: string[], cwd: string, env: NodeJS.ProcessEnv, onSpawn?: (child: ReturnType<typeof spawn>) => void): Promise<{ status: number | null; output: string; stdout: string }> {
   return new Promise((resolveRun, reject) => {
     const child = spawn(process.execPath, args, { cwd, env, timeout: 60_000 });
     let stdout = "", stderr = "";
@@ -20,6 +21,7 @@ function run(args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<{ sta
     child.stderr.on("data", data => { stderr += data; });
     child.once("error", reject);
     child.once("close", status => resolveRun({ status, output: stdout + stderr, stdout }));
+    onSpawn?.(child);
   });
 }
 
@@ -80,19 +82,11 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
     assert.equal(added.status, 0, added.output);
     const root = await cli("ext", "root");
     assert.equal(root.status, 0, root.output);
-    const extroot = root.stdout.trim();
-    const manifestPath = join(extroot, "extensions.json");
-    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { extensions: { pkg: string; spec?: string }[] };
-    const recorded = manifest.extensions.find(entry => entry.pkg === pkg);
-    assert.equal(recorded?.spec, `${pkg}@${version}`);
-    const entry = join(extroot, "node_modules", pkg, "dist/index.js");
+    const entry = join(root.stdout.trim(), "node_modules", pkg, "dist/index.js");
     const original = readFileSync(entry);
     assert.ok(original.length > 0);
     const offlineCli = (...args: string[]) => run([cliEntry, ...args], home, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1", CI: "false" });
-    await assertOfflineExactSpec(assert, offlineCli, env, entry, original, registryRequests);
-    recorded!.spec = `${pkg}@latest`;
-    writeFileSync(manifestPath, JSON.stringify(manifest));
-    await assertOfflineRuntimeRepair(assert, offlineCli, env, manifestPath, pkg, version, entry, original, registryRequests);
+    await assertOfflineRuntimeRepair(assert, offlineCli, env, entry, original, registryRequests);
     const brokenImport = 'import { notAnExportOfCore } from "@cotal-ai/core";\nvoid notAnExportOfCore;\n';
     for (const damage of ["missing", "empty", "import"]) {
       if (damage === "missing") renameSync(entry, join(home, "tmux-index.saved"));
@@ -124,38 +118,16 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
       assert.equal(repeated.status, 0, repeated.output);
       assert.match(repeated.output, currentClosure);
     }
-    await assertOfflineBundledRepair(assert, cli, env, config, version, registryRequests);
-  } catch (error) {
-    console.error(error);
-    throw error;
   } finally {
     if (registry.listening) await new Promise<void>(resolveClose => registry.close(() => resolveClose()));
     rmSync(home, { recursive: true, force: true });
   }
-}
-
-async function assertOfflineExactSpec(
-  assert: typeof strictAssert, cli: (...args: string[]) => ReturnType<typeof run>,
-  env: NodeJS.ProcessEnv, entry: string, original: Buffer, requests: readonly string[],
-): Promise<void> {
-  const count = requests.length;
-  truncateSync(entry, 0);
-  writeFileSync(env.npm_config_userconfig!, "offline=true\n");
-  const repaired = await cli("update", "--self");
-  assert.equal(repaired.status, 0, repaired.output);
-  assert.match(repaired.stdout, /The latest-version check was skipped/);
-  assert.doesNotMatch(repaired.output, /Offline extension repair.*did not finish/);
-  assert.deepEqual(readFileSync(entry), original);
-  const repeated = await cli("update", "--self");
-  assert.equal(repeated.status, 0, repeated.output);
-  assert.equal(repeated.output.trim(), "npm is in offline mode. The latest-version check was skipped.");
-  assert.deepEqual(requests.slice(count), []);
-  rmSync(env.npm_config_userconfig!);
+  if (process.platform === "linux") await repairPackedOffline(assert, repo, version);
 }
 
 async function assertOfflineRuntimeRepair(
   assert: typeof strictAssert, cli: (...args: string[]) => ReturnType<typeof run>,
-  env: NodeJS.ProcessEnv, manifestPath: string, pkg: string, version: string, entry: string, original: Buffer, requests: readonly string[],
+  env: NodeJS.ProcessEnv, entry: string, original: Buffer, requests: readonly string[],
 ): Promise<void> {
   const count = requests.length;
   const warmCache = env.npm_config_cache!;
@@ -172,8 +144,6 @@ async function assertOfflineRuntimeRepair(
   const runtimes = await cli("runtimes", "--plain");
   assert.equal(runtimes.status, 0, runtimes.output);
   assert.match(runtimes.output, /tmux\s+installed - (?:un)?reachable/);
-  const pinned = JSON.parse(readFileSync(manifestPath, "utf8")) as { extensions: { pkg: string; spec?: string }[] };
-  assert.equal(pinned.extensions.find(item => item.pkg === pkg)?.spec, `${pkg}@${version}`);
 
   const repeated = await cli("update", "--self");
   assert.equal(repeated.status, 0, repeated.output);
@@ -195,182 +165,236 @@ async function assertOfflineRuntimeRepair(
   delete env.npm_config_offline;
 }
 
-async function assertOfflineBundledRepair(
-  assert: typeof strictAssert, cli: (...args: string[]) => ReturnType<typeof run>,
-  env: NodeJS.ProcessEnv, config: string, version: string, requests: readonly string[],
-): Promise<void> {
-  const builtin = "@cotal-ai/connector-claude-code";
-  const seedCli = (...args: string[]) => run([join(import.meta.dirname, "../../../bin/dist/cotal.js"), ...args], config, env);
-  // The fixture records every built-in as already seeded, and --force still leaves a missing one
-  // removed. Drop only this connector so the seed installs it; the others stay removed.
-  const releaseClaude = () => {
-    const everSeeded = SEED_BUILTINS.filter(name => name !== "claude");
-    for (const name of ["authority.json", "authority.bak.json"]) {
-      writeFileSync(join(config, "cotal", "seed", name), JSON.stringify({ everSeeded }));
-    }
-  };
-  releaseClaude();
-  const seeded = await seedCli("ext", "seed", "--force");
-  assert.equal(seeded.status, 0, seeded.output);
-  const root = (await cli("ext", "root")).stdout.trim();
-  const manifestPath = join(root, "extensions.json");
-  const readManifest = () => JSON.parse(readFileSync(manifestPath, "utf8")) as { extensions: { pkg: string; spec?: string; version?: string }[] };
-  const row = () => readManifest().extensions.find(entry => entry.pkg === builtin);
-  assert.equal(row()?.version, version);
-  const dir = join(root, "node_modules", builtin);
-  const store = join(config, "cotal", "seed", "store", version, "claude");
-  const entryFile = () => {
-    const meta = JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { main?: string };
-    return join(dir, meta.main ?? "dist/index.js");
-  };
-  const offline = { ...env, npm_config_offline: "true", npm_config_cache: join(config, "..", "empty-builtin-cache"), COTAL_SKIP_CONNECTOR_SEED: "1", CI: "false" };
-  writeFileSync(env.npm_config_userconfig!, "offline=true\n");
-  const self = () => run([join(import.meta.dirname, "../../../bin/dist/cotal.js"), "update", "--self"], config, offline);
-  const count = requests.length;
-  rmSync(dir, { recursive: true, force: true });
-  const missing = await self();
-  assert.equal(missing.status, 0, missing.output);
-  assert.match(missing.stdout, /The latest-version check was skipped/);
-  assert.match(missing.output, /added @cotal-ai\/connector-claude-code@/);
-  assert.doesNotMatch(missing.output, /Offline extension repair for @cotal-ai\/tmux/);
-  assert.ok(readFileSync(entryFile()).length > 0);
-  offline.npm_config_cache = join(config, "..", "cache");
-  const restored = readFileSync(entryFile());
-  truncateSync(entryFile(), 0);
-  const empty = await self();
-  assert.equal(empty.status, 0, empty.output);
-  assert.deepEqual(readFileSync(entryFile()), restored);
-  writeFileSync(join(dir, "package.json"), "{");
-  const corrupt = await self();
-  assert.equal(corrupt.status, 0, corrupt.output);
-  assert.doesNotMatch(corrupt.output, /did not finish/);
-  assert.equal(JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).name, builtin);
-  const removed = await cli("ext", "remove", builtin);
-  assert.equal(removed.status, 0, removed.output);
-  const stayed = await self();
-  assert.equal(stayed.status, 0, stayed.output);
-  assert.equal(stayed.output.trim(), "npm is in offline mode. The latest-version check was skipped.");
-  assert.equal(row(), undefined);
-  releaseClaude();
-  const reseeded = await seedCli("ext", "seed", "--force");
-  assert.equal(reseeded.status, 0, reseeded.output);
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  const emptied = await self();
-  assert.equal(emptied.status, 0, emptied.output);
-  assert.match(emptied.output, /added @cotal-ai\/connector-claude-code@/);
-  assert.ok(readFileSync(entryFile()).length > 0);
-  rmSync(dir, { recursive: true, force: true });
-  const otherName = "opencode";
-  const otherPkg = "@cotal-ai/connector-opencode";
-  assert.equal(SEED_BUILTINS.includes(otherName), true);
-  for (const name of ["authority.json", "authority.bak.json"]) {
-    writeFileSync(join(config, "cotal", "seed", name), JSON.stringify({ everSeeded: SEED_BUILTINS.filter(item => item !== "claude" && item !== otherName) }));
+function stagePackedCli(assert: typeof strictAssert, repo: string, home: string, env: NodeJS.ProcessEnv): string {
+  const packed = spawnSync(process.execPath, [join(repo, "bin/scripts/copy-seeded-connectors.mjs")], { cwd: repo, env, encoding: "utf8", timeout: 60_000 });
+  assert.equal(packed.status, 0, packed.stdout + packed.stderr);
+  const installed = join(home, "prefix/lib/node_modules/cotal-ai");
+  const modules = join(installed, "node_modules");
+  const scope = join(modules, "@cotal-ai");
+  const cliPkg = join(scope, "cli");
+  mkdirSync(cliPkg, { recursive: true });
+  for (const name of ["dist", "package.json", "seeded-connectors"]) cpSync(join(repo, "bin", name), join(installed, name), { recursive: true });
+  const workspaceModules = join(repo, "bin/node_modules");
+  for (const [src, dest] of [[workspaceModules, modules], [join(workspaceModules, "@cotal-ai"), scope]]) {
+    for (const name of readdirSync(src!)) if (!name.startsWith(".") && name !== "@cotal-ai" && name !== "cli")
+      symlinkSync(join(src!, name), join(dest!, name), "dir");
   }
-  const otherSeeded = await seedCli("ext", "seed", "--force");
-  assert.equal(otherSeeded.status, 0, otherSeeded.output);
-  const otherDir = join(root, "node_modules", otherPkg);
-  assert.equal(existsSync(join(otherDir, "package.json")), true);
-  rmSync(otherDir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "closed"), "");
-  chmodSync(join(dir, "closed"), 0o000);
-  const unread = await self();
-  const closed = join(dir, "closed");
-  if (existsSync(closed)) chmodSync(closed, 0o700);
-  rmSync(dir, { recursive: true, force: true });
-  assert.equal(unread.status, 0, unread.output);
-  assert.match(unread.output, /Offline extension repair for @cotal-ai\/connector-claude-code@/);
-  assert.match(unread.output, /added @cotal-ai\/connector-opencode@/);
-  assert.doesNotMatch(unread.output, /Offline extension repair for @cotal-ai\/tmux/);
-  assert.doesNotMatch(unread.output, /Offline extension repair for extensions@/);
-  assert.equal(existsSync(join(otherDir, "package.json")), true);
-  const storeFile = join(store, "package.json");
-  const damaged = Buffer.from(JSON.stringify({ name: "damaged-before-admission", version }));
-  writeFileSync(storeFile, damaged);
-  const stamp = statSync(storeFile);
-  const meshes = join(env.COTAL_HOME!, "meshes");
-  mkdirSync(meshes, { recursive: true });
-  chmodSync(meshes, 0o000);
-  const refused = await self();
-  chmodSync(meshes, 0o700);
-  rmSync(meshes, { recursive: true, force: true });
-  assert.equal(refused.status, 0, refused.output);
-  assert.match(refused.output, /continuity or installation checks did not permit changes/);
-  assert.doesNotMatch(refused.output, /wrote operator-global seed store payload/);
-  const after = statSync(storeFile);
-  assert.equal(after.ino, stamp.ino);
-  assert.equal(after.mtimeMs, stamp.mtimeMs);
-  assert.deepEqual(readFileSync(storeFile), damaged);
-  assert.deepEqual(requests.slice(count), []);
-  await assertHeldLocksRelease(assert, self, env, config, dir);
-  await assertInterruptedInstall(assert, offline, config, dir);
+  const cliSource = join(repo, "implementations/cli");
+  for (const name of ["dist", "package.json", "cotal-skills"])
+    cpSync(join(cliSource, name), join(cliPkg, name), { recursive: true });
+  symlinkSync(join(cliSource, "node_modules"), join(cliPkg, "node_modules"), "dir");
+  const entry = join(installed, "dist/cotal.js");
+  const bin = join(home, "prefix/bin");
+  mkdirSync(bin);
+  symlinkSync(entry, join(bin, "cotal"));
+  env.PATH = `${bin}:${env.PATH ?? ""}`;
+  return entry;
 }
 
-async function assertHeldLocksRelease(
-  assert: typeof strictAssert, self: () => ReturnType<typeof run>,
-  env: NodeJS.ProcessEnv, config: string, dir: string,
-): Promise<void> {
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  const holderScript = `
-    import { acquireLock } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../../../packages/workspace/dist/advisory-lock.js")).href)};
-    const held = acquireLock(process.argv[1], { label: "offline repair fixture" });
-    process.stdout.write("held\\n");
-    setTimeout(() => { held.release(); process.exit(0); }, 4000);
-  `;
-  const locks = [
-    { path: join(env.COTAL_HOME!, ".update-closure.lock"), line: "waiting for another cotal command" },
-    { path: join(config, "cotal", "seed", "reconcile.lock"), line: "waiting for another connector reconcile to finish" },
-    { path: join(config, "cotal", ".extensions.lock"), line: "another extension mutation is in progress" },
-  ];
-  for (const lock of locks) {
-    const holderEnv: NodeJS.ProcessEnv = { PATH: env.PATH ?? "", HOME: env.HOME ?? "", USERPROFILE: env.USERPROFILE ?? "" };
-    const holder = spawn(process.execPath, ["--input-type=module", "-e", holderScript, lock.path], { cwd: config, env: holderEnv, stdio: ["ignore", "pipe", "pipe"] });
-    let holderOut = "";
-    holder.stdout.on("data", chunk => { holderOut += chunk; });
-    holder.stderr.on("data", chunk => { holderOut += chunk; });
-    const ready = await new Promise<boolean>(resolveReady => {
-      const timer = setTimeout(() => resolveReady(false), 10_000);
-      holder.stdout.on("data", () => { if (holderOut.includes("held")) { clearTimeout(timer); resolveReady(true); } });
-      holder.once("exit", () => { clearTimeout(timer); resolveReady(false); });
-    });
-    assert.equal(ready, true, holderOut);
-    const blocked = await self();
-    const gone = await new Promise<number | null>(resolveExit => { if (holder.exitCode !== null) resolveExit(holder.exitCode); else holder.once("exit", resolveExit); });
-    assert.equal(gone, 0, holderOut);
-    assert.equal(blocked.status, 0, blocked.output);
-    assert.match(blocked.output, new RegExp(lock.line));
-    const waitAt = blocked.output.indexOf(lock.line);
-    const addedAt = blocked.output.indexOf("added @cotal-ai/connector-claude-code@");
-    assert.equal(waitAt >= 0 && addedAt > waitAt, true, blocked.output);
-    assert.equal(existsSync(join(dir, "package.json")), true);
-    rmSync(dir, { recursive: true, force: true });
-    if (lock !== locks[locks.length - 1]) mkdirSync(dir, { recursive: true });
-    for (const lockPath of [join(env.COTAL_HOME!, ".update-closure.lock"), join(config, "cotal", "seed", "reconcile.lock"), join(config, "cotal", ".extensions.lock"), join(config, "cotal", ".extensions.lock.update")]) {
-      assert.equal(existsSync(lockPath), false, lockPath);
-    }
-  }
-}
-
-async function assertInterruptedInstall(assert: typeof strictAssert, offline: NodeJS.ProcessEnv, config: string, dir: string): Promise<void> {
-  rmSync(dir, { recursive: true, force: true });
-  const pausing = spawn(process.execPath, [join(import.meta.dirname, "../../../bin/dist/cotal.js"), "update", "--self"], { cwd: config, env: offline, stdio: ["ignore", "pipe", "pipe"] });
-  let pausingOut = "";
-  pausing.stdout.on("data", chunk => { pausingOut += chunk; });
-  pausing.stderr.on("data", chunk => { pausingOut += chunk; });
-  const started = await new Promise<boolean>(resolveStarted => {
-    const timer = setTimeout(() => resolveStarted(false), 20_000);
-    const watch = () => { if (pausingOut.includes("installing ")) { clearTimeout(timer); resolveStarted(true); } };
-    pausing.stdout.on("data", watch);
-    pausing.stderr.on("data", watch);
-    pausing.once("exit", () => { clearTimeout(timer); resolveStarted(false); });
+function filesWithTimes(root: string): Array<[string, number, number]> {
+  return readdirSync(root, { recursive: true, encoding: "utf8" }).sort().flatMap(name => {
+    const stat = lstatSync(join(root, name));
+    return stat.isDirectory() ? [] : [[name, stat.size, stat.mtimeMs]];
   });
-  if (started) pausing.kill("SIGINT");
-  const paused = await new Promise<{ status: number | null }>(resolveExit => pausing.once("exit", status => resolveExit({ status })));
-  assert.equal(started, true, pausingOut);
-  assert.equal(paused.status, 130, pausingOut);
-  assert.doesNotMatch(pausingOut, /Offline extension repair for @cotal-ai\/connector-claude-code@.*did not finish/);
+}
+
+async function repairPackedOffline(assert: typeof strictAssert, repo: string, version: string): Promise<void> {
+  const home = mkdtempSync(join(tmpdir(), "cotal-offline-packed-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:cotal_|claude_|claudecode|npm_config_|node_compile_cache|(?:https?_proxy|all_proxy|proxy|no_proxy)$)/i.test(key)));
+  const config = join(home, "config");
+  const tools = join(home, "tools");
+  const cache = join(home, "npm-cache");
+  const log = join(home, "npm.jsonl");
+  const waiting = join(home, "npm-waiting");
+  const resume = join(home, "npm-resume");
+  const pkg = "@cotal-ai/tmux";
+  const archiveResponse = (res: import("node:http").ServerResponse): void => { res.end(archive); };
+  const registry = createServer((req, res) => {
+    const path = decodeURIComponent(req.url ?? "");
+    if (path === "/tmux.tgz") return archiveResponse(res);
+    if (path !== `/${pkg}`) { res.writeHead(404).end(); return; }
+    res.end(JSON.stringify({ name: pkg, "dist-tags": { latest: version }, versions: {
+      [version]: { name: pkg, version, dist: { tarball: `${origin}/tmux.tgz` } },
+    } }));
+  });
+  let archive: Buffer, origin: string;
+  try {
+    Object.assign(env, { HOME: home, USERPROFILE: home, COTAL_HOME: join(home, "cotal"), XDG_CONFIG_HOME: config,
+      XDG_RUNTIME_DIR: join(home, "runtime"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "xdg-cache"),
+      TMPDIR: join(home, "tmp"), DO_NOT_TRACK: "1", npm_config_cache: cache, npm_config_update_notifier: "false",
+      npm_config_fetch_retries: "0", npm_config_userconfig: join(home, "user.npmrc"), npm_config_globalconfig: join(home, "global.npmrc") });
+    for (const dir of [env.COTAL_HOME!, config, env.XDG_RUNTIME_DIR!, env.TMPDIR!, tools]) mkdirSync(dir, { mode: 0o700 });
+    const cliEntry = stagePackedCli(assert, repo, home, env);
+    const cli = (...args: string[]) => run([cliEntry, ...args], home, env);
+    const success = async (...args: string[]) => {
+      const result = await cli(...args);
+      assert.equal(result.status, 0, result.output);
+      return result;
+    };
+    const npm = spawnSync("/bin/sh", ["-c", "command -v npm"], { env, encoding: "utf8" });
+    assert.equal(npm.status, 0, npm.stderr);
+    const seeded = await success("ext", "seed");
+    assert.match(seeded.output, /built-in claude reconciled/);
+    const packed = spawnSync(npm.stdout.trim(), ["pack", "--ignore-scripts", "--json", "--pack-destination", home], {
+      cwd: join(repo, "extensions/tmux"), env, encoding: "utf8", timeout: 30_000,
+    });
+    assert.equal(packed.status, 0, packed.stdout + packed.stderr);
+    archive = readFileSync(join(home, JSON.parse(packed.stdout)[0].filename));
+    await new Promise<void>((listen, reject) => registry.once("error", reject).listen(0, "127.0.0.1", listen));
+    origin = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
+    env.npm_config_registry = origin;
+    await success("ext", "add", `${pkg}@latest`);
+    await new Promise<void>(close => registry.close(() => close()));
+    env.npm_config_offline = "true";
+    const root = (await success("ext", "root")).stdout.trim();
+    const modules = join(root, "node_modules");
+    const claude = join(modules, "@cotal-ai/connector-claude-code");
+    const tmux = join(modules, pkg, "dist/index.js");
+    const manifestPath = join(root, "extensions.json");
+    const manifest = (): ExtensionsManifest => JSON.parse(readFileSync(manifestPath, "utf8"));
+    const recordedSpec = () => manifest().extensions.find(entry => entry.pkg === pkg)?.spec;
+    const exact = `${pkg}@${version}`;
+    assert.equal(recordedSpec(), `${pkg}@latest`);
+    const original = readFileSync(tmux);
+    const local = join(home, "saved-extension");
+    mkdirSync(local);
+    writeFileSync(join(local, "package.json"), JSON.stringify({ name: "saved-extension", version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } }));
+    writeFileSync(join(local, "index.js"), 'import { registry } from "@cotal-ai/core"; registry.register({ kind: "command", name: "saved-extension", summary: "Local fixture", run() {} });');
+    await success("ext", "add", local);
+    const marker = join(modules, "saved-extension/marker");
+    const peer = join(modules, "saved-extension/node_modules/@cotal-ai/core");
+    writeFileSync(marker, "keep me");
+    const peerTarget = readlinkSync(peer);
+    writeFileSync(log, "");
+    writeFileSync(join(tools, "npm"), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'install' && fs.existsSync(${JSON.stringify(waiting)})) {
+  fs.writeFileSync(${JSON.stringify(waiting)}, 'ready');
+  const end = Date.now() + 10000;
+  while (!fs.existsSync(${JSON.stringify(resume)}) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+}
+const result = require('node:child_process').spawnSync(${JSON.stringify(npm.stdout.trim())}, args, { stdio: 'inherit' });
+process.exit(result.status ?? 1);
+`, { mode: 0o700 });
+    env.PATH = `${tools}:${env.PATH ?? ""}`;
+    const installs = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as string[]).filter(args => args[0] === "install");
+    const update = () => success("update", "--self");
+    const docs = ["docs-bundle.bin", "docs-index.bin"];
+    for (const file of docs) assert.ok(!existsSync(join(dirname(cliEntry), "../seeded-connectors/claude/dist", file)));
+    rmSync(claude, { recursive: true });
+    truncateSync(tmux, 0);
+    const repaired = await update();
+    assert.doesNotMatch(repaired.output, /Offline extension repair.*did not finish/);
+    assert.deepEqual(readFileSync(tmux), original);
+    assert.equal(recordedSpec(), exact);
+    for (const file of docs) assert.ok(readFileSync(join(claude, "dist", file)).length > 0);
+    assert.equal(readFileSync(marker, "utf8"), "keep me");
+    assert.equal(readlinkSync(peer), peerTarget);
+    assert.match((await success("runtimes", "--plain")).output, /tmux\s+installed - (?:un)?reachable/);
+    assert.deepEqual(installs().map(args => args.slice(args.indexOf("--update-notifier=false") + 1, args.indexOf("--prefix"))),
+      [[join(dirname(root), "seed/store", version, "claude")], [`${pkg}@${version}`]]);
+    const before = filesWithTimes(config);
+    const healthy = await update();
+    assert.equal(healthy.output.trim(), "npm is in offline mode. The latest-version check was skipped.");
+    assert.deepEqual(filesWithTimes(config), before);
+    assert.equal(installs().length, 2);
+    if (process.getuid?.() !== 0) {
+      const prepared = join(env.COTAL_HOME!, "prepared");
+      mkdirSync(prepared, { recursive: true });
+      const record = join(prepared, `space.${Buffer.from("offline-admission").toString("hex")}.json`);
+      writeFileSync(record, "{}", { mode: 0o000 });
+      try {
+        assert.throws(() => readFileSync(record), { code: "EACCES" });
+        // The preceding repair pinned tmux, so this update has work in both repair paths.
+        rmSync(claude, { recursive: true });
+        truncateSync(tmux, 0);
+        const combined = await update();
+        const admissions = combined.stdout.match(/leaving its records and processes untouched, continuity not checked/g) ?? [];
+        assert.equal(admissions.length, 1, combined.output);
+        assert.deepEqual(readFileSync(tmux), original);
+        assert.ok(existsSync(join(claude, "dist/index.js")), combined.output);
+      } finally { chmodSync(record, 0o600); rmSync(record); }
+    }
+    for (const spec of [undefined, `${pkg}@^${version}`]) {
+      const entries = manifest().extensions.map(entry => entry.pkg === pkg ? { ...entry, spec } : entry);
+      writeFileSync(manifestPath, JSON.stringify({ extensions: entries }));
+      assert.equal(recordedSpec(), spec);
+      truncateSync(tmux, 0);
+      const result = await update();
+      assert.doesNotMatch(result.output, /Offline extension repair.*did not finish/);
+      assert.deepEqual(readFileSync(tmux), original);
+      assert.equal(recordedSpec(), exact);
+    }
+    await assertIndependentOfflineRepairs(assert, { root, claude, update, env, waiting, resume, home, cliEntry });
+  } finally {
+    if (registry.listening) await new Promise<void>(close => registry.close(() => close()));
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+async function assertIndependentOfflineRepairs(assert: typeof strictAssert, fixture: {
+  root: string; claude: string; update: () => ReturnType<typeof run>; env: NodeJS.ProcessEnv;
+  waiting: string; resume: string; home: string; cliEntry: string;
+}): Promise<void> {
+  const { root, claude, update, env, waiting, resume, home, cliEntry } = fixture;
+  const jcodePkg = "@cotal-ai/connector-jcode", piPkg = "@cotal-ai/pi";
+  const jcode = join(root, "node_modules", jcodePkg), pi = join(root, "node_modules", piPkg);
+  const cli = (...args: string[]) => run([cliEntry, ...args], home, env);
+  const tools = join(home, "tools");
+  writeFileSync(join(tools, "claude"), `#!${process.execPath}
+const { join } = require('node:path');
+const args = process.argv.slice(2);
+if (args[0] === '--version') console.log('2.1.295 (Claude Code)');
+if (args[0] === 'plugin' && args[1] === 'marketplace' && args[2] === 'list') console.log('[]');
+if (args[0] === 'plugin' && args[1] === 'list') console.log(JSON.stringify(['cotal', 'cotal-skills'].map(name => ({
+  id: name + '@cotal-mesh', scope: 'user', enabled: true, readFromFolder: join(process.env.COTAL_HOME, 'claude-plugin', name),
+}))));
+if (args[0] === 'mcp' && args[1] === 'add') {
+  const [command, ...argv] = args.slice(args.indexOf('--') + 1);
+  require('node:fs').writeFileSync(join(process.env.HOME, '.claude.json'), JSON.stringify({ mcpServers: { cotal: { command, args: argv } } }), { mode: 0o600 });
+}
+`, { mode: 0o700 });
+  const project = join(home, "project");
+  mkdirSync(project);
+  const setup = await cli("setup", "--destination", "local", "--harness", "claude", "--project", project, "--space", "repair", "--configure-only", "--no-input");
+  assert.equal(setup.status, 0, setup.output);
+  for (const file of ["docs-bundle.bin", "docs-index.bin"])
+    assert.deepEqual(readFileSync(join(env.COTAL_HOME!, "claude-plugin/cotal/dist", file)), readFileSync(join(claude, "dist", file)));
+
+  truncateSync(join(claude, "dist/index.js"), 0);
+  writeFileSync(waiting, "wait");
+  let child: ReturnType<typeof spawn> | undefined;
+  const interrupted = run([cliEntry, "update", "--self"], home, env, proc => { child = proc; });
+  try {
+    for (let i = 0; i < 400 && readFileSync(waiting, "utf8") !== "ready"; i++)
+      await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(readFileSync(waiting, "utf8"), "ready");
+    assert.ok(child?.kill("SIGINT"));
+    await new Promise(resolve => setTimeout(resolve, 100));
+  } finally { writeFileSync(resume, "resume"); }
+  const result = await interrupted;
+  assert.equal(result.status, 130, result.output);
+  const retry = await cli("update", "--self");
+  assert.equal(retry.status, 0, retry.output);
+  assert.doesNotMatch(retry.output, /Offline extension repair.*did not finish/);
+  assert.ok(readFileSync(join(claude, "dist/index.js")).length > 0);
+
+  const inventory: ExtensionsManifest = JSON.parse(readFileSync(join(root, "extensions.json"), "utf8"));
+  const packages = inventory.extensions.map(entry => entry.pkg);
+  assert.ok(packages.includes(jcodePkg) && packages.indexOf(jcodePkg) < packages.indexOf(piPkg), packages.join(", "));
+  rmSync(jcode, { recursive: true });
+  rmSync(join(root, "node_modules/@1jehuang/jcode-sdk"), { recursive: true });
+  rmSync(pi, { recursive: true });
+  env.npm_config_cache = join(home, "empty-cache");
+  const partial = await update();
+  const failures = partial.output.split("\n").filter(line => line.includes("Offline extension repair"));
+  assert.equal(failures.length, 1, partial.output);
+  assert.match(failures[0]!, /for @cotal-ai\/connector-jcode@\S+ did not finish:.*ENOTCACHED.*ext seed --repair/);
+  const piEntry = join(pi, "dist/index.js");
+  assert.ok(existsSync(piEntry) && readFileSync(piEntry).length > 0, partial.output);
+  assert.ok(!existsSync(jcode));
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {

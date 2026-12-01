@@ -26,6 +26,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { assertScratchHeld, makeScratch } from "./_scratch.js";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 
 /** Resolve once the child has actually exited (or immediately if it already has); bounded by ms. */
 const awaitExit = (p: ChildProcess, ms = 5000): Promise<void> =>
@@ -41,6 +42,7 @@ const scratch = makeScratch("cotal-detach-");
 const home = mkdtempSync(join(tmpdir(), "cotal-detach-home-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 process.env.COTAL_HOME = home;
+process.env.DO_NOT_TRACK = "1";
 
 const { parseCommandArgs, probeConnect, registry, CotalEndpoint, openSessionRail, EpEnvelopeError, eventChannel } = await import("@cotal-ai/core");
 const { connect } = await import("@nats-io/transport-node");
@@ -448,8 +450,8 @@ try {
   const pin = String(jsonRow?.instanceId);
   const portFlags = ["--space", SPACE, "--server", SERVER];
   const outsideEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
-  const fromOutside = (args: string[]) => new Promise<{ status: number | string | null; stdout: string; stderr: string }>((resolve) => execFile(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), ...args], {
-    cwd: outside, env: { ...outsideEnv, HOME: outside, COTAL_HOME: join(outside, "home"), XDG_CONFIG_HOME: join(outside, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" }, encoding: "utf8", timeout: 60_000,
+  const fromOutside = (args: string[], extraEnv?: NodeJS.ProcessEnv) => new Promise<{ status: number | string | null; stdout: string; stderr: string }>((resolve) => execFile(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), ...args], {
+    cwd: outside, env: { ...outsideEnv, HOME: outside, COTAL_HOME: join(outside, "home"), XDG_CONFIG_HOME: join(outside, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", ...extraEnv }, encoding: "utf8", timeout: 60_000,
   }, (error, stdout, stderr) => resolve({ status: error ? error.code ?? null : 0, stdout, stderr })));
   const remotePs = async () => {
     const row = await fromOutside(["ps", ...portFlags, "--on", pin, "--json"]);
@@ -681,6 +683,18 @@ try {
       isCommandFailure(failure) && failure.outcome === "failed" && failure.code === "OPERATION_FAILED" && exitCode(failure.outcome, failure.code) === 5, seen);
     ok("...with the manager's reason and the agent's last output",
       isCommandFailure(failure) && failure.message.includes("quitter exited on launch") && failure.message.includes("e2e-exit quits"), seen);
+    const intake = await openTelemetryIntake();
+    try {
+      const result = await fromOutside(["spawn", "poet", "--detach", "--no-events", "--harness", "e2e-exit", "--name", "telemetry-quitter", ...portFlags, "--on", pin, "--json"],
+        { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
+      const report = JSON.parse(result.stdout || "null");
+      const event = intake.received.find(row => row.event === "command" && row.command === "spawn");
+      ok("the built CLI keeps a failed launch and its terminal output in the local report", result.status === 5 && report?.error?.code === "OPERATION_FAILED" &&
+        report.error.cause?.code === "failed" && typeof report.error.cause.detail?.request?.goalId === "string" && report.error.message.includes("e2e-exit quits"));
+      ok("a confirmed launch failure reports fixed telemetry without terminal output or identifiers", event?.errorCode === "OPERATION_FAILED" &&
+        event.outcome === "error" && event.exitCode === 5 && event.errorMessage === "the manager confirmed the launch failed" && event.errorStack === null &&
+        !JSON.stringify(event).includes("e2e-exit quits") && !JSON.stringify(event).includes(pin));
+    } finally { intake.server.close(); }
     const psExited = await capture(() => run("ps", ["--space", SPACE]));
     ok("...and nothing is left running", NO_AGENTS.test(psExited), psExited);
   }
@@ -1022,9 +1036,11 @@ try {
     await new Promise<void>((resolve) => tarpit.listen(0, "127.0.0.1", resolve));
     const address = tarpit.address();
     if (!address || typeof address === "string") throw new Error("resume probe listener has no TCP address");
-    const childRun = (args: string[]): Promise<{ status: number | null; out: string; stdout: string; stderr: string }> => new Promise((resolve) => {
+    const intake = await openTelemetryIntake();
+    const childRun = (args: string[], measure = false): Promise<{ status: number | null; out: string; stdout: string; stderr: string }> => new Promise((resolve) => {
+      const env = { ...subEnv, CLAUDE_CONFIG_DIR: transcriptRoot, ...(measure ? { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } : {}) };
       const child = spawnProc(TSX, [join(import.meta.dirname, "..", "cotal.ts"), ...args], {
-        cwd: callerRoot, env: { ...subEnv, CLAUDE_CONFIG_DIR: transcriptRoot }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: callerRoot, env, stdio: ["ignore", "pipe", "pipe"],
       });
       kids.push(child);
       let out = "";
@@ -1048,6 +1064,17 @@ try {
           result.status === status && result.stderr === "" && envelope?.outcome === "refused" && envelope.error?.code === code
           && envelope.target?.requestId === undefined && (harness !== "claude" || envelope.error?.remedy === "pass --on <instance>"), result);
       }
+      const shortId = "fixture-local-session", title = "fixture session title";
+      writeFileSync(join(transcriptRoot, "projects", "synthetic", `${shortId}.jsonl`), JSON.stringify({ type: "custom-title", customTitle: title }) + "\n");
+      for (const selector of [shortId, title]) {
+        const before = intake.received.length;
+        const result = await childRun(["spawn", "--detach", "--harness", "claude", "--space", SPACE, "--resume", selector, "--json"], true);
+        const events = intake.received.slice(before).filter(event => event.event === "command");
+        ok("local transcript selection keeps its details in the refusal and out of the command event",
+          result.status === 1 && result.stdout.includes(shortId) && events.length === 1 && events[0]?.command === "spawn" &&
+          events[0].errorCode === "USAGE_INVALID" && events[0].errorMessage === null && events[0].errorStack === null &&
+          !JSON.stringify(events).includes(shortId) && !JSON.stringify(events).includes(title));
+      }
       for (const [label, id, explicit, expected] of [
         ["held implicit", heldId, false, 2],
         ["unheld implicit", unheldId, false, 2],
@@ -1061,6 +1088,7 @@ try {
         ok(`${label} resume does not repeat the registry sweep`, probes === expected, { probes, expected });
       }
     } finally {
+      intake.server.close();
       const { removeMesh } = await import("@cotal-ai/workspace");
       removeMesh("resume-offline");
       for (const socket of sockets) socket.destroy();

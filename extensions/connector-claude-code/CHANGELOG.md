@@ -1,5 +1,84 @@
 # @cotal-ai/connector-claude-code
 
+## 0.191.0
+
+### Patch Changes
+
+- d147eb7: A hosted Manager can find agent applications installed after Setup, including in a new folder on your account’s PATH. The next status check or agent launch looks again without restarting the background service or Manager. If the account PATH read fails or takes longer than 1.5 seconds, Cotal keeps the last known PATH and explains the failed read when it can’t find an app. A pinned executable on the original service PATH remains usable after a profile change. If the pinned file disappears, or a profile-only pin leaves PATH, Cotal refuses to launch a different copy. For Claude, an explicit status check starts wake setup in the background with the executable the Manager found. Claude stays unavailable until setup succeeds.
+
+## 0.190.0
+
+No changes in this release.
+
+## 0.189.0
+
+### Patch Changes
+
+- 7eefa52: Fixes to the revision 8 read-back (`sent`, `sent-item`) found by its review:
+  
+  - An agent endpoint opened again in the same process now starts its read-back counter above the old one, so a client that already read the old list takes the new one instead of dropping it as stale.
+  - A sleeping agent's presence no longer shows a read-back counter, and `spec/cotal.schema.json` gives that counter as a non-negative integer.
+  - The owner session now reads the seat's read-back list whenever presence shows it changed, and checks every list and detail it receives. The same checks run on the agent before it replies.
+  - A Claude Code turn that also appears in the transcript is now marked as such in the read-back list.
+  - The auth callout now caps a sign-in response at the broker's own message size limit as well. If the broker refuses to send a response, the client gets a prompt signed denial instead of waiting out its connect timeout.
+  - Late reports can no longer use up the counter space a kept item still needs to finish.
+- 155feae: Claude Code event recovery reuses its transcript position so retries do not reread the whole conversation.
+
+## 0.188.0
+
+### Patch Changes
+
+- 51b005f: `cotal update` succeeds when a file blocks the Claude Code or Codex plugin marketplace and tells you how to finish the deferred plugin refresh.
+- 826c8e6: Cotal chats get connection and roster instructions up front, and Codex still asks before sending messages or starting agents.
+
+## 0.187.0
+
+### Patch Changes
+
+- 552493e: A Claude Code seat now publishes a view with the arguments of its file, shell, search and web tool calls (`Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`, `LS`, `WebFetch`, `WebSearch`, `ExitPlanMode`), so a client shows the command, the file and the edit's diff without knowing Claude Code's tools. To-do and task tools and MCP tools carry no view.
+- 96cce48: Let `cotal update` finish when it cannot find `claude` and show how to refresh a stale Claude Code plugin in `cotal status`.
+
+## 0.186.0
+
+No changes in this release.
+
+## 0.185.4
+
+No changes in this release.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+### Patch Changes
+
+- 7f88b3b: On Linux, `cotal update` refreshes integrations without asking to stop agents when the installation and its background service are current, even when Claude Code has generated TypeScript files for the installed connector.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+No changes in this release.
+
+## 0.184.0
+
+### Minor Changes
+
+- d4caddc: Claude Code agents can now be launched with fast mode or ultracode, and the Claude model list names each model's default effort and the model Claude runs by default. `cotal models --harness claude` reads them from one headless `claude` session: each model's `get_settings` answer gives its default effort and whether it can run ultracode, and `fast` is listed on models that support it. When Claude reports fast mode off, such as when the login's organization turns it off, `fast` is listed as unavailable with Claude's reason and a launch that turns it on is refused, while `--mode fast=false` still launches. The catalog reads that state 2 seconds after Claude's first answer, because Claude gives no signal that its organization check finished. `--mode fast=true` and `--mode ultracode=true` render one `--settings` flag beside `--effort`, shared with the thinking summaries `reasoningEvents` turns on, a mode set to false is written as off, and a launch with a mode or `reasoningEvents` refuses `--opt settings=`, because Claude keeps only the last `--settings` flag. A launch with a variant and no `--model` is now checked against the default model and starts.
+
+### Patch Changes
+
+- ecc1de0: Interrupting a Claude Code seat now also stops a foreground command when a prompt sent during the turn was still waiting. Before, that command kept running in the background.
+- fcf78b1: Cotal updates finish when the local Claude or Codex plugin marketplace directory is read-only or a broken symbolic link, deferring that plugin refresh and naming the repair command.
+
 ## 0.183.1
 
 ### Patch Changes

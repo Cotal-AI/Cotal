@@ -68,8 +68,8 @@ export function reconcileChildPath(): string {
 
 /** The durable maintenance-recovery obligation `{rebuildFromDisk?, repairAllSeeded?}`: a `--repair`/
  *  `--reset` writes it BEFORE it destructively quarantines a corrupt manifest/cursor, so a SIGKILL
- *  after the quarantine but before the reinstalls doesn't forget that the built-ins must be rebuilt
- *  from disk (or all reinstalled). Cleared only at the final commit. */
+ *  after the quarantine but before repair commits doesn't forget to rebuild the inventory from
+ *  disk or check all built-ins for damage. Cleared only at the final commit. */
 export function reconcileRecoveryPath(): string {
   return join(seedDir(), "reconcile.recovery.json");
 }
@@ -130,6 +130,9 @@ export function seedWriterKind(): SeedWriterKind {
   return "released";
 }
 
+/** The diagnostic identifies the machine's connector store and executable entry. */
+export class SeedWriterRefusal extends Error {}
+
 /**
  * Refuse a checkout (or unproven) writer before it can copy payloads, stamp a
  * generation, or GC an installed one. `COTAL_ALLOW_CHECKOUT_SEED=1` is the
@@ -146,7 +149,7 @@ export function assertReleasedSeedWriter(generation: string, action: string): vo
     entry = process.argv[1] ?? "(no entry)";
   }
   const origin = kind === "checkout" ? "a source checkout" : "an unproven CLI entry";
-  throw new Error(
+  throw new SeedWriterRefusal(
     `refusing to ${action} the operator-global seed store at ${seedStoreDir()} for generation ${generation} from ${origin} (${entry}) - this would migrate the machine-wide store and can take an installed cotal down. Set COTAL_SKIP_CONNECTOR_SEED=1 to run other commands without seeding; isolating XDG_CONFIG_HOME alone does not lift this refusal. COTAL_HOME does not relocate this store.`,
   );
 }

@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, relative, sep } from "node:path";
-import { registry, type Command, type Connector, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
+import { registry, type Command, type Connector, type Extension, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { CommandFailure, RESERVED_CONNECTOR_NAMES, beginExtensionNpmMutation, bindExtensionPeers, cacheExtensionServiceMetadata, cacheServicePreset, cacheCommand, cacheConnector, cacheExtension, cacheLocalProcess, cmdSpawnSpec, extensionLocalProcesses, extensionPackageDir, extensionProvides, extensionsDir, extensionsManifestPath, importExtensionEntry, installedExtensionPackage, loadExtensionsManifest, loadMeshes, localProcessPath, parsePid, probeLiveness, providedWords, jsonFlag, plainFlag, presentationOf, provenance, saveExtensionsManifest, seededCommandsMismatch, writeResult, type InstalledExtension, type InstalledExtensionPackage, type LocalProcess, type LocalProcessContext, type Presentation, type Report, type ServicePreset } from "@cotal-ai/workspace";
 import { c } from "../ui.js";
 import { shellWord } from "../lib/endpoint-errors.js";
@@ -15,11 +15,12 @@ import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, stageExtensions } from "../lib/extension-stage.js";
 import { connectorConfigDir, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry } from "@cotal-ai/workspace";
-import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
+import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, selfArgv } from "../lib/self-exec.js";
 import { spawnSync } from "node:child_process";
 import { isAuthenticSeedChild, markSeedChildLive, clearChildMarker } from "../seed/lock.js";
 import { cliVersion, seedStoreDir } from "../seed/paths.js";
+import { localDiagnostic } from "../telemetry.js";
 
 export const extFlags = [
   jsonFlag,
@@ -63,8 +64,8 @@ export function validateExtArguments(args: ParsedArgs): void {
   if ((sub === "add" || sub === "remove") && (args.positionals.length !== 2 || !operand)) throw usage(EXT_USAGE);
   if (sub === "add" && operand && !isPathSpec(operand) && !REGISTRY_SPEC.test(operand))
     throw usage("unsupported extension spec - use a local path or a registry name[@version]; prefix a relative folder with ./");
-  // npm accepts an initial underscore in either part of a scoped name.
-  if (sub === "remove" && operand && !/^(?:[a-z0-9-]|@[a-z0-9_-][a-z0-9._~-]*\/[a-z0-9_-])[a-z0-9._~-]*$/i.test(operand)) {
+  // A scope can start with a dot. The package after the slash cannot.
+  if (sub === "remove" && operand && !/^(?:[a-z0-9-]|@[a-z0-9._-][a-z0-9._~-]*\/[a-z0-9_-])[a-z0-9._~-]*$/i.test(operand)) {
     throw usage(`invalid extension package name "${oneLine(operand)}". Give the package name as shown by \`cotal ext list\``);
   }
   if (sub === "seed" && args.positionals.length !== 1) throw usage("cotal ext seed takes no operands");
@@ -118,23 +119,34 @@ export async function ext(args: ParsedArgs): Promise<void> {
   }
   if (sub === "seed") {
     const { repair, reset, force } = args.values as { repair?: boolean; reset?: boolean; force?: boolean };
-    return runSeed({ repair, reset, force });
+    return runSeed({ repair, reset, force }, false, process.connected === true && process.env.COTAL_SKIP_CONNECTOR_SEED === "1");
   }
   throw usage(EXT_USAGE);
 }
 
-async function npm(args: string[], prefix: string, seeding = false): Promise<{ status: number | null; output: string }> {
+async function npm(args: string[], prefix: string, seeding = false): Promise<{ status: number | null; output: string; scrub?: (text: string) => string }> {
   // On Windows `npm` is `npm.cmd`; Node refuses to spawn a `.cmd` without a shell (CVE-2024-27980),
   // and a naive shell re-parses cmd metachars, so run it through cmd.exe with a byte-for-byte command
   // line (shared with the manager's PtyRuntime launch).
   // Use the same peer policy for installs and removals, including failed-add cleanup. Cotal links
   // its shared peers to the running binary's copies after npm changes the prefix.
-  // The prefix verifier requires every host-compatible dependency, including native optional
-  // packages. CLI inclusion wins over an ambient omit=optional, also when npm removes a sibling.
+  // The prefix verifier requires a current package-lock.json and every host-compatible dependency,
+  // including native optional packages. CLI flags win over ambient package-lock=false or omit=optional,
+  // also when npm removes a sibling.
   // Select the extension prefix explicitly so Corepack never treats its ancestors as a project.
   const env = { ...process.env };
   delete env[EXT_UPDATE_PARENT_ENV];
-  const npm = npmInvocation(env, [...args, "--prefix", prefix, "--include=optional", "--legacy-peer-deps"]);
+  const npm = npmInvocation(env, [...args, "--prefix", prefix, "--include=optional", "--package-lock=true", "--legacy-peer-deps"]);
+  try {
+    if (npm.missingOnPath && args[0] === "install" && !seeding)
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "npm is not on PATH; the extension install did not start", {
+        remedy: "make npm available on PATH, check that `npm --version` works, then retry the original extension install",
+      });
+    return await runExtensionNpm(npm, prefix, seeding);
+  } finally { npm.config?.dispose(); }
+}
+
+async function runExtensionNpm(npm: ReturnType<typeof npmInvocation>, prefix: string, seeding: boolean): Promise<ExtensionNpmResult> {
   const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
   const seedGroup = seeding && process.platform === "linux";
   const mutation = beginExtensionNpmMutation(undefined, seedGroup);
@@ -157,8 +169,8 @@ async function npm(args: string[], prefix: string, seeding = false): Promise<{ s
     let spawnError = "";
     let stdout = "";
     let stderr = "";
-    child.stdout?.on("data", (chunk: Buffer | string) => { stdout += chunk.toString(); });
-    child.stderr?.on("data", (chunk: Buffer | string) => { stderr += chunk.toString(); });
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
     child.once("error", (e) => { spawnError = `spawn error: ${e.message}\n`; });
     if (child.pid !== undefined) {
       try {
@@ -187,15 +199,18 @@ async function npm(args: string[], prefix: string, seeding = false): Promise<{ s
         : `Windows npm intermediary exited ${closed.status}; descendant completion is unproved`,
     );
     const output = `${spawnError}${stdout}${stderr}`.trim();
-    return { status: spawnError ? null : closed.status, output: output || (closed.signal ? `npm terminated by ${closed.signal}` : "") };
+    return { status: spawnError ? null : closed.status, output: output || (closed.signal ? `npm terminated by ${closed.signal}` : ""), scrub: npm.config?.scrub };
   } catch (e) {
-    return { status: null, output: `spawn error: ${(e as Error).message}` };
+    const message = (e as Error).message;
+    return { status: null, output: `spawn error: ${message}`, scrub: npm.config?.scrub };
   } finally {
     stopForwarding();
     if (!published && !preservePending) mutation.clear();
     lifecycle?.dispose();
   }
 }
+
+interface ExtensionNpmResult { status: number | null; output: string; scrub?: (text: string) => string }
 
 /** Rebuild each installed package's private links after npm mutates the shared prefix: every
  * `recorded` package's and, with `candidate`, the operation's own. Keeping the links inside the
@@ -334,7 +349,6 @@ export async function installExtensionSet(
     }
     const mutationPath = extensionNpmMutationPath();
     const specs = requests.map(({ spec }) => isPathSpec(spec) ? realpathSync(spec) : spec);
-    for (const spec of specs) announce(c.dim(`installing ${spec}`));
     // npm's own update notifier can query the registry even in offline mode.
     const cacheOnly = opts?.offline ? ["--offline", "--update-notifier=false"] : [];
     const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...cacheOnly, ...specs], npmPrefix);
@@ -342,12 +356,26 @@ export async function installExtensionSet(
     if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg);
     if (result.status !== 0) {
       const localFailure = opts?.localOperand === undefined ? undefined : localTarballFailure(result.output, npmPrefix, requests[0]!, opts.localOperand);
-      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output)}`);
+      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output, result.scrub)}`);
     }
     process.env.XDG_CONFIG_HOME = stage.config;
     for (const request of requests) {
-      const meta = installedExtensionPackage(request.pkg);
-      if (!meta || request.version !== undefined && meta.version !== request.version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
+      let meta: InstalledExtensionPackage | undefined;
+      try { meta = installedExtensionPackage(request.pkg); }
+      catch (error) {
+        if (!(error instanceof CorruptExtensionPackageError)) throw error;
+        throw localDiagnostic(new CommandFailure("refused", "SCHEMA_INVALID",
+          `npm installed an invalid package.json for ${oneLine(request.pkg)}. No change to installed extensions was applied.`, {
+            target: { package: request.pkg }, cause: error,
+            remedy: "check the source package's package.json and install scripts, then retry with a corrected package or an intact release",
+          }));
+      }
+      if (!meta) throw localDiagnostic(new CommandFailure("failed", "OPERATION_FAILED",
+        `npm completed without installing ${oneLine(request.pkg)} in the managed extensions folder. No change to installed extensions was applied.`, {
+          target: { package: request.pkg },
+          remedy: "check npm's `package-lock-only` and `dry-run` settings. Configure npm to install package files rather than only write a lockfile or report a dry run, then retry the original command",
+        }));
+      if (request.version !== undefined && meta.version !== request.version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
       if (opts?.checkCorePeer) assertExtensionCorePeer(request.pkg, meta.peerDependencies?.["@cotal-ai/core"]);
       const dir = extensionPackageDir(request.pkg);
       const entry = resolveExtensionEntry(dir, meta);
@@ -542,7 +570,7 @@ async function installCandidate(pkg: string, resolved: string, dir: string, reco
   // realpath would escape the prefix and Node could no longer resolve the linked core from it.
   const r = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", resolved], dir, seeding);
   if (r.status !== 0) {
-    fail(pkg, `npm install failed: ${npmInstallFailure(r.output)}`);
+    fail(pkg, `npm install failed: ${npmInstallFailure(r.output, r.scrub)}`);
   }
 
   return verifyCandidate(pkg, resolved, dir, recorded, seeding, staged, note);
@@ -586,6 +614,35 @@ async function verifyCandidate(pkg: string, resolved: string, dir: string, recor
   const version = pkgMeta.version;
   await importExtensionEntry(pkg, version, "the add was rolled back; replace this build", pkgMeta);
   const contributed = registry.all().filter((ext) => !before.has(`${ext.kind}:${ext.name}`));
+  const entry = recordExtension(pkg, resolved, version, recorded, seeding, contributed);
+  const providers = contributed.filter((ext) => ext.kind !== "commands");
+  const pluralCommands = contributed.filter((ext) => ext.kind === "commands");
+  return [
+    c.green(`✓ added ${pkg}@${version}`) + (providers.length ? c.dim(` - provides: ${providers.map((ext) => `${ext.kind}:${ext.name}`).join(", ")}`) : ""),
+    ...(pluralCommands.length
+      ? [c.yellow(`  Registered ${pluralCommands.map((ext) => `commands:${oneLine(ext.name)}`).join(", ")} in the registry only. Use kind \`command\` in the extension to add a CLI command.`)]
+      : []),
+    ...(!entry.serviceMetadata && (entry.servicePresets?.length || entry.localProcesses?.some((component) => component.service !== undefined))
+      ? [c.dim(`  its services cannot run on this platform: protected workstation file access is not available in this release`)]
+      : []),
+  ];
+}
+
+/** Rebuild a missing manifest row for a verified seeded copy. The caller holds both seed locks. */
+export async function recordSeededCopy(pkg: string, spec: string, version: string): Promise<boolean> {
+  const recorded = loadExtensionsManifest().extensions;
+  try {
+    const { staged } = await registry.runStaged(() => importExtensionEntry(pkg, version, "run `cotal ext seed --repair` to reinstall it"));
+    if (!staged.length) return false;
+    recordExtension(pkg, spec, version, recorded, true, staged);
+    return true;
+  } catch (error) {
+    if (!(error instanceof ExtensionLoadError)) throw error;
+    return false;
+  }
+}
+
+function recordExtension(pkg: string, resolved: string, version: string, recorded: readonly InstalledExtension[], seeding: boolean, contributed: Extension[]): InstalledExtension {
   if (!contributed.length) {
     fail(pkg, `imported cleanly but registered no extensions in THIS CLI's registry - if it bundles its own @cotal-ai/core, make core a peerDependency`);
   }
@@ -633,17 +690,7 @@ async function verifyCandidate(pkg: string, resolved: string, dir: string, recor
     fail(pkg, `could not update the extensions manifest: ${(e as Error).message}`);
   }
   provenance.wrote(`extensions manifest (+${pkg}@${version})`, extensionsManifestPath());
-  const providers = contributed.filter((ext) => ext.kind !== "commands");
-  const pluralCommands = contributed.filter((ext) => ext.kind === "commands");
-  return [
-    c.green(`✓ added ${pkg}@${version}`) + (providers.length ? c.dim(` - provides: ${providers.map((ext) => `${ext.kind}:${ext.name}`).join(", ")}`) : ""),
-    ...(pluralCommands.length
-      ? [c.yellow(`  Registered ${pluralCommands.map((ext) => `commands:${oneLine(ext.name)}`).join(", ")} in the registry only. Use kind \`command\` in the extension to add a CLI command.`)]
-      : []),
-    ...(!entry.serviceMetadata && (servicePresets.length || localProcesses.some((component) => component.service !== undefined))
-      ? [c.dim(`  its services cannot run on this platform: protected workstation file access is not available in this release`)]
-      : []),
-  ];
+  return entry;
 }
 
 /** Explain a missing tarball only when npm's path matches a relative file dependency of the candidate. */
@@ -672,11 +719,11 @@ function localTarballFailure(output: string, prefix: string, request: ExtensionI
 
 /** Why `npm install` did not finish, as one line. A spawn that cannot find npm says so. Any other
  *  output keeps its last lines, joined, so a stored seed reason never carries a newline. */
-function npmInstallFailure(output: string): string {
+function npmInstallFailure(output: string, scrub?: (text: string) => string): string {
   const lines = output.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
   if (lines.some((line) => /^spawn error: spawn npm ENOENT\b/.test(line))) return "npm is not on PATH";
   const tail = lines.slice(-8).join(" ");
-  return tail || "npm install produced no output";
+  return tail ? scrub?.(tail) ?? tail : "npm install produced no output";
 }
 
 function fail(p: string, why: string): never {
@@ -760,7 +807,10 @@ async function removeUnlocked(pkg: string): Promise<void> {
     }
     assertExtensionServiceInstancesStopped(pkg);
     const r = await npm(["remove", "--no-audit", "--no-fund", "--install-links", pkg], extensionsDir());
-    if (r.status !== 0) throw new Error(`npm remove failed:\n${r.output.split("\n").slice(-6).join("\n")}`);
+    if (r.status !== 0) {
+      const output = r.output.split("\n").slice(-6).join("\n");
+      throw new Error(`npm remove failed:\n${r.scrub?.(output) ?? output}`);
+    }
     const remaining = manifest.extensions.filter((e) => e.pkg !== pkg);
     linkExtensionPeers(remaining, pkg, console.error);
     saveExtensionsManifest({ extensions: remaining });

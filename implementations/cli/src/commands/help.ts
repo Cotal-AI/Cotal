@@ -1,13 +1,13 @@
 import { findCommand, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { cachedUpdateSummary, CommandFailure, globalConfigDirProblem, jsonFlag, paintFor, writeResult } from "@cotal-ai/workspace";
+import { cachedUpdateSummary, CommandFailure, jsonFlag, paintFor, recordOperationContext, writeResult } from "@cotal-ai/workspace";
 import { commandSurface } from "../ext-loader.js";
 import { printCommandList, printHelpPath } from "../help.js";
 import { metadataPositionals } from "../lib/command-path.js";
 import { unknownCommandMessage } from "../lib/nearest-word.js";
 import { findServicePreset, servicePresetCommand } from "../lib/service-presets.js";
-import { cliVersion, printVersion, readExtensionVersions } from "../lib/version.js";
+import { partialVersionInventory, printVersion, readVersionState } from "../lib/version.js";
 import { managerServiceCommand } from "./manager-service.js";
-import { manifestRepair, readUpdatePending } from "../lib/update-pending.js";
+import { manifestRepair } from "../lib/update-pending.js";
 
 /** `--all`, the older way to ask for every command, which help now always lists. It is accepted and
  *  changes nothing, and neither help nor completion offers it. */
@@ -42,14 +42,10 @@ export const versionFlags = [jsonFlag] as const;
  *  envelope with no target, since it reads only local metadata. */
 export async function version(args: ParsedArgs): Promise<void> {
   if ((args.values as FlagValues<typeof versionFlags>).json) {
-    const { versions, unreadable, remedy } = readExtensionVersions();
-    const config = unreadable === undefined ? undefined : globalConfigDirProblem();
-    const current = cliVersion();
-    const pending = readUpdatePending(current);
-    const reconciliation = config && pending.kind === "unreadable" && pending.source === "manifest"
-      ? { ...pending, error: config.message, instruction: config.remedy } : pending;
+    const { current, versions, unreadable, remedy, reconciliation } = readVersionState();
     // An unreadable manifest leaves the extension list unread, so the read is partial rather than an
     // empty complete list.
+    if (unreadable !== undefined) recordOperationContext({ reportedFailure: partialVersionInventory });
     writeResult(
       "json",
       {
@@ -60,8 +56,8 @@ export async function version(args: ParsedArgs): Promise<void> {
           ? {}
           : {
               completeness: "partial",
-              warnings: [{ code: "EXTENSIONS_UNREADABLE", target: null, message: `the extensions manifest could not be read: ${config?.message ?? unreadable}` }],
-              partial: { message: "the installed extensions could not be listed", remedy: config?.remedy ?? remedy ?? manifestRepair },
+              warnings: [{ code: "EXTENSIONS_UNREADABLE", target: null, message: `the extensions manifest could not be read: ${unreadable}` }],
+              partial: { message: partialVersionInventory.diagnostic, remedy: remedy ?? manifestRepair },
             }),
       },
       () => ({ sections: [] }),

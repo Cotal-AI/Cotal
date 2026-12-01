@@ -13,11 +13,13 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -388,6 +390,34 @@ for (let i = 0; i < 50; i++) {
 }
 checkConfigScope(LIVE);
 
+// This broker answers NATS connections but does not run JetStream. Use the real watch CLI and
+// keep the loopback collector responsive while the command exits.
+{
+  const intake = await openTelemetryIntake();
+  const space = "watch-private-partial-fixture";
+  try {
+    const child = spawn(process.execPath, [BIN, "watch", "--json", "--view", "roster", "--server", LIVE, "--space", space], {
+      cwd: home, env: { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: xdgConfigHome, XDG_RUNTIME_DIR: xdgRuntimeDir,
+        COTAL_HOME: cotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+      stdio: ["ignore", "pipe", "ignore"], timeout: 15_000,
+    });
+    let stdout = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+    const [status] = await once(child, "close");
+    const records = stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+    const [error, end] = records;
+    const events = intake.received.filter(event => event.event === "command"), [event] = events;
+    check("watch reports an incomplete observation without sending broker details",
+      status === 4 && records.length === 2 && error?.type === "error" && error.data?.code === "OPERATION_PARTIAL" &&
+      end?.type === "end" && end.data?.reason === "observer-failed" && events.length === 1 && event?.command === "watch" &&
+      event.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
+      event.errorMessage === error.data.message && event.errorStack === null && !JSON.stringify(events).includes(space) && !JSON.stringify(events).includes(LIVE),
+      { status, code: event?.errorCode, reportedDiagnostic: typeof event?.errorMessage === "string" });
+  } finally {
+    await new Promise<void>(resolve => intake.server.close(() => resolve()));
+  }
+}
+
 const ts = new Date().toISOString();
 const root = mkdtempSync(join(home, "root-"));
 recordMesh({ space: "alpha", server: LIVE, root, mode: "open", origin: "up", ts });
@@ -446,10 +476,13 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
   const clearText = run(["use", "beta"]) && run(["use", "--clear"]);
   check("its receipt says what was cleared", clearText.status === 0 && /cleared the selection \(was beta\)/.test(clearText.stdout), shown(clearText));
   const none = json(["use", "none"]);
-  check("with nothing selected, an unknown name's refusal does not name --clear", none.status === 2 && none.env?.error?.remedy === "see the registered and prepared spaces with `cotal space`", shown(none));
+  check("with nothing selected, an unknown name offers the JSON inventory only", none.status === 2 && none.env?.error?.remedy === "see the registered and prepared spaces with `cotal space --json`", shown(none));
   run(["use", "alpha"]);
   const kept = json(["use", "none"]);
-  check("with a space selected, an unknown name's refusal names --clear", kept.status === 2 && /cotal use --clear/.test(kept.env?.error?.remedy ?? "") && getCurrent() === "alpha", shown(kept));
+  const keptPlain = run(["use", "none", "--plain"]);
+  for (const [format, advice] of [["--json", kept.env?.error?.remedy ?? ""], ["--plain", keptPlain.stderr]] as const) {
+    check(`with a selection, both suggested commands retain ${format}`, kept.status === 2 && keptPlain.status === 2 && advice.includes(`cotal space ${format}\``) && advice.includes(`cotal use --clear ${format}\``) && getCurrent() === "alpha", advice);
+  }
   // A name of any length is looked up whole. The refusal repeats its first 128 characters and its
   // length, so one over-long argument does not print a line as long as itself.
   const long = "x".repeat(100_000);
@@ -618,6 +651,15 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
       && getCurrent() === undefined, { cleared: shown(cleared), clearedAgain: shown(clearedAgain) });
     setCurrent("alpha");
     const preparedDir = join(cotalHome, "prepared");
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      chmodSync(preparedDir, 0o300);
+      try {
+        const denied = json(["space", "show", "hint-live"], project), error = denied.env?.error;
+        check("an unlistable prepared directory needs access, not removal", denied.status === 2 && error?.code === "PERMISSION_DENIED" && error.message.includes(preparedDir) && error.remedy?.includes("access to list and enter") === true && !error.remedy.includes("remove"), shown(denied));
+      } finally { chmodSync(preparedDir, 0o700); }
+      const restored = json(["space", "show", "hint-live"], project);
+      check("restoring directory access recovers the prepared space without changing the selection", restored.status === 0 && restored.env?.result?.space === "hint-live" && getCurrent() === "alpha", shown(restored));
+    }
     renameSync(preparedDir, `${preparedDir}.saved`);
     try {
       writeFileSync(preparedDir, "not a directory\n");

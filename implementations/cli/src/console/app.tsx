@@ -1,7 +1,7 @@
 import { writeSync } from "node:fs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Box, Text, useApp, useFocusManager, useInput, useStdout } from "ink";
-import { mentionsIn, type CotalEndpoint, type Presence } from "@cotal-ai/core";
+import { mentionsIn, sleepingDmNotice, type CotalEndpoint, type Presence } from "@cotal-ai/core";
 import { useMesh } from "./mesh.js";
 import { attachSeat } from "../commands/agents.js";
 import { detachKey } from "@cotal-ai/workspace/attach";
@@ -41,6 +41,13 @@ type ComposeTarget =
  *  poll is a full per-action control call (resolve, mint, connect, describe, invoke), so it is
  *  deliberately slow. */
 const PS_POLL_MS = 10_000;
+
+function dmReceipt(ep: CotalEndpoint, lead: string, id: string, name: string): string {
+  const shown = composeName(name, id);
+  const status = ep.getRoster().find((p) => p.card.id === id)?.status;
+  const notice = sleepingDmNotice(status) ?? (status === "offline" ? offlineRecipientNotice(shown) : undefined);
+  return notice ? `${lead}${shown}  ${notice}` : lead + shown;
+}
 
 /**
  * The lazygit-style console: channel tabs · golden-signal tiles · roster · live feed · status bar,
@@ -420,23 +427,18 @@ export function App({
     if (!text) return;
     const ok = (label: string) => () => setNotice(label);
     const fail = (e: unknown) => setNotice("send: " + (e as Error).message);
-    // A DM to a peer the roster shows offline at send also says what happens to it.
-    const dmLabel = (lead: string, id: string, name: string) => {
-      const shown = composeName(name, id);
-      return ep.getRoster().find((p) => p.card.id === id)?.status === "offline" ? `${lead}${shown}  ${offlineRecipientNotice(shown)}` : lead + shown;
-    };
     void ensureParticipant().then((ready) => {
       if (!ready) return;
       if (c.kind === "channel")
         void ep.multicast(text, { channel: c.channel, mentions: mentionsIn(text) }).then(ok("→ #" + c.channel)).catch(fail);
-      else if (c.kind === "dm") void ep.unicast(c.toId, text).then(ok(dmLabel("→ ", c.toId, c.toName))).catch(fail);
+      else if (c.kind === "dm") void ep.unicast(c.toId, text).then(ok(dmReceipt(ep, "→ ", c.toId, c.toName))).catch(fail);
       else {
         const e = c.entry;
         const channel = e.delivery === "multicast" && e.channel;
         const send = channel
           ? ep.multicast(text, { channel, replyTo: e.id, mentions: mentionsIn(text) })
           : ep.unicast(e.from.id, text, { replyTo: e.id });
-        void send.then(ok(channel ? "↩ " + composeName(e.from.name, e.from.id) : dmLabel("↩ ", e.from.id, e.from.name))).catch(fail);
+        void send.then(ok(channel ? "↩ " + composeName(e.from.name, e.from.id) : dmReceipt(ep, "↩ ", e.from.id, e.from.name))).catch(fail);
       }
     }, fail); // a participant start that throws before its own catch must not drop the message silently
   };

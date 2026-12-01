@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
+import { interruptedRunRecoveryDir } from "./interrupted-run-recovery.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -122,6 +123,12 @@ export class ManagerBoot {
   private get ep() { return this.deps.ep(); }
   private set ep(value: Manager["ep"]) { this.deps.setEp(value); }
   private get leaseStopping() { return this.deps.leaseStopping(); }
+  /** Whether this instance's rails are served on a connected serve transport: the manager plane's
+   *  peer-readable liveness grade, also read by the owning machine daemon. */
+  serveBound(): boolean {
+    const s = this.parts.servePlane.serviceServe;
+    return Boolean(s?.handle) && !s!.nc.isClosed() && !this.transportDown.has(s!.nc);
+  }
   private get managerInstanceId() { return this.state.managerInstanceId!; }
   private set managerInstanceId(value: ManagerStartState["managerInstanceId"]) { this.state.managerInstanceId = value; }
   private get managerServeIdentity() { return this.deps.managerServeIdentity(); }
@@ -396,10 +403,7 @@ export class ManagerBoot {
     //
     // The lease row is never consulted and never sent: presence is the whole ask, and the row
     // carries the operator's workspace root and pid.
-    this.ep.serveLiveness("manager", () => {
-      const s = this.parts.servePlane.serviceServe;
-      return s?.handle && !s.nc.isClosed() && !this.transportDown.has(s.nc) ? "bound" : "unbound";
-    });
+    this.ep.serveLiveness("manager", () => this.serveBound() ? "bound" : "unbound");
     // Static §13.1: after this instance holds its lease, collect the durable static rows
     // now, but do not let their exact-op terminals make the whole space unreachable. The service
     // comes up below, then the sweep overlaps the remaining registration work. Two-window
@@ -514,6 +518,7 @@ export class ManagerBoot {
         holder: { id: this.remoteAuthority.identities.supervisor.id, lifecycleUid: this.config.managerLifecycleUid },
         auth: undefined,
         log: (line) => console.error(line),
+        stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
         admitRun: remoteRuns.admitRun,
         submitRun: remoteRuns.submitRun,
         revokeRun: remoteRuns.revokeRun,
@@ -532,6 +537,7 @@ export class ManagerBoot {
         holder: { id: this.ep.ref().id, lifecycleUid: this.config.managerLifecycleUid },
         auth: this.auth,
         log: (line) => console.error(line),
+        stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
       });
       await this.runHosting.reconcile();
     }

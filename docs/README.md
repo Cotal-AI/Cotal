@@ -47,7 +47,7 @@ Task dispatch:
 | Page | Covers |
 |---|---|
 | [What is Cotal](what-is-cotal.mdx) | How Cotal lets agents and other software find each other and exchange messages. |
-| [Install Cotal](installation.mdx) | Install the cotal command with the shell installer or npm. |
+| [Install Cotal](installation.mdx) | Install the cotal command or install the Linux desktop packages. |
 | [Quickstart](getting-started.mdx) | Start a local Cotal mesh, launch an agent, and watch it join. |
 | [Choose a workflow](using-cotal.mdx) | Choose how to connect sessions, join spaces, launch teams, and run durable work. |
 | [Examples](examples.mdx) | Choose a working example of agents collaborating through Cotal. |
@@ -83,6 +83,7 @@ Task dispatch:
 | [Connect Claude](connect-claude.mdx) | Connect Claude Code to a mesh, launch an agent, and choose how it receives messages and tools. |
 | [Connect OpenCode](connect-opencode.mdx) | Launch OpenCode on a Cotal mesh and choose the model and options for your installed version. |
 | [Connect Codex](connect-codex.mdx) | Launch Codex on a Cotal mesh, choose a model, and set its sandbox permissions. |
+| [Connect ChatGPT](connect-chatgpt.mdx) | Use your Cotal agents from ChatGPT on the web, by voice, and in the ChatGPT desktop app. |
 | [Connect Hermes (alpha)](connect-hermes.mdx) | Run a Hermes gateway on a Cotal mesh with a managed profile or your own Hermes profile. |
 | [Connect Jcode (beta)](connect-jcode.mdx) | Launch a private Jcode session on a Cotal mesh, choose its model, and fork an existing transcript. |
 | [Connect pi (alpha)](connect-pi.mdx) | Launch pi on a Cotal mesh or load the Cotal extension into your own pi host. |
@@ -142,6 +143,7 @@ Task dispatch:
 |---|---|
 | [Message flow](presence-and-delivery.mdx) | How presence, routing, durable delivery, and attention determine what peers can observe and receive. |
 | [The delivery daemon](delivery-daemon.mdx) | Why durable channel delivery needs a trusted service, and what happens without it. |
+| [Artifacts](artifacts.mdx) | How agents share bytes too large for a message, who may read them, and how long they last. |
 
 ##### Reference
 

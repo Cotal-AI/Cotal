@@ -436,11 +436,30 @@ test('source-root refuses non-repositories and untracked product inputs', () => 
   const outside = mkdtempSync(join(tmpdir(), 'not-git-'));
   assert.throws(() => baseline.resolveCandidateSourceRoot(outside));
 });
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { create } from 'tar';
 import { parse as parseYaml } from 'yaml';
+
+test('excluded cell uses hosted RUNNER_TEMP unless the caller names an output directory', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'matrix-temp-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const driver = join(import.meta.dirname, 'automatic-update-platform-baseline.mjs');
+  const runner = join(root, 'runner');
+  const run = (...args) => JSON.parse(execFileSync(process.execPath, [driver, '--state', 'fresh', '--method', 'scheduler', ...args], {
+    env: { ...process.env, RUNNER_TEMP: runner, GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', GITHUB_SHA: '0'.repeat(40) },
+    encoding: 'utf8',
+  }));
+  const output = join(root, 'explicit evidence');
+  const explicit = run('--output', output);
+  assert.equal(explicit.result, 'excluded');
+  assert.deepEqual(JSON.parse(readFileSync(join(output, `${explicit.id}.json`), 'utf8')), explicit);
+  assert(!existsSync(runner));
+  const hosted = run();
+  assert.equal(hosted.result, 'excluded');
+  assert.deepEqual(JSON.parse(readFileSync(join(runner, 'upgrade-evidence', `${hosted.id}.json`), 'utf8')), hosted);
+});
 
 test('old ready daemon verifying installed generation is not target readiness', () => {
   assert(!nativeGenerationReady({ state: 'ready', version: '0.160.7', generation: { installed: '0.164.2', running: '0.160.7', waiting: 'verifying the installed entry' } }, '0.164.2'));
@@ -490,9 +509,10 @@ test('bootstrap versions bracket stable published releases', () => {
   assert.throws(() => bootstrapVersion('0.164.2-beta.1', 'B'));
 });
 
-test('workflow bounds diagnostics and preserves every immutable release head without cancellation', () => {
+test('workflow bounds diagnostics and cancels only the replaced head of a pull request', () => {
   const workflow = parseYaml(readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8'));
-  assert.equal(workflow.concurrency, undefined);
+  assert.equal(workflow.concurrency['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}");
+  assert(workflow.concurrency.group.endsWith('|| github.run_id }}'));
   assert(workflow.on.pull_request.types.includes('synchronize'));
   assert.deepEqual(workflow.on.workflow_run.workflows, ['Changesets']);
   assert(workflow.jobs.priority);
@@ -540,7 +560,7 @@ test('workflow bounds diagnostics and preserves every immutable release head wit
     if (done.has(name)) return;
     const job = workflow.jobs[name];
     assert(job, `unknown dependency ${name}`);
-    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 47 : 6), `${name} exceeds its matrix bound`);
+    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 53 : 6), `${name} exceeds its matrix bound`);
     if (!['priority', 'scheduler-proof', 'installer-proof', 'transition-native', 'mac-controls-proof', 'windows-baseline', 'next-release-macos', 'windows-job-facts', 'select'].includes(name)) assert(job.needs, `${name} bypasses priority ordering`);
     visiting.add(name);
     for (const dependency of [job.needs ?? []].flat()) visit(dependency);
@@ -929,4 +949,32 @@ test('matrix includes each requested source, state and method', () => {
   assert(exclusion({ layout: 'npm', method: 'installer', state: 'fresh' }));
   assert(exclusion({ layout: 'npm', method: 'scheduler', state: 'fresh' }));
   assert.equal(exclusion({ layout: 'npm', method: 'scheduler', state: 'daemon' }), undefined);
+});
+
+test('project-trust-migration option validates coordinate shape and hooks into composition lifecycle', async () => {
+  const source = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  assert(source.includes("const projectTrustMigration = options['project-trust-migration'] === 'true'"));
+  assert(source.includes('prepareProjectTrustMigration({ env, project, pkg, root, config, cotalHome, prefix, call, cotal, daemon, check, report, output, cli, launcher, options, adoptCleanup: cleanup => { compositionCleanup = cleanup; } })'));
+  for (const invalid of [
+    { 'project-trust-migration': 'false', layout: 'npm', state: 'configured', method: 'self' },
+    { 'project-trust-migration': 'true', layout: 'installer', state: 'configured', method: 'self' },
+    { 'project-trust-migration': 'true', layout: 'npm', state: 'fresh', method: 'self' },
+    { 'project-trust-migration': 'true', layout: 'npm', state: 'configured', method: 'scheduler' },
+    { 'project-trust-migration': 'true', layout: 'npm', state: 'configured', method: 'self', prepare() {} },
+  ]) {
+    await assert.rejects(() => baseline.matrixCell(invalid));
+  }
+});
+
+test('composition cleanup is the callback returning, not the sentence a cell reports', () => {
+  const outcomes = [
+    'owned composition stopped before reporting',
+    'owned composition stopped after confirmed hosted Manager removal',
+    'owned composition stopped; hosted Manager removal not confirmed',
+  ];
+  for (const sentence of outcomes) {
+    assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: true, returned: true, sentence }), true, sentence);
+  }
+  assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: undefined, returned: false }), true);
+  assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: true, returned: false, sentence: outcomes[0] }), false);
 });

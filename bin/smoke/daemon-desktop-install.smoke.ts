@@ -25,13 +25,14 @@ const operations = (file: string): string[] => existsSync(file)
   : [];
 function isolated(name: string, runNativeOnStart = false) {
   const dir = join(root, name);
+  const cotalHome = join(dir, "cotal");
   for (const leaf of ["home", "cotal", "cotal/daemon", "config", "rt", "native", "cache", "data", "state"]) mkdirSync(join(dir, leaf), { recursive: true, mode: 0o700 });
   const calls = join(dir, "calls.jsonl");
   const context = join(dir, "context.json");
   writeFileSync(context, JSON.stringify({
     home: join(dir, "home"),
     config: join(dir, "config"),
-    cotal: join(dir, "cotal"),
+    cotalHome,
     rt: join(dir, "rt"),
     calls,
     ...(runNativeOnStart ? { nativeEntry } : {}),
@@ -40,7 +41,7 @@ function isolated(name: string, runNativeOnStart = false) {
   for (const tool of ["systemctl", "loginctl"]) writeFileSync(join(dir, "native", tool), `#!${process.execPath}\n${fixture}`, { mode: 0o700 });
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH"].includes(key)));
   Object.assign(env, {
-    HOME: join(dir, "home"), COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: join(dir, "rt"),
+    HOME: join(dir, "home"), COTAL_HOME: cotalHome, XDG_CONFIG_HOME: join(dir, "config"), XDG_RUNTIME_DIR: join(dir, "rt"),
     XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
     PATH: `${join(dir, "native")}:/usr/local/bin:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: context, DO_NOT_TRACK: "1",
   });
@@ -54,7 +55,7 @@ interface Frame {
   ok?: boolean;
   line?: string;
   progress?: { step: string; outcome: string; detail: string };
-  error?: { code: string; message: string; remedy?: string; native?: { code: string; detail?: unknown }; detail?: { installed?: boolean } };
+  error?: { code: string; message?: string; remedy?: string; native?: { code: string; detail?: unknown }; detail?: { installed?: boolean } };
   result?: { installed: boolean; status: { state: string; pid: number }; omittedRelativePathEntries?: string[]; text?: string };
 }
 async function requestFrames(target: Isolated, body: string | Record<string, unknown>, timeoutMs = 35_000): Promise<Frame[]> {
@@ -129,6 +130,17 @@ async function checkRestartLog(): Promise<void> {
 }
 
 await checkRestartLog();
+
+const powerRefused = isolated("power-refused");
+assert.deepEqual((await request(powerRefused, "stop")).error, { code: "TARGET_NOT_FOUND" });
+assert.deepEqual((await request(powerRefused, "start")).error, { code: "TARGET_NOT_FOUND" });
+const powerPaths = daemonPaths(powerRefused.env, powerRefused.env.COTAL_HOME);
+mkdirSync(powerPaths.dir!, { mode: 0o700 });
+writeFileSync(powerPaths.socket, "not a daemon socket", { mode: 0o600 });
+assert.deepEqual((await request(powerRefused, "stop")).error, {
+  code: "TARGET_UNAVAILABLE", message: "The running agents could not be read, so the background service was not stopped.",
+});
+assert.deepEqual(operations(powerRefused.calls), [], "the refusals do not touch the service manager");
 
 // A real account-shell failure must remain actionable before any service operation: the refusal names the shell,
 // how it ended and its last error output, so the person can fix that startup file.
@@ -235,6 +247,11 @@ assert.equal(terminalEnvelope.outcome, "refused");
 assert.equal(terminalEnvelope.error?.code, "UNSUPPORTED");
 assert.equal(terminalEnvelope.error?.message, "the daemon unit needs an absolute, pinned PATH; a relative or empty entry was not inherited");
 assert.ok(!existsSync(relativePath.receipt) && !existsSync(relativePath.unit));
+const serviceEnvironment = spawnSync(join(relativePath.dir, "native", "systemctl"), ["--user", "show-environment"], {
+  env: relativePath.env, encoding: "utf8", timeout: 5_000,
+});
+assert.equal(serviceEnvironment.status, 0, serviceEnvironment.stderr);
+assert.ok(serviceEnvironment.stdout.split("\n").includes(`COTAL_HOME=${relativePath.env.COTAL_HOME}`), "the user manager reports the test's Cotal home");
 console.log("terminal install: relative PATH entry stays refused by design");
 
 // App bridge install with a relative login-shell PATH entry leaves it out, names it in setup-progress,
@@ -286,7 +303,7 @@ try {
 const control = isolated("control");
 const absent = await request(control, "status");
 assert.equal(absent.error?.code, "NOT_RUNNING");
-assert.equal(absent.error?.message, "The daemon is not running. Install its background service first.");
+assert.equal(absent.error?.message, "The background service is not running on this computer. Choose Start service to set it up and start it.");
 assert.equal(absent.error?.detail, undefined, "a service not set up yet carries no installed mark");
 assert.ok(!existsSync(control.receipt));
 const installing = request(control, "install");
@@ -360,14 +377,14 @@ for (const target of [isolated("timeout"), control]) {
   assert.ok(Date.now() - started >= 15_000, "real readiness window elapsed");
   checkInstallation(target);
   assert.deepEqual(operations(target.calls).slice(before.length), target === control
-    // A recorded start validates the receipt twice; a fresh install searches for recovery then plans.
+    // A recorded start validates the receipt twice and reads automatic startup before starting.
     // Unlike the control above, this fresh target has no preceding status recovery lookup.
-    ? ["directory-read", "directory-read", "start"] : ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
+    ? ["directory-read", "directory-read", "autostart-read", "start"] : ["directory-read", "directory-read", "linger-read", "daemon-reload", "enable", "start"]);
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.error?.code, "DEPENDENCY_UNAVAILABLE");
   assert.equal(timedOut.error?.native?.code, "NOT_ANSWERING");
   assert.equal(timedOut.error?.message, "Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.");
-  assert.equal(timedOut.error?.remedy, "choose Check status.");
+  assert.equal(timedOut.error?.remedy, "choose Repair.");
   assert.ok(!JSON.stringify(timedOut).includes(target.dir), "fixed app guidance contains no private path or stale launch refusal");
   console.log(`${target === control ? "recorded start (stale log ignored)" : "fresh install"}: readiness timeout passed`);
 }
@@ -387,7 +404,7 @@ try {
     timedOut.error?.message,
     `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds. It refused to start: ${join(refusedStart.dir, "cotal", "daemon", "daemon.lock")} is held by a live process: this daemon is already being served. Nothing was changed`,
   );
-  assert.equal(timedOut.error?.remedy, "choose Check status.");
+  assert.equal(timedOut.error?.remedy, "choose Repair.");
   console.log("refused start: current-attempt daemon.log refusal included");
 } finally {
   heldLock.release();
@@ -417,7 +434,7 @@ try {
     setupTimedOut.error?.message,
     `Cotal asked the background service on this computer to start, and it did not answer within 60 seconds. It refused to start: ${join(setupNonAnswerTarget.dir, "cotal", "daemon", "daemon.lock")} is held by a live process: this daemon is already being served. Nothing was changed`,
   );
-  assert.equal(setupTimedOut.error?.remedy, "choose Check status.");
+  assert.equal(setupTimedOut.error?.remedy, "choose Repair.");
   console.log("setup non-answer: real 60s window, app wording and current-attempt refusal included");
 
   assert.equal(oldVersionReply.ok, false);

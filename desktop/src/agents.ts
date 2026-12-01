@@ -72,7 +72,7 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
     row.children[0]!.setAttribute("aria-label", shown);
     row.title = `${shown} · ${agent.application}${agent.model ? ` · Model: ${agent.model}` : ""}`;
     row.setAttribute("aria-label", `${row.title} · ${agent.cwd} · ${agent.space}`);
-    (row.children[1] as HTMLElement).title = row.title;
+    (row.children[1] as HTMLElement).title = values[1]!;
     const folder = row.children[2] as HTMLElement; folder.title = agent.cwd; folder.setAttribute("aria-label", agent.cwd);
     (row.children[3] as HTMLElement).title = `Started ${agent.startedAt}`;
   }
@@ -91,6 +91,14 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
  *  has no separate id, so the row says it is unnamed rather than inventing one. */
 export function shownAgentName(name: string): string {
   return name.trim() ? name : "(unnamed)";
+}
+export function runningAgentNamesInSpaces(status: Record<string, unknown>, spaces?: readonly string[]): string[] | undefined {
+  try {
+    const inventory = agentInventory(status);
+    if (!inventory.available || (!spaces && inventory.unreadable.length)) return spaces ? [] : undefined;
+    const scope = spaces ? new Set(spaces) : undefined;
+    return inventory.agents.filter(a => a.state === "running" && (!scope?.size || scope.has(a.space))).map(a => `${shownAgentName(a.name)} (${a.application})`);
+  } catch { return spaces ? [] : undefined; }
 }
 export function applicationName(value: string): string {
   return ({ "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", jcode: "Jcode", opencode: "OpenCode", pi: "pi", hermes: "Hermes" } as Record<string, string>)[value] ?? value;

@@ -24,6 +24,7 @@ import net from "node:net";
 import { join, resolve as resolvePath } from "node:path";
 import { makeScratch, assertScratchHeld } from "../../../bin/smoke/_scratch.js";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const scratch = makeScratch("cotal-down-refused-restart-");
 const home = mkdtempSync(join(scratch, "home-"));
@@ -56,8 +57,8 @@ const sandboxEnv = (() => {
 })();
 
 const kids: ChildProcess[] = [];
-async function run(args: string[], cwd = root): Promise<{ status: number | null; out: string; stdout: string }> {
-  const options = { cwd, env: sandboxEnv, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
+async function run(args: string[], cwd = root, extra: NodeJS.ProcessEnv = {}): Promise<{ status: number | null; out: string; stdout: string }> {
+  const options = { cwd, env: { ...sandboxEnv, ...extra }, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
   assertSmokeSandboxDown(sandbox, args, options);
   const cp = spawn(process.execPath, ["--import", TSX_IMPORT, CLI, ...args], options);
   kids.push(cp);
@@ -206,7 +207,7 @@ try {
     staleDoc.error?.code === "TARGET_UNAVAILABLE" && staleDoc.error?.message.includes(`pinned instance ${absent} of manager did not answer`) &&
     staleDoc.error.message.includes("500ms --timeout") && staleDoc.error.message.includes("no invocation was sent"), stale.out);
   ok("an unanswered pin advises checking the same space or giving that pin more time",
-    staleDoc.error?.remedy.includes(`cotal endpoint list --live --space ${space}`) && staleDoc.error.remedy.includes("--timeout 10000") &&
+    staleDoc.error?.remedy.includes(`\`cotal endpoint list --live --space ${space} --json\``) && staleDoc.error.remedy.includes("--timeout 10000") &&
     staleDoc.error.remedy.includes("if you expect that instance to answer") && !staleDoc.error.remedy.includes("start the service"), stale.out);
 
   const stopped = await run(["down", "--yes"]);
@@ -218,8 +219,17 @@ try {
   await checkLegacyBrokerPidfile(port);
 
   const inventory = ["endpoint", "list", "--live", "--space", space];
-  const partial = await run([...inventory, "--json"], caller);
+  const inventoryIntake = await openTelemetryIntake();
+  const partial = await run([...inventory, "--json"], caller, { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: inventoryIntake.url })
+    .finally(() => new Promise<void>((resolve) => inventoryIntake.server.close(() => resolve())));
   const partialDoc = JSON.parse(partial.stdout);
+  const inventoryEvents = inventoryIntake.received.filter(row => row.event === "command");
+  const inventoryEvent = inventoryEvents[0];
+  const payload = JSON.stringify(inventoryIntake.received);
+  ok("partial live inventory telemetry names the failed read without its target or saved references",
+    inventoryEvents.length === 1 && inventoryEvent?.errorCode === "OPERATION_PARTIAL" && inventoryEvent?.errorMessage === "the live endpoint inventory could not be read" &&
+    inventoryEvent?.errorStack === null && ![space, "retained", realpathSync(root)].some(value => payload.includes(value)),
+    { exit: partial.status, code: inventoryEvent?.errorCode, diagnosticPresent: Boolean(inventoryEvent?.errorMessage) });
   const stoppedMessage = `"${space}" is stopped; its last operation, \`cotal down\`, completed`;
   const restart = `start it again with \`cotal up\` in ${realpathSync(root)}`;
   ok("stopped live inventory keeps saved references and the classified restart guidance in JSON",

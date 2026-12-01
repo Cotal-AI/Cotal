@@ -12,20 +12,29 @@ import {
 } from "@cotal-ai/core";
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
 import { writeDefaultPersonaForLaunch } from "@cotal-ai/cli/default-persona";
-import { loadIdpSession, retainManagerAuthorityRoute, withIdpSessionDir } from "@cotal-ai/auth";
-import { CommandFailure, controlCaller, findMesh, homeCotalDir, isCommandFailure, liveUpdateClosureOwner, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerAuthorityRoute, retainManagerAuthorityRoute, withIdpSessionDir } from "@cotal-ai/auth";
+import { remoteManagerClient } from "@cotal-ai/manager";
+import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, findMesh, homeCotalDir, isCommandFailure, isDiskFull, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
-import { installedGenerationVersion, reconcileHostedConnectors, ReplacedDaemonGeneration } from "./generation.js";
+import { installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
-import type { HostedManager, HostedAgents } from "./protocol.js";
-import { readHostedAgents } from "./agents.js";
-import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile } from "./manager-cleanup.js";
+import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
+import { readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
+import { lostConnection } from "./lost-connection.js";
+import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup } from "./manager-cleanup.js";
+import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { processBirth } from "./lifetime.js";
 import { probeLiveness } from "@cotal-ai/workspace/liveness";
-import { hostedManagerChildren } from "./manager-children.js";
+import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
+import { plainManagerReason } from "./manager-reason.js";
+import { hostedManagerChildren, managerLogLines, safeDiagnostic } from "./manager-children.js";
+import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { daemonManagerRoot } from "./manager-root.js";
 
-export const daemonManagerRoot = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager");
+const diskFullRestartReason = "The disk is full. Free up space on this computer so Cotal can restart the hosted Manager.";
+
+export { daemonManagerRoot } from "./manager-root.js";
 export const daemonManagerIntentFile = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager-host.json");
 
 /** Forget only the daemon's per-space hosting records after its owned service was removed. */
@@ -37,8 +46,6 @@ export function forgetHostedManagerIntents(home: string): void {
     for (const name of ["manager-host.json", "manager-refusal.json"]) rmSync(join(home, "daemon", entry, name), { force: true });
   }
 }
-// Redact before truncating so a length bound cannot expose part of a credential.
-const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const controlClient = { versionSkew: (detail: string) => detail, roster: async () => [] };
 export class HostedManagerRefusal extends Error {
@@ -53,11 +60,13 @@ export interface ProbeSession {
 }
 export interface Live {
   view: HostedManager;
+  startupFailure?: ManagerStartFailureCode;
   agents?: HostedAgents;
   child?: ChildProcess;
   exited?: Promise<void>;
   starting?: Promise<HostedManager>;
   refreshing?: Promise<HostedManager>;
+  refreshingConnectors?: Promise<boolean>;
   probeSession?: ProbeSession;
   probeOpening?: Promise<ProbeSession>;
   exchangeFailedUntil?: number;
@@ -69,6 +78,29 @@ export interface Live {
   stopTask?: Promise<void>;
   failures: number;
   healthFailures?: number;
+  /** Consecutive health checks in which the Manager graded its serve connection unbound. */
+  unboundSamples?: number;
+  /** The wait before the next re-read of a connected Manager left `starting`, and when it ends. */
+  rereadWait?: number;
+  rereadAt?: number;
+}
+
+function localServiceStatus({ live, status, refresh, describeLoss, generationPending }: {
+  live: ReadonlyMap<string, Live>;
+  status: (space: string) => HostedManager;
+  refresh: (space: string) => Promise<HostedManager>;
+  describeLoss: (space: string) => Promise<ManagerConnection>;
+  generationPending: () => boolean;
+}) {
+  return async (space: string): Promise<HostedManager> => {
+    const l = live.get(space), child = l?.child;
+    if (!l || !child || l.view.state !== "answering" || generationPending() || l.stopping || l.starting) return refresh(space);
+    const bound = await readServeBound(child).catch(() => undefined);
+    const view = status(space);
+    // An older child does not answer this question. A pinned probe still tests its readiness.
+    if (bound === undefined || child !== l.child || view.state !== "answering" || generationPending() || l.stopping) return refresh(space);
+    return { ...view, connection: bound ? undefined : view.connection ?? await describeLoss(space) };
+  };
 }
 
 async function selectRunningAgent(local: Live | undefined, lifecycleUid: string) {
@@ -106,13 +138,239 @@ function hostedAgentActions(home: string, live: ReadonlyMap<string, Live>) {
   };
 }
 
-export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void) {
+type ManagerWriteObserver = { failed: ObserveWrite; wrote?: (folder: string) => void };
+
+function observedCleanupWrites(home: string, space: string, observe?: ObserveWrite) {
+  const file = managerCleanupFile(home, space);
+  return {
+    file,
+    saveCleanup: (record: Parameters<typeof writeManagerCleanup>[1]) =>
+      observeWrite(observe, dirname(file), () => writeManagerCleanup(home, record)),
+    remove: (path: string) => observeWrite(observe, dirname(path), () => rmSync(path, { force: true })),
+  };
+}
+
+function hostedLogWriter(l: Live, root: string, append: (text: string) => void, notify: () => void, writes?: ManagerWriteObserver) {
+  return (text: string) => {
+    const previous = l.view.logError;
+    let message: string | undefined;
+    let failed = false;
+    let failure: unknown;
+    try { append(text); }
+    catch (error) {
+      failed = true;
+      failure = error;
+      message = isDiskFull(error)
+        ? "the hosted Manager log could not be written because the disk is full; free space and it is written again"
+        : "the hosted Manager log could not be written; inspect its private state directory";
+    }
+    if (message !== previous) l.view = { ...l.view, logError: message };
+    if (failed) writes?.failed(failure, root);
+    else if (previous !== undefined) writes?.wrote?.(root);
+    if (message !== previous) notify();
+  };
+}
+
+function cleanupRemedyForSpace(home: string, space: string, instanceId: string | undefined, idpUrl?: string): string {
+  const entry = findMesh(space);
+  const idp = idpUrl ?? entry?.userAuth?.idp.url;
+  if (idp && !loadIdpSession(home, idp)) {
+    return `run \`${loginRecoveryCommand(idp)}\`, then retry \`cotal daemon service-disconnect --space ${space}\``;
+  }
+  if (!entry) {
+    return `sign in and run \`cotal sync\` to restore ${space}'s registration, then retry \`cotal daemon service-disconnect --space ${space}\``;
+  }
+  return instanceId
+    ? `inspect the registration, then run \`cotal endpoint deregister manager ${instanceId} --space ${space} --yes\``
+    : `inspect the recorded Manager identity for ${space}, then remove its registration with \`cotal endpoint deregister manager <instance-id> --space ${space} --yes\``;
+}
+
+function logoutSessionRemedy(idpUrl: string): string {
+  const localCmd = idpUrl === COTAL_CLOUD_IDP ? "cotal logout --local" : `cotal logout --idp ${idpUrl} --local`;
+  const retryCmd = idpUrl === COTAL_CLOUD_IDP ? "cotal logout" : `cotal logout --idp ${idpUrl}`;
+  return `run \`${localCmd}\` to stop local hosting and clear this computer's login (remote Manager registrations stay until removed in the dashboard), or run \`${loginRecoveryCommand(idpUrl)}\` and retry \`${retryCmd}\``;
+}
+
+async function preflightHostedDisconnect(input: {
+  home: string;
+  space: string;
+  local?: boolean;
+  live: ReadonlyMap<string, Live>;
+  recordError: (space: string) => string | undefined;
+  status: (space: string) => HostedManager;
+  command: (text: string) => string;
+}): Promise<void> {
+  const { home, space, local = false, live, recordError, status, command } = input;
+  const invalid = recordError(space);
+  if (invalid) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", invalid, command(`run \`cotal daemon setup --space ${space}\` to repair its hosting records`));
+  const l = live.get(space);
+  if (l?.starting) await l.starting;
+  const view = status(space);
+  let cleanup = readManagerCleanup(home, space);
+  let instanceId = view.instanceId ?? cleanup?.instanceId;
+  try {
+    instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
+  } catch {
+    throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "the recorded Manager identity could not be read; its registration may be left behind", command(cleanupRemedyForSpace(home, space, instanceId)));
+  }
+  if (local) return;
+  if (view.registrationCleanup === "unknown" || cleanup?.phase === "unknown") {
+    throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "Manager registration removal is unconfirmed; no automatic request was repeated", command(cleanupRemedyForSpace(home, space, view.instanceId ?? cleanup?.instanceId)));
+  }
+  if (!instanceId) return;
+  if (!cleanup) {
+    const entry = findMesh(space);
+    if (!entry || entry.mode !== "user" || !entry.userAuth) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "Manager registration is left behind; its original cleanup authority is unavailable", command(cleanupRemedyForSpace(home, space, instanceId)));
+    const storeIdentity = workspaceSecretStore(entry.root).identity;
+    if (storeIdentity.kind !== "fs") throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "Manager cleanup requires its original filesystem store identity", command(cleanupRemedyForSpace(home, space, instanceId, entry.userAuth.idp.url)));
+    cleanup = { version: 1, space, root: entry.root, provider: entry.userAuth.provider, storeIdentity, instanceId, phase: "pending" };
+  }
+  if (cleanup.instanceId && cleanup.instanceId !== instanceId) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "Manager cleanup identity differs from its recorded instance", command(cleanupRemedyForSpace(home, space, instanceId)));
+  try { validateManagerCleanupAuthority(cleanup); }
+  catch { throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "Manager registration cleanup is pending; its original authority is unavailable or changed", command(cleanupRemedyForSpace(home, space, instanceId))); }
+  const provider = registry.has("auth-provider", cleanup.provider) ? registry.resolve<AuthProvider>("auth-provider", cleanup.provider) : undefined;
+  if (!provider?.deregisterEndpoint) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "Manager registration cleanup is pending; guarded removal is unsupported for its recorded provider", command(cleanupRemedyForSpace(home, space, instanceId)));
+  let resolvedIdp: string | undefined;
+  try {
+    const { idpUrl } = await preflightManagerAuthorityRoute(workspaceSecretStore(cleanup.root), userAuthStateDir(cleanup.root, space, { readOnly: true }), space);
+    resolvedIdp = idpUrl;
+    const session = loadIdpSession(home, idpUrl);
+    if (!session) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", `not signed in to ${idpUrl}; Manager registration cleanup requires an active sign-in`, command(logoutSessionRemedy(idpUrl)));
+    await fetchIdpJwt(idpUrl, session.token);
+  } catch (error) {
+    if (error instanceof HostedManagerRefusal) throw error;
+    if (error instanceof IdpSessionRejectedError && resolvedIdp) {
+      throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", `your session at ${resolvedIdp} has expired or been revoked; Manager registration cleanup requires an active sign-in`, command(logoutSessionRemedy(resolvedIdp)));
+    }
+    if (resolvedIdp) {
+      const localCmd = resolvedIdp === COTAL_CLOUD_IDP ? "cotal logout --local" : `cotal logout --idp ${resolvedIdp} --local`;
+      throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", `could not reach ${resolvedIdp} to verify your session for Manager registration cleanup`, command(`check connectivity and retry, or run \`${localCmd}\` to stop local hosting and clear this computer's login without contacting the provider`));
+    }
+    throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "Manager registration cleanup authority could not be verified before sign-out", command(cleanupRemedyForSpace(home, space, instanceId)));
+  }
+}
+
+async function deregisterHostedManagerInstance(input: {
+  home: string;
+  space: string;
+  instanceId: string;
+  held: Live;
+  incomplete: (reason: string) => never;
+  refuse: (held: Live, reason: string, next: string) => void;
+  remedy: () => string;
+  markAuthMissing: (idpUrl: string | undefined) => void;
+  saveCleanup: (record: Parameters<typeof writeManagerCleanup>[1]) => void;
+  removeCleanup: () => void;
+}): Promise<void> {
+  const { home, space, instanceId, held, incomplete, refuse, remedy, markAuthMissing, saveCleanup, removeCleanup } = input;
+  held.view = { ...held.view, instanceId };
+  let cleanup = readManagerCleanup(home, space);
+  if (!cleanup) {
+    const entry = findMesh(space);
+    if (!entry || entry.mode !== "user" || !entry.userAuth) return incomplete("Manager registration is left behind; its original cleanup authority is unavailable");
+    const storeIdentity = workspaceSecretStore(entry.root).identity;
+    if (storeIdentity.kind !== "fs") return incomplete("Manager cleanup requires its original filesystem store identity");
+    cleanup = { version: 1, space, root: entry.root, provider: entry.userAuth.provider, storeIdentity, instanceId, phase: "pending" };
+  }
+  if (cleanup.instanceId !== instanceId) return incomplete("Manager cleanup identity differs from its recorded instance");
+  if (cleanup.phase === "unknown") return incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
+  cleanup = { ...cleanup, phase: "pending" };
+  saveCleanup(cleanup);
+  held.view = { ...held.view, state: "stopped", registrationCleanup: "pending" };
+  try { validateManagerCleanupAuthority(cleanup); }
+  catch { return incomplete("Manager registration cleanup is pending; its original authority is unavailable or changed"); }
+  const provider = registry.has("auth-provider", cleanup.provider) ? registry.resolve<AuthProvider>("auth-provider", cleanup.provider) : undefined;
+  if (!provider?.deregisterEndpoint) return incomplete("Manager registration cleanup is pending; guarded removal is unsupported for its recorded provider");
+  const deregister = provider.deregisterEndpoint.bind(provider);
+  const request = { v: 1, kind: "endpoint-deregister", space, endpoint: "manager", instanceId } as const;
+  // A process death or lost response after this write is an unknown outcome on restart.
+  saveCleanup({ ...cleanup, phase: "unknown" });
+  held.view = { ...held.view, registrationCleanup: "unknown" };
+  refuse(held, "Manager registration removal is unconfirmed", remedy());
+  let result;
+  try {
+    result = parseRemoteEndpointDeregisterResult(await withIdpSessionDir(home, () => deregister({
+      store: workspaceSecretStore(cleanup.root), dir: userAuthStateDir(cleanup.root, space, { readOnly: true }), request,
+    })), request);
+  } catch (error) {
+    if (isCommandFailure(error) && error.outcome === "refused") {
+      saveCleanup({ ...cleanup, phase: "pending" });
+      held.view = { ...held.view, registrationCleanup: "pending" };
+      if (error.code === "AUTH_REQUIRED") {
+        let knownIdpUrl: string | undefined;
+        try {
+          knownIdpUrl = (await preflightManagerAuthorityRoute(workspaceSecretStore(cleanup.root), userAuthStateDir(cleanup.root, space, { readOnly: true }), space)).idpUrl;
+        } catch { knownIdpUrl = findMesh(space)?.userAuth?.idp.url; }
+        markAuthMissing(knownIdpUrl);
+      }
+    }
+    return incomplete(`Manager registration is left behind; guarded removal did not confirm its deletion: ${safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 400)}`);
+  }
+  if (result.state === "unknown") return incomplete(`Manager registration removal is unconfirmed: ${result.condition}; no automatic request will be repeated`);
+  if (result.state !== "removed" && result.condition !== "not-registered") {
+    saveCleanup({ ...cleanup, phase: "pending" });
+    held.view = { ...held.view, registrationCleanup: "pending" };
+    incomplete(`Manager registration is left behind; guarded removal refused: ${result.condition}`);
+  }
+  removeCleanup();
+  held.view = { ...held.view, registrationCleanup: undefined };
+}
+
+/** The stale-cleanup steps that read records and ask the space, for `repairStaleCleanup`. The
+ *  caller supplies the steps that change the live Manager table. */
+async function staleCleanupDeps(home: string, space: string, live: {
+  readonly rebind: (cleanup: NonNullable<ReturnType<typeof readManagerCleanup>>, current: string) => void;
+  readonly start: () => Promise<void>;
+  readonly finishDisconnect: () => Promise<void>;
+}): Promise<StaleCleanupDeps> {
+  const read = (): StaleCleanup | undefined => {
+    const cleanup = readManagerCleanup(home, space);
+    const recorded = cleanup?.instanceId;
+    if (!cleanup || !recorded) return undefined;
+    let current: string | undefined;
+    try { current = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space); }
+    catch { return undefined; }
+    return current && current !== recorded ? { space, recorded, current } : undefined;
+  };
+  const cleanup = readManagerCleanup(home, space);
+  return {
+    intended: () => existsSync(daemonManagerIntentFile(space, home)),
+    read,
+    verifyAuthority: () => {
+      if (!cleanup) throw new Error("the Manager cleanup record is gone; nothing was changed");
+      validateManagerCleanupAuthority(cleanup);
+      const entry = findMesh(space);
+      if (!entry || entry.mode !== "user" || !entry.userAuth || entry.root !== cleanup.root || entry.userAuth.provider !== cleanup.provider)
+        throw new Error("the Manager cleanup authority no longer matches this space; nothing was changed");
+    },
+    deregister: async (request) => {
+      const provider = registry.has("auth-provider", cleanup!.provider) ? registry.resolve<AuthProvider>("auth-provider", cleanup!.provider) : undefined;
+      if (!provider?.deregisterEndpoint) throw new Error("guarded removal is unsupported for this space's provider; nothing was changed");
+      const deregister = provider.deregisterEndpoint.bind(provider);
+      return parseRemoteEndpointDeregisterResult(await withIdpSessionDir(home, () => deregister({
+        store: workspaceSecretStore(cleanup!.root), dir: userAuthStateDir(cleanup!.root, space, { readOnly: true }), request,
+      })), request);
+    },
+    rebind: (current) => live.rebind(cleanup!, current),
+    start: live.start,
+    finishDisconnect: live.finishDisconnect,
+  };
+}
+
+export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver) {
   const notify = () => { try { onChange?.(); } catch {} };
   const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
   const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
-  const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
+  const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve|service-disconnect)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
   let reconcileTask: Promise<void> | undefined;
   const reconcile = () => reconcileTask ??= reconcileHostedConnectors(version).finally(() => { reconcileTask = undefined; });
+  // One connector writer at a time: a repair waits for a running reconcile, and a start waits for the repair.
+  const repairConnectors = async (): Promise<void> => {
+    while (reconcileTask) await reconcileTask.catch(() => undefined);
+    const task = repairInstalledConnectors(version).finally(() => { if (reconcileTask === task) reconcileTask = undefined; });
+    reconcileTask = task;
+    await task;
+  };
   let runtimeTask: Promise<string> | undefined;
   const retainAppRuntime = (source: string): Promise<string> => runtimeTask ??= new Promise<string>((resolve, reject) => {
     const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source }, execArgv: [] });
@@ -184,11 +442,12 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
   };
   const persistRefusal = (l: Live) => {
-    mkSecretDir(join(refusalFile(l.view.space), ".."));
-    writeSecretFileAtomic(refusalFile(l.view.space), JSON.stringify(l.view));
+    const file = refusalFile(l.view.space), directory = dirname(file);
+    observeWrite(writes?.failed, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify({ ...l.view, startupFailure: l.startupFailure })); });
   };
-  const refuse = (l: Live, reason: string, next: string) => {
+  const refuse = (l: Live, reason: string, next: string, code?: ManagerStartFailureCode) => {
     reason = safeDiagnostic(reason).slice(0, 1500);
+    l.startupFailure = code;
     l.view = { ...l.view, state: "refused", reason, lastRefusal: reason, next };
     persistRefusal(l);
     notify();
@@ -196,8 +455,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   const status = (space: string): HostedManager => {
     const view = rawStatus(space);
-    return { ...view, ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
+    const code = view.state === "refused" ? startupFailure(space) : undefined;
+    return { ...view, hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(code ? { startupFailure: code } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
   };
+  const cleanupRemedy = (space: string, instanceId: string | undefined, idpUrl?: string): string => cleanupRemedyForSpace(home, space, instanceId, idpUrl);
   const rawStatus = (space: string): HostedManager => {
     const current = live.get(space);
     const invalid = recordError(space);
@@ -208,14 +469,25 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       space, restarts: 0, instanceId: cleanup.instanceId,
       state: cleanup.phase === "unknown" ? "refused" : "stopped", registrationCleanup: cleanup.phase,
       reason: cleanup.phase === "unknown" ? "Manager registration removal is unconfirmed; no automatic request will be repeated" : "Manager stopped here; registration cleanup pending",
-      next: `inspect the registration, then run \`cotal endpoint deregister manager ${cleanup.instanceId} --space ${space} --yes\``,
+      next: cleanupRemedy(space, cleanup.instanceId),
     };
     if (existsSync(refusalFile(space))) {
-      const saved = JSON.parse(readFileSync(refusalFile(space), "utf8")) as HostedManager;
+      const { startupFailure: _, ...saved } = readRefusal(space);
       if (saved.space === space && saved.state === "refused") return { ...saved, pid: undefined };
       throw new Error("invalid hosted Manager refusal record");
     }
     return { space, state: "stopped", restarts: 0 };
+  };
+  const readRefusal = (space: string) => JSON.parse(readFileSync(refusalFile(space), "utf8")) as HostedManager & { startupFailure?: unknown };
+  const startupFailure = (space: string): ManagerStartFailureCode | undefined => {
+    if (recordError(space)) return "local-state-error";
+    const current = live.get(space);
+    if (current) return current.view.state === "answering" || current.stopping ? undefined : current.startupFailure;
+    if (existsSync(refusalFile(space))) {
+      const { startupFailure } = readRefusal(space);
+      if (isManagerStartFailureCode(startupFailure)) return startupFailure;
+    }
+    if (readManagerCleanup(home, space)?.phase === "unknown") return "local-state-error";
   };
   const openProbeSession = async (l: Live, child: ChildProcess, selected: string): Promise<ProbeSession> => {
     if (l.exchangeFailedUntil !== undefined && Date.now() < l.exchangeFailedUntil) {
@@ -295,16 +567,19 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (generationPending && l?.child) return { ...status(space), state: "starting", reason: "an installed generation transition is pending", next: command(`wait for activation or read \`cotal daemon status --space ${space}\``) };
     if (!l?.child || !l.view.instanceId || l.stopping || l.starting || recordError(space)) return status(space);
     return l.refreshing ??= (async () => {
-      const child = l.child!, selected = l.view.instanceId!;
+      const child = l.child!, selected = l.view.instanceId!, before = l.view.state;
       let deadline: ReturnType<typeof setTimeout> | undefined;
       try {
         // This includes caller issuance, broker admission and contract resolution, not only status.
         const reply = await Promise.race([probe(l, selected), new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error("the pinned Manager status observation did not complete within 15000ms")), 15_000); })]);
         if (!reply.ok) throw new Error(reply.error ?? "the hosted Manager did not answer status");
-        if (l.child === child && !l.stopping && !closed && !generationPending) l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
+        if (l.child === child && !l.stopping && !closed && !generationPending) {
+          l.startupFailure = undefined;
+          l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
+        }
       } catch (error) {
         if (l.child === child && !l.stopping && !closed && !generationPending) {
-          const reason = safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 1500);
+          const reason = plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the hosted Manager did not answer status").slice(0, 1500);
           if (!isRateLimited(error)) {
             l.view = { ...l.view, state: "starting", reason, observedAt: new Date().toISOString(), next: `inspect \`cotal daemon status --space ${space}\`; restore its connection, then run \`cotal daemon setup --space ${space}\`` };
           } else if (l.view.observedAt === undefined) {
@@ -312,8 +587,62 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           }
         }
       } finally { if (deadline) clearTimeout(deadline); }
+      // A status read that changed what this Manager reports reaches the live feed too.
+      if (l.view.state !== before) notify();
       return status(space);
     })().finally(() => { l.refreshing = undefined; });
+  };
+  /** Why `space` cannot be reached. The loss itself is the Manager's own grade; the mesh record only
+   *  tells no internet from a space that is not answering, so a record that cannot be read still
+   *  leaves the loss to report, with the reason it could not be told apart. */
+  const describeLoss = async (space: string): Promise<ManagerConnection> => {
+    try {
+      const server = findMesh(space)?.server;
+      if (!server) throw new Error("no mesh record names its server");
+      return await lostConnection(server);
+    } catch (error) {
+      return { state: "unreachable", reason: `the space is not answering, and its address could not be checked: ${safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 300)}` };
+    }
+  };
+  /** The Manager's own grade of its serve connection. A Manager that came up and then lost it reports
+   *  why. Once it reconnects the problem clears, and a Manager a failed status probe left `starting`
+   *  is read again until it answers. */
+  const observeConnection = async (l: Live, child: ChildProcess, current: () => boolean) => {
+    if (l.starting || !l.view.instanceId) return;
+    let bound: boolean;
+    // A Manager built before this question does not answer it, which says nothing about its connection.
+    try { bound = await readServeBound(child); } catch { return; }
+    if (!current()) return;
+    if (bound) {
+      l.unboundSamples = 0;
+      if (l.view.connection) {
+        console.log(`machine daemon: the hosted Manager for ${l.view.space} is connected again`);
+        l.view = { ...l.view, connection: undefined };
+        notify();
+      }
+      // A status read that failed during a loss, or just after it while the space's exchange was not
+      // back yet, leaves `starting`. While the app only watches, nothing else reads again. Each read
+      // dials the space, so the first comes at once and later ones wait longer, up to 30 s.
+      if (l.view.state !== "starting") { l.rereadWait = undefined; l.rereadAt = undefined; return; }
+      if (Date.now() < (l.rereadAt ?? 0)) return;
+      l.rereadWait = Math.min(30_000, (l.rereadWait ?? 2500) * 2);
+      l.rereadAt = Date.now() + l.rereadWait;
+      void refresh(l.view.space).catch(() => {});
+      return;
+    }
+    l.rereadWait = undefined; l.rereadAt = undefined;
+    // One unbound check can be a re-dial already under way; a loss is two checks in a row.
+    l.unboundSamples = (l.unboundSamples ?? 0) + 1;
+    if (l.unboundSamples < 2) return;
+    const connection = await describeLoss(l.view.space);
+    if (!current() || l.starting) return;
+    const known = l.view.connection;
+    if (known?.state === connection.state && known.reason === connection.reason) return;
+    l.view = { ...l.view, connection };
+    // The service's log is bounded. A lookup that fails with a different code each time changes only
+    // the reason, which the feed carries, so the log gets one line per loss and per change of state.
+    if (known?.state !== connection.state) console.log(`machine daemon: the hosted Manager for ${l.view.space} lost its connection (${connection.state}): ${connection.reason}`);
+    notify();
   };
   const observe = (l: Live) => {
     if (l.healthTimer) clearTimeout(l.healthTimer);
@@ -349,6 +678,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
                 if (prevState !== "unreadable") notify();
               }
             }
+            await observeConnection(l, child, current);
           }
         } catch (error) {
           if (!current()) return;
@@ -388,20 +718,28 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const delay = Math.min(30_000, 1000 * 2 ** Math.min(l.failures++, 5));
     l.timer = setTimeout(() => {
       l.timer = undefined;
-      l.starting = launch(l).catch((error) => refuse(l, (error as Error).message, `correct the cause and run \`cotal daemon setup --space ${l.view.space}\``)).finally(() => { l.starting = undefined; });
+      l.starting = tryLaunch(l);
       void l.starting.catch(() => {});
     }, delay);
   };
+  const tryLaunch = (l: Live): Promise<HostedManager> => launch(l).catch((error: unknown) => {
+    const { space } = l.view;
+    if (!isDiskFull(error)) return refuse(l, (error as Error).message, `correct the cause and run \`cotal daemon setup --space ${space}\``, managerStartupCode(error));
+    l.view = { ...l.view, reason: diskFullRestartReason };
+    writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
+    if (l.view.state !== "refused" && !l.child) schedule(l);
+    throw error;
+  }).finally(() => { l.starting = undefined; });
   async function launch(l: Live): Promise<HostedManager> {
     const space = l.view.space;
     if (closed || generationPending || l.stopping) return l.view;
     const entry = findMesh(space);
-    if (!entry) return refuse(l, "this space is no longer registered on this machine", `run \`cotal daemon setup --space ${space} --idp <url>\` to discover it again`);
-    if (entry.mode !== "user" || entry.userAuth?.remote !== true) return refuse(l, "hosted Managers require a registered user-auth participant space", "use `cotal manager start` from the folder that hosts the space");
-    if (!loadIdpSession(home, entry.userAuth.idp.url)) return refuse(l, "the daemon has no sign-in for this space's provider", `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, then \`cotal daemon setup --space ${space}\``);
+    if (!entry) return refuse(l, "this space is no longer registered on this machine", `run \`cotal daemon setup --space ${space} --idp <url>\` to discover it again`, "space-unavailable");
+    if (entry.mode !== "user" || entry.userAuth?.remote !== true) return refuse(l, "hosted Managers require a registered user-auth participant space", "use `cotal manager start` from the folder that hosts the space", "space-unavailable");
+    if (!loadIdpSession(home, entry.userAuth.idp.url)) return refuse(l, "the daemon has no sign-in for this space's provider", `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, then \`cotal daemon setup --space ${space}\``, "sign-in-required");
     try { await reconcile(); }
     catch (error) {
-      const reason = `hosted connector reconciliation failed: ${error instanceof Error ? error.message : String(error)}`;
+      const reason = `${CONNECTOR_SETUP_REFUSAL}: ${error instanceof Error ? error.message : String(error)}`;
       if (error instanceof ReplacedDaemonGeneration) {
         const paths = daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome);
         let next: string;
@@ -419,15 +757,15 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         } else {
           next = `no recorded native service can activate this foreground daemon; explicitly stop the running foreground daemon, then run \`cotal daemon serve\` from the installed CLI`;
         }
-        return refuse(l, reason, next);
+        return refuse(l, reason, next, "update-pending");
       }
-      refuse(l, reason, "correct the connector cause, run \`cotal ext seed --repair\` with the daemon's installed CLI, then retry setup; the daemon will retry automatically");
+      refuse(l, reason, "correct the connector failure and retry setup; the daemon will also retry automatically", managerStartupCode(error, "connector-setup-failed"));
       if (!closed && !l.stopping && !generationPending) {
         const delay = Math.min(300_000, 5000 * 2 ** Math.min(l.failures++, 6));
         l.timer = setTimeout(() => {
           l.timer = undefined;
           if (closed || l.stopping || generationPending) return;
-          l.starting = launch(l).catch((cause) => refuse(l, String(cause), `correct the cause and run \`cotal daemon setup --space ${space}\``)).finally(() => { l.starting = undefined; });
+          l.starting = launch(l).catch((cause) => refuse(l, String(cause), `correct the cause and run \`cotal daemon setup --space ${space}\``, managerStartupCode(cause))).finally(() => { l.starting = undefined; });
         }, delay);
         l.timer.unref();
       }
@@ -436,11 +774,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (closed || generationPending || l.stopping) return l.view;
     const savedCleanup = readManagerCleanup(home, space);
     const storeIdentity = workspaceSecretStore(entry.root).identity;
-    if (storeIdentity.kind !== "fs") throw new Error("hosted Manager cleanup requires the original filesystem store identity");
+    if (storeIdentity.kind !== "fs") throw new ManagerStartupError("local-state-error", "hosted Manager cleanup requires the original filesystem store identity");
     if (savedCleanup) {
-      validateManagerCleanupAuthority(savedCleanup);
+      try { validateManagerCleanupAuthority(savedCleanup); } catch (error) { throw new ManagerStartupError("local-state-error", error instanceof Error ? error.message : String(error)); }
       if (savedCleanup.root !== entry.root || savedCleanup.provider !== entry.userAuth.provider || JSON.stringify(savedCleanup.storeIdentity) !== JSON.stringify(storeIdentity))
-        throw new Error("the hosted Manager cleanup coordinates do not match this space's authority");
+        throw new ManagerStartupError("local-state-error", "the hosted Manager cleanup coordinates do not match this space's authority");
     } else {
       writeManagerCleanup(home, { version: 1, space, root: entry.root, provider: entry.userAuth.provider, storeIdentity, phase: "hosted" });
     }
@@ -467,31 +805,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     l.exchangeFailedUntil = undefined;
     l.lastExchangeError = undefined;
     l.view = { ...l.view, state: "starting", reason: "waiting for the hosted Manager to initialize and register", next: undefined, observedAt: undefined };
-    let nativeReason: string | undefined;
+    let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
     let stderr = "";
-    // Each pipe has its own line boundary. Oversized lines are discarded in full,
-    // never emitted as fragments that could reconstruct a split credential.
-    const lines = (accept: (line: string) => void) => {
-      let pending = "", dropping = false;
-      return (text: string, end = false) => {
-        for (const part of text.split(/(?<=\n)/)) {
-          if (!dropping) {
-            if (pending.length + part.length > 16_384) { pending = ""; dropping = true; }
-            else pending += part;
-          }
-          if (part.endsWith("\n")) {
-            accept(dropping ? "<oversized Manager log line omitted>\n" : safeDiagnostic(pending));
-            pending = ""; dropping = false;
-          }
-        }
-        if (end && (pending || dropping)) {
-          accept(dropping ? "<oversized Manager log line omitted>\n" : safeDiagnostic(pending));
-          pending = ""; dropping = false;
-        }
-      };
-    };
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
     // The native service does not inherit the updater's environment. Delegate only from the
     // verified journal for this generation, so boot can materialize connectors under its closure.
@@ -511,7 +828,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let ready = false;
     child.on("message", (message: unknown) => {
       if (!message || typeof message !== "object") return;
-      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown };
+      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown };
+      if ((frame.kind === "manager-refusal" || frame.kind === "manager-start-failure") && isManagerStartFailureCode(frame.code)) nativeCode = frame.code;
       if (frame.kind === "manager-refusal" && typeof frame.reason === "string") {
         nativeReason = safeDiagnostic(frame.reason).slice(0, 1500);
         authorityTerminal = frame.terminal === true;
@@ -532,7 +850,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     });
     let ended = false;
     l.exited = new Promise<void>((resolve) => {
-      child.once("error", (error) => { closeProbeSession(l); nativeReason = safeDiagnostic(error.message).slice(0, 1500); ended = true; resolve(); });
+      child.once("error", (error) => { closeProbeSession(l); nativeReason = safeDiagnostic(error.message).slice(0, 1500); nativeCode = managerStartupCode(error); ended = true; resolve(); });
       child.once("exit", (code, signal) => {
         closeProbeSession(l);
         stdoutLine("", true);
@@ -544,8 +862,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (l.child === child) l.child = undefined;
         resolve();
         const lastLine = stderr.trim().split("\n").pop()?.slice(-500);
-        const exitReason = `Manager exited (${signal ?? `code ${code}`})${lastLine ? `: ${lastLine}` : ""}`;
-        l.view = { ...l.view, pid: undefined, lastExit: l.stopping && code === 0 && signal === null ? undefined : exitReason };
+        const exitReason = `Manager exited (${signal ?? `code ${code}`})`;
+        l.unboundSamples = 0;
+        l.view = { ...l.view, pid: undefined, connection: undefined, lastExit: l.stopping && code === 0 && signal === null ? undefined : `${exitReason}${lastLine ? `: ${lastLine}` : ""}` };
         if (!nativeReason) nativeReason = exitReason;
         if (!l.stopping && !closed && (l.view.state === "answering" || (l.view.state === "starting" && !l.starting))) {
           l.view = { ...l.view, reason: exitReason };
@@ -554,9 +873,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       });
     });
     child.stderr?.setEncoding("utf8");
-    const logged = (text: string) => { try { append(text); } catch { l.view = { ...l.view, logError: "the hosted Manager log could not be written; inspect its private state directory" }; } };
-    const stdoutLine = lines(logged);
-    const stderrLine = lines((line) => {
+    const logged = hostedLogWriter(l, root, append, notify, writes);
+    const stdoutLine = managerLogLines(logged);
+    const stderrLine = managerLogLines((line) => {
       logged(line);
       stderr = (stderr + line).slice(-8192);
       if (!authorityTerminal && /✗|remote supervision.*refused|the manager did not start/.test(line)) nativeReason = line.slice(0, 1500);
@@ -575,12 +894,12 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           if (reply.ok && !ended && !l.stopping && !closed) {
             const path = daemonManagerIntentFile(space, home);
             const cleanup = readManagerCleanup(home, space);
-            if (!cleanup || cleanup.instanceId !== selected) throw new Error("the answering Manager has no matching durable cleanup identity");
+            if (!cleanup || cleanup.instanceId !== selected) throw new ManagerStartupError("local-state-error", "the answering Manager has no matching durable cleanup identity");
             writeManagerCleanup(home, { ...cleanup, phase: "hosted" });
             writeSecretFileAtomic(path, JSON.stringify({ v: 1, space }));
             rmSync(refusalFile(space), { force: true });
             l.view = { ...l.view, state: "answering", registrationCleanup: undefined, connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
-            l.failures = 0;
+            l.failures = 0; l.startupFailure = undefined;
             try { l.agents = { space, observedAt: new Date().toISOString(), state: "read", agents: await readHostedAgents(child) }; } catch {}
             notify();
             observe(l);
@@ -590,7 +909,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         }
       } catch (error) {
         last = error;
-        const reason = safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 1500);
+        if (isDiskFull(error)) writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
+        const reason = isDiskFull(error) ? diskFullRestartReason
+          : plainManagerReason(safeDiagnostic(error instanceof Error ? error.message : String(error)), "the hosted Manager did not answer status").slice(0, 1500);
         l.view = isRateLimited(error)
           ? { ...l.view, state: "starting", reason, next: `wait for the CLI connect limit to refill, then run \`cotal daemon status --space ${space}\` again` }
           : { ...l.view, reason, observedAt: new Date().toISOString() };
@@ -599,10 +920,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     await stopChild(l);
     if (closed || l.stopping) return l.view;
-    const reason = safeDiagnostic(nativeReason ?? (last instanceof Error ? last.message : typeof last === "string" ? last : "the Manager exited before answering status")).replaceAll("`cotal login --idp ", "`cotal daemon login --idp ").slice(0, 1500);
+    const reason = plainManagerReason(safeDiagnostic(nativeReason ?? (last instanceof Error ? last.message : typeof last === "string" ? last : "the Manager exited before answering status")), "the Manager exited before answering status").slice(0, 1500);
+    l.startupFailure = nativeCode ?? managerStartupCode(last);
     if (authorityTerminal) return refuse(l, reason, authorityStatus === 403
       ? `ask the space owner to grant your cli actor the supervise scope, then run \`cotal daemon setup --space ${space}\``
-      : `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, correct the reported cause, then run \`cotal daemon setup --space ${space}\``);
+      : `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, correct the reported cause, then run \`cotal daemon setup --space ${space}\``, l.startupFailure);
     l.view = { ...l.view, reason, next: `read \`cotal daemon status --space ${space}\`; the daemon will retry` };
     schedule(l);
     return { ...l.view };
@@ -621,7 +943,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       l = { view: { space, state: "starting", restarts: 0,
         ...(previous.lastRefusal ? { lastRefusal: previous.lastRefusal } : {}),
         ...(previous.registrationCleanup === "unknown" ? { registrationCleanup: previous.registrationCleanup, instanceId: previous.instanceId } : {}),
-      }, stopping: false, failures: 0 };
+      }, stopping: false, failures: 0, startupFailure: startupFailure(space) };
       live.set(space, l);
     }
     if (l.starting) return l.starting;
@@ -633,6 +955,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
         rmSync(refusalFile(space), { force: true });
         l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
+        l.startupFailure = undefined;
         const retryClaudeSetup = l.view.connectors?.some(connector => connector.agent === "claude" && connector.state === "unavailable" && connector.reason?.startsWith("Claude wake channel setup failed:"));
         if (retryClaudeSetup || !l.view.connectors?.some(connector => connector.state === "available")) {
           const child = l.child;
@@ -651,7 +974,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
             generationAttempts.delete(child);
             l.stopping = false;
             l.view = { ...l.view, state: "starting", restarts: l.view.restarts + 1 };
-            l.starting = launch(l).finally(() => { l!.starting = undefined; });
+            l.starting = launch(l).catch((error) => { l!.startupFailure = managerStartupCode(error); throw error; }).finally(() => { l!.starting = undefined; });
             return await l.starting;
           } finally {
             l.stopping = false;
@@ -662,7 +985,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           }
         }
       } catch (error) {
-        if (error instanceof HostedManagerRefusal) throw error;
+        if (error instanceof HostedManagerRefusal || isDiskFull(error)) throw error;
         const reason = error instanceof Error ? safeDiagnostic(error.message).slice(0, 1500) : "the hosted Manager did not answer status";
         if (!isRateLimited(error)) {
           l.view = { ...l.view, state: "starting", reason, next: `read \`cotal daemon status --space ${space}\`; correct its connection or restart the daemon`, observedAt: new Date().toISOString() };
@@ -675,13 +998,27 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (l.timer) { clearTimeout(l.timer); l.timer = undefined; }
     if (l.healthTask) await l.healthTask;
     l.stopping = false;
-    const current = l;
-    current.starting = launch(current).catch((error) => refuse(current, (error as Error).message, `correct the cause and run \`cotal daemon setup --space ${space}\``)).finally(() => { current.starting = undefined; });
-    return current.starting;
+    l.starting = tryLaunch(l);
+    return l.starting;
   };
   return {
-    start, status, refresh,
-    ...hostedAgentActions(home, live),
+    start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
+    serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
+    async refreshConnectors(): Promise<void> {
+      if (closed || generationPending) return;
+      const changed = await Promise.all([...live.values()].map(l => {
+        const child = l.child, instance = l.view.instanceId;
+        if (!child || l.stopping || l.starting || l.view.state !== "answering") return false;
+        return l.refreshingConnectors ??= readHostedConnectors(child).then(connectors => {
+          if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || closed || generationPending) return false;
+          const old = l.view.connectors?.map(({ agent, state, reason }) => ({ agent, state, ...(reason === undefined ? {} : { reason }) }));
+          if (JSON.stringify(old) === JSON.stringify(connectors)) return false;
+          l.view = { ...l.view, connectors };
+          return true;
+        }, () => false).finally(() => { l.refreshingConnectors = undefined; });
+      }));
+      if (changed.some(Boolean)) notify();
+    },
     async agents(cachedOnly = false): Promise<HostedAgents[]> {
       const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
         if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
@@ -798,11 +1135,29 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     },
     abortGenerationRestart,
     all: () => [...new Set([...spaces(true), ...live.keys()])].map(status),
-    async disconnect(space: string, options?: { account?: boolean }) {
+    preflightDisconnect: (space: string, options?: { local?: boolean }) => preflightHostedDisconnect({ home, space, local: options?.local, live, recordError, status, command }),
+    /** Remove this computer's own stale Manager registration that disconnect refuses ("cleanup
+     *  identity differs"), then rebind the record to the current instance. A space with a hosting
+     *  intent starts its Manager again; a disconnected space finishes its disconnect. */
+    async repairCleanup(space: string): Promise<HostedManager & { readonly repair: StaleCleanupOutcome }> {
+      const outcome = await repairStaleCleanup(await staleCleanupDeps(home, space, {
+        rebind: (cleanup, current) => {
+          rebindRemovedManagerCleanup(home, cleanup, current);
+          rmSync(refusalFile(space), { force: true });
+          live.delete(space);
+        },
+        start: async () => { await start(space); },
+        finishDisconnect: async () => { await this.disconnect(space); },
+      }));
+      notify();
+      return { ...status(space), repair: outcome };
+    },
+    async disconnect(space: string, options?: { account?: boolean; local?: boolean }): Promise<{ skippedRemoteInstanceId?: string } | undefined> {
       // A crash during child shutdown must not restore a withdrawn hosting intent.
       const intent = daemonManagerIntentFile(space, home);
+      const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
-      rmSync(intent, { force: true });
+      remove(intent);
       const l = live.get(space);
       if (l) {
         l.stopping = true;
@@ -813,89 +1168,61 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         await l.starting;
       }
       const held = l ?? { view: status(space), stopping: true, failures: 0 };
-      let instanceId = held.view.instanceId ?? readManagerCleanup(home, space)?.instanceId;
-      const remedy = () => instanceId
-        ? `inspect the registration, then run \`cotal endpoint deregister manager ${instanceId} --space ${space} --yes\``
-        : `inspect the recorded Manager identity for ${space}, then remove its registration with \`cotal endpoint deregister manager <instance-id> --space ${space} --yes\``;
+      let instanceId = held.view.instanceId ?? (!options?.local ? readManagerCleanup(home, space)?.instanceId : undefined);
+      if (options?.local && !instanceId) {
+        try { instanceId = readManagerCleanup(home, space)?.instanceId; } catch {}
+      }
+      let knownIdpUrl: string | undefined;
+      let authMissing = false;
+      const remedy = () => authMissing && knownIdpUrl
+        ? `run \`${loginRecoveryCommand(knownIdpUrl)}\`, then retry \`cotal daemon service-disconnect --space ${space}\``
+        : cleanupRemedy(space, instanceId, knownIdpUrl);
       const incomplete = (reason: string): never => {
         live.set(space, held);
         refuse(held, reason, remedy());
         if (held.view.registrationCleanup === "pending") {
           held.view = { ...held.view, state: "stopped", pid: undefined };
-          rmSync(refusalFile(space), { force: true });
+          remove(refusalFile(space));
         }
         throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", reason, command(remedy()));
       };
-      if (held.view.registrationCleanup === "unknown") incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
+      if (!options?.local && held.view.registrationCleanup === "unknown") incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
       try {
-        const { remoteManagerClient } = await import("@cotal-ai/manager");
         instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
       }
       catch { incomplete("the recorded Manager identity could not be read; its registration may be left behind"); }
-      if (!l && !hadIntent && !instanceId && !existsSync(refusalFile(space))) return;
+      if (!l && !hadIntent && !instanceId && !existsSync(refusalFile(space)) && !existsSync(managerCleanupFile(home, space))) return undefined;
       live.set(space, held);
-      if (instanceId) {
-        held.view = { ...held.view, instanceId };
-        let cleanup = readManagerCleanup(home, space);
-        if (!cleanup) {
-          const entry = findMesh(space);
-          if (!entry || entry.mode !== "user" || !entry.userAuth) return incomplete("Manager registration is left behind; its original cleanup authority is unavailable");
-          const storeIdentity = workspaceSecretStore(entry.root).identity;
-          if (storeIdentity.kind !== "fs") return incomplete("Manager cleanup requires its original filesystem store identity");
-          cleanup = { version: 1, space, root: entry.root, provider: entry.userAuth.provider, storeIdentity, instanceId, phase: "pending" };
-        }
-        if (!cleanup) return incomplete("Manager cleanup coordinates are unavailable");
-        if (cleanup.instanceId !== instanceId) return incomplete("Manager cleanup identity differs from its recorded instance");
-        if (cleanup.phase === "unknown") return incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
-        cleanup = { ...cleanup, phase: "pending" };
-        writeManagerCleanup(home, cleanup);
-        held.view = { ...held.view, state: "stopped", registrationCleanup: "pending" };
-        try { validateManagerCleanupAuthority(cleanup); }
-        catch { return incomplete("Manager registration cleanup is pending; its original authority is unavailable or changed"); }
-        const provider = registry.has("auth-provider", cleanup.provider) ? registry.resolve<AuthProvider>("auth-provider", cleanup.provider) : undefined;
-        if (!provider?.deregisterEndpoint) return incomplete("Manager registration cleanup is pending; guarded removal is unsupported for its recorded provider");
-        const deregister = provider.deregisterEndpoint.bind(provider);
-        const request = { v: 1, kind: "endpoint-deregister", space, endpoint: "manager", instanceId } as const;
-        // A process death or lost response after this write is an unknown outcome on restart.
-        writeManagerCleanup(home, { ...cleanup, phase: "unknown" });
-        held.view = { ...held.view, registrationCleanup: "unknown" };
-        refuse(held, "Manager registration removal is unconfirmed", remedy());
-        let result;
-        try {
-          result = parseRemoteEndpointDeregisterResult(await withIdpSessionDir(home, () => deregister({
-            store: workspaceSecretStore(cleanup.root), dir: userAuthStateDir(cleanup.root, space, { readOnly: true }), request,
-          })), request);
-        } catch (error) {
-          if (isCommandFailure(error) && error.outcome === "refused") {
-            writeManagerCleanup(home, { ...cleanup, phase: "pending" });
-            held.view = { ...held.view, registrationCleanup: "pending" };
-          }
-          return incomplete(`Manager registration is left behind; guarded removal did not confirm its deletion: ${safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 400)}`);
-        }
-        if (result.state === "unknown") return incomplete(`Manager registration removal is unconfirmed: ${result.condition}; no automatic request will be repeated`);
-        if (result.state !== "removed" && result.condition !== "not-registered") {
-          writeManagerCleanup(home, { ...cleanup, phase: "pending" });
-          held.view = { ...held.view, registrationCleanup: "pending" };
-          incomplete(`Manager registration is left behind; guarded removal refused: ${result.condition}`);
-        }
-        rmSync(managerCleanupFile(home, space), { force: true });
+      let skippedRemoteInstanceId: string | undefined;
+      if (options?.local) {
+        remove(cleanupFile);
         held.view = { ...held.view, registrationCleanup: undefined };
+        skippedRemoteInstanceId = instanceId;
+      } else if (instanceId) {
+        await deregisterHostedManagerInstance({
+          home, space, instanceId, held, incomplete, refuse, remedy,
+          markAuthMissing: (idpUrl) => { authMissing = true; knownIdpUrl = idpUrl; },
+          saveCleanup,
+          removeCleanup: () => remove(cleanupFile),
+        });
       }
       held.view = { ...held.view, state: "stopped", pid: undefined, reason: undefined, lastRefusal: undefined, next: options?.account ? "enable this space for this computer in the dashboard to host its Manager again" : `run \`cotal daemon setup --space ${space}\` to host its Manager again` };
-      held.agents = undefined;
-      rmSync(refusalFile(space), { force: true });
+      held.agents = undefined; held.startupFailure = undefined;
+      remove(refusalFile(space));
       notify();
+      return skippedRemoteInstanceId ? { skippedRemoteInstanceId } : undefined;
     },
     async resume() {
-      const recordRefusal = (space: string, error: unknown) => {
+      const recordRefusal = (space: string, error: unknown, code = managerStartupCode(error)) => {
+        if (isDiskFull(error)) return writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
         const reason = safeDiagnostic(`could not resume hosted Manager: ${error instanceof Error ? error.message : String(error)}`).slice(0, 1500);
         // Keep the original records intact for diagnosis, and trust only the directory's identity.
-        live.set(space, { view: { space, state: "refused", restarts: 0, reason, lastRefusal: reason, next: `inspect the hosted Manager records in ${join(home, "daemon", spaceSegment(space))}, then run \`cotal daemon setup --space ${space}\`` }, stopping: false, failures: 0 });
+        live.set(space, { view: { space, state: "refused", restarts: 0, reason, lastRefusal: reason, next: `inspect the hosted Manager records in ${join(home, "daemon", spaceSegment(space))}, then run \`cotal daemon setup --space ${space}\`` }, stopping: false, failures: 0, startupFailure: code });
       };
       const intended = spaces();
       await Promise.all(intended.map(async (space) => {
         const invalid = recordError(space);
-        if (invalid) { recordRefusal(space, new Error(invalid)); return; }
+        if (invalid) { recordRefusal(space, new Error(invalid), "local-state-error"); return; }
         try { await start(space); } catch (error) { recordRefusal(space, error); }
       }));
       for (const space of spaces(true).filter(space => !intended.includes(space))) {
@@ -923,7 +1250,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (l.healthTimer) clearTimeout(l.healthTimer);
         await stopChild(l);
         await l.healthTask;
-        await l.starting;
+        await l.starting?.catch(() => {});
         await l.refreshing;
       }));
     },

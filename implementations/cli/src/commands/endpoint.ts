@@ -9,6 +9,7 @@ import { endpointCapabilityGate, isEndpointCapabilityMode, validateEndpointCapab
 import { describeCmd, invokeCmd, invokeFlags, validateEndpointArguments } from "./describe.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { targetWords } from "../lib/confirmation-required.js";
+import { recordTelemetryError } from "../telemetry.js";
 import { commitEndpointReference, importEndpointReference, listEndpointReferences, readEndpointReference, referenceName, validateEndpointReference, type EndpointReference, type ReferenceSnapshot } from "../lib/endpoint-references.js";
 
 export const endpointFlags = [...invokeFlags.map((flag) => flag.name === "space"
@@ -126,6 +127,7 @@ export async function endpoint(args: ParsedArgs): Promise<void> {
     if (args.values.live) {
       try { live = await readEndpointInventory({ ...args.values, space } as { space?: string; server?: string; creds?: string }); }
       catch (error) {
+        recordTelemetryError("the live endpoint inventory could not be read");
         const failure = isCommandFailure(error) ? error : isConnectRefusal(error) ? error.failure()
           : isWorkspaceTargetError(error) ? { code: targetErrorCode(error.code), ...workspaceErrorParts({ kind: "target", error }) }
           : undefined;

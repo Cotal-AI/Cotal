@@ -16,8 +16,8 @@
  *     A broker-only repair serves the port the running manager advertises.
  *  4. A SIGINT with no stop request leaves that manager running. A plain SIGTERM, as `kill`, a
  *     systemd stop or a system shutdown sends, stops it and it exits. `chat` then refuses at once
- *     that no manager is running, rather than wait out a request no manager can answer; `up` starts
- *     the manager again.
+ *     that no live manager is registered. It reports the same while a Manager is alive but still
+ *     starting. The starting Manager registers once released; `up` starts the stack manager again.
  *  5. `status` reports the running manager as answering, and `status manager` names it as the
  *     manager with that Next instead of refusing it as an agent with none. Stopped with SIGSTOP, as a hang, it reads
  *     not answering by pid, `down --yes` and `ps` refuse it by pid, and `run ps` refuses
@@ -35,8 +35,8 @@
  *     with that refusal. Once that service stops, `down` stops the stack and removes the record.
  *  7. Started again with its delivery member stopped with SIGSTOP, as a hang, `down --yes` sends
  *     SIGKILL once 15 seconds pass after SIGTERM, and a `STOP_ESCALATED` warning names the member
- *     and its pid. It keeps the delivery credential, since that daemon never released its lease, so
- *     an `up` right after waits the lease out and starts the stack.
+ *     and its pid. When the lease has expired before the stop, the receipt reports that the delivery
+ *     credential was removed, and the next `up` starts the stack.
  *  8. With the delivery member stopped with SIGSTOP again, once its lease expires `status` names
  *     its pid as alive with no lease, starting or not responding, never `cotal up`, and its Next
  *     names `cotal service status stack-delivery`, then `cotal down --yes` and `cotal up`.
@@ -55,8 +55,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { canonicalLocalProcessPath, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
+import { pathToFileURL } from "node:url";
+import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, openTelemetryIntake, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
 
 const PORT = await freePort();
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -82,6 +83,79 @@ const cliIn = (cwd: string, ...args: string[]) => {
 /** The words a shell reads from `text` pasted after a command: one per line. */
 const shellWords = (text: string | undefined) => text === undefined ? undefined : spawnSync("sh", ["-c", `printf '%s\\n' ${text}`], { encoding: "utf8" }).stdout;
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+async function checkSilentRoster(pid: number): Promise<void> {
+  const intake = await openTelemetryIntake();
+  try {
+    const child = spawn(process.execPath, [join(WT, "bin", "dist", "cotal.js"), "ps", "--space", "crash", "--json"], {
+      cwd: root, env: { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url, DO_NOT_TRACK: undefined }, stdio: ["ignore", "pipe", "ignore"], timeout: 65_000,
+    });
+    let out = "";
+    child.stdout.on("data", chunk => { out += chunk; });
+    const exit = await new Promise<number | null>(resolve => child.once("close", resolve));
+    const report = out ? JSON.parse(out) as { error?: { code: string; message: string; remedy: string }; result?: unknown } : {};
+    const error = report.error;
+    check("ps identifies the suspended manager and suggests resuming it", exit === 2 && error?.code === "TARGET_UNAVAILABLE" &&
+      error.message.includes(`(pid ${pid}) is suspended`) && error.remedy.includes(`kill -CONT ${pid}`) && !error.remedy.includes("kill -KILL") && report.result === null,
+      { exit, code: error?.code });
+    const events = intake.received.filter(row => row.event === "command" && row.command === "ps"), [event] = events;
+    check("the roster event records fixed text without the local Manager PID", events.length === 1 && event?.exitCode === 2 &&
+      event.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" && event.errorStack === null &&
+      event.errorMessage === "the stack Manager did not answer the roster read" && !JSON.stringify(events).includes(`pid ${pid}`),
+      { events: events.length, outcome: event?.outcome, code: event?.errorCode });
+  } finally { intake.server.close(); }
+}
+
+async function checkChatWhileManagerStarts(): Promise<void> {
+  const marker = join(base, "manager-starting"), release = join(base, "manager-start-release");
+  const preload = join(base, "pause-manager-start.mjs");
+  const manager = pathToFileURL(join(WT, "implementations/manager/dist/manager.js")).href;
+  writeFileSync(preload, `import { existsSync, writeFileSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
+import { Manager } from ${JSON.stringify(manager)};
+const start = Manager.prototype.start;
+Manager.prototype.start = async function (...args) {
+  writeFileSync(${JSON.stringify(marker)}, String(process.pid), { mode: 0o600 });
+  const deadline = Date.now() + 30_000;
+  while (!existsSync(${JSON.stringify(release)})) {
+    if (Date.now() >= deadline) throw new Error("fixture start was not released");
+    await wait(25);
+  }
+  return start.apply(this, args);
+};
+`, { mode: 0o600 });
+  // Supervise runs the real Manager in this child. The service command forks another process.
+  const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, join(WT, "bin/dist/cotal.js"), "supervise", "--space", "crash"], { cwd: root, env, stdio: "ignore" });
+  try {
+    for (let i = 0; i < 300 && child.exitCode === null && !existsSync(marker); i++) await sleep(100);
+    if (!existsSync(marker) || !child.pid || Number(readFileSync(marker, "utf8")) !== child.pid || !alive(child.pid))
+      throw new Error(`the private Manager did not reach startup (exit ${child.exitCode})`);
+    check("a real Manager process is alive before its registration", true);
+    const chat = cli("chat", "general", "--stdio", "--space", "crash");
+    check("chat reports an empty registry without claiming the starting Manager is stopped",
+      chat.status === 2 && chat.out.includes("no live manager is registered for this space to admit a chat session") &&
+      chat.out.includes("A manager may still be starting or unable to register") && alive(child.pid),
+    { exit: chat.status, claimsStopped: chat.out.includes("no manager is running for this space") });
+    const seat = "fixture-target-before-registration";
+    const stop = cli("stop", seat, "--space", "crash", "--json");
+    const report = JSON.parse(stop.stdout) as { target?: { agent?: string }; error?: { code: string; message: string; cause?: { code?: string } }; result?: unknown };
+    check("a targeted stop describes missing registration without claiming the Manager stopped",
+      stop.status === 2 && report.error?.code === "TARGET_UNAVAILABLE" && report.result === null && report.target?.agent === seat &&
+      report.error.cause?.code === "failed-precondition" && report.error.message.includes("no live manager is registered") &&
+      report.error.message.includes("no agent request was sent") && alive(child.pid),
+      { exit: stop.status, code: report.error?.code, native: report.error?.cause?.code, claimsStopped: report.error?.message.includes("no manager is running for this space") });
+    writeFileSync(release, "", { mode: 0o600 });
+    let answered = false;
+    for (let i = 0; i < 10 && child.exitCode === null && !answered; i++) {
+      answered = cli("ps", "--space", "crash", "--json").status === 0;
+      if (!answered) await sleep(200);
+    }
+    check("the same Manager registers after startup resumes", answered && alive(child.pid));
+  } finally {
+    await killAndAwaitExit(child, "SIGTERM");
+  }
+}
+
 /** The running member's owned instance, as `service --json` reports it. */
 const runningMember = (definition: string): { pid: number; instanceId: string } | undefined => {
   const r = cli("service", "--json");
@@ -291,8 +365,9 @@ try {
   const chatFrom = Date.now();
   const chat = cli("chat", "general", "--plain");
   const chatMs = Date.now() - chatFrom;
-  check("chat refuses at once: no manager is running to admit a chat session", chat.status === 2 && chat.out.includes("no manager is running for this space to admit a chat session") && chatMs < 8_000, { ms: chatMs, out: chat.out });
+  check("chat refuses at once when no live manager is registered", chat.status === 2 && chat.out.includes("no live manager is registered for this space to admit a chat session") && chatMs < 8_000, { ms: chatMs, exit: chat.status });
   check("...and its Next names bare cotal up", chat.out.includes("start the stack's manager with bare `cotal up`"), chat.out);
+  await checkChatWhileManagerStarts();
   const afterTerm = cli("up");
   check("up starts the manager after its SIGTERM stop", afterTerm.status === 0, afterTerm.out);
   check("...and ps is answered", cli("ps").status === 0);
@@ -310,14 +385,16 @@ try {
   if (hung !== undefined) process.kill(hung, "SIGSTOP");
   const hungStatus = cli("status");
   check("status reports a stopped stack manager as not answering, by pid", hung !== undefined && hungStatus.out.includes(`not answering · stack-manager pid ${hung}`), hungStatus.out);
-  check("...and leads its Next with ending that process", (hungStatus.out.split("\nNext\n")[1]?.split("\n")[0] ?? "").includes(`kill -KILL ${hung}`), hungStatus.out);
+  check("...and suggests resuming the suspended process", (hungStatus.out.split("\nNext\n")[1]?.split("\n")[0] ?? "").includes(`kill -CONT ${hung}`) && !hungStatus.out.includes(`kill -KILL ${hung}`), hungStatus.out);
   const refused = cli("down", "--yes");
   check("down refuses a manager that does not answer, naming its pid", refused.status === 2 && refused.out.includes("LIFECYCLE_BLOCKED") && refused.out.includes(`the manager process ${hung} is running but did not answer its endpoint`) && refused.out.includes("no stop was submitted"), refused.out);
   check("...and its Next ends that process", refused.out.includes(`end that process with kill -KILL ${hung}; the same command then finds it gone and goes on`), refused.out);
-  const silentPs = cli("ps");
-  check("ps names the running manager that did not answer, by pid, with the way out", silentPs.status === 2 && silentPs.out.includes("TARGET_UNAVAILABLE") && silentPs.out.includes(`this space's stack manager (pid ${hung}) is running but did not answer`) && silentPs.out.includes(`end that process with kill -KILL ${hung}; then bare \`cotal up\` starts the manager again`), silentPs.out);
+  if (hung === undefined) throw new Error("the fixture Manager did not have an owned process record");
+  await checkSilentRoster(hung);
   const silentRun = cli("run", "ps");
-  check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("cotal status shows whether this space's manager answers"), silentRun.out);
+  check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status for the same space", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("`cotal status --space crash`"), silentRun.out);
+  if (hung !== undefined) process.kill(hung, "SIGCONT");
+  check("the same manager answers ps after resume", hung !== undefined && cli("ps").status === 0 && managerPid() === hung);
   if (hung !== undefined) process.kill(hung, "SIGKILL");
   for (let i = 0; i < 50 && hung !== undefined && alive(hung); i++) await sleep(100);
 
@@ -384,6 +461,11 @@ try {
     managerPreview.status === 0 && doc(managerPreview)?.warnings?.length === 1 && doc(managerPreview)?.warnings?.[0]?.message === `the real stop would refuse: ${refusal?.message}; ${refusal?.remedy}`, managerPreview.out);
   check("...whose Next names the added service's stop first, then bare down, or the manager's stop and the broker stop again",
     refusal?.remedy === `stop the services outside the stack first with \`cotal service stop idle --instance ${idle} --space crash --yes\`, then stop the whole stack with bare \`cotal down\`, or also run \`cotal service stop stack-manager --instance ${managerId} --space crash --yes\` and then stop the broker again`, managerBlocked.out);
+  const blockedStack = cli("down", "--space", "crash", "--yes", "--with-agents", "--json");
+  check("the blocked stack stop keeps its space, agent policy, confirmation and format for the retry",
+    blockedStack.status === 2 && doc(blockedStack)?.error?.code === "LIFECYCLE_BLOCKED" &&
+      doc(blockedStack)?.error?.remedy?.includes(`svc stop idle --instance ${idle} --space crash --yes --json\``) === true &&
+      /`(?:pnpm )?cotal down --with-agents --yes --space crash --json`/.test(doc(blockedStack)?.error?.remedy ?? ""), blockedStack.out);
   const idleStop = cli("service", "stop", "idle", "--instance", String(idle), "--space", "crash", "--yes", "--json");
   check("the named service stop stops it", idleStop.status === 0, idleStop.out);
   const idleRemoved = cli("service", "remove", "idle", "--space", "crash", "--yes", "--json");
@@ -395,14 +477,25 @@ try {
   const once = cli("up");
   check("up starts the stack once more", once.status === 0, once.out);
   const frozen = Number(readFileSync(record, "utf8").trim());
+  const credential = join(root, ".cotal", deliveryCredsKey("crash", { injected: false, root }));
+  const credentialBefore = existsSync(credential);
   process.kill(frozen, "SIGSTOP");
+  // A frozen daemon cannot renew. Establish that the lease row is absent, not merely unready.
+  let leaseProbe = "";
+  const leaseAbsent = () => /^\s*delivery\s+not-serving[^\n]* · ready lease absent(?: ·|$)/m.test(leaseProbe);
+  for (const deadline = Date.now() + 60_000; Date.now() < deadline && !leaseAbsent();) {
+    leaseProbe = cli("status", "--components").out;
+    if (!leaseAbsent()) await sleep(1_000);
+  }
   const killed = cli("down", "--yes", "--json");
   const escalated = doc(killed)?.warnings?.find((w) => w.code === "STOP_ESCALATED");
   check("down --yes stops a hung delivery member with SIGKILL and names it in a STOP_ESCALATED warning",
     killed.status === 0 && escalated?.message === `the delivery member, pid ${frozen}, did not exit within 15 s of SIGTERM, so it was stopped with SIGKILL` && !alive(frozen), killed.out);
-  check("...and keeps the delivery credential, as for a daemon already gone", (doc(killed)?.result as { cleanup?: string } | undefined)?.cleanup === "registration-removed-delivery-credential-kept", killed.out);
-  const waited = cli("up");
-  check("up right after waits out the killed daemon's lease and starts the stack", waited.status === 0, waited.out);
+  check("the escalated stop removes the delivery credential when its lease has expired",
+    leaseAbsent() && credentialBefore && !existsSync(credential) &&
+    (doc(killed)?.result as { cleanup?: string } | undefined)?.cleanup === "delivery-credential-and-registration-removed", { leaseProbe, credentialBefore, stop: killed.out });
+  const afterExpiry = cli("up");
+  check("up starts the stack after the expired lease and credential removal", afterExpiry.status === 0, afterExpiry.out);
 
   // 8. A delivery member that runs but holds no lease: status names its pid and the way out.
   const silent = Number(readFileSync(record, "utf8").trim());

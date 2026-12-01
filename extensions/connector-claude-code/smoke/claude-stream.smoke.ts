@@ -13,13 +13,13 @@
  *
  * Run: pnpm smoke:claude-stream
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGUI_EVENT_TYPE, JsonlFileSource, StreamedParts, type AguiEvent, type Merged } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createClaudeMapper, type ClaudeEntry } from "../src/agui-map.js";
-import { ClaudeStreamOrder, claudeStreamKey, primeStreamOrder } from "../src/claude-stream.js";
+import { ClaudeStreamOrder, ClaudeStreamPrimer, claudeStreamKey } from "../src/claude-stream.js";
 // @ts-expect-error the mod is plain JavaScript with no declarations
 import { register, streamTo } from "../hooks/stream.js";
 
@@ -136,11 +136,63 @@ console.log("\nthe mapper");
     const path = join(dir, "t.jsonl");
     writeFileSync(path, [prompt(P, "u1"), text("a1", "one"), toolUse("a2"), toolResult(P, "u2")].map((e) => JSON.stringify(e)).join("\n") + "\n");
     const cursor = await new JsonlFileSource<ClaudeEntry>(path).end();
-    const map = mapper(await primeStreamOrder(path, cursor), "run-from-log");
+    const map = mapper(await new ClaudeStreamPrimer(path).at(cursor), "run-from-log");
     map(line(k2, "Two "));
     const saved = map({ harness: text("a3", "Two done") });
     check("a mapper primed from the transcript up to its cursor numbers the next block second",
       same(texts(saved), [`CONTENT:${k2}:done`, `END:${k2}`]), texts(saved));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Linux exposes the real bytes read by this process, including the transcript's cached pages. */
+const readBytes = () => Number(/^rchar:\s*(\d+)/m.exec(readFileSync("/proc/self/io", "utf8"))?.[1]);
+
+{
+  const dir = mkdtempSync(join(tmpdir(), "cotal-claude-stream-retry-"));
+  try {
+    const path = join(dir, "t.jsonl");
+    const record = (entry: ClaudeEntry) => JSON.stringify(entry) + "\n";
+    const filler = JSON.stringify({ type: "system", content: "x".repeat(16 * 1024) }) + "\n";
+    const first = record(prompt(P, "u1")) + record(text("a1", "one"));
+    writeFileSync(path, filler.repeat(512) + first);
+    const source = new JsonlFileSource<ClaudeEntry>(path);
+    const primer = new ClaudeStreamPrimer(path);
+    const initial = await source.end();
+    const live = await primer.at(initial);
+    live.next(text("not-committed", "not committed"), "not committed");
+
+    const fragment = record(text("a2", "two")).slice(0, -1);
+    const appended = record(toolResult(P, "u2")) + fragment;
+    const before = process.platform === "linux" ? readBytes() : 0;
+    appendFileSync(path, appended);
+    const partial = await source.end();
+    const withPartial = await primer.at(partial);
+    check("a retry ignores speculative mapper state and the unfinished final line",
+      withPartial.next(text("next", "next"), "next") === k2);
+    appendFileSync(path, "\n");
+    const complete = await source.end();
+    const afterAppend = await primer.at(complete);
+    const retry = await primer.at(complete);
+    check("a finished line advances numbering once across recovery and a repeated retry",
+      [afterAppend, retry].every((order) => order.next(text("next", "next"), "next") === claudeStreamKey(P, 3)));
+    if (process.platform === "linux") {
+      const bytes = readBytes() - before;
+      check("recovery reads the appended records and bounded cursor checks, not the 8 MiB prefix",
+        bytes > 0 && bytes < 256 * 1024 + 4 * Buffer.byteLength(appended), { bytes, appended: Buffer.byteLength(appended) + 1 });
+    }
+
+    writeFileSync(path, first);
+    const truncated = await primer.at(await source.end());
+    check("a shrunken transcript rebuilds numbering at its new cursor",
+      truncated.next(text("next", "next"), "next") === k2);
+    const replacement = join(dir, "replacement.jsonl");
+    writeFileSync(replacement, record(prompt(Q, "u3")) + filler + record(text("a3", "first in replacement")));
+    renameSync(replacement, path);
+    const replaced = await primer.at(await source.end());
+    check("a longer replacement does not reuse the old file's checkpoint",
+      replaced.next(text("next", "next"), "next") === claudeStreamKey(Q, 2));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -11,6 +11,7 @@ import {
   BASELINE_LIFECYCLE_ENDPOINT,
   assertLifecycleToken,
   EpEnvelopeError,
+  EP_UNANSWERED,
   unansweredRequest,
   type EpAttributedReply,
   type RegistryEndpointsInput,
@@ -29,8 +30,9 @@ import {
   type CotalMessage,
   type InlinePersona,
   type PersonaEndpoint,
+  type SentRun,
 } from "@cotal-ai/core";
-import { eventPlaneArmed, type AgentConfig } from "./config.js";
+import { eventPlaneArmed, isAuthed, type AgentConfig } from "./config.js";
 import { checkEventStartup, EventStateConflictError } from "./event-startup.js";
 import { claimOnceHandoff } from "./once.js";
 import { AgentManagerCalls, invokeUserManager } from "./manager-call.js";
@@ -255,9 +257,7 @@ export class MeshAgent extends EventEmitter {
       this._transportConnected = e.connected;
       this.inboxState.onTransport(e.connected);
       this.emit("transport", e);
-      // A notice lost while the transport was down can only matter to a turn this seat holds: the
-      // manager repeats the notice for a turn the seat has not pulled yet. So only a holder pulls.
-      if (e.connected && this.turnNoticeArmed && this.activeTurns.size > 0) this.requestTurnPull();
+      if (e.connected) this.turns.onReconnect();
     });
     // The endpoint's (re)binds are the single source of truth for connectedness: this fires on
     // initial start, manual reconnect, AND the background self-heal — so a recovery the endpoint
@@ -272,8 +272,7 @@ export class MeshAgent extends EventEmitter {
         this.endpointNoticeLog.clear();
       }
       this.emit("connection", e);
-      // A rebuilt connection re-bound the notice subscription first; a holder pulls for the gap.
-      if (e.connected && this.turnNoticeArmed && this.activeTurns.size > 0) this.requestTurnPull();
+      if (e.connected) this.turns.onReconnect();
     });
   }
 
@@ -545,6 +544,7 @@ export class MeshAgent extends EventEmitter {
         onNamed: () => this.naming?.end(),
         showModel: ({ model, variant }) => this.presence.switchModel(model, variant),
         policed: this.config.modelPolicy,
+        authed: isAuthed(this.config),
         dispatcher: this.options.commands,
         onQueued: () => this.emit("command"),
         first: takeFirstCommand(),
@@ -574,6 +574,18 @@ export class MeshAgent extends EventEmitter {
   /** Hand the oldest waiting command to the connector's dispatcher. Call it only while no turn runs. */
   dispatchNextCommand(): Promise<CommandDispatch> {
     return this.agentEndpoint?.commands.dispatchNext() ?? Promise.resolve("empty");
+  }
+
+  /** Tell the read-back store which run an owner's turn or command shows in (SPEC 13.22), once the
+   *  connector tied the id it dispatched to the run its mapper displays. Dropped for an id the store
+   *  has evicted, and on a mesh where the agent keeps no read-back copy. */
+  reportSentRun(id: string, run: SentRun): void {
+    this.agentEndpoint?.sent.run(id, run);
+  }
+
+  /** Tell the read-back store what a command answered (SPEC 13.22). Dropped as {@link reportSentRun}. */
+  reportSentOutput(id: string, output: string): void {
+    this.agentEndpoint?.sent.output(id, output);
   }
 
   private stopFlight?: Promise<void>;
@@ -686,6 +698,11 @@ export class MeshAgent extends EventEmitter {
    *  showing: hand the choice to {@link takeChosen}. */
   inboxPreview(scope: InboxScope = "all"): InboxItem[] {
     return this.inboxState.inboxPreview(scope);
+  }
+
+  /** Read the buffered items and a held role request count without taking, pruning or recalling. */
+  overviewInbox(): { items: InboxItem[]; heldRoles: number } {
+    return this.inboxState.overviewInbox();
   }
 
   /** Choose what to show from {@link inboxPreview}, ask the delivery daemon to record the take of
@@ -978,11 +995,7 @@ export class MeshAgent extends EventEmitter {
   async roleHolders(role: string): Promise<{ id: string; name: string }[] | undefined> {
     const { roster, failure } = await this.readRoster();
     if (failure) return undefined;
-    return roster.filter((p) => p.card.role === role && p.status !== "offline").map((p) => ({ id: p.card.id, name: p.card.name }));
-  }
-
-  private managerCallBearer(argv: string[], signal?: AbortSignal): Promise<string> {
-    return this.managerCalls.managerCallBearer(argv, signal);
+    return roster.filter((p) => p.card.role === role && p.status !== "offline" && p.status !== "asleep").map((p) => ({ id: p.card.id, name: p.card.name }));
   }
 
   /** Run the spawner's bearer command with this session's environment on every credential path. */
@@ -992,7 +1005,8 @@ export class MeshAgent extends EventEmitter {
 
   /** Named seat reads use presence to select a manager, never the class queue. Presence confers
    *  no authority: an instance route or manager-call exchange the caller cannot obtain remains
-   *  permission-denied. Other user-auth invocations keep their existing credential path. */
+   *  permission-denied. On a user-auth mesh a pending pause also selects the manager that relayed
+   *  it to this seat. Other invocations keep their existing credential path. */
   async invokeEndpoint(
     endpoint: string,
     command: string,
@@ -1002,11 +1016,17 @@ export class MeshAgent extends EventEmitter {
     let ownerInstance = opts.instanceId;
     const seatRead = endpoint === BASELINE_LIFECYCLE_ENDPOINT &&
       command === "inspect" && typeof args?.name === "string";
+    const user = this.config.userAuth;
+    const pauseAnswer = (user?.bearerCmd !== undefined || user?.managerBearer !== undefined) &&
+      this.config.managerInstanceId !== undefined && endpoint === BASELINE_LIFECYCLE_ENDPOINT && command === "run-answer" && opts.target?.mode === "self" &&
+      opts.instanceId === undefined && opts.classInstanceId === undefined && args?.amend !== true &&
+      (args?.endpoint === undefined || args.endpoint === endpoint) && this.turns.hasPendingPause(args?.runId, args?.stepKey);
+    if (pauseAnswer) ownerInstance = this.config.managerInstanceId;
     let selected: Presence | undefined;
     let dropBearer: (() => void) | undefined;
     if (seatRead) {
       const roster = await this.ep.readPresence();
-      const live = roster.filter(p => p.status !== "offline" &&
+      const live = roster.filter(p => p.status !== "offline" && p.status !== "asleep" &&
         (!this.config.userAuth || p.card.id.startsWith(`${this.config.userAuth.owner}.`)));
       const peer = resolvePeerInRoster(live, args!.name as string);
       if (!peer) throw new EpEnvelopeError("not-found", `no agent ${JSON.stringify(args!.name)} is held in live presence`, undefined, "not-executed");
@@ -1022,17 +1042,16 @@ export class MeshAgent extends EventEmitter {
     }
     try {
       let reply: EpAttributedReply;
-      if (seatRead && this.config.userAuth) {
-        const bearerCmd = this.config.userAuth.bearerCmd;
-        if (!bearerCmd)
+      if ((seatRead || pauseAnswer) && user) {
+        const credential = this.managerCalls.managerCredential(ownerInstance);
+        if (!credential)
           throw new EpEnvelopeError("failed-precondition", `${command}: this agent's bearer comes from its host, which issues no manager-call bearer, so manager operations are unavailable`, undefined, "not-executed");
-        const bearerArgv = [...bearerCmd, "--manager-call", "--manager-instance", ownerInstance!];
-        const bearer = (signal?: AbortSignal) => this.managerCallBearer(bearerArgv, signal).catch((e: unknown) => {
-          if (e instanceof Error && e.message.startsWith("agent-bearer: exchange refused:"))
+        const bearer = (signal?: AbortSignal) => credential.bearer(signal).catch((e: unknown) => {
+          if (user.bearerCmd && e instanceof Error && e.message.startsWith("agent-bearer: exchange refused:"))
             throw new EpEnvelopeError("permission-denied", e.message, undefined, "not-executed");
           throw e;
         });
-        dropBearer = () => { this.managerCalls.dropBearer(bearerArgv); };
+        dropBearer = credential.drop;
         const { instanceId: _instanceId, classInstanceId: _classInstanceId, follow: _follow, ...invokeOpts } = opts;
         reply = await invokeUserManager({ ...this.config, managerInstanceId: ownerInstance }, bearer, command, args, invokeOpts);
       } else {
@@ -1046,8 +1065,11 @@ export class MeshAgent extends EventEmitter {
       return reply;
     } catch (error) {
       dropBearer?.();
-      if (seatRead && ownerInstance !== undefined && unansweredRequest(error))
-        throw new EpEnvelopeError("unavailable", `TARGET_UNAVAILABLE: manager instance ${ownerInstance} did not answer ${endpoint}.${command}`, (error as EpEnvelopeError).details, (error as EpEnvelopeError).outcome);
+      if ((seatRead || pauseAnswer) && ownerInstance !== undefined && error instanceof EpEnvelopeError && unansweredRequest(error)) {
+        const discoveryUnanswered = error.details?.some((d) => d.kind === EP_UNANSWERED && d.command === "describe");
+        throw new EpEnvelopeError("unavailable", `TARGET_UNAVAILABLE: manager instance ${ownerInstance} did not answer ${endpoint}.${command}`,
+          error.details, pauseAnswer && discoveryUnanswered ? "not-executed" : error.outcome);
+      }
       throw error;
     }
   }
@@ -1204,7 +1226,9 @@ export class MeshAgent extends EventEmitter {
   }
 
   private log(msg: string): void {
-    process.stderr.write(`[cotal-connector] ${msg}\n`);
+    const line = `[cotal-connector] ${msg}\n`;
+    if (this.options.writeDiagnostic) this.options.writeDiagnostic(line);
+    else process.stderr.write(line);
   }
 
   /** The manager-facing commands: spawn, despawn, run, personas, history purge. Every dependency reads through at its use. */
@@ -1344,7 +1368,6 @@ export class MeshAgent extends EventEmitter {
   activeTurnCount(): number { return this.turns.activeTurnCount(); }
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
-  private requestTurnPull(): void { return this.turns.requestTurnPull(); }
   protected async pollTurns(): Promise<void> { return this.turns.pollTurns(); }
   peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined { return this.turns.peekPendingTurns(); }
   commitSurfacedTurns(goalIds: readonly string[]): void { return this.turns.commitSurfacedTurns(goalIds); }

@@ -18,9 +18,11 @@ import {
 import { c } from "../ui.js";
 import { stopLocalProcess } from "./local-process-stop.js";
 import { listManagerSeatsForSpare, printLegacyManagerSpareUncertainty, printSparedAgents, type SpareSeatRow } from "./teardown-spare.js";
+import { reportKeptStopSeatRecords } from "./held-seat-records.js";
 import { seedBeforeLaunch } from "../seed/launch.js";
 import { lastLoggedLine, type LogStart } from "./private-log.js";
 import { withManagerName } from "./up-manager-name.js";
+import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -145,7 +147,8 @@ export function managerUp(space: string = folderSpace(), root: string = cotalRoo
  *  can rule it out; the process table can. Replacing this install interrupts a supervisor only when
  *  one of its arguments resolves to this process's own CLI entry. A node binary, a loader, and any
  *  other absolute argument are not that entry. A foreign user counts only with a proven same entry.
- *  A same-user unresolved entry refuses unless a different mount namespace proves it foreign.
+ *  On Linux, a validated native mapping can identify a renamed installation. An unresolved entry
+ *  with no installation evidence refuses.
  *  One whose argv names no space serves what its
  *  environment or folder selects: a service unit sets `COTAL_SPACE` and passes no `--space`, so that
  *  variable names the space it serves, and one it reads for another space is not a manager of this one.
@@ -179,6 +182,7 @@ export function supervisorMayServe(space: string, installedEntry?: string): bool
     const named = /(?:^|\s)--space(?:=|\s+)(\S+)/.exec(command)?.[1];
     if (named !== undefined && named !== space) return false;
     let argv: string | string[] = command;
+    const pin = process.platform === "linux" ? identityRecord(pid) : undefined;
     if (process.platform === "linux") {
       // ps flattens argv, so a path containing spaces must come from the kernel's boundaries.
       try { argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); }
@@ -188,6 +192,10 @@ export function supervisorMayServe(space: string, installedEntry?: string): bool
     if (scope === "foreign") return false;
     const selected = named ?? environmentSpace(pid);
     if (selected !== undefined && selected !== space) return false;
+    if (scope === "unknown" && pin && entry && Array.isArray(argv)) {
+      const mapped = mappedManagerInstallScope(pin, argv, entry);
+      if (mapped !== "unknown") return mapped === "local";
+    }
     if (scope === "unknown") throw new Error(`local Manager continuity cannot be established: supervise pid ${pid}, user ${uid} has no proven CLI entry for this installation; inspect this process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying; no Manager instance was guessed`);
     return true;
   });
@@ -549,6 +557,8 @@ export async function stopManager(
   { withAgents = false, pid, root = cotalRoot(), onRetired }: { withAgents?: boolean; pid?: number; root?: string; onRetired?: () => void } = {},
 ): Promise<boolean> {
   const context = { root, space };
+  const seats = withAgents && existsSync(PID_PATH(space, root))
+    ? await listManagerSeatsForSpare(context, true).catch(() => undefined) : undefined;
   let spared: SpareSeatRow[] | undefined;
   let spareSeats: ManagerSpareSeats | undefined;
   let legacyManagerSpareUnverified = false;
@@ -575,10 +585,13 @@ export async function stopManager(
     // Disarmed by the attempt that armed it, inside its reservation: a stop refused the reservation
     // never reaches this, so it cannot remove the intent of the stop that holds it.
     afterFailedSignal: withAgents ? () => disarmManagerShutdownIntent(context) : undefined,
-    afterExit: withAgents && onRetired ? () => {
+    afterExit: withAgents ? () => {
       // The manager claims the intent to select the policy and drops its pid record only after
       // shutdown succeeds. The CLI's cleanup of a forced or failed stop is not that evidence.
-      if (readPidfile(PID_PATH(space, root)) === undefined && !existsSync(localProcessPath(MANAGER_SHUTDOWN_INTENT, context))) onRetired();
+      if (readPidfile(PID_PATH(space, root)) === undefined && !existsSync(localProcessPath(MANAGER_SHUTDOWN_INTENT, context))) {
+        reportKeptStopSeatRecords(context, seats ?? []);
+        onRetired?.();
+      }
     } : undefined,
   });
   if (!found) return false;

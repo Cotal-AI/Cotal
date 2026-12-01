@@ -90,9 +90,9 @@
     },
     {
       "name": "manager-caller bearer bypasses the scoped executor",
-      "file": "extensions/connector-core/src/agent.ts",
-      "find": "        const bearer = (signal?: AbortSignal) => this.managerCallBearer(bearerArgv, signal).catch((e: unknown) => {",
-      "replace": "        const bearer = (signal?: AbortSignal) => runAgentBearer(bearerArgv, { signal }).catch((e: unknown) => {",
+      "file": "extensions/connector-core/src/manager-call.ts",
+      "find": "      return { bearer: (signal) => this.managerCallBearer(argv, signal), drop: () => { this.managerBearers.delete(JSON.stringify(argv)); } };",
+      "replace": "      return { bearer: (signal) => runAgentBearer(argv, { signal }), drop: () => { this.managerBearers.delete(JSON.stringify(argv)); } };",
       "command": "pnpm smoke:user-manager-transport",
       "expectRed": "✗ actual MeshAgent.spawn over real wire to real Manager succeeded"
     },

@@ -16,13 +16,14 @@
  *
  * Run: pnpm smoke:no-manager-preset:live
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, skipSuite, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
-import { codeSpan, readManagerSeatCap } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, codeSpan, MANAGER_PIDFILE, readManagerSeatCap } from "@cotal-ai/workspace";
 import { shellWord } from "../src/lib/endpoint-errors.js";
 
 if (process.platform !== "linux") skipSuite("the native manager child is Linux-only");
@@ -34,8 +35,8 @@ if (!existsSync(BIN)) {
 
 type Envelope = {
   outcome?: string;
-  error?: { code: string; message: string; remedy?: string };
-  target?: { services?: { definition: string; instanceId: string }[] } | null;
+  error?: { code: string; message: string; remedy?: string; cause?: { code?: string; outcome?: string; detail?: { actionSubmitted?: boolean } } };
+  target?: { services?: { definition: string; instanceId: string }[]; recordedState?: string; pid?: number | null } | null;
   result?: Record<string, unknown>;
 };
 type Instance = { definition: string; instanceId: string; pid?: number; observedProcess?: string };
@@ -46,7 +47,7 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}no-ma
 const space = `nomgr-${randomUUID().slice(0, 8)}`;
 const server = `nats://127.0.0.1:${await freePort()}`;
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
-const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const env = { ...HOST_ENV, DO_NOT_TRACK: "1", HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
 let anchor: SmokeSandboxAnchor | undefined;
 const from = (cwd: string, ...words: string[]) => {
   const options = { cwd, env, encoding: "utf8" as const, timeout: 120_000 };
@@ -86,6 +87,24 @@ try {
     }
   }
   const added = cotal("service", "add", "mgr", "--preset", "manager", "--root", root, "--runtime", "pty", "--space", space);
+  const pidFile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root, space });
+  const marker = "private-invalid-pid";
+  for (const [kind, code, message] of [["empty", "LIFECYCLE_BLOCKED", "is empty"], ["malformed", "LIFECYCLE_BLOCKED", "valid PID"],
+    ["directory", "SCHEMA_INVALID", "is a directory"], ["unreadable", "PERMISSION_DENIED", "cannot be read"]] as const) {
+    if (kind === "unreadable" && process.getuid?.() === 0) continue;
+    if (kind === "directory") mkdirSync(pidFile);
+    else writeFileSync(pidFile, kind === "empty" ? "" : marker, { flag: "wx", mode: kind === "unreadable" ? 0 : 0o600 });
+    try {
+      const refused = cotal("service", "start", "mgr", "--space", space, "--json");
+      check(`saved manager: ${kind} PID record refuses before launch`, refused.status === (code === "SCHEMA_INVALID" ? 1 : 2) &&
+        refused.env?.outcome === "refused" && refused.env.error?.code === code && refused.env.error.message.includes(message) && !!refused.env.error.remedy &&
+        !refused.stdout.includes(marker) && refused.env.target?.recordedState === "failed" && refused.env.target.pid === null, shown(refused));
+    } finally {
+      if (kind === "unreadable") chmodSync(pidFile, 0o600);
+      if (kind === "directory") rmdirSync(pidFile);
+      else rmSync(pidFile);
+    }
+  }
   writeFileSync(join(root, ".cotal", "config.json"), JSON.stringify({ spawn: { env: ["TRUST_SERVICE_TEST"] } }));
   const blockedStart = cotal("service", "start", "mgr", "--space", space, "--json");
   const trustRemedy = `cotal trust ${root}`;
@@ -124,18 +143,79 @@ try {
   check("bare up refuses LIFECYCLE_BLOCKED, exit 2, naming the service, its instance and its exact stop",
     refused.status === 2 && refused.env?.error?.code === "LIFECYCLE_BLOCKED"
       && refused.env.error.message.startsWith(`the mgr service of this space runs this root's manager (pid ${mgr?.pid}, instance ${id})`)
-      && launcher !== undefined && refused.env.error.remedy === `${stop}, then run \`${launcher} up\` again`
+      && launcher !== undefined && refused.env.error.remedy === `${stop}, then run \`${launcher} up --json\` again`
       && JSON.stringify(refused.env.target?.services) === JSON.stringify([{ definition: "mgr", instanceId: id }]), shown(refused));
   const rooted = from(home, "up", "--root", root, "--space", space, "--json");
   check("an ordinary retry from another folder names the requested stack",
     rooted.status === 2 && rooted.env?.error?.code === "LIFECYCLE_BLOCKED" && launcher !== undefined
-      && rooted.env.error.remedy === `${stop}, then run ${codeSpan(`${launcher} up --space ${space} --root ${shellWord(root)}`)} again`, shown(rooted));
-  const foreground = cotal("up", "--foreground", "--server", server);
-  check("a blocked foreground start keeps its service stop and retries the original invocation",
-    foreground.status === 2 && foreground.stderr.replace(/\s+/g, " ").includes(`${stop}, then repeat your original foreground startup command from the same folder with the same options`), shown(foreground));
+      && rooted.env.error.remedy === `${stop}, then run ${codeSpan(`${launcher} up --space ${space} --root ${shellWord(root)} --json`)} again`, shown(rooted));
+  const pinnedStart = from(home, "up", "--root", root, "--space", space, "--server", server, "--json");
+  check("the service refusal retains the original startup when it also pins the broker address",
+    pinnedStart.status === 2 && pinnedStart.env?.error?.code === "LIFECYCLE_BLOCKED" &&
+      pinnedStart.env.error.remedy === `${stop}, then repeat your original startup command from the same folder with the same options`, shown(pinnedStart));
+  const intake = await openTelemetryIntake();
+  try {
+    const measured = (words: string[]) => new Promise<{ status: unknown; stdout: string; stderr: string }>(resolve => {
+      const options = { cwd: root, env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, timeout: 120_000 };
+      assertSmokeSandboxDown(anchor, words, options);
+      execFile(process.execPath, [BIN, ...words], options, (error, stdout, stderr) => resolve({ status: error?.code ?? 0, stdout, stderr }));
+    });
+    const foreground = await measured(["up", "--foreground", "--server", server]);
+    check("a blocked foreground start keeps its service stop and retries the original invocation",
+      foreground.status === 2 && foreground.stderr.replace(/\s+/g, " ").includes(`${stop}, then repeat your original foreground startup command from the same folder with the same options`));
+    const events = intake.received.filter(body => body.event === "command");
+    check("the startup refusal reports its code without its service diagnostic", events.length === 1 && events[0]?.errorCode === "LIFECYCLE_BLOCKED" && events[0].errorMessage === null && events[0].errorStack === null && !JSON.stringify(events).includes(id));
+    const managers = cotal("ps", "--space", space, "--json").env?.result?.managers as { instanceId: string; state: string }[] | undefined;
+    const answered = managers?.find(m => m.state === "answered")?.instanceId;
+    const absent = "missing-fixture-worker", miss = await measured(["stop", absent, "--space", space, "--plain"]);
+    const sent = intake.received.filter(body => body.command === "stop");
+    check("stopping an absent agent names the answering Manager only locally", !!answered && miss.status === 2 && miss.stderr.includes(answered) && miss.stderr.includes(absent)
+      && sent.length === 1 && sent[0]?.errorCode === "TARGET_NOT_FOUND" && sent[0].errorMessage === null && sent[0].errorStack === null && ![answered, absent].some(value => JSON.stringify(sent).includes(value)));
+
+    if (answered === undefined) throw new Error("fixture manager did not answer the roster read");
+    const marker = "fixture-stop-private";
+    for (const [name, code, native] of [[absent, "TARGET_NOT_FOUND", "not-found"], [`absent"${marker}`, "TARGET_UNAVAILABLE", "unavailable"]] as const) {
+      const before = intake.received.length;
+      const pinned = await measured(["stop", name, "--space", space, "--on", answered, "--json"]);
+      const error = (JSON.parse(pinned.stdout) as Envelope).error;
+      check(`pinned stop ${code} preserves the local diagnostic and proves no stop was sent`,
+        pinned.status === 2 && error?.code === code && error.message.includes(name)
+        && error.cause?.code === native && error.cause?.detail?.actionSubmitted === false
+        && error.remedy?.includes(`ps --on ${answered}`) === true);
+      const diagnostics = intake.received.slice(before).filter(body => body.event === "command" && body.command === "stop");
+      const diagnostic = diagnostics[0];
+      const privateTextSeen = [absent, marker, answered].some(value => JSON.stringify(diagnostic ?? {}).includes(value));
+      check(`stop ${code} lookup telemetry keeps the code and omits private details`, diagnostics.length === 1
+        && diagnostic?.errorCode === code && diagnostic?.outcome === "refused"
+        && diagnostic?.errorMessage === "the stop target could not be resolved before submission"
+        && diagnostic?.errorStack === null && !privateTextSeen, { privateTextSeen });
+    }
+
+    const implicit = await measured(["stop", absent, "--on", answered, "--json"]);
+    const implicitError = (JSON.parse(implicit.stdout) as Envelope).error;
+    const other = join(home, "other-project"), otherSpace = `${space}-other`;
+    if (cotal("space", "create", otherSpace, "--root", other, "--json").status !== 0 || from(other, "use", otherSpace, "--json").status !== 0)
+      throw new Error("could not prepare and select a second project for the stop recovery check");
+    try {
+      const unscoped = from(other, "ps", "--on", answered, "--json");
+      const scoped = from(other, "ps", "--on", answered, "--json", "--space", space);
+      check("the second project needs the original space to read this Manager",
+        unscoped.status === 2 && unscoped.env?.error?.code === "TARGET_UNAVAILABLE" && scoped.status === 0,
+        { unscoped: unscoped.status, unscopedCode: unscoped.env?.error?.code, scoped: scoped.status });
+      const recovery = /`cotal ps ([^`]+)`/.exec(implicitError?.remedy ?? "")?.[1];
+      const roster = recovery === undefined ? undefined : from(other, "ps", ...recovery.split(" "));
+      check("a pinned stop lookup from an implicit space gives a roster read usable in another project",
+        implicit.status === 2 && implicitError?.code === "TARGET_NOT_FOUND" && implicitError.cause?.detail?.actionSubmitted === false
+        && recovery === `--on ${answered} --json --space ${space}` && roster?.status === 0,
+        { stopExit: implicit.status, stopCode: implicitError?.code, actionSubmitted: implicitError?.cause?.detail?.actionSubmitted,
+          retainedSpace: recovery?.includes(`--space ${space}`), rosterExit: roster?.status });
+    } finally {
+      if (cotal("use", "--clear", "--json").status !== 0) throw new Error("could not restore fixture space selection");
+    }
+  } finally { intake.server.close(); }
   const brokerOnly = cotal("up", "--no-manager", "--json");
   const retry = /then run `([^`]+)` again$/.exec(brokerOnly.env?.error?.remedy ?? "")?.[1];
-  const expectedRetry = `${launcher} up --space ${space} --no-manager`;
+  const expectedRetry = `${launcher} up --space ${space} --no-manager --json`;
   check("the broker-only refusal retains the selected space and --no-manager",
     brokerOnly.status === 2 && brokerOnly.env?.error?.code === "LIFECYCLE_BLOCKED"
       && launcher !== undefined && brokerOnly.env.error.remedy === `${stop}, then run \`${expectedRetry}\` again`, shown(brokerOnly));
@@ -143,8 +223,8 @@ try {
   const stopped = cotal("svc", "stop", "mgr", "--instance", id, "--space", space, "--yes");
   check("the named stop stops the service", stopped.status === 0 && running("mgr") === undefined, shown(stopped));
   if (launcher !== undefined && retry === expectedRetry) {
-    const retried = cotal(...retry.slice(launcher.length + 1).split(" "), "--json");
-    check("the printed retry succeeds without starting the stack's manager", retried.status === 0 && running("stack-manager") === undefined, shown(retried));
+    const retried = cotal(...retry.slice(launcher.length + 1).split(" "));
+    check("the printed retry returns JSON without starting the stack's manager", retried.status === 0 && retried.env?.result?.kind === "controller-stack-up" && running("stack-manager") === undefined, shown(retried));
   }
   const again = cotal("up", "--json");
   const stackManager = running("stack-manager")?.instanceId;

@@ -129,6 +129,10 @@ const groupBy = (root: ParentNode) => Array.from(root.querySelectorAll("[role=ra
   const odd = sections(view({ roster: [...ROSTER, entry("local.odd", "oddity", "hibernating", { host: "mbp-david" })] }));
   ok("1.7 a status outside the four is listed in a group of its own after Offline, never dropped",
     odd.map((x) => `${x.label} ${x.count}`).join() === "Waiting 1,Working 2,Idle 2,Offline 1,Hibernating 1" && names(odd[4]).join() === "oddity" && svgOf(odd[4].head) === "", odd.map((x) => x.label));
+  const sleeping = view({ roster: [...ROSTER, entry("local.sleeper", "sleeper", "asleep")] });
+  const group = sections(sleeping).find((section) => section.label === "Asleep");
+  ok("asleep has a distinct group and icon, and does not add to the offline count", group?.count === "1" && svgOf(group.head) !== ""
+    && textOf(sleeping.querySelector("main .ui-bar .ui-topic")) === "5 live, 1 asleep, 1 offline on main");
 }
 
 // 2. The rows

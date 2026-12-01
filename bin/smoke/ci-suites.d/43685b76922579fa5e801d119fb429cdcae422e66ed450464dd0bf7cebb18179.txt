@@ -1,0 +1,3 @@
+# The owner session reader: frame order, pairing and deduplication, the prompt reader rules, the sent
+# tracker, a session over a fake transport, and the package bundled alone for a browser. No broker.
+smoke:owner-session

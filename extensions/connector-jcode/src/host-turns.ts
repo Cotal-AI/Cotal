@@ -29,7 +29,7 @@ import {
 } from "./host-support.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { watchTurnEvents } from "./turn-events.js";
-import { readTokenUsage, type JcodeTokenUsage } from "./usage.js";
+import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -73,6 +73,10 @@ export interface HostTurnState {
   /** The session's last provider call, as Jcode's `token_usage` reported it, and its provider. */
   tokenUsage?: JcodeTokenUsage;
   provider?: string;
+  /** The model the session runs, from runtime_info and model_info, and the context window Jcode's
+   *  `info` reported for a model. A window is read for the model it names only. */
+  model?: string;
+  contextWindow?: JcodeContextWindow;
 }
 
 /** One prompt a host-owned turn hands to Jcode. */
@@ -171,7 +175,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     if (events) {
       await ensureEventsBound();
       await events.settled();
-      if (hostState.stopping) return;
+      // Another drive, or a model switch, may have claimed the session during those awaits.
+      if (hostState.stopping || hostState.driving || hostState.turnActive) return;
     }
     hostState.driving = true;
     if (hostState.pendingKickoff !== undefined && hostState.steering)
@@ -927,6 +932,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       connected.on(kind, (event: ApiEvent) => {
         if ("session_id" in event && event.session_id === hostState.sessionId && "provider" in event && typeof event.provider === "string") hostState.provider = event.provider;
       });
+    followContextWindow(connected, hostState, (e) => writeJcodeDiagnostic(`[cotal-jcode] the context window could not be read: ${e.message}\n`));
     watchTurnEvents(connected, hostState, deps);
   };
 

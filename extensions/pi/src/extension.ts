@@ -22,6 +22,7 @@ import { registerCotalTools } from "./tools.js";
 import { wrapped } from "./wrap.js";
 import { PiEvents } from "./events.js";
 import { askBeforeTools } from "./approvals.js";
+import { piOptionDispatcher, type AskGate } from "./options.js";
 import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHost, type PiSessionView } from "./commands.js";
 import { savedProjectTrust } from "./trust.js";
 
@@ -32,6 +33,8 @@ interface PiRuntime {
   config: AgentConfig;
   mesh: MeshAgent;
   driver: PiDriver;
+  /** Whether tool calls wait for the owner (options.ts). */
+  askGate: AskGate;
   controlServer?: ReturnType<typeof startControlServer>;
   personaCleaned: boolean;
   sessionId?: string;
@@ -140,6 +143,12 @@ function cleanPersonaFile(runtime: PiRuntime): void {
 
 function createRuntime(config: AgentConfig, control: ReturnType<typeof controlFromEnv>, piVersion: string): PiRuntime {
   let runtime: PiRuntime | undefined;
+  // The seat's one session setting, asking before tools (options.ts), held across reloads.
+  const askGate: AskGate = { asking: config.askPermissions === true };
+  const options = piOptionDispatcher({
+    gate: askGate, launchedAsking: config.askPermissions === true, fixed: config.fixedOptions, policed: config.modelPolicy,
+    deskServed: () => runtime?.mesh.prompts !== undefined,
+  });
   const commands = piCommandDispatcher({
     host: () => runtime?.commandHost,
     turns: (): PiDriver => driver,
@@ -147,12 +156,13 @@ function createRuntime(config: AgentConfig, control: ReturnType<typeof controlFr
     commands: piRunsCommands(piVersion),
     models: piSwitchesModels(piVersion),
   });
-  const mesh = new MeshAgent(config, undefined, { commands });
+  const mesh = new MeshAgent(config, undefined, { commands: { ...commands, options } });
   const driver = new PiDriver(mesh);
   runtime = {
     config,
     mesh,
     driver,
+    askGate,
     personaCleaned: false,
   };
 
@@ -240,7 +250,8 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
   // piRunsCommands and piSwitchesModels gate their use.
   runtime.commandHost = pi as unknown as PiCommandHost;
   registerCotalTools(pi, runtime.mesh, runtime.config);
-  if (runtime.config.askPermissions) askBeforeTools(pi, () => runtime.mesh.prompts);
+  // Every load hooks the gate; it asks while the launch or the owner's set-option turned it on.
+  askBeforeTools(pi, () => runtime.mesh.prompts, runtime.askGate);
   pi.registerMessageRenderer<CotalBatchDetails>(CUSTOM_TYPE, (message) => wrapped(messageText(message.content)));
 
   if (supervisedCwd) {

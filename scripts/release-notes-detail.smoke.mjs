@@ -58,6 +58,7 @@ case "$1:$2" in
   release:list) printf '%s\\n' "$PREVIOUS_RELEASE" ;;
   api:*) printf 'Generated PR notes\\n' ;;
   release:create)
+    printf '%s\\n' "$@" > "$CAPTURE_ARGS"
     while [ "$#" -gt 0 ]; do
       if [ "$1" = '--notes-file' ]; then shift; cp "$1" "$CAPTURE_FILE"; exit 0; fi
       shift
@@ -67,13 +68,40 @@ case "$1:$2" in
 esac
 `, { mode: 0o700 });
   const captured = join(dir, 'captured-notes.md');
+  const args = join(dir, 'release-args.txt');
   const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', workflowBody()], {
     cwd: dir, encoding: 'utf8', timeout: 10_000,
     env: { PATH: `${tools}:${dirname(process.execPath)}:/usr/bin:/bin`, HOME: dir, RUNNER_TEMP: temp,
-      GITHUB_REPOSITORY: 'fixture/repository', GITHUB_SHA: 'fixture-source', CAPTURE_FILE: captured, PREVIOUS_RELEASE: previous },
+      GITHUB_REPOSITORY: 'fixture/repository', GITHUB_SHA: 'fixture-source', CAPTURE_FILE: captured, CAPTURE_ARGS: args, PREVIOUS_RELEASE: previous },
   });
   if (result.error) throw result.error;
-  return { ...result, notes: existsSync(captured) ? readFileSync(captured, 'utf8') : undefined };
+  return { ...result, notes: existsSync(captured) ? readFileSync(captured, 'utf8') : undefined,
+    args: existsSync(args) ? readFileSync(args, 'utf8').trim().split('\n') : [] };
+}
+
+function githubLatest(step, { missing, state = 'uploaded', size = 12, latest = 'v9.8.6', draft = false } = {}) {
+  const dir = fixture();
+  const assets = ['Cotal_9.8.7_amd64.deb', 'Cotal-9.8.7-1.x86_64.rpm', 'Cotal_9.8.7_aarch64.dmg',
+    'Cotal_9.8.7_x64.dmg', 'Cotal_9.8.7_x64-setup.exe', 'Cotal_9.8.7_x64_en-US.msi', 'desktop-latest.json'];
+  const release = { isDraft: draft, isPrerelease: false, assets: assets.filter(name => name !== missing)
+    .map(name => ({ name, state: name.endsWith('.rpm') ? state : 'uploaded', size: name.endsWith('.rpm') ? size : 12 })) };
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh
+case "$1:$2" in
+  release:view) test "$3" = "$TAG" && printf '%s\\n' "$RELEASE" ;;
+  api:graphql) printf '%s' "$LATEST" ;;
+  release:edit)
+    test "$3" = "$TAG" && test "$4" = --latest && printf '%s\\n' "$3" > promoted ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+  const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], {
+    cwd: dir, encoding: 'utf8', timeout: 10_000,
+    env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, TAG: `v${version}`, GH_REPO: 'fixture/repository',
+      LATEST: latest, RELEASE: JSON.stringify(release) },
+  });
+  if (result.error) throw result.error;
+  const promoted = join(dir, 'promoted');
+  return { ...result, latest: existsSync(promoted) ? readFileSync(promoted, 'utf8').trim() : latest };
 }
 
 // Run the actual announcement shell against a loopback receiver. Wrappers record only whether a
@@ -169,6 +197,7 @@ try {
 
   const normal = workflow(valid);
   suite.check('valid workflow reaches the captured release call', normal.status === 0 && normal.notes !== undefined, normal.stderr);
+  suite.check('a release without installers explicitly leaves GitHub Latest unchanged', normal.args.includes('--latest=false') && !normal.args.includes('--latest'));
   suite.check('valid workflow includes summary and generated notes', normal.notes?.includes('A real summary') && normal.notes?.includes('Generated PR notes'));
   suite.check('valid workflow emits no warning', !normal.stdout.includes('::warning::'));
 
@@ -181,6 +210,21 @@ try {
   const install = steps.findIndex(step => step.name === 'Install release-note dependencies');
   const cut = steps.findIndex(step => step.name === 'Cut the GitHub Release');
   suite.check('the release job installs its parser without a new publication gate', setup >= 0 && install > setup && cut > install && steps[setup]['continue-on-error'] === true && steps[install]['continue-on-error'] === true && steps[install].run.includes('--frozen-lockfile --ignore-scripts'));
+
+  const desktop = parse(readFileSync(join(root, '.github/workflows/desktop.yml'), 'utf8')).jobs;
+  const promotion = desktop['promote-release'];
+  suite.check('only successful native builds and uploads unlock serialized Latest promotion', promotion.needs.join(',') === 'native-build,release' && !promotion.if && promotion.concurrency.queue === 'max' && promotion.concurrency['cancel-in-progress'] === false);
+  const promote = promotion.steps[0];
+  const complete = githubLatest(promote);
+  suite.check('six uploaded installers and the app update feed advance Latest', complete.status === 0 && complete.latest === `v${version}`, complete.stderr);
+  for (const options of [{ missing: 'Cotal_9.8.7_x64_en-US.msi' }, { missing: 'desktop-latest.json' }, { state: 'starter' }, { size: 0 }]) {
+    const incomplete = githubLatest(promote, options);
+    suite.check(`incomplete assets ${JSON.stringify(options)} keep the prior Latest`, incomplete.status === 1 && incomplete.latest === 'v9.8.6' && incomplete.stdout.includes('GitHub Latest is unchanged'), incomplete.stderr);
+  }
+  const older = githubLatest(promote, { latest: 'v9.8.10' });
+  suite.check('a slow older installer run cannot replace a newer Latest', older.status === 0 && older.latest === 'v9.8.10', older.stderr);
+  const draft = githubLatest(promote, { draft: true });
+  suite.check('an installer-only draft stays unpublished and does not replace Latest', draft.status === 0 && draft.latest === 'v9.8.6', draft.stderr);
 
   for (const mode of ['missing', 'read-error', 'missing-dependency']) {
     const dir = fixture(mode === 'missing' ? '## 9.8.6\n\n- Old summary\n' : mode === 'missing-dependency' ? `## ${version}\n\n- Valid summary.\n` : undefined);
@@ -214,7 +258,7 @@ try {
   const noHighlights = await announcement('missing-highlights');
   suite.check('missing highlights refuse before any webhook request', noHighlights.status !== 0 && noHighlights.requests.length === 0);
   suite.check('missing highlights remain a named refusal', noHighlights.output.includes('no `## What changed` section'));
-  suite.check('all 49 behavioral assertions ran', suite.passed() + suite.failed() === 49);
+  suite.check('all 58 behavioral assertions ran', suite.passed() + suite.failed() === 58);
 } finally {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
   suite.finish();

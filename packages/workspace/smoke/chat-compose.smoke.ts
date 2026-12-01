@@ -111,6 +111,9 @@ console.log("5. settlePublish: a stored reply is answered once");
   const peer: Recipient = { kind: "peer", principal: "u_a.alice", name: "alice", replyTo: "d1" };
   const dmAfter = settlePublish({ to: peer, draft: "ok" }, { outcome: "stored", messageId: "y", recipient: { id: "u_a.alice", name: "alice" }, recipientStatusAtSend: "idle" }, { recipient: peer, draft: "ok" });
   check("a stored peer reply drops its replyTo", JSON.stringify(dmAfter.recipient) === JSON.stringify({ kind: "peer", principal: "u_a.alice", name: "alice" }), dmAfter);
+  const sleepingDm = settlePublish({ to: peer, draft: "ok" }, { outcome: "stored", messageId: "z", recipient: { id: "u_a.alice", name: "alice" }, recipientStatusAtSend: "asleep" }, { recipient: peer, draft: "ok" });
+  check("a stored DM to a sleeper clears the draft and warns that delivery is not confirmed",
+    sleepingDm.draft === "" && sleepingDm.notice?.tone === "waiting" && sleepingDm.notice.text === "The recipient is asleep. Delivery is not confirmed.", sleepingDm);
   const other: Recipient = { kind: "channel", channel: "general" };
   const changed = settlePublish({ to: reply, draft: "ok" }, stored, { recipient: other, draft: "next" });
   check("a recipient changed during the send is kept, and so is a changed draft", changed.recipient === other && changed.draft === "next", changed);
