@@ -419,8 +419,8 @@ async function serveManagerWithForeignRefusal(): Promise<{ close(): Promise<void
   // The READY flip moves the revision, and release is a compare-and-swap against the revision this
   // endpoint last owned, so carry the one markReady returned, not the one acquire did.
   const deliveryLeaseRevision = await health.markDeliveryLeaseReady(0, await health.acquireDeliveryLease(0));
-  writeFileSync(join(root, ".cotal", "manager.pid"), String(process.pid));
-  writeFileSync(join(root, ".cotal", "delivery.pid"), String(process.pid));
+  for (const pidfile of [MANAGER_PIDFILE, DELIVERY_PIDFILE])
+    writeFileSync(canonicalLocalProcessPath(pidfile, { root, space: SPACE }), String(process.pid));
   // The per-space renewal record, through the workspace seam (#1850): the root-only spelling
   // this fixture used to write is a pre-per-space leftover that `status` deliberately does not read.
   writeRenewalRecord(root, SPACE, {
@@ -437,6 +437,39 @@ async function serveManagerWithForeignRefusal(): Promise<{ close(): Promise<void
       await nc.drain().catch(() => nc.close());
     },
   };
+}
+
+async function checkFolderProcessScope(): Promise<void> {
+  const otherSpace = "component-health-other";
+  const otherRoot = join(home, "other-mesh");
+  mkdirSync(otherRoot, { mode: 0o700 });
+  const nc = await connect({ servers: server });
+  try {
+    await createSpaceStreams(await jetstreamManager(nc), otherSpace);
+    await new Kvm(nc).create(deliveryBucket(otherSpace), { ttl: 10_000 });
+  } finally { await nc.close(); }
+  const add = cli("space", "add", otherSpace, "--server", server, "--root", otherRoot, "--mode", "open");
+  check("register a second space on the live broker", add.status === 0, add.stderr);
+  const report = async (space: string) => {
+    const result = await cliAsync(["status", "--space", space, "--json"]);
+    check(`status reads ${space}`, result.status === 0, result.stderr);
+    return (JSON.parse(result.stdout) as { result: StatusResult }).result;
+  };
+  const row = (report: StatusResult, name: string) => report.folder.processes?.find((process) => process.name === name);
+  const local = await report(SPACE);
+  const localManager = row(local, "manager"), localDelivery = row(local, "delivery");
+  check("status verifies the live Manager and responder in the selected folder",
+    local.folder.processSpace === SPACE && localManager?.pid === process.pid && localManager.state === "running" &&
+    !localManager.detail?.includes("unchecked") && localDelivery?.detail === "responder bound", { localManager, localDelivery });
+  const other = await report(otherSpace);
+  const manager = row(other, "manager"), delivery = row(other, "delivery");
+  check("status selects the other space but keeps this folder's identity",
+    other.selected.resolved && other.selected.space === otherSpace && other.folder.processSpace === SPACE);
+  check("the other space's Manager does not grade this folder's live Manager",
+    manager?.pid === process.pid && manager.state === "running" && manager.detail?.includes("service unchecked") === true, manager);
+  check("the other space's delivery lease does not grade this folder's live responder",
+    delivery?.pid === process.pid && delivery.state === "running" && delivery.detail?.includes("responder state unchecked") === true &&
+    delivery.detail.includes(`status --components --space ${SPACE}`), delivery);
 }
 
 const port = await freePort();
@@ -1012,6 +1045,7 @@ try {
       benignRefusalText.includes(FOREIGN_FAILURE_FACT) &&
       benignRefusalText.includes("serve reachable"),
     benignRefusalText);
+  await checkFolderProcessScope();
 
   // Real launcher lifecycles, including the two selection outcomes of a clean down.
   const controllerSpace = "component-health-controller";
