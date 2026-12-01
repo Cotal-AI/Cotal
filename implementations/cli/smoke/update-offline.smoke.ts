@@ -261,7 +261,7 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
     await new Promise<void>((resolve, reject) => registry.once("error", reject).listen(0, "127.0.0.1", resolve));
     origin = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
     for (const cell of ["bundled-offline", "bundled-refused", "cache-miss", "cache-hit", "cache-missing-integrity",
-      "cache-mismatch", "cache-write-failure", "cache-same-version-damage", "plain-missing-integrity", "plain-cache-hit"] as const) {
+      "cache-mismatch", "cache-write-failure", "cache-same-version-damage", "plain-missing-integrity", "plain-mismatch", "plain-cache-hit"] as const) {
       const home = join(root, cell), config = join(home, "config"), tmp = join(home, "tmp");
       for (const dir of [home, config, tmp]) mkdirSync(dir, { mode: 0o700 });
       const env = { ...clean, HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp,
@@ -275,6 +275,7 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
           (error, stdout, stderr) => resolve({ code: error?.code ?? (error ? -1 : 0), stdout, stderr }));
       });
       const plain = cell.startsWith("plain-"), hasOperator = plain || cell.startsWith("cache-");
+      const mismatch = cell.endsWith("-mismatch");
       const fixed = cell === "cache-hit" || cell === "cache-same-version-damage" || cell === "plain-cache-hit";
       const initialOperator = cell === "cache-same-version-damage" ? current : old;
       const extensionRoot = join(config, "cotal", "extensions"), seed = join(config, "cotal", "seed");
@@ -315,13 +316,14 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
           await npm("cache", "add", `${operator}@${current}`);
           assert.ok(requests.slice(warmStart).includes("/tmux.tgz"));
         }
-        if (cell === "cache-mismatch") {
+        if (mismatch || cell === "cache-miss") {
           // A content-store hit is not itself proof of integrity.
           const hex = digest.toString("hex");
-          const bucket = join(env.npm_config_cache, "_cacache", "content-v2", "sha512", hex.slice(0, 2), hex.slice(2, 4));
-          const content = join(bucket, hex.slice(4));
-          assert.deepEqual(readFileSync(content), archive);
-          writeFileSync(content, "not these cached bytes");
+          const content = join(env.npm_config_cache, "_cacache", "content-v2", "sha512", hex.slice(0, 2), hex.slice(2, 4), hex.slice(4));
+          if (mismatch) {
+            assert.deepEqual(readFileSync(content), archive);
+            writeFileSync(content, "not these cached bytes");
+          } else assert.equal(existsSync(content), false);
         }
         // Keep the packument in the same cache even when only the tarball is cold.
         await npm("view", `${operator}@${current}`, "--prefer-online", "--json");
@@ -339,12 +341,13 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
       if (plain) {
         assert.equal(repaired.code, fixed ? 0 : 1, repaired.stdout + repaired.stderr);
         if (!fixed) {
-          assert.match(repaired.stderr, /metadata for @cotal-ai\/tmux@.* is incomplete or invalid/);
+          assert.match(repaired.stderr, mismatch ? /archive for @cotal-ai\/tmux@.* does not match the cached integrity value/ : /metadata for @cotal-ai\/tmux@.* is incomplete or invalid/);
           assert.match(repaired.stderr, /run `[^`]+ update` again/);
         }
         const selected = await run(["ext", "root"]);
         assert.equal(selected.code, 0, selected.stderr);
         assert.equal(JSON.parse(readFileSync(join(selected.stdout.trim(), "node_modules", operator, "package.json"), "utf8")).version, fixed ? current : old);
+        if (!fixed) assert.equal(readFileSync(join(selected.stdout.trim(), "node_modules", operator, "index.mjs"), "utf8"), originalOperator);
         assert.deepEqual(requests.slice(start), []);
         continue;
       }
