@@ -64,7 +64,7 @@ cannot show it, with the reason).
 20. pi pages the launched session's transcript and refuses an unrelated history handle.
 21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot.
 22. pi does not expose a native setting that can widen a locked `ask-before-tools` option.
-23. Stock pi refuses native task reads.
+23. Stock pi refuses native task reads. A structured Claude Code owner sees an empty view, one running native background task and an empty view after it ends. Rows carry no command or stop offer.
 24. pi refuses a native read pinned to another runtime and races two owner rename requests. One native journal entry changes and other sessions stay unchanged.
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
 

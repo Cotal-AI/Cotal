@@ -7,6 +7,7 @@ import { readMode } from "./structured-commands.js";
 import type { structuredExtensions } from "./structured-extensions.js";
 import { claudeHookRows, claudeRuleRows } from "./structured-policy-rows.js";
 import type { StructuredSessionReads } from "./structured-session-reads.js";
+import type { structuredTasks } from "./structured-tasks.js";
 import { record } from "./structured-transport.js";
 
 const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "settings", "rules", "hooks"]);
@@ -82,7 +83,7 @@ function rowId(salt: Buffer, kind: NativeKind, key: string): string {
   return createHmac("sha256", salt).update(kind).update("\0").update(key).digest("base64url");
 }
 
-function nativePage(query: NativeReadQuery, items: NativeRow[]): NativeReadPage {
+function nativePage(query: NativeReadQuery, items: readonly NativeRow[]): NativeReadPage {
   const offset = query.position === undefined ? 0 : Number(query.position);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid Claude Code native read position.");
   const end = offset + query.limit;
@@ -92,11 +93,13 @@ function nativePage(query: NativeReadQuery, items: NativeRow[]): NativeReadPage 
 
 /** Read effective state from the running binary. This dispatcher does not offer native writes. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
-  extensions?: ReturnType<typeof structuredExtensions>): NativeDispatcher {
+  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher {
   const salt = randomBytes(32);
-  const kinds = sessions ? new Set<NativeKind>([...READ_KINDS, "sessions", "history"]) : READ_KINDS;
+  const kinds = new Set(READ_KINDS);
+  if (sessions) { kinds.add("sessions"); kinds.add("history"); }
+  if (tasks) kinds.add("tasks");
   return { get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
-    watchNative: extensions?.watch, async read(query) {
+    watchNative(changed) { extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
     switch (query.kind) {
       case "mcp": items = mcpRows(await ask({ subtype: "mcp_status" }), salt); break;
@@ -109,6 +112,9 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
           .sort((a, b) => a.title < b.title ? -1 : a.title > b.title ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
         break;
       }
+      case "tasks":
+        if (!tasks?.items) throw new Error("Claude Code did not report a bounded background task view.");
+        return nativePage(query, tasks.items);
       case "sessions": case "history":
         if (sessions) return sessions.read(query);
         throw new Error("Claude Code does not serve that native read.");

@@ -229,6 +229,10 @@ The `settings` view can also show auto memory, turn duration, spinner tips and t
 It shows only values the running seat reports. They describe the session's effective settings;
 no source files, other configuration or edit controls are returned. This read does not start a turn.
 
+The `tasks` view lists the running background tasks Claude Code reports for this process. A task
+leaves the list when it ends. Rows use generic labels and opaque IDs. They carry no descriptions,
+commands, outputs or stop controls. Reading the view does not start a task or turn.
+
 `spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
 provisioned. It also refuses any value but the default on a runtime that does not run the seat as
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved
