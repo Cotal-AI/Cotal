@@ -1,5 +1,6 @@
 import { lstatSync, mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { clearUpdateRecovery, homeCotalDir, protectedLocalDirectory, protectedResolvedDirectory, readUpdateRecovery, recordUpdateCompletion, recoverySnapshotProblem, updateClosureOwner, updateRecoveryObservationName, updateSnapshotConfig, writeUpdateRecovery, type UpdateRecovery } from "@cotal-ai/workspace";
 import type { UpdateRuntime } from "../commands/update.js";
 
@@ -52,7 +53,7 @@ export async function resumePublishedUpdate(rt: UpdateRuntime, record: UpdateRec
 }
 
 /** Called under exclusive updater access after re-reading and classifying the record. */
-export function retainUnusableRecovery(record: UpdateRecovery, now: number): string {
+export function retainUnusableRecovery(record: UpdateRecovery, now: number, startup = false): string {
   if (!recoverySnapshotProblem(record)) throw new Error("a valid local update snapshot cannot be retained instead of restored");
   const home = homeCotalDir();
   protectedLocalDirectory(home, "the Cotal home");
@@ -66,8 +67,11 @@ export function retainUnusableRecovery(record: UpdateRecovery, now: number): str
   const recovery = observed[0];
   if (!recovery || JSON.stringify(JSON.parse(recovery.bytes.toString())) !== JSON.stringify(record)) throw new Error("update recovery changed before retention");
   const destination = mkdtempSync(join(home, `update-recovery-retained-${new Date(now).toISOString().replaceAll(":", "-")}-`));
+  // The daemon and automatic updater still need the live budget after retiring the recovery.
+  const attempt = startup || process.env.COTAL_AUTO_UPDATE === "1" ? observed[1] : undefined;
+  if (attempt) writeSecretFileCreateOnly(join(destination, attempt.name), attempt.bytes);
   for (const entry of observed) {
-    if (!entry) continue;
+    if (!entry || entry === attempt) continue;
     if (!readFileSync(entry.path).equals(entry.bytes)) throw new Error("update record changed before retention");
     renameSync(entry.path, join(destination, entry.name));
   }

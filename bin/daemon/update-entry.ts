@@ -477,7 +477,7 @@ const composed: Command = { ...command, async run(args) {
       const reply = await queryDaemon({ paths: daemonPaths() });
       if (!reply.ok) throw new Error(`machine daemon update schedule is unreadable: ${reply.error.message}`);
       if (!reply.result.update) throw new Error("machine daemon returned no update schedule; run `cotal daemon status` to inspect it");
-      if (reply.result.update.automatic && typeof reply.result.update.nextAttempt === "string") return undefined;
+      if (reply.result.update.automatic && (typeof reply.result.update.nextAttempt === "string" || reply.result.update.failures >= 2)) return reply.result.update.nextAttempt ? undefined : reply.result.update.lastResult;
       const inactive = "The daemon is not scheduling automatic installation. Run `cotal daemon status` to inspect it.";
       const unsupported = systemdAdvice();
       return `${inactive} ${unsupported ?? "If no daemon service is installed, run `cotal daemon install`."}`;
