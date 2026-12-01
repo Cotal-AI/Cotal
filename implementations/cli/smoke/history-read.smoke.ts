@@ -136,7 +136,7 @@ async function checkHistoryDamageScope(alternate: string[]): Promise<void> {
   const root = mkdtempSync(join(home, "damage-root-")), machine = mkdtempSync(join(home, "damage-home-"));
   mkdirSync(join(root, ".cotal"));
   writeFileSync(join(root, ".cotal", "nats.pid"), `${openBroker.pid}\n`);
-  writeFileSync(join(root, ".cotal", "nats.log"), `[${openBroker.pid}] 2026/10/25 01:28:58.973104 [WRN] Filestore [CHAT_${openSpace}] indexCacheBuf corrupt fixture record\n`);
+  writeFileSync(join(root, ".cotal", "nats.log"), `[${openBroker.pid}] 2026/10/25 01:28:58.973104 [WRN] Filestore [CHAT_${openSpace}] indexCacheBuf corrupt fixture record\n`, { mode: 0o600 });
   const prior = process.env.COTAL_HOME;
   process.env.COTAL_HOME = machine;
   try { recordMesh({ space: openSpace, root, server: openServers, origin: "up", mode: "open", ts: new Date().toISOString() }); }
