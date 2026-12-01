@@ -43,6 +43,7 @@ import { scriptLine } from "../watch-data.js";
 import { registryFailure } from "../lib/registry-errors.js";
 import { displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
 import { recordTelemetryFailure } from "../telemetry.js";
+import { terminalText } from "../lib/terminal-text.js";
 
 const dmsFlag = { name: "dms", type: "boolean", description: "read all accessible channels and DMs (needs a DM read grant). With clear, also clear DMs" } as const;
 const forceFlag = { name: "force", type: "boolean", description: "removed flag. Omit it from reads and previews" } as const;
@@ -82,14 +83,13 @@ const SEEN_IDS = 10_000;
 /** How many code units of a message a text or plain row shows. */
 const ROW_TEXT = 500;
 
-/** A message's text as a row shows it: whole up to `ROW_TEXT` code units, else cut there and marked
- *  with the code units not shown. `--limit` bounds messages, and one message can be close to a megabyte.
- *  `--json` carries the text as it was sent. The count is code units, the same measure `watch` uses. */
+/** A message's display row strips terminal controls from at most `ROW_TEXT` code units and marks
+ *  a cut with the number not shown. `--json` carries the full, unfiltered rendered text. */
 function rowText(text: string): string {
-  if (text.length <= ROW_TEXT) return text;
+  if (text.length <= ROW_TEXT) return terminalText(text);
   let head = text.slice(0, ROW_TEXT);
   if (/[\uD800-\uDBFF]/u.test(head.at(-1)!)) head = head.slice(0, -1);
-  return `${head}… (${text.length - head.length} text code units not shown; --json carries the whole text)`;
+  return `${terminalText(head)}… (${text.length - head.length} text code units not shown; --json carries the whole text)`;
 }
 /** How long a `--dms` read waits for the roster that names DM recipients before it shows principals. */
 const ROSTER_MS = 2_000;
