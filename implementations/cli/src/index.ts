@@ -666,7 +666,7 @@ const baseCommands: Command[] = [
     // Machine-facing: the native connectors' local servers run it.
     hidden: true,
     summary: "Manage or inspect a native conversation identity (plumbing).",
-    positionals: "<provision|retire|retire-session|reap|saved-approval>",
+    positionals: "<provision|retire|release|retire-session|reap|saved-approval>",
     flags: appIdentityFlags,
     run: appIdentity,
   },

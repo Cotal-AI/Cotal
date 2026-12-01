@@ -392,6 +392,18 @@ if (process.argv[2] === "child-renewal") {
       console.log(JSON.stringify({ siblingRetired, abandonedReaped, disconnect: departed.text }));
       assert(!departed.error && siblingRetired && !record(session), departed.text);
       assert(abandonedReaped, "the dead consumer's pending request should be reaped");
+
+      const unclaimedSession = "recovery-session-3";
+      const unclaimed = await gateway([unclaimedSession]);
+      const request = pendingOf((await unclaimed.call("cotal_connect", { name: "cleanup_unclaimed", context: unclaimedSession })).text);
+      assert(request);
+      authority.decide(request.requestId, { approve: EMPTY });
+      await until(() => !!record(unclaimedSession)?.remote.material, "the watcher did not collect approved material");
+      const unclaimedActor = actorOf(unclaimedSession)!;
+      assert(!existsSync(join(recordDir(unclaimedSession), "actor.token")));
+      await stopped(unclaimed.child, "SIGKILL");
+      await cliVia(["reap", "--space", space]);
+      assert(!record(unclaimedSession) && !await granted(unclaimedActor), "the dead consumer never claimed the approved identity");
       continue;
     }
 
@@ -439,8 +451,9 @@ if (process.argv[2] === "child-renewal") {
       writeFileSync(join(recordDir(sibling), "identity.json"), JSON.stringify(copied), { mode: 0o600 });
       writeFileSync(join(recordDir(sibling), "actor.token"), originalProof, { mode: 0o600 });
       const wrongConversation = await siblingGateway.call("cotal_connect", { name, context: sibling });
-      check("a copied proof cannot join from another native conversation", !wrongConversation.error && !!pendingOf(wrongConversation.text) &&
-        wrongConversation.text.includes("saved approval could not be used") && counts.issues === 1, wrongConversation.text);
+      check("a copied proof cannot join from another native conversation", wrongConversation.error && !pendingOf(wrongConversation.text) &&
+        wrongConversation.text.includes("the earlier conversation still holds it") && counts.issues === 1, wrongConversation.text);
+      rmSync(recordDir(sibling), { recursive: true });
       const disconnected = await g2.call("cotal_disconnect", { connection_id: id });
       check("explicit disconnect removes the proof and retires the original lifecycle", !disconnected.error &&
         !existsSync(recordDir(session)) && !await granted(firstActor) && footprint(firstActor) === "terminal", disconnected.text);
@@ -479,8 +492,8 @@ if (process.argv[2] === "child-renewal") {
       await stopped(g4.child);
       const g5 = await gateway([session]);
       const changed = await g5.call("cotal_connect", { name, context: session, channels: [{ channel: "team", access: "read" }] });
-      check("a different selection asks separately without replacing the saved approval", !changed.error && !!pendingOf(changed.text) &&
-        changed.text.includes("This request differs from the saved approval") && counts.issues === 3 && !!actorOf(session), changed.text);
+      check("a different selection cannot reuse a held name", changed.error && !pendingOf(changed.text) &&
+        changed.text.includes("the earlier conversation still holds it") && counts.issues === 3 && !!actorOf(session), changed.text);
       const unchanged = await g5.connect(name, session);
       assert(unchanged.id, unchanged.text);
       const recoverySession = "recovery-session-3", recoveryName = "recover_logout";
@@ -542,18 +555,18 @@ if (process.argv[2] === "child-renewal") {
       delete authority.availability.resumeReply;
       authority.availability.resume = false;
       const unsupported = await g7.call("cotal_connect", { name: recoveryName, context: recoverySession });
-      check("missing resume discovery keeps the live approval and saved record", !unsupported.error && !!pendingOf(unsupported.text) && unsupported.text.includes("does not currently offer approval resume") &&
+      check("missing resume discovery keeps the live approval and saved record", unsupported.error && !pendingOf(unsupported.text) && unsupported.text.includes("the earlier conversation still holds it") &&
         await granted(oldActor) && record(recoverySession)?.state === "ready", unsupported.text);
       authority.availability.resume = true;
       const keyFile = join(deviceHome, process.platform === "win32" ? "Cotal" : ".cotal", "conversation-device", "key");
       rmSync(keyFile);
       authority.availability.retirement = false;
       const blocked = await g7.call("cotal_connect", { name: recoveryName, context: recoverySession });
-      check("lost device key cannot reuse the original grant and asks separately without retiring it", !blocked.error && !!pendingOf(blocked.text) &&
-        record(recoverySession)?.state === "ready" && await granted(oldActor) && authority.pending(recoveryName).length === 1, blocked.text);
+      check("lost device key cannot reuse the original grant or held name", blocked.error && !pendingOf(blocked.text) &&
+        record(recoverySession)?.state === "ready" && await granted(oldActor) && authority.pending(recoveryName).length === 0, blocked.text);
       authority.availability.retirement = true;
-      const afterKeyLoss = await g7.connect(recoveryName, recoverySession);
-      const replacement = [...authority.requests.values()].find((r) => r.label === recoveryName && r.actor && r.actor !== oldActor)!.actor!;
+      const afterKeyLoss = await g7.connect(`${recoveryName}_new`, recoverySession);
+      const replacement = [...authority.requests.values()].find((r) => r.label === `${recoveryName}_new` && r.actor)!.actor!;
       check("lost device key connects only a newly approved actor", !afterKeyLoss.error && replacement !== oldActor &&
         await granted(oldActor) && footprint(oldActor) === "live" && await granted(replacement), afterKeyLoss.text);
       await stopped(g7.child);
@@ -600,14 +613,13 @@ if (process.argv[2] === "child-renewal") {
       assert(prooflessConn.id);
       authority.availability.resume = true;
       const prooflessActor = actorOf("recovery-session-5")!;
-      const prooflessId = record("recovery-session-5")!.requestId;
       assert(!("proof" in JSON.parse(readFileSync(join(recordDir("recovery-session-5"), "identity.json"), "utf8"))));
       recordMesh({ ...manualMesh, server: "nats://127.0.0.1:1" });
       authority.availability.humanSession = false;
       await gProofless.call("cotal_disconnect", { connection_id: prooflessConn.id });
       await stopped(gProofless.child);
       recordMesh(manualMesh);
-      const prooflessSetAside = join(home, "app-identities", `unconfirmed-${prooflessId}`);
+      const prooflessSetAside = recordDir("recovery-session-5");
       assert(existsSync(join(prooflessSetAside, "identity.json")));
       authority.availability.humanSession = true;
       authority.availability.retirement = false;

@@ -50,6 +50,8 @@ interface Held {
   conn: GatewayConnection;
   dir?: string;
   resumable?: boolean;
+  retireSession?: boolean;
+  releaseProofless?: boolean;
   retireRequested?: boolean;
   session?: string;
   hooks?: ClaudeHooks;
@@ -61,7 +63,7 @@ interface Held {
 }
 
 type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
-  | ({ ok: false; pending: true; error?: string } & ConversationPending)
+  | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
 
 async function savedApprovalFor(bindings: ReadonlyMap<string, NativeBinding>, held: ReadonlyMap<string, Held>, plumbing: (args: string[]) => Promise<Reply>): Promise<string | undefined> {
@@ -77,6 +79,7 @@ async function savedApprovalFor(bindings: ReadonlyMap<string, NativeBinding>, he
  *  records a decision, the request expires, or the session ends; an issued identity waits here,
  *  unclaimed, for that conversation's own `cotal_connect`. */
 interface Watch {
+  watchOnly?: true;
   name: string;
   args: string[];
   approval: ConversationApprovalPending;
@@ -196,7 +199,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     void serial(async () => {
       if (w.stopped) return;
       let reply: Reply | undefined;
-      try { reply = await plumbing(w.args); } catch { reply = undefined; }
+      try { reply = await plumbing(w.watchOnly ? [...w.args, "--watch-approval"] : w.args); } catch { reply = undefined; }
       if (w.stopped) return;
       if (reply?.ok) {
         w.stopped = true;
@@ -221,11 +224,11 @@ export function createAppHost(o: AppHostOptions): AppHost {
       w.timer.unref();
     });
   };
-  const startWatch = (session: string, name: string, args: string[], approval: ConversationApprovalPending): void => {
+  const startWatch = (session: string, name: string, args: string[], approval: ConversationApprovalPending, watchOnly?: true): void => {
     const current = watches.get(session);
     if (current && current.approval.id === approval.id && !current.stopped) { current.approval = approval; return; }
     stopWatch(session);
-    const w: Watch = { name, args, approval, stopped: false };
+    const w: Watch = { name, args, approval, watchOnly, stopped: false };
     watches.set(session, w);
     w.timer = setTimeout(() => replay(session, w), watch.pollMs);
     w.timer.unref();
@@ -274,7 +277,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (!reply.ok) {
       if (reply.pending) {
         // A bound session can be told the decision, so the host follows the request for it.
-        if (binding) startWatch(binding.session, name, args, reply.approval);
+        if (binding) startWatch(binding.session, name, args, reply.approval, reply.watchOnly);
         throw new ApprovalRequired({ requestId: reply.requestId, approval: reply.approval, proposed: reply.proposed }, space, reply.error);
       }
       if ((reply.refused || reply.retryable === false) && binding) stopWatch(binding.session);
@@ -311,7 +314,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       for (let waited = 0; !agent.connected && waited < JOIN_MS; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
       if (!agent.connected) throw new Error(`the personal conversation did not join within ${JOIN_MS / 1000} s; its identity was retained for exact cleanup`);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
-      held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane });
+      held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
+        retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding && hooks) await hooks.handle(agent, binding.event);
       if (config.userAuth) reap(config.space);
       return conn;
@@ -335,11 +339,15 @@ export function createAppHost(o: AppHostOptions): AppHost {
         h.stopped = true;
       }
       try {
-        if (h.retireRequested && h.resumable && h.session) {
+        if (h.retireRequested && h.retireSession && h.session) {
           stopWatch(h.session);
           const reply = await plumbing(["retire-session", "--session", h.session]);
           if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
         } else if (h.retireRequested || !h.resumable) await retire(h.dir);
+        else if (h.releaseProofless && h.dir) {
+          const reply = await plumbing(["release", "--dir", h.dir]);
+          if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
+        }
       }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);

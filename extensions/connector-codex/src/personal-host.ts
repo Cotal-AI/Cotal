@@ -44,6 +44,8 @@ interface Held {
   thread: string;
   dir?: string;
   resumable?: boolean;
+  retireSession?: boolean;
+  releaseProofless?: boolean;
   retireRequested?: boolean;
   events?: CodexPersonalEvents;
   closing?: Promise<boolean>;
@@ -52,10 +54,11 @@ interface Held {
 }
 
 type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
-  | ({ ok: false; pending: true; error?: string } & ConversationPending)
+  | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
 
 interface Watch {
+  watchOnly?: true;
   name: string;
   args: string[];
   cwd: string;
@@ -156,7 +159,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     void serial(async () => {
       if (w.stopped) return;
       let reply: Reply | undefined;
-      try { reply = await plumbing(w.args, w.cwd); } catch { reply = undefined; }
+      try { reply = await plumbing(w.watchOnly ? [...w.args, "--watch-approval"] : w.args, w.cwd); } catch { reply = undefined; }
       if (w.stopped) return;
       if (reply?.ok) {
         w.stopped = true;
@@ -224,7 +227,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     const reply = await plumbing(args, facts.cwd);
     if (!reply.ok) {
       if (reply.pending) {
-        startWatch(thread, { name, args, cwd: facts.cwd, approval: reply.approval });
+        startWatch(thread, { name, args, cwd: facts.cwd, approval: reply.approval, watchOnly: reply.watchOnly });
         throw new ApprovalRequired({ requestId: reply.requestId, approval: reply.approval, proposed: reply.proposed }, space, reply.error);
       }
       if (reply.refused || reply.retryable === false) stopWatch(thread);
@@ -250,7 +253,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       if (!agent.connected) throw new Error(`the conversation did not join within ${JOIN_MS / 1000} s; its identity was retained for exact cleanup`);
       if (eventPlaneArmed(config, env)) events = startCodexPersonalEvents(agent, config, env, thread, facts.path!, start!);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
-      held.set(conn.id, { conn, thread, dir, resumable: !!config.userAuth, events });
+      held.set(conn.id, { conn, thread, dir, resumable: !!config.userAuth, events,
+        retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (config.userAuth) reap(config.space, facts.cwd);
       return conn;
     } catch (error) {
@@ -274,11 +278,15 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
         h.stopped = true;
       }
       try {
-        if (h.retireRequested && h.resumable) {
+        if (h.retireRequested && h.retireSession) {
           stopWatch(h.thread);
           const reply = await plumbing(["retire-session", "--session", h.thread], lastCwd);
           if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
         } else if (h.retireRequested || !h.resumable) await retire(h.dir, lastCwd);
+        else if (h.releaseProofless && h.dir) {
+          const reply = await plumbing(["release", "--dir", h.dir], lastCwd);
+          if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
+        }
       }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);

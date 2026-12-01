@@ -38,7 +38,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { defaultPersonaFix } from "../lib/default-persona.js";
 import { liveMeshNames } from "../lib/live-names.js";
-import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, retireDeadUserApps, retireUserApp, retireUserAppSession, savedUserAppApproval } from "../lib/app-user-identity.js";
+import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, releaseUserApp, retireDeadUserApps, retireUserApp, retireUserAppSession, savedUserAppApproval } from "../lib/app-user-identity.js";
 
 /** Every conversation identity on an open or static mesh has a fresh `mkdtemp` directory with this
  *  prefix, which retire removes. It is made under {@link recordRoot}, which a reboot keeps, so the
@@ -66,6 +66,7 @@ export const appIdentityFlags = [
   { name: "dir", type: "string", value: "<dir>", description: "retire: the credential directory provision returned" },
   { name: "session", type: "string", value: "<id>", description: "provision, retire-session or saved-approval: the native conversation identity, required" },
   { name: "events", type: "boolean", description: "provision: a real native transcript source is bound" },
+  { name: "watch-approval", type: "boolean", description: "provision: check an approval without claiming issued material" },
   { name: "selection", type: "string", value: "<json>", description: "provision: channels, role and capabilities to request within your own grant" },
   // Every provision on a signed-in mesh needs a person's approval, with or without this flag. A caller
   // passes it so that an earlier CLI, which opened signed-in identities without approval, refuses
@@ -94,7 +95,7 @@ interface IdentityRecord {
  *  polling without asserting that the identity was never issued. */
 export type AppIdentityReply =
   | { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant }
-  | ({ ok: false; pending: true; error?: string } & ConversationPending)
+  | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; taken: true }
   | { ok: false; error: string; refused?: ConversationRefusal["decision"]; retryable?: boolean };
 
@@ -113,13 +114,17 @@ export async function appIdentity(args: ParsedArgs): Promise<void> {
   try {
     if (verb === "provision" && args.positionals.length === 1) return reply(await provision(values));
     if (verb === "retire" && args.positionals.length === 1) return reply(await retire(values));
+    if (verb === "release" && args.positionals.length === 1 && values.dir) {
+      releaseUserApp(values.dir);
+      return reply({ ok: true, env: {} });
+    }
     if (verb === "retire-session" && args.positionals.length === 1 && values.session) {
       await retireUserAppSession(values.session);
       return reply({ ok: true, env: {} });
     }
     if (verb === "reap" && args.positionals.length === 1) return reply(await reap(values));
     if (verb === "saved-approval" && args.positionals.length === 1) return reply({ ok: true, savedApproval: await savedUserAppApproval(values.session) });
-    reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | retire-session --session <id> | reap [--space <space>] | saved-approval --session <id>" });
+    reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | release --dir <dir> | retire-session --session <id> | reap [--space <space>] | saved-approval --session <id>" });
   } catch (e) {
     reply({ ok: false, error: errorText(e), ...(e instanceof ConversationRefusal ? { refused: e.decision } : {}),
       ...(e instanceof ConversationRequestError ? { retryable: e.retryable } : {}) });
@@ -141,8 +146,8 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
   const selection = values.selection === undefined ? undefined : checkConversationSelection(JSON.parse(values.selection));
   const t = await target(values.space);
   if (t.mode === "user") {
-    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection);
-    return "pending" in connection ? { ok: false, pending: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
+    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true);
+    return "pending" in connection ? { ok: false, pending: true, watchOnly: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
   }
   // What a host that died without retiring left behind is retired first.
   const retired = await retireOrphans();

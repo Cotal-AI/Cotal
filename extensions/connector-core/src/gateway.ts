@@ -603,7 +603,7 @@ export function registerCotalGatewayTools(
         "On an open or static local mesh, the next free name is chosen (name_2, name_3, ...) and reported. " +
         "Never reuse another conversation's connection_id or approval_id." +
         (options.selection ? ` ${SELECTION_TEXT}` : "") +
-        (host.savedApproval && options.space ? " To reconnect a native conversation on a signed-in space, use its saved name and space, and omit channels, role and capabilities to take back a proof-bearing approval. Repeat the original request for a legacy approval. A different request needs its own approval and does not revoke the existing grant." : "") +
+        (host.savedApproval && options.space ? " Follow the saved approval guidance to reconnect a signed-in native conversation without a new approval. That requires an existing resume proof. A different request needs its own approval and does not revoke the existing grant." : "") +
         (options.space
           ? " Use space to choose the mesh for this conversation without changing the default. Omit it to use the host's default space. " +
             "If connecting locally to an open or static mesh, no browser approval is needed. The connection holds the channels, role and capabilities of that mesh's default persona, " +
@@ -729,7 +729,9 @@ export function registerCotalGatewayTools(
     {
       title: "Cotal: disconnect this conversation",
       annotations: gatewayAnnotations("cotal_disconnect"),
-      description: "Leave the mesh for this conversation's connection. Other conversations stay connected.",
+      description: host.savedApproval
+        ? "Disconnect this native conversation and retire its saved signed-in approvals on this computer. Other conversations stay connected."
+        : "Leave the mesh for this conversation's connection. Other conversations stay connected.",
       inputSchema: z.strictObject({ connection_id: CONNECTION_ID }),
     },
     async ({ connection_id }, extra) => {

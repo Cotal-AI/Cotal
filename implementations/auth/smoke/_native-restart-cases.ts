@@ -157,39 +157,22 @@ async function observeRenewal(o: Observation, native: Native, signal: Shutdown, 
     whileAway, reconnect: result, reply: modelReply(reply).slice(0, 3), probes: counts.resumeProbes - probes,
     originalGrantAfterReconnect: await o.granted(granted.actor) }));
   if (fixed && replacement) {
-    const pending = o.pendingOf(reply.text);
-    assert(pending && authority.requests.get(pending.requestId)?.actor === undefined, reply.text);
+    assert(reply.error && !o.pendingOf(reply.text) && !id && reply.text.includes("The name is in use, and the earlier conversation still holds it."), reply.text);
     assert.equal(counts.deletes, deletesOnExit);
     assert(await o.granted(granted.actor));
-    const changed = { name, space, channels, capabilities: permissions.capabilities };
-    let active = pending;
-    for (const decision of ["deny", "expire"] as const) {
-      authority.decide(active.requestId, decision);
-      const refused = await second.call("cotal_connect", changed);
-      assert(refused.error && !connectionId(refused), refused.text);
-      assert.equal(counts.deletes, deletesOnExit);
-      assert(await o.granted(granted.actor));
-      const requested = await second.call("cotal_connect", changed);
-      const next = o.pendingOf(requested.text);
-      assert(next && next.requestId !== active.requestId, requested.text);
-      active = next;
-    }
-    const before = childRenewals.issued;
-    await child.until(() => childRenewals.issued > before && !!child.status()?.connected, "the child did not renew during pending replacement approval");
-    const row = authority.requests.get(active.requestId)!;
-    authority.availability.supersedeHeldName = true;
-    authority.decide(row.requestId, { approve: row.proposed! });
-    const replacement = await second.call("cotal_connect", changed);
-    assert(connectionId(replacement) && row.actor === granted.actor && row.lifecycleUid !== granted.lifecycleUid, replacement.text);
-    assert(await o.granted(granted.actor));
-    const after = childRenewals.issued;
-    await child.until(() => childRenewals.issued > after && !!child.status()?.connected && !childRenewals.refused,
-      "the child did not renew after the authority published the approved successor");
-    await o.stopped(second.child, signal);
-    const third = await o.gateway([session], o.deviceHome, native, cli);
-    const resumed = await third.call("cotal_connect", { name, space });
-    assert(connectionId(resumed) && resumed.text.includes(row.lifecycleUid!), resumed.text);
+    const resumed = await second.call("cotal_connect", { name, space });
+    assert(connectionId(resumed), resumed.text);
+    assert.equal(o.record(session)?.remote.material?.lifecycleUid, granted.lifecycleUid);
+    const renewed = childRenewals.issued;
+    await child.until(() => childRenewals.issued > renewed && !!child.status()?.connected && !childRenewals.refused,
+      "the child did not renew after the held-name refusal and proof resume");
     return 1;
+  }
+  if (fixed && !proofBeforeExit) {
+    assert(reply.error && !id && !o.pendingOf(reply.text) && reply.text.includes("The name is in use, and the earlier conversation still holds it."), reply.text);
+    assert(savedOnExit && grantOnExit && whileAway === "issued" && await o.granted(granted.actor));
+    await o.signOut(true);
+    assert(!await o.granted(granted.actor));
   }
   if (id) {
     assert.notEqual(id, oldId);
@@ -207,7 +190,7 @@ async function observeRenewal(o: Observation, native: Native, signal: Shutdown, 
   await child.until(() => fixed ? /spawner .*is no longer granted/.test(child.status()?.connectionIssue ?? "") : !!child.status()?.connectionIssue,
     "the child did not report the outage in its own state", 45_000);
   console.log(JSON.stringify({ childExchangeRefusal: childRenewals.refused, child: child.status() }));
-  if (fixed) {
+  if (fixed && proofBeforeExit) {
     assert(savedOnExit && grantOnExit && whileAway === "issued" && id, reply.text);
     assert.match(child.status()?.connectionIssue ?? "", /spawner .*is no longer granted/);
   }
@@ -246,26 +229,6 @@ async function checkRevokedMove(g: Gateway, name: string, o: Observation): Promi
   const moved = await g.call("cotal_connect", { name, space: o.foreign });
   const request = o.pendingOf(moved.text);
   assert(request && o.authority.requests.get(request.requestId)?.space === o.foreign, moved.text);
-}
-
-async function checkReplacement(o: Observation, g: Gateway, name: string, session: string, test: RestartCase, reply: Reply,
-  before: NonNullable<ReturnType<Observation["record"]>>, savedAfterExit: boolean, retained: boolean, requests: number): Promise<void> {
-  const replacement = o.pendingOf(reply.text);
-  assert(!connectionId(reply) && !reply.error && replacement && replacement.requestId !== before.requestId, reply.text);
-  assert(reply.text.includes("The saved approval and its grant were retained. This request needs its own approval."), reply.text);
-  assert(savedAfterExit && retained && o.record(session)?.requestId === before.requestId, reply.text);
-  assert.equal(o.authority.requests.size, requests + 1);
-  assert.equal(o.authority.requests.get(before.requestId)?.phase, "live");
-  const row = o.authority.requests.get(replacement.requestId)!;
-  assert.equal(row.space, o.space);
-  assert.equal(row.actor, undefined);
-  assert(row.proposed && row.proposed.capabilities.includes("run") && !row.proposed.capabilities.includes("spawn"));
-  o.authority.decide(row.requestId, { approve: row.proposed });
-  const opened = await g.call("cotal_connect", { name, space: o.space, ...test.next });
-  const id = connectionId(opened);
-  assert(id && row.actor && row.actor !== before.remote.material?.actor && await o.granted(row.actor), opened.text);
-  assert(!(await g.call("cotal_connection_status", { connection_id: id })).error);
-  assert(!(await g.call("cotal_disconnect", { connection_id: id })).error);
 }
 
 function checkRestartReply(o: Observation, test: RestartCase, reply: Reply, id: string | undefined, oldId: string, live: boolean): void {
@@ -324,7 +287,6 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
   if (test.unavailable === "resume") authority.availability.resume = false;
   if (test.unavailable === "discovery") authority.availability.unavailableSpace = space;
   if (test.unavailable === "policy") authority.availability.withheldSpace = space;
-  if (test.label === "role omitted") authority.availability.refuseHeldName = true;
   if (test.unavailable === "exchange") authority.availability.resumeReply = { status: 503 };
   if (test.revoked) o.revoke(actor);
   if (test.unavailable === "pins") o.withChangedPins(true);
@@ -356,6 +318,9 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
       if (release === "0.180.0" && test.signal === "SIGTERM") {
         assert(!savedAfterExit && o.pendingOf(reply.text) && !retained && !id, reply.text);
         assert.equal(authority.requests.size, requests + 1, "a clean exit starts exactly one ordinary approval");
+      } else if (!before.proof && !comparison) {
+        assert(savedAfterExit && retained && !id && reply.error && reply.text.includes("The name is in use, and the earlier conversation still holds it."), reply.text);
+        assert.equal(authority.requests.size, requests);
       } else {
         assert(savedAfterExit && id && id !== oldId && live && retained && saved?.requestId === before.requestId, reply.text);
         assert.deepEqual(saved.remote.material, before.remote.material);
@@ -363,7 +328,8 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
       }
     } else if (test.replace) {
       if (test.unavailable === "exchange") assert.equal(authority.counts.resumeProbes, probes + 1, "only the exact reconnect probed the unavailable exchange");
-      await checkReplacement(o, second, name, session, test, reply, before, savedAfterExit, retained, requests);
+      assert(!id && reply.error && !o.pendingOf(reply.text) && reply.text.includes("The name is in use, and the earlier conversation still holds it."), reply.text);
+      assert(savedAfterExit && retained && saved?.requestId === before.requestId && authority.requests.size === requests);
     } else if (test.revoked) {
       assert(!id && o.pendingOf(reply.text) && !retained && saved?.requestId === before.requestId, reply.text);
       await checkRevokedMove(second, name, o);
@@ -377,10 +343,10 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
       }
       assert(savedAfterExit && saved?.requestId === before.requestId && retained, reply.text);
       assert.deepEqual(saved.remote.material, before.remote.material);
-      if (test.label === "role omitted") {
+      if (test.fork || ["role omitted", "fewer permissions", "more permissions"].includes(test.label)) {
         assert(reply.error && !id && !o.pendingOf(reply.text) && authority.requests.size === requests, reply.text);
-        assert.match(reply.text, /The space would not issue another approval under this conversation's saved name/);
-      } else if (test.fork || test.newRequest || ["fewer permissions", "more permissions", "changed name"].includes(test.label)) {
+        assert.match(reply.text, /The name is in use, and the earlier conversation still holds it/);
+      } else if (test.newRequest || test.rename) {
         assert(!id && o.pendingOf(reply.text) && authority.requests.size === requests + 1, reply.text);
         if (test.newRequest) {
           assert(reply.text.includes(o.foreign), reply.text);
@@ -420,7 +386,6 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
     delete authority.availability.resumeReply;
     delete authority.availability.withheldSpace;
     delete authority.availability.unavailableSpace;
-    delete authority.availability.refuseHeldName;
     if (test.corrupt) o.withCorruptRecord(false);
     if (test.unavailable === "pins") o.withChangedPins(false);
   }

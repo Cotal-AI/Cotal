@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { mintLifecycleUid } from "@cotal-ai/core";
 import {
   actorLedgerDir, findActorUnified, findInteractiveActor, findManagedActor, grantActor, grantManagedActor,
-  hashActorToken, ledgerAuthorizeAgentExchange, loadActorLedger, managedActorLedgerDir, revokeManagedActorIf, supersedeConversationGrant,
+  loadActorLedger, managedActorLedgerDir, revokeManagedActorIf,
   withManagedGrantTransaction, type ManagedGrantTransaction,
 } from "../src/ledger.js";
 
@@ -70,33 +70,6 @@ try {
   check("a managed row cannot be re-granted interactively", () => assert.throws(() => grantActor(dir, { owner, actor: "worker", scope: [], allowSubscribe: [], allowPublish: [] }), /managed agent/));
   check("foreground custody is a closed shape", () => assert.throws(() => grantManagedActor(dir, { ...input, actor: "bad", custody: { kind: "foreground", instanceId: manager } } as never), /foreground custody carries no other field/));
   check("a rejected custody writes no row", () => assert.equal(findActorUnified(dir, owner, "bad"), undefined));
-  check("a conversation grant switches lifecycle in place and leaves child exchange live", () => {
-    const actor = `pa_${"b".repeat(26)}`;
-    const { scope, allowSubscribe, allowPublish } = input;
-    const foreground = { kind: "foreground" as const };
-    const previous = { ...input, actor, custody: foreground, scope: ["spawn"], allowSubscribe: ["team.>"], tokenHash: hashActorToken("previous") };
-    grantManagedActor(dir, previous);
-    const child = grantManagedActor(dir, { ...input, actor: "child", parent: `${owner}.${actor}`, allowSubscribe: ["team.work"], tokenHash: hashActorToken("child") });
-    const renew = () => ledgerAuthorizeAgentExchange(dir, owner, "child", "child");
-    assert.equal(renew().lifecycleUid, child.lifecycleUid);
-    const next = { scope: ["spawn"], allowSubscribe: ["team.>"], allowPublish, lifecycleUid: mintLifecycleUid(), tokenHash: hashActorToken("next") };
-    const request = { owner, actor, previousLifecycleUid: previous.lifecycleUid, next };
-    assert.throws(() => supersedeConversationGrant(dir, { ...request, previousLifecycleUid: mintLifecycleUid() }), /preceding lifecycle/);
-    assert.equal(renew().lifecycleUid, child.lifecycleUid);
-    const current = supersedeConversationGrant(dir, request);
-    assert.equal(current.lifecycleUid, next.lifecycleUid);
-    assert.equal(supersedeConversationGrant(dir, request).grantedAt, current.grantedAt);
-    assert.throws(() => supersedeConversationGrant(dir, { ...request, next: { ...next, scope } }), /retry does not match/);
-    assert.throws(() => ledgerAuthorizeAgentExchange(dir, owner, actor, "previous"), /unknown agent or wrong secret/);
-    assert.equal(ledgerAuthorizeAgentExchange(dir, owner, actor, "next").lifecycleUid, next.lifecycleUid);
-    assert.equal(revokeManagedActorIf(dir, owner, actor, { lifecycleUid: uid, custody: foreground }), "superseded");
-    assert.equal(renew().lifecycleUid, child.lifecycleUid);
-    const narrowed = { ...next, allowSubscribe, lifecycleUid: mintLifecycleUid(), tokenHash: hashActorToken("narrowed") };
-    supersedeConversationGrant(dir, { owner, actor, previousLifecycleUid: next.lifecycleUid, next: narrowed });
-    assert.throws(renew, /narrowed since spawn/);
-    assert.equal(revokeManagedActorIf(dir, owner, actor, { lifecycleUid: narrowed.lifecycleUid, custody: foreground }), "revoked");
-    assert.throws(() => supersedeConversationGrant(dir, request), /existing foreground conversation grant/);
-  });
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

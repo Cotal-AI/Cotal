@@ -769,10 +769,12 @@ without a known account, before clearing its login and registrations. It names a
 sign-in for the account that requested the approval. `cotal meshes rm` and `cotal space forget`
 leave the resumable identities live at their authorities.
 
-`cotal app-identity reap` retires the selected mesh's saved conversations whose server process no
-longer exists, except when they hold an approval the space supports resuming. The connector runs it
-after each signed-in connection, so a connection never waits for that cleanup. Like `agent-bearer`,
-it skips the connector-seed boot gate.
+`cotal app-identity reap` checks saved records for the selected mesh whose server process no longer
+exists. It clears unclaimed requests after exact recovery and leaves issued approvals in force.
+For issued approvals without a resume proof, it discards the raw exchange secret while keeping
+the material needed for exact retirement. Clean plugin shutdown also discards that raw secret.
+The connector runs the check after each signed-in connection, so a connection never waits for it.
+Like `agent-bearer`, it skips the connector-seed boot gate.
 
 
 ## auth revoke-credential [#auth-revoke-credential]
