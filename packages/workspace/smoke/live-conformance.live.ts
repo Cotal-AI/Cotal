@@ -107,7 +107,8 @@ const env = cliEnv(forwarded);
 const anchor = recordSmokeSandbox({ root: sandbox.ROOT, cotalHome: sandbox.COTAL_HOME, xdgConfigHome: sandbox.XDG_CONFIG_HOME });
 
 const staticAuth = process.env.COTAL_LIVE_STATIC_AUTH === "1";
-writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${staticAuth ? ", auth: static" : ""} }\nchannels:\n  general: { description: Live conformance. }\n`);
+const brokerAuth = staticAuth ? ", auth: static" : process.env.COTAL_LIVE_OPEN_MESH === "1" ? ", auth: false" : "";
+writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${brokerAuth} }\nchannels:\n  general: { description: Live conformance. }\n`);
 mkdirSync(join(sandbox.ROOT, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(sandbox.ROOT, ".cotal", "agents", "default.md"), "---\nname: default\n---\nYou are a test seat. Follow the owner's instructions exactly.\n");
 
@@ -185,6 +186,7 @@ try {
         result.otherModel = otherModel;
         const ctx: RunCtx = {
           turnMs: TURN_MS,
+          nativeExpected: h.name === "opencode" ? brokerAuth !== ", auth: false" && /^(?:opencode\s+)?v?2\.0\.20$/i.test(result.version) : undefined,
           otherModel,
           cwd,
           fileExists: (file) => existsSync(join(cwd, file)),
@@ -225,7 +227,7 @@ try {
   console.log(`\nresults: ${join(OUT, "results.md")}`);
   if (process.env.COTAL_LIVE_KEEP !== "1") for (const dir of new Set([scratch, SEAT_TMP])) rmSync(dir, { recursive: true, force: true });
 }
-const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && r.harness === "pi"))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
+const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && (r.harness === "pi" || r.harness === "opencode")))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
 process.exit(failed ? 1 : 0);
 
 /** Use the sandbox's ordinary observer grant, which is not the owner caller. */
