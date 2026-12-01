@@ -228,8 +228,9 @@ if (process.platform !== "win32") {
   mkdirSync(dirname(dir), { recursive: true });
   symlinkSync(stored, dir);
   const ino = lstatSync(dir).ino;
-  for (const kind of ["absent destination", "file destination"]) {
+  for (const kind of ["absent destination", "file destination", "link loop"]) {
     if (kind === "file destination") writeFileSync(stored, "fixture");
+    if (kind === "link loop") { rmSync(stored); symlinkSync(dir, stored); }
     const v = version(), list = run(["ext", "list", "--json"]), refusal = JSON.parse(list.stdout);
     check(`version is partial for a linked inventory with ${kind}`, v.status === 4 && v.doc.completeness === "partial" &&
       v.doc.result.version === VERSION && v.doc.warnings.some((w: { code: string }) => w.code === "EXTENSIONS_UNREADABLE") &&
@@ -241,7 +242,12 @@ if (process.platform !== "win32") {
   mkdirSync(stored);
   const empty = version();
   check("a linked directory without a manifest still has an empty readable inventory", empty.status === 0 && empty.doc.result.extensions.length === 0);
-  writeFileSync(join(stored, "extensions.json"), JSON.stringify({ extensions: [{ pkg: "fixture-version", version: "1.0.0", commands: [] }] }));
+  const manifest = join(stored, "extensions.json");
+  symlinkSync(manifest, manifest);
+  const manifestLoop = version();
+  check("a loop in the manifest alone keeps the manifest repair remedy", manifestLoop.status === 4 && manifestLoop.doc.error.remedy.includes("ext seed --repair") && lstatSync(manifest).isSymbolicLink());
+  rmSync(manifest);
+  writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "fixture-version", version: "1.0.0", commands: [] }] }));
   const restored = version();
   check("restoring the linked directory restores its extension rows", restored.status === 0 && restored.doc.result.extensions[0]?.package === "fixture-version" && lstatSync(dir).ino === ino);
 }
