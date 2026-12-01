@@ -166,6 +166,15 @@ function closeRunOutOfBand(events: AguiEmitterHolder<Merged<OpenCode2Record>> | 
   return events.closeRun(Date.now());
 }
 
+/** OpenCode's default location is also the location the connector reads for its MCP inventory. */
+async function createRootSession(api: OpenCodeApi, title: string) {
+  const { data } = await api<{ data?: { id?: string; location?: { directory?: unknown } } }>(
+    "/api/session", { method: "POST", body: JSON.stringify({ title }) }, 10_000,
+  );
+  const directory = data?.location?.directory;
+  return { id: data?.id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined };
+}
+
 /** Validate and register one session before queuing its agent start. */
 async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>> {
   const config = configFromEnv();
@@ -633,16 +642,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     try {
       await meshReady;
       if (controller.signal.aborted) return undefined;
-      const res = await opencodeApi<{ data?: { id?: string; location?: { directory?: unknown } } }>(
-        "/api/session",
-        { method: "POST", body: JSON.stringify({ title: `cotal:${config.space}:${config.name}` }) },
-        10_000,
-      );
-      const id = res.data?.id;
+      const { id, directory } = await createRootSession(opencodeApi, `cotal:${config.space}:${config.name}`);
       if (id) {
         createdSession = sessionID = id;
-        const directory = res.data?.location?.directory;
-        if (typeof directory === "string" && isAbsolute(directory)) createdDirectory = directory;
+        createdDirectory = directory;
         agent.setContextId(id);
         process.stderr.write(`[cotal-session] ${id}\n`);
       } else log("session.create returned no id");
