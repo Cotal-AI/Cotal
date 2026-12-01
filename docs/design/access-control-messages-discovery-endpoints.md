@@ -3,8 +3,8 @@
 Status: design draft, revision 6, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 85f9c67663 (SPEC §15, "Tags and access rules"), which already
 has the management actions `tags` and `access`, a person as a rule target and the audit trail (§15.6),
-together with seven changes to it that its plan author confirmed on 1 Dec and that are listed under
-"Tags in an object-side rule". Code citations are at main 5cd2165efe. The owner asked for a general
+together with eight changes to it that its plan author confirmed on 1 Dec and that are listed under
+"Whose tags a rule reads". Code citations are at main 5cd2165efe. The owner asked for a general
 model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities and we
 have access, and somehow it needs to be general."
 
@@ -240,17 +240,21 @@ side and the writer's scope on it. A rule is never both.
 Admission never originates `tags` or `access`. Forbids follow the same two sides: "my agents may not"
 on the subject side, "these may not act on my thing" on the object side.
 
-**Tags in an object-side rule.** Ana writes "nobody except agents tagged `team:eng` may message Blue".
-If Bo's own tagging counted, Bo could tag himself into the exception. If the rule read every writer's
+**Whose tags a rule reads.** Ana writes "nobody except agents tagged `team:eng` may message Blue". If
+Bo's own tagging counted, Bo could tag himself into the exception. If the rule read every writer's
 assignment and held each to the tag edit check of §15.2, Ana's rule would stop every other member from
-using that tag on their own agents. So an object-side rule reads a tag only from an assignment whose
-owner key is the rule's recorded controller or, for a kind the space owner controls, the space owner.
-The test compares recorded identities. It does not evaluate `access`, so no rule can change which
-assignments another rule reads, and a forbid on management cannot remove its own evidence. That holds
-for a tag in `who`, in `which` and in any exception. An assignment by anyone else is not read by the
-rule, so it neither opens the rule nor is frozen by it, and adding it is not checked against the rule.
+using that tag on their own agents. So there is one trust rule, for rules written from either side: a
+rule reads a tag only from an assignment whose owner key is the rule author's owner, or the space
+owner where the space owner could have written the rule. For a `call` rule that leaves the service
+owner alone, because space ownership gives no authority over an endpoint. The test compares recorded
+identities. It does not evaluate `access`, so no rule can change which assignments another rule
+reads, and a forbid on management cannot remove its own evidence. It holds for a tag in `who`, in
+`which` and in any exception. An assignment by anyone else stays a label that people can see. No rule
+reads it, so it neither opens a rule nor is frozen by one, and adding it is checked against no rule.
 Bo tagging a channel `public` does not put it under the space owner's admission for channels tagged
-`public`.
+`public`, and Bo tagging his own agent `team:eng` does not put it into the space owner's grant for
+that tag. Whoever writes a grant decides who is in it. A member who wants their own agents in writes
+their own rule over their own tags, capped at what they hold.
 
 This rests on changes in the base that the tags plan's author confirmed on 1 Dec and that the
 follow-up to draft 11280 carries. Base §15.1 at head 85f9c67663 keys an assignment by object and tag
@@ -274,6 +278,10 @@ tagged first. The confirmed changes are:
    reads, so a tag is no longer frozen by name across the space.
 7. A refused edit names the blocking rule's ID only when the editor may read that rule. Otherwise it
    carries no ID and says that a rule the editor cannot see uses the tag.
+8. The trust rule above holds for every rule, whichever side wrote it. The tag-writer cap of §15.3
+   then becomes the author's cap, because a tag a rule reads was written by the author's side or by
+   the space owner. A repeated add by a live writer under the same owner replaces a recorded writer
+   who is retired, and the audit trail keeps both.
 
 Reading and editing are therefore two checks. Whose assignment a rule reads is the identity test
 above. Whether an edit may happen is the editor's authority: whoever adds or removes an assignment
@@ -435,16 +443,16 @@ Seven rules hold for every row:
    before any rule (Cotal issue 11670), and no channel, role or call rule is practical until that is
    measured and the bound decided.
 3. **Who is reissued.** Reissue follows the paths a change touches, not the rule's action. A change
-   whose whole effect lies on mediated paths reissues nobody. The whole effect includes what the
-   change implies through "hidden means unreachable", through inheritance from a launcher and through
-   tags. A change that alters any compiled row follows §15.4 and §15.5 for the principals whose rows
-   change. A `message` forbid between agents reissues nobody. A `message` forbid on a role removes a
-   queue-entry row, and hiding a channel from one of its readers removes a subscribe row, so each
-   reissues that principal. A tag write is a policy change on the same terms. Its whole effect is
-   computed at the write, it can be previewed like a rule write, and it is refused under the size
-   rule when a credential it changes would not fit. It is refused for authority only as "Tags in an
-   object-side rule" says, when its editor could not write a rule that reads the assignment. A
-   reissue it causes is the authority's own act, under the fences of the rule that read the tag.
+   whose whole effect lies on mediated paths reissues nobody. The whole effect includes what the change
+   implies through "hidden means unreachable", through inheritance from a launcher and through tags. A
+   change that alters any compiled row follows §15.4 and §15.5 for the principals whose rows change. A
+   `message` forbid between agents reissues nobody. A `message` forbid on a role removes a queue-entry
+   row, and hiding a channel from one of its readers removes a subscribe row, so each reissues that
+   principal. A tag write is a policy change on the same terms. Its whole effect is computed at the
+   write, it can be previewed like a rule write, and it is refused under the size rule when a credential
+   it changes would not fit. It is refused for authority only as "Whose tags a rule reads" says, when
+   its editor could not write a rule that reads the assignment. A reissue it causes is the authority's
+   own act, under the fences of the rule that read the tag.
 4. **An upgrade stops nothing.** Installing a release that carries this design changes no credential
    and no path. Each mode below starts at an explicit policy write.
 5. **Who may enforce.** A decision is enforced by the broker, by a trusted component of the space
