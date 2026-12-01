@@ -83,7 +83,7 @@ function structuredPlan(opts: LaunchOpts, nativeEnv: Record<string, string>): St
   if (!bin) throw new Error(`Structured Claude Code requires the direct Linux runtime and Claude Code ${STRUCTURED_VERSION}.`);
   if (!trusted(opts.cwd, nativeEnv)) throw new Error("Trust this working directory in Claude Code before launching a structured seat.");
   const permissionMode = permission(opts);
-  const args = [...structuredArgs(), "--permission-mode", permissionMode, "--disallowedTools", "EnterPlanMode,ExitPlanMode",
+  const args = [...structuredArgs(), "--permission-mode", permissionMode, "--allowedTools", "mcp__cotal__*", "--disallowedTools", "EnterPlanMode,ExitPlanMode",
     "--settings", JSON.stringify({ fastMode: false, ultracode: false, ...(opts.reasoningEvents ? { showThinkingSummaries: true } : {}) })];
   if (opts.model) args.push("--model", opts.model);
   if (opts.variant) args.push("--effort", opts.variant);

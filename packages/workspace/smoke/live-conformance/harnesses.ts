@@ -362,7 +362,7 @@ export function claudeStructured(provider: MockProvider | undefined): Harness {
         projects: { [dirs.cwd]: { hasTrustDialogAccepted: true } },
         mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
       });
-      return { ...setup, launchOptions: { ...setup.launchOptions, "seat-mode": "structured" } };
+      return { ...setup, env: { ...setup.env, ...(route() === "mock" ? { ENABLE_TOOL_SEARCH: "false" } : {}) }, launchOptions: { ...setup.launchOptions, "seat-mode": "structured" } };
     },
   };
 }

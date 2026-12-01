@@ -136,6 +136,7 @@ try {
       mkdirSync(cwd, { recursive: true });
       const launch = async (name: string, extra: { askPermissions?: true; reasoningEvents?: true; variant?: string; launchOptions?: Record<string, string> } = {}): Promise<SeatProbe> => {
         const options = { ...setup.launchOptions, ...extra.launchOptions };
+        const providerCount = provider?.requests().length;
         const request = { name, agent: h.connector ?? h.name, model: h.model, cwd, ...extra, ...(Object.keys(options).length ? { launchOptions: options } : {}) };
         const seat = await mesh.spawn(request).catch(async (e: Error) => {
           // The Manager answers "uncertain" when a seat has not joined in its 30 s wait and is still
@@ -160,6 +161,7 @@ try {
           mesh, seat, harness: h,
           frames: () => frames.get(key) ?? [],
           ...(provider ? {
+            discoveryQuiet: provider.requests().length === providerCount,
             providerSaw: (since: number) => provider.requests().filter((r) => r.at >= since).map((r) => r.text),
             nativeInput: (token: string) => provider.requests().filter((r) => r.last.includes(token)).map((r) => ({ images: r.images, last: r.last })),
           } : {}),

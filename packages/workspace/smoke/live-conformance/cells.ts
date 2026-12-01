@@ -30,6 +30,7 @@ export interface SeatProbe {
   providerSaw?(since: number): string[];
   nativeInput?(token: string): ReadonlyArray<{ images: number; last: string }>;
   attachRefused?(): boolean;
+  discoveryQuiet?: boolean;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -406,8 +407,12 @@ export const CELLS: [number, string, Cell][] = [
     const native = p.nativeInput?.(t);
     const nativeImage = native !== undefined && native.length === 1 && native[0]!.images === 1;
     const privateText = !p.frames().slice(image.at).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TEXT_MESSAGE_START" && e.role === "user"));
-    const ok = refused && attach && !steer.ok && steer.code === "unimplemented" && color && privateText && (native === undefined || nativeImage);
-    return cell(25, "structured launch", ok ? "pass" : "fail", `input refused ${refused}, attach refused ${attach}, steer ${steer.ok ? "accepted" : steer.code}, assistant token and color ${color}, image in native input ${native === undefined ? "not observed" : nativeImage}, private user text ${privateText}`);
+    await until(() => idle(p), 30_000);
+    const toolToken = token("STRUCTURED-MCP");
+    const tool = await turnFor(p, p.harness.prompt(`Call the cotal_orientation tool, then reply with ${toolToken}.`, `ECHO:${toolToken}`), toolToken, ctx.turnMs);
+    const meshTool = tool.replied && Boolean(await until(() => p.frames().slice(tool.at).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TOOL_CALL_START" && String(e.toolCallName).endsWith("cotal_orientation"))), ctx.turnMs));
+    const ok = refused && attach && !steer.ok && steer.code === "unimplemented" && color && privateText && meshTool && p.discoveryQuiet !== false && (native === undefined || nativeImage);
+    return cell(25, "structured launch", ok ? "pass" : "fail", `input refused ${refused}, attach refused ${attach}, steer ${steer.ok ? "accepted" : steer.code}, assistant token and color ${color}, image in native input ${native === undefined ? "not observed" : nativeImage}, Cotal tool ${meshTool}, private user text ${privateText}, quiet discovery ${p.discoveryQuiet ?? "not observed"}`);
   }],
 ];
 
