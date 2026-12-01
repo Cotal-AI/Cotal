@@ -88,6 +88,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
     setPromptsPresence: async () => {},
     setSentPresence: async () => {},
     setOptionsPresence: async () => {},
+    setNativeControlsPresence: async () => {},
     nextSentSeqStart: () => 0,
     noteSentSeq: () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shown.push(v),
@@ -128,7 +129,7 @@ console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced
     const ac = new AbortController();
     const ep = {
       maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0,
-      setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setAgentEndpointPresence: async () => {},
+      setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {}, setAgentEndpointPresence: async () => {},
       runtimeId,
       servePrincipal: (spec: { handlers: Handler[] }) => { handlers = spec.handlers; return { ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => { ac.abort(); } }; },
     };
@@ -197,6 +198,7 @@ console.log("\nopenAgentEndpoint and the settings lane (R10 cold read)");
     setPromptsPresence: async () => {}, setSentPresence: async () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shownFlags.push(v),
     setOptionsPresence: async (v: { seq: number } | undefined) => void cursors.push(v),
+    setNativeControlsPresence: async () => {},
     runtimeId: "rt-options-1",
     servePrincipal: (spec: { handlers: Handler[] }) => {
       if (serving) throw new Error('this endpoint already serves "agent" on the principal route');
