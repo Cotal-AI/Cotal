@@ -1,6 +1,10 @@
 import { createRequire } from "node:module";
 
-const { version } = createRequire(import.meta.url)("../../package.json") as { version?: unknown };
+declare const retainedWorkerBuildVersion: string | undefined;
+
+const version = typeof retainedWorkerBuildVersion === "string"
+  ? retainedWorkerBuildVersion
+  : (createRequire(import.meta.url)("../../package.json") as { version?: unknown }).version;
 if (typeof version !== "string" || !version.trim())
   throw new Error("the cotal-lang package manifest has no version");
 
