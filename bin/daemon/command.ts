@@ -352,12 +352,18 @@ async function login(args: ParsedArgs): Promise<void> {
   ] }));
 }
 
+function requiredSpace(args: ParsedArgs, op: string): string {
+  const space = args.values.space;
+  if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", `cotal daemon ${op} needs --space <s>`);
+  if (!isDaemonSpaceName(space)) throw new CommandFailure("refused", "USAGE_INVALID", "space must be 1-64 characters of [A-Za-z0-9_-]", { native: { code: "BAD_FIELD" } });
+  return space;
+}
+
 /** Ask the running daemon whether it could register with a space. The daemon reads the space's
  *  public account identity and nothing else; no registration, credential or authority results. */
 async function connectCheckCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
-  const space = (args.values as { space?: string }).space;
-  if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon connect-check needs --space <s>");
+  const space = requiredSpace(args, "connect-check");
   const { paths, home } = resolveTarget(args);
   let reply;
   try {
@@ -387,8 +393,7 @@ async function connectCheckCommand(args: ParsedArgs): Promise<void> {
  *  approval and the operator's name binding happen elsewhere; this never activates or serves. */
 async function registerCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
-  const space = (args.values as { space?: string }).space;
-  if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon register needs --space <s>");
+  const space = requiredSpace(args, "register");
   const { paths, home } = resolveTarget(args);
   let reply;
   try {
@@ -421,9 +426,7 @@ async function registerCommand(args: ParsedArgs): Promise<void> {
  *  `disconnected` for a disconnect) exits 0; every other state is a refusal naming why. */
 async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service-disconnect" | "service-status"): Promise<void> {
   const presentation = presentationOf(args.values);
-  const space = (args.values as { space?: string }).space;
-  if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", `cotal daemon ${op} needs --space <s>`);
-  if (!isDaemonSpaceName(space)) throw new CommandFailure("refused", "USAGE_INVALID", "space must be 1-64 characters of [A-Za-z0-9_-]", { native: { code: "BAD_FIELD" } });
+  const space = requiredSpace(args, op);
   const { paths, home } = resolveTarget(args);
   let reply;
   try {
