@@ -8483,14 +8483,14 @@ rule writes. The writer fields are not editable except for the retired-writer re
 
 An agent-authored rule survives restarts and later lifecycles linked to the same permanent ID.
 Retirement here means permanent revocation of that ID, not the end of one lifecycle.
-At each evaluation a grant is capped by the access its author holds (§15.3). When that permanent
-ID is retired, the author holds no access and its grants supply none. A forbid has no such cap.
+At each evaluation a grant is capped by its author's authority (§15.3). When that permanent ID
+is retired, the author holds no access and its grants supply none. A forbid has no such cap.
 It remains in force within its recorded reach until a caller with `access` and authority to
 write that rule removes it. Retirement does not widen that authority. The authority MUST retain
 the rule's original delegation and reach after retirement. If it cannot verify that delegation,
 evaluation MUST fail closed, not skip the rule. The audit reader marks the retired author (§15.6).
-Retirement also leaves the agent's tag assignments on their objects. A rule reads them by
-assignment owner, not the current authority of the recorded tag writer (§15.3).
+Retirement also leaves the agent's tag assignments on their objects. A rule still reads them by
+assignment owner, but a retired recorded writer cannot supply the writer cap for a grant (§15.3).
 
 `who` selects agents or people. `which` selects objects of one kind, including people. A person
 can be the target even when `who` selects an agent. The action MUST permit the selected target
@@ -8644,13 +8644,22 @@ First determine the applicable forbids. A forbid matches using the stored select
 without testing whether its author holds the forbidden action. Then start with the space's
 independent grants, excluding forbidden access. An independent grant comes from the
 space's authority or membership and does not depend on any rule. Launch and other delegated
-grants retain their existing authority limits. Add a delegated rule's grant only if its author and,
-for an agent subject, the subject's owner hold the concrete access. The tag assignment is trusted
-by its owner key, not by the access held by the writer in `addedBy`. The rule author's access
-caps the grant whether or not its selectors use tags. Evaluate the caps against the same effective
+grants retain their existing authority limits. Add a subject-side delegated rule's grant only if
+its author and, for an agent subject, the subject's owner hold the concrete access. For each required
+tag, at least one assignment the rule can read MUST name a writer in `addedBy` who holds that access.
+One eligible assignment per tag is enough. An assignment whose writer lacks access neither supplies
+nor invalidates another writer's authority. These caps apply at each evaluation, not only when the
+tag or rule was written. They do not apply to a forbid. Evaluate the caps against the same effective
 access, including forbids. Keep adding justified grants until there are no more.
 Rules that depend only on each other do not create authority. Loss of a prerequisite removes the
 access it supported.
+
+A future object-side grant written by the object's controller is an admission. For an admission,
+the author's cap is `access` reaching that object, checked at each evaluation. The author need
+not hold the admitted action. If the author loses that authority or is retired, the admission
+supplies no access until an authorized writer writes it again. The tag-writer cap still requires
+one readable assignment per required tag whose recorded writer holds the admitted action. This
+revision does not define an admission record or write interface.
 
 An action is allowed only if at least one applicable source grants it and no applicable rule
 forbids it. A match on `may-not` overrides direct, launch, and rule grants, including exact grants
