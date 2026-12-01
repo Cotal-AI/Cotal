@@ -188,6 +188,21 @@ export function validateStatusArguments(args: ParsedArgs): void {
   }
 }
 
+/** The connector seed cursor when its last run failed. A cursor that cannot be read is reported as a gap. */
+function readFailedSeed(gaps: Gaps): ReturnType<typeof readCursor> {
+  try {
+    const cursor = readCursor();
+    if (cursor?.failed !== undefined) return cursor;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!(error instanceof UnreadableConnectorSelection)) {
+      const path = reconcileCursorPath();
+      gaps.add("EXTENSIONS_UNREADABLE", `the connector seed cursor at ${path} could not be read${code ? ` (${code})` : ""}`, { path });
+    }
+  }
+  return undefined;
+}
+
 /** `cotal status` — detailed, read-only diagnostics for the local machine + selected mesh. */
 export async function status(args: ParsedArgs): Promise<void> {
   validateStatusArguments(args);
@@ -216,17 +231,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   hints.push(...machineHints);
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
-  let seed: ReturnType<typeof readCursor>;
-  try {
-    const cursor = readCursor();
-    if (cursor?.failed !== undefined) seed = cursor;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (!(error instanceof UnreadableConnectorSelection)) {
-      const path = reconcileCursorPath();
-      gaps.add("EXTENSIONS_UNREADABLE", `the connector seed cursor at ${path} could not be read${code ? ` (${code})` : ""}`, { path });
-    }
-  }
+  const seed = readFailedSeed(gaps);
   const skewedExtensions = extensions.items?.filter((item) => item.package.startsWith("@cotal-ai/") && item.version !== machine.version) ?? [];
   const extensionWarnings: OutputWarning[] = skewedExtensions.length ? [{
     code: "EXTENSION_VERSION_SKEW",
