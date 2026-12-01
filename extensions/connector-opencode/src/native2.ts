@@ -15,7 +15,7 @@ interface Deps {
   running(): boolean;
 }
 
-/** Each listed route has a measured response on OpenCode 2.0.20. Other builds must be qualified separately. */
+/** These read routes were measured on OpenCode 2.0.20 and 2.4.3. Other builds must be qualified separately. */
 const ROUTES = {
   mcp: ["/api/mcp"],
   extensions: ["/api/plugin", "/api/skill"],
@@ -27,7 +27,7 @@ const ROUTES = {
 type Kind = keyof typeof ROUTES;
 type Header = ReturnType<typeof nativeHeaders>;
 
-const QUALIFIED_VERSION = /^(?:opencode\s+)?v?2\.0\.20$/i;
+const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(?:2\.0\.20|2\.4\.3)$/i;
 const READ_MS = 8500;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 

@@ -80,7 +80,7 @@ OpenCode uses the same native cell numbers:
 23. OpenCode refuses the unserved task view.
 24. OpenCode refuses a stale runtime, an unsupported write, and a state read for an unseen key.
 
-Run the OpenCode native cases on a machine with `@opencode/cli@2.0.20` on `PATH`:
+Run the OpenCode native cases with `@opencode/cli@2.0.20` or `@opencode/cli@2.4.3` on `PATH`:
 
 ```sh
 COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=opencode COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24 packages/workspace/smoke/live-conformance/run.sh

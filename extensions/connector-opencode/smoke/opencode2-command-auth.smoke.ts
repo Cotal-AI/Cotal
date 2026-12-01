@@ -65,9 +65,20 @@ import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwa
 import { opencodeConnector } from "../src/extension.js";
 import { openCodeHistoryRows } from "../src/native-history2.js";
 import { nativeHeaders } from "../src/native-rows2.js";
+import { opencodeNative2 } from "../src/native2.js";
 import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
+for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
+  const { dispatcher } = opencodeNative2({
+    api: async () => { throw new Error("catalog admission must not call OpenCode"); },
+    version, signal: new AbortController().signal, profileOwned: false,
+    session: () => undefined, sessionReady: async () => undefined, running: () => false,
+  });
+  check(`${version}: only qualified builds advertise native reads and never shared-profile accounts or writes`,
+    dispatcher.kinds.size === (qualified ? 6 : 0) && !dispatcher.kinds.has("accounts") && !dispatcher.actions?.size &&
+    (dispatcher.unsupported?.() === undefined) === qualified);
+}
 const historyPaths: string[] = [];
 const historyRows = await openCodeHistoryRows(async (path) => {
   historyPaths.push(path);
@@ -332,7 +343,7 @@ try {
     COTAL_OWNER: A, COTAL_ACTOR: "cody", COTAL_SENTINEL_CREDS: sentinelFile,
     COTAL_BEARER_CMD: JSON.stringify([process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile]),
     COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${(oc.address() as { port: number }).port}`,
-    COTAL_OPENCODE_VERSION: "opencode v2.0.20",
+    COTAL_OPENCODE_VERSION: "opencode v2.4.3",
     OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: "smoke-secret",
   });
   dispose = await bootPlugin2(ctx);

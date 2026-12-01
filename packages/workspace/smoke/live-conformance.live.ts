@@ -186,7 +186,7 @@ try {
         result.otherModel = otherModel;
         const ctx: RunCtx = {
           turnMs: TURN_MS,
-          nativeExpected: h.name === "opencode" ? brokerAuth !== ", auth: false" && /^(?:opencode\s+)?v?2\.0\.20$/i.test(result.version) : undefined,
+          nativeExpected: h.name === "opencode" ? brokerAuth !== ", auth: false" && /^(?:opencode\s+)?v?(?:2\.0\.20|2\.4\.3)$/i.test(result.version) : undefined,
           otherModel,
           cwd,
           fileExists: (file) => existsSync(join(cwd, file)),
