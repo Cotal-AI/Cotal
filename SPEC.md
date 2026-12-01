@@ -1427,6 +1427,24 @@ exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry 
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
 
+Agent-secret and hosted IdP exchanges MUST cap a bearer at its root credential's expiry, rounded
+down to Unix seconds. An embedded IdP bridge whose legacy mint hook supplies only a credential ID
+keeps the existing IdP proof and session bounds, without a bearer root cap. The connect authority
+still checks the live root row. The broker JWT MUST end no later than the expiry of its checked
+credential row, without extending any earlier deadline that applies to the view.
+
+Authenticated managed-agent exchange and service activation or renewal MAY extend the active
+root in place without changing its id. They may start a renewal only with more than 60 seconds and
+at most 30 days remaining and give that root 90 days from use. The host touches the observed open
+issuance gate before changing the root. The update checks both the observed root revision and the
+auth stream sequence acknowledged by the touch. The host gives the writes one second and does not
+resend an ambiguous write. It checks the 60-second margin before each publish to leave room for
+clock differences and delayed delivery. Neither the host timeout nor the margin bounds when the
+broker commits: a write delayed beyond the margin could still land. Service renewal
+writes the native root before its endpoint gate expiry. Newly issued service and caller material
+must keep the earlier of those two expiries and any approval deadline. Neither an expired root
+nor an expired endpoint gate authorizes renewal. Chat lifetimes do not change.
+
 User bearer readers accept `ver: 1` and `ver: 2`. A version 2 bearer carries `act.agentUid`
 alongside `act.lifecycleUid` and MUST NOT carry `act.view`. The agent UID is `ag_` followed by 26
 lowercase base32 characters (`a-z2-7`). The agent UID is an identity reference, not proof of
@@ -1475,8 +1493,9 @@ serving epoch equal the presented ones, `row.exp` is in the future, and the serv
 gate is a candidate for this owner with a process epoch equal to the row's. The stamped `exp` is the
 row's, and the bearer TTL is bounded by it. The callout MUST re-run the same check, without the
 signature comparison, against a fresh read at connect. It mints the `session-caller` profile for that
-one session and binds the minted connection's expiry to the grant's, which is the static arm's
-expiry, rather than the bearer's. The auth service's host-issuer connection performs both reads and
+one session and binds the minted connection's expiry to the earlier of the grant's expiry (the
+static arm's expiry) and the checked credential row's expiry, rather than the bearer's. The auth
+service's host-issuer connection performs both reads and
 holds only `STREAM.INFO` and the leader-served `STREAM.MSG.GET` on `KV_cotal_sessions_<space>`: no
 Direct Get and no write on that store.
 The `transfer-writer` view carries a required `act.transferWriter` claim `{instanceId, hex}` and is
@@ -2336,18 +2355,26 @@ frozen by another operation or a freeze it loses after the recheck held, is a he
 registration keeps process epoch 0; a pre-activation re-registration advances it. Activate requires
 the gate open with a live approval and native root, the request witness to be the current stamp's,
 and then lands the monotonic `activationIssued` CAS unless it already holds. Renew requires the same
-and an activated gate, and writes nothing. Both answer `credential` with a fresh access bearer and
+and an activated gate. Both may attempt the root extension described above, using the endpoint gate
+mirror as the renewal-window deadline. Activate and renew require a current interactive CLI or web
+grant for the owner, including when the request presents a service renewal proof. The host checks
+that grant before binding either request, when rechecking root renewal, and before releasing
+fresh material. Without the grant the request is `denied` `permission-denied` (403). This check
+does not revoke existing service material or change what a service proof may read.
+Both answer `credential` with a fresh access bearer and
 renewal proof whose expiries are fixed when the door admits the request: at most 60 s and 24 h, and
-never past the native root's or the approval's expiry. Material that cannot be minted is `expired`
-only once its fixed access expiry has passed; any other failure answers 503, and the replay mints.
+never past the earliest of the native root, its endpoint gate mirror and the approval expiry.
+Material that cannot be minted is `expired` only once its fixed access expiry has passed. Any other
+failure answers 503, and the replay mints.
 A replay of either mints replacement material for the same current registration; earlier material
-keeps its own expiry. Ready requires the same as
-renew, plus the native name binding at the witness's revision, and writes the service-reported status
+keeps its own expiry. Ready requires the current witness, live approval and native root, open
+activated gate and native name binding at the witness's revision, and writes the service-reported status
 `ready` at the witness's process epoch and spec revision, with `reportedAt` in Unix seconds, fenced on
 the gate's epoch. It answers `ready`. Every write of a serving request goes through its own
 invocation, whose effect credential publishes exactly its intent and index keys and that operation's
-effect keys (the endpoint gate for register and activate, the spec and governance head for register,
-the status for ready), and publishes and reads back exactly the submitted artifacts. The
+effect keys: the endpoint gate, spec and governance head for register; the endpoint gate, native
+issuance gate and exact root credential row for activate and renew; and the status for ready.
+Registration publishes and reads back exactly the submitted artifacts. The
 credential also grants an exact Direct Get on each records key the operation reads, but the
 registry's KV handles are bound without Direct Get: every auth and records read of a serving
 effect is a leader message get (`STREAM.MSG.GET` last by subject) under the base read grant. The

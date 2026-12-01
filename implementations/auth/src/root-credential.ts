@@ -22,7 +22,7 @@
  * production issuance runs no takeover/retirement barrier).
  *
  * ROOT IS INCARNATION-WIDE (SPEC 13.1, ratified 2026-07-16): ONE root credential per incarnation,
- * re-stamped (the same id returned) on every exchange for the incarnation's whole 90d life — NOT
+ * re-stamped (the same id returned) on every exchange for the incarnation's live root — NOT
  * a fresh id per exchange. This is deliberate and is what makes revocation total: one
  * `cred.<uid>.<credid>` row revoke denies EVERY bearer of the incarnation at once (they all carry
  * that id). It also removes the "unobserved fresh-credential release" ambiguity a per-exchange
@@ -34,6 +34,8 @@
  */
 import { EpEnvelopeError, mintLifecycleUid } from "@cotal-ai/core";
 import { grantCommandLine } from "./grant-command.js";
+import { renewAgentRoot } from "./agent-root-renewal.js";
+import { rootRenewalDue } from "./root-renewal-write.js";
 import type { ActorKind, ActorRow } from "./ledger.js";
 import {
   assertOrdinaryRegistryMutation,
@@ -53,11 +55,8 @@ import {
   type CredentialLedgerRow,
 } from "./credential-ledger.js";
 
-/** Root-credential row lifetime (ms — ledger-row `exp` rides milliseconds). LONG by design: a
- *  root credential lives with its incarnation, and its ROTATION is a family-revoke barrier
- *  (takeover/retirement) that production issuance does not run in R1 — an expired root refuses
- *  every new exchange/connect until the actor is re-granted (a fresh incarnation). Named
- *  residual: rotation wiring is the takeover slice's job, not a TTL policy knob here. */
+/** Root credential lifetime from initial mint or eligible use, in milliseconds. An expired
+ * root cannot renew. Rotation still requires the family-revoke barrier. */
 export const ROOT_CREDENTIAL_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 
 const NO_REPAIR_COORDINATES = "Ask the operator who granted this identity to provision a fresh lifecycle with the same access.";
@@ -102,11 +101,13 @@ export async function ensureRootCredential(
   reg: LifecycleRegistry,
   args: { owner: string; actor: string; lifecycleUid: string; managerInstance: string; now?: () => number },
   repair?: () => readonly [row: (ActorRow & { kind: ActorKind }) | undefined, space: string],
-): Promise<string> {
+  recheckUse?: () => Promise<void>,
+): Promise<{ credentialId: string; expiresAtMs: number }> {
   await assertOrdinaryRegistryMutation(reg, args);
   const now = args.now ?? Date.now;
   const { owner, actor, lifecycleUid } = args;
   const holder = `${owner}.${actor}`;
+  let triedRenewal = false;
   for (let attempt = 0; attempt < 3; attempt++) {
     const head = await readLifecycleHeadForOperation(reg, owner, actor);
     if (head !== undefined && head.mapping.state === "active" && head.mapping.lifecycleUid === lifecycleUid && head.mapping.currentCredentialId !== undefined) {
@@ -124,7 +125,18 @@ export async function ensureRootCredential(
         try { if (repair) next = rootRepair(...repair()); } catch { /* A diagnostic read cannot change the refusal. */ }
         throw new EpEnvelopeError("permission-denied", `The root credential for "${owner}/${actor}" expired at ${new Date(row.exp).toISOString()} (UTC). ${next}`);
       }
-      return credid;
+      if (!triedRenewal && recheckUse && rootRenewalDue(row.exp, now())) {
+        triedRenewal = true;
+        await renewAgentRoot(reg, { owner, actor, lifecycleUid, credentialId: credid }, ROOT_CREDENTIAL_TTL_MS, recheckUse).catch(() => {});
+        await recheckUse();
+        const latest = await readCredRow(reg, lifecycleUid, credid);
+        const current = await readLifecycleHeadForOperation(reg, owner, actor);
+        if (!latest || latest.state !== "active" || latest.exp <= now() || current?.mapping.state !== "active"
+          || current.mapping.lifecycleUid !== lifecycleUid || current.mapping.currentCredentialId !== credid)
+          throw new EpEnvelopeError("permission-denied", "re-exchange for a fresh bearer");
+        return { credentialId: credid, expiresAtMs: latest.exp };
+      }
+      return { credentialId: credid, expiresAtMs: row.exp };
     }
 
     // Activation (idempotent; refuses the R1 takeover-gap and every foreign/retiring state).
@@ -132,12 +144,13 @@ export async function ensureRootCredential(
 
     // Mint RELEASE-LAST under the open gate: active row durable FIRST, gate finalize, head CAS.
     const credentialId = mintLifecycleUid();
+    const expiresAtMs = now() + ROOT_CREDENTIAL_TTL_MS;
     const staged = await stageAgentMint(reg, {
       lifecycleUid,
       credentialId,
       holderPrincipal: holder,
       sourceChain: ["root"],
-      exp: now() + ROOT_CREDENTIAL_TTL_MS,
+      exp: expiresAtMs,
     });
     try {
       await finalizeAgentMint(reg, staged);
@@ -151,7 +164,7 @@ export async function ensureRootCredential(
     }
     try {
       await setCurrentRootCredential(reg, { owner, actor, lifecycleUid, credentialId });
-      return credentialId;
+      return { credentialId, expiresAtMs };
     } catch (e) {
       // The stamp lost (a sibling exchange won the head CAS, or the head moved). Our finalized
       // row was NEVER exported (release-last), so revoke it — the family carries no live orphan —

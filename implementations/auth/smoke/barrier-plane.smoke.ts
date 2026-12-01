@@ -34,6 +34,12 @@ import { deriveOwnerToken, openAuthAuthorityPlane } from "../src/index.js";
 import { authorityBarrierGrants, barrierExecutorSettlementGrants, openAuthorityClient } from "../src/authority-client.js";
 import { makeDeliveryAdminEvictor } from "../src/barrier-evict.js";
 import { ensureRootCredential } from "../src/root-credential.js";
+import { renewAgentRoot } from "../src/agent-root-renewal.js";
+import { rootRenewalDue } from "../src/root-renewal-write.js";
+import { authorizeConnectCredential, openConnectReader } from "../src/connect-reader.js";
+import type { ValidatedUserToken } from "../src/token.js";
+import { isCasLoss } from "@cotal-ai/core";
+import { grantActor, grantManagedActor, ledgerAuthorizeAgentExchange, newActorToken, revokeActor } from "../src/ledger.js";
 import { observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "../src/lifecycle-registry.js";
 import { credRowKey, enumerateOperationIntents, markLedgerRowRevoked, parseLedgerRow, runAgentTakeoverBarrier, type EvictPrincipal } from "../src/credential-ledger.js";
 import { runAgentRetirementBarrier, type RetirementDeps } from "../src/retirement-barrier.js";
@@ -97,6 +103,95 @@ async function checkRootMintAcrossTakeover(wreg: LifecycleRegistry, breg: Lifecy
   }
 }
 
+async function checkRootRenewalAcrossTakeover(wreg: LifecycleRegistry, breg: LifecycleRegistry, reader: Awaited<ReturnType<typeof openConnectReader>>) {
+  const day = 86_400_000, lifecycleUid = mintLifecycleUid();
+  const args = { owner: OWNER, actor: "renewal_freeze_race", lifecycleUid, managerInstance: "smoke" };
+  const { credentialId } = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 70 * day });
+  const key = credRowKey(lifecycleUid, credentialId), { authKv } = registryStores(wreg);
+  const before = (await authKv.get(key))!;
+  const original = parseLedgerRow(before.value, key);
+  const barrierKv = registryStores(breg).authKv, update = barrierKv.update;
+  // Pause containment before its first root state write. The takeover's own gate freeze still
+  // runs through the real broker, as does the renewal's competing conditional publish.
+  barrierKv.update = (k, ...rest) => {
+    if (k === key) return Promise.reject(new Error("smoke: containment paused at the root"));
+    return update.call(barrierKv, k, ...rest);
+  };
+  try {
+    let checks = 0;
+    const result = await renewAgentRoot(wreg, { ...args, credentialId }, 90 * day, async () => {
+      if (++checks !== 2) return;
+      await assert.rejects(runAgentTakeoverBarrier(breg, { ...args, opId: mintLifecycleUid() }, { evictPrincipal: okEvictor([]) }), /containment paused at the root/);
+    }).then(() => undefined, (error: unknown) => error);
+    const after = (await authKv.get(key))!, gate = await observeGate(breg, lifecycleUid);
+    check("the broker refuses a root extension after the takeover freeze wins",
+      checks === 2 && gate?.row.state === "frozen" && after.revision === before.revision && isCasLoss(result), result);
+    const refusal = await rejects(() => ensureRootCredential(wreg, { ...args, now: () => original.exp + 1 }));
+    check("the stamped root still refuses exchange at its original deadline during stalled containment", refusal.includes("expired at"), refusal);
+    const token = { owner: OWNER, act: { actor: args.actor, credentialId, lifecycleUid } } as ValidatedUserToken;
+    await authorizeConnectCredential(reader, token, () => original.exp - 1);
+    await assert.rejects(authorizeConnectCredential(reader, token, () => original.exp + 1), /expired at/);
+    check("connect admission still checks the original expiry against the broker row", true);
+  } finally { barrierKv.update = update; }
+}
+
+async function checkRootRenewalAgainstRowMovement(wreg: LifecycleRegistry) {
+  const day = 86_400_000;
+  const { authKv } = registryStores(wreg);
+  const now = Date.now();
+  check("the renewal window excludes exactly 60 seconds and includes exactly 30 days",
+    !rootRenewalDue(now + 60_000, now) && rootRenewalDue(now + 60_001, now)
+    && rootRenewalDue(now + 30 * day, now) && !rootRenewalDue(now + 30 * day + 1, now));
+  for (const outcome of ["returning", "near_expiry", "revoke"] as const) {
+    const args = { owner: OWNER, actor: `renewal_${outcome}`, lifecycleUid: mintLifecycleUid(), managerInstance: "smoke" };
+    const remaining = outcome === "near_expiry" ? 45_000 : outcome === "returning" ? 5 * day : 20 * day;
+    const { credentialId } = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 90 * day + remaining });
+    const key = credRowKey(args.lifecycleUid, credentialId), before = (await authKv.get(key))!;
+    let checks = 0;
+    let seen: Awaited<ReturnType<typeof ensureRootCredential>> | undefined, error: unknown;
+    try {
+      const recheck = async () => { if (++checks === 1 && outcome === "revoke") await markLedgerRowRevoked(authKv, key); };
+      if (outcome === "revoke") await renewAgentRoot(wreg, { ...args, credentialId }, 90 * day, recheck);
+      else seen = await ensureRootCredential(wreg, args, undefined, recheck);
+    } catch (err) { error = err; }
+    const after = (await authKv.get(key))!, original = parseLedgerRow(before.value, key), current = parseLedgerRow(after.value, key);
+    if (outcome === "returning") {
+      check("authenticated use with five days left extends the exact stamped root",
+        error === undefined && seen?.credentialId === credentialId && seen.expiresAtMs === current.exp
+        && after.revision > before.revision && current.exp > original.exp
+        && JSON.stringify({ ...current, exp: original.exp }) === JSON.stringify(original), error);
+    } else if (outcome === "near_expiry") {
+      check("the last minute still permits exchange without renewing the root",
+        seen?.credentialId === credentialId && seen.expiresAtMs === original.exp
+        && checks === 0 && after.revision === before.revision && error === undefined, error);
+    } else {
+      check("the expected root revision prevents overwriting a revocation that precedes the gate touch",
+        isCasLoss(error) && current.state === "revoked" && current.exp === original.exp, error);
+    }
+  }
+}
+
+async function checkRootRenewalAfterParentLoss(wreg: LifecycleRegistry) {
+  const day = 86_400_000, lifecycleUid = mintLifecycleUid();
+  const args = { owner: OWNER, actor: "renewal_parent_change", lifecycleUid, managerInstance: "smoke" };
+  const parent = "renewal_parent", { actorToken, tokenHash } = newActorToken();
+  grantActor(dir, { owner: OWNER, actor: parent, scope: ["admin"], allowSubscribe: [], allowPublish: [] });
+  grantManagedActor(dir, { owner: OWNER, actor: args.actor, lifecycleUid, parent: `${OWNER}.${parent}`,
+    scope: [], allowSubscribe: [], allowPublish: [], tokenHash, custody: { kind: "foreground" } });
+  const { credentialId } = await ensureRootCredential(wreg, { ...args, now: () => Date.now() - 70 * day });
+  const key = credRowKey(lifecycleUid, credentialId), { authKv } = registryStores(wreg);
+  const before = (await authKv.get(key))!;
+  const gate = (await observeGate(wreg, lifecycleUid))!;
+  let reads = 0;
+  const refusal = await rejects(() => renewAgentRoot(wreg, { ...args, credentialId }, 90 * day, async () => {
+    if (++reads === 2) assert.equal(revokeActor(dir, OWNER, parent), true);
+    ledgerAuthorizeAgentExchange(dir, OWNER, args.actor, actorToken);
+  }));
+  check("a parent revoke after the gate touch refuses renewal without changing the root",
+    reads === 2 && refusal.includes("no longer granted") && (await observeGate(wreg, lifecycleUid))!.revision > gate.revision
+    && (await authKv.get(key))!.revision === before.revision, refusal);
+}
+
 async function checkRootMintRetryGuards(wreg: LifecycleRegistry, breg: LifecycleRegistry, retirementDeps: RetirementDeps) {
   const kv = registryStores(wreg).authKv;
   const { get, put } = kv;
@@ -121,7 +216,7 @@ async function checkRootMintRetryGuards(wreg: LifecycleRegistry, breg: Lifecycle
       } else if (scenario === "retired") {
         await runAgentRetirementBarrier(breg, { ...args, opId, frontierStreams: [epfStreamName(space), epwStreamName(space)] }, retirementDeps);
       } else {
-        winnerId = await ensureRootCredential(wreg, args);
+        ({ credentialId: winnerId } = await ensureRootCredential(wreg, args));
         assert.notEqual(credRowKey(lifecycleUid, winnerId), stagedKey);
         await markLedgerRowRevoked(kv, credRowKey(lifecycleUid, winnerId));
       }
@@ -212,7 +307,7 @@ try {
   await createEndpointStreams(await jetstreamManager(writer.nc), new Kvm(writer.nc), space);
   const wreg = await openLifecycleRegistry(writer.nc, space);
   const uid1 = mintLifecycleUid();
-  const cred1 = await ensureRootCredential(wreg, { owner: OWNER, actor: "worker1", lifecycleUid: uid1, managerInstance: "smoke" });
+  const { credentialId: cred1 } = await ensureRootCredential(wreg, { owner: OWNER, actor: "worker1", lifecycleUid: uid1, managerInstance: "smoke" });
 
   // ---- the barrier connection under test ----
   barrier = await openAuthorityClient({ server: SERVERS, space, dataAccount, label: `cotal:auth-barrier:${space}`, grants: (id) => authorityBarrierGrants(space, id), log: quiet });
@@ -250,7 +345,7 @@ try {
   // old bug returned permission-denied here).
   check("C1: the head no longer names the revoked root credential after the takeover (slot cleared)",
     head1?.mapping.currentCredentialId === undefined, head1?.mapping);
-  const cred1b = await ensureRootCredential(wreg, { owner: OWNER, actor: "worker1", lifecycleUid: uid1, managerInstance: "smoke" });
+  const { credentialId: cred1b } = await ensureRootCredential(wreg, { owner: OWNER, actor: "worker1", lifecycleUid: uid1, managerInstance: "smoke" });
   check("C1: a successor root mint for the same lifecycle SUCCEEDS after the takeover (no wedge)",
     typeof cred1b === "string" && cred1b !== cred1, { cred1, cred1b });
   const head1b = await readLifecycleHeadForOperation(breg, OWNER, "worker1");
@@ -537,6 +632,9 @@ try {
   check("the seam's failure carries an honest note", typeof seamRes.note === "string" && seamRes.note.length > 0, seamRes.note);
 
   await checkRootMintAcrossTakeover(wreg, breg);
+  await checkRootRenewalAcrossTakeover(wreg, breg, await openConnectReader(writer.nc, space));
+  await checkRootRenewalAgainstRowMovement(wreg);
+  await checkRootRenewalAfterParentLoss(wreg);
   await checkRootMintRetryGuards(wreg, breg, wedgeDeps(okEvictor([])));
 
   // ---- E3. a garbled intent poisons the store LOUDLY (last: it breaks later enumerations) ----

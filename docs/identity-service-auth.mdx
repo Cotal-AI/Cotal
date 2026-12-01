@@ -343,7 +343,14 @@ const bridge = createIdpBridge({
 });
 ```
 
-`spaceSecret` is an identity-plane owner-derivation secret of at least 32 bytes, held by the auth service at runtime. The ledger supplies the current lifecycle UID. Both `authorizeActor` and `mintConnectCredential` are mandatory. The host must finalize durable authority before releasing that incarnation's live root credential ID and must not invent a fresh ID on each exchange.
+`spaceSecret` is an identity-plane owner-derivation secret of at least 32 bytes, held by the auth
+service at runtime. The ledger supplies the current lifecycle UID. Both `authorizeActor` and
+`mintConnectCredential` are mandatory. The host must finalize durable authority before returning
+the incarnation's live root. Return `{ credentialId, expiresAtMs }` to cap the bearer at the root's
+absolute expiry in milliseconds. The host must not invent a fresh ID on each exchange.
+Existing hooks that return only the credential ID still work. Their bearers keep the IdP proof and
+session bounds. The connect authority still checks the live credential row and caps the broker JWT
+at its expiry.
 
 ### Password proof
 

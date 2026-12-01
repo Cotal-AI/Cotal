@@ -907,12 +907,12 @@ export function openChatSessionAuthority(deps: ChatSessionAuthorityDeps): ChatSe
     const lists = { read: row.allowSubscribe, post: row.allowPublish };
     await assertPinCurrent(owner, row.parentPin, lists);
     // 4. The session's own root credential.
-    const credentialId = await ensureRootCredential(registry, { owner, actor, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance });
+    const { credentialId, expiresAtMs } = await ensureRootCredential(registry, { owner, actor, lifecycleUid: row.lifecycleUid, managerInstance: deps.managerInstance });
     // 5. Sign in memory.
     const window = chatBearerWindow(Math.floor(deps.now() / 1000), idpExp, row.expiresAt);
     if (window === undefined)
       throw new EpEnvelopeError("permission-denied", "the IdP proof or the chat session has no remaining life; nothing was signed");
-    const token = await issuer.issue({ owner, space, actor, scope: [], lifecycleUid: row.lifecycleUid, credentialId, ttlSec: window.ttlSec, notAfter: window.notAfter });
+    const token = await issuer.issue({ owner, space, actor, scope: [], lifecycleUid: row.lifecycleUid, credentialId, ttlSec: window.ttlSec, notAfter: Math.min(window.notAfter, Math.floor(expiresAtMs / 1000)) });
     // 6. Post-sign re-check: own row and head, the index, the parent pin. A mismatch discards the
     // signed bytes; the root credential stays.
     try {

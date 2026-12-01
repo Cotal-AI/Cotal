@@ -69,7 +69,7 @@ try {
   const actor = "calloutproof";
   const active = await activateLifecycle(reg, { owner, actor, managerInstance: "proof" });
   const uid = active.mapping.lifecycleUid;
-  const credentialId = await ensureRootCredential(reg, { owner, actor, lifecycleUid: uid, managerInstance: "proof" });
+  const { credentialId } = await ensureRootCredential(reg, { owner, actor, lifecycleUid: uid, managerInstance: "proof" });
   const credentialKey = credRowKey(uid, credentialId);
   const ledger = JSON.parse(new TextDecoder().decode((await authKv.get(credentialKey))!.value));
   const signing = await generateKeyPair("EdDSA");

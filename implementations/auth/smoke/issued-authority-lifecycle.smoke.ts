@@ -373,8 +373,8 @@ try {
     const activated = await activateLifecycle(reg, { owner, actor, managerInstance: "issuer-proof" });
     const uid = activated.mapping.lifecycleUid;
     const args = { owner, actor, lifecycleUid: uid, managerInstance: "issuer-proof" };
-    const credentialId = await ensureRootCredential(reg, args);
-    assert.equal(await ensureRootCredential(reg, args), credentialId);
+    const { credentialId } = await ensureRootCredential(reg, args);
+    assert.equal((await ensureRootCredential(reg, args)).credentialId, credentialId);
     const ledgerKey = credRowKey(uid, credentialId);
     const ledgerEntry = await read(authKv, ledgerKey);
     const ledger = ledgerEntry.value;

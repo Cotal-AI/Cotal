@@ -22,7 +22,7 @@ import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } 
 import {
   EpEnvelopeError, GOVERNED_TRAIT_URNS, VOID_SCHEMA, VOID_SCHEMA_ARTIFACT_DIGEST, VOID_SCHEMA_DIGEST, authorizeGuestServeGrant, compileContract, contractArtifactCanonicalBytes, contractDigest, contractRefToHex, contractStoreContext, endpointRegistrationBarrier, fetchContractArtifact,
   invokeCommand, mintConnectionEvictorCreds, mintLifecycleUid, mintMembershipObserverCreds, resolveService, serveAuthenticityOf, serveEndpoint, type EpCapability, type EpServeHandle, type GuestServeAuthenticity,
-  endpointToken, epAuthBucket, epgateKey, mintCreds, newIdentity, parseServiceAuthorityResult, publishContractArtifact, RECORD_KINDS, recordSpecKey,
+  credRowKey, endpointToken, epAuthBucket, epgateKey, mintCreds, newIdentity, parseServiceAuthorityResult, publishContractArtifact, RECORD_KINDS, recordSpecKey,
   recordStatusKey, recordsBucket, registerServiceInstance, serviceAuthorityRequestDigest, serviceWitnessDigest, setupSpaceStreams, singleDocumentClosure,
   type SecretStore, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
@@ -572,14 +572,32 @@ try {
   const ledgerlessEp = "org.example.ledgerless", ledgerless = cluster(ledgerlessEp, [cmd("lookup")]);
   const sg1 = await approved("c", ledgerlessEp, ledgerless), wg1 = await registered(sg1), actg1 = witnessReq("activate", wg1), credg1 = await credential("c", actg1);
   const withRow = await raw(on.url, instanceStatus(ledgerlessEp, sg1.instanceId), await idpProof("c"));
+  const ownerProof = { kind: "service-renewal", token: credg1.renewalProof } as const;
+  const rowlessRenewRequest = witnessReq("renew", wg1);
+  const liveRenew = await raw(on.url, rowlessRenewRequest, ownerProof);
+  const rootKey = credRowKey(wg1.principal.lifecycleUid, wg1.rootCredentialId);
+  const beforeGrantRemoval = await Promise.all([authKv.get(rootKey), gate(ledgerlessEp, sg1.instanceId), indexOf(ledgerlessEp, sg1.instanceId)]);
   revokeActor(stateDir, ownerC, "cli");
   const rowlessInstance = await raw(on.url, instanceStatus(ledgerlessEp, sg1.instanceId), await idpProof("c"));
   const rowlessIntent = await raw(on.url, opStatus(actg1), await idpProof("c"));
-  const ownProof = await raw(on.url, instanceStatus(ledgerlessEp, sg1.instanceId), { kind: "service-renewal", token: credg1.renewalProof });
+  const ownProof = await raw(on.url, instanceStatus(ledgerlessEp, sg1.instanceId), ownerProof);
+  const rowlessRenew = await raw(on.url, rowlessRenewRequest, ownerProof);
+  const rowlessActivate = await raw(on.url, witnessReq("activate", wg1), ownerProof);
+  const afterGrantRemoval = await Promise.all([authKv.get(rootKey), gate(ledgerlessEp, sg1.instanceId), indexOf(ledgerlessEp, sg1.instanceId)]);
   c.check("G1 an owner whose last interactive row is removed reads neither instance nor operation status by IdP (403)",
     withRow.status === 200 && [rowlessInstance, rowlessIntent].every((x) => x.status === 403 && denied(x.parsed, "permission-denied")),
     { withRow: withRow.status, instance: rowlessInstance.body, intent: rowlessIntent.body });
   c.check("G1 the service's own proof still reads its instance", ownProof.status === 200 && st(ownProof.parsed) !== undefined, ownProof.body);
+  c.check("G1 a signed service proof can renew while the owner has a grant, but cannot renew or activate without it",
+    liveRenew.status === 200 && liveRenew.parsed?.state === "credential"
+    && [rowlessRenew, rowlessActivate].every((r) => r.status === 403 && denied(r.parsed, "permission-denied")),
+    { withGrant: liveRenew.status, renewWithoutGrant: rowlessRenew.status, activateWithoutGrant: rowlessActivate.status });
+  c.check("G1 refused service-proof requests leave the native root, serving gate and intent index unchanged",
+    beforeGrantRemoval.every((entry, i) => entry !== null && entry !== undefined && entry.revision === afterGrantRemoval[i]?.revision));
+  grantActor(stateDir, { owner: ownerC, actor: "web", scope: [], allowSubscribe: [], allowPublish: [] });
+  const restoredRenew = await raw(on.url, rowlessRenewRequest, ownerProof);
+  revokeActor(stateDir, ownerC, "web");
+  c.check("G1 a current web grant restores renewal using the same service proof and request", restoredRenew.status === 200 && restoredRenew.parsed?.state === "credential", restoredRenew.status);
 
   const siblingsEp = "org.example.siblings", siblings = cluster(siblingsEp, [cmd("lookup")]);
   const sg2 = await approved("a", siblingsEp, siblings), credg2 = await credential("a", witnessReq("activate", await registered(sg2)));
@@ -724,7 +742,7 @@ try {
     { changed: changedReplay.body, indexed: changedIndex?.row.intents.length, admitted: admittedReplay.status });
   // The suite's own issuer whose key cannot sign EdDSA: it fails after the activation lands.
   const unmintedEp = "org.example.unminted", unminted = cluster(unmintedEp, [cmd("lookup")]);
-  const sg9 = await approved("a", unmintedEp, unminted), actg9 = witnessReq("activate", await registered(sg9));
+  const sg9 = await approved("a", unmintedEp, unminted), wg9 = await registered(sg9), actg9 = witnessReq("activate", wg9);
   const signer = await generateKeyPair("EdDSA"), wrongSigner = await generateKeyPair("ES256");
   const ownedJwk = { ...await exportJWK(signer.publicKey), kid: "svserve-owned", alg: "EdDSA", use: "sig" };
   const ownedDoor = (privateKey: CryptoKey) => ({ space, accountPublicKey, engine: serviceHostEngineOf(host)!,
@@ -737,6 +755,21 @@ try {
     unmintedAnswer.status === 503 && unmintedLanded && mintedAnswer.status === 200 && (mintedAnswer.body as { state?: string }).state === "credential"
     && hostedMinted.status === 200 && hostedMinted.parsed?.state === "credential",
     { unminted: unmintedAnswer, landed: unmintedLanded, minted: mintedAnswer.status, hosted: hostedMinted.status });
+  const racedDoor = ownedDoor(signer.privateKey);
+  const raced = await answerServiceAuthority({ ...racedDoor, material: {
+    issueServiceAccess: racedDoor.material.issueServiceAccess,
+    issueServiceRenewal: async (args) => {
+      const proof = await racedDoor.material.issueServiceRenewal(args);
+      revokeActor(stateDir, ownerA, "cli");
+      return proof;
+    },
+  } }, witnessReq("renew", wg9), { kind: "service", witness: wg9 }).finally(() => {
+    grantActor(stateDir, { owner: ownerA, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [] });
+  });
+  const racedBody = raced.body as Record<string, unknown>;
+  c.check("G10 removing the owner grant during signing withholds both freshly signed service credentials",
+    raced.status === 403 && racedBody.reason === "permission-denied"
+    && !("accessBearer" in racedBody) && !("renewalProof" in racedBody), raced.status);
 
   // Last: the latch stays set for the rest of this context.
   const latchedEp = "org.example.latched", latched = cluster(latchedEp, [cmd("lookup")]);

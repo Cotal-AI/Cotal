@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
   SERVICE_ACCESS_TTL_SECONDS, VOID_SCHEMA_DIGEST, canonicalJson, contractDigest, contractRefToHex, contractStoreContext, endpointToken, epAuthBucket, epgateKey, fetchContractArtifact,
-  lifecycleHeadKey, principalKey, recordsBucket, serviceEndpointActor, serviceWitnessDigest, singleDocumentClosure, uidReservationKey,
+  credRowKey, lifecycleHeadKey, principalKey, recordsBucket, serviceEndpointActor, serviceWitnessDigest, singleDocumentClosure, uidReservationKey,
   type ServiceRegistrationWitness, type ServiceUidCustodyV1,
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_REQUEST_TIMEOUT_MS } from "../src/delivery-admin.js";
@@ -1860,7 +1860,20 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       if (!bytes) throw new Error(`fixture: the contract artifact ${digest} is not readable`);
       return JSON.parse(new TextDecoder().decode(bytes));
     };
-    const e = await engine(f, dir, { serving: { readContractArtifact } });
+    let beforeRootRenewal: (() => Promise<void>) | undefined;
+    const e = await engine(f, dir, { serving: { readContractArtifact }, openEffect: async (scope) => {
+      const effect = await f.effect(scope.keys, scope.deadlineMs, undefined, scope.reads);
+      const { js } = registryStores(effect.registry), publish = js.publish.bind(js);
+      js.publish = async (subject, data, options) => {
+        if (beforeRootRenewal && subject.startsWith(`$KV.${epAuthBucket(f.space)}.cred.`) && options?.expect?.lastSequence !== undefined) {
+          const race = beforeRootRenewal;
+          beforeRootRenewal = undefined;
+          await race();
+        }
+        return publish(subject, data, options);
+      };
+      return effect;
+    } });
     // One self-contained cluster document, its closure, and the surface compiled as the door compiles it.
     const document = { urn: f.endpoint, revision: 1, attributes: [], events: [],
       commands: [{ name: "lookup", class: "ephemeral", targeted: false, capability: "read", inputDigest: VOID_SCHEMA_DIGEST, outputDigest: VOID_SCHEMA_DIGEST }] };
@@ -1880,20 +1893,26 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
     const registerId = rid(), registerDigest = D(`serve register ${registerId}`);
     const proposal = L(await e.register(serviceRegisterHostRequest({ ...sel, engineRequestId: engineId("register", registerId), requestId: registerId, requestDigest: registerDigest, ...compiled })));
     const approval = L(await e.handle(approveReq(f, { proposalId: proposal.proposalId!, revision: proposal.revision! })));
-    if (proposal.state !== "registered" || approval.state !== "approved") throw new Error(`fixture approval failed: ${JSON.stringify({ proposal, approval })}`);
+    if (proposal.state !== "registered" || approval.state !== "approved" || !approval.approval) throw new Error(`fixture approval failed: ${JSON.stringify({ proposal, approval })}`);
     const registered = await serve("register", registerId, null, { register: { ...compiled, artifacts: [manifest, document] } });
     const w = registered.state === "registered" ? registered.witness : undefined;
     c.check("W0 the approved register replayed through serve registers natively and answers the witness", w !== undefined && w.registrationRequestId === registerId, registered);
     if (w === undefined) throw new Error("fixture registration failed");
     const activateId = rid(), activated = await serve("activate", activateId, w);
-    c.check("W0 activate lands the activation CAS and answers current with the root and approval bounds",
-      activated.state === "current" && serviceWitnessDigest(activated.witness) === serviceWitnessDigest(w) && activated.rootExpiresAt > Math.floor(Date.now() / 1000), activated);
+    const approvedBounds = approval.approval;
+    const rootKey = credRowKey(approvedBounds.assignment.lifecycleUid, w.rootCredentialId);
+    const root = await f.value(f.auth, rootKey) as { exp: number } | null;
+    c.check("W0 activate preserves the exact expiry when the native root and approval gate agree",
+      activated.state === "current" && serviceWitnessDigest(activated.witness) === serviceWitnessDigest(w)
+      && root !== null && Math.floor(root.exp / 1000) === approval.approval.rootExpiresAt
+      && activated.rootExpiresAt === approval.approval.rootExpiresAt && activated.approvalExpiresAt === approval.approval.approvalExpiresAt, activated);
     const digestOf = (r: { state: string; witness?: ServiceRegistrationWitness }) => (r.witness ? serviceWitnessDigest(r.witness) : undefined);
     const current = (r: { state: string; witness?: ServiceRegistrationWitness }) => r.state === "current" && digestOf(r) === serviceWitnessDigest(w);
 
+    const renewId = rid();
     await cell(f, "W1", async () => {
       // One renew request, as a serving client keeps it: the same requestId and body, replayed on every refresh.
-      const renewId = rid(), renew = () => serve("renew", renewId, w);
+      const renew = () => serve("renew", renewId, w);
       const replies: string[] = [];
       for (let n = 0; n < 80; n++) { const r = await renew(); replies.push(current(r) ? "current" : JSON.stringify(r)); }
       const idx = await indexOf(), ids = new Set(idx.map((x) => x.operationId));
@@ -1927,6 +1946,59 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       const listed = await serve("renew", fresh[0]!, w), reused = await serve("renew", fresh[fresh.length - 1]!, w);
       c.check("W2 a listed request still replays from its intent record at the bound", current(listed) && current(reused) && (await indexOf()).length === S3_MAX_INTENTS_PER_INSTANCE,
         { listed: listed.state, reused: reused.state });
+    });
+
+    await cell(f, "W3", async () => {
+      const key = epgateKey(f.endpoint, instanceId);
+      const existing = (await f.auth.get(key))!;
+      const gate = JSON.parse(new TextDecoder().decode(existing.value));
+      const now = Math.floor(Date.now() / 1000), oldExpiry = now + 5 * 86_400;
+      // Fixture image of an interrupted pair. Reconciliation must not rewrite the root.
+      const rootBefore = (await f.auth.get(rootKey))!;
+      const setExpiry = async (exp: number) => await f.auth.update(key,
+        bytesOf({ ...gate, serviceAuthority: { ...gate.serviceAuthority, rootExpiresAt: exp } }), (await f.auth.get(key))!.revision);
+      const short = await setExpiry(now + 30);
+      const capped = await serve("activate", activateId, w);
+      c.check("W3 fresh service material keeps the earlier mirror when the pair cannot reconcile",
+        capped.state === "current" && capped.rootExpiresAt === now + 30 && (await f.auth.get(key))?.revision === short, capped);
+      await setExpiry(oldExpiry);
+      const after = await serve("activate", activateId, w);
+      const mirror = await f.value(f.auth, key) as { serviceAuthority: { rootExpiresAt: number } } | null;
+      c.check("W3 authenticated replay reconciles an interrupted expiry pair without rewriting the root or witness",
+        after.state === "current" && serviceWitnessDigest(after.witness) === serviceWitnessDigest(w)
+        && after.rootExpiresAt === approvedBounds.rootExpiresAt && mirror?.serviceAuthority.rootExpiresAt === after.rootExpiresAt
+        && (await f.auth.get(rootKey))?.revision === rootBefore.revision, after);
+      const expired = await setExpiry(now - 1);
+      const refused = await serve("activate", activateId, w);
+      c.check("W3 an expired mirror is never revived from a live native root",
+        refused.state === "denied" && refused.reason === "expired" && (await f.auth.get(key))?.revision === expired, refused);
+
+      const rootRecord = JSON.parse(new TextDecoder().decode(rootBefore.value));
+      const seedRoot = async () => await f.auth.update(rootKey, bytesOf({ ...rootRecord, exp: oldExpiry * 1000 }), (await f.auth.get(rootKey))!.revision);
+      const aboutToRenew = await seedRoot();
+      await setExpiry(oldExpiry);
+      const renewed = await serve("renew", renewId, w);
+      const renewedRoot = (await f.auth.get(rootKey))!;
+      const renewedExp = Math.floor(JSON.parse(new TextDecoder().decode(renewedRoot.value)).exp / 1000);
+      const renewedGate = await f.value(f.auth, key) as { serviceAuthority: { rootExpiresAt: number } } | null;
+      c.check("W3 service renewal with five days left extends both deadlines and keeps the witness",
+        renewed.state === "current" && current(renewed) && renewedRoot.revision > aboutToRenew && renewedExp > oldExpiry
+        && renewed.rootExpiresAt === renewedExp && renewedGate?.serviceAuthority.rootExpiresAt === renewedExp, renewed);
+
+      // Reset the fixture deadlines for the independent owner cancellation at the root-publish boundary.
+      const oldRootRevision = await seedRoot();
+      await setExpiry(oldExpiry);
+      const cancelling = await engine(f, dir, { serving: { readContractArtifact } });
+      let ran = false;
+      beforeRootRenewal = async () => {
+        await cancelling.handle(revoke(f.endpoint, instanceId, approvedBounds.assignment.assignmentDigest, "owner-request", { kind: "owner", owner: f.owner }));
+        ran = true;
+      };
+      try {
+        const lost = await serve("activate", activateId, w);
+        c.check("W3 owner cancellation that wins before the root publish cannot extend the service root",
+          ran && lost.state === "denied" && lost.reason === "approval-revoked" && (await f.auth.get(rootKey))?.revision === oldRootRevision, lost);
+      } finally { beforeRootRenewal = undefined; }
     });
   } finally { await f.close(); }
 }

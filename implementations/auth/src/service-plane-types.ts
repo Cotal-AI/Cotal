@@ -19,7 +19,7 @@ import type { ManagerCaller, ManagerInstanceCatalog } from "./service.js";
 export interface AuthAuthorityPlane extends CalloutAuthority {
   deregisterEndpoint: (request: unknown, granter: EndpointDeregisterGranter) => Promise<import("@cotal-ai/core").RemoteEndpointDeregisterResult>;
   recordToolResultConsent: ToolResultConsentRecorder;
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
+  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }, recheckUse?: () => Promise<void>) => Promise<{ credentialId: string; expiresAtMs: number }>;
   /** Admit one user-mode chat session for an owner the route derived from a verified IdP proof
    *  (the chat-only minting authority, SPEC 13.1). Same-holder retries converge on one session. */
   openChatSession: (args: ChatAdmissionRequest) => Promise<ChatSessionAdmitted>;

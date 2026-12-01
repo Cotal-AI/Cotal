@@ -132,9 +132,9 @@ try {
   await runActivationSagaAtUid(transport, { owner, actor: "ordinary_race", lifecycleUid: racedOrdinaryUid, managerInstance: "fixture" }).catch(() => { changedCustody = true; });
   check("foreign ordinary reservation does not promote to another alias", changedCustody);
   const ordinary = { owner: `u_${"b".repeat(26)}`, actor: "cli", lifecycleUid: mintLifecycleUid(), managerInstance: "fixture" };
-  const ordinaryRoot = await ensureRootCredential(reg, ordinary);
+  const { credentialId: ordinaryRoot } = await ensureRootCredential(reg, ordinary);
   check("ordinary root issuance still works", typeof ordinaryRoot === "string");
-  check("ordinary stamped-root retry remains same ID", await ensureRootCredential(reg, ordinary) === ordinaryRoot);
+  check("ordinary stamped-root retry remains same ID", (await ensureRootCredential(reg, ordinary)).credentialId === ordinaryRoot);
   check("ordinary gate remains open", (await observeGate(reg, ordinary.lifecycleUid))?.row.state === "open");
 
   // Exercise the real reader on an ordinary UID whose alias can name DIFFERENT custody.

@@ -183,7 +183,7 @@ async function checkDelegationDoors(channel: string, dial: (row: ReturnType<type
   let exchangeRoutingReads = 0;
   const ctx = { cap: "review-fixture", failures: [], badCaps: [], space, dir,
     resolvePluginChannelState: (requestedSpace: string) => { exchangeRoutingReads++; return resolveRouting(requestedSpace); },
-    connectLimiter: { check: () => {} }, mintConnectCredential: async () => "fixture",
+    connectLimiter: { check: () => {} }, mintConnectCredential: async () => ({ credentialId: "fixture", expiresAtMs: Date.now() + 86_400_000 }),
     issuer: { issue: async ({ actor }: { actor: string }) => participantBearer(findManagedActor(dir, OWNER, actor)!) }, log: () => {} } as unknown as HandlerCtx;
   const http = createServer((req, res) => { void handleExchange(req, res, ctx, LOOPBACK_POLICY).catch(e => { res.statusCode = 500; res.end(String(e)); }); });
   await new Promise<void>(resolve => { http.listen(0, "127.0.0.1", resolve); });

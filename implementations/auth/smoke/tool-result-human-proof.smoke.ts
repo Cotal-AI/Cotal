@@ -113,7 +113,7 @@ try {
   const bearerIssuer = createUserTokenIssuer({ issuer: "https://cotal.example.test", key: await generateSigningKey() });
   const bridge = createIdpBridge({ idp, space: "proof_fixture", spaceSecret: secret, issuer: bearerIssuer,
     authorizeActor: () => ({ lifecycleUid: mintLifecycleUid() }),
-    mintConnectCredential: async () => { credentialWrites++; return "root0001"; } });
+    mintConnectCredential: async () => { credentialWrites++; return ({ credentialId: "root0001", expiresAtMs: Date.now() + 86_400_000 }); } });
   const ordinary = await bridge.exchange(await sign({ auth_time: undefined, amr: undefined }), { actor: "cli" });
   const claims = await validateUserToken(ordinary.token, { issuer: bearerIssuer.issuer, audience: "proof_fixture", key: bearerIssuer.localKeySet() });
   check("ordinary exchange remains available without freshness", claims.act.actor === "cli" && credentialWrites === 1);

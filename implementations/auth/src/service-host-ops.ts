@@ -17,7 +17,7 @@
  * waits, fences or proof that an earlier write cannot still land. */
 import type { MsgRequest } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { EpEnvelopeError, GOVERN_HEAD, RECORD_KINDS, assertLifecycleToken, canonicalJson, contractArtifactCanonicalBytes, epAuthBucket, contractDigest, contractStoreContext, endpointRegistrationBarrier, epgateKey, publishContractArtifact, recordAtomicKey, recordSpecKey, recordStatusKey, registerServiceInstance, serviceEndpointActor, serviceGateApprovalLive, serviceWitnessDigest, writeServiceStatus, type ContractStoreContext, type EvictionResult, type ServiceAuthorityStatus, type ServiceGateAuthority, type ServiceRegistrationSnapshot, type ServiceRegistrationWitness, type ServiceUidCustodyV1 } from "@cotal-ai/core";
+import { EpEnvelopeError, GOVERN_HEAD, RECORD_KINDS, assertLifecycleToken, canonicalJson, contractArtifactCanonicalBytes, epAuthBucket, contractDigest, contractStoreContext, credRowKey, endpointRegistrationBarrier, epgateKey, issuanceGateKey, publishContractArtifact, recordAtomicKey, recordSpecKey, recordStatusKey, registerServiceInstance, serviceEndpointActor, serviceGateApprovalLive, serviceWitnessDigest, writeServiceStatus, type ContractStoreContext, type EvictionResult, type ServiceAuthorityStatus, type ServiceGateAuthority, type ServiceRegistrationSnapshot, type ServiceRegistrationWitness, type ServiceUidCustodyV1 } from "@cotal-ai/core";
 import { openAuthorityClient, serviceHostEffectGrants, serviceHostEffectLabel, type ServiceHostEffectReads } from "./authority-client.js";
 import { findInteractiveActor } from "./ledger.js";
 import { openLifecycleRegistry, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
@@ -37,6 +37,9 @@ import { S2A_OPERATION_TTL_MS, S2A_INVOCATION_MS, S2A_PROPOSAL_LIFETIME_MS, S2A_
 import { serviceHostDecisions } from "./service-host-decisions.js";
 import { serviceHostCaller } from "./service-host-caller.js";
 import { serviceHostServing, type Binding, type Bound } from "./service-host-serving.js";
+import { ROOT_CREDENTIAL_TTL_MS } from "./root-credential.js";
+import { rootRenewalDue } from "./root-renewal-write.js";
+import { renewServiceRoot } from "./service-root-renewal.js";
 
 // ---- engine -------------------------------------------------------------------------------------
 
@@ -51,6 +54,8 @@ export interface ServiceHostScopeTarget {
   lifecycleUid: string | null;
   /** A serving invocation's public operation; required exactly when `operation` is `serve`. */
   serve?: ServiceServeOperation;
+  /** The witness's exact root key, only for a credential-issuing invocation. */
+  rootCredentialId?: string;
   /** The contract artifacts (sha256 hex) a serving registration publishes. */
   contract?: readonly string[];
   /** A caller operation's grantee lifecycle uid, whose policy row it writes. */
@@ -106,6 +111,8 @@ export function serviceHostScopeKeys(account: { accountPublicKey: string; space:
       if (t.endpoint === null || t.instanceId === null || t.serve === undefined) bad("a serving scope names its selector and operation");
       auth.push(intentKey(hexN(t.operationId, 32)), intentIndexKey(t.endpoint, t.instanceId));
       if (t.serve === "register" || t.serve === "activate") auth.push(epgateKey(t.endpoint, t.instanceId));
+      if ((t.serve === "activate" || t.serve === "renew") && t.lifecycleUid !== null && t.rootCredentialId !== undefined)
+        auth.push(issuanceGateKey(t.lifecycleUid), credRowKey(t.lifecycleUid, t.rootCredentialId), epgateKey(t.endpoint, t.instanceId));
       records.push(...serveRecordKeys(t).writes);
       break;
     }
@@ -189,9 +196,8 @@ export interface ServiceHostOperationsOptions {
    *  `startAuthService` always supply `makeDeliveryAdminEvictor`. */
   evictPrincipal?: (principal: string) => Promise<EvictionResult>;
 }
-/** One verified public serving request (SPEC 13.1). The face verified the proof: `owner` is an IdP
- *  owner, whose current interactive row the engine still requires, or a service proof's witness
- *  owner whose proof binds `witness`. */
+/** One verified public serving request. A service proof binds the witness but does not replace the
+ *  owner's current interactive grant for issuing fresh service credentials. */
 export interface ServiceServeRequest {
   operation: ServiceServeOperation;
   caller: "owner" | "service";
@@ -247,6 +253,8 @@ export interface ServiceHostOperations {
   serviceState(owner: string, endpoint: string, instanceId: string): Promise<ServiceAssignmentState>;
   /** One verified serving request: intent, quota and binding, then its effect (SPEC 13.1). */
   serve(request: ServiceServeRequest): Promise<ServiceServeResult>;
+  /** Recheck the grant after signing, before either service credential is returned. */
+  ownerGrantCurrent(owner: string): boolean;
   /** Instance or serving-operation status, by the precedence rules; never a guessed absence. */
   serveStatus(query: ServiceStatusQuery): Promise<ServiceStatusAnswer>;
   /** The current bound assignment a service witness names, for the native service callout; throws otherwise. */
@@ -778,7 +786,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   async function serve(req: ServiceServeRequest): Promise<ServiceServeResult> {
     if (tripped !== undefined || closed) return { state: "unavailable", detail: "the service host is fenced or closing" };
     const { owner: o, endpoint: e, instanceId: i } = req;
-    if (req.caller === "owner" && !interactive(o)) return deniedServe("permission-denied");
+    if ((req.caller === "owner" || req.operation === "activate" || req.operation === "renew") && !interactive(o))
+      return deniedServe("permission-denied");
     const id = serviceHostOperationId(space, req.engineRequestId);
     let b: Binding;
     try { b = await bindingOf(discoveryCtx("S-binding"), o, e, i); }
@@ -794,7 +803,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     const bound = b;
     try {
       return await invoke({ operation: "serve", serve: req.operation, operationId: id, proposalId: null, owner: o, endpoint: e, instanceId: i,
-        lifecycleUid: b.binding.lifecycleUid, contract }, async (inv) => {
+        lifecycleUid: b.binding.lifecycleUid, contract,
+        ...((req.operation === "activate" || req.operation === "renew") && req.witness ? { rootCredentialId: req.witness.rootCredentialId } : {}) }, async (inv) => {
         const ctx = readCtx(inv, "S-intent");
         const found = await readIntent(ctx, id);
         if (found.state === "value") { if (!sameIntent(found.row, intent)) return deniedServe("conflict"); }
@@ -904,10 +914,12 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     return after ?? held("unknown", ctx.step, "the registration completed but its stamp does not name this request");
   }
 
-  /** activate: the monotonic activation CAS at the current witness; renew: the same checks with no
-   *  write. Either returns the bounds fresh material must keep; no material is minted here. */
+  /** Activation and renewal use the current witness and return the bounds on fresh material. */
   async function credentialEffect(ctx: Ctx, inv: Inv, req: ServiceServeRequest, b: Bound): Promise<ServiceServeResult> {
+    const ownerStillGranted = () => interactive(b.binding.owner);
+    let triedRenewal = false;
     for (let n = 0; n < S2A_MAX_REDECIDE; n++) {
+      if (!ownerStillGranted()) return deniedServe("permission-denied");
       ctx.step = req.operation === "activate" ? "A-gate" : "W-gate";
       const g = await servedGate(ctx, b);
       if (g.kind === "revoked" || b.row.cancel !== null) return deniedServe("approval-revoked");
@@ -917,6 +929,14 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       if (!servingApprovalLive(a, seconds(Date.now()), b.binding.instanceId)) return deniedServe("expired");
       const root = await rootExpiresAt(ctx, inv, b.binding, current.rootCredentialId);
       if (typeof root !== "number") return root;
+      if (!triedRenewal && rootRenewalDue(a.rootExpiresAt! * 1000, Date.now()) && (a.activationIssued || req.operation === "activate")) {
+        triedRenewal = true;
+        await renewServiceRoot(ctx, b, current, g, ROOT_CREDENTIAL_TTL_MS, ownerStillGranted).catch((e: unknown) => {
+          if (e instanceof Held && (e.reason === "readiness" || e.reason === "post-write-readiness")) throw e;
+        });
+        await readyBefore(ctx);
+        continue;
+      }
       if (!a.activationIssued) {
         if (req.operation === "renew") return deniedServe("stale-witness");
         ctx.step = "A-activate";
@@ -924,10 +944,14 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
         if (next !== undefined) {
           const bytes = enc.encode(JSON.stringify(next));
           await grammarHeld(ctx, () => b.epgate.parse(bytes));
+          if (!ownerStillGranted()) return deniedServe("permission-denied");
           if ((await write(ctx, "auth", b.epgate.key, bytes, { revision: g.revision, preimage: g.bytes })) === "moved") continue;
         }
       }
-      return { state: "current", witness: current, snapshot: await snapshotOf(ctx, current), rootExpiresAt: root, approvalExpiresAt: a.approvalExpiresAt };
+      const snapshot = await snapshotOf(ctx, current);
+      if (!ownerStillGranted()) return deniedServe("permission-denied");
+      return { state: "current", witness: current, snapshot,
+        rootExpiresAt: Math.min(root, a.rootExpiresAt!), approvalExpiresAt: a.approvalExpiresAt };
     }
     return held("contention", ctx.step);
   }
@@ -1104,6 +1128,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     handle: (raw: unknown) => tracked(handle(raw)),
     serviceState: (owner: string, endpoint: string, instanceId: string) => tracked(serviceState(owner, endpoint, instanceId)),
     serve: (request: ServiceServeRequest) => tracked(serve(request)),
+    ownerGrantCurrent: interactive,
     serveStatus: (query: ServiceStatusQuery) => tracked(serveStatus(query)),
     serviceBinding: (witness: ServiceRegistrationWitness) => tracked(serviceBinding(witness)),
     refuse() { closed = true; },

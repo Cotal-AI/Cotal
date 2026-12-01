@@ -29,8 +29,8 @@ Responder refusals and calls whose outcome is `executed` or `unknown` do not tri
 Low-level `invokeCommand` callers own their connection and must reconnect themselves after a late grant.
 The callout rechecks grantee lifecycle, named ancestor grants, current name, assignment, root, activation,
 approval and ceiling, then checks the policy evidence again after signing and native-key recording.
-The original connection expiry is at most 60 seconds from issuance, and capped by root and approval
-expiry. These are fresh leader reads,
+The original connection expiry is at most 60 seconds from issuance. It cannot exceed the native
+root expiry, the endpoint gate's copy of that expiry, or the approval expiry. These are fresh leader reads,
 not a linearized revoke fence. Existing issued connections keep their original expiry, and caller
 revocation remains deny-new, not terminal absence proof.
 One instance indexes at most 256 grants over its life, including attempts refused after indexing, and

@@ -107,7 +107,7 @@ try {
   const grant = async (actor: string, scope: string[] = ["spawn"]) => {
     const uid = mintLifecycleUid();
     grantManagedActor(dir, { custody: { kind: "foreground" }, owner: OWNER, actor, scope, allowSubscribe: ["general"], allowPublish: ["general"], tokenHash: newActorToken().tokenHash, lifecycleUid: uid });
-    return { uid, credid: await plane!.mintConnectCredential({ owner: OWNER, actor, lifecycleUid: uid }) };
+    return { uid, credid: (await plane!.mintConnectCredential({ owner: OWNER, actor, lifecycleUid: uid })).credentialId };
   };
   const issuer = createUserTokenIssuer({ issuer: ISS, key: await generateSigningKey() });
   calloutNc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(callout.calloutCreds)) });
