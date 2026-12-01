@@ -241,6 +241,32 @@ registry.register(recNoResumeCon);
   const base = { space: "smoke", name: "tester", events: false };
   const cArgs = (o: LaunchOpts) => claudeConnector.buildLaunch(o).args;
 
+  const localId = "01234567-89ab-4cde-8123-0123456789ab";
+  const handleLaunch = { ...base, resume: localId, resumeFromHandle: true as const };
+  const forkArgs = cArgs({ ...handleLaunch, launchOptions: { "seat-mode": "interactive" } });
+  check("claude: a resolved handle emits only its native fork source",
+    forkArgs.filter((arg) => arg === "--resume").length === 1 && forkArgs.slice(forkArgs.indexOf("--resume") + 1, forkArgs.indexOf("--resume") + 3).join(" ") === `${localId} --fork-session`);
+  for (const launchOptions of [{ resume: "another-session" }, { worktree: "another-folder" }, { "no-session-persistence": "" }, { "seat-mode": "structured" }]) {
+    let refusal = "";
+    try { cArgs({ ...handleLaunch, launchOptions }); } catch (error) { refusal = String(error); }
+    check(`claude: a resolved handle refuses ${Object.keys(launchOptions)[0]}`, /saved-session handle/.test(refusal), refusal);
+  }
+  const legacyArgs = cArgs({ ...base, resume: localId, launchOptions: { "permission-mode": "default" } });
+  check("claude: a plain native id can still use raw launch options", legacyArgs.includes("--permission-mode") && legacyArgs.includes("--fork-session"));
+  for (const key of ["CLAUDE_CODE_PROJECT_DIR_NAME", "CLAUDE_ENV_FILE"]) {
+    const previous = process.env[key];
+    process.env[key] = "unqualified";
+    try {
+      let refusal = "";
+      try { cArgs({ ...handleLaunch, envAllow: [key], validateOnly: true }); } catch (error) { refusal = String(error); }
+      check(`claude: a resolved handle refuses the effective ${key} override`, /default local project store/.test(refusal), refusal);
+      check(`claude: a plain native id retains the ${key} launch option`, cArgs({ ...base, resume: localId, envAllow: [key], validateOnly: true }).length === 0);
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  }
+
   // claude, resume SET → BOTH --resume <id> and --fork-session, id is the token right after --resume.
   {
     const a = cArgs({ ...base, resume: "sess-123" });

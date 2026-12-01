@@ -1,0 +1,99 @@
+import { createHash } from "node:crypto";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, open, realpath } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+
+const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const PREFIX_BYTES = 64 * 1024;
+const MAX_PLAIN_PROJECT_KEY = 200;
+
+const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
+const digest = (fields: readonly string[]): string => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
+const fileIdentity = (info: BigIntStats): string => [info.dev, info.ino, info.birthtimeNs, info.ctimeNs, info.mtimeNs, info.size].join(":");
+
+export function isClaudeSessionId(id: unknown): id is string {
+  return typeof id === "string" && SESSION_ID.test(id);
+}
+
+/** The initial adapter only qualifies the ordinary local project layout. Check the actual
+ * child environment, since an MCP declaration can forward additional environment names. */
+export function hasClaudeProjectOverride(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.CLAUDE_CODE_PROJECT_DIR_NAME || env.CLAUDE_ENV_FILE);
+}
+
+export interface ClaudeLocalStore {
+  readonly identity: string;
+  readonly project: string;
+}
+
+/** Resolve only the pinned Linux layout with a plain project key. A custom key or a truncated
+ * project key may resolve more than one directory. Do not guess which file Claude would open. */
+export async function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): Promise<ClaudeLocalStore | undefined> {
+  if (process.platform !== "linux" || !isAbsolute(cwd)) return undefined;
+  if (hasClaudeProjectOverride(env)) return undefined;
+  const projectKey = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+  if (projectKey.length > MAX_PLAIN_PROJECT_KEY) return undefined;
+
+  const config = (env.CLAUDE_CONFIG_DIR ?? (env.HOME ? join(env.HOME, ".claude") : "")).normalize("NFC");
+  if (!isAbsolute(config)) return undefined;
+  try {
+    const root = await realpath(config);
+    const configInfo = await lstat(root, { bigint: true });
+    if (!configInfo.isDirectory()) return undefined;
+    const projects = join(root, "projects");
+    const info = await lstat(projects, { bigint: true }).catch((error: unknown) => {
+      if (missing(error)) return undefined;
+      throw error;
+    });
+    if (info && !info.isDirectory()) return undefined;
+    const dirIdentity = (stat: BigIntStats): string => [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+    return {
+      identity: digest([root, dirIdentity(configInfo), info ? dirIdentity(info) : "absent"]),
+      project: join(projects, projectKey),
+    };
+  } catch (error) {
+    if (missing(error)) return undefined;
+    throw error;
+  }
+}
+
+/** An SDK row can fill an absent recorded cwd with the query cwd. Require the transcript itself
+ * to identify this session and cwd. Hash the stat identity so a replacement or same-mtime edit
+ * invalidates a listing without exposing native paths. */
+export async function claudeRecordRevision(store: ClaudeLocalStore, cwd: string, sessionId: string): Promise<string | undefined> {
+  if (!isClaudeSessionId(sessionId)) return undefined;
+  const path = join(store.project, `${sessionId}.jsonl`);
+  try {
+    if (await realpath(store.project) !== store.project) return undefined;
+    const entry = await lstat(path, { bigint: true });
+    if (!entry.isFile() || entry.nlink !== 1n) return undefined;
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const before = fileIdentity(entry);
+      if (fileIdentity(await file.stat({ bigint: true })) !== before) return undefined;
+      const buffer = Buffer.allocUnsafe(PREFIX_BYTES);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      const prefix = buffer.toString("utf8", 0, bytesRead);
+      const lines = prefix.slice(0, prefix.lastIndexOf("\n") + 1).split("\n");
+      let exact = false;
+      for (const line of lines) {
+        if (!line) continue;
+        const row: unknown = JSON.parse(line);
+        if (row === null || typeof row !== "object") continue;
+        const { type, cwd: recorded, sessionId: id, isSidechain } = row as Record<string, unknown>;
+        if ((type !== "user" && type !== "assistant") || isSidechain === true || id !== sessionId || typeof recorded !== "string") continue;
+        if (recorded !== cwd) return undefined;
+        exact = true;
+      }
+      if (!exact) return undefined;
+      const after = fileIdentity(await file.stat({ bigint: true }));
+      if (after !== before || after !== fileIdentity(await lstat(path, { bigint: true }))) return undefined;
+      return digest([store.identity, cwd, sessionId, after]);
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if (missing(error) || error instanceof SyntaxError || (error as NodeJS.ErrnoException)?.code === "ELOOP") return undefined;
+    throw error;
+  }
+}
