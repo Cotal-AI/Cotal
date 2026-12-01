@@ -318,7 +318,7 @@ function decoded(bytes: Buffer, file: string | undefined, refusal: FileRefusal):
 function sharedNameRemedy(use: "to" | "mention", identities: readonly string[]): string {
   return use === "to"
     ? `send to one full identity instead: ${identities.join(", ")}`
-    : `a mention carries the name, so it cannot single one of them out; send to one with --to <full identity> instead: ${identities.join(", ")}`;
+    : `to post on the original channel without this hint, remove this --mention and its value. For a direct message instead, keep the body and target options, remove all --mention options, and replace the channel option and its value with --to followed by the intended full identity: ${identities.join(", ")}`;
 }
 
 /** A full identity with what tells it apart from another of the same name: its display name, whose
@@ -557,7 +557,7 @@ export async function send(args: ParsedArgs): Promise<void> {
       let named: Presence | undefined;
       try { named = resolvePeer(ep.getRoster(), peer.card.name); } catch { named = undefined; }
       if (named?.card.id !== peer.card.id)
-        throw new CommandFailure("refused", "TARGET_AMBIGUOUS", "a mention carries the agent's name, and this name does not name only that participant", { target: { space, name: peer.card.name }, remedy: `send to that participant with \`cotal send -t ${peer.card.id}\` instead` });
+        throw new CommandFailure("refused", "TARGET_AMBIGUOUS", "a mention carries the agent's name, and this name does not name only that participant", { target: { space, name: peer.card.name }, remedy: sharedNameRemedy("mention", [peer.card.id]) });
       mentions.push(peer.card.name);
     }
     const peer = input.mode === "dm" ? await directPeer(opened, input.target, "to", values) : undefined;
