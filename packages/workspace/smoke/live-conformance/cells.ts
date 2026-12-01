@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
+import { OPENCODE_NATIVE_CELLS } from "./native-opencode.js";
 
 export type Verdict = "pass" | "fail" | "not-served" | "no-evidence";
 /** The fields of an `options` entry the suite reads. */
@@ -112,6 +113,7 @@ const notServed = (n: number, name: string, why: string) => cell(n, name, "not-s
 type Cell = (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>;
 export interface RunCtx {
   readonly turnMs: number;
+  readonly nativeExpected: boolean | undefined;
   /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
   readonly otherModel?: string;
   /** The first turn's token and reply text, for history replay (cell 9). */
@@ -679,9 +681,11 @@ async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellRes
  *  cell's leftover turn is not charged to the next. */
 export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<number>): Promise<CellResult[]> {
   const out: CellResult[] = [];
-  for (const [n, name, run] of CELLS) {
-    if (n === 16 && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
-    if (n >= 17 && n <= 24 && p.harness.name !== "pi") continue;
+  const opencode = p.harness.name === "opencode";
+  const cells = opencode ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...OPENCODE_NATIVE_CELLS].sort(([a], [b]) => a - b) : CELLS;
+  for (const [n, name, run] of cells) {
+    if (n === 16 && !opencode && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
+    if (n >= 17 && n <= 24 && !opencode && p.harness.name !== "pi") continue;
     if (n === 25 && !p.harness.structured && !only?.has(n)) continue;
     if (only && !only.has(n)) continue;
     try {
