@@ -199,6 +199,9 @@ try {
           ...(h.name === "pi" && provider ? {
             piJournals: () => piJournals(HOME),
           } : {}),
+          ...(h.name === "pi" && ["0.84.3", "1.5.2", "1.7.0"].includes(result.version) ? {
+            piSettingsExpected: result.version !== "0.84.3",
+          } : {}),
           ...(h.name === "codex" ? { codexSessionIndex: () => codexSessionIndex(sandbox.ROOT) } : {}),
           respawn: ({ name, ...extra }) => launch(name, extra),
         };

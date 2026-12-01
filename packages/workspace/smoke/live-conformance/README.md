@@ -63,7 +63,7 @@ cannot show it, with the reason).
 19. pi lists the loaded skill fixture without a package or reload offer.
 20. pi pages the launched session's transcript and refuses an unrelated history handle.
 21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot. Structured Claude Code distinguishes an empty Compact from one with a manual boundary. The fixture delays a provider reply past the ordinary replay deadline. The owner still reads the confirmed result, the native view changes, and a later normal turn works.
-22. pi does not expose a native setting that can widen a locked `ask-before-tools` option.
+22. pi reports the configured automatic compaction and retry flags without offering edits or starting a turn. An older embedded API without the getter refuses the read. The separate `ask-before-tools` option stays locked.
 23. Stock pi refuses native task reads. A structured Claude Code owner sees an empty view, one running native background task and an empty view after it ends. Rows carry no command or stop offer.
 24. pi refuses a native read pinned to another runtime and races two owner rename requests. One native journal entry changes and other sessions stay unchanged.
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
