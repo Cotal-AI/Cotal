@@ -591,6 +591,8 @@ the same bytes before invocation. `--on` must agree with a saved instance pin. A
 instance does not fall back to the class queue. Unknown native effects are not blindly retried.
 
 Both read the endpoint's contract first, and so do `describe`, `invoke` and `auth mint --endpoint`.
+If the caller's broker connection times out before it opens, describe and invoke refuse with
+`TARGET_UNAVAILABLE`. No endpoint request was sent. Check the broker connection before retrying.
 `endpoint invoke` and `invoke` give that read their `--timeout` (default 10000 ms), the one deadline
 for the whole call. `endpoint describe`, `describe` and `auth mint --endpoint` have no `--timeout`
 and give it 10 seconds. When no instance answers an unpinned read within its deadline, the command refuses
@@ -645,6 +647,8 @@ instance. Invocation receipts attribute resolution to the native responder that 
 ### Native registration inventory
 
 `endpoint --space <s>` lists saved references for that space without contacting a broker.
+The suggested add and show commands keep the listed space and any `--plain` option. They omit
+`--live`, `--server` and `--creds` because saved references are local.
 For inventory, `--server` and `--creds` require `--live`.
 `endpoint --live` adds authorized native service-registration metadata to the local reference
 inventory. It uses the existing scoped service-record read rows, without adding grants or reading

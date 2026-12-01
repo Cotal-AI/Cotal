@@ -11,6 +11,7 @@ import { randomBytes } from "node:crypto";
 import type { SentAdmission } from "./sent-store.js";
 import type { SteerDispatcher } from "./steer-lane.js";
 import type { OptionDispatcher } from "./option-lane.js";
+import type { NativeDispatcher } from "./native-lane.js";
 import {
   AGENT_COMMAND_MESSAGE_MAX, AGENT_COMMAND_STATE_DETAIL, AGENT_CONTRACTS, EpEnvelopeError, fitCommandEntries,
   type CommandEntry, type CommandIdInput, type CommandInput, type CommandOutput, type CommandState, type CommandStateOutput, type CommandTarget,
@@ -37,10 +38,13 @@ export interface AgentCommand {
   readonly args: string;
 }
 
-/** A turn the agent's owner asked for: their own words and the images they attached. */
+/** A turn the agent's owner asked for: their own words and the images they attached. `id` is the id
+ *  `turn` answered with, which the read-back store keeps the turn under (SPEC 13.22): a connector that
+ *  can tie it to the run its mapper displays reports that run with {@link MeshAgent.reportSentRun}. */
 export interface AgentTurn {
   readonly text: string;
   readonly images: readonly TurnImage[];
+  readonly id?: string;
 }
 
 /** What a harness reports about its context window and cost. */
@@ -102,6 +106,11 @@ export interface CommandDispatcher {
    *  harness's settings, and writes it checks against its own state when it sends. Without it, both
    *  are `unimplemented`. */
   readonly options?: OptionDispatcher;
+  /** What the connector provides to serve `native-controls`, `native-action` and
+   *  `native-action-state` (SPEC 13.22, revision 11): the kinds it reads as closed typed rows, the
+   *  actions it carries out on them, and its change signal. Served only where the mesh authenticates
+   *  the owner. Without it, all three are `unimplemented`. */
+  readonly native?: NativeDispatcher;
 }
 
 /** The harness refused a command, and nothing started. */
@@ -156,7 +165,7 @@ async function runEntry(e: Entry | undefined, dispatcher: CommandDispatcher | un
   if (!e) return "empty";
   taken(e);
   try {
-    if ("turn" in e.job) await dispatcher!.turn!(e.job.turn);
+    if ("turn" in e.job) await dispatcher!.turn!({ ...e.job.turn, id: e.id });
     else {
       const out = await dispatcher!.dispatch(e.job.command);
       if (out && typeof out.output === "string" && out.output !== "") answered(e, out.output);

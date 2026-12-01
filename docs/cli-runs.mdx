@@ -157,7 +157,21 @@ It retries temporary failures for at least 30 minutes after recording the releas
 first minute it waits at least a minute between attempts. The manager logs the first failure it
 will retry and any failure that ends retries. It replays the journal under a new attempt instead
 of retrying the interrupted append. A revoked run or a run that another attempt already holds ends
-retries immediately. If the manager stops first, its next boot takes back runs still recorded `running`.
+retries immediately. A rate-limit answer is temporary. It can come from the authority or the
+identity provider, with a JSON body or a plain-text body. The manager waits for the `Retry-After` it
+carries, and at most one minute when that wait is missing or longer. That wait ends when the
+30 minutes do. The next attempt then waits the ordinary backoff, which is also at most one minute.
+An answer that says the request is not implemented ends recovery at once, including
+one that arrives while the manager is reading the run. A revoked run, an answer that is not
+implemented, and any other permanent refusal a resume cannot fix keep that refusal as the whole
+line. When recovery stops because the run is still released and a later resume can continue it,
+the next sentence names `cotal run resume`. A cancel during the rate-limit wait ends that wait
+once the revocation is recorded, and it adds no log line. A cancel that does not commit leaves
+the note, and recovery continues. A cancel during the ordinary backoff reports the revocation.
+Two runs can wait out a rate limit at the same time. Cancelling one leaves the other waiting.
+If the manager stops while a retry is still due, its next boot
+continues that recovery for the rest of the 30 minutes. Its next boot also takes back runs still
+recorded `running`.
 The manager scans run records in batches. It checks programs, admissions and journals only for
 runs recorded `running`, so finished runs do not each require a separate broker round trip.
 

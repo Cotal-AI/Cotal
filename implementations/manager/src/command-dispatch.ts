@@ -324,6 +324,7 @@ export class CommandDispatch {
       // Manager narrows the count, and status never waits on a remote admin check.
       status: (ctx) => this.serveObservation(ctx, async () => {
         const ownerFilter = this.remoteAuthority ? undefined : await this.psOwnerFilter(ctx.subject.caller, false);
+        await this.parts.connectorInventory.refreshConnectors(undefined, false, true);
         // The daemon's status deadline is shorter than an install. Report the current inventory
         // without waiting for the install, which has its own lifecycle admission below.
         return this.managerStatusData(ownerFilter, !this.resumeRequired);
@@ -413,6 +414,7 @@ export class CommandDispatch {
       listDir: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.listSpawnDirectory(args(ctx))),
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
+      harnessSessions: (ctx) => this.serveGated(ctx, () => this.serveHarnessSessions(ctx)),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);
@@ -558,6 +560,12 @@ export class CommandDispatch {
         return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
       })),
     });
+  }
+
+  /** `harness-sessions`, for the caller the broker authenticated. NONE serves no host. */
+  private serveHarnessSessions(ctx: EpServeContext): ReturnType<ManagerParts["seatLaunch"]["harnessSessions"]["list"]> {
+    if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+    return this.parts.seatLaunch.harnessSessions.list((ctx.request.args ?? {}) as Record<string, unknown>, ctx.subject.caller);
   }
 
   /** Self-despawn (P2b): stop the managed agent whose id == the authenticated caller. The

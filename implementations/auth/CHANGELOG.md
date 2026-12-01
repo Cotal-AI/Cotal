@@ -1,5 +1,49 @@
 # @cotal-ai/auth
 
+## 0.191.0
+
+### Minor Changes
+
+- abe0858: Signing out disconnects this account's spaces on this computer before revoking the provider session. Cotal asks before stopping hosted agents, keeps a stopped service stopped, and preserves account bindings for the next sign-in. Where local recovery is possible, **Sign out on this computer only** clears this account's local sign-in and spaces without touching another account's sign-ins or agents. The provider session is not revoked. If cleanup stops partway through, Cotal reports what changed.
+
+### Patch Changes
+
+- 16647df: Double the device approval polling interval when a request times out without a response. Keep retries within the device code's lifetime and preserve the provider's own polling instructions.
+- a8b0f5e: Stop an unanswered device approval request at the code's expiry rather than waiting for the full provider request timeout. Keep the provider-unavailable error and save no session.
+- 344f585: When no remote Manager is live, the refusal tells you how to start it on its host computer without referring to local routing.
+- 7fb4bb7: Report an explicit device approval denial as `PERMISSION_DENIED` in login telemetry without sending provider details. Keep exit 1 and leave the session unchanged.
+- 72ef791: The auth service opens spaces faster after a restart by using native Ed25519 for its broker connections and credential renewal.
+- 4f09783: A manager that stops while it is retrying a released workflow run continues that recovery on its next boot, waits for a rate-limit answer from the authority or the identity provider, including a body that is not JSON, and stops at once when the authority says the request is not implemented.
+- 4f09783: `cotal run` loads the workflow surface and the auth provider without the rest of the CLI, so a status read can report a restarting authority inside the caller's deadline.
+- 8e2ac82: Keep goal reconciliation, admission-store creation, handle inspection, and conversation bearer renewal on the running process's release even if an update removes its original module files.
+- Updated dependencies [1a05f34]
+- Updated dependencies [c090b36]
+- Updated dependencies [d147eb7]
+- Updated dependencies [937fcd5]
+- Updated dependencies [6a5dabc]
+- Updated dependencies [72ef791]
+- Updated dependencies [da23916]
+- Updated dependencies [4f09783]
+- Updated dependencies [8e2ac82]
+- Updated dependencies [07768d9]
+- Updated dependencies [c8b942f]
+- Updated dependencies [a5b4ca9]
+  - @cotal-ai/workspace@0.191.0
+  - @cotal-ai/core@0.191.0
+  - @cotal-ai/lang@0.191.0
+
+## 0.190.0
+
+### Patch Changes
+
+- cbe2ead: Classify expired device sign-ins in command telemetry without sending approval details or changing the local exit code.
+- 835c1f8: A space moved onto the current Cotal Cloud address connects again. When a computer used Cotal Cloud through both `cloud.cotal.ai` and `cotal.cloud`, each space was moved onto `cotal.cloud`. The route its Manager had kept for asking Cloud for authority still named the old address, so every renewal was refused and the window stayed on "This computer is starting" with "Can't connect this space." That kept route now moves with the space, under the same four conditions as the space itself. Both addresses must be on the fixed Cloud list, with the same issuer, the same person and the same space. A computer already in that state recovers by itself the next time the background service checks the account, with nothing to press. Any other change to that route is still refused.
+- Updated dependencies [cbe2ead]
+- Updated dependencies [8cd3e14]
+  - @cotal-ai/workspace@0.190.0
+  - @cotal-ai/core@0.190.0
+  - @cotal-ai/lang@0.190.0
+
 ## 0.189.0
 
 ### Patch Changes

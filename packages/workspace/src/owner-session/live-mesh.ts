@@ -10,13 +10,11 @@ import {
   AGENT_CONTRACTS,
   AGENT_ENDPOINT,
   AGENT_LABEL_META_KEY,
-  AGUI_FRAME_KIND,
   chatSubject,
   DEV_OWNER,
   EVENT_CHANNEL_PREFIX,
   eventChannel,
   eventPayloadSubject,
-  eventChannelPrincipal,
   isEventChannel,
   isPermissionDenied,
   noLiveInstances,
@@ -35,6 +33,7 @@ import {
   type SetLabelIO,
   type SetNameIO,
 } from "@cotal-ai/core";
+import { companionOf, decodeFrame } from "@cotal-ai/owner-session";
 import { connectTargetOrThrow, isConnectRefusal, ownManagerInstances, resolveTargetOrThrow, SignInChangedError, signInChange, userSignInAuth } from "../connect.js";
 import { managerMachineId } from "../machine-identity.js";
 import { resolveControlTarget } from "../control-target.js";
@@ -46,7 +45,7 @@ import { managerCandidate, presenceMachine } from "../control/seat.js";
 import { readManagedLaunch, requestManagedLaunch } from "../launch.js";
 import { openAgentCaller } from "../view/agent-caller.js";
 import { openObserver } from "../view/observer.js";
-import { AgentCallFailed, defaultManager, deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type AguiEventLike, type ChannelRow, type FrameHistory, type ManagerChoice, type Mesh, type PersonaRow, type RosterEntry, type SeatCondition, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "./mesh.js";
+import { AgentCallFailed, defaultManager, deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type ChannelRow, type FrameHistory, type ManagerChoice, type Mesh, type PersonaRow, type RosterEntry, type SeatCondition, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "./mesh.js";
 
 const OBSERVER_NAME = "acp";
 /** A seat's retained event history is read up to this many frames. */
@@ -216,25 +215,13 @@ function listFailure(reply: ManagerReply, what: string): Error {
   return reply.code === "permission-denied" ? new LaunchListsRefused(`${what}: ${reply.error ?? "permission denied"}`) : failure(reply, what);
 }
 
-/** The frame a message carries, or undefined when it carries none. Only the agent publishes on
- *  its own event channel and payload rail, so a frame from any other sender is none. A payload
- *  frame's envelope names the event channel it belongs to. */
+/** The frame a message carries, or undefined when it carries none. Only the agent publishes on its
+ *  own event channel and payload rail where the broker polices senders (an open broker does not,
+ *  SPEC 13.19), so a frame from any other sender is none. A payload frame's envelope names the event
+ *  channel it belongs to. The shared session reader decodes it, with the emitter's frame rules and
+ *  each rail's own events. */
 export function frameOf(msg: CotalMessage, plane: SeatFrame["plane"] = "events"): SeatFrame | undefined {
-  const seat = msg.channel === undefined ? null : eventChannelPrincipal(msg.channel);
-  if (!seat || msg.from?.id !== principalKey(seat.owner, seat.actor).key) return undefined;
-  const part = (msg.parts as readonly Record<string, unknown>[]).find((p) => p.kind === AGUI_FRAME_KIND);
-  if (!part || typeof part.runId !== "string" || typeof part.threadId !== "string" || typeof part.seq !== "number" || !Array.isArray(part.events)) return undefined;
-  return {
-    plane,
-    owner: seat.owner,
-    actor: seat.actor,
-    threadId: part.threadId,
-    runId: part.runId,
-    epoch: typeof part.epoch === "string" ? part.epoch : "",
-    seq: part.seq,
-    events: (part.events as unknown[]).filter((e): e is AguiEventLike => typeof e === "object" && e !== null && typeof (e as { type?: unknown }).type === "string"),
-    ts: msg.ts,
-  };
+  return decodeFrame(msg, plane);
 }
 
 /** The name a presence card shows: the label the agent took from its first message, else its name
@@ -629,7 +616,7 @@ function seatCalls(options: LiveMeshOptions, c: Connected, p: Controls, agent: R
 
     async input(seat: SeatRef, text: string) {
       const reply = await seatCommand("input", seat, { name: seat.name, text, enter: true });
-      if (!reply.ok) throw failure(reply, `${seat.name} did not get the prompt`);
+      if (!reply.ok) throw new AgentCallFailed(failure(reply, `${seat.name} did not get the prompt`).message, reply.code ?? "unavailable");
     },
 
     async rename(seat: SeatRef, name: string) {
@@ -693,12 +680,15 @@ function spaceReads(c: Connected): Pick<Mesh, "followFrames" | "frameHistory" | 
         ),
       ]);
       // A payload frame shares its event frame's epoch and seq, and goes right before it. One whose
-      // event frame the space has dropped belongs to no call the thread shows.
+      // event frame the space has dropped belongs to no call the thread shows, and one that names
+      // another thread or run than the event frame at its slot is not that frame's companion
+      // (SPEC 13.19): it is left out, not placed in the transcript.
       const key = (f: SeatFrame) => `${f.epoch}:${f.seq}`;
       const before = new Map<string, SeatFrame[]>();
       if ("payloadRows" in payloads)
         for (const f of payloads.payloadRows.map((m) => frameOf(m, "payloads"))) if (f) before.set(key(f), [...(before.get(key(f)) ?? []), f]);
-      const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined).flatMap((f) => [...(before.get(key(f)) ?? []), f]);
+      const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined)
+        .flatMap((f) => [...(before.get(key(f)) ?? []).filter((p) => companionOf(p, f)), f]);
       return "unread" in payloads ? { frames, payloadsUnread: payloads.unread } : { frames };
     },
 

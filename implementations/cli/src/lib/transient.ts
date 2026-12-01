@@ -171,10 +171,12 @@ export async function openTransient(
     // nothing answers either while the broker's JetStream is stopped, as nats-server stops it after a
     // store write it could not make. Only the chat stream's own not-found says the streams are gone.
     if (once && noResponders(e)) throw await chatStreamGoneAt(conn) ? streamsAbsent(conn) : jetStreamUnanswered(conn);
-    if (once && opts.presenceOnly && raw instanceof AfterOpen && e instanceof TimeoutError)
-      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the broker connection opened, but the presence read timed out", {
+    if (once && raw instanceof AfterOpen && e instanceof TimeoutError) {
+      const registry = opts.presenceOnly ? "presence" : "presence or channel registry";
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the broker connection opened, but the ${registry} read timed out`, {
         target: { space: conn.space }, cause: e, remedy: "Check the broker's JetStream health, then retry.",
       });
+    }
     throw e;
   }
   return { ep, space: conn.space, connection: conn, readOnce: once };

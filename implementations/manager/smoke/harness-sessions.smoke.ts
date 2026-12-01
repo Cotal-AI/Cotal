@@ -1,0 +1,278 @@
+import * as core from "../../../packages/core/dist/index.js";
+import * as auth from "../../auth/dist/index.js";
+// Manager revision 59 through a real broker, the shipped auth service, the delivery daemon and two
+// registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
+// under the suite's own directory and launches a real user-auth child for a fork.
+//
+//  - the owner's interactive spawn-scoped view reads `harness-sessions` and its seat modes; the
+//    wrong owner, the wrong directory and the wrong instance are refused, and no other view holds it;
+//  - a stale, foreign, retaken or changed handle refuses `spawn` before anything is provisioned;
+//  - a fresh handle forks: the connector receives the native id, the seat joins, and the source
+//    session's bytes are unchanged;
+//  - a seat mode the connector does not offer, or one the seat's runtime cannot run, is refused;
+//  - revision 58's commands keep their digests, and a plain `resume` still reaches the connector as
+//    the value it names.
+const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
+const { createServer } = await import("node:http");
+const { createRequire } = await import("node:module");
+const { createHash } = await import("node:crypto");
+const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = await import("node:fs");
+const { join, resolve } = await import("node:path");
+const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
+const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor } = core;
+const { connect } = await import("@nats-io/transport-node");
+const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject } = auth;
+const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
+const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
+const { nativeRemoteManager } = await import("./_native-remote-manager.js");
+const { remoteManagerClient, managerClusterArtifacts } = await import("../dist/index.js");
+const managerClusterDocument = () => managerClusterArtifacts().document;
+await import("../../runtime/dist/index.js");
+const { emitSentinel } = await import("@cotal-ai/smoke-kit");
+// A Manager runs as the `cotal` binary: a spawn that passes admission re-runs this process's entry
+// for the seat's bearer (`bearerEntryArgv`), and this suite must never be that entry.
+process.argv[1] = new URL("../../../bin/cotal.ts", import.meta.url).pathname;
+
+let passed = 0, failed = 0;
+const cell = (name: string, ok: unknown, seen?: unknown) => {
+  if (ok) { passed++; console.log(`PASS ${name}`); return; }
+  failed++; console.log(`FAIL ${name}${seen === undefined ? "" : ` - ${JSON.stringify(seen)}`}`);
+};
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const until = async (fn: () => Promise<boolean> | boolean, tries = 300) => { for (let i = 0; i < tries; i++) { if (await fn()) return true; await wait(100); } return false; };
+const sha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+const pair = await generateKeyPair("EdDSA", { extractable: true });
+const jwk = { ...await exportJWK(pair.publicKey), kid: "sessions-idp", alg: "EdDSA", use: "sig" };
+const idp = createServer((q, s) => { if (q.url !== "/api/auth/jwks") { s.writeHead(404); s.end(); return; } s.setHeader("content-type", "application/json"); s.end(JSON.stringify({ keys: [jwk] })); });
+await new Promise<void>((r) => idp.listen(0, "127.0.0.1", r));
+const origin = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}`;
+const jwt = (sub: string) => new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(origin).setAudience(origin).setSubject(sub).setIssuedAt().setExpirationTime("10m").sign(pair.privateKey);
+const fx = await startHostedAuthFixture("sessions-probe", 1); const a = fx.accounts[0]!;
+writeFileSync(join(a.stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${origin}/api/auth`, issuer: origin, audience: origin, jwksUri: `${origin}/api/auth/jwks` }), { mode: 0o600 });
+const root = join(fx.dir, "participant"), controlRoot = join(fx.dir, "control"), otherRoot = join(fx.dir, "other-participant");
+const project = join(fx.dir, "project"), elsewhere = join(fx.dir, "elsewhere"), store = join(fx.dir, "native-store");
+for (const dir of [join(root, ".cotal", "agents"), controlRoot, join(otherRoot, ".cotal", "agents"), project, elsewhere, store]) mkdirSync(dir, { recursive: true });
+const cwd = realpathSync(project);
+writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\nagent: sessions-probe\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+
+// ---- the fixture harness: a store of saved sessions, and a launch that records what it was given --
+type Saved = { id: string; title: string; updatedAt: string; cwd: string };
+const saved: Saved[] = [
+  { id: "native-session-alpha", title: "Refactor the \u0007billing\nmodule", updatedAt: "2026-11-30T10:00:00.000Z", cwd },
+  { id: "native-session-beta", title: "b".repeat(200), updatedAt: "2026-11-30T09:00:00.000Z", cwd },
+  { id: "native-session-elsewhere", title: "Another folder", updatedAt: "2026-11-30T11:00:00.000Z", cwd: realpathSync(elsewhere) },
+];
+const transcript = (id: string) => join(store, `${id}.jsonl`);
+for (const s of saved) writeFileSync(transcript(s.id), `{"type":"user","text":"source of ${s.id}"}\n`);
+const sourceHash = sha(transcript("native-session-alpha"));
+let lists = 0;
+const launches: { resume?: string; launchOptions?: Record<string, unknown> }[] = [];
+const ready = join(fx.dir, "ready"), sink = join(fx.dir, "sink"); writeFileSync(sink, "");
+const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: process.execPath, args: [resolve("implementations/manager/smoke/native-participant-child.mjs")], env: {
+  PATH: process.env.PATH!, HOME: process.env.HOME!, TMPDIR: process.env.TMPDIR!, COTAL_HOME: process.env.COTAL_HOME!,
+  COTAL_SPACE: o.space, COTAL_SERVERS: String(o.servers), COTAL_NAME: o.name, COTAL_LIFECYCLE_UID: String(o.lifecycleUid),
+  COTAL_OWNER: o.userAuth!.owner, COTAL_ACTOR: o.userAuth!.actor, COTAL_SENTINEL_CREDS: o.userAuth!.sentinelCredsPath,
+  COTAL_BEARER_CMD: JSON.stringify(o.userAuth!.bearerCmd), COTAL_NATIVE_SINK: sink, COTAL_NATIVE_READY: ready,
+} });
+const probe: import("@cotal-ai/core").Connector = {
+  kind: "connector", name: "sessions-probe", requires: ["node"], supportsResume: true,
+  seatModes: () => [{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }],
+  sessions: { list: async ({ cwd: dir }) => { lists++; return { supported: true, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt }) => ({ id, title, updatedAt, state: "saved" as const })) }; } },
+  buildLaunch: (o) => {
+    launches.push({ resume: o.resume, launchOptions: o.launchOptions });
+    // A fork reads its source and writes only its own new session, as `--resume <id> --fork-session` does.
+    if (o.resume !== undefined) writeFileSync(join(store, `fork-of-${o.resume}.jsonl`), readFileSync(transcript(o.resume)));
+    return childLaunch(o);
+  },
+};
+// A connector without saved sessions or a seat-mode selector, whose launch records a plain resume.
+const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-plain", requires: ["node"], supportsResume: true,
+  buildLaunch: (o) => { launches.push({ resume: o.resume, launchOptions: o.launchOptions }); return childLaunch(o); } };
+registry.register(probe); registry.register(plain);
+// A runtime that runs seats on this host but not as the pty runtime's local child.
+let paneSpawns = 0;
+registry.register({ kind: "runtime", name: "pane-sim", available: () => true,
+  create: () => ({ kind: "pane-sim", streamsTerminal: false, spawn: () => { paneSpawns++; throw new Error("harness-sessions: the pane runtime launches nothing"); } }) } as import("@cotal-ai/core").RuntimeProvider);
+
+const controlState = remoteManagerClient.loadOrCreateRemoteManagerIdentity(controlRoot, a.space);
+const assignment = { v: 1 as const, space: a.space, accountPublicKey: a.accountPublicKey, instanceId: controlState.instanceId, lifecycleUid: controlState.lifecycleUid, assignmentRevision: 1, state: "assigned" as const };
+const ownerSecret = (await loadOwnerSecret(a.store, a.space))!;
+const owner = deriveOwnerForIdpSubject(ownerSecret, origin, "owner"), otherOwner = deriveOwnerForIdpSubject(ownerSecret, origin, "other");
+for (const o of [owner, otherOwner]) grantActor(a.stateDir, { owner: o, actor: "cli", lifecycleUid: mintLifecycleUid(), scope: ["supervise"], allowSubscribe: [], allowPublish: [] });
+grantActor(a.stateDir, { owner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn"], allowSubscribe: [], allowPublish: [] });
+grantActor(a.stateDir, { owner, actor: "second", lifecycleUid: mintLifecycleUid(), scope: ["spawn"], allowSubscribe: [], allowPublish: [] });
+grantActor(a.stateDir, { owner, actor: "runner", lifecycleUid: mintLifecycleUid(), scope: ["run"], allowSubscribe: [], allowPublish: [] });
+grantActor(a.stateDir, { owner: otherOwner, actor: "launcher", lifecycleUid: mintLifecycleUid(), scope: ["spawn"], allowSubscribe: [], allowPublish: [] });
+const token = await jwt("owner"), otherToken = await jwt("other");
+
+let service: Awaited<ReturnType<typeof startAuthService>> | undefined;
+let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
+let participant: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
+let other: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
+let control: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
+const callers: Awaited<ReturnType<typeof connect>>[] = [];
+try {
+  await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
+  delivery = await bootDeliveryDaemon({ space: a.space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
+  service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false }, platformControl: { observeAssignment: async () => assignment } });
+  const humanCall = (idpToken: string) => async (request: any) => { const response = await fetch(`${service!.publicUrl}/manager-service-authority`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, request }) }); const body = await response.json() as any; if (!response.ok) throw new Error(`authority refused ${request.kind}: ${body.error}`); return body; };
+  const controlCall = (request: any) => service!.platformControlAuthority!({ v: 1, kind: "platform-control-authority", space: a.space, accountPublicKey: a.accountPublicKey, assignmentRevision: 1, request });
+  control = await nativeRemoteManager({ space: a.space, servers: fx.servers, root: controlRoot, exchangeUrl: service.publicUrl!, execution: "none", call: controlCall });
+  participant = await nativeRemoteManager({ space: a.space, servers: fx.servers, root, exchangeUrl: service.publicUrl!, execution: "runtime", call: humanCall(token) });
+  other = await nativeRemoteManager({ space: a.space, servers: fx.servers, root: otherRoot, exchangeUrl: service.publicUrl!, execution: "runtime", call: humanCall(otherToken) });
+  assert.equal(participant.owner, owner); assert.equal(other.owner, otherOwner);
+  const iid = participant.state.instanceId;
+
+  // ---- the mint ----------------------------------------------------------------------------------
+  // A ledger kind rides only a mint the auth callout made, which sets the connection's reader id.
+  const commands = (profile: "manager-caller" | "agent", scope: string[], ledgerKind?: string) => {
+    const uid = mintLifecycleUid();
+    const perms = permissionsFor(profile, a.space, { owner, actor: "census", connId: "sessionsconn0000000", lifecycleUid: uid, ...(ledgerKind ? { readerId: "sessionsreader00000" } : {}) } as never,
+      (profile === "manager-caller" ? { capabilities: scope, lifecycleUid: uid, managerInstanceId: iid, ...(ledgerKind ? { ledgerKind } : {}) } : { capabilities: scope, lifecycleUid: uid }) as never) as { pub?: { allow?: string[] } };
+    return (perms.pub?.allow ?? []).filter((row) => /\.ep\.(one|all|inst)\.manager\./.test(row));
+  };
+  const sessionRows = (rows: string[]) => rows.filter((row) => row.includes(".harness-sessions."));
+  const interactive = sessionRows(commands("manager-caller", ["spawn"], "interactive"));
+  cell("mint: an interactive spawn view holds harness-sessions on its one instance only", interactive.length === 1 && interactive[0]!.includes(`.ep.inst.manager.${iid}.harness-sessions.`), interactive);
+  for (const [label, rows] of [
+    ["an interactive view without spawn", commands("manager-caller", ["run"], "interactive")],
+    ["a managed seat's spawn view", commands("manager-caller", ["spawn"], "managed-agent")],
+    ["a static spawn view", commands("manager-caller", ["spawn"])],
+    ["an admin view", commands("manager-caller", ["spawn", "admin"])],
+    ["a standing spawn-capable agent credential", commands("agent", ["spawn", "run", "admin"])],
+  ] as const) cell(`mint: ${label} holds no harness-sessions row`, sessionRows(rows as string[]).length === 0, sessionRows(rows as string[]));
+
+  // ---- the wire ------------------------------------------------------------------------------------
+  const exchange = async (idpToken: string, actor: string, instanceId: string) => {
+    const response = await fetch(`${service!.publicUrl}/exchange`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor, view: "manager-caller", managerInstanceId: instanceId }) });
+    return { status: response.status, body: await response.json() as any };
+  };
+  const open = async (actor: string, instanceId = iid, idpToken = token, callerOwner = owner) => {
+    const ex = await exchange(idpToken, actor, instanceId);
+    assert.equal(ex.status, 200, `exchange ${actor}: ${ex.body.error}`);
+    const options = standaloneConnectOpts({ bearer: ex.body.token, sentinelCreds: a.sentinelCreds, tls: false });
+    const nc = await connect({ servers: fx.servers, ...options }); callers.push(nc);
+    const issued = await issuedUserCaller(nc, a.space, String(options.name), { owner: callerOwner, actor, uid: (decodeJwt(ex.body.token) as any).act.lifecycleUid });
+    return { nc, issued, instanceId, service: await resolveService(nc, a.space, "manager", issued, { instanceId }) };
+  };
+  type Outcome = { kind: "answered"; data: any } | { kind: "manager-refused"; code: string; error: any } | { kind: "broker-refused" } | { kind: "error"; message: string };
+  const call = async (c: Awaited<ReturnType<typeof open>>, command: string, args?: Record<string, unknown>, deadlineMs = 15000): Promise<Outcome> => {
+    try {
+      const r = await invokeCommand(c.nc, a.space, c.service, command, args, { deadlineMs });
+      return r.reply.ok ? { kind: "answered", data: r.reply.data } : { kind: "manager-refused", code: String(r.reply.error?.code), error: r.reply.error };
+    } catch (error) {
+      const message = (error as Error).message;
+      return /REFUSED BY THE BROKER/.test(message) ? { kind: "broker-refused" } : { kind: "error", message };
+    }
+  };
+  const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
+  const described = launcher.service.commands.get("harness-sessions");
+  cell("describe: the pinned Manager serves harness-sessions at revision 59 under manager.sessions.read",
+    managerClusterDocument().revision === 59 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+
+  const listed = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
+  const items = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
+  cell("owner read: the saved sessions of exactly this directory, newest first, each under an opaque handle",
+    items.length === 2 && items.every((i: any) => /^ncs1_[A-Za-z0-9_-]{24,96}$/.test(i.handle) && i.state === "saved") && items[0].updatedAt === "2026-11-30T10:00:00.000Z", listed);
+  cell("owner read: no native session id, path or other folder's session reaches the reply",
+    listed.kind === "answered" && !/native-session|native-store|Another folder/.test(JSON.stringify(listed.data)), listed);
+  cell("owner read: a title is shown as text and cut to 120 characters",
+    items[0]?.title === "Refactor the billing module" && [...(items[1]?.title ?? "")].length === 120, items.map((i: any) => i.title));
+  cell("owner read: the launch catalog offers interactive then structured",
+    listed.kind === "answered" && JSON.stringify(listed.data.modes) === JSON.stringify([{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }]), listed);
+  const paged = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, limit: 1 });
+  const nextCursor = paged.kind === "answered" ? paged.data.nextCursor : undefined;
+  const rest = nextCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: nextCursor }) : undefined;
+  cell("owner read: a page of one carries a cursor, and the cursor returns the rest once",
+    paged.kind === "answered" && paged.data.sessions.items.length === 1 && rest?.kind === "answered" && rest.data.sessions.items.length === 1 && rest.data.nextCursor === undefined, { paged, rest });
+  const reused = nextCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: nextCursor }) : undefined;
+  cell("owner read: a spent cursor is not-found", reused?.kind === "manager-refused" && reused.code === "not-found", reused);
+  const foreignCursor = nextCursor ? await call(second, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: nextCursor }) : undefined;
+  cell("owner read: another caller's cursor is not-found", foreignCursor?.kind === "manager-refused" && foreignCursor.code === "not-found", foreignCursor);
+  const unsupported = await call(launcher, "harness-sessions", { agent: "sessions-plain", cwd: project });
+  cell("owner read: a connector without saved sessions answers supported: false and no modes",
+    unsupported.kind === "answered" && unsupported.data.sessions.supported === false && unsupported.data.modes === undefined, unsupported);
+
+  const wrongCwd = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: join(fx.dir, "no-such-dir") });
+  cell("wrong cwd: a directory that does not resolve on this host is refused", wrongCwd.kind === "manager-refused" && wrongCwd.code === "failed-precondition", wrongCwd);
+  const relative = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: "relative/dir" });
+  cell("wrong cwd: a relative directory is refused", relative.kind === "manager-refused" && relative.code === "failed-precondition", relative);
+  const otherFolder = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: elsewhere });
+  cell("wrong cwd: another directory lists only its own session", otherFolder.kind === "answered" && otherFolder.data.sessions.items.length === 1, otherFolder);
+  cell("view: a run-only view is broker-refused", (await call(runner, "harness-sessions", { agent: "sessions-probe", cwd: project })).kind === "broker-refused");
+  const wrongInstance = await resolveService(launcher.nc, a.space, "manager", launcher.issued, { instanceId: other.state.instanceId, deadlineMs: 2000 })
+    .then(() => "resolved", (e: Error) => /REFUSED BY THE BROKER/.test(e.message) ? "broker-refused" : e.message);
+  cell("wrong instance: the owner's view is broker-refused on another Manager", wrongInstance === "broker-refused", wrongInstance);
+  const foreignView = await exchange(otherToken, "launcher", iid);
+  cell("wrong owner: another owner cannot obtain a view of this Manager", foreignView.status !== 200 && foreignView.body.token === undefined, foreignView);
+  const otherLauncher = await open("launcher", other.state.instanceId, otherToken, otherOwner);
+  const otherRead = await call(otherLauncher, "harness-sessions", { agent: "sessions-probe", cwd: project });
+  const otherItems = otherRead.kind === "answered" && otherRead.data.sessions.supported ? otherRead.data.sessions.items : [];
+  cell("wrong owner: the other owner reads its own Manager, under handles of its own", otherItems.length === 2 && !otherItems.some((i: any) => items.some((m: any) => m.handle === i.handle)), otherRead);
+
+  // ---- handles in spawn ----------------------------------------------------------------------------
+  const before = { launches: launches.length, sessions: lists };
+  const refusedSpawn = async (label: string, c: Awaited<ReturnType<typeof open>>, args: Record<string, unknown>, reason: RegExp) => {
+    const n = launches.length;
+    const r = await call(c, "spawn", { name: "forker", cwd: project, events: false, ...args }, 30000);
+    cell(label, r.kind === "manager-refused" && r.code === "failed-precondition" && r.error?.outcome === "not-executed" && reason.test(JSON.stringify(r.error)) && launches.length === n, r);
+  };
+  await refusedSpawn("stale handle: a handle this Manager never issued is refused before provisioning", launcher, { resume: `ncs1_${"A".repeat(32)}` }, /has expired or was not issued by this Manager/);
+  await refusedSpawn("foreign handle: another caller's handle is refused before provisioning", second, { resume: items[0]?.handle ?? "ncs1_missing-listing-row-000000000" }, /issued to another caller/);
+  await refusedSpawn("foreign handle: another owner's handle on its own Manager is refused here", launcher, { resume: otherItems[0]?.handle }, /has expired or was not issued by this Manager/);
+  await refusedSpawn("wrong cwd: a handle listed for another directory is refused before provisioning", launcher, { resume: items[0]?.handle ?? "ncs1_missing-listing-row-000000000", cwd: elsewhere }, /listed for another directory/);
+  await refusedSpawn("wrong harness: a handle in a launch of a connector without saved sessions is refused", launcher, { resume: items[0]?.handle ?? "ncs1_missing-listing-row-000000000", config: "plainer" }, /sessions-plain lists no saved sessions/);
+  // The second session changes after it was listed, so its handle is stale.
+  saved[1]!.updatedAt = "2026-11-30T12:00:00.000Z";
+  await refusedSpawn("stale handle: a session written since it was listed is refused before provisioning", launcher, { resume: items[1]?.handle ?? "ncs1_missing-listing-row-000000000" }, /changed or is gone since it was listed/);
+  cell("handles: no refused spawn launched anything or listed without revalidating", launches.length === before.launches && lists > before.sessions, { launches: launches.length, lists });
+
+  // ---- a fork ----------------------------------------------------------------------------------------
+  const forked = await call(launcher, "spawn", { name: "forker", cwd: project, events: false, resume: items[0]?.handle ?? "ncs1_missing-listing-row-000000000" }, 60000);
+  cell("fork: a fresh handle is accepted", forked.kind === "answered" && forked.data.name === "forker", forked);
+  cell("fork: the connector received the native id, never the handle", launches.at(-1)?.resume === "native-session-alpha", launches.at(-1));
+  cell("fork: the seat joined the mesh", await until(() => existsSync(ready)));
+  cell("fork: the source session's bytes are unchanged and the fork wrote its own file",
+    sha(transcript("native-session-alpha")) === sourceHash && existsSync(join(store, "fork-of-native-session-alpha.jsonl")));
+  const inspected = await call(launcher, "inspect", { name: "forker" });
+  cell("fork: the seat records the session it forked", inspected.kind === "answered" && inspected.data.resume?.source === "native-session-alpha", inspected);
+  await refusedSpawn("retaken handle: a handle a launch already took refuses another request", launcher, { name: "forker", identity: "forker_two", resume: items[0]?.handle ?? "ncs1_missing-listing-row-000000000" }, /already taken by another launch/);
+  if (inspected.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "forker", lifecycleUid: inspected.data.lifecycleUid } }).catch(() => undefined);
+  await until(async () => (await call(launcher, "inspect", { name: "forker" })).kind !== "answered");
+
+  // ---- seat modes ------------------------------------------------------------------------------------
+  await refusedSpawn("unsupported mode: a seat mode the connector does not list is refused", launcher, { identity: "moder_one", launchOptions: { "seat-mode": "headless" } }, /offers seat modes .*interactive.*structured.* on this host, not .*headless/);
+  await refusedSpawn("unsupported mode: a connector without a selector refuses any seat mode", launcher, { config: "plainer", launchOptions: { "seat-mode": "interactive" } }, /sessions-plain connector offers no seat modes/);
+  const paneBefore = paneSpawns;
+  await refusedSpawn("unsupported mode: structured is refused on a runtime that is not the local pty child", launcher, { identity: "moder_two", runtime: "pane-sim", launchOptions: { "seat-mode": "structured" } }, /runtime .*pane-sim.* does not run the seat as a local child/);
+  cell("unsupported mode: the refused runtime launched nothing", paneSpawns === paneBefore, paneSpawns);
+  const modeLaunch = await call(launcher, "spawn", { name: "forker", identity: "moder_three", cwd: project, events: false, launchOptions: { "seat-mode": "structured" } }, 60000);
+  cell("supported mode: structured on the pty runtime reaches the connector as the launch option it named",
+    modeLaunch.kind === "answered" && launches.at(-1)?.launchOptions?.["seat-mode"] === "structured" && launches.at(-1)?.resume === undefined, { modeLaunch, last: launches.at(-1) });
+  const modeSeat = await call(launcher, "inspect", { name: "moder_three" });
+  if (modeSeat.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "moder_three", lifecycleUid: modeSeat.data.lifecycleUid } }).catch(() => undefined);
+  await until(async () => (await call(launcher, "inspect", { name: "moder_three" })).kind !== "answered");
+
+  // ---- old clients -----------------------------------------------------------------------------------
+  const r58 = JSON.parse(readFileSync(new URL("./fixtures/manager-r58-digests.json", import.meta.url), "utf8")) as { commands: Record<string, { input: string; output: string; capability: string }> };
+  const now59 = new Map(managerClusterDocument().commands.map((c: any) => [c.name, c]));
+  const drifted = Object.entries(r58.commands).filter(([name, d]) => { const c = now59.get(name) as any; return !c || c.inputDigest !== d.input || c.outputDigest !== d.output || c.capability !== d.capability; }).map(([name]) => name);
+  cell("old clients: every revision-58 command keeps its input and output digests and capability", drifted.length === 0 && now59.size === Object.keys(r58.commands).length + 1, drifted);
+  const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
+  cell("old clients: a plain resume still reaches the connector as the value it names", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id", { legacy, last: launches.at(-1) });
+  const legacySeat = await call(launcher, "inspect", { name: "plainer" });
+  if (legacySeat.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "plainer", lifecycleUid: legacySeat.data.lifecycleUid } }).catch(() => undefined);
+  const noMode = launches.filter((l) => l.launchOptions?.["seat-mode"] === undefined).length;
+  cell("old clients: a launch without seat-mode keeps the connector's default", noMode >= 2, launches);
+} catch (error) {
+  failed++; console.log(`FAIL fixture: ${(error as Error).stack}`);
+} finally {
+  for (const nc of callers) await nc.close().catch(() => {});
+  await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
+  try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
+}
+console.log(`harness sessions: ${passed} passed, ${failed} failed`);
+emitSentinel({ passed, failed });
+if (failed) process.exitCode = 1;

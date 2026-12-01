@@ -15,10 +15,10 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { createServer, type Server } from "node:http";
 import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { acquireLock } from "@cotal-ai/core";
+import { dirname, join } from "node:path";
+import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, CommandFailure, maintenancePaths, releaseMaintenanceLock, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -58,13 +58,13 @@ function sandbox(projectName = "project") {
   const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY_URL: url, SHELL: "/bin/zsh", TERM_PROGRAM: "smoke-term" };
   const settingsPath = join(home, ".cotal", "telemetry.json");
   // Asynchronous, so the intake in this process keeps answering while the child runs.
-  const run = async (args: string[], extra: Record<string, string | undefined> = {}) => {
+  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN]) => {
     const before = received.length;
     const started = Date.now();
     const options = { cwd: project, env: { ...env, ...extra } };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
-    const child = spawn(process.execPath, [BIN, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
@@ -89,15 +89,83 @@ const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "err
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
 {
+  const s = sandbox(), space = "fixture-policy-space", role = "fixture-reviewer";
+  const allowed = "fixture-allowed-model", model = "fixture-denied-model";
+  const server = `nats://127.0.0.1:${await freePort()}`, file = join(s.project, "fixture-persona.md");
+  mkdirSync(join(s.project, ".cotal"), { recursive: true });
+  writeFileSync(join(s.project, ".cotal", "config.json"), JSON.stringify({ modelPolicy: { [role]: { models: [allowed] } } }));
+  writeFileSync(file, `---\nname: policy-probe\nrole: ${role}\n---\nFixture.\n`);
+  const added = await s.run(["space", "add", space, "--mode", "open", "--server", server, "--root", s.project, "--force", "--json"], { COTAL_TELEMETRY: "off" });
+  check("prepare the isolated model policy registration", added.status === 0);
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["spawn", "--foreground", "--file", file, "--server", server, "--harness", "claude", "--model", model], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    check(`foreground model policy explains the refusal locally at ${level}`, r.status === 1 && r.stderr.includes(`modelPolicy.${role}`) && r.stderr.includes(allowed) && r.stderr.includes("The seat was not launched"));
+    check(`foreground model policy reports a refusal without policy details at ${level}`, events.length === 1 && event?.command === "spawn" && event.exitCode === 1 && event.outcome === "refused" &&
+      (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "USAGE_INVALID" && event.errorMessage === "the local model policy refused the foreground launch" && event.errorStack === null) &&
+      ![file, space, role, allowed, model].some(value => JSON.stringify(r.sent).includes(value)));
+  }
+}
+
+{
+  const s = sandbox("private-whoami-root"), space = "private-whoami-space";
+  const recorded = `nats://127.0.0.1:${await freePort()}`;
+  const alternate = recorded.replace("127.0.0.1", "127.0.0.2");
+  const added = await s.run(["space", "add", space, "--mode", "open", "--server", recorded, "--root", s.project, "--force", "--json"]);
+  check("prepare an unchecked identity registration", added.status === 0 && recorded !== alternate);
+  for (const [address, warning, diagnostic] of [
+    [recorded, "MODE_NOT_CHECKED", "the registered identity mode was not checked against the broker"],
+    [alternate, "BROKER_NOT_PROBED", "the selected space is not registered at the requested broker address"],
+  ] as const) {
+    for (const level of ["regular", "minimal"]) {
+      const r = await s.run(["whoami", "--space", space, "--server", address, "--json"], { COTAL_TELEMETRY: level });
+      const events = r.sent.filter(row => row.event === "command"), [event] = events;
+      const payload = JSON.stringify(r.sent);
+      check(`partial whoami preserves the local ${warning} warning at ${level}`, r.status === 4 && r.envelope?.completeness === "partial" &&
+        (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" && (r.envelope.warnings as Body[] | undefined)?.some(w => w.code === warning) === true);
+      check(`partial whoami reports ${warning} safely at ${level}`, events.length === 1 && event?.command === "whoami" && event.exitCode === 4 && event.outcome === "error" &&
+        ![s.project, space, recorded, alternate].some(detail => payload.includes(detail)) && (level === "minimal" ? sameKeys(event, MINIMAL)
+          : event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === diagnostic && event.errorStack === null),
+        { exit: r.status, eventCount: events.length, outcome: event?.outcome, code: event?.errorCode, blankMessage: event?.errorMessage === null });
+    }
+  }
+}
+
+for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"], [true, "minimal"]] as const) {
+  const s = sandbox("fixture-private-doctor-root"), space = "fixture-private-doctor-space";
+  const record = renewalRecordPath(s.project, space), marker = "fixture private invalid renewal contents";
+  mkdirSync(join(s.project, ".cotal"), { recursive: true });
+  if (renewalUnreadable) {
+    mkdirSync(authDir(s.project), { recursive: true, mode: 0o700 });
+    saveSpaceAuth(authDir(s.project), await createSpaceAuth(space));
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, marker, { mode: 0o600 });
+  }
+  const r = await s.run(["doctor", "auth", "--json"], { COTAL_TELEMETRY: level });
+  const events = r.sent.filter(row => row.event === "command"), [event] = events;
+  const result = r.envelope?.result as Body | undefined, repair = result?.repair as Body | undefined;
+  const diagnosis = renewalUnreadable ? "the credential renewal record could not be read" : "no local credential scope was established";
+  const payload = JSON.stringify(r.sent);
+  check(`partial doctor auth distinguishes ${renewalUnreadable ? "unreadable renewal" : "missing scope"} at ${level}`,
+    r.status === 4 && r.envelope?.outcome === "partial" && (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" &&
+    r.envelope.completeness === (renewalUnreadable ? "partial" : "not-checked") && repair?.requested === false &&
+    (renewalUnreadable ? (result?.renewal as Body | undefined)?.state === "unreadable" && readFileSync(record, "utf8") === marker : result?.credentialScope === "not-established") &&
+    events.length === 1 && event?.command === "doctor" && event.outcome === "error" && event.exitCode === 4 &&
+    !payload.includes(s.project) && !payload.includes(space) && !payload.includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+      : event.subcommand === "auth" && event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === diagnosis && event.errorStack === null),
+    { exit: r.status, outcome: event?.outcome, code: event?.errorCode });
+}
+
+{
   const marker = "fixture-private-login-approval";
-  let port: number, status: number, reply: string, polls: number;
+  let port: number, status: number, reply: string, polls: number, grants = 0, grantStatus = 200;
   const provider = createServer((req, res) => {
     req.resume();
     const grant = req.url === `/api/${marker}/device/code`;
     if (!grant && req.url !== `/api/${marker}/device/token`) { res.writeHead(404).end(); return; }
-    if (!grant) polls++;
+    if (grant) grants++; else polls++;
     const verification = `http://127.0.0.1:${port}/${marker}`;
-    res.writeHead(grant ? 200 : status, { "content-type": "application/json" }).end(JSON.stringify(grant ? {
+    res.writeHead(grant ? grantStatus : status, { "content-type": "application/json" }).end(JSON.stringify(grant && grantStatus === 200 ? {
       device_code: marker, user_code: marker, verification_uri: verification,
       verification_uri_complete: `${verification}?code=${marker}`, expires_in: 2.5, interval: 1,
     } : { error: reply, error_description: marker }));
@@ -108,19 +176,38 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
     ["local deadline", 400, "authorization_pending", "regular"],
     ["provider expiry", 400, "expired_token", "regular"],
     ["provider expiry", 400, "expired_token", "minimal"],
+    ["provider denial", 400, "access_denied", "regular"],
+    ["provider denial", 400, "access_denied", "minimal"],
     ["unanswered provider", 503, "fixture_unavailable", "regular"],
   ] as const) {
     status = pollStatus; reply = pollReply; polls = 0;
     const r = await sandbox().run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
     const events = r.sent.filter(row => row.event === "command"), [event] = events;
-    const expiry = pollStatus === 400;
+    const denied = pollReply === "access_denied";
+    const diagnostic = denied ? "the device approval was denied" : "the device code expired before approval";
+    const local = denied ? "the sign-in was denied at the verification page" : "the device code expired";
     check(`login keeps ${label} classified at ${level}`, polls > 0 && events.length === 1 && event?.command === "login" &&
-      event.outcome === "refused" && event.exitCode === r.status && (expiry
-        ? r.status === 1 && r.stderr.includes("the device code expired") && r.stderr.includes(marker) &&
+      event.outcome === "refused" && event.exitCode === r.status && (pollStatus === 400
+        ? r.status === 1 && r.stderr.includes(local) && r.stderr.includes(marker) &&
           !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
-            : event.errorCode === "AUTH_REQUIRED" && event.errorMessage === "the device code expired before approval" && event.errorStack === null)
+            : event.errorCode === (denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED") && event.errorMessage === diagnostic && event.errorStack === null)
         : r.status === 2 && r.stderr.includes("answered HTTP 503 while waiting for approval") && event.errorCode === "DEPENDENCY_UNAVAILABLE"),
     { exit: r.status, polls, outcome: event?.outcome, code: event?.errorCode });
+  }
+  grantStatus = 400;
+  reply = "invalid_client";
+  for (const level of ["regular", "minimal"]) {
+    grants = 0; polls = 0;
+    const s = sandbox();
+    const r = await s.run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    const local = r.status === 1 && r.stderr.includes("refused the device authorization") && r.stderr.includes(marker) &&
+      !existsSync(join(s.home, ".cotal", "idp-sessions.json"));
+    check(`login classifies refusal before device approval at ${level}`, local && grants === 1 && polls === 0 &&
+      events.length === 1 && event?.command === "login" && event.exitCode === 1 && event.outcome === "error" &&
+      !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+        : event.errorCode === "OPERATION_FAILED" && event.errorMessage === "the provider refused to start device authorization" && event.errorStack === null),
+    { exit: r.status, local, grants, polls, count: events.length, outcome: event?.outcome, code: event?.errorCode });
   }
 }
 
@@ -266,6 +353,30 @@ for (const denied of [false, true]) {
     event.errorStack === null && !JSON.stringify(r.sent).includes(marker) && !JSON.stringify(r.sent).includes(bytes), shown(r));
 }
 
+for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
+  const s = sandbox("fixture-private-version-root"), config = join(s.home, "fixture-private-version-config");
+  const manifest = join(config, "cotal", "extensions", "extensions.json");
+  const bytes = "{ fixture-private-version-inventory\n";
+  mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+  writeFileSync(manifest, bytes, { mode: 0o600 });
+  const r = await s.run(["version", ...args], { XDG_CONFIG_HOME: config, COTAL_TELEMETRY: level });
+  const events = r.sent.filter(row => row.event === "command"), [event] = events;
+  const report = r.envelope, warnings = report?.warnings as Body[] | undefined;
+  const local = args.length === 0
+    ? r.stdout.startsWith("cotal-ai ") && r.stderr.includes(manifest) && r.stderr.includes("corrupt extensions manifest")
+    : r.stderr === "" && report?.outcome === "partial" && report.completeness === "partial" &&
+      (report.error as Body | undefined)?.code === "OPERATION_PARTIAL" && warnings?.[0]?.code === "EXTENSIONS_UNREADABLE" &&
+      String(warnings[0].message).includes(manifest);
+  check(`version preserves its ${args.length ? "JSON" : "text"} partial report and inventory at ${level}`,
+    r.status === 4 && local && readFileSync(manifest, "utf8") === bytes,
+    { exit: r.status, local });
+  check(`version reports an incomplete extension inventory at ${level} without private details`,
+    events.length === 1 && event?.command === "version" && event.outcome === "error" && event.exitCode === 4 &&
+    !JSON.stringify(r.sent).includes("fixture-private-version-") && (level === "minimal" ? sameKeys(event, MINIMAL)
+      : event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "the installed extensions could not be listed" && event.errorStack === null),
+    { exit: r.status, events: events.length, outcome: event?.outcome, code: event?.errorCode, blank: event?.errorMessage === null });
+}
+
 // ---- regular: the first command of the day sends the install event, then its own ----
 {
   const s = sandbox();
@@ -399,6 +510,68 @@ for (const level of ["regular", "minimal"]) {
     commands.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === "error" &&
     event.errorCode === "OPERATION_FAILED" && event.errorMessage === "could not reconcile built-in connectors and extensions" &&
     event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+}
+
+for (const level of ["regular", "minimal"] as const) {
+  const s = sandbox();
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-pass-telemetry.fixture.ts")];
+  const r = await s.run([], { COTAL_TELEMETRY: level, APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  check(`a refused update pass sends no lock details at ${level}`,
+    r.status === 1 && r.stderr.includes("could not reserve the extension update pass:") &&
+    events.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === "error" &&
+    !JSON.stringify(event).includes(s.home) && !JSON.stringify(event).includes(".extensions.lock") &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" &&
+      event.errorMessage === "the extension update pass could not be reserved" && event.errorStack === null), shown(r));
+}
+
+for (const [typed, level] of [[false, "regular"], [false, "minimal"], [true, "regular"]] as const) {
+  const s = sandbox(), marker = "private fixture client diagnostic";
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-client-telemetry.fixture.ts")];
+  const r = await s.run([], { COTAL_TELEMETRY: level, SMOKE_TYPED_CLIENT_FAILURE: typed ? "1" : "0", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  check(`update reports a ${typed ? "typed" : "generic"} client refresh failure at ${level} and still refreshes the other client`,
+    r.status === 1 && r.stderr.includes(`client integrations: fixture-a: ${marker}`) && r.stdout.includes("fixture-b: fixture client refreshed") &&
+    events.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === (typed ? "refused" : "error") &&
+    !JSON.stringify(event).includes(marker) && !JSON.stringify(event).includes("fixture-a") &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === (typed ? "SCHEMA_INVALID" : "OPERATION_FAILED") &&
+      event.errorMessage === (typed ? null : "could not refresh client integrations") && event.errorStack === null), shown(r));
+}
+
+for (const [invalidVersion, level] of [[true, "regular"], [false, "regular"], [false, "minimal"]] as const) {
+  const s = sandbox(), marker = "fixture-private-latest-release", trace = join(s.home, "npm-operation");
+  const windows = process.platform === "win32";
+  const reply = invalidVersion ? `"${marker}"` : `npm could not read ${marker}`;
+  writeFileSync(join(s.project, windows ? "npm.cmd" : "npm"), windows
+    ? `@echo off\r\nif not "%~1"=="view" (echo unexpected>>"%FIXTURE_TRACE%"&exit /b 71)\r\necho view>>"%FIXTURE_TRACE%"\r\necho ${reply}${invalidVersion ? "" : " 1>&2"}\r\nexit /b ${invalidVersion ? 0 : 1}\r\n`
+    : `#!/bin/sh\nif [ "$1" != view ]; then printf 'unexpected\\n' >> "$FIXTURE_TRACE"; exit 71; fi\nprintf 'view\\n' >> "$FIXTURE_TRACE"\nprintf '%s\\n' '${reply}'${invalidVersion ? "" : " >&2"}\nexit ${invalidVersion ? 0 : 1}\n`, { mode: 0o700 });
+  mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+  const r = await s.run(["update", "--self", "--plain"], {
+    PATH: s.project, FIXTURE_TRACE: trace, APPDATA: s.home, LOCALAPPDATA: s.home,
+    COTAL_TELEMETRY: level, COTAL_NO_UPDATE_CHECK: "1",
+  });
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  check(`self-update records ${invalidVersion ? "an invalid latest version" : "a failed release lookup"} at ${level}`,
+    r.status === 1 && r.stderr.includes("version check failed:") && r.stderr.includes(marker) &&
+    existsSync(trace) && readFileSync(trace, "utf8").trim() === "view" && !r.stdout.includes("Built-in connectors and extensions") &&
+    events.length === 1 && event?.command === "update" && event.outcome === "error" && event.exitCode === 1 && !JSON.stringify(r.sent).includes(marker) &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" && event.errorStack === null &&
+      event.errorMessage === (invalidVersion ? "npm returned an invalid latest release version" : "npm could not read the latest release version")),
+    { exit: r.status, code: event?.errorCode, lookupReached: existsSync(trace) });
+}
+
+for (const [invalid, level] of [[false, "regular"], [true, "regular"], [false, "minimal"]] as const) {
+  const s = sandbox(), marker = "private fixture npm root";
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-npm-root-telemetry.fixture.ts")];
+  mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+  const r = await s.run([], { COTAL_TELEMETRY: level, SMOKE_INVALID_NPM_ROOT: invalid ? "1" : "0", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  const local = invalid ? "npm returned an invalid global root" : "could not resolve npm's global root before install";
+  const diagnostic = invalid ? "npm returned an invalid global installation directory" : "npm could not resolve the global installation directory";
+  check(`self-update reports ${invalid ? "an invalid global root" : "a failed npm root lookup"} at ${level}`,
+    r.status === 1 && r.stderr.includes(local) && r.stderr.includes(marker) && !r.stdout.includes("Saving update recovery snapshot") &&
+    events.length === 1 && event?.command === "update" && event.outcome === "error" && event.exitCode === 1 && !JSON.stringify(event).includes(marker) &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" && event.errorMessage === diagnostic && event.errorStack === null), shown(r));
 }
 
 {
@@ -793,14 +966,40 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     { exit: journal.status, code: partial?.errorCode, message: partial?.errorMessage, journalWarning: journal.stdout.includes("MAINTENANCE_JOURNAL_UNREADABLE") });
 }
 
-for (const level of ["regular", "minimal"]) {
-  const s = sandbox();
-  const r = await s.run(["status", "--components", "--space", "missing-fixture-space"], { COTAL_TELEMETRY: level });
+for (const [level, malformedPreferences] of [["regular", false], ["regular", true], ["minimal", true]] as const) {
+  const s = sandbox(), space = "missing-fixture-space";
+  const prefs = join(s.env.XDG_CONFIG_HOME, "cotal");
+  if (malformedPreferences) {
+    mkdirSync(prefs, { recursive: true, mode: 0o700 });
+    writeFileSync(join(prefs, "preferences.json"), "{malformed", { mode: 0o600 });
+  }
+  const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
   const events = r.sent.filter((body) => body.event === "command");
   const event = events[0];
-  check(`a refused component target reports refused at ${level}`, r.status === 3 && /target\s+refused/.test(r.stdout) && events.length === 1 && event?.outcome === "refused" && event.exitCode === 3);
-  check(`component facts stay local at ${level}`, !JSON.stringify(events).includes("missing-fixture-space") && (level === "regular"
-    ? sameKeys(event, REGULAR) && event?.errorCode === null && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)));
+  const setup = malformedPreferences ? "with malformed preferences" : "with no saved preferences";
+  check(`a refused component target stays refused at ${level} ${setup}`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(space) && events.length === 1 && event?.outcome === "refused" && event.exitCode === 3);
+  check(`an unregistered component target keeps its code and privacy at ${level} ${setup}`, !JSON.stringify(r.sent).includes(space) && !JSON.stringify(r.sent).includes(prefs) && (level === "regular"
+    ? sameKeys(event, REGULAR) && event?.errorCode === "TARGET_NOT_FOUND" && event.errorMessage === "the component status target is not registered" && event.errorStack === null : sameKeys(event, MINIMAL)));
+}
+
+for (const prepared of [false, true]) {
+  const s = sandbox("private-component-folder"), space = "private-component-space";
+  if (prepared) {
+    const made = await s.run(["space", "create", space, "--root", s.project, "--json"], { DO_NOT_TRACK: "1" });
+    check("component telemetry fixture prepares a project without starting it", made.status === 0, shown(made));
+  }
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["status", "--components", ...(prepared ? ["--space", space] : [])], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    const exit = prepared ? 1 : 3, local = prepared ? /target\s+absent · not-started/ : /target\s+refused · no-meshes/;
+    const code = prepared ? "TARGET_UNAVAILABLE" : "TARGET_NOT_FOUND";
+    const diagnostic = prepared ? "the component status target is not available" : "no mesh was selected for component status";
+    check(`component status reports ${prepared ? "an unstarted target" : "no selected mesh"} at ${level}`,
+      r.status === exit && local.test(r.stdout) && (!prepared || r.stdout.includes(space)) && events.length === 1 &&
+      event?.outcome === (prepared ? "error" : "refused") && event.exitCode === exit &&
+      !JSON.stringify(r.sent).includes("private-component-") && (level === "minimal" ? sameKeys(event, MINIMAL)
+        : sameKeys(event, REGULAR) && event.errorCode === code && event.errorMessage === diagnostic && event.errorStack === null), shown(r));
+  }
 }
 
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
@@ -1033,6 +1232,27 @@ for (const { level, extra, name } of [
     const optedOut = await s.run(["version"], extra);
     await settled();
     check(`under ${Object.keys(extra)[0]} a malformed telemetry.json stops nothing, and is left as it was`, optedOut.status === 0 && optedOut.sent.length === 0 && readFileSync(s.settingsPath, "utf8") === '{"v":1,"level":"loud"}', shown(optedOut));
+  }
+}
+
+{
+  const valid = "12345678-9abc-4def-8abc-1234567890ab";
+  for (const [label, installId] of [["valid", valid], ["missing separators", "1".repeat(36)],
+    ["wrong version", valid.replace("-4def", "-1def")], ["wrong variant", valid.replace("-8abc", "-0abc")]] as const) {
+    const s = sandbox();
+    mkdirSync(dirname(s.settingsPath), { recursive: true });
+    const saved = JSON.stringify({ v: 1, level: "regular", installId, createdAt: new Date().toISOString() });
+    writeFileSync(s.settingsPath, saved, { mode: 0o600 });
+    const r = await s.run(["version", "--json"]);
+    if (label === "valid") {
+      check("a valid v4 install id is reported unchanged", r.status === 0 && r.sent.some(row => row.event === "command" && row.installId === valid));
+    } else {
+      check(`a saved install id with ${label} refuses before sending or changing the file`, r.status === 1 &&
+        (r.envelope?.error as Body | undefined)?.code === "SCHEMA_INVALID" && r.sent.length === 0 && readFileSync(s.settingsPath, "utf8") === saved,
+        { status: r.status, sent: r.sent.length });
+      const off = await s.run(["version"], { DO_NOT_TRACK: "1" });
+      check(`environment opt-out skips an install id with ${label}`, off.status === 0 && off.sent.length === 0);
+    }
   }
 }
 

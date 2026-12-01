@@ -60,6 +60,7 @@ import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
 import { launchAgentLabel, launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "../daemon/install-darwin.js";
+import { parseDarwinMounts, refuseTemporaryRegistration } from "../daemon/temporary-copy.js";
 import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, serviceRepairFile, sourceDigest, type ServiceRepairIntent } from "../daemon/service-repair.js";
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
@@ -91,6 +92,10 @@ const restartSource = readFileSync(new URL("../daemon/install.ts", import.meta.u
 check("source inspection: production restart retains its pinned socket until finally recovery completes", !restartSource.split("} finally { clearInterval(heartbeat)")[0]!.includes("socket.destroy()") && restartSource.includes("socket?.destroy(); exclusion?.release();"));
 const code = (fn: () => unknown): string => {
   try { fn(); return "none"; } catch (e) { return e instanceof CommandFailure ? e.code : `throw:${(e as Error).message}`; }
+};
+/** The refusal's native cause, for refusals that name one (TRANSIENT_LOCATION); `code` keeps the envelope code. */
+const nativeCode = (fn: () => unknown): string => {
+  try { fn(); return "none"; } catch (e) { return e instanceof CommandFailure ? (e.native?.code ?? e.code) : `throw:${(e as Error).message}`; }
 };
 const sha = (bytes: Buffer | string) => createHash("sha256").update(bytes).digest("hex");
 
@@ -206,6 +211,42 @@ try {
     check("N1 Windows tasks have no PATH pin to rewrite", refreshedDaemonPath("scheduled-task", "task", "relative") === undefined);
     check("a control character refuses", code(() => renderLaunchAgent({ label: "ai.cotal.daemon", argv: [node, "a\nb"], searchPath: "/bin", workingDirectory: "/", logPath: "/l" })) === "USAGE_INVALID");
     check("a relative executable refuses", code(() => renderLaunchAgent({ label: "ai.cotal.daemon", argv: ["node", "x"], searchPath: "/bin", workingDirectory: "/", logPath: "/l" })) === "USAGE_INVALID");
+    // A Mac's mounts: the sealed system root, a read-only disk image and a writable external disk.
+    const mounts = parseDarwinMounts([
+      "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)",
+      "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)",
+      "/dev/disk4s1 on /Volumes/Cotal (hfs, local, nodev, nosuid, read-only, noowners, quarantine, mounted by a)",
+      "/dev/disk5s1 on /Volumes/Work (apfs, local, nodev, nosuid, journaled, noowners, mounted by a)",
+    ].join("\n"));
+    // Rendering a unit never refuses by location, so updating or repairing a recorded service from
+    // anywhere completes as on main.
+    const render = (entry: string) => renderLaunchAgent({ label: "ai.cotal.daemon", argv: [node, entry, "daemon", "serve"], searchPath: "/bin", workingDirectory: "/Users/a", logPath: "/log" });
+    for (const entry of ["/Volumes/Cotal/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/private/var/folders/xx/AppTranslocation/x/d/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Users/a/Downloads/Cotal.app/Contents/Resources/runtime/dist/cotal.js", "/Volumes/Work/lib/node_modules/cotal-ai/dist/cotal.js"]) {
+      check(`rendering a unit never refuses by location: ${entry}`, code(() => render(entry)) === "none");
+    }
+    // A NEW registration is refused only for an app copy that is temporary. A terminal install is left
+    // as on main wherever it is. The app copy is told by its packaged runtime marker.
+    const fixture = mkdtempSync(join(tmpdir(), "cotal-temp-copy-"));
+    const copyAt = (folder: string, app: boolean) => {
+      const runtime = join(fixture, folder, app ? "Cotal.app/Contents/Resources/runtime" : "lib/node_modules/cotal-ai");
+      mkdirSync(join(runtime, "dist"), { recursive: true });
+      if (app) writeFileSync(join(runtime, "desktop-runtime.json"), "{}");
+      return join(runtime, "dist", "cotal.js");
+    };
+    const imageMounts = [...mounts, { at: join(fixture, "image"), readOnly: true }, { at: join(fixture, "work"), readOnly: false }];
+    const registration = (entry: string) => nativeCode(() => refuseTemporaryRegistration(entry, imageMounts));
+    // The mount table holds Mac (POSIX) mount points, and a Mac path never has a backslash. A Windows
+    // fixture path does, so the two cells that need a mount to hold the entry run on POSIX hosts only.
+    // Windows reads no mounts at all (`readMounts`), so the rule never applies there.
+    if (process.platform !== "win32") {
+      check("a new registration from an app on a read-only image refuses TRANSIENT_LOCATION", registration(copyAt("image", true)) === "TRANSIENT_LOCATION");
+      check("an app on a writable external disk registers", registration(copyAt("work", true)) === "none");
+    }
+    check("a new registration from a translocated app refuses TRANSIENT_LOCATION", registration(copyAt("AppTranslocation/C0FFEE/d", true)) === "TRANSIENT_LOCATION");
+    check("an app in Downloads registers", registration(copyAt("Downloads", true)) === "none");
+    check("a terminal install on a read-only volume is left as on main", registration(copyAt("image", false)) === "none");
+    check("a terminal install under AppTranslocation is left as on main", registration(copyAt("AppTranslocation/C0FFEE/e", false)) === "none");
+    rmSync(fixture, { recursive: true, force: true });
   }
 
   console.log("N2 LaunchAgent lifecycle");
@@ -604,6 +645,7 @@ try {
     let nativeFailure = false;
     let keepRunning = false;
     let ignoreDisable = false;
+    let reenableOnEnd = false;
     const refreshRunner = recorder(c => {
       if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
       if (c.file.endsWith("powershell.exe")) return { stdout: JSON.stringify(task) };
@@ -611,11 +653,19 @@ try {
       if (c.args.includes("/DISABLE") && !ignoreDisable) task.enabled = false;
       if (c.args.includes("/ENABLE")) task.enabled = true;
       if (c.args[0] === "/End" && !keepRunning) task.instances = 0;
+      if (c.args[0] === "/End" && reenableOnEnd) task.enabled = true;
       if (c.args[0] === "/Run") task.instances = 1;
       return {};
     });
     const asyncCode = async (fn: () => Promise<void>) => {
       try { await fn(); return "none"; } catch (error) { return error instanceof CommandFailure ? error.code : "unexpected"; }
+    };
+    const stopCause = async (action: () => void | Promise<void>, code: string, autostart: string, message: string) => {
+      try { await action(); } catch (error) {
+        return error instanceof CommandFailure && error.outcome === "unknown" && error.code === "OPERATION_UNKNOWN"
+          && error.native?.code === code && JSON.stringify(error.native.detail) === JSON.stringify({ autostart }) && error.message === message;
+      }
+      return false;
     };
     const refreshService = scheduledTaskService(refreshRunner.run);
     const runningTask = { present: true, ...security, state: "Running", actions: 1, ...recorded, enabled: true, instances: 1 };
@@ -643,15 +693,25 @@ try {
     check("the person's stop ends the task only after it is disabled", endAt > 0 && disabledBeforeEnd && !finished.some((call) => call.args.includes("/DISABLE")) && task.enabled === false && task.instances === 0, finished);
     refreshRunner.calls.length = 0;
     task = { ...runningTask, enabled: true, instances: 1 };
-    ignoreDisable = true;
-    let unconfirmed = "";
-    try { refreshService.prepareStop(receipt); } catch (error) { unconfirmed = error instanceof CommandFailure ? error.message : String(error); }
-    ignoreDisable = false;
-    check("a disable that does not confirm is not ended", unconfirmed.includes("did not confirm disabled") && !refreshRunner.calls.some((call) => call.args[0] === "/End") && task.enabled === true, unconfirmed);
+    nativeFailure = true;
+    check("a failed Disable records unknown automatic start without ending the task",
+      await stopCause(() => refreshService.prepareStop(receipt), "STOP_DISABLE_FAILED", "unknown", "automatic start could not be turned off, so the service was not stopped")
+      && schtasks(refreshRunner.calls) === `/Change /TN ${name} /DISABLE`);
+    nativeFailure = false;
     refreshRunner.calls.length = 0;
-    let endedEnabled = "";
-    try { await refreshService.finishStop(receipt); } catch (error) { endedEnabled = error instanceof CommandFailure ? error.message : String(error); }
-    check("an enabled task is not ended", endedEnabled.includes("not disabled, so it was not ended") && !refreshRunner.calls.some((call) => call.args[0] === "/End"), endedEnabled);
+    ignoreDisable = true;
+    check("a disable that does not confirm records that the task is still enabled",
+      await stopCause(() => refreshService.prepareStop(receipt), "STOP_DISABLE_UNCONFIRMED", "on", "the owned task did not confirm disabled state; it was not ended")
+      && schtasks(refreshRunner.calls) === `/Change /TN ${name} /DISABLE` && task.enabled === true);
+    ignoreDisable = false;
+    refreshRunner.calls.length = 0;
+    check("an enabled task is not ended and records that automatic start is on",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_NOT_DISABLED", "on", "the owned task is not disabled, so it was not ended")
+      && schtasks(refreshRunner.calls) === "");
+    task = { present: false };
+    check("a task absent at End leaves automatic start unknown",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_NOT_DISABLED", "unknown", "the owned task is not disabled, so it was not ended")
+      && schtasks(refreshRunner.calls) === "");
     refreshRunner.calls.length = 0;
     task = { ...runningTask, enabled: true, instances: 1 };
     await refreshService.stop(receipt);
@@ -675,9 +735,13 @@ try {
     keepRunning = true;
     task = { ...runningTask, enabled: false, instances: 1 };
     refreshRunner.calls.length = 0;
-    let endMessage = "";
-    try { await refreshService.finishStop(receipt); } catch (error) { endMessage = error instanceof CommandFailure ? error.message : String(error); }
-    check("an end that leaves an instance says automatic start is already off", endMessage.includes("automatic start is already off") && endMessage.includes("cotal daemon stop") && !endMessage.includes("cotal daemon start") && task.enabled === false, endMessage);
+    check("an end that leaves an instance records that automatic start is already off",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_END_UNCONFIRMED", "off", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again.")
+      && schtasks(refreshRunner.calls) === `/End /TN ${name}` && task.enabled === false);
+    reenableOnEnd = true;
+    check("the final task read records automatic start coming back on during End",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_END_UNCONFIRMED", "on", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again."));
+    reenableOnEnd = false;
     task = { ...runningTask };
     check("Disabled state alone cannot prove End completed", await asyncCode(() => refreshService.pause(receipt)) === "OPERATION_UNKNOWN");
     refreshRunner.calls.length = 0;
@@ -871,7 +935,7 @@ try {
     check("N6 quoted directories never execute shell text or publish a unit", !existsSync(join(quotedRoot, "NEVER")) && !existsSync(join(quotedRoot, "daemon", "service-unit.json")));
     check("N6 quoted directory previews use only directory and linger reads", readFileSync(quotedCalls, "utf8").trim().split("\n").every(line => ["directory-read", "linger-read"].includes(JSON.parse(line).operation)));
     const runtime = join(root, "rt"); mkdirSync(runtime, { mode: 0o700 });
-    for (const kind of ["default", "managed", "lost-source-stop", "outside-path", "wrong-unit", "copied-home", "unrecorded-default", "unrecorded-managed", "unrecorded-directory", "unrecorded-symlink", "unrecorded-uninspectable"]) {
+    for (const kind of ["default", "managed", "lost-source-read", "outside-path", "wrong-unit", "copied-home", "unrecorded-default", "unrecorded-managed", "unrecorded-directory", "unrecorded-symlink", "unrecorded-uninspectable"]) {
       const dir = join(root, `${kind}\u2014unicode`); mkdirSync(dir, { mode: 0o700 });
       for (const name of ["home", "cotal", "a", "b", "config", "native"]) mkdirSync(join(dir, name), { mode: 0o700 });
       const a = join(dir, "a"), b = join(dir, "b");
@@ -925,15 +989,17 @@ try {
       const installed = call("install", home, [], true);
       if (installed.status !== 0) throw new Error(`N6 ${kind} install fixture refused: exit=${installed.status} stdout=${installed.out} stderr=${installed.err}`);
       const receipt = JSON.parse(readFileSync(receiptFile, "utf8")) as UnitReceipt;
-      if (kind === "lost-source-stop") {
+      if (kind === "lost-source-read") {
         rmSync(receiptFile);
         const sourceBefore = readFileSync(receipt.unitPath, "utf8");
-        writeFileSync(configFile, JSON.stringify({ ...context, changeSourceDuringStop: receipt.unitPath }), { mode: 0o600 });
+        writeFileSync(configFile, JSON.stringify({ ...context, changeSourceDuringUnitRead: receipt.unitPath }), { mode: 0o600 });
         const before = readFileSync(context.calls, "utf8");
         const recovery = call("install", home);
         const native = readFileSync(context.calls, "utf8").slice(before.length).trim().split("\n").map(line => JSON.parse(line) as { operation: string });
-        check("N7 lost receipt recovery refuses a source changed during native stop", recovery.status === 2 && recovery.doc.error?.code === "CONFLICT", recovery);
-        check("N7 changed source during stop gains no receipt or start", !existsSync(receiptFile) && native.some(row => row.operation === "stop") && !native.some(row => row.operation === "start") && readFileSync(receipt.unitPath, "utf8") !== sourceBefore, native);
+        check("N7 lost receipt recovery refuses a source changed after planning verification", recovery.status === 2 && recovery.doc.error?.code === "CONFLICT"
+          && JSON.parse(readFileSync(configFile, "utf8")).recoveryUnitReads === 2, recovery);
+        check("N7 changed source gains no receipt or native mutation", !existsSync(receiptFile) && native.filter(row => row.operation === "unit-read").length === 2
+          && !native.some(row => ["start", "stop", "restart", "daemon-reload", "enable", "disable", "enable-linger"].includes(row.operation)) && readFileSync(receipt.unitPath, "utf8") !== sourceBefore, native);
         continue;
       }
       if (kind === "default" || kind === "managed") {

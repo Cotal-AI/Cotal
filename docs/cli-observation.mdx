@@ -159,6 +159,9 @@ explicit `--space` value when it contains non-whitespace characters. It is `null
 is omitted or its value is missing or blank, even if a later `--space` supplies a value.
 From the project folder of a stopped open space, `watch --space <name>` names the same restart step
 as bare `watch` when the name matches the last run.
+If the plain observer fails before taking a snapshot, it prints the failure and exits without
+waiting for the broker to close its socket. If the reader's broker connection times out before
+opening, plain and JSON watch exit 2. JSON reports `TARGET_UNAVAILABLE` without a snapshot.
 After a controller stack stops cleanly, the next step is `cotal up --no-manager` in its project
 folder if the stop records no manager or the broker's payload limit is too low to start one.
 
@@ -168,6 +171,9 @@ folder if the stop records no manager or the broker's payload limit is too low t
 `watch --json` emits versioned watch NDJSON records from the same MeshView as the terminal.
 A missing flag value, an invalid `--server` URL or an empty `--space` value emits a `USAGE_INVALID`
 `error` record followed by an `end` record with `reason: "setup-failed"`. The command exits 1 without connecting.
+An invalid local telemetry configuration also returns `error` and `end` for JSON watch, history follow and membership follow requests, before the observation starts.
+If the observer fails before writing any records, it writes `error` and `end`, then exits without
+waiting for the broker to close its socket.
 With a valid `--json` or `-j`, an extra `--json=false` is refused in the same stream format,
 regardless of the order of the two flags.
 Activity, events and messages filters use the shared classifier. Metadata snapshots identify

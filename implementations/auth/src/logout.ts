@@ -1,10 +1,10 @@
 import { registry } from "@cotal-ai/core";
 import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, removeCatalogAccount, type ConversationSignOut, type KeptCatalogCredential, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { clearSharedServiceSessions } from "./service-sessions.js";
-import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock } from "./login.js";
+import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock, type IdpSession } from "./login.js";
 import { withConversationLogoutSession, withIdpSessionDir } from "./session-context.js";
 
-type ConversationCleanupResult = {
+export type ConversationCleanupResult = {
   unconfirmedConversations?: readonly UnconfirmedConversation[];
   conversationCheck?: "unavailable";
 };
@@ -13,7 +13,7 @@ export type SignOutIdpSessionResult =
   | { kind: "logout"; localLogin: "absent"; serverRevoked: null }
   | ({ kind: "logout"; serverRevoked: boolean; localLoginCleared: true; removedRegistrations: string[]; skippedServices: string[] } & ConversationCleanupResult);
 
-async function retireConversations(dir: string, idp: string, session: NonNullable<ReturnType<typeof loadIdpSession>>): Promise<ConversationCleanupResult> {
+export async function retireConversations(dir: string, idp: string, session: IdpSession): Promise<ConversationCleanupResult> {
   const hooks = registry.all<ConversationSignOut>("conversation-sign-out");
   const unconfirmedConversations: UnconfirmedConversation[] = [];
   let unavailable = hooks.length === 0;
@@ -43,7 +43,7 @@ export function previousAccountConversationsNotice(dir: string, idp: string, sub
   const logout = normalized === COTAL_CLOUD_IDP ? "cotal logout" : `cotal logout --idp ${normalized}`;
   const noun = count === 1 ? "approval" : "approvals";
   const pronoun = count === 1 ? "it" : "them";
-  return `The previous account still has ${count} resumable conversation ${noun} on this computer. Sign in to that account with \`${login}\` and run \`${logout}\`, or revoke ${pronoun} at the space authority, to end ${pronoun}.`;
+  return `This computer still holds ${count} conversation ${noun} for the previous account or with no recorded account at its provider. Sign in to the previous account with \`${login}\` and run \`${logout}\`, or revoke ${pronoun} at the space authority, to end ${pronoun}.`;
 }
 
 export function conversationLogoutWarnings(result: ConversationCleanupResult): string[] {

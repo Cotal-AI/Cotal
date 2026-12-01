@@ -1,14 +1,17 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
+/** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
+ *  path both name the same place and the same fix, the one Move to Applications command. */
+export const TEMPORARY_COPY = "This copy is running from a disk image or a temporary App Translocation folder.";
 export function isCotalCloudIdp(provider: string | undefined): boolean {
   return provider === COTAL_CLOUD_IDP || provider === "https://cloud.cotal.ai/api/auth";
 }
 export interface SetupProgress { step: "install" | "sign-in" | "discover" | "manager" | "applications" | "register" | "connect"; outcome: string; detail: string; applications?: readonly string[] }
-export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
+export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; agents?: readonly { space: string; name: string; application: string }[]; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
 
 export class DaemonRefusal extends Error {
-  constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>) { super(message); }
+  constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>, readonly agents?: readonly { space: string; name: string; application: string }[]) { super(message); }
 }
 
 export function launchReady(manager: unknown): boolean {
@@ -23,7 +26,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
   "not-requested": "Starting",
@@ -61,7 +64,7 @@ export function networkState(observed: string): "offline" | "unreachable" | unde
 export function spaceStateKnown(observed: string): boolean {
   return OWN_SPACE_STATE.includes(observed) || Boolean(networkState(observed)) || Object.hasOwn(PASSING_SPACE_STATE, observed) || Object.hasOwn(SETTLED_SPACE_STATE, observed);
 }
-export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove"; label: string }
+export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove" | "restart-service"; label: string }
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
 /** What a space row says about the refusal the background service saved, and the one action for it.
  *  The service's own sentence is never shown: it can name a sign-in address or a command. */
@@ -69,6 +72,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   const saved = row.lastRefusal ?? "";
   const check = (text: string): SpaceRowRefusal => ({ text, action: "check", label: "Check again" });
   if (row.custodyRecovery) return { text: "This space is set up under another sign-in on this computer.", action: "recover", label: "Move to this account" };
+  if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
   if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
@@ -79,7 +83,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   return check("Can't connect this space.");
 }
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
-  if (row.lastRefusal) return spaceRowRefusal(row).text;
+  if (row.lastRefusal || row.windowsActivationDeferred === true) return spaceRowRefusal(row).text;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
   if (row.observed === "approval-pending") return "Waiting for owner approval";
   if (row.observed === "removed on this computer") return "Removed on this computer";
@@ -104,8 +108,8 @@ export const SERVICE_START: { op: "start" } = { op: "start" };
 export interface SurfaceState { word: SurfaceWord; dot: "ok" | "waiting" | "problem"; title: string; description: string }
 /** The fields the window reads off one status frame. `diskFull` is the frame's own flag. `generation`
  *  present means an update is in progress. `recovery` is the repair #10913 reports; nothing else is. */
-export interface SurfaceFrame { diskFull?: unknown; generation?: unknown; recovery?: unknown; account?: { mode?: unknown; reason?: unknown; spaces?: readonly ComputerSpace[] } }
-export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly ComputerSpace[], anyConnected: boolean, accountKnown = false, managerStarting = false, verified = false): { rows: ComputerSpace[]; anyConnected: boolean; verified: boolean; accountKnown: boolean; managerStarting: boolean; signInRequired: boolean; computerRemoved: boolean; service?: "stopped" | "not-set-up"; updating: boolean; diskFull: boolean; repairNeeded: boolean } {
+export interface SurfaceFrame { diskFull?: unknown; generation?: unknown; recovery?: unknown; account?: { mode?: unknown; reason?: unknown; idpUrl?: unknown; spaces?: readonly ComputerSpace[] } }
+export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly ComputerSpace[], anyConnected: boolean, accountKnown = false, managerStarting = false, verified = false): { rows: ComputerSpace[]; anyConnected: boolean; verified: boolean; accountKnown: boolean; managerStarting: boolean; signedOut: boolean; signInRequired: boolean; computerRemoved: boolean; service?: "stopped" | "not-set-up"; updating: boolean; diskFull: boolean; repairNeeded: boolean } {
   const account = frame?.account;
   return {
     rows: rows.map(row => ({ ...row })),
@@ -117,6 +121,7 @@ export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly Co
     accountKnown,
     // A Manager that has begun but is not launch-ready yet.
     managerStarting,
+    signedOut: account?.mode === "signed-out" && typeof account?.idpUrl === "string" && account.idpUrl.length > 0,
     signInRequired: account?.mode === "sign-in-required",
     computerRemoved: account?.mode === "sign-in-required" && account?.reason === "computer-removed",
     updating: frame?.generation !== undefined && frame?.generation !== null,
@@ -124,7 +129,7 @@ export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly Co
     repairNeeded: frame?.recovery !== undefined && frame?.recovery !== null,
   };
 }
-export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnected: boolean; verified?: boolean; accountKnown?: boolean; managerStarting?: boolean; signInRequired?: boolean; computerRemoved?: boolean; service?: "stopped" | "not-set-up"; updating?: boolean; diskFull?: boolean; repairNeeded?: boolean }): SurfaceState {
+export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnected: boolean; verified?: boolean; accountKnown?: boolean; managerStarting?: boolean; signedOut?: boolean; signInRequired?: boolean; computerRemoved?: boolean; service?: "stopped" | "not-set-up"; updating?: boolean; diskFull?: boolean; repairNeeded?: boolean }): SurfaceState {
   // A lost connection names itself before other problems, on any row, even one the sidebar summary ignores.
   const lost = input.anyConnected ? undefined : input.rows.some(row => networkState(row.observed) === "offline") ? "offline" as const : input.rows.some(row => networkState(row.observed) === "unreachable") ? "unreachable" as const : undefined;
   if (lost === "offline") return { word: "Offline", dot: "problem", title: CONNECTION_COPY.offline.title, description: CONNECTION_COPY.offline.description };
@@ -141,6 +146,7 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   if (input.repairNeeded) return { word: "Repair needed", dot: "problem", title: "This computer needs a repair", description: "Repair it to use it from your spaces again." };
   if (input.anyConnected) return { word: "Connected", dot: "ok", title: "This computer is connected", description: "Your spaces can use the agent applications on this computer." };
   if (desired.some(row => row.observed !== "removed on this computer")) return { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." };
+  if (input.signedOut && !input.verified) return { word: "Not set up", dot: "waiting", title: "You signed out", description: "Sign in to use this computer from your spaces again." };
   // No account and no verified Manager. A Manager that is starting stays Starting. Anything else was never set up.
   if (!input.verified && !input.accountKnown && !input.rows.length) return input.managerStarting
     ? { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." }
@@ -158,6 +164,26 @@ export function canonicalProvider(value: string): string {
   return url.origin + (path || "/api/auth");
 }
 
+export function sameProvider(left: string | undefined, right: string | undefined): boolean {
+  if (!left || !right) return false;
+  try { return canonicalProvider(left) === canonicalProvider(right); } catch { return false; }
+}
+
+export function disconnectSpacesForProvider(
+  provider: string | undefined,
+  account: ComputerAccount | undefined,
+  connections: ReadonlyMap<string, string>,
+  providers: ReadonlyMap<string, string>,
+): string[] {
+  if (!provider) return [];
+  const names = new Set<string>();
+  if (sameProvider(account?.idpUrl, provider)) for (const row of account?.spaces ?? []) {
+    if (row.desired || (row.observed !== "removed on this computer" && row.observed !== "disconnected")) names.add(row.space);
+  }
+  for (const [space, state] of connections) if (sameProvider(providers.get(space), provider) && state !== "disconnected" && state !== "removed on this computer") names.add(space);
+  return [...names];
+}
+
 export interface ComputerAccount { idpUrl?: string; sub?: string; label?: string; mode: string; hostSupport: string; spaces: ComputerSpace[] }
 
 /** The name the settings account line shows beside the host. A missing or whitespace-only label is not
@@ -169,9 +195,157 @@ export function shownAccountLabel(label: string | undefined, sub: string | undef
 }
 export function activeComputerAccount(account: ComputerAccount & { accounts?: ComputerAccount[] } | undefined, provider?: string): ComputerAccount | undefined {
   if (!account?.accounts) return account;
-  if (provider) return account.accounts.find(item => item.idpUrl !== undefined && canonicalProvider(item.idpUrl) === canonicalProvider(provider));
+  if (provider) return account.accounts.find(item => item.idpUrl !== undefined && canonicalProvider(item.idpUrl) === canonicalProvider(provider))
+    ?? (account.mode === "signed-out" && account.idpUrl !== undefined && canonicalProvider(account.idpUrl) === canonicalProvider(provider) ? account : undefined);
   const supported = account.accounts.filter(item => item.hostSupport === "supported");
-  return supported.length === 1 ? supported[0] : undefined;
+  if (supported.length === 1) return supported[0];
+  if (!account.accounts.length && account.mode === "signed-out") return account;
+  return undefined;
+}
+
+export function isSignedOutComputerAccount(account: ComputerAccount | undefined): account is ComputerAccount {
+  return account?.mode === "signed-out" && typeof account.idpUrl === "string" && account.idpUrl.length > 0;
+}
+
+export function logoutConfirmationCopy(agents: readonly string[]): string {
+  if (agents.length > 0) {
+    const list = new Intl.ListFormat("en", { type: "conjunction" }).format(agents);
+    return `Signing out stops ${agents.length === 1 ? `1 running agent (${list})` : `${agents.length} running agents (${list})`} and disconnects this computer from your spaces. Your spaces come back automatically when you sign in again.`;
+  }
+  return "Signing out disconnects this computer from your spaces and ends your sign-in here. Your spaces come back automatically when you sign in again.";
+}
+
+export type LogoutRecoveryAction =
+  | { readonly kind: "retry"; readonly label: "Try again" }
+  | { readonly kind: "sign-out"; readonly label: "Sign out" }
+  | { readonly kind: "fix-permissions"; readonly label: "Fix and sign out" }
+  | { readonly kind: "local-only"; readonly label: "Sign out on this computer only"; readonly file: "account-spaces" | "meshes" | "daemon" | "session" }
+  | { readonly kind: "none" };
+
+export function localOnlyLogoutConfirmationCopy(provider: string | undefined, file: "account-spaces" | "meshes" | "daemon" | "session"): string {
+  const hostName = isCotalCloudIdp(provider) ? "Cotal Cloud" : provider ? new URL(provider).host : "your account";
+  const local = "This disconnects your spaces on this computer and stops any agents running in them.";
+  const remote = `It does not revoke your sign-in at ${hostName}.`;
+  return file === "session" ? `${local} ${remote}` : `${local} Those spaces stay listed at ${hostName} until you remove this computer there. ${remote}`;
+}
+
+function cleanDetailText(text: string): string {
+  return text
+    .replace(/\n*Next:\s*[\s\S]*$/i, "")
+    .replace(/`[^`]*`/g, "")
+    .replace(/\b(?:cotal|chmod|mv|pnpm|npm|journalctl|systemctl|launchctl|schtasks)\s+[^\n.]*/g, "")
+    .replace(/https?:\/\/\S+/gi, "the account provider")
+    .replace(/(^|[\s(])(?:"(?:\/|~\/|[A-Za-z]:\\)[^"\n]*"|'(?:\/|~\/|[A-Za-z]:\\)[^'\n]*'|(?:\/|~\/|[A-Za-z]:\\)[^\n]*)/g, "$1")
+    .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+export function canFixLocalPermissions(platform: string | undefined): boolean {
+  return platform === "linux" || platform === "darwin";
+}
+
+export function logoutFailureOutcome(
+  error: unknown,
+  spaceLabel: (space: string) => string,
+  agentLabel: (agent: { name: string; application: string }) => string,
+  platform: string | undefined = typeof process !== "undefined" ? process.platform : undefined,
+): { summary: string; detail: string; action: LogoutRecoveryAction } {
+  const raw = error instanceof Error ? error.message : String(error);
+  const detailObj = error instanceof DaemonRefusal ? error.detail : undefined;
+  const file = detailObj?.file;
+  if (detailObj?.stateChanged === true && !("fix" in detailObj) && !("fixFailed" in detailObj) && !("localOnlyFailed" in detailObj)
+    && (file === undefined || file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session")) {
+    const cleanMsg = cleanDetailText(raw);
+    return {
+      summary: cleanMsg || "The local files can now be read, so nothing was changed. Sign out again if you still want to sign out.",
+      detail: "",
+      action: { kind: "sign-out", label: "Sign out" },
+    };
+  }
+  if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
+    const cleanMsg = cleanDetailText(raw);
+    if (detailObj?.localOnlyFailed === true) {
+      const disconnected = Array.isArray(detailObj.disconnectedSpaces)
+        ? detailObj.disconnectedSpaces.filter((s): s is string => typeof s === "string").map(spaceLabel)
+        : [];
+      const fallback = disconnected.length > 0
+        ? `Cotal disconnected ${disconnected.join(", ")}, though it couldn't clear your saved sign-in on this computer, so you're still signed in.`
+        : "Cotal couldn't clear its saved sign-in on this computer, so you're still signed in.";
+      return {
+        summary: cleanMsg || fallback,
+        detail: "",
+        action: { kind: "none" },
+      };
+    }
+    if (detailObj?.fixFailed === true) {
+      return {
+        summary: cleanMsg || "Cotal couldn't restore access to its files on this computer, so you're still signed in.",
+        detail: "",
+        action: { kind: "none" },
+      };
+    }
+    if (detailObj?.fix === "permissions") {
+      const canFix = detailObj.canFixPermissions !== false && canFixLocalPermissions(platform);
+      return {
+        summary: cleanMsg || (file === "account-spaces"
+          ? "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out."
+          : file === "meshes"
+          ? "Cotal can't read Cotal's saved space records on this computer, so it couldn't sign out."
+          : file === "daemon"
+          ? "Cotal can't read Cotal's background service folder on this computer, so it couldn't sign out."
+          : "Cotal can't read Cotal's saved sign-in on this computer, so it couldn't sign out."),
+        detail: "",
+        action: canFix
+          ? { kind: "fix-permissions", label: "Fix and sign out" }
+          : { kind: "local-only", label: "Sign out on this computer only", file },
+      };
+    }
+    if (detailObj?.fix === "damaged") {
+      return {
+        summary: cleanMsg || (file === "session"
+          ? "Cotal's saved sign-in on this computer is damaged, so it can't sign you out of your account."
+          : file === "daemon"
+          ? "The background service's records on this computer are damaged, so Cotal can't disconnect your spaces."
+          : "Cotal's list of your spaces on this computer is damaged, so it can't disconnect them."),
+        detail: "",
+        action: { kind: "local-only", label: "Sign out on this computer only", file },
+      };
+    }
+    return {
+      summary: "Cotal received an unsupported local-state recovery response, so you're still signed in.",
+      detail: "",
+      action: { kind: "none" },
+    };
+  }
+  if (detailObj && ("file" in detailObj || "fix" in detailObj) || (error instanceof DaemonRefusal && error.code === "UNSUPPORTED")) {
+    return {
+      summary: cleanDetailText(raw) || "Cotal received an unsupported local-state recovery response, so you're still signed in.",
+      detail: "",
+      action: { kind: "none" },
+    };
+  }
+  const failedSpace = typeof detailObj?.failedSpace === "string" ? detailObj.failedSpace : undefined;
+  if (failedSpace) {
+    const stillConnected = Array.isArray(detailObj?.stillConnectedSpaces)
+      ? detailObj.stillConnectedSpaces.filter((s): s is string => typeof s === "string").map(spaceLabel)
+      : [spaceLabel(failedSpace)];
+    const stopped = Array.isArray(detailObj?.stoppedAgents)
+      ? detailObj.stoppedAgents.filter((a): a is { name: string; application: string } => Boolean(a && typeof a === "object" && typeof a.name === "string" && typeof a.application === "string")).map(agentLabel)
+      : [];
+    const lines = [
+      `You're still signed in. Cotal couldn't disconnect ${spaceLabel(failedSpace)}, so it stopped signing out.`,
+      ...(stillConnected.length ? [`Still connected: ${stillConnected.join(", ")}.`] : []),
+      ...(stopped.length ? [`These agents were stopped: ${stopped.join(", ")}.`] : []),
+    ];
+    const detailReason = typeof detailObj?.rawReason === "string" ? detailObj.rawReason : raw;
+    return { summary: lines.join("\n"), detail: cleanDetailText(detailReason), action: { kind: "retry", label: "Try again" } };
+  }
+  return {
+    summary: "You're still signed in. Cotal couldn't finish signing out.",
+    detail: cleanDetailText(raw),
+    action: { kind: "retry", label: "Try again" },
+  };
 }
 
 /** The notice for listed spaces this computer already holds under another registration. The refresh
@@ -251,7 +425,19 @@ export function connectionView(state: string): { title: string; description: str
   }
 }
 
-export interface RefusalView { title: string; description: string; action: "login" | "connect" | "apps" | "refresh" | "spaces" | "install" | "start" | "disk" | "repair" | "installer" | "none"; label: string }
+/** The codes `move_to_applications` refuses with, as `CODE: sentence`. */
+export const MOVE_FAILURES = ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED", "MOVE_QUARANTINE_KEPT"] as const;
+/** A move refusal becomes a coded DaemonRefusal, so it gets its own RefusalView rather than the generic retry. */
+export function moveFailure(error: unknown, previous?: string): unknown {
+  const message = error instanceof Error ? error.message : String(error);
+  const match = /^([A-Z_]+): (.*)$/s.exec(message);
+  if (!match || !(MOVE_FAILURES as readonly string[]).includes(match[1]!)) return error;
+  // A second confirmation failure in a row is not passing: it gets its own step instead of the same move.
+  const code = match[1] === "MOVE_QUARANTINE_KEPT" && previous === "MOVE_QUARANTINE_KEPT" ? "MOVE_QUARANTINE_REPEATED" : match[1]!;
+  return new DaemonRefusal(code, match[2]!, code);
+}
+
+export interface RefusalView { title: string; description: string; action: "login" | "connect" | "apps" | "refresh" | "spaces" | "install" | "start" | "disk" | "repair" | "installer" | "move" | "open" | "none"; label: string }
 /** Rule 0: every screen offers one button that fixes the cause here. A cause no button can fix
  *  directly gets Repair, which checks the background service and fixes what it finds. */
 export function refusalView(code: string, applications: readonly string[] = []): RefusalView {
@@ -267,15 +453,32 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "NOT_RUNNING": return { title: "The background service is not running", description: "Start it again to continue.", action: "install", label: "Start service" };
     case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start service" };
     case "DISK_FULL": return { title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", action: "disk", label: "Check again" };
+    case "TRANSIENT_LOCATION": return { title: "Move Cotal to Applications", description: `${TEMPORARY_COPY} Move it to Applications to set it up. Its background service was not registered.`, action: "move", label: "Move to Applications" };
+    // The move's own failures. Each offers the one step this app can take, or none when only the
+    // person or an administrator can fix it.
+    case "MOVE_DESTINATION_EXISTS": return { title: "Cotal is already in Applications", description: "Open Cotal from Applications. The copy there was not replaced, and this copy quits.", action: "open", label: "Open Cotal from Applications" };
+    case "MOVE_NOT_PERMITTED": return { title: "This account can't add apps to Applications", description: "Ask an administrator to install Cotal in Applications, then open it from there.", action: "none", label: "" };
+    case "MOVE_COPY_FAILED": return { title: "Cotal could not be copied", description: "Nothing was added to Applications. Try the move again.", action: "move", label: "Try again" };
+    case "MOVE_COPY_INCOMPLETE": return { title: "Cotal couldn't finish moving", description: "A copy remains in Applications that may be incomplete. Remove it in Finder, then move Cotal again.", action: "move", label: "Move to Applications" };
+    // The move removed the copy it had just made, so moving again starts clean.
+    case "MOVE_QUARANTINE_KEPT": return { title: "Cotal could not finish moving", description: "The copy in Applications could not be confirmed as this app and opened from there, so Cotal removed it again. Nothing else was changed. Try the move again.", action: "move", label: "Try again" };
+    // The window's own name for a second MOVE_QUARANTINE_KEPT in a row: moving this copy again won't help,
+    // so the one step is a fresh copy from the installer.
+    case "MOVE_QUARANTINE_REPEATED": return { title: "Cotal could not finish moving", description: "This copy could not be confirmed as Cotal in Applications twice, so moving it again won't help. Download the installer and open Cotal from the new copy.", action: "installer", label: "Download installer" };
+    case "MOVE_REOPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal was copied to Applications but could not reopen by itself. Open it from Applications to continue.", action: "open", label: "Open Cotal from Applications" };
+    case "MOVE_OPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal is in Applications but could not be opened from here. Open it from Applications in Finder.", action: "none", label: "" };
+    case "MOVE_INSTALLED_MISSING": return { title: "Cotal isn't in Applications", description: "There is no copy of Cotal in Applications to open. Move this copy there first.", action: "move", label: "Move to Applications" };
+    case "MOVE_NOT_NEEDED": return { title: "Cotal doesn't need moving", description: "This copy isn't on a disk image or in a temporary App Translocation folder. Check again to continue.", action: "refresh", label: "Check again" };
     case "DAEMON_LOST": return repair("The background service stopped", "The background service stopped before Cotal could confirm the result. Repair checks what changed and starts the service again if needed.");
     case "NOT_ANSWERING": return repair("The background service has not started", "Cotal asked the background service on this computer to start, and it has not answered. Repair checks why and fixes what it can.");
+    case "SERVICE_RECORD_UNREADABLE": return repair("The background service record couldn't be read", "Repair checks the existing service and restores its record if Cotal can verify it.");
     case "ANOTHER_INSTALLATION": return repair("Another copy of Cotal runs the background service", "Repair can move it to this app. Your spaces and sign-in stay as they are.");
     // A service started by hand or by a container has no unit Cotal can stop, so no button here can fix it.
     case "RUNNING_WITHOUT_UNIT": return { title: "A background service is already running", description: "Cotal did not set it up, so this app can't use it or stop it. Restarting this computer stops it.", action: "none", label: "" };
     case "MANAGER_UNAVAILABLE": return repair("The agent host for this space stopped", "Repair checks it and starts it again if it can.");
     case "LOCK_HELD": case "PEER_NOT_LOCK_OWNER": return repair("The background service can't be checked", "Another program holds it, so this app cannot confirm it is Cotal's. Repair checks it and tells you what it found.");
-    // Repair cannot act on another account's service, so no button that cannot work is offered.
-    case "PEER_UID_MISMATCH": return { title: "The background service can't be used", description: "The background service on this computer belongs to another user account, so this app can't use it.", action: "none", label: "" };
+    // Nothing in this app can stop another account's service, so the sentence says why and offers no button.
+    case "PEER_UID_MISMATCH": return { title: "The background service on this computer belongs to another user account, so this app can't stop it.", description: "", action: "none", label: "" };
     case "OFFLINE": return { title: CONNECTION_COPY.offline.title, description: CONNECTION_COPY.offline.description, action: "refresh", label: "Check again" };
     case "SPACE_UNREACHABLE": return { title: CONNECTION_COPY.unreachable.title, description: `${CONNECTION_COPY.unreachable.description} Details shows the reason.`, action: "refresh", label: "Check again" };
     case "UNREACHABLE": return { title: "We cannot reach your connection", description: `${CONNECTION_COPY.unreachable.description} Details shows the reason.`, action: "refresh", label: "Try again" };
@@ -306,7 +509,7 @@ export function requireResult(frame: Frame, power = false): Record<string, unkno
     const message = frame.error?.message ?? frame.message ?? (power ? "" : "The daemon did not confirm this operation.");
     const remedy = frame.error?.remedy && !forTerminal(frame.error.remedy) && !/[`]|\/|\\/.test(frame.error.remedy) ? frame.error.remedy : undefined;
     const shown = forTerminal(message) ? power ? "" : "The background service refused this request. Repair shows what it found." : message;
-    throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result);
+    throw new DaemonRefusal(frame.error?.code ?? "OPERATION_FAILED", [shown, remedy ? `Next: ${remedy}` : ""].filter(Boolean).join("\n"), frame.error?.native?.code, remedy, frame.error?.native?.detail ?? frame.error?.detail, frame.result, frame.error?.agents);
   }
   if (!frame.result || typeof frame.result !== "object" || Array.isArray(frame.result)) throw new Error("The daemon returned an unsupported result.");
   return frame.result;
@@ -319,16 +522,14 @@ export function servicePowerUnconfirmed(error: unknown): boolean {
 
 export type StopRetryView = { description: string; action: "stop"; label: string };
 
-/** The Stop surface offers a fresh review, never Repair or a replay of confirmed agent names. */
+/** Stop again only when another try can send the stop. Any other confirmed refusal keeps that code's own button. */
 export function stopOutcomeView(error: unknown): StopRetryView | undefined {
   if (!(error instanceof DaemonRefusal) || servicePowerUnconfirmed(error)) return undefined;
+  const retry = error.native === "STOP_NOT_SENT" || error.code === "TARGET_UNAVAILABLE" || error.code === "LOCK_HELD";
+  if (!retry) return undefined;
   const fallback = error.native === "STOP_NOT_SENT" ? "The background service was not asked to stop."
     : error.code === "TARGET_UNAVAILABLE" ? "Cotal couldn't check the background service, so it wasn't stopped."
-    : error.code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the background service to stop it."
-    : error.code === "CONFLICT" ? "The background service didn't match this installation, so it wasn't stopped."
-    : error.code === "LOCK_HELD" ? "Another operation is changing the background service. It wasn't stopped."
-    : error.code === "PERMISSION_DENIED" || error.code === "PEER_UID_MISMATCH" ? "Cotal doesn't have permission to stop this background service."
-    : "The background service refused to stop.";
+    : "Another operation is changing the background service. It wasn't stopped.";
   const message = error.message.split("\n")[0]?.trim();
   return { description: message && !message.startsWith("Next:") && !forTerminal(message) ? message : fallback, action: "stop", label: "Stop again" };
 }

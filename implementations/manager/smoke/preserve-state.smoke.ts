@@ -19,7 +19,7 @@ import {
   type LaunchOpts,
   type LaunchSpec,
 } from "@cotal-ai/core";
-import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, loadSeatWriterGeneration, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
+import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalRoot, loadSeatWriterGeneration, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
 // is a dev-only smoke import from source, the same way attach.smoke.ts reads the CLI's ws client.
@@ -261,6 +261,7 @@ const connector: Connector = {
   kind: "connector",
   name: "preserve-connector",
   supportsModes: true,
+  fixedOptions: ["approval-policy", "sandbox"],
   buildLaunch: (opts) => {
     capturedLaunch = opts;
     return { command: "true", args: [], env: {} };
@@ -714,6 +715,44 @@ let openInventory: ManagerResumeAgent;
   const refused = await refusing.resumePreserved(inventoryOf({ ...withModes, launch: { ...withModes.launch, connector: "preserve-no-modes" } }));
   check("a resume whose connector no longer renders modes is refused, not launched without them",
     !refused.ok && /does not support modes \(modes\)/.test(JSON.stringify(refused)), JSON.stringify(refused));
+}
+
+// A seat's fixed options are part of its launch record: the cut writes them, the resume schema reads
+// them, and the resumed seat's launch hands them to the connector from that record. A resume whose
+// connector does not enforce one is refused, not launched with nothing holding it.
+{
+  const fixedOptions = { "approval-policy": ["untrusted", "on-request"], sandbox: ["read-only"] };
+  const manager = managerWith((name) => fakeHandle(name));
+  const map = (manager as unknown as { agents: Map<string, { launch: Record<string, unknown> }> }).agents;
+  map.set("worker", managed("worker", "open_principal_fixed", fakeHandle("worker"), "persona"));
+  map.get("worker")!.launch.fixedOptions = fixedOptions;
+  const cut = await manager.preparePreservation("fixed-cut");
+  check("the cut writes the seat's fixed options into the inventory", cut.ok && isDeepStrictEqual(cut.inventory.agents[0]?.launch.fixedOptions, fixedOptions), JSON.stringify(cut.inventory.agents[0]?.launch));
+  manager.abortPreservation("fixed-cut");
+
+  const withFixed: ManagerResumeAgent = { ...openInventory, launch: { ...openInventory.launch, fixedOptions } };
+  let accepted = true;
+  try { parseResumeControlArgs({ attemptId: "fixed-schema", inventory: inventoryOf(withFixed) }); } catch { accepted = false; }
+  let badRefused = false;
+  try { parseResumeControlArgs({ attemptId: "fixed-bad", inventory: inventoryOf({ ...withFixed, launch: { ...withFixed.launch, fixedOptions: { sandbox: [] } } }) }); } catch (e) { badRefused = /fixedOptions\.sandbox/.test((e as Error).message); }
+  check("the resume schema reads fixed options and refuses a setting with no allowed value", accepted && badRefused, { accepted, badRefused });
+
+  const resumer = managerWith((name) => fakeHandle(name));
+  resetCapturedLaunch();
+  const resumed = await resumer.resumePreserved(inventoryOf(withFixed));
+  const seat = (resumer as unknown as { agents: Map<string, { launch: { fixedOptions?: unknown } }> }).agents.get("worker");
+  check("a resumed seat launches with its recorded fixed options and keeps them on its launch record",
+    resumed.ok && isDeepStrictEqual(capturedLaunch?.fixedOptions, fixedOptions) && isDeepStrictEqual(seat?.launch.fixedOptions, fixedOptions), JSON.stringify({ resumed, fixed: capturedLaunch?.fixedOptions }));
+  resetCapturedLaunch();
+  const unfixed = await managerWith((name) => fakeHandle(name)).resumePreserved(inventoryOf(openInventory));
+  check("a resumed seat with none recorded launches with none, so every widening setting stays as launched",
+    unfixed.ok && capturedLaunch !== undefined && !("fixedOptions" in capturedLaunch), JSON.stringify({ unfixed, launch: capturedLaunch && Object.keys(capturedLaunch) }));
+
+  const noFixed: Connector = { kind: "connector", name: "preserve-no-fixed", buildLaunch: () => ({ command: "true", args: [] }) };
+  registry.register(noFixed);
+  const refused = await managerWith((name) => fakeHandle(name)).resumePreserved(inventoryOf({ ...withFixed, launch: { ...withFixed.launch, connector: "preserve-no-fixed" } }));
+  check("a resume whose connector does not enforce a recorded fixed option is refused, naming it",
+    !refused.ok && /do not enforce fixed values for approval-policy, sandbox \(fixedOptions\)/.test(JSON.stringify(refused)), JSON.stringify(refused));
 }
 
 // A manager replacement after the coordinator fsyncs commit evidence re-adopts the inventory,
@@ -2185,6 +2224,36 @@ let openInventory: ManagerResumeAgent;
           !existsSync(`${rootSeat}.incoming`) &&
           readdirSync(destRoot).filter((entry) => entry.startsWith("root-seat.superseded.")).length === 0,
       );
+    }
+
+    {
+      const parent = join(destRoot, "parent-seat");
+      const workspace = join(parent, "nested", "workspace");
+      const control = join(workspace, ".cotal");
+      const marker = join(control, "maintenance-marker");
+      const directory = join(seatCheckpointDir(workspace, "nested-cut"), "seat");
+      mkdirSync(control, { recursive: true });
+      writeFileSync(marker, "preserved cut\n");
+      execFileSync("git", ["init", "-q"], { cwd: parent });
+      writeFileSync(join(parent, ".gitignore"), "/nested/\n");
+      execFileSync("git", ["add", ".gitignore"], { cwd: parent });
+      execFileSync("git", ["-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid", "commit", "-qm", "base"], { cwd: parent });
+      captureSeatCheckpoint(directory, { name: "seat" }, {
+        cwd: parent, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
+        workspaceRoot: workspace, profile: { configSha256: "a".repeat(64) }, connector: undefined,
+      });
+      let message = "";
+      try {
+        admitAndRestoreSeatCheckpoints(workspace, "restore-space", "nested-cut", {}, {
+          agents: [{ name: "seat", identity: { lifecycleUid: uid }, launch: { cwd: parent } }],
+        });
+      } catch (error) { message = (error as Error).message; }
+      check("a seat whose cwd contains the active workspace names its nested control directory",
+        message.includes(`holds a control directory at ${join(canonicalRoot(workspace), ".cotal")}`), message);
+      check("the nested workspace and checkpoint stay in place, with no staging or custody transfer",
+        existsSync(marker) && readFileSync(marker, "utf8") === "preserved cut\n" && existsSync(join(directory, "checkpoint.json")) &&
+          !existsSync(`${parent}.incoming`) && !readdirSync(destRoot).some((entry) => entry.startsWith("parent-seat.superseded.")) &&
+          loadSeatWriterGeneration(workspace, "restore-space", "seat") === undefined);
     }
 
     // THE INCARNATION MISMATCH, through the shipped resume helper rather than a copy of its logic.

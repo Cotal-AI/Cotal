@@ -85,6 +85,10 @@ const DENIED: Record<string, string> = {
 };
 const UNRECOGNIZED = "unrecognized";
 
+export function closedProposalReason(reason: string | undefined): reason is "proposal-expired" | "proposal-refused" {
+  return reason === "proposal-expired" || reason === "proposal-refused";
+}
+
 /** The stock register pending phase (`approved-unregistered`); any other is reported as {@link UNRECOGNIZED}. */
 const PHASES = new Set(["approved-unregistered"]);
 /** A stock proposal id: 64 lowercase hex characters (`service-host-ops.ts`, `hexN(proposalId, 64)`). */

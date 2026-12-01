@@ -5,6 +5,7 @@ import type { ControlEndpoint } from "./control-exchange.js";
 import type { PersonaEndpoint } from "./persona-endpoints.js";
 import type { CommandTarget } from "./agent-endpoint.js";
 import type { CommandCatalog, FirstCommand } from "./agent-command-list.js";
+import type { FixedOptions } from "./fixed-options.js";
 
 /** User-mode launch identity shared by the manager, connector and launch-material carrier. The
  *  sentinel is a file path, and the bearer command is argv. The material reader checks its rebuilt
@@ -162,6 +163,10 @@ export interface LaunchOpts {
   /** Publish the model's reasoning (`REASONING_*`) on the session's event plane. Absent or false
    *  publishes none. Gated upstream by {@link Connector.supportsReasoningEvents}. */
   reasoningEvents?: boolean;
+  /** What the launcher allows the owner to choose for each setting that widens what the harness may
+   *  do (SPEC 13.22 Settings). The connector writes it into the launch material, and the seat
+   *  enforces it. A setting it does not name, and every setting when it is absent, stays as launched. */
+  fixedOptions?: FixedOptions;
   /** The selected registration requires this session's structured event plane. A launcher sets this
    *  from trusted registration material; connectors carry it into launch material for session-side
    *  enforcement as well as arming the emitter. */
@@ -210,6 +215,8 @@ export interface LaunchSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /** Run a connector-owned controller on pipes, without an attachable terminal. */
+  headless?: true;
   /** Auto-clear a one-time spawn prompt: when this text appears in the agent's
    *  early output, the runtime presses Enter once so a supervised launch stays
    *  non-interactive. Matched after stripping ANSI + whitespace (TUIs position
@@ -349,6 +356,56 @@ export interface CommandListOpts {
   envAllow?: readonly string[];
 }
 
+/** One value of a connector's `launchOptions["seat-mode"]`: how its seat runs the harness. `id` is
+ *  the value a launch passes, `label` what a person reads. */
+export interface SeatModeInfo {
+  id: string;
+  label: string;
+}
+
+/** The launch option key that selects a {@link SeatModeInfo}. The connector consumes it; it is never
+ *  relayed to the harness as an argument. */
+export const SEAT_MODE_OPTION = "seat-mode";
+
+/** What a connector's {@link Connector.seatModes} reads before launch. */
+export interface SeatModeOpts {
+  /** As {@link ModelCatalogOpts.resolvedBinaries}. */
+  resolvedBinaries?: Readonly<Record<string, string>>;
+}
+
+/** One saved harness session a launcher may fork from. `id` is the harness's own session id, which
+ *  stays on the Manager's host: a Manager hands callers an opaque handle for it, never this value. */
+export interface SavedSessionInfo {
+  id: string;
+  title: string;
+  /** When the session last changed, as an RFC 3339 UTC time. Absent when the harness does not say. */
+  updatedAt?: string;
+  state: "saved" | "active" | "archived" | "unknown";
+}
+
+/** A connector's saved sessions for one directory, or why it lists none. */
+export type SavedSessionList =
+  | { supported: true; sessions: SavedSessionInfo[] }
+  | { supported: false; reason: string };
+
+export interface SavedSessionListOpts {
+  /** The canonical directory whose sessions are listed. A connector lists only sessions recorded for
+   *  exactly this directory, never a parent, a child, a worktree or another store. */
+  cwd: string;
+  /** As {@link ModelCatalogOpts.resolvedBinaries}. */
+  resolvedBinaries?: Readonly<Record<string, string>>;
+  /** As {@link LaunchOpts.envAllow}, so the harness reads the store a seat would. */
+  envAllow?: readonly string[];
+}
+
+/** How a manager lists a harness's saved sessions before launch. */
+export interface ConnectorSessions {
+  /** The sessions saved for `cwd` in the store a seat started there would read, newest first. Starts
+   *  no model and changes no saved state. Resolves `supported: false` when this install keeps no
+   *  sessions it can list; rejects when the harness did not answer. */
+  list(opts: SavedSessionListOpts): Promise<SavedSessionList>;
+}
+
 /** Manager-facing wrapper for one connector's catalog lookup. */
 export interface ConnectorModelCatalog extends ModelCatalog {
   agent: string;
@@ -414,6 +471,15 @@ export interface Connector extends Extension {
   /** The harness commands and skills its seats run. Absent: they run none, and the manager answers
    *  `supported: false` before launch. */
   readonly commands?: ConnectorCommands;
+  /** The values this connector takes in `launchOptions["seat-mode"]` ({@link SEAT_MODE_OPTION}) on
+   *  this host, the default first. Absent: it takes none, and a manager refuses a launch that names
+   *  one before anything is provisioned. A value other than the first is refused on a runtime that
+   *  does not run the seat as a local child. `buildLaunch` must refuse a value this does not list. */
+  seatModes?(opts?: SeatModeOpts): readonly SeatModeInfo[];
+  /** The saved sessions a launch on this connector may fork from. Absent: the manager answers
+   *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} offers
+   *  them. */
+  readonly sessions?: ConnectorSessions;
   /** The channel this connector publishes an agent's AG-UI event plane to (see
    *  {@link LaunchOpts.events}). OPTIONAL: only connectors that actually emit implement it, and
    *  asking for `events` from one that does not FAILS LOUD in the manager rather than minting a
@@ -496,6 +562,11 @@ export interface Connector extends Extension {
   /** Whether this connector can honor {@link LaunchOpts.reasoningEvents}. Default-deny, so a launch
    *  that asks for it fails before any provisioning rather than publishing no reasoning. */
   readonly supportsReasoningEvents?: boolean;
+  /** The settings whose allowed values this connector's seats enforce from
+   *  {@link LaunchOpts.fixedOptions} on every path with that effect. Default-deny: a spawn that names
+   *  a setting not listed here is refused before any provisioning, rather than started with a limit
+   *  nothing enforces. */
+  readonly fixedOptions?: readonly string[];
   /** The bytes a terminal sends for the key that interrupts the harness's live turn, such as
    *  `"\x1b"` for Escape. The manager's `interrupt` command writes them into a seat's terminal.
    *  Declare it only after a live check shows the key ending a turn. Absent, the command refuses

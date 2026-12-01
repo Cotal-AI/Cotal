@@ -5,6 +5,7 @@ import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER
 import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
+import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
 import { listDirectory } from "./list-dir.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
@@ -265,9 +266,20 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
 export class SeatLaunch {
   /** The agent-start path. Shares this component's deps, and calls back into it for its leaf steps. */
   private readonly seatStart: SeatStart;
+  /** The `harness-sessions` read and the handles a spawn's `resume` resolves. */
+  readonly harnessSessions: HarnessSessions;
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SeatLaunchDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "harnessResolution" | "namesCapacity" | "personaCatalog" | "servePlane">, private readonly state: ManagerStartState) {
+    this.harnessSessions = new HarnessSessions(parts, {
+      // Read at use: the Manager fills its config after it builds its parts.
+      workspaceRoot: () => config.workspaceRoot,
+      // Only a Manager registered for one signed-in owner runs for that person alone.
+      owner: () => config.remoteAuthority?.owner,
+      runtime: () => deps.requiredRuntime(),
+      resolveSpawnCwd: (value) => this.resolveSpawnCwd(value),
+    });
     this.seatStart = new SeatStart(config, deps, parts, {
+      sessionChoice: (...args) => this.sessionChoice(...args),
       checkSpawnCwd: (...args) => this.checkSpawnCwd(...args),
       harnessUnavailableError: (...args) => this.harnessUnavailableError(...args),
       onceRefusal: (...args) => this.onceRefusal(...args),
@@ -360,6 +372,8 @@ export class SeatLaunch {
     if (route === undefined) return reason;
     const clean = reason.replace(/\.+$/, "");
     if (route === "inst") {
+      const pathFailure = this.parts.connectorInventory.applicationPathReadFailure;
+      if (pathFailure && reason.endsWith(`; ${pathFailure}`)) return pathFailure;
       if (clean.startsWith("Claude wake channel setup failed:"))
         return `${clean}, or pin another manager in this space with --on <instance> (the whole id, as ps prints it)`;
       if (clean.includes("(restart this Manager to use it)"))
@@ -696,4 +710,21 @@ export class SeatLaunch {
 
   /** {@link SeatStart.startActive}. */
   startActive(...args: Parameters<SeatStart["startActive"]>): ReturnType<SeatStart["startActive"]> { return this.seatStart.startActive(...args); }
+
+  /** Why a launch cannot run its seat mode or saved session, checked before anything is provisioned:
+   *  a `launchOptions["seat-mode"]` the connector does not offer on this runtime is refused, and a
+   *  `resume` that names an `ncs1_` handle is refused unless it resolves. A resolved handle is written
+   *  back to `opts.resume` as the session id it stands for; `opts` is the launch's own admitted copy.
+   *  A plain `resume` passes through unchanged. */
+  async sessionChoice(connector: Connector, runtime: Runtime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: { resolvedBinaries?: Readonly<Record<string, string>>; envAllow?: readonly string[] }, caller: EpCaller | undefined): Promise<string | undefined> {
+    const modeRefused = seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries);
+    if (modeRefused) return modeRefused;
+    if (!isSessionHandle(opts.resume)) return undefined;
+    if (opts.resumeClaim !== undefined) return "resume: a saved-session handle names a session on this host, so it carries no resumeClaim";
+    if (!connector.sessions) return `resume: ${connector.name} lists no saved sessions, so it takes no saved-session handle`;
+    const resolved = await this.harnessSessions.resolve(opts.resume, { caller, connector, cwd, requestId: opts.served, ...harness });
+    if ("refusal" in resolved) return resolved.refusal;
+    opts.resume = resolved.sessionId;
+    return undefined;
+  }
 }

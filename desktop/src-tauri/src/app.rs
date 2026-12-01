@@ -356,12 +356,15 @@ pub fn run() {
             crate::native_presence::set_login_preference,
             crate::native_presence::dismiss_presence_offer,
             crate::native_presence::move_to_applications,
+            crate::native_presence::take_relocated_setup,
+            crate::native_presence::open_installed_app,
             set_update_notice,
             crate::native_presence::pin_to_taskbar,
             crate::updater::app_update_check,
             crate::updater::app_update_download,
             crate::updater::app_update_apply,
-            crate::updater::app_update_receipt
+            crate::updater::app_update_receipt,
+            crate::linux_package::linux_package_format
         ])
         .setup(|app| {
             #[cfg(all(cotal_updater, not(target_os = "linux")))]

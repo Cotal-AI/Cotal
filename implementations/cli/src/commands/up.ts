@@ -203,7 +203,7 @@ import {
   seedPersonaAfterUp,
   belowPresenceSafeBroker,
 } from "./up-detach.js";
-import { holdForegroundListener } from "./up-foreground-listener.js";
+import { holdForegroundListener, recordForegroundUpStop } from "./up-foreground-listener.js";
 import { createUpControlDirectory, removeEmptyRecords, withUpProjectTrust } from "./up-project-trust.js";
 import { controllerStackNative, manifestFileRefusal, upManifest } from "./up-manifest.js";
 import {
@@ -340,8 +340,11 @@ export { preparedUpRoot } from "./up-target.js";
  *  a hangup, 130 or 143 after a stop signal, whatever the start receipt set. */
 export async function holdForegroundStack(root: string, space: string, start?: () => Promise<void | StackJournal>, releaseRestoreNotice?: () => void): Promise<void> {
   claimForegroundHold(root);
-  try { await holdStack(root, space, start, releaseRestoreNotice); }
-  finally { releaseForegroundHold(root); }
+  try {
+    await holdStack(root, space, start, releaseRestoreNotice);
+    if (process.exitCode === 130) recordForegroundUpStop("SIGINT");
+    if (process.exitCode === 143) recordForegroundUpStop("SIGTERM");
+  } finally { releaseForegroundHold(root); }
 }
 
 async function holdStack(root: string, space: string, start?: () => Promise<void | StackJournal>, releaseRestoreNotice?: () => void): Promise<void> {

@@ -71,6 +71,40 @@ function ok(verb, ...flags) {
   return r.body.result;
 }
 
+function desktop(op) {
+  const child = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
+    encoding: "utf8", timeout: 60_000, maxBuffer: 256 * 1024, windowsHide: true,
+    input: `${JSON.stringify(op)}\n`,
+  });
+  const frame = JSON.parse((child.stdout ?? "").trim().split("\n").at(-1) || "{}");
+  report.calls.push({ verb: `desktop ${op.op}`, exit: child.status, ok: frame.ok, code: frame.error?.code });
+  check(`desktop ${op.op} completes on the isolated installation`, child.status === 0 && frame.ok === true);
+  return frame.result;
+}
+
+async function checkCorruptReceiptRecovery(first) {
+  const sourceBefore = readFileSync(plan.unitPath);
+  const receiptBefore = readFileSync(receipt);
+  let restored = false;
+  writeFileSync(receipt, '{"v":');
+  try {
+    check("a corrupt receipt for the installed service is not reported absent", desktop({ op: "service" }).availability === "unknown");
+    const repair = desktop({ op: "repair-plan" });
+    check("the in-app Repair offers to restore the service record", repair.steps.find(step => step.step === "service-owner")?.outcome === "fix");
+    const applied = desktop({ op: "repair-apply", digest: repair.digest, consent: [] });
+    check("Repair completes the service record step", !!applied.steps.find(step => step.step === "service-owner")?.changed);
+    const recorded = JSON.parse(readFileSync(receipt, "utf8"));
+    check("Repair records the verified service and leaves its definition unchanged", recorded.unit === plan.unit
+      && recorded.unitSha256 === plan.sha256 && readFileSync(plan.unitPath).equals(sourceBefore));
+    restored = true;
+    const after = (await statusUntil(true)).body.result;
+    check("receipt Repair preserves the running instance", after.pid === first.pid && after.startedAt === first.startedAt);
+  } finally {
+    // On the red path, return the fixture's original authority to its own cleanup.
+    if (!restored) writeFileSync(receipt, receiptBefore);
+  }
+}
+
 async function statusUntil(ready) {
   const deadline = Date.now() + 30_000;
   let r;
@@ -142,6 +176,7 @@ try {
     && recorded.unitSha256 === plan.sha256 && recorded.unitPath === plan.unitPath && recorded.daemonHome === home);
   const first = (await statusUntil(true)).body.result;
   check("installed service answers with a PID and start time", Number.isInteger(first.pid) && first.pid > 0 && typeof first.startedAt === "string");
+  if (process.platform === "win32" || (process.platform === "darwin" && process.env.COTAL_TEST_RECEIPT_RECOVERY === "1")) await checkCorruptReceiptRecovery(first);
   // The app's Background service log reads the file the native supervisor writes; drive the shipped reader.
   const logRead = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
     encoding: "utf8", timeout: 60_000, maxBuffer: 256 * 1024, windowsHide: true, input: `${JSON.stringify({ op: "log" })}\n`,

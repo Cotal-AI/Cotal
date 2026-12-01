@@ -1,0 +1,76 @@
+# Live conformance suite
+
+One driver runs every harness through one checklist, against a real seat: a real harness binary,
+launched by a real Manager on a private mesh, called through the owner's own client (the path the
+ACP bridge and Cloud use). It runs on a machine that has the harnesses, never in CI.
+
+```sh
+packages/workspace/smoke/live-conformance/run.sh
+```
+
+The runner builds the tree, then writes `results.json` and `results.md` (one table per harness) to
+`$COTAL_LIVE_OUT`, by default `./live-conformance-results`. With the scripted provider it also
+writes `provider-requests.jsonl`, one line per request the provider received.
+
+| Variable | Effect |
+| --- | --- |
+| `COTAL_LIVE_INSTALL=1` | First install the pinned harnesses into `$COTAL_LIVE_PREFIX` (default `~/.cache/cotal-live`). Nothing is installed system-wide. |
+| `COTAL_LIVE_PROVIDER=real` | Use the operator's own logins and routes. The default, `mock`, is the suite's scripted provider and needs no credentials. |
+| `COTAL_LIVE_MODEL_<HARNESS>`, `..._2` | On the real route, the model each harness runs, and a second one for `set-model`. |
+| `COTAL_LIVE_CODEX_BASE_URL` | On the real route, the OpenAI-compatible base URL Codex's seat uses (`openai_base_url`). Needed when your Codex reaches a proxy through `~/.codex/config.toml`, which a seat's own `CODEX_HOME` does not read. The key stays in your `auth.json`. |
+| `PI_CODING_AGENT_DIR` | On the real route, pi's agent folder, forwarded to pi's seat. Use it to give pi a clean folder (links to your `auth.json`, `models.json` and the extension that registers your provider) when your own folder holds extensions that fail to load, which makes pi exit. |
+| `COTAL_LIVE_REASONING=1` | On the real route, the models return reasoning, so cell 11 is graded. |
+| `COTAL_LIVE_VARIANT_<HARNESS>` | On the real route, the variant (reasoning effort) cell 11's seat launches with, as `cotal spawn --variant` takes it. Some models return reasoning only at a higher effort, and a seat launched without one runs the model's default. The cell's detail names the variant. |
+| `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode` or the opt-in `claude-structured`. |
+| `COTAL_LIVE_CELLS=1,3,15` | Pick cells. |
+| `COTAL_LIVE_SKIP_BUILD=1` | Use the tree as built. |
+| `COTAL_LIVE_STATIC_AUTH=1` | Use a sandbox-local static-auth mesh and the restricted owner caller. Required for pi's native control cells. |
+| `COTAL_LIVE_KEEP=1` | Keep the sandbox (`$TMPDIR/cotal-live-*`) for its logs. |
+
+Each run is a sandbox: HOME, `XDG_CONFIG_HOME`, `COTAL_HOME` and `TMPDIR` all sit under one scratch
+directory. On the mock route each harness's provider configuration is written there, as its operator
+would write it in their own home (for example `~/.jcode/config.toml` or `~/.pi/agent/models.json`).
+On the real route HOME is the operator's own, and nothing is written to it. `XDG_CONFIG_HOME` still sits in the
+sandbox, because Cotal's own config and extensions live under it. So OpenCode and Jcode, which keep their
+providers and credentials in `$XDG_CONFIG_HOME/opencode` and `$XDG_CONFIG_HOME/jcode`, find them through a
+symlink the suite makes in the sandbox to your own folder. Nothing is copied. The harness runs in that folder as it
+does when you run it, so it may write its own state there. The suite stops if your folder is not there.
+
+## Cells
+
+A cell answers pass, fail, not served (the seat's own refusal, quoted), or no evidence (the route
+cannot show it, with the reason).
+
+1. The seat joins, and presence shows what it serves.
+2. `commands` lists commands, and one reaches the harness.
+3. A turn's reply carries a token, and an attached image is named.
+4. A long reply streams: several content frames over at least half a second.
+5. `usage` reports numbers.
+6. A second turn sent while one runs reads `queued`.
+7. `interrupt` stops the running turn, then the queued turn runs.
+8. `set-model` answers the new model, and the next turn replies on it.
+9. History replay returns the first turn's reply.
+10. With `askPermissions`, a tool call opens a prompt: approve runs the tool, deny does not.
+11. With `reasoningEvents`, reasoning is published.
+12. Tool arguments and results arrive on the payload rail.
+13. `sent` reads back the turn and the command from a second connection (revision 8).
+14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
+15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
+16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status and selected applied settings, confirms the same MCP server on a second owner connection, and refuses stale runtimes, native rate limits, and writes. Context remains on `usage`. The reads start no model turn. Interactive Claude Code does not advertise native controls and refuses the catalog request (revision 11).
+17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
+18. Stock pi refuses native MCP reads.
+19. pi lists the loaded skill fixture without a package or reload offer.
+20. pi pages the launched session's transcript and refuses an unrelated history handle.
+21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot.
+22. pi does not expose a native setting that can widen a locked `ask-before-tools` option.
+23. Stock pi refuses native task reads.
+24. pi refuses a native read pinned to another runtime and races two owner rename requests. One native journal entry changes and other sessions stay unchanged.
+25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
+
+## The scripted provider
+
+`mock-provider.ts` speaks OpenAI Responses, OpenAI Chat Completions and Anthropic Messages. Its reply
+is decided by directives in the turn's own text: `ECHO:<token>`, `SLOW:<n>`, `HOLD`,
+`TOOL:<name>:<json>` and `THINK`. It also does what a model does with a harness's own readiness
+instruction ("Call the cotal_orientation tool"), and reads an image the harness hands it as a file.
+A cell that needs a real model's judgement says no evidence on this route.

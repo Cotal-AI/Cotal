@@ -105,7 +105,7 @@ import {
   registerEnrollmentMesh,
   noExchangeEndpoint,
 } from "./spawn-enrollment.js";
-import { refuseDirectSpawnName, spawnFlags, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
+import { checkPromptSupport, refuseDirectSpawnName, spawnFlags, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { connectorListed, launchManagedPersona, reportAlreadyRunning } from "./spawn-managed-launch.js";
 import { uniqueMeshName, provisionFreshForeground, provisionRemoteUserForeground, provisionUserForeground } from "./spawn-foreground.js";
 export { runBearerPreflight } from "./spawn-foreground.js";
@@ -583,6 +583,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       launchOptions,
     });
     if (refusal) {
+      recordTelemetryFailure("refused", "USAGE_INVALID", "the local model policy refused the foreground launch");
       stderrLine("✗ ", `${refusal}`, c.red);
       process.exit(1);
     }
@@ -662,9 +663,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       target: { space, path }, remedy: unsupportedVariantRemedy(values.variant, def.variant, path),
     });
   }
-  if (values.prompt !== undefined && !connector.supportsPrompt) {
-    throw new CommandFailure("refused", "USAGE_INVALID", `${agentType} connector does not support an initial prompt (prompt)`, { target: { space, path } });
-  }
+  checkPromptSupport(connector, values.prompt, { space, path });
   const modes = launchModes(connector, values.mode, { space, path });
   // Which of the operator's personal MCP servers to share with this agent: declared in the cotal
   // config (global ~/.config/cotal + the target mesh's .cotal), narrowed by an optional
@@ -1015,6 +1014,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
         // The exec never started, so the just-provisioned static-auth identity is orphaned; roll it
         // back. (User-mode revoke runs unconditionally once this promise settles, below.)
         stderrLine("✗ ", `failed to launch ${spec.command}: ${e.message}`, (line) => line);
+        recordTelemetryFailure("failed", "OPERATION_FAILED", "the foreground agent could not be started");
         void retireProvision("exec failed").finally(() => {
           process.exitCode = 1;
           resolve();

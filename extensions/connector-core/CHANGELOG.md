@@ -1,5 +1,22 @@
 # @cotal-ai/connector-core
 
+## 0.191.0
+
+### Minor Changes
+
+- 937fcd5: A Codex agent's approvals and sandbox can now be changed with `set-option`, but only to values its launch allows. A launch names the values in `fixedOptions`. The Manager keeps the map with the launch, writes it into the seat's launch material on every start, resume and restart, and refuses it on a runtime that starts seats elsewhere, or for a setting the connector does not enforce. A setting the launch does not name stays locked, and so does every setting on a seat launched without the map. A launch whose own approval policy or sandbox lies outside its allowed values is refused. If the attached terminal or another client of Codex writes a wider value, the seat writes the allowed value back and interrupts a turn that started outside the allowed values. That happens after Codex took the value, so Codex's managed requirements remain the real boundary. No launch command names `fixedOptions` yet.
+
+### Patch Changes
+
+- e265ae1: A new docs page, Connect ChatGPT, covers adding the hosted connector in ChatGPT, connecting a chat, getting messages pushed into a Work chat, using voice, and the ChatGPT desktop app. `cotal_docs` serves it.
+- 61b921d: Summarize repeated event emitter halts instead of logging each one in full, and reset the halt backoff when the cause changes, the emitter recovers, or a failure is not a halt.
+
+## 0.190.0
+
+### Patch Changes
+
+- 6a213ee: A Codex agent now ties each owner turn to the run its event plane shows it in, so `sent` lists the turn with that run and an ACP thread's `session/load` places the owner's words just before their run. The command lane hands a connector each turn's own id (`AgentTurn.id`). Codex matches the turn `turn/start` answered with to the run its rollout's `task_started` opened, in either order. A run that is not an owner's turn ties nothing.
+
 ## 0.189.0
 
 ### Minor Changes

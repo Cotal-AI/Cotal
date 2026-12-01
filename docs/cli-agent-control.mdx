@@ -150,6 +150,7 @@ header. A populated single-manager report suggests `cotal attach <name>` and `co
 for the mesh just listed. The hints keep explicit broker addresses that are safe to print and
 include the manager instance when the read was pinned to it. With no agents, `ps` suggests
 `cotal spawn` for the mesh just listed, keeping any explicit broker address it can safely print.
+Roster and component status retries use `--space=-old` for a legacy space named `-old`.
 If `status` reports that no agent application is set up here, it suggests `cotal setup` instead.
 
 When `ps` asks every manager, it then asks each manager that answered for the host name in its own
@@ -264,9 +265,12 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
   instance's rail is reported as refused by the broker, not as an unresponsive manager. A manager
   that answers with a refusal is shown with its own cause; "no manager reachable" is said only when
   nothing answered at all. If the scatter's own registry read fails (the freeze or the reconcile),
-  `ps` reports the registry error. If the registry stream is missing, the read refuses with
-  `LIFECYCLE_BLOCKED` (exit 2) and keeps `failed-precondition` as the cause. It returns no roster;
-  the managers may still be running. When nothing answered and this root's stack manager process still runs, as a hung
+  `ps` reports the registry error. If a broker registry request times out before sending the roster
+  request, `ps` and `ps --slots` refuse with `TARGET_UNAVAILABLE` (exit 2) and keep
+  `failed-precondition` as the cause. Either registry read can also confirm there are no live
+  registrations and refuse with `TARGET_UNAVAILABLE`. No roster request is sent in that case.
+  If the registry stream is missing, the read still refuses with `LIFECYCLE_BLOCKED` (exit 2).
+  None of these cases returns a roster. When nothing answered and this root's stack manager process still runs, as a hung
   one does, `ps` refuses `TARGET_UNAVAILABLE` naming its pid, and its Next ends that process so bare
   `cotal up` starts the manager again.
 
@@ -595,10 +599,10 @@ the seat before you send it again.
 If `--space` names an unregistered space, `input --json` writes a `refused` envelope with
 `TARGET_NOT_FOUND` to stdout and exits 2. It sends no input.
 
-With no manager running, as after `cotal service stop stack-manager`, `input` refuses
-`TARGET_UNAVAILABLE` (exit 2) before it sends anything. `stop` and `attach` find their seat the
-same way and refuse the same. Like `ps`, they name the local project where `cotal up` starts the
-manager. For a space that runs elsewhere, they tell you to start the manager where its stack runs.
+When the registry has no live manager, `input` refuses `TARGET_UNAVAILABLE` (exit 2) without
+sending an agent request. `stop` and `attach` use the same seat lookup. A manager may still be
+starting or unable to register. If the local stack's manager is stopped, run `cotal up` from its
+project folder. For a space that runs elsewhere, start its manager where the stack runs.
 A manager that stays
 registered but does not answer, such as one that crashed, leaves `input` and `stop` waiting out its
 answer deadline. They then refuse `TARGET_UNAVAILABLE` too, since nothing was sent, with
@@ -644,8 +648,10 @@ refuses before its first effect, such as a missing persona file or connector, ca
 persona names the manager, its host and the file it looked for, which is created on that host. A
 missing connector is `DEPENDENCY_UNAVAILABLE`, as it is for a spawn in this terminal, and the
 refusal names the manager's instance and the host its status reports. An
-unpinned launch that no manager received is refused with `TARGET_UNAVAILABLE` and exit 2. With no
-manager running, the CLI says so before it sends and names bare `cotal up`. If the local broker's recorded payload limit is below the manager's minimum, the CLI instead names the commands to stop the stack and restart it with a higher limit. The broker keeps running until you stop it. When registered managers do not answer the launch describe, the launch
+unpinned launch that no manager received is refused with `TARGET_UNAVAILABLE` and exit 2. If the
+registry has no live manager, the CLI reports the missing registration before it sends. A
+manager may still be starting or unable to register. The CLI names bare `cotal up` for the local
+stack. If the local broker's recorded payload limit is below the manager's minimum, the CLI instead names the commands to stop the stack and restart it with a higher limit. The broker keeps running until you stop it. When registered managers do not answer the launch describe, the launch
 was never sent and is refused the same way. The reason follows `ps` when this folder records
 its manager stopped, starting or running but silent. When every live manager
 reports `classSpawn: false`, the refusal is `DEPENDENCY_UNAVAILABLE`: it names each manager and its

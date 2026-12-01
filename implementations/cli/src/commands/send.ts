@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { hostname, userInfo } from "node:os";
+import { isAbsolute, resolve } from "node:path";
 import { closeSync, fstatSync, openSync, read } from "node:fs";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -86,6 +87,11 @@ interface SendInput {
   text?: string;
 }
 
+function assertPeerAddress(target: string): void {
+  // The lookup trims a display name. Full instance ids have their own grammar.
+  if (!parsePrincipalKey(target)) assertValidName(target.trim());
+}
+
 /** Resolve the recipient and body-source grammar without reading stdin or opening a connection. */
 export function sendArguments(args: ParsedArgs): SendInput {
   const values = args.values as Values;
@@ -121,11 +127,20 @@ export function sendArguments(args: ParsedArgs): SendInput {
       const problem = concreteChannelProblem(destination.target);
       if (problem) throw new Error(problem);
     } else if (destination.mode === "ask") assertValidRole(destination.target);
-    // The lookup trims the name, and an instance id is not held to the name rule.
-    else if (!parsePrincipalKey(destination.target)) assertValidName(destination.target.trim());
+    else assertPeerAddress(destination.target);
   } catch (error) {
     recordTelemetryError("invalid send destination");
     throw new CommandFailure("refused", "USAGE_INVALID", (error as Error).message);
+  }
+  if (values["reply-to"] !== undefined && (!values["reply-to"].trim() || /[\u0000-\u001f\u007f]/u.test(values["reply-to"])))
+    throw new CommandFailure("refused", "USAGE_INVALID", "--reply-to takes a message identifier and requires --to or --channel");
+  if (values.mention?.length && destination.mode !== "msg")
+    throw new CommandFailure("refused", "USAGE_INVALID", "native mention hints belong to channel publications; they do not change a direct or role destination", { remedy: "drop --mention, or send to a channel with -c <channel>" });
+  for (const mention of values.mention ?? []) {
+    try {
+      if (/[\u0000-\u001f\u007f]/u.test(mention)) throw new Error();
+      assertPeerAddress(mention.replace(/^@/, ""));
+    } catch { throw new CommandFailure("refused", "USAGE_INVALID", "each --mention names one agent or full instance id"); }
   }
   const bodies = Number(args.positionals.length === 1) + Number(values.file !== undefined) + Number(values.stdin === true);
   const output = values.json ? "--json " : values.plain ? "--plain " : "";
@@ -137,12 +152,6 @@ export function sendArguments(args: ParsedArgs): SendInput {
     throw new CommandFailure("refused", "USAGE_INVALID", 'a lone "-" is not read as stdin; send stdin with --stdin or --file -', { remedy: again("--stdin") });
   if (args.positionals.length === 1 && !args.positionals[0]?.trim())
     throw new CommandFailure("refused", "USAGE_INVALID", "the message is empty", { remedy: again('"<message>"') });
-  if (values["reply-to"] !== undefined && (!values["reply-to"].trim() || /[\u0000-\u001f\u007f]/u.test(values["reply-to"])))
-    throw new CommandFailure("refused", "USAGE_INVALID", "--reply-to takes a message identifier and requires --to or --channel");
-  if (values.mention?.length && destination.mode !== "msg")
-    throw new CommandFailure("refused", "USAGE_INVALID", "native mention hints belong to channel publications; they do not change a direct or role destination", { remedy: "drop --mention, or send to a channel with -c <channel>" });
-  if (values.mention?.some((name) => !name.replace(/^@/, "").trim() || /[\/\u0000-\u001f\u007f]/u.test(name)))
-    throw new CommandFailure("refused", "USAGE_INVALID", "each --mention names one agent or full instance id");
   // `--file -` is stdin, as `persona create --from -` reads it.
   return { ...destination, source: values.file !== undefined ? (values.file === "-" ? "stdin" : "file") : values.stdin ? "stdin" : "argument", ...(args.positionals[0] === undefined ? {} : { text: args.positionals[0] }) };
 }
@@ -171,13 +180,15 @@ function sendAgain(destination: Pick<SendInput, "mode" | "target">, values: Valu
 
 /** How a refused message file is reported: with the mesh the send was aimed at, as a refusal after
  *  connecting names it, and a remedy that replaces the file with a quoted body. */
-interface FileRefusal { target(file: string): { space?: string; file: string }; instead: string }
+type FileRefusal = (file: string) => { target: { space?: string; file: string }; instead: string };
 
 function fileRefusal(input: SendInput, values: Values): FileRefusal {
-  const output = values.json ? "--json " : values.plain ? "--plain " : "";
-  return {
-    target: (file) => { const space = connectSpace(values); return { ...(space === undefined ? {} : { space }), file }; },
-    instead: `or ${sendAgain(input, values, `${output}"<message>"`)}`,
+  return (file) => {
+    const space = values.space || connectSpace(values);
+    // Adding --space to an explicit broker or credential can select a different connection path.
+    const options = values.server === undefined && values.creds === undefined ? { ...values, space } : values;
+    const output = values.json ? "--json " : values.plain ? "--plain " : "";
+    return { target: { file, ...(space === undefined ? {} : { space }) }, instead: `or ${sendAgain(input, options, `${output}"<message>"`)}` };
   };
 }
 
@@ -272,27 +283,30 @@ async function fill(fd: number, bytes: Buffer, at: number): Promise<number> {
   return at;
 }
 
-function readFailure(error: unknown, file: string | undefined, { target, instead }: FileRefusal): Error {
+function readFailure(error: unknown, file: string | undefined, refusal: FileRefusal): Error {
   const code = (error as NodeJS.ErrnoException).code;
   if (file === undefined) return new CommandFailure("refused", "USAGE_INVALID", "the message on stdin could not be read");
+  const { target, instead } = refusal(file);
   if (code === "ENOENT")
-    return new CommandFailure("refused", "TARGET_NOT_FOUND", `the message file ${JSON.stringify(file)} does not exist`, { target: target(file), remedy: `check the path, ${instead}` });
+    return new CommandFailure("refused", "TARGET_NOT_FOUND", `the message file ${JSON.stringify(file)} does not exist`, { target, remedy: `check the path, ${instead}` });
   if (code === "EACCES" || code === "EPERM")
-    return new CommandFailure("refused", "PERMISSION_DENIED", `the message file ${JSON.stringify(file)} could not be read`, { target: target(file), remedy: `make it readable by this user, ${instead}` });
-  if (code === "EISDIR") return new UnusableFile(`the message file ${JSON.stringify(file)} is a directory; --file reads one file`, target(file), `give --file one file in it, ${instead}`);
-  return new UnusableFile(`the message file ${JSON.stringify(file)} could not be read (${code ?? "no error code"})`, target(file), `check the file, ${instead}`);
+    return new CommandFailure("refused", "PERMISSION_DENIED", `the message file ${JSON.stringify(file)} could not be read`, { target, remedy: `make it readable by this user, ${instead}` });
+  if (code === "EISDIR") return new UnusableFile(`the message file ${JSON.stringify(file)} is a directory; --file reads one file`, target, `give --file one file in it, ${instead}`);
+  return new UnusableFile(`the message file ${JSON.stringify(file)} could not be read (${code ?? "no error code"})`, target, `check the file, ${instead}`);
 }
 
-function decoded(bytes: Buffer, file: string | undefined, { target, instead }: FileRefusal): string {
+function decoded(bytes: Buffer, file: string | undefined, refusal: FileRefusal): string {
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch {
-    if (file !== undefined) throw new UnusableFile(`the message file ${JSON.stringify(file)} is not valid UTF-8`, target(file), `save it as UTF-8 text, ${instead}`);
-    throw new CommandFailure("refused", "USAGE_INVALID", "the message input is not valid UTF-8");
+    if (file === undefined) throw new CommandFailure("refused", "USAGE_INVALID", "the message input is not valid UTF-8");
+    const { target, instead } = refusal(file);
+    throw new UnusableFile(`the message file ${JSON.stringify(file)} is not valid UTF-8`, target, `save it as UTF-8 text, ${instead}`);
   }
   if (!text.trim()) {
-    if (file !== undefined) throw new UnusableFile(`the message file ${JSON.stringify(file)} is empty or contains only whitespace`, target(file), `write a nonempty message in the file, ${instead}`);
-    throw new CommandFailure("refused", "USAGE_INVALID", "the explicit message input is empty");
+    if (file === undefined) throw new CommandFailure("refused", "USAGE_INVALID", "the explicit message input is empty");
+    const { target, instead } = refusal(file);
+    throw new UnusableFile(`the message file ${JSON.stringify(file)} is empty or contains only whitespace`, target, `write a nonempty message in the file, ${instead}`);
   }
   return text;
 }
@@ -328,7 +342,10 @@ async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof ope
     }
   }
   const output = presentationOf(values);
-  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
+  // Preserve the POSIX path walk: collapsing `..` across a symlink can select a different file.
+  const file = values.creds;
+  const creds = file === undefined ? undefined : process.platform === "win32" ? resolve(file) : isAbsolute(file) ? file : `${process.cwd()}/${file}`;
+  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space, creds }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
   if (!readOnce) {
     const { state } = ep.presenceView();
     if (state !== "current") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the live participant list is ${state}, so the recipient could not be confirmed; nothing was sent`, { target: { space, name }, remedy: `check the participant list with ${codeSpan(roster)}, then retry when it is current` });

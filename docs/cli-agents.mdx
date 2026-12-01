@@ -58,8 +58,9 @@ may end the agent. On `SIGTERM` or `SIGHUP`, a spawn in this terminal forwards t
 child process, waits for it to stop, retires the seat's provisioned credentials and launch files,
 and exits with the signal's status. A manager runs the launch only when you
 ask for one. `--detach` (`-d`) hands it to a manager, waits until the agent joins, and returns
-without attaching. If no manager is running, the launch starts nothing and names the local project
-where `cotal up` starts the manager. For a space that runs elsewhere, start its manager there.
+without attaching. Without a live manager registration, an unpinned launch starts nothing. If
+the local stack's manager is stopped, run `cotal up` from its project folder. For a space that
+runs elsewhere, start its manager there.
 `--on <instance>` hands it to that manager and attaches this terminal to the
 agent (see [Managed launch view](cli-agent-views.mdx#managed-launch-view)), when that manager's runtime streams a
 terminal. The built-in `pty` runtime streams one. The `tmux`, `cmux`, `orca` and `herdr` runtimes
@@ -263,7 +264,9 @@ A direct `--dry-run` refuses an unknown effective harness with `DEPENDENCY_UNAVA
 whether it came from `--harness`, the persona or a preference. Harness names are case-sensitive.
 If the installed connector supports direct preview validation, it checks resume, prompt, variant and
 native options without creating launch files or checking its binary or login. Otherwise the preview
-reports connector arguments as not checked.
+reports connector arguments as not checked. A direct preview that checks connector arguments
+refuses `--prompt` if the connector cannot deliver an initial prompt and `--mode` if the connector
+does not support modes. It does not read the model catalog.
 When the connector does not support variants, a direct preview or launch that refuses the variant
 names what to remove: the `--variant` option, the `variant:` field in the persona file, or both.
 A launch with a variant or a mode is refused with `USAGE_INVALID` before provisioning unless the

@@ -5,6 +5,7 @@ import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
 import { isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
 import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
@@ -81,6 +82,9 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
   }
   reportConnectorAccessRestored(rt, permissionsRestored);
   if (!latest.npmResult || !(releaseReadError(latest.npmResult, "cotal-ai version check failed") instanceof RegistryUnavailable)) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", latest.npmResult
+      ? "npm could not read the latest release version"
+      : "npm returned an invalid latest release version");
     rt.err(c.red(`✗ cotal-ai version check failed: ${oneLine(latest.error.split(/\r?\n/, 1)[0]!)}`));
     return 1;
   }

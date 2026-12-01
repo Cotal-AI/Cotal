@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ApplicationPathRead } from "./connector-inventory.js";
 import { drainAndClose } from "@cotal-ai/core";
 import { existsSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -37,6 +38,7 @@ import {
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
+import { answerConnectorQuestion } from "./hosted-connector-observation.js";
 import { acceptManagerServiceStop, armManagerServiceObserver, bindManagerServiceIdentity, managerServiceChild, managerServiceStopRequested, type ManagerServiceChild } from "./service-child.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
@@ -344,7 +346,12 @@ function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }
   return true;
 }
 
-async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild): Promise<void> {
+/** The machine daemon's private composition path can supply its same-user PATH reader. */
+export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<ApplicationPathRead>): Promise<void> {
+  return runManager(args, "auto", undefined, readApplicationPath);
+}
+
+async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<ApplicationPathRead>): Promise<void> {
   stampConsole();
   const { values: v, root: managerRoot } = service ? { values: args.values as Values, root: service.root } : superviseSelection(args.values as Values);
   const execution = superviseExecution(v);
@@ -727,6 +734,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
+      ...(readApplicationPath ? { readApplicationPath } : {}),
       ...(args.values["machine-parent"] === true && process.connected === true ? { machineSetupCommand: v["machine-setup-command"] } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
       resumeAttemptId: v["resume-attempt"],
@@ -755,6 +763,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         return;
       }
       if (answerConnectionQuestion(frame, mgr)) return;
+      if (answerConnectorQuestion(frame, mgr)) return;
       if (frame.kind !== "machine-generation" || typeof frame.attemptId !== "string" || !["inspect", "prepare", "abort"].includes(String(frame.op))) return;
       const attemptId = frame.attemptId;
       pending = pending.then(async () => {

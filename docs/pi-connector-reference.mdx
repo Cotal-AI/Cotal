@@ -192,6 +192,21 @@ request to its model, so the rest of that turn can already run on it. Before Pi 
 defaults, so an older Pi does not serve `set-model`. When the Manager starts the seat again, such
 as after a crash, it launches Pi on the switched model and level.
 
+## Native controls
+
+On an authenticated mesh, a managed pi seat running 0.84.3 or later can serve `native-controls` for the owner. Its catalog lists the following read views:
+
+| Kind | What pi reads |
+| --- | --- |
+| `extensions` | Skills available in the active session and loaded extensions that register commands. This is not a package catalog. Paths and package metadata are not returned. |
+| `sessions` | The session pinned by the launcher, while it is open. Other sessions in the same pi profile or working directory are not listed. |
+| `history` | Text from user and assistant messages on the active conversation branch of that session. Tool payloads, extension messages, images, and reasoning are not returned. |
+| `checkpoints` | Conversation points on that branch. They do not represent file snapshots or undo operations. |
+
+`native-action` offers `session-rename` for a fresh managed session after pi saves it. The session must be idle and the action must name the current session row. Reopened sessions are read-only here.
+
+pi does not offer other native writes. Its resource reload can replace the Cotal extension, and `native-controls` does not expose host provider accounts, persistent settings, or stock MCP, task, permission rule, hook, or rate limit views. Use `usage` for context and cost, and `options` for `ask-before-tools`.
+
 ## Event plane
 
 A managed Pi seat publishes AG-UI runs, assistant text as Pi streams it, and tool start/end
@@ -249,6 +264,16 @@ The desk is the one path. When it cannot take the prompt, because the agent endp
 serve it, it is full, or the prompt closes unanswered, the call is blocked with a reason that
 names the cause, and Pi's log records it. Stopping the turn withdraws the prompt and blocks the
 call. Pi's own UI is never asked.
+
+The owner reads and changes the gate as the session setting `ask-before-tools` with the `agent`
+endpoint's `options` and `set-option`. It is a boolean that applies `now`: the next tool call reads
+it, and a call already waiting keeps its prompt. Turning it on is allowed whenever the seat serves its
+prompt desk. Turning it off lets Pi run tools without asking, so it is allowed only when the launch's
+`fixedOptions` lists `false` for `ask-before-tools`, or when the seat was launched without
+`askPermissions` and the owner turned asking on since. Otherwise the setting is `locked` and a write
+is refused as `failed-precondition`, as it is on a seat launched under a role's `modelPolicy`. No
+other path reaches the gate: it is this connector's code, and no Pi command or terminal changes it.
+A launch whose `fixedOptions` does not allow its own `askPermissions` value is refused.
 
 ## Launch restrictions
 

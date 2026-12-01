@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type PersonaEndpoint } from "@cotal-ai/core";
+import { DEFAULT_SERVER, DEV_OWNER, LAUNCH_MATERIAL_ENV, MODEL_POLICY_ENV, assertValidName, brokerUrlHasUserinfo, discardLaunchMaterial, assertLifecycleToken, assertValidChannel, assertValidKind, channelInAllow, credsClaims, eventChannel, idFromCreds, isConcreteChannel, loadAgentFile, parseJoinLink, parsePersonaEndpoints, resolveReadAcl, type AgentDef, type EndpointKind, type FixedOptions, type PersonaEndpoint } from "@cotal-ai/core";
 import { readMaterial } from "./session-env.js";
 
 /** Keyed beta intake — used when a `COTAL_FEEDBACK_KEY` is configured. */
@@ -101,6 +101,9 @@ export interface AgentConfig {
   askPermissions?: boolean;
   /** The launcher asked for the model's reasoning on the event plane (launch material only). */
   reasoningEvents?: boolean;
+  /** What the launcher allows the owner to choose for each widening setting (launch material only,
+   *  SPEC 13.22 Settings). A setting it does not name stays as launched. See `widenRefusal` in core. */
+  fixedOptions?: FixedOptions;
   /** Per-channel attention DEFAULTS (operator, one-way from the agent file): channels to receive but
    *  never wake on ({@link quiet}) / to drop on receive ({@link muted}). Seeds {@link MeshAgent}'s
    *  runtime map; the runtime never writes them back. Concrete channels within {@link allowSubscribe}.
@@ -430,6 +433,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): AgentConfig
     eventsRequired,
     eventPayloadsWithheld: material?.eventPayloadsWithheld === true || envFlag(env, "COTAL_EVENT_PAYLOADS") === false,
     askPermissions: material?.askPermissions === true, reasoningEvents: material?.reasoningEvents === true,
+    ...(material?.fixedOptions !== undefined ? { fixedOptions: material.fixedOptions } : {}),
     quiet: resolvedQuiet,
     muted: resolvedMuted,
     kind: assertValidKind(env.COTAL_KIND?.trim() || def?.kind || "agent"),

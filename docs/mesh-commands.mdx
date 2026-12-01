@@ -26,56 +26,57 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 58. 46 commands.
+Cluster `ai.cotal.manager`, revision 59. 47 commands.
 
-| Command                                                   | Capability          | Class     | Target modes |
-| --------------------------------------------------------- | ------------------- | --------- | ------------ |
-| [`vitals`](#manager-vitals)                               | `manager.vitals`    | ephemeral | untargeted   |
-| [`status`](#manager-status)                               | `manager.read`      | ephemeral | untargeted   |
-| [`ps`](#manager-ps)                                       | `manager.read`      | ephemeral | untargeted   |
-| [`inspect`](#manager-inspect)                             | `manager.read`      | ephemeral | untargeted   |
-| [`slots`](#manager-slots)                                 | `manager.read`      | ephemeral | untargeted   |
-| [`models`](#manager-models)                               | `manager.read`      | ephemeral | untargeted   |
-| [`list-dir`](#manager-list-dir)                           | `manager.spawn`     | ephemeral | untargeted   |
-| [`resolve-cwd`](#manager-resolve-cwd)                     | `manager.spawn`     | ephemeral | untargeted   |
-| [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`     | ephemeral | untargeted   |
-| [`harness-commands`](#manager-harness-commands)           | `manager.spawn`     | ephemeral | untargeted   |
-| [`spawn`](#manager-spawn)                                 | `manager.spawn`     | ephemeral | untargeted   |
-| [`despawn`](#manager-despawn)                             | `manager.lifecycle` | ephemeral | owner, any   |
-| [`attach`](#manager-attach)                               | `manager.lifecycle` | ephemeral | owner, any   |
-| [`input`](#manager-input)                                 | `manager.lifecycle` | ephemeral | owner, any   |
-| [`interrupt`](#manager-interrupt)                         | `manager.lifecycle` | ephemeral | owner, any   |
-| [`turn`](#manager-turn)                                   | `manager.lifecycle` | ephemeral | owner, any   |
-| [`turn-participate`](#manager-turn-participate)           | `manager.self`      | ephemeral | self         |
-| [`turn-pending`](#manager-turn-pending)                   | `manager.self`      | ephemeral | self         |
-| [`turn-yield`](#manager-turn-yield)                       | `manager.self`      | ephemeral | self         |
-| [`turn-unconfirmed`](#manager-turn-unconfirmed)           | `manager.self`      | ephemeral | self         |
-| [`cancel`](#manager-cancel)                               | `manager.lifecycle` | ephemeral | untargeted   |
-| [`stop`](#manager-stop)                                   | `manager.self`      | ephemeral | self         |
-| [`run-start`](#manager-run-start)                         | `manager.run`       | ephemeral | untargeted   |
-| [`run-start-keyed`](#manager-run-start-keyed)             | `manager.run`       | ephemeral | untargeted   |
-| [`run-submission-status`](#manager-run-submission-status) | `manager.run`       | ephemeral | untargeted   |
-| [`run-resume`](#manager-run-resume)                       | `manager.run`       | ephemeral | untargeted   |
-| [`run-cancel`](#manager-run-cancel)                       | `manager.run`       | ephemeral | untargeted   |
-| [`run-answer`](#manager-run-answer)                       | `manager.run`       | ephemeral | self         |
-| [`run-status`](#manager-run-status)                       | `manager.read`      | ephemeral | untargeted   |
-| [`run-ps`](#manager-run-ps)                               | `manager.read`      | ephemeral | untargeted   |
-| [`goal-result`](#manager-goal-result)                     | `manager.read`      | ephemeral | untargeted   |
-| [`define-persona`](#manager-define-persona)               | `manager.persona`   | ephemeral | untargeted   |
-| [`remove-persona`](#manager-remove-persona)               | `manager.persona`   | ephemeral | untargeted   |
-| [`chat-session-open`](#manager-chat-session-open)         | `manager.chat`      | ephemeral | untargeted   |
-| [`chat-session-retire`](#manager-chat-session-retire)     | `manager.chat`      | ephemeral | untargeted   |
-| [`list-personas`](#manager-list-personas)                 | `manager.read`      | ephemeral | untargeted   |
-| [`show-persona`](#manager-show-persona)                   | `manager.read`      | ephemeral | untargeted   |
-| [`purge`](#manager-purge)                                 | `manager.admin`     | ephemeral | untargeted   |
-| [`launch`](#manager-launch)                               | `manager.admin`     | ephemeral | untargeted   |
-| [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`     | ephemeral | untargeted   |
-| [`commit-resume`](#manager-commit-resume)                 | `manager.admin`     | ephemeral | untargeted   |
-| [`finalize-resume`](#manager-finalize-resume)             | `manager.admin`     | ephemeral | untargeted   |
-| [`prepare-preservation`](#manager-prepare-preservation)   | `manager.admin`     | ephemeral | untargeted   |
-| [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`     | ephemeral | untargeted   |
-| [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`     | ephemeral | untargeted   |
-| [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`     | ephemeral | untargeted   |
+| Command                                                   | Capability              | Class     | Target modes |
+| --------------------------------------------------------- | ----------------------- | --------- | ------------ |
+| [`vitals`](#manager-vitals)                               | `manager.vitals`        | ephemeral | untargeted   |
+| [`status`](#manager-status)                               | `manager.read`          | ephemeral | untargeted   |
+| [`ps`](#manager-ps)                                       | `manager.read`          | ephemeral | untargeted   |
+| [`inspect`](#manager-inspect)                             | `manager.read`          | ephemeral | untargeted   |
+| [`slots`](#manager-slots)                                 | `manager.read`          | ephemeral | untargeted   |
+| [`models`](#manager-models)                               | `manager.read`          | ephemeral | untargeted   |
+| [`list-dir`](#manager-list-dir)                           | `manager.spawn`         | ephemeral | untargeted   |
+| [`resolve-cwd`](#manager-resolve-cwd)                     | `manager.spawn`         | ephemeral | untargeted   |
+| [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`         | ephemeral | untargeted   |
+| [`harness-commands`](#manager-harness-commands)           | `manager.spawn`         | ephemeral | untargeted   |
+| [`harness-sessions`](#manager-harness-sessions)           | `manager.sessions.read` | ephemeral | untargeted   |
+| [`spawn`](#manager-spawn)                                 | `manager.spawn`         | ephemeral | untargeted   |
+| [`despawn`](#manager-despawn)                             | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`attach`](#manager-attach)                               | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`input`](#manager-input)                                 | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`interrupt`](#manager-interrupt)                         | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`turn`](#manager-turn)                                   | `manager.lifecycle`     | ephemeral | owner, any   |
+| [`turn-participate`](#manager-turn-participate)           | `manager.self`          | ephemeral | self         |
+| [`turn-pending`](#manager-turn-pending)                   | `manager.self`          | ephemeral | self         |
+| [`turn-yield`](#manager-turn-yield)                       | `manager.self`          | ephemeral | self         |
+| [`turn-unconfirmed`](#manager-turn-unconfirmed)           | `manager.self`          | ephemeral | self         |
+| [`cancel`](#manager-cancel)                               | `manager.lifecycle`     | ephemeral | untargeted   |
+| [`stop`](#manager-stop)                                   | `manager.self`          | ephemeral | self         |
+| [`run-start`](#manager-run-start)                         | `manager.run`           | ephemeral | untargeted   |
+| [`run-start-keyed`](#manager-run-start-keyed)             | `manager.run`           | ephemeral | untargeted   |
+| [`run-submission-status`](#manager-run-submission-status) | `manager.run`           | ephemeral | untargeted   |
+| [`run-resume`](#manager-run-resume)                       | `manager.run`           | ephemeral | untargeted   |
+| [`run-cancel`](#manager-run-cancel)                       | `manager.run`           | ephemeral | untargeted   |
+| [`run-answer`](#manager-run-answer)                       | `manager.run`           | ephemeral | self         |
+| [`run-status`](#manager-run-status)                       | `manager.read`          | ephemeral | untargeted   |
+| [`run-ps`](#manager-run-ps)                               | `manager.read`          | ephemeral | untargeted   |
+| [`goal-result`](#manager-goal-result)                     | `manager.read`          | ephemeral | untargeted   |
+| [`define-persona`](#manager-define-persona)               | `manager.persona`       | ephemeral | untargeted   |
+| [`remove-persona`](#manager-remove-persona)               | `manager.persona`       | ephemeral | untargeted   |
+| [`chat-session-open`](#manager-chat-session-open)         | `manager.chat`          | ephemeral | untargeted   |
+| [`chat-session-retire`](#manager-chat-session-retire)     | `manager.chat`          | ephemeral | untargeted   |
+| [`list-personas`](#manager-list-personas)                 | `manager.read`          | ephemeral | untargeted   |
+| [`show-persona`](#manager-show-persona)                   | `manager.read`          | ephemeral | untargeted   |
+| [`purge`](#manager-purge)                                 | `manager.admin`         | ephemeral | untargeted   |
+| [`launch`](#manager-launch)                               | `manager.admin`         | ephemeral | untargeted   |
+| [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`         | ephemeral | untargeted   |
+| [`commit-resume`](#manager-commit-resume)                 | `manager.admin`         | ephemeral | untargeted   |
+| [`finalize-resume`](#manager-finalize-resume)             | `manager.admin`         | ephemeral | untargeted   |
+| [`prepare-preservation`](#manager-prepare-preservation)   | `manager.admin`         | ephemeral | untargeted   |
+| [`commit-preservation`](#manager-commit-preservation)     | `manager.admin`         | ephemeral | untargeted   |
+| [`abort-preservation`](#manager-abort-preservation)       | `manager.admin`         | ephemeral | untargeted   |
+| [`transcript-receive`](#manager-transcript-receive)       | `manager.admin`         | ephemeral | untargeted   |
 
 ### manager vitals
 
@@ -1560,6 +1561,167 @@ Output schema:
       }
     }
   ]
+}
+```
+
+### manager harness-sessions
+
+Registered declaration:
+
+```json
+{
+  "name": "harness-sessions",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.sessions.read",
+  "inputDigest": "sha256:d4a6920db0b4cf30245ac13f493045cc2e2d14aa0500238f4f5f5c5725fc1431",
+  "outputDigest": "sha256:6fbca82f52d832cecd76ea1cb728b6d8ea5acd6cd22d713b6a6e00d9da2c5040"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "agent",
+    "cwd"
+  ],
+  "properties": {
+    "agent": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "cwd": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "cursor": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{24,96}$"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "sessions"
+  ],
+  "properties": {
+    "modes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,32}$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80
+          }
+        }
+      }
+    },
+    "sessions": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "supported",
+            "items"
+          ],
+          "properties": {
+            "supported": {
+              "const": true
+            },
+            "items": {
+              "type": "array",
+              "maxItems": 32,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "handle",
+                  "title",
+                  "state"
+                ],
+                "properties": {
+                  "handle": {
+                    "type": "string",
+                    "pattern": "^ncs1_[A-Za-z0-9_-]{24,96}$"
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "updatedAt": {
+                    "type": "string",
+                    "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$"
+                  },
+                  "state": {
+                    "enum": [
+                      "saved",
+                      "active",
+                      "archived",
+                      "unknown"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "supported",
+            "reason"
+          ],
+          "properties": {
+            "supported": {
+              "const": false
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ]
+    },
+    "nextCursor": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{24,96}$"
+    }
+  }
 }
 ```
 

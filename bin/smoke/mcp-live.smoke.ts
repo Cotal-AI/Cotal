@@ -1,7 +1,7 @@
 /** Drive the shipped stdio MCP command against private static and open brokers. No native host needed. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -245,6 +245,15 @@ try {
   check("the stock gateway advertises connect, wait, inbox and docs, not managed-seat authority", ["cotal_connect", "cotal_wait", "cotal_inbox", "cotal_docs"].every((t) => tools.includes(t)) && !tools.includes("cotal_spawn") && !tools.includes("cotal_yield"));
   check("initialize and tools/list create no identity", identities().length === 0);
   check("initialization never seeds connector packages", !existsSync(join(env.XDG_CONFIG_HOME!, "cotal", "seed")) && !existsSync(join(env.XDG_CONFIG_HOME!, "cotal", "extensions")));
+  const extensions = join(env.XDG_CONFIG_HOME!, "cotal", "extensions");
+  mkdirSync(join(extensions, ".."), { recursive: true, mode: 0o700 });
+  writeFileSync(extensions, "blocks the CLI overlay", { flag: "wx" });
+  try {
+    const refused = await rpc.call("cotal_connect", { name: "reader" });
+    check("a subprocess startup refusal reaches cotal_connect with the CLI diagnostic",
+      refused.result?.isError === true && text(refused).includes(`move ${extensions} aside to an unused name`) && identities().length === 0,
+      text(refused));
+  } finally { unlinkSync(extensions); }
   const connected = await rpc.call("cotal_connect", { name: "reader" });
   assert.equal(connected.result?.isError, undefined, text(connected));
   const handle = /connection_id: ([^\s]+)/.exec(text(connected))?.[1];

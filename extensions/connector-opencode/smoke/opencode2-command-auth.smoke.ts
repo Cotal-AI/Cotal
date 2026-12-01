@@ -317,7 +317,7 @@ try {
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
   check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false }), row?.agentEndpoint);
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }), row?.agentEndpoint);
 
   const listStart = Date.now();
   const listed = await call(webEp, "commands");
@@ -465,9 +465,13 @@ try {
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     const beforeTurn = calls.length;
     const turned = await call(webEp, "turn", { text: "What color is this?", images: [{ mimeType: "image/png", data: png }] });
-    const turnState = await settle(turned.ok && turned.value.ok ? (turned.value.data as { id?: string }).id : undefined);
-    check("a turn reads started and goes out as one prompt: its text and the image as a file with a data URL",
-      turnState.label === "started" && same(calls.slice(beforeTurn), ["prompt"]) && same(bodies.at(-1), { text: "What color is this?", files: [{ uri: `data:image/png;base64,${png}` }] }),
+    const turnId = turned.ok && turned.value.ok ? (turned.value.data as { id?: string }).id : undefined;
+    const turnState = await settle(turnId);
+    // An owner's turn goes out under a message id the connector makes from the turn's own id (sent-runs.ts).
+    const { id: sentAs, ...rest } = (bodies.at(-1) ?? {}) as Record<string, unknown>;
+    const madeFrom = typeof sentAs === "string" && turnId !== undefined && new RegExp(`^msg_[0-9a-f]{12}${turnId.replace(/[^0-9A-Za-z]/g, "")}$`).test(sentAs);
+    check("a turn reads started and goes out as one prompt under a message id made from the turn's: its text and the image as a file with a data URL",
+      turnState.label === "started" && same(calls.slice(beforeTurn), ["prompt"]) && madeFrom && same(rest, { text: "What color is this?", files: [{ uri: `data:image/png;base64,${png}` }] }),
       [verdict(turned), turnState.label, calls.slice(beforeTurn), bodies.at(-1)]);
     await runAndEndTurn();
     refusePrompt = true;
