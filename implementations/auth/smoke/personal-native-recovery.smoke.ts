@@ -306,6 +306,12 @@ if (process.argv[2] === "child-renewal") {
       writeFileSync(sessions.get(session)!, JSON.stringify({ type: "user", uuid: `before-${session}`, message: { role: "user", content: "PRIVATE_BEFORE_CONNECT" }, timestamp: new Date().toISOString() }) + "\n");
     }
     check("real broker, auth-service exchange and isolated HTTPS authority are live", broker.exitCode === null && authService.exitCode === null);
+    if (process.argv.includes("--legacy-reap")) {
+      const { observeLegacyReap } = await import("./_native-legacy-reap.js");
+      await observeLegacyReap({ home, space, idpUrl, human, authority, env: childEnv, cliProvision, cliVia, recordDir: (session) => recordDir(session), granted, footprint, check });
+      console.log(`personal-native-recovery --legacy-reap: ${checks} checks passed`);
+      continue;
+    }
 
     if (restartMatrix) {
       retirement.driverRan = true;
