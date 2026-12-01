@@ -21,6 +21,7 @@ import {
   deleteIdpSpaceCatalog,
   establishIdpSession,
   IdpDeviceApprovalDeniedError,
+  IdpDeviceAuthorizationRefusedError,
   IdpDeviceCodeExpiredError,
   IdpUnreachableError,
   listIdpAccounts,
@@ -29,6 +30,7 @@ import {
 import { refreshServiceSessions } from "./service-sessions.js";
 import { conversationLogoutWarnings, previousAccountConversationsNotice, signOutIdpSession } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
+import { inspectHandleFileOnline } from "./handle-verification.js";
 import { checkedEviction } from "./barrier-evict.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { withDeliveryAdminEndpoint } from "./delivery-admin.js";
@@ -52,12 +54,13 @@ async function legibly(fn: () => Promise<void>, failure?: () => CommandFailure):
     if (failure) throw failure();
     console.error(e instanceof Error ? e.message : String(e));
     const denied = e instanceof IdpDeviceApprovalDeniedError;
-    if (denied || e instanceof IdpDeviceCodeExpiredError) {
-      recordOperationContext({ reportedFailure: {
-        outcome: "refused",
-        code: denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED",
-        diagnostic: denied ? "the device approval was denied" : "the device code expired before approval",
-      } });
+    const authorizationRefused = e instanceof IdpDeviceAuthorizationRefusedError;
+    if (authorizationRefused || denied || e instanceof IdpDeviceCodeExpiredError) {
+      recordOperationContext({ reportedFailure: authorizationRefused
+        ? { outcome: "failed", code: "OPERATION_FAILED", diagnostic: "the provider refused to start device authorization" }
+        : { outcome: "refused", code: denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED",
+            diagnostic: denied ? "the device approval was denied" : "the device code expired before approval" },
+      });
       process.exitCode = 1;
       return;
     }
@@ -1052,7 +1055,7 @@ async function authGroup(args: ParsedArgs): Promise<void> {
   }
   if (mode === "handle") {
     const online = args.values.space === undefined ? undefined
-      : await (await import("./handle-verification.js")).inspectHandleFileOnline(args.positionals[2]!, String(args.values.space));
+      : await inspectHandleFileOnline(args.positionals[2]!, String(args.values.space));
     const result = online ?? inspectHandleFile(args.positionals[2]!);
     const readerCloseUnconfirmed = online !== undefined && !online.verification.readerClosed;
     writeResult(presentationOf(args.values), { command: "auth handle inspect", target: { path: result.path, ...("space" in result ? { space: result.space } : {}) }, result,

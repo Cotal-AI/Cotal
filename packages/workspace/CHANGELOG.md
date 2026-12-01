@@ -1,5 +1,23 @@
 # @cotal-ai/workspace
 
+## 0.191.0
+
+### Patch Changes
+
+- 1a05f34: The ACP bridge's frame reader reads a seat's payload message of any shape as no frame instead of throwing in the live tap, and ignores a frame the seat's emitter would refuse to write: an empty or missing epoch, thread or run, or a seq that is not a non-negative integer.
+- c090b36: Report a native timeout during the second Manager registry read in `ps` or `ps --slots` as `TARGET_UNAVAILABLE`. Keep the native cause and return no roster.
+- 6a5dabc: The ACP bridge's frame reader keeps each rail's own events: tool arguments and results are read only from the payload rail, and any other event only from the event channel.
+- da23916: Report `TARGET_UNAVAILABLE` when the last Manager registration disappears between the two roster registry reads. Preserve the native cause and make clear that no roster request was sent.
+- 07768d9: Report a timed-out broker connection before watch starts as `TARGET_UNAVAILABLE` (exit 2) in JSON and as a connection timeout in plain output. Watch still reports failures after it connects separately.
+- c8b942f: Add a Windows writer check for an existing file or folder. `localWriterGapWin32(path)` reads the entry's owner and access list, without following a link, then those of each folder above it. `windowsWriterGap` says why another local account could write or replace the entry, or nothing when no other account can. The new `WindowsAce` and `WindowsSecurity` types describe what it reads. The shipped Windows binding gains the `securityInfo` reader this uses. Nothing calls the check yet, and `localWriterGap` gives the same answer on Windows as before.
+- a5b4ca9: `@cotal-ai/workspace/owner-session`'s frame history no longer places a payload frame before an event frame whose thread or run it contradicts, even when the two share an epoch and sequence. Such a frame belongs to no tool call the thread shows, and is left out.
+- Updated dependencies [d147eb7]
+- Updated dependencies [937fcd5]
+- Updated dependencies [72ef791]
+- Updated dependencies [4f09783]
+- Updated dependencies [8e2ac82]
+  - @cotal-ai/core@0.191.0
+
 ## 0.190.0
 
 ### Patch Changes

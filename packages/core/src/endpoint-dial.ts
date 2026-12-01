@@ -148,34 +148,7 @@ export function kvWatchConsumer(iter: Awaited<ReturnType<KV["watch"]>>): PushCon
   return consumer;
 }
 
-/** True ONLY for a denial on a **publish** — the single case that proves the message was never
- *  ACCEPTED or stored. (Not "never reached the server": the server necessarily received enough of
- *  it to reject it. The distinction matters precisely here, because this helper exists to separate
- *  provably-not-stored from possibly-stored, and the looser phrasing overstates the very thing
- *  being measured.) {@link isPermissionDenied} deliberately does not look at the operation: it exists to
- *  separate "denied" from "service down", and that answer is the same either way. The operation
- *  matters enormously to a caller that reports *delivery*, because a JetStream publish is
- *  request/PubAck and the subscription half is the reply inbox — a denial THERE rejects
- *  `js.publish()` while the stream may already hold the message. Verified against a live broker: a
- *  user allowed to publish but denied its `_INBOX` subscription got
- *  `Permissions Violation for Subscription to "_INBOX.….*"` back from `js.publish()`, and an
- *  unrestricted observer then read `messages: 1` off the stream.
- *
- *  Note what is deliberately NOT accepted: the untyped text fallback above. A permission-shaped
- *  message string carries no operation, so it cannot prove non-delivery, and guessing "publish"
- *  from wording would reintroduce exactly the false certainty this exists to prevent. Anything not
- *  provably a publish denial is unknown, and a caller reporting delivery must fail toward
- *  "I could not confirm" rather than toward "it did not happen" — the costly mistake is telling
- *  someone to re-send a message that was in fact stored. */
-export function isPublishPermissionDenied(e: unknown): boolean {
-  const typed =
-    e instanceof PermissionViolationError
-      ? e
-      : (e as { cause?: unknown } | null)?.cause instanceof PermissionViolationError
-        ? ((e as { cause: PermissionViolationError }).cause)
-        : undefined;
-  return typed?.operation === "publish";
-}
+export { isPublishPermissionDenied } from "./endpoint-publish-denial.js";
 
 /** Whether a server list dials over websocket: the FIRST entry's scheme decides (one list, one
  *  transport — a mixed tcp+ws list would race two transports over one identity). */

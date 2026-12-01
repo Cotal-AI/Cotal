@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1213,
+    "total": 1214,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 24,
-    "non-render/control": 969
+    "non-render/control": 970
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -6430,7 +6430,14 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "`conversation identity ${what} answered HTTP ${response.status}; its original request was retained`",
+      "anchor": "`. ${explanation}${accountSignInHint(remote.idpUrl)}`",
+      "class": "non-render/control",
+      "rationale": "This reports a fixed HTTP refusal explanation and the provider sign-in command, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "`conversation identity ${what} answered HTTP ${response.status}; its original request was retained${hint}`",
       "class": "non-render/control",
       "rationale": "This HTTP response handling reports request readiness or refusal, not peer work progress."
     },
@@ -7673,7 +7680,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "f (!isAbsolute(root) || /[\\r\\n]/.test(root)) {\n    rt.err(c.red(`✗ ",
+      "anchor": "f (!isAbsolute(root) || /[\\r\\n]/.test(root)) {\n    recordTelemetryF",
       "class": "non-render/control",
       "rationale": "The regular expression rejects multi-line npm root output before mutation, not peer presence."
     },

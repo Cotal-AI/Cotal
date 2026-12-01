@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { c, cachedUpdateSummary, CorruptExtensionsManifestError, exitCode, globalConfigDirProblem, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
+import { c, cachedUpdateSummary, CorruptExtensionsManifestError, exitCode, globalConfigDirProblem, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, recordOperationContext, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
 import { cliPackageRoot, cliVersion, installedCliVersion } from "../seed/paths.js";
 import { isNpx } from "./self-exec.js";
 import { readUpdatePending } from "./update-pending.js";
@@ -80,6 +80,10 @@ export function readVersionState(exts?: ExtensionVersion[]) {
   return { ...inventory, current, reconciliation, unreadable: config?.message ?? inventory.unreadable, remedy: config?.remedy ?? inventory.remedy };
 }
 
+export const partialVersionInventory = {
+  outcome: "partial", code: "OPERATION_PARTIAL", diagnostic: "the installed extensions could not be listed",
+} as const;
+
 /** Print the same metadata for the version command and the standalone flags. */
 export function printVersion(exts?: ExtensionVersion[]): void {
   const { current, versions, unreadable, unreadableSelection, remedy, reconciliation: pending } = readVersionState(exts);
@@ -94,6 +98,7 @@ export function printVersion(exts?: ExtensionVersion[]): void {
     stderrLine("✗ ", unreadable, c.red);
     if (remedy && (pending.kind === "receipt" || (pending.kind === "unreadable" && pending.source === "receipt")))
       stderrLine("  ", `If the inventory is still unreadable after update recovery: ${remedy}`, c.dim);
-    process.exitCode = exitCode("partial", "OPERATION_PARTIAL");
+    recordOperationContext({ reportedFailure: partialVersionInventory });
+    process.exitCode = exitCode(partialVersionInventory.outcome, partialVersionInventory.code);
   }
 }

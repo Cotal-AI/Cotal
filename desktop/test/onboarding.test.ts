@@ -1666,6 +1666,22 @@ test("recovery with no selected login does not claim sign-out or show the signed
   } finally { a.dom.window.close(); }
 });
 
+test("incompatible shared sign-in offers no destructive or local-only retry", async () => {
+  const a = await app({
+    installed: true,
+    connected: true,
+    account: { idpUrl: COTAL_CLOUD_IDP, mode: "account", hostSupport: "supported", spaces: [] },
+    logoutError: () => ({ code: "SCHEMA_INVALID", message: "Update Cotal and try again.", detail: { file: "session", fix: "incompatible" } }),
+  });
+  try {
+    await a.click("view-settings");
+    await a.click("settings-signout");
+    await a.click("account-confirm");
+    assert.match(a.node("account-outcome").textContent ?? "", /kept the file.*update Cotal/i);
+    assert.equal(a.node("account-outcome-retry").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
 test("on Windows, unreadable local files never offer Fix and sign out and offer Sign out on this computer only", async () => {
   for (const [file, expectedSummary, expectedConfirm] of [
     ["account-spaces", "Cotal can't read Cotal's list of your spaces on this computer, so it couldn't sign out.", "This disconnects your spaces on this computer and stops any agents running in them. Those spaces stay listed at Cotal Cloud until you remove this computer there. It does not revoke your sign-in at Cotal Cloud."],

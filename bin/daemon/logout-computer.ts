@@ -1369,12 +1369,12 @@ async function executeStoppedLocalOnlyLogout(home: string, normalized: string, v
 }
 
 function stoppedLocalOnlyLockFailure(path: string, deleteDamagedSession?: boolean): DaemonLogoutOutcome {
-  const next = deleteDamagedSession ? "Cotal kept the sign-in file. Start the background service and try again." : "It kept your saved sign-in.";
+  const next = "Cotal kept the sign-in file. Start the background service and try again.";
   try {
     const folder = lstatSync(dirname(path), { throwIfNoEntry: false });
     if (folder && !folder.isDirectory()) return localOnlyFailure(`A file is in the way of the background service's settings folder. ${deleteDamagedSession ? next : "Cotal kept your saved sign-in."}`, []);
   } catch { /* Access was not confirmed. No local state was changed. */ }
-  return localOnlyFailure(`Cotal couldn't secure the stopped service's settings before sign-out. ${next}`, []);
+  return localOnlyFailure(`Cotal couldn't secure the stopped service's settings before sign-out. ${deleteDamagedSession ? next : "It kept your saved sign-in."}`, []);
 }
 
 export async function runStoppedDaemonLogout(opts: {

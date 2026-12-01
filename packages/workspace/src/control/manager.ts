@@ -916,14 +916,14 @@ export function startStackManagerRemedy(space: string, server: string): string {
  *  manager, rather than after the read's describe has waited out its whole deadline. Only the
  *  operator instrument holds the registry rows, so a caller passes a user's manager view or a pinned
  *  call straight to the read. Any other registry outcome, an unreadable registry included, leaves
- *  the read to decide. `purpose` completes "no manager is running for this space to …". Returns the
- *  live instance ids the registry listed, or undefined when it could not be read. */
+ *  the read to decide. `purpose` completes "no live manager is registered for this space to …".
+ *  Returns the live instance ids the registry listed, or undefined when it could not be read. */
 export async function refuseWithoutLiveManager(space: string, server: string, auth: ControlAuth, target: unknown, purpose: string): Promise<string[] | undefined> {
   try {
     return await liveManagerIds(space, server, auth);
   } catch (e) {
     if (!(e instanceof EpEnvelopeError) || !noLiveInstances(e)) return undefined;
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no manager is running for this space to ${purpose}`, { target, native: { code: e.code, detail: `${e.code}: ${e.message}` }, remedy: startStackManagerRemedy(space, server) });
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no live manager is registered for this space to ${purpose}. A manager may still be starting or unable to register`, { target, native: { code: e.code, detail: `${e.code}: ${e.message}` }, remedy: startStackManagerRemedy(space, server) });
   }
 }
 
