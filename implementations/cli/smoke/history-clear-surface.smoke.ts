@@ -137,10 +137,36 @@ async function checkConsoleTls(dir: string, server: string, space: string, ca: R
     const joined = await terminal.waitFor("on roster", 10_000);
     check("the console first send opens one TLS-required participant", joined
       && readDials().join() === "bare:required,bare:required,named:required,named:required", { dials: readDials(), output: clean(terminal.out).slice(-600) });
+    await checkConsoleDeleteTls(terminal, space, readDials);
     check("the TLS-required interactive console quits cleanly", await terminal.quit());
   } finally {
     await terminal.close();
   }
+}
+
+async function checkConsoleDeleteTls(terminal: ConsoleSession, space: string, readDials: () => string[]): Promise<void> {
+  const from = terminal.mark();
+  terminal.write("b");
+  if (!await terminal.waitFor(`▸ ${space} `, 10_000, from)) {
+    check("the console returns to the picker before deleting", false, clean(terminal.out).slice(-600));
+    return;
+  }
+  terminal.write("D");
+  if (!await terminal.waitFor(`Delete space ${space}`, 5_000, from)) {
+    check("the console asks for the space name before deleting", false, clean(terminal.out).slice(-600));
+    return;
+  }
+  terminal.write(space);
+  if (!await terminal.waitFor("Enter = delete", 5_000, from)) {
+    check("the exact space name arms deletion", false, clean(terminal.out).slice(-600));
+    return;
+  }
+  terminal.write("\r");
+  const gone = await terminal.waitFor("no spaces found on this server", 10_000, from);
+  // Returning, deleting and refreshing each use one more scoped connection.
+  const expected = [...Array(2).fill("bare:required"), ...Array(2).fill("named:required"), ...Array(3).fill("bare:required")];
+  check("the picker deletes the sandbox space and refreshes on TLS-required dials", gone
+    && readDials().join() === expected.join(), { dials: readDials(), output: clean(terminal.out).slice(-600) });
 }
 
 async function checkRecordedTls(): Promise<void> {
