@@ -336,7 +336,9 @@ function fmtUptime(ms: number): string {
 
 /** {@link onRerun} for a verb that names an agent: the agent, then the other words as given (#7322). */
 function onRemedyVerb(verb: string, v: { name?: unknown; space?: unknown; server?: unknown }, rest: readonly string[] = []): string {
-  return onRerun(verb, v, [String(v.name), ...rest]);
+  const name = String(v.name);
+  const named = name.startsWith("-") && /^(?:cotal )?(?:attach|stop)$/.test(verb) ? `--name=${name}` : name;
+  return onRerun(verb, v, [named, ...rest]);
 }
 
 const stopRetryWords = (v: { force?: unknown; json?: unknown; plain?: unknown }): string[] => [
