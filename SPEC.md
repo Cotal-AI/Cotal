@@ -9059,8 +9059,6 @@ the room the preceding groups leave, in full. Do not select a subset by record o
    held row this group replaces enters any later group of this issuance, even on omission.
    Two narrowed patterns, or two retirements while the subject was away, are resolved together.
 
-> **Pending review.** The recommended order checks a write's own rows after loss replacements and checks a newly admitted acting target with the other waiting targets.
-
 After step 2 and before step 3, check the rows the proposed write requires, except for new acting
 pins, which are checked in step 3. A write MUST NOT take room from held access or from replacements
 that fit without the write. Refuse it if its required rows do not fit. Then continue in this order:
