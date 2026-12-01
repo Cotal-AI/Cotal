@@ -1,15 +1,15 @@
 # Access rules for every entity
 
-Status: design draft, revision 23, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 24, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
 Code citations are at main 5cd2165efe, those added since revision 7 at 5b7297cb8b and those added in
-revisions 12 to 18 at cfecdb5af9 and those added in revisions 19 to 23 at ec42adcf98. The owner asked
+revisions 12 to 18 at cfecdb5af9 and those added in revisions 19 to 24 at ec42adcf98. The owner asked
 for a general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have
 entities and we have access, and somehow it needs to be general."
 
-Revision 23 answers the twenty-second review round. The earlier revisions are in the pull request's
+Revision 24 answers the twenty-third review round. The earlier revisions are in the pull request's
 history. What happens when a space turns scoped discovery on, in short: an agent's event posts move to a
 rail of their own that no channel pattern covers, retained reads under a channel pattern and of event
 channels go through the trusted history reader, and the size bound is on before any change that alters a
@@ -558,39 +558,44 @@ Seven rules hold for every row:
    a list (SpiceDB CVE-2022-21646, OpenFGA PR 3350). Every list path gets a test with "everyone except
    one".
 2. **Size.** A change with no compiled effect is never refused for size. The check before commit sizes
-   the credential the change would issue, the same one the authority then issues. An issuance brings
-   back what earlier ones left out for size or for the share of rule 7 in two groups. A row that also
-   waits under the rate of rule 7 is in neither group before the viewer's own scheduled renewal. The
-   rows that the subject's owner or the space owner supports come back together when all of them fit the
-   bound. The rows someone else causes come back together after that, when all of them also fit the
-   share. So a row someone else causes never holds the owner's own rows back, and leaving a group out is
-   always an answer that fits. A write never makes room for itself by leaving out a row the credential
-   holds for another reason: it is refused instead. Only a loss of access that nobody wrote can leave
-   such a row out, as below. A change that takes a row or a pin away without writing anything new
-   therefore never fails the check, and the room it frees goes to whatever then fits. A change that
-   takes access away by writing it differently, such as a forbid that turns a wildcard into a list, can
-   make the credential larger, and it is refused when the result would not fit. A compiled path keeps
-   the precommit refusal of §15.5, against the bound of 65,024 B that the owner chose ("Decided"), once
-   it is on for the space: when the rows a rule needs would not fit the credential, the write is
-   refused, nothing is stored, and the writer is told why. A compiled set is lowered as the smaller of
-   an allow list and a wildcard with deny rows, which §15.4 permits when every bound is kept. One bound
-   is about later members: a wildcard is kept only where a target that appears later would be allowed by
-   the rules as they stand, which takes a grant as well as the absence of a forbid. A name a rule
-   already covers, such as an absent channel's, is not a later target. It is in the compiled rows now. A
-   loss of access that nobody wrote, such as a retirement or a lapse, has no write to refuse and is
-   never left in force. Where its exact rows would not fit, the authority issues a credential that fits
-   and allows nothing the decision forbids, by leaving out the whole row being narrowed, the same group
-   every time and never a subset chosen by order. That principal then holds less than its rules allow.
-   The reduced credential is issued only once the loss itself is confirmed as §15.5 requires, with the
-   old credential revoked, its connections evicted and its consumers fenced. Until then nothing is
-   issued. After that the principal is recorded as confirmed with reduced access, which is a different
-   state from not confirmed, and what it lost is shown to its owner and the space owner, projected like
-   any other answer, until someone makes room. A hide is the exception: it is lowered by omission
-   wherever the allowed set can be listed, as "Hidden and absent at the broker" says, even when deny
-   rows would be smaller. Instance admission may narrow a broker route the ceiling already holds. It
-   cannot create a missing route or widen the ceiling. Denial, omission of a row and mediation are three
-   different things and the SPEC text keeps them apart. How many rows fit was measured on main for Cotal
-   issue
+   the credential the change would issue, the same one the authority then issues. An issuance fills the
+   credential in one fixed order. Each step is a group that comes in whole or not at all, in the room
+   the steps before it leave, and no step takes room from an earlier one. First come the rows the
+   credential holds that are still allowed, kept pins included, except a held row an activation newly
+   charges to others, together with the rows a write adds. Second, the acting list's other eligible
+   targets, as the principal-route item of "How a scoped principal reads" says. Third, at an alias's
+   activation, that alias's event-post and payload rows that the activation adds or newly charges to
+   others (rule 7), which must also fit the share. Fourth, the other rows earlier issuances left out for
+   size or for the share that the subject's owner or the space owner supports. Last, the other rows left
+   out before that someone else causes, which must also fit the share. A row that also waits under the
+   rate of rule 7 is in no group before the viewer's own scheduled renewal. So a row someone else causes
+   never holds the owner's own rows back, and leaving a group out is always an answer that fits. A write
+   never makes room for itself by leaving out a row the credential holds for another reason: it is
+   refused instead. Only a loss of access that nobody wrote can leave such a row out, as below. A change
+   that takes a row or a pin away without writing anything new therefore never fails the check, and the
+   room it frees goes to whatever then fits. A change that takes access away by writing it differently,
+   such as a forbid that turns a wildcard into a list, can make the credential larger, and it is refused
+   when the result would not fit. A compiled path keeps the precommit refusal of §15.5, against the
+   bound of 65,024 B that the owner chose ("Decided"), once it is on for the space: when the rows a rule
+   needs would not fit the credential, the write is refused, nothing is stored, and the writer is told
+   why. A compiled set is lowered as the smaller of an allow list and a wildcard with deny rows, which
+   §15.4 permits when every bound is kept. One bound is about later members: a wildcard is kept only
+   where a target that appears later would be allowed by the rules as they stand, which takes a grant as
+   well as the absence of a forbid. A name a rule already covers, such as an absent channel's, is not a
+   later target. It is in the compiled rows now. A loss of access that nobody wrote, such as a
+   retirement or a lapse, has no write to refuse and is never left in force. Where its exact rows would
+   not fit, the authority issues a credential that fits and allows nothing the decision forbids, by
+   leaving out the whole row being narrowed, the same group every time and never a subset chosen by
+   order. That principal then holds less than its rules allow. The reduced credential is issued only
+   once the loss itself is confirmed as §15.5 requires, with the old credential revoked, its connections
+   evicted and its consumers fenced. Until then nothing is issued. After that the principal is recorded
+   as confirmed with reduced access, which is a different state from not confirmed, and what it lost is
+   shown to its owner and the space owner, projected like any other answer, until someone makes room. A
+   hide is the exception: it is lowered by omission wherever the allowed set can be listed, as "Hidden
+   and absent at the broker" says, even when deny rows would be smaller. Instance admission may narrow a
+   broker route the ceiling already holds. It cannot create a missing route or widen the ceiling.
+   Denial, omission of a row and mediation are three different things and the SPEC text keeps them
+   apart. How many rows fit was measured on main for Cotal issue
    11670. A managed agent with no explicit grant already carries a signed credential of 14,781 B. The
    16,384 B of §13.9 is a reference figure that the callout path does not check: a credential of 16,385
    B was issued and its client connected. What refuses today is the sealed callout response at 263,168 B
@@ -677,23 +682,23 @@ Seven rules hold for every row:
    refused for someone else's share or size. One case adds a row without a write: a grant by name on an
    event channel follows the agent that holds the alias, as "Aliases" says. A launch is never refused
    for it. The change of holder counts under the rate as a change by the alias's owner. The bound and
-   the share both hold at the activation fence, the share counted with the successor's support. The rows
-   that one activation adds to a credential or newly charges to others there, such as an event-post row
-   and a payload row for the same alias, are one group. They stay or come in together when all of them
-   fit the bound and, for those someone else causes, the share. Otherwise all of them are left out, and
-   nothing else on the credential is left out to make room for them. A row already charged to others
-   before the activation is not newly charged by it and is left alone. A held row counts as raised when
-   its bytes stay the same and its only support becomes someone else's, as when the successor is visible
-   to the viewer only through a third member's admission. The launch goes ahead, a held row is withdrawn
-   under the fence before the successor activates, and the row comes back as rule 2 brings back what was
-   left out. The half that takes rows away is always applied. Above the rate the half that brings rows
-   back waits: the launch goes ahead and the viewers are recorded with reduced access. A row that waits
-   stays out of every credential issued because that alias changed holder, a replacement still pending
-   from a withdrawal included. It comes back at the viewer's own scheduled renewal and not before. A row
-   waits under the rate whether or not the share would also keep it out, so an unrelated reissue after
-   room opens in the share does not bring it back. A viewer whose row is out is not among those the next
-   withdrawal evicts, so cycling an alias cannot make another member's agents reconnect more often than
-   the rate and their own renewals allow.
+   the share both hold at the activation fence, the share counted with the successor's support. The
+   alias's event-post and payload rows that one activation adds to a credential or newly charges to
+   others there are one group, the third step of rule 2's order. They stay or come in together when all
+   of them fit the bound and, for those someone else causes, the share. Otherwise all of them are left
+   out, and nothing else on the credential is left out to make room for them. A row already charged to
+   others before the activation is not newly charged by it and is left alone. A held row counts as
+   raised when its bytes stay the same and its only support becomes someone else's, as when the
+   successor is visible to the viewer only through a third member's admission. The launch goes ahead, a
+   held row is withdrawn under the fence before the successor activates, and the row comes back as rule
+   2 brings back what was left out. The half that takes rows away is always applied. Above the rate the
+   half that brings rows back waits: the launch goes ahead and the viewers are recorded with reduced
+   access. A row that waits stays out of every credential issued because that alias changed holder, a
+   replacement still pending from a withdrawal included. It comes back at the viewer's own scheduled
+   renewal and not before. A row waits under the rate whether or not the share would also keep it out,
+   so an unrelated reissue after room opens in the share does not bring it back. A viewer whose row is
+   out is not among those the next withdrawal evicts, so cycling an alias cannot make another member's
+   agents reconnect more often than the rate and their own renewals allow.
 
    A loss of access that nobody wrote, such as a retirement, a lapse or the end of a lifecycle, is the
    authority's own change. It is charged to no member, and no used-up budget keeps a lapsed grant alive
@@ -1016,32 +1021,32 @@ callers removes that caller's `call` and `describe` rows, under §15.4 and §15.
   caller is recorded with reduced access as rule 2 says. What is left out is chosen by rule 2's group
   and not by order, by one rule at every issuance. The issuance keeps each pin the caller's previous
   issuance held whose target is still eligible. Every other eligible target, however and whenever it
-  became eligible, goes in together with all the others or not at all. Where nobody wrote the change and
-  even the kept pins do not fit, rule 2 leaves out the whole acting list. A policy write never does that
-  to make room for itself. It is checked with every kept pin in place and refused when they and its rows
-  do not fit, as the owner chose for a protective write ("Decided"). The previous issuance is the last
-  one a connection of that caller was accepted under, as base §15.4 tells recording apart from
-  acceptance. One that was recorded and never released or accepted does not count. It is the only state,
-  so the list one issuance gives depends on the pins accepted before it, on what is eligible now and on
-  the room left, and not on the order in which targets became eligible since. A target that lapsed and
-  returned between two issuances is still a kept pin. Nothing is revoked in that case, so nobody is
-  evicted. A policy write is different. A rule that admits a target, or a forbid that turns the wildcard
-  into a list, is checked before it commits like any compiled write and is refused when the rows it
-  needs do not fit (rule 2, §15.5). That check sizes the credential the write would issue by the rule
-  above, the same one the authority then issues, so taking a pinned target out of a list never fails it,
-  and the room it frees goes to the targets the rule then adds. A policy write that makes a target
-  eligible is checked with every eligible target that is not a kept pin, and it is refused when they do
-  not all fit, so a write can be refused while room for its own target is left, when targets left out
-  before are waiting for room. A write with no compiled effect, such as a grant on a target already
-  allowed, issues nothing and changes no pin. Any write that causes an issuance gets the list the rule
-  above gives, so a forbid that takes one pinned target away also brings in the targets left out before,
-  when all of them now fit. Measurement 4 tests the first issuance after such a forbid. Taking a pinned
-  target out of a list follows the usual fence. By estimate, not yet by measurement, one target costs
-  eleven rows, one per acting command on main (`packages/core/src/agent-endpoint-schema.ts:786-808`), of
-  about 268 B signed, so about 16 targets fit at 65,024 B and none at 16,384 B. A person with more
-  agents than that cannot store such a forbid at that bound, and the refusal says why. Agents launched
-  after a list is full are left out as above. A change to any of these rows reissues its caller, under
-  the size rule.
+  became eligible, goes in together with all the others or not at all, as the second step of rule 2's
+  order. Where nobody wrote the change and even the kept pins do not fit, rule 2 leaves out the whole
+  acting list. A policy write never does that to make room for itself. It is checked with every kept pin
+  in place and refused when they and its rows do not fit, as the owner chose for a protective write
+  ("Decided"). The previous issuance is the last one a connection of that caller was accepted under, as
+  base §15.4 tells recording apart from acceptance. One that was recorded and never released or accepted
+  does not count. It is the only state, so the list one issuance gives depends on the pins accepted
+  before it, on what is eligible now and on the room left, and not on the order in which targets became
+  eligible since. A target that lapsed and returned between two issuances is still a kept pin. Nothing
+  is revoked in that case, so nobody is evicted. A policy write is different. A rule that admits a
+  target, or a forbid that turns the wildcard into a list, is checked before it commits like any
+  compiled write and is refused when the rows it needs do not fit (rule 2, §15.5). That check sizes the
+  credential the write would issue by the rule above, the same one the authority then issues, so taking
+  a pinned target out of a list never fails it, and the room it frees goes to the targets the rule then
+  adds. A policy write that makes a target eligible is checked with every eligible target that is not a
+  kept pin, and it is refused when they do not all fit, so a write can be refused while room for its own
+  target is left, when targets left out before are waiting for room. A write with no compiled effect,
+  such as a grant on a target already allowed, issues nothing and changes no pin. Any write that causes
+  an issuance gets the list the rule above gives, so a forbid that takes one pinned target away also
+  brings in the targets left out before, when all of them now fit. Measurement 4 tests the first
+  issuance after such a forbid. Taking a pinned target out of a list follows the usual fence. By
+  estimate, not yet by measurement, one target costs eleven rows, one per acting command on main
+  (`packages/core/src/agent-endpoint-schema.ts:786-808`), of about 268 B signed, so about 16 targets fit
+  at 65,024 B and none at 16,384 B. A person with more agents than that cannot store such a forbid at
+  that bound, and the refusal says why. Agents launched after a list is full are left out as above. A
+  change to any of these rows reissues its caller, under the size rule.
 
 **Hidden and absent at the broker.** The broker answers too. A publish with no row is refused, and a
 publish that a row allows and nobody serves gets "no responders" (§13.21). So on a compiled rail a
@@ -1364,18 +1369,18 @@ join's backfill follow the listing rule above.
 rows follow the principal that holds the alias. So does a row of a viewer's own-owner list ("What a hide
 costs after that"). A new issuance carries such a row only while a principal the viewer may discover
 holds the alias, so a free alias and a hidden holder give the same credential. A credential issued
-earlier keeps the row through a vacancy, and a credential issued during one gets the row by the
-reissue that the successor's activation causes. When a hidden agent's alias passes to an agent the
-viewer may discover, the viewer's live rows come back, and they go when the change runs the other way.
-The retained reader spares the history rows this, not the live ones. The authority makes that change
-under the alias fence of §15.5, and rule 7 under "Enforcement" counts it against the alias's owner and
-says when a row that comes back must wait. Only the viewers whose rows change are reissued. For a name
-granted to a whole space, a change to a hidden holder still reissues once, under the fence, each member
-whose live rows change, and a member whose row is already out is not reissued again. Measurement 4 times
-that for a large space. The rows that one activation brings back or newly charges to others on a
-credential are one group under rule 7 under "Enforcement": where they do not all fit the bound and the
-share, all of them are left out, a held one withdrawn under the fence, and the viewer is recorded with
-reduced access as rule 2 says.
+earlier keeps the row through a vacancy, and a credential issued during one gets the row by the reissue
+that the successor's activation causes. When a hidden agent's alias passes to an agent the viewer may
+discover, the viewer's live rows come back, and they go when the change runs the other way. The retained
+reader spares the history rows this, not the live ones. The authority makes that change under the alias
+fence of §15.5, and rule 7 under "Enforcement" counts it against the alias's owner and says when a row
+that comes back must wait. Only the viewers whose rows change are reissued. For a name granted to a
+whole space, a change to a hidden holder still reissues once, under the fence, each member whose live
+rows change, and a member whose row is already out is not reissued again. Measurement 4 times that for a
+large space. The alias's event-post and payload rows that one activation brings back or newly charges to
+others on a credential are one group under rule 7 under "Enforcement": where they do not all fit the
+bound and the share, all of them are left out, a held one withdrawn under the fence, and the viewer is
+recorded with reduced access as rule 2 says.
 
 ## Change records
 
@@ -1494,26 +1499,27 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       commits and leaves that row out. A successor visible to a viewer only through a third member's
       admission, where the viewer's held row was supported by its own owner before, on a credential
       whose share for others is full, activates with the viewer's held row withdrawn first and a new row
-      not issued, and the launch goes ahead. With room in the share, or under the
-      bound, for one of that alias's two rows and not both, both are left out and no other row is
-      displaced. A row kept out by both a full share and the alias owner's spent rate
-      stays out through an unrelated reissue after room opens in the share and comes back at the
-      viewer's scheduled renewal, and a protective write that fits only without the kept pins is
-      refused. A viewer issued before an alias fell free keeps its row through the vacancy and reaches
-      an allowed successor with no reissue. A viewer that renewed during the vacancy holds no row for
-      that alias, and where the row fits and the rate allows, the successor's activation reissues it
-      with one, as for any new publisher. A row waiting under the rate stays out through an unrelated
-      reissue and through a scheduled renewal that races another change of holder. Two cases of a
-      retained read under one credential. Restored: allowed at issuance, denied by a later revision and
-      allowed again by a third, it is served at once. Never held: one the issuance did not allow waits
-      for the next accepted issuance. The reader's load is measured too: every principal reconnects and
-      backfills three channels at 200 and at 2,000 agents, and each read must finish inside the client's
-      read timeout. A member close to the rate of rule 7 writes the first hide in a compatible space.
-      Then a hide that removes a compiled read, with the principals reissued counted and not assumed.
-      The size of a credential with no rule is read before and after the switch, because it sets the
-      room every rule has, and a credential with no rule is already 14,781 B (issue 11670). Whether the
-      switch makes it larger or smaller is not settled by estimates. The run is repeated with message
-      mediation off, where a role holder still binds its queue.
+      not issued, and the launch goes ahead. With room in the share, or under the bound, for one of that
+      alias's two rows and not both, both are left out and no other row is displaced. A launch that adds
+      both acting pins and an exact event read for the new agent, with room for either group and not
+      both, issues the acting pins and leaves the event rows out. A row kept out by both a full share
+      and the alias owner's spent rate stays out through an unrelated reissue after room opens in the
+      share and comes back at the viewer's scheduled renewal, and a protective write that fits only
+      without the kept pins is refused. A viewer issued before an alias fell free keeps its row through
+      the vacancy and reaches an allowed successor with no reissue. A viewer that renewed during the
+      vacancy holds no row for that alias, and where the row fits and the rate allows, the successor's
+      activation reissues it with one, as for any new publisher. A row waiting under the rate stays out
+      through an unrelated reissue and through a scheduled renewal that races another change of holder.
+      Two cases of a retained read under one credential. Restored: allowed at issuance, denied by a
+      later revision and allowed again by a third, it is served at once. Never held: one the issuance
+      did not allow waits for the next accepted issuance. The reader's load is measured too: every
+      principal reconnects and backfills three channels at 200 and at 2,000 agents, and each read must
+      finish inside the client's read timeout. A member close to the rate of rule 7 writes the first
+      hide in a compatible space. Then a hide that removes a compiled read, with the principals reissued
+      counted and not assumed. The size of a credential with no rule is read before and after the
+      switch, because it sets the room every rule has, and a credential with no rule is already 14,781 B
+      (issue 11670). Whether the switch makes it larger or smaller is not settled by estimates. The run
+      is repeated with message mediation off, where a role holder still binds its queue.
    5. **Compatibility gates.** An issuer on an unrelated path that understands only base §15, in a
       space where a writer tries to store a `message` forbid. Pass: the write is refused and that
       issuer keeps renewing. Then a child launched before the release whose parent alias has since
@@ -1569,32 +1575,32 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       (`packages/workspace/src/owner-session/live-mesh.ts:700-725`), whose merged view and its reason
       for unread payloads are projected apart from its two reads; the web dashboard's aggregate history
       page (`implementations/web/src/web.ts:687-710`), whose final page is projected for the governed
-      person as well as both reads behind it; the rest of its routes, the readiness answer, which can
-      carry the operator's ID (`:282-287`, `:653-656`), the channel-delete result and refusal
-      (`:805-837`), which carries the purge count and whether the registry entry was removed, the feed's
-      opening snapshot and live taps (`:498-568`, `:625-652`), the roster, membership and channel lists
-      (`:657-686`) and send (`:841-844`), which resolves a DM recipient from the roster; its
-      single-channel history page (`:738-763`), whose answer, timeout and refusal are projected; its
-      live agent-frame watch (`:543-549`, `:765-782`), whose feed is decided at delivery for each
-      viewer, so a viewer that loses the live read stops getting frames while the watch stays up for
-      another; its per-agent events page (`:784-797`), which reads the chat and payload rails directly
-      and returns a payload status and a grant hint naming the agent's owner; the CLI's merged channel
-      and DM history on an elevated profile (`implementations/cli/src/commands/history.ts:448-484`); the
-      `transfer-writer` exchange view and profile, which writes one transcript object; the Manager's
-      transcript staging through the `transfer-reader` profile and `transcript-receive`, a trusted read
-      into that Manager's own staging area that returns a claim and is mapped apart from delivery to a
-      launched seat; the Manager's `slots`, `chat-session-open` and `chat-session-retire`, which main
-      already refuses in user and open mode; the history reader's read of the oldest retained record and
-      a writer's read of the last payload after a lost acknowledgement; and an event writer's own use of
-      the chat stream's state, which a scoped client loses at the switch and measurement 4 must cover
-      with a writer as well as a joiner. The rules above already say what each must do. One more case
-      runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a credential budget
-      or stops halfway. Pass: either nothing is stored, or it is stored, fenced and reported as not
-      confirmed, with one audit record and a safe recovery (§15.5, §15.6). The size of a credential was
-      measured under Cotal issue 11670 for a managed agent. Memory on the broker was measured there for
-      idle clients only. A person's session, which also carries the principal route's `owner` rows,
-      memory under subscriptions and traffic, and the acceptance of a rule write at the bound are not
-      measured yet.
+      person as well as both reads behind it; the rest of its routes, the shared error answer, which can
+      carry a raw error message (`:876-883`, `:904-907`), the readiness answer, which can carry the
+      operator's ID (`:282-287`, `:653-656`), the channel-delete result and refusal (`:805-837`), which
+      carries the purge count and whether the registry entry was removed, the feed's opening snapshot
+      and live taps (`:498-568`, `:625-652`), the roster, membership and channel lists (`:657-686`) and
+      send (`:841-844`), which resolves a DM recipient from the roster; its single-channel history page
+      (`:738-763`), whose answer, timeout and refusal are projected; its live agent-frame watch
+      (`:543-549`, `:765-782`), whose feed is decided at delivery for each viewer, so a viewer that
+      loses the live read stops getting frames while the watch stays up for another; its per-agent
+      events page (`:784-797`), which reads the chat and payload rails directly and returns a payload
+      status and a grant hint naming the agent's owner; the CLI's merged channel and DM history on an
+      elevated profile (`implementations/cli/src/commands/history.ts:448-484`); the `transfer-writer`
+      exchange view and profile, which writes one transcript object; the Manager's transcript staging
+      through the `transfer-reader` profile and `transcript-receive`, a trusted read into that Manager's
+      own staging area that returns a claim and is mapped apart from delivery to a launched seat; the
+      Manager's `slots`, `chat-session-open` and `chat-session-retire`, which main already refuses in
+      user and open mode; the history reader's read of the oldest retained record and a writer's read of
+      the last payload after a lost acknowledgement; and an event writer's own use of the chat stream's
+      state, which a scoped client loses at the switch and measurement 4 must cover with a writer as
+      well as a joiner. The rules above already say what each must do. One more case runs with 3, 4 and
+      7: a change with compiled and mediated effects that exceeds a credential budget or stops halfway.
+      Pass: either nothing is stored, or it is stored, fenced and reported as not confirmed, with one
+      audit record and a safe recovery (§15.5, §15.6). The size of a credential was measured under Cotal
+      issue 11670 for a managed agent. Memory on the broker was measured there for idle clients only. A
+      person's session, which also carries the principal route's `owner` rows, memory under
+      subscriptions and traffic, and the acceptance of a rule write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry questions
