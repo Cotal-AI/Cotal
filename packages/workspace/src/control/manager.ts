@@ -4,6 +4,7 @@ import {
   AGENT_ASLEEP_CODE,
   AGENT_ASLEEP_DETAIL,
   BASELINE_LIFECYCLE_ENDPOINT,
+  MANAGER_SET_LIMITS_COMMAND,
   DEV_OWNER,
   EP_UNANSWERED,
   EpEnvelopeError,
@@ -91,6 +92,7 @@ export const START_TIMEOUT_MS = 40_000;
  *  despawn/attach reach; the wire target is (owner, actor, lifecycleUid), never an alias). */
 const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: boolean }> = {
   managerStatus: { command: "status" },
+  setLimits: { command: MANAGER_SET_LIMITS_COMMAND },
   start: { command: "spawn" },
   resolveAgent: { command: "resolve-agent" },
   resolveCwd: { command: "resolve-cwd" },

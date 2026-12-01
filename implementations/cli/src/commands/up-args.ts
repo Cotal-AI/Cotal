@@ -66,7 +66,7 @@ export function resolveUpMaxAgents(raw: string | undefined, root: string, space:
   const { recorded, warning } = inspectManagerMaxAgents({ root, space });
   if (maxAgents === undefined && warning) console.error(`! ${warning}`);
   if (maxAgents !== undefined && (warning !== undefined || (recorded ?? DEFAULT_MANAGER_MAX_AGENTS) !== maxAgents) && managerRecordState(space, root).state === "alive")
-    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager keeps its startup slot limit. The requested limit was not applied.", { target: { root, space }, remedy: "pass `--max-agents` the next time this Manager starts" });
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager did not apply the requested startup slot limit", { target: { root, space }, remedy: "use `cotal manager set --max-agents <n>` on an authenticated space, or pass `--max-agents` the next time this Manager starts" });
   return maxAgents;
 }
 

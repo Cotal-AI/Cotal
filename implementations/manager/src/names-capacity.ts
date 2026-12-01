@@ -306,7 +306,7 @@ export class NamesCapacity {
       : o.launching
         ? `waiting frees a slot only if an unsettled launch fails (${o.launching} pending); otherwise despawn one`
         : "waiting frees no slot; despawn one";
-    return `at capacity (${this.occupancyText(o)}); ${remedy}. The operator can raise the limit with \`--max-agents\` at Manager startup`;
+    return `at capacity (${this.occupancyText(o)}); ${remedy}. On an authenticated space, the owner can raise the limit with \`cotal manager set --max-agents <n>\`.`;
   }
 
   /**
