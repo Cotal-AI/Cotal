@@ -670,6 +670,8 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 
 `cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
 
+After a start request, the CLI prints a status command to check readiness. If you passed `--daemon-home`, the status command keeps that home.
+
 On Windows, `cotal daemon stop --json` reports four scheduled-task failures under `error.cause.code`. The outer error remains `OPERATION_UNKNOWN` and the command exits 3.
 
 | Native code | What happened |
