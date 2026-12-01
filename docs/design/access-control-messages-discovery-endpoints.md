@@ -1,6 +1,6 @@
 # Access rules for every entity
 
-Status: design draft, revision 28, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 29, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
@@ -10,7 +10,7 @@ re-pinned in revision 27, the `AGENT_COMMANDS` range included, are at aa8c6ee6d2
 general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities
 and we have access, and somehow it needs to be general."
 
-Revision 28 answers the first read of the SPEC text drawn from revision 27. The earlier revisions are in
+Revision 29 answers the second read of the SPEC text drawn from revision 27. The earlier revisions are in
 the pull request's history. What happens when a space turns scoped discovery on, in short: an agent's
 event posts move to a rail of their own that no channel pattern covers, retained reads under a channel
 pattern and of event channels go through the trusted history reader, and the size bound is on before any
@@ -1238,22 +1238,32 @@ The SPEC text states the decision and a cost bound, not an index. The scale revi
 evaluation at 4 x 10^8 pairs for 20,000 agents and at about 10^4 when equal subjects are decided once.
 Sharing is allowed only under the equality condition in "Decision".
 
-Credential reissue caused by a policy change is the authority's own act. It runs under the
-authority's reissue budget, which is finite and is not counted against the connect rate limits that
-protect the exchange from clients (600 per owner per minute by default on main). The budget counts
-credentials reissued in a window, per space and within it per member, and each member's limit is set
-below the space's so no one member can spend it. Every reissue a write causes counts against the space
-and against the member the writer acts for, within the writer's reach as well as outside it, so
-toggling a rule on one's own agents is bounded too. A retirement or end of lifecycle that a member's
-own principal requested counts against that member. When either count is spent, a write that newly
-allows access is refused, nothing is stored, and the reason names the budget and when it refills. A
+Credential reissue caused by a policy change is the authority's own act. It runs under the authority's
+reissue budget, which is finite and is not counted against the connect rate limits that protect the
+exchange from clients (600 per owner per minute by default on main). The budget counts credentials
+reissued in a window, per member and per space. Every reissue a write causes counts against the member
+the writer acts for, within the writer's reach as well as outside it, so toggling a rule on one's own
+agents is bounded too. A write's reissues count at commit, one per affected principal. A retirement or
+end of lifecycle counts against a member when one of that member's principals, or the member as a
+person, issued the command that ends it. A process exit or crash is a loss nobody requested. The switch
+a member's first hide turns on is charged to the space. When a member's count is spent, that member's
+further writes that newly allow access are refused, nothing is stored, and the reason names the budget
+and the end of the window, with no count or identity. A write accepted before then is charged in full,
+and a charge beyond the count carries into the following windows until it is repaid. The space count
+only paces batches, so no member's write is refused because of what others spent. Each batch serves the
+reissues of the subject's owner's and the space owner's writes first. A principal has at most one queued
+reissue, computed against policy when it goes out and replaced by a later change or its own renewal. A
 write that only withdraws access, a loss nobody wrote and a change with no compiled effect always
-proceed, and their reissues wait for room in later batches without postponing revocation or eviction.
-A loss no member requested is charged to nobody, and an activation is charged under rule 7: each
-follows a write or a lifecycle that the budget or the exchange limit already bounded. The numbers are
-deployment settings, and a later SPEC revision gives defaults. The space owner's switch runs as
-resumable batches over as many windows as it needs. How a sweep reads the broker's connection list is
-part of measurement 4.
+proceed. Revocation and eviction never wait for a batch. A reissue that waits takes effect by the
+subject's next scheduled renewal or wake at the latest, which issues against current policy under the
+client exchange limit, and the write's answer says the change is committed and by when it takes effect.
+A loss no member requested is charged to nobody, and an activation is charged under rule 7: each follows
+a write or a lifecycle that the budget or the connect limits already bounded, and a space that accepts
+policy writes enforces those limits. The numbers are deployment settings, and a later SPEC revision
+gives defaults. The authority reports both limits and the window in the space owner's access state, so a
+test can drive one member's writes to the refusal and check that withdrawals still proceed and another
+member's write is still accepted. The space owner's switch runs as resumable batches over as many
+windows as it needs. How a sweep reads the broker's connection list is part of measurement 4.
 
 ## Consistency
 
