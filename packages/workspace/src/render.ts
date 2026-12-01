@@ -197,7 +197,7 @@ function preflightFailureParts(kind: PreflightFailure, t: MeshTarget, pruned: bo
   const unrecordedAddress = (t.source === "flag-server" || t.source === "flag-space-override") &&
     (t.recordedServer === undefined || brokerUrlKey(t.recordedServer) !== brokerUrlKey(t.server));
   const recordedAddress = t.recordedServer === undefined ? undefined : brokerAddressForDisplay(t.recordedServer) ?? "an invalid broker address";
-  const recordedRetry = recordedAddress === undefined ? undefined : `check that address, or drop --server and retry with ${codeSpan(`--space ${shellPath(t.space)}`)} to reach its recorded broker at ${recordedAddress}`;
+  const recordedRetry = recordedAddress === undefined ? undefined : `check that address, or drop --server and retry with ${codeSpan(`--space${t.space.startsWith("-") ? "=" : " "}${shellPath(t.space)}`)} to reach its recorded broker at ${recordedAddress}`;
   switch (kind) {
     case "non-nats-listener": {
       const controller = isControllerBroker(t);
