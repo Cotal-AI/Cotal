@@ -42,6 +42,9 @@ export interface Harness {
   readonly supports: { askPermissions: boolean; reasoningEvents: boolean };
   /** A model and route known to return reasoning on this run (cell 11). */
   readonly reasoningRoute: boolean;
+  /** The variant (reasoning effort) cell 11's seat launches with, on the real route, from
+   *  `COTAL_LIVE_VARIANT_<HARNESS>`. Some models return reasoning only at a higher effort. */
+  readonly reasoningVariant?: string;
   /** Why a reply arrives in one burst on this route, when it does natively (cell 4). */
   readonly burstsNatively?: string;
   /** Set up the provider for this harness in the sandbox HOME, and the env and options a seat needs. */
@@ -60,6 +63,7 @@ export interface Harness {
 
 export const route = (): Route => (process.env.COTAL_LIVE_PROVIDER === "real" ? "real" : "mock");
 const realModel = (h: string, fallback: string, n = "") => process.env[`COTAL_LIVE_MODEL_${h.toUpperCase()}${n}`] ?? fallback;
+const realVariant = (h: string): string | undefined => (route() === "real" ? process.env[`COTAL_LIVE_VARIANT_${h.toUpperCase()}`]?.trim() || undefined : undefined);
 const writeJson = (path: string, value: unknown) => {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, JSON.stringify(value, null, 2));
@@ -94,6 +98,7 @@ export function codex(provider: MockProvider | undefined): Harness {
     otherModel: mock ? undefined : process.env.COTAL_LIVE_MODEL_CODEX_2,
     supports: { askPermissions: true, reasoningEvents: true },
     reasoningRoute: mock || Boolean(process.env.COTAL_LIVE_REASONING),
+    reasoningVariant: realVariant("codex"),
     setup({ home }, p): HarnessSetup {
       mkdirSync(join(home, ".codex"), { recursive: true });
       if (!mock) {
@@ -174,6 +179,7 @@ function base(name: string, provider: MockProvider | undefined, mockModel: strin
     model: mock ? mockModel : realModel(name, realFallback),
     otherModel: mock ? mockModel.replace(/mock-model$/, "mock-model-2") : process.env[`COTAL_LIVE_MODEL_${name.toUpperCase()}_2`],
     reasoningRoute: mock || Boolean(process.env.COTAL_LIVE_REASONING),
+    reasoningVariant: realVariant(name),
     prompt: say,
     modelAtProvider: mockSaw(provider),
   };
