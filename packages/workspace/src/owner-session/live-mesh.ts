@@ -291,7 +291,7 @@ async function connect(options: LiveMeshOptions): Promise<Connected> {
     // is the person's too.
     events = user ? chatSubject(conn.space, user.owner, "*", `${EVENT_CHANNEL_PREFIX}${user.owner}.*`) : chatSubject(conn.space, "*", "*", `${EVENT_CHANNEL_PREFIX}*.*`);
     payloads = user ? eventPayloadSubject(conn.space, user.owner, "*") : `${spacePrefix(conn.space)}.evp.*.*`;
-    observer = openObserver({ space: conn.space, server: conn.server, name: OBSERVER_NAME, ...(user ? { auth: { user }, lifecycleUid: user.lifecycleUid } : { auth: { creds: conn.creds } }) });
+    observer = openObserver({ space: conn.space, server: conn.server, tls: conn.tls, name: OBSERVER_NAME, ...(user ? { auth: { user }, lifecycleUid: user.lifecycleUid } : { auth: { creds: conn.creds } }) });
     // A re-grant ends the connection at once, while the endpoint renews its sign-in only mid-way
     // through the token. So a connection error asks the exchange now. The old lifecycle may still be
     // retiring, which the exchange refuses, so it asks again for a while. A changed sign-in stops
@@ -319,7 +319,7 @@ async function connect(options: LiveMeshOptions): Promise<Connected> {
       if (user) void checkSignIn(user.source);
     });
     await observer.start();
-    caller = target.mode === "auth" && target.auth ? openAgentCaller({ space: conn.space, server: conn.server, auth: target.auth, name: OBSERVER_NAME }) : observer;
+    caller = target.mode === "auth" && target.auth ? openAgentCaller({ space: conn.space, server: conn.server, tls: conn.tls, auth: target.auth, name: OBSERVER_NAME }) : observer;
     if (caller !== observer) await caller.start();
   } catch (e) {
     throw plain(e);
