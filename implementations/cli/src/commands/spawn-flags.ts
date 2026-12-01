@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import { MANAGED_HANDOFF_FILE_ENV, oneLine, spawnNameError, type FlagSpec, type FlagValues } from "@cotal-ai/core";
+import { MANAGED_HANDOFF_FILE_ENV, oneLine, spawnNameError, type Connector, type FlagSpec, type FlagValues } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, explicitNoInputFlag, jsonFlag, plainFlag, credsFlag, launchFlags, serverFlag, spaceFlag } from "@cotal-ai/workspace";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
@@ -90,6 +90,11 @@ export function refuseDirectSpawnName(name: string, userMode: boolean, path: str
   const remedy = values["enrollment-file"] !== undefined ? "add --name with the actor named by the enrollment, before any -- separator, and retry"
     : `retry with ${codeSpan(spawnCommand({ ...values, name: override }, positionals, `${values.json ? "cotal" : displayCmd()} spawn`))}`;
   throw new CommandFailure("refused", "USAGE_INVALID", `the persona's frontmatter name cannot be used for launch: ${problem}`, { target, remedy, selfContained: true });
+}
+
+export function checkPromptSupport(connector: Connector, prompt: string | undefined, target: { space: string; path: string }): void {
+  if (prompt !== undefined && !connector.supportsPrompt)
+    throw new CommandFailure("refused", "USAGE_INVALID", `${connector.name} connector does not support an initial prompt (prompt)`, { target });
 }
 
 export function unsupportedVariantRemedy(flag: string | undefined, field: string | undefined, path: string): string {

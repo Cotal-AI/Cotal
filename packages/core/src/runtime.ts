@@ -43,6 +43,8 @@ export interface AttachSession {
 export interface AgentHandle {
   readonly name: string;
   readonly kind: RuntimeKind;
+  /** This launch has no terminal even when its runtime can stream other seats' terminals. */
+  readonly headless?: true;
   /** A local durable reference for a runtime that can later adopt this handle. */
   readonly reference?: RuntimeReference;
   /** OS pid of the spawned child, when the backend owns a real process (pty/host); absent for

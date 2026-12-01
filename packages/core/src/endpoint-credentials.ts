@@ -19,7 +19,7 @@ import { userInboxConnId } from "./subject-grammar.js";
 
 // Keep recognizing the managed exchange refusal from authorities already deployed. The suffix
 // is operator guidance and can change independently of the missing-parent diagnosis.
-const missingSpawnerRefusal = /^agent-bearer: exchange refused: (agent "[A-Za-z0-9_]+": spawner "[A-Za-z0-9_]+\.[A-Za-z0-9_]+"(?: \(an ancestor\))? is no longer granted)(?=[. ]|$)/;
+const missingSpawnerRefusal = /^agent-bearer: exchange refused: (agent "[A-Za-z0-9_]+": spawner "([A-Za-z0-9_]+\.[A-Za-z0-9_]+)"(?: \(an ancestor\))? is no longer granted)(?=[. ]|$)/;
 
 /** What the credentials component reads from its endpoint. State is read when it is used, never
  *  copied, a field it reassigns is written back through its setter, and every method is looked up on
@@ -111,6 +111,7 @@ export class EndpointCredentials {
       if (bearer !== held) this.cred.bearerAdoptedAtMs = Date.now();
       this.cred.currentBearer = bearer;
       this.cred.bearerRenewalFailures = 0;
+      this.cred.bearerRenewalRefusal = undefined;
       if (this.missingSpawner) {
         this.missingSpawner = false;
         this.parts.presence.setBearerCondition(undefined);
@@ -127,9 +128,11 @@ export class EndpointCredentials {
       const missing = missingSpawnerRefusal.exec(reason);
       if (missing) {
         this.missingSpawner = true;
+        this.cred.bearerRenewalRefusal = `Bearer renewal was refused because spawner ${JSON.stringify(missing[2])} is no longer granted. The space operator must restore that spawner's grant with its intended permissions, or start a new agent under a granted spawner.`;
         this.parts.presence.setBearerCondition(`${missing[1]}. Renewal requires that spawner's grant in space ${JSON.stringify(this.identity.space)}.`);
       } else if (this.missingSpawner) {
         this.missingSpawner = false;
+        this.cred.bearerRenewalRefusal = undefined;
         this.cred.bearerRenewalFailures = 0;
         this.parts.presence.setBearerCondition(undefined);
       }
@@ -254,7 +257,7 @@ export class EndpointCredentials {
     if (bearer !== undefined && bearerExpiryMs(bearer) > Date.now()) return bearer;
     throw new Error(
       this.identity.bearerSource
-        ? "this endpoint's user bearer has expired and renewal through the auth exchange is failing - not presenting the expired token to the broker; retrying with backoff"
+        ? this.cred.bearerRenewalRefusal ?? "this endpoint's user bearer has expired and renewal through the auth exchange is failing - not presenting the expired token to the broker; retrying with backoff"
         : "this endpoint's user bearer has expired and it holds no bearer source to renew it - re-authenticate and rebuild the endpoint (construct it with a bearer FUNCTION for standing renewal)",
     );
   }

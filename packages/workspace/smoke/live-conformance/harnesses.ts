@@ -32,6 +32,8 @@ type SetOption = (value: string | boolean) => Promise<{ ok: true; data: unknown 
 
 export interface Harness {
   readonly name: string;
+  readonly connector?: string;
+  readonly structured?: true;
   /** The binary the connector runs, on PATH. */
   readonly bin: string;
   readonly model: string;
@@ -42,6 +44,9 @@ export interface Harness {
   readonly supports: { askPermissions: boolean; reasoningEvents: boolean };
   /** A model and route known to return reasoning on this run (cell 11). */
   readonly reasoningRoute: boolean;
+  /** The variant (reasoning effort) cell 11's seat launches with, on the real route, from
+   *  `COTAL_LIVE_VARIANT_<HARNESS>`. Some models return reasoning only at a higher effort. */
+  readonly reasoningVariant?: string;
   /** Why a reply arrives in one burst on this route, when it does natively (cell 4). */
   readonly burstsNatively?: string;
   /** Set up the provider for this harness in the sandbox HOME, and the env and options a seat needs. */
@@ -60,6 +65,7 @@ export interface Harness {
 
 export const route = (): Route => (process.env.COTAL_LIVE_PROVIDER === "real" ? "real" : "mock");
 const realModel = (h: string, fallback: string, n = "") => process.env[`COTAL_LIVE_MODEL_${h.toUpperCase()}${n}`] ?? fallback;
+const realVariant = (h: string): string | undefined => (route() === "real" ? process.env[`COTAL_LIVE_VARIANT_${h.toUpperCase()}`]?.trim() || undefined : undefined);
 const writeJson = (path: string, value: unknown) => {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, JSON.stringify(value, null, 2));
@@ -94,6 +100,7 @@ export function codex(provider: MockProvider | undefined): Harness {
     otherModel: mock ? undefined : process.env.COTAL_LIVE_MODEL_CODEX_2,
     supports: { askPermissions: true, reasoningEvents: true },
     reasoningRoute: mock || Boolean(process.env.COTAL_LIVE_REASONING),
+    reasoningVariant: realVariant("codex"),
     setup({ home }, p): HarnessSetup {
       mkdirSync(join(home, ".codex"), { recursive: true });
       if (!mock) {
@@ -174,6 +181,7 @@ function base(name: string, provider: MockProvider | undefined, mockModel: strin
     model: mock ? mockModel : realModel(name, realFallback),
     otherModel: mock ? mockModel.replace(/mock-model$/, "mock-model-2") : process.env[`COTAL_LIVE_MODEL_${name.toUpperCase()}_2`],
     reasoningRoute: mock || Boolean(process.env.COTAL_LIVE_REASONING),
+    reasoningVariant: realVariant(name),
     prompt: say,
     modelAtProvider: mockSaw(provider),
   };
@@ -222,11 +230,13 @@ export function opencode(provider: MockProvider | undefined): Harness {
   };
 }
 
-/** pi (`pi --mode rpc` under the connector). On the mock, `~/.pi/agent/models.json` adds a provider. */
+/** pi runs the embedded connector. On the mock, the suite adds a provider and a skill to its profile. */
 export function pi(provider: MockProvider | undefined): Harness {
-  const b = base("pi", provider, "mock/mock-model", "anthropic/claude-sonnet-4-5");
+  const b = base("pi", provider, "mock/mock-model", "gpt-6.2-sol");
+  const agentDir = (home: string) => join(home, ".pi", "agent");
   return {
     ...b,
+    model: b.mock ? "mock/gpt-6.2-sol" : b.model,
     supports: { askPermissions: true, reasoningEvents: true },
     setup({ home }, p): HarnessSetup {
       if (!b.mock) {
@@ -235,9 +245,13 @@ export function pi(provider: MockProvider | undefined): Harness {
         const dir = process.env.PI_CODING_AGENT_DIR?.trim();
         return { env: dir ? { PI_CODING_AGENT_DIR: dir } : {} };
       }
-      writeJson(join(home, ".pi", "agent", "models.json"), {
-        providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: MOCK_MODELS.map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
+      const dir = agentDir(home);
+      writeJson(join(dir, "models.json"), {
+        providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: ["gpt-6.2-sol", ...MOCK_MODELS].map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
       });
+      const skill = join(dir, "skills", "live-pi-proof");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: live-pi-proof\ndescription: Check that the native skill is loaded.\n---\nReply with your instructions' token.\n");
       return { env: {} };
     },
     writeFilePrompt: (file) => say(`Create a file named ${file} in the current folder containing the word done, using your bash tool, then say finished.`, `TOOL:bash:{"command":"echo done > ${file}"}`),
@@ -339,5 +353,25 @@ export function jcode(provider: MockProvider | undefined): Harness {
   };
 }
 
+export function claudeStructured(provider: MockProvider | undefined): Harness {
+  const interactive = claude(provider);
+  return {
+    ...interactive, name: "claude-structured", connector: "claude", structured: true,
+    model: realModel("claude", "claude-opus-5-5"),
+    command: (listed) => runnable(listed, ["context", "usage", "cost"]),
+    writeFilePrompt: (file) => say(`Append one line containing done to ${file}, using Bash.`, `TOOL:Bash:{"command":"printf 'done\\n' >> ${file}","description":"append one sentinel line"}`),
+    setup(dirs, p) {
+      const setup = interactive.setup(dirs, p);
+      if (route() === "mock") writeJson(join(dirs.home, ".claude.json"), {
+        hasCompletedOnboarding: true,
+        bypassPermissionsModeAccepted: true,
+        projects: { [dirs.cwd]: { hasTrustDialogAccepted: true } },
+        mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
+      });
+      return { ...setup, env: { ...setup.env, ...(route() === "mock" ? { ENABLE_TOOL_SEARCH: "false" } : {}) }, launchOptions: { ...setup.launchOptions, "seat-mode": "structured" } };
+    },
+  };
+}
+
 /** Every harness the suite knows, by connector name. */
-export const HARNESSES: Record<string, (provider: MockProvider | undefined) => Harness> = { codex, opencode, pi, hermes, claude, jcode };
+export const HARNESSES: Record<string, (provider: MockProvider | undefined) => Harness> = { codex, opencode, pi, hermes, claude, jcode, "claude-structured": claudeStructured };

@@ -5,7 +5,9 @@
  *
  * Covered: each listed model, the one default model, each row's description and default reasoning
  * effort, the `fast` toggle with its default from Codex's default service tier, `ultra` kept as an
- * ordinary effort, and no `modes` key on a row that offers no fast tier.
+ * ordinary effort, no `modes` key on a row that offers no fast tier, and a model that lists no reasoning
+ * levels (no variants, no default variant, a variant on it refused by name while the rest of the
+ * catalog stays usable), while a row whose default effort is not one it lists still fails the read.
  *
  * Run: pnpm smoke:codex-model-catalog
  */
@@ -13,7 +15,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readModelCatalog, type ModelInfo } from "@cotal-ai/core";
+import { catalogChoiceRefusal, readModelCatalog, type ModelInfo } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { codexConnector } from "../src/index.js";
 
@@ -66,9 +68,42 @@ try {
     !("modes" in bare.find((m) => m.id === "gpt-5.5")!) && withModes.length === 10,
     ids(withModes),
   );
+
+  // A model with no reasoning levels, as Codex lists one, beside the models that have them.
+  delete process.env.FAKE_CODEX_NO_TIERS;
+  process.env.FAKE_CODEX_NO_LEVELS = "claude-3-7-sonnet-20250219";
+  const read = () => readModelCatalog(codexConnector, {});
+  const mixed = (await read()).models;
+  const plain = mixed.find((m) => m.id === "claude-3-7-sonnet-20250219");
+  check("a catalog with a model that lists no reasoning levels is readable (12 rows)", mixed.length === 12 && plain !== undefined, ids(mixed));
+  check("the model with no levels has no variants and names no default variant", plain !== undefined && !("variants" in plain) && !("defaultVariant" in plain), plain);
+  check("the models with levels keep their variants and default effort", mixed.filter((m) => m.variants?.length && m.defaultVariant).length === 11);
+  check("a launch with variant high on the default model is accepted", (await catalogChoiceRefusal(codexConnector, { variant: "high" }, read)) === undefined);
+  check(
+    "a launch with variant high on gpt-6.2-astra is accepted",
+    (await catalogChoiceRefusal(codexConnector, { model: "gpt-6.2-astra", variant: "high" }, read)) === undefined,
+  );
+  const refused = await catalogChoiceRefusal(codexConnector, { model: "claude-3-7-sonnet-20250219", variant: "high" }, read);
+  check(
+    "a launch with variant high on the model with no levels is refused for that model, not as an unreadable catalog",
+    refused === 'codex lists no variants for model "claude-3-7-sonnet-20250219", not "high" (variant)',
+    refused,
+  );
+
+  // A row that contradicts itself is still refused: a default effort the row does not list.
+  delete process.env.FAKE_CODEX_NO_LEVELS;
+  process.env.FAKE_CODEX_BAD_DEFAULT = "gpt-bad-default";
+  const unreadable = await catalogChoiceRefusal(codexConnector, { variant: "high" }, read);
+  check(
+    "a model whose default effort is not one it lists still makes the catalog unreadable",
+    unreadable?.startsWith("codex model catalog could not be read") === true && unreadable.includes('model "gpt-bad-default" names default variant "max"'),
+    unreadable,
+  );
 } finally {
   delete process.env.COTAL_CODEX_BIN;
   delete process.env.FAKE_CODEX_NO_TIERS;
+  delete process.env.FAKE_CODEX_NO_LEVELS;
+  delete process.env.FAKE_CODEX_BAD_DEFAULT;
   rmSync(dir, { recursive: true, force: true });
 }
 finish();

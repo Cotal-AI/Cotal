@@ -492,12 +492,11 @@ single generation is claimed, `up` puts each admitted seat's captured bytes back
 costs nothing for the same reason a gate failure does: no claim has been made and nothing has
 started.
 
-A restore never moves or replaces the destination's own control directory. A checkpoint excludes
-`.cotal/` by design, so a seat whose `cwd` holds one, which is the layout an operator gets by
-running `up` and `spawn` in a single directory, is refused before anything is staged: promoting a
-tree that cannot contain `.cotal/` over that `cwd` would carry this host's live trust material and
-maintenance state away with the superseded tree. The refusal names the control directory it found
-and the remedy, which is to give the seat a working tree that is not a workspace root.
+A restore never moves or replaces the destination's own control directory. Promotion replaces the
+entire seat working directory, so restore refuses a seat whose `cwd` holds a `.cotal/` directory
+directly or contains the workspace being resumed. The check runs before that seat is staged and
+before any working tree moves. The refusal names the control directory and asks you to give the
+seat a working tree that is not a workspace root and does not contain the workspace being resumed.
 
 Each seat is staged beside its own `cwd`, in `<cwd>.incoming`:
 

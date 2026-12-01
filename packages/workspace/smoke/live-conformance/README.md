@@ -20,9 +20,11 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 | `COTAL_LIVE_CODEX_BASE_URL` | On the real route, the OpenAI-compatible base URL Codex's seat uses (`openai_base_url`). Needed when your Codex reaches a proxy through `~/.codex/config.toml`, which a seat's own `CODEX_HOME` does not read. The key stays in your `auth.json`. |
 | `PI_CODING_AGENT_DIR` | On the real route, pi's agent folder, forwarded to pi's seat. Use it to give pi a clean folder (links to your `auth.json`, `models.json` and the extension that registers your provider) when your own folder holds extensions that fail to load, which makes pi exit. |
 | `COTAL_LIVE_REASONING=1` | On the real route, the models return reasoning, so cell 11 is graded. |
-| `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode`. |
+| `COTAL_LIVE_VARIANT_<HARNESS>` | On the real route, the variant (reasoning effort) cell 11's seat launches with, as `cotal spawn --variant` takes it. Some models return reasoning only at a higher effort, and a seat launched without one runs the model's default. The cell's detail names the variant. |
+| `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode` or the opt-in `claude-structured`. |
 | `COTAL_LIVE_CELLS=1,3,15` | Pick cells. |
 | `COTAL_LIVE_SKIP_BUILD=1` | Use the tree as built. |
+| `COTAL_LIVE_STATIC_AUTH=1` | Use a sandbox-local static-auth mesh and the restricted owner caller. Required for pi's native control cells. |
 | `COTAL_LIVE_KEEP=1` | Keep the sandbox (`$TMPDIR/cotal-live-*`) for its logs. |
 
 Each run is a sandbox: HOME, `XDG_CONFIG_HOME`, `COTAL_HOME` and `TMPDIR` all sit under one scratch
@@ -54,6 +56,15 @@ cannot show it, with the reason).
 13. `sent` reads back the turn and the command from a second connection (revision 8).
 14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
+16. pi's native catalog matches on two owner connections (revision 11).
+17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
+18. Stock pi refuses native MCP reads.
+19. pi lists the loaded skill fixture without a package or reload offer.
+20. pi pages the launched session's transcript and refuses an unrelated history handle.
+21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot.
+22. pi does not expose a native setting that can widen a locked `ask-before-tools` option.
+23. Stock pi refuses native task reads.
+24. pi refuses a native read pinned to another runtime and races two owner rename requests. One native journal entry changes and other sessions stay unchanged.
 
 ## The scripted provider
 

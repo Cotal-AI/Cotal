@@ -118,6 +118,11 @@ export class PiDriver {
     return this._state;
   }
 
+  /** A synchronous native write may run only between turns and owner command handovers. */
+  get nativeIdle(): boolean {
+    return this._state === "idle" && !this.running && !this.taking && !this.commandTaking && this.batches.length === 0;
+  }
+
   get reason(): string | undefined {
     return this.heldReason;
   }

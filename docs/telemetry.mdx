@@ -41,7 +41,7 @@ carries its unit's. `cotal telemetry off` is in the file every one of them reads
 
 The settings live in the OS user's own Cotal directory, `~/.cotal/telemetry.json`
 (`%LOCALAPPDATA%\Cotal\telemetry.json` on Windows), mode `0600`: the level, a random install id
-(uuid v4), the file's creation time, and the times of the one-time notice and the last install
+(a lowercase UUID v4), the file's creation time, and the times of the one-time notice and the last install
 event. `COTAL_HOME` does not move this file, so every workspace one person runs under their own
 account reports the same install id, across upgrades and git worktrees too. An invalid file is not
 replaced: a command that reads telemetry settings refuses with `SCHEMA_INVALID`. Environment
@@ -67,7 +67,8 @@ records the typed error code. If a Manager confirms that a precondition blocked 
 an accepted launch failed, the event reports that result with a fixed diagnostic. A failed result
 does not establish whether a child process started. If the Manager refuses before launch because
 its connector is missing, the event reports `DEPENDENCY_UNAVAILABLE` with fixed text. The connector
-and Manager names stay local. A foreground agent that exits nonzero without a signal reports `OPERATION_FAILED` with fixed text. A signal interruption has a separate fixed diagnostic and no error code. The child or signal exit status is preserved. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
+and Manager names stay local. When the local model policy refuses a foreground launch, regular telemetry records `USAGE_INVALID` with fixed text. The model, role, allowed values and persona path stay local.
+A foreground agent that exits nonzero without a signal reports `OPERATION_FAILED` with fixed text. A signal interruption has a separate fixed diagnostic and no error code. The child or signal exit status is preserved. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
 manager pin, `spawn` also keeps the message and stack local. Session IDs, candidate transcripts and
 host names in those diagnostics are not sent. When a JSON watch stream reports a typed setup failure, its command
 event records the code without collecting the stream message or stack. If `up` refuses to convert a
@@ -137,7 +138,8 @@ When npm completes an extension install without putting the package in the manag
 If `models` cannot read every catalog, the event reports `OPERATION_PARTIAL` and says a catalog could not be read. The application names, catalog details and stack stay local.
 If `who` cannot read the Manager census or `endpoint list --live` cannot read the live inventory, the `OPERATION_PARTIAL` event names the failed read with fixed text. The caller's space, warnings and stack stay local.
 For infrastructure `status` without `--components`, an `OPERATION_PARTIAL` event names an unreadable default launch persona, saved agent defaults or mesh registry. Other incomplete infrastructure reports use a fixed diagnostic. Warning details, names, paths and stacks stay local.
-If `status --components` has no selected mesh or refuses an unregistered space, the event reports `TARGET_NOT_FOUND` and distinguishes the two cases. An unstarted target reports `TARGET_UNAVAILABLE`. When a component is absent and the check exits 1, the event names the absent components using fixed labels. When the check finds a suspended broker process, the event records that fact. Infrastructure warnings do not replace the component verdict. Space names, paths, process details, restart advice and stacks stay local.
+If `status --components` has no selected mesh or refuses an unregistered space, the event reports `TARGET_NOT_FOUND` and distinguishes the two cases. An unstarted target reports `TARGET_UNAVAILABLE`. When components are absent, not serving or refuse a probe, the event names only the components that determined the exit code, using fixed labels. A more specific diagnostic, such as a suspended broker process, takes precedence. Infrastructure warnings do not replace the component verdict. Space names, paths, process details, restart advice and stacks stay local.
+For `whoami`, an `OPERATION_PARTIAL` event distinguishes a broker address where the space is not registered from a registration whose mode was never verified. Neither message includes the space, broker address or local path.
 For `doctor auth`, an `OPERATION_PARTIAL` event distinguishes missing local credential scope from an unreadable renewal record. Paths, record contents and stacks stay local.
 Use `minimal` to exclude all error text or `off` to send nothing.
 

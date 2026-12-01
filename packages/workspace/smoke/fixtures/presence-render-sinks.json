@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1214,
+    "total": 1224,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 24,
-    "non-render/control": 970
+    "non-render/control": 980
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -3921,7 +3921,7 @@
     {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "derived-output",
-      "anchor": "this.ep.setStatus(status, activity)",
+      "anchor": "this.ep.setStatus(status, activity === undefined ? undefined : this.withActivityNote(activity))",
       "class": "non-render/control",
       "rationale": "Connector lifecycle: hands the status to the embedded endpoint, which owns the wire protocol; no rendering."
     },
@@ -4564,6 +4564,20 @@
       "anchor": "`chat-session-open was not sent: ${reply.error}`",
       "class": "non-render/control",
       "rationale": "Static chat control path: reports a session-open request that was not sent, with the reply's error; no presence is rendered."
+    },
+    {
+      "path": "packages/workspace/src/chat/static-session.ts",
+      "kind": "derived-output",
+      "anchor": "`cotal status --space${mesh.space.startsWith(\"-\") ? \"=\" : \" \"}${shellPath(mesh.space)}`",
+      "class": "non-render/control",
+      "rationale": "Static chat control path: builds the cotal status command span a remedy names; the value is a command, not a presence status."
+    },
+    {
+      "path": "packages/workspace/src/chat/static-session.ts",
+      "kind": "derived-output",
+      "anchor": "`run ${status} to check whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it`",
+      "class": "non-render/control",
+      "rationale": "Static chat control path: remedy text that names the status command to run; it makes no claim about an agent's work progress."
     },
     {
       "path": "implementations/cli/src/chat/stdio.ts",
@@ -6374,7 +6388,7 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote))",
+      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote), \"retire\")",
       "class": "non-render/control",
       "rationale": "Revalidates recovered credentials, request binding, selection and approval against the retirement authority; no presence or progress text is produced."
     },
@@ -8457,6 +8471,62 @@
       "anchor": "`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "r.state = { status: \"unknown\" }",
+      "class": "non-render/control",
+      "rationale": "Native action state: a sign-in link past its expiry moves the action record to the action-state status unknown; this is the revision 11 action state, not presence."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.records.set(input.key, record)",
+      "class": "non-render/control",
+      "rationale": "Native action state: stores the action record under its caller key; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.slot = record",
+      "class": "non-render/control",
+      "rationale": "Native action state: marks the record as holding the runtime's single admission slot; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "d.act!(request, settle)",
+      "class": "non-render/control",
+      "rationale": "Native action state: hands the admitted action to the connector; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "record.state = { status: \"unknown\" }",
+      "class": "non-render/control",
+      "rationale": "Native action state: an action the harness has not answered in time becomes the action-state status unknown; this is the revision 11 action state, not presence."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.end(r, state)",
+      "class": "non-render/control",
+      "rationale": "Native action state: settles a checkpoint preview into its action state; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "`native-action ${r.action}: the connector answered ${String(s)}, which this action cannot answer`",
+      "class": "non-render/control",
+      "rationale": "Native action state: a connector-fault warning naming the action-state status the connector returned; written to the warning log, not a presence claim."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "String(s)",
+      "class": "non-render/control",
+      "rationale": "Native action state: formats the connector's action-state status for the connector-fault warning; not presence."
     },
     {
       "path": "implementations/cli/src/commands/join.ts",
