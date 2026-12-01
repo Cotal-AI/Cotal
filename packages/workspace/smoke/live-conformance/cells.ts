@@ -128,6 +128,7 @@ export interface RunCtx {
   fileExists(path: string): boolean;
   fileText?(path: string): string | undefined;
   connectOwner(): Promise<Mesh>;
+  delayNextMockReply?(ms: number): void;
   piJournals?(): ReadonlyMap<string, string>;
   /** Every Codex seat's `session_index.jsonl` under the workspace, by seat folder, read from disk. */
   codexSessionIndex?(): ReadonlyMap<string, string>;
@@ -481,7 +482,7 @@ async function settledItem(p: SeatProbe, id: string): Promise<SentItemOutput | u
 
 export async function claudeCompactProof(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "Claude native Compact";
-  if (!parent.providerSaw) return cell(21, name, "no-evidence", "the compact fixture requires the scripted provider");
+  if (!parent.providerSaw || !ctx.delayNextMockReply) return cell(21, name, "no-evidence", "the compact fixture requires the scripted provider");
   const p = await ctx.respawn({ name: "claude-native-compact-proof" });
   try { return await compactFixture(p, ctx); }
   finally { await p.mesh.despawn(p.seat).catch(() => {}); }
@@ -516,14 +517,19 @@ async function compactFixture(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     if (!turn.replied || !await until(() => idle(p), 10_000)) return cell(21, name, "fail", "fixture turn did not finish");
   }
   const seq = nativeSeq(p), at = p.frames().length;
+  const delay = 10_000;
+  ctx.delayNextMockReply?.(delay);
+  const calledAt = Date.now();
   const applied = await run();
+  const elapsed = Date.now() - calledAt;
+  const confirmed = applied?.state.kind === "started" && applied.output === "Conversation compacted.";
+  if (!confirmed || elapsed < delay) return cell(21, name, "fail", `delayed Compact did not confirm (${elapsed} ms, seat present ${!!p.mesh.presence(p.seat)})`);
   const refreshed = await until(() => nativeSeq(p) > seq, 5_000);
   const privateRun = runStarts(p, at).length === 0;
   const t = token("CLAUDE-AFTER-COMPACT");
   const successor = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
-  const confirmed = applied?.state.kind === "started" && applied.output === "Conversation compacted.";
-  return cell(21, name, confirmed && refreshed && privateRun && successor.replied ? "pass" : "fail",
-    `empty without effect ${noEffect}; manual compact confirmed ${confirmed}; native view changed ${Boolean(refreshed)}; no event run ${privateRun}; next turn replied ${successor.replied}`);
+  return cell(21, name, refreshed && privateRun && successor.replied ? "pass" : "fail",
+    `empty without effect ${noEffect}; delayed Compact confirmed in ${elapsed} ms; native view changed ${Boolean(refreshed)}; no event run ${privateRun}; next turn replied ${successor.replied}`);
 }
 
 async function taskViewAfter(p: SeatProbe, seq: number, live: boolean): Promise<{ seq: number; view: PiRead<"tasks"> } | undefined> {
