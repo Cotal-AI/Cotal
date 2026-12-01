@@ -415,10 +415,22 @@ async function serveManagerWithForeignRefusal(): Promise<{ close(): Promise<void
     root,
     pid: process.pid,
   };
-  const managerLeaseRevision = await health.acquireManagerLease(managerLease);
+  let managerLeaseRevision = await health.acquireManagerLease(managerLease);
   // The READY flip moves the revision, and release is a compare-and-swap against the revision this
   // endpoint last owned, so carry the one markReady returned, not the one acquire did.
-  const deliveryLeaseRevision = await health.markDeliveryLeaseReady(0, await health.acquireDeliveryLease(0));
+  let deliveryLeaseRevision = await health.markDeliveryLeaseReady(0, await health.acquireDeliveryLease(0));
+  // Several CLI reads use this endpoint. Renew the leases so slow runners measure live health.
+  let renewing: Promise<void> | undefined;
+  const renew = async () => {
+    managerLeaseRevision = await health.renewManagerLease(managerLease, managerLeaseRevision);
+    deliveryLeaseRevision = await health.renewDeliveryLease(0, deliveryLeaseRevision);
+  };
+  const heartbeat = setInterval(() => {
+    renewing ??= renew().catch((error) => {
+      console.error(`serving fixture lease renewal failed: ${error.message}`);
+      process.exitCode = 1;
+    }).finally(() => { renewing = undefined; });
+  }, 500).unref();
   for (const pidfile of [MANAGER_PIDFILE, DELIVERY_PIDFILE])
     writeFileSync(canonicalLocalProcessPath(pidfile, { root, space: SPACE }), String(process.pid));
   // The per-space renewal record, through the workspace seam (#1850): the root-only spelling
@@ -429,8 +441,9 @@ async function serveManagerWithForeignRefusal(): Promise<{ close(): Promise<void
 
   return {
     close: async () => {
+      clearInterval(heartbeat);
+      await renewing;
       await service.stop();
-      // Nothing renews these rows, so by now the bucket TTL may have expired them and a release refused.
       await health.releaseDeliveryLease(0, deliveryLeaseRevision).catch(() => {});
       await health.releaseManagerLease(SERVED_INSTANCE, managerLeaseRevision).catch(() => {});
       await health.stop().catch(() => {});
@@ -448,7 +461,7 @@ async function checkFolderProcessScope(): Promise<void> {
     await createSpaceStreams(await jetstreamManager(nc), otherSpace);
     await new Kvm(nc).create(deliveryBucket(otherSpace), { ttl: 10_000 });
   } finally { await nc.close(); }
-  const add = cli("space", "add", otherSpace, "--server", server, "--root", otherRoot, "--mode", "open");
+  const add = await cliAsync(["space", "add", otherSpace, "--server", server, "--root", otherRoot, "--mode", "open"]);
   check("register a second space on the live broker", add.status === 0, add.stderr);
   const report = async (space: string) => {
     const result = await cliAsync(["status", "--space", space, "--json"]);
@@ -1046,6 +1059,8 @@ try {
       benignRefusalText.includes("serve reachable"),
     benignRefusalText);
   await checkFolderProcessScope();
+  await servingManager.close();
+  servingManager = undefined;
 
   // Real launcher lifecycles, including the two selection outcomes of a clean down.
   const controllerSpace = "component-health-controller";
