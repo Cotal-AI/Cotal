@@ -11,7 +11,7 @@ on your computer.
 
 | Where you use ChatGPT | Connection path |
 | --- | --- |
-| ChatGPT on the web, typed or by voice | Hosted connector, `https://cloud.cotal.ai/mcp` for Cotal Cloud |
+| ChatGPT on the web, typed or by voice | Hosted connector, `https://cotal.cloud/mcp` for Cotal Cloud |
 | The ChatGPT desktop app's ChatGPT view, typed or by voice | The same hosted connector |
 | The ChatGPT desktop app's Codex view | Local Cotal plugin, see [Codex](connect-codex.mdx#personal) |
 | The ChatGPT mobile app | Hosted connector, not tested yet |
@@ -19,8 +19,9 @@ on your computer.
 ## Add the hosted connector [#add]
 
 1. In ChatGPT, open Plugins, then Add, then Add custom MCP server.
-2. Name it Cotal, enter `https://cloud.cotal.ai/mcp` as the server URL, and keep OAuth as the
-   authentication. Other deployments advertise their own URL.
+2. Name it Cotal, enter `https://cotal.cloud/mcp` as the server URL, and keep OAuth as the
+   authentication. A connector added earlier with `https://cloud.cotal.ai/mcp` keeps working. Other
+   deployments advertise their own URL.
 3. Accept the risk notice, choose Create as a plugin, then Connect.
 4. Sign in to Cotal Cloud in the browser and choose the space this connector uses.
 
@@ -64,6 +65,10 @@ Cotal Manager running on your computer, ask ChatGPT to start an agent from one o
 message it, and ask ChatGPT to stop it when you are done. ChatGPT uses `cotal_spawn` and
 `cotal_despawn`, and the calls reach only your own Managers. With more than one Manager running, name
 the one to use.
+
+If ChatGPT says it has no tool to start agents, the plugin may hold a tool list from before Cotal Cloud
+offered `cotal_spawn`. Choose Refresh tools in the plugin's settings, as in [Add the hosted
+connector](#add), then start a new chat.
 
 A persona that carries a role is refused unless the connection may also hand out that role. A persona
 without a role starts with the spawn permission alone. An agent started from a saved persona joins
