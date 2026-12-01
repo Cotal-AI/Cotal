@@ -221,6 +221,31 @@ channels:
     corrupt.stderr.includes("cotal ext seed --repair") && readFileSync(inventory, "utf8") === "invalid manifest\n", shown(corrupt));
 }
 
+if (process.platform !== "win32") {
+  const { home, xdg, run } = sandbox();
+  const dir = join(xdg, "cotal", "extensions"), stored = join(home, "retained-inventory");
+  const version = () => { const r = run(["version", "--json"]); return { status: r.status, doc: JSON.parse(r.stdout) }; };
+  mkdirSync(dirname(dir), { recursive: true });
+  symlinkSync(stored, dir);
+  const ino = lstatSync(dir).ino;
+  for (const kind of ["absent destination", "file destination"]) {
+    if (kind === "file destination") writeFileSync(stored, "fixture");
+    const v = version(), list = run(["ext", "list", "--json"]), refusal = JSON.parse(list.stdout);
+    check(`version is partial for a linked inventory with ${kind}`, v.status === 4 && v.doc.completeness === "partial" &&
+      v.doc.result.version === VERSION && v.doc.warnings.some((w: { code: string }) => w.code === "EXTENSIONS_UNREADABLE") &&
+      v.doc.error.remedy.includes(dir) && !v.doc.error.remedy.includes("ext seed --repair"));
+    check(`ext list names the blocked link with ${kind}`, list.status === 2 && refusal.error?.code === "CONFLICT" &&
+      refusal.error.remedy.includes(dir) && lstatSync(dir).ino === ino);
+  }
+  rmSync(stored);
+  mkdirSync(stored);
+  const empty = version();
+  check("a linked directory without a manifest still has an empty readable inventory", empty.status === 0 && empty.doc.result.extensions.length === 0);
+  writeFileSync(join(stored, "extensions.json"), JSON.stringify({ extensions: [{ pkg: "fixture-version", version: "1.0.0", commands: [] }] }));
+  const restored = version();
+  check("restoring the linked directory restores its extension rows", restored.status === 0 && restored.doc.result.extensions[0]?.package === "fixture-version" && lstatSync(dir).ino === ino);
+}
+
 {
   const { xdg, run } = sandbox();
   const dir = join(xdg, "cotal", "extensions");

@@ -172,11 +172,12 @@ export function extensionMutationLockState(): ExtensionMutationLockState {
   return found.state === "active" ? { state: "active", owner: found.owner.pid } : { state: found.state };
 }
 
-/** A regular file blocks the inventory before the manifest itself can be read. */
+/** The extensions folder cannot be traversed to read its inventory. */
 export class BlockedExtensionsDirectoryError extends CommandFailure {
-  constructor(dir: string) {
-    super("refused", "CONFLICT", "a file occupies the extensions folder", {
-      target: { path: dir }, remedy: `move ${oneLine(dir)} aside to an unused name, restore the original extensions folder if one existed, then retry`,
+  constructor(dir: string, kind: "file" | "link" = "file") {
+    super("refused", "CONFLICT", kind === "link" ? "the extensions folder link does not resolve to a directory" : "a file occupies the extensions folder", {
+      target: { path: dir }, remedy: kind === "link" ? `restore the directory that ${oneLine(dir)} links to, or correct the link, then retry`
+        : `move ${oneLine(dir)} aside to an unused name, restore the original extensions folder if one existed, then retry`,
     });
   }
 }
@@ -218,7 +219,9 @@ export function loadExtensionsManifest(): ExtensionsManifest {
     if (code === "ENOTDIR" && globalConfigDirProblem()) return { extensions: [] };
     if (code === "ENOTDIR" || code === "ENOENT") {
       const dir = dirname(p);
-      if (lstatSync(dir, { throwIfNoEntry: false })?.isFile()) throw new BlockedExtensionsDirectoryError(dir);
+      const folder = lstatSync(dir, { throwIfNoEntry: false });
+      if (folder?.isFile()) throw new BlockedExtensionsDirectoryError(dir);
+      if (folder?.isSymbolicLink() && !statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw new BlockedExtensionsDirectoryError(dir, "link");
       if (code === "ENOENT" && !lstatSync(p, { throwIfNoEntry: false })) return { extensions: [] };
     }
     throw new CorruptExtensionsManifestError(p, (e as Error).message);
