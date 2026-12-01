@@ -322,8 +322,9 @@ async function cachedUpdateArchives(stage: string, requests: readonly ExtensionI
   if (offline) for (const { pkg, spec } of releases) {
     try { archives.set(pkg, await verifiedCachedArchive(stage, pkg, spec.slice(pkg.length + 1))); }
     catch (error) {
-      if (forced) throw error;
-      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", oneLine((error as Error).message), {
+      const detail = `extension set npm install failed: ${oneLine((error as Error).message)}`;
+      if (forced) throw new Error(detail);
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", detail, {
         remedy: displayRemedy("When npm can reach the configured registry and offline mode is off, run `cotal update` again."),
       });
     }
