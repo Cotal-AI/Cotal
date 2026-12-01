@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
-import { call, idle, settledItem, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
+import { call, idle, runStarts, settledItem, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
 import { route } from "./harnesses.js";
 
 type NativeCell = readonly [n: number, name: string, run: (probe: SeatProbe, ctx: RunCtx) => Promise<CellResult>];
@@ -174,24 +174,25 @@ async function compactFixture(p: SeatProbe, ctx: RunCtx, name: string): Promise<
     const sent = await call<{ id: string }>(p, "command", { target: "command", name: "compact", ...(args && { args }) });
     return sent.ok ? settledItem(p, sent.data.id) : undefined;
   };
-  const start = Date.now();
+  const start = Date.now(), emptyFrames = p.frames().length;
   const wrong = await run("unexpected argument");
   const empty = await run();
   const argsDenied = wrong?.state.kind === "refused" && wrong.state.code === "failed-precondition" && !wrong.output;
   const noEffect = empty?.state.kind === "started" && empty.output === "OpenCode did not compact this conversation." &&
-    !empty.run && p.providerSaw?.(start).length === 0;
+    runStarts(p, emptyFrames).length === 0 && p.providerSaw?.(start).length === 0;
   if (!argsDenied || !noEffect) return result(21, name, "fail", `arguments refused ${argsDenied}; empty without effect ${noEffect}`);
   const seed = await compactTurn(p, ctx, "OPENCODE-BEFORE-COMPACT");
   if (!seed || !await until(() => idle(p), ctx.turnMs)) return result(21, name, "fail", "the fixture turn did not finish");
-  const at = Date.now();
+  const at = Date.now(), before = p.frames().length;
   ctx.delayNextMockReply?.(1800);
   const applied = await run();
   const elapsed = Date.now() - at;
-  const confirmed = applied?.state.kind === "started" && applied.output === "Conversation compacted." && !applied.run && elapsed >= 1800;
+  const confirmed = applied?.state.kind === "started" && applied.output === "Conversation compacted." && elapsed >= 1800;
   const sawSummary = p.providerSaw?.(at).some(text => text.includes("Do not include the <template> tags"));
+  const noRun = runStarts(p, before).length === 0;
   const successor = await compactTurn(p, ctx, "OPENCODE-AFTER-COMPACT");
-  return result(21, name, confirmed && sawSummary && successor ? "pass" : "fail",
-    `empty without effect ${noEffect}; delayed Compact confirmed ${confirmed} (${elapsed} ms); native summary request ${sawSummary}; no sent run ${!applied?.run}; next turn replied ${successor}`);
+  return result(21, name, confirmed && sawSummary && noRun && successor ? "pass" : "fail",
+    `empty without effect ${noEffect}; delayed Compact confirmed ${confirmed} (${elapsed} ms); native summary request ${sawSummary}; no event run ${noRun}; next turn replied ${successor}`);
 }
 
 async function compactTurn(p: SeatProbe, ctx: RunCtx, prefix: string): Promise<boolean> {
