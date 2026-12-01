@@ -996,8 +996,10 @@ try {
         const before = readFileSync(context.calls, "utf8");
         const recovery = call("install", home);
         const native = readFileSync(context.calls, "utf8").slice(before.length).trim().split("\n").map(line => JSON.parse(line) as { operation: string });
-        check("N7 lost receipt recovery refuses a source changed during native inspection", recovery.status === 2 && recovery.doc.error?.code === "CONFLICT", recovery);
-        check("N7 changed source gains no receipt or lifecycle action", !existsSync(receiptFile) && native.some(row => row.operation === "unit-read") && !native.some(row => ["start", "stop", "restart"].includes(row.operation)) && readFileSync(receipt.unitPath, "utf8") !== sourceBefore, native);
+        check("N7 lost receipt recovery refuses a source changed after planning verification", recovery.status === 2 && recovery.doc.error?.code === "CONFLICT"
+          && JSON.parse(readFileSync(configFile, "utf8")).recoveryUnitReads === 2, recovery);
+        check("N7 changed source gains no receipt or native mutation", !existsSync(receiptFile) && native.filter(row => row.operation === "unit-read").length === 2
+          && !native.some(row => ["start", "stop", "restart", "daemon-reload", "enable", "disable", "enable-linger"].includes(row.operation)) && readFileSync(receipt.unitPath, "utf8") !== sourceBefore, native);
         continue;
       }
       if (kind === "default" || kind === "managed") {
