@@ -1,0 +1,2 @@
+# The owner lists a harness's saved sessions under opaque handles and forks one; seat modes are checked before launch.
+smoke:manager-harness-sessions

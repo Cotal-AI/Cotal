@@ -480,6 +480,9 @@ check("an agent's manager view gets no input or interrupt row: the rows key on t
 check("an agent keeps the owner-mode despawn and attach its spawn capability gives", ["despawn", "attach"].every((cmd) => seatRows(view("managed-agent"), cmd).length === 1));
 check("no row is minted twice when the spawn or admin set holds it too",
   [person, view("interactive", ["spawn", "admin"])].every((perms) => new Set(perms.pub.allow).size === perms.pub.allow.length));
+check("only a person's own manager view with spawn carries harness-sessions on its instance",
+  readRows(person, "harness-sessions").length === 1 && readRows(view("interactive", []), "harness-sessions").length === 0
+    && readRows(view("managed-agent"), "harness-sessions").length === 0 && readRows(view(undefined, ["spawn", "admin"]), "harness-sessions").length === 0);
 throws("a static manager-caller mint carries no ledger kind", () => view("interactive", ["spawn"], null), "static mint");
 
 // ── a person reads the event channels of the agents under their own owner (SPEC 13.21) ──

@@ -113,6 +113,17 @@ See the [connector interface](../packages/core/src/connector.ts) for every optio
 Implement `waitsForOperator(launchOptions)` when a launch option opens an operator screen before the session can join.
 Return its screen name. The manager then reports readiness once the process runs, so the operator can attach and answer.
 
+Implement `seatModes()` when the connector runs its harness in more than one way, chosen by `launchOptions["seat-mode"]`.
+Return `{ id, label }` rows, the default first, with ids of `[a-z0-9-]`.
+The manager refuses a value the list does not hold before anything is provisioned, and any value but the first on a runtime other than the local `pty` child.
+`buildLaunch` receives the value unchanged, consumes it and must refuse one it does not take.
+
+Implement `sessions.list({ cwd, resolvedBinaries, envAllow })` when the connector sets `supportsResume` and its harness keeps saved sessions a launch can fork.
+Return only the sessions saved for that directory, newest first, as `{ id, title, updatedAt?, state }`, or `{ supported: false, reason }`.
+Start no model and change no saved state.
+The manager hands callers an opaque handle for each `id` and calls `list` again before it forks one, so a changed `updatedAt` refuses the launch.
+See [saved sessions before launch](control-discovery.mdx#harness-sessions).
+
 ## Keep launch files private [#private-launch-files]
 
 Put persona text and MCP configuration in private files when the child should not receive their contents through command arguments.
