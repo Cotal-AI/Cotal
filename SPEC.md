@@ -7751,7 +7751,8 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
 
 **Saved sessions before launch.** A launcher lists the saved sessions a harness keeps for a directory,
 and forks one into a new agent, through the Manager that launches it. Both are part of the Manager
-contract, revision 59 (§13.6).
+contract, revision 59 (§13.6). A connector lists sessions only when it implements `Connector.sessions`.
+For any other connector the read answers `supported: false`.
 
 The Manager command `harness-sessions` is an untargeted ephemeral read with capability
 `manager.sessions.read`. It MUST be minted only into a `manager-caller` view issued from an
@@ -7781,17 +7782,34 @@ the seat as the local `pty` child it lists only the default. `items` are the ses
 keeps for exactly that directory in the store a seat started there would read, newest first. A
 `title` is text with control characters removed, at most 120 code points. `updatedAt` is an RFC 3339
 UTC time with milliseconds, absent when the harness gives none. No reply carries a harness session
-id, a path or a transcript. `supported: false` says why the connector offers none. A connector that
-did not answer is `unavailable`, never an empty list. A longer list carries `nextCursor`; a request
-that passes it with the same caller, `agent` and `cwd` receives the next page, once, within 120 s,
-and any other use is `not-found`. The read starts no model and changes no saved state.
+id, a path or a transcript. A Manager MUST replace a title that contains the session id, the
+canonical `cwd`, the connector's store identity or the host's home directory. `supported: false` says
+why the connector offers none, in the Manager's own words. A connector that did not answer is
+`unavailable`, never an empty list. A connector's rejection text and its own `supported: false`
+reason MUST NOT reach a reply; the Manager keeps them in its host log. A refused `cwd` names only the
+value the caller sent. A longer list carries `nextCursor`; a request that passes it with the same
+caller, `agent` and `cwd` receives the next page, once, within 120 s, and any other use is
+`not-found`, including a `cwd` that does not resolve. The Manager checks the cursor, its caller and
+its `agent` before it resolves `cwd`, and a refused use leaves the cursor its page. A Manager MUST NOT
+drop a live handle or cursor before its 120 s end: a listing that would hold more than the Manager
+keeps is refused `resource-exhausted`, `not-executed`, and issues nothing. The read starts no model
+and changes no saved state.
+
+A connector's listing names the native store it read, a string that stays the same for the same
+store and differs for any other, and each session's revision in that store, which changes on any
+write to the record. Neither leaves the Manager's host. A listing without a store identity is
+`internal`.
 
 `handle` is `ncs1_` followed by 24 to 96 base64url characters, opaque to the caller. A `spawn` whose
 `resume` starts with `ncs1_` names a handle. Before anything is provisioned, the Manager MUST resolve
 it to the session it was issued for only when that same Manager process issued it within 120 s, to
 the same caller triple, for the connector and canonical `cwd` the spawn resolves, and either no
 spawn request took it or this same request took it. The Manager MUST then list the connector's
-sessions again and refuse when that session is gone or its `updatedAt` changed. Every refusal is
+sessions again and refuse when the listing names another store or none, or that session is gone, or
+its revision or `updatedAt` changed. The Manager claims the handle for the request before that
+listing and, after it, MUST check again that the handle is still held, still claimed by this request
+and not expired, so two requests at once never both resolve it and a listing that ends after the
+120 s refuses. A listing that failed releases a claim the same request made. Every refusal is
 `failed-precondition`, `not-executed`, and MUST NOT fall back to reading the value as a session id.
 The resolved id forks as any `resume` does: the source session is not written. A Manager that
 restarts holds no handle. A `resume` that does not start with `ncs1_` is unchanged.
@@ -7799,7 +7817,8 @@ restarts holds no handle. A `resume` that does not start with `ncs1_` is unchang
 A `spawn` that names `launchOptions["seat-mode"]` MUST be refused before anything is provisioned
 when the connector lists no seat modes or does not list that value, and when the value is not the
 default and the runtime does not run the seat as the local `pty` child. A preserved-Manager resume
-checks the same. A spawn that names no seat mode keeps the connector's default. The connector
+checks the same at preflight and again just before each seat launches, against the connector and
+runtime as they are then. A spawn that names no seat mode keeps the connector's default. The connector
 consumes the value and never passes it to the harness as an argument.
 
 **Reader rules.**
@@ -9047,6 +9066,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
 | 2026-11-30 | **`options` and `set-option` on the `agent` endpoint (§6, §13.21, §13.22), additive.** The `agent` cluster advances to revision 10 with the owner-only `options` (`agent.options.read`) and `set-option` (`agent.options.write`): the harness's session settings, read fresh from the connector, and one write at a time in turn with `set-model`. A write the harness has not answered shows as `unsettled` until its own late answer. Presence `agentEndpoint` gains optional `options` and `setOption` flags, and a new `options: { seq }` field moves on every change a read would show. The earlier commands and their digests are unchanged. |
