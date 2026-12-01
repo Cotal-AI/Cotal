@@ -531,8 +531,9 @@ while a space is selected. Both the listing and the optional clear command keep 
 automatically. When the selection differs from the folder's space, `use` names both, even if
 the folder's space is prepared and has not started. With an explicit selection, the hint names
 `--space <name>` and `cotal use --clear`. In `use --json`, `folder` identifies the local folder's
-space without changing the selection. `cotal space` and `cotal status` mark the folder as the target
-only when no explicit selection overrides it.
+space without changing the selection. If a folder only holds legacy broker records for multiple
+space accounts, `use` saves the selection and reports `folder: null` in JSON. `cotal space` and
+`cotal status` mark the folder as the target only when no explicit selection overrides it.
 If `use <space>` cannot list the prepared spaces folder, it keeps the saved selection. A permission denial exits 2 with `PERMISSION_DENIED`. A file where the directory belongs exits 1 with `SCHEMA_INVALID`.
 A selection that names a space no longer registered is reported with a
 `SELECTION_NOT_REGISTERED` warning by `use` and `space`, and stays until `use` changes it.
