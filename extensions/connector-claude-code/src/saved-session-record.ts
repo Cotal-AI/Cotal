@@ -32,10 +32,19 @@ export async function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): Pro
   if (!isAbsolute(config)) return undefined;
   try {
     const root = await realpath(config);
+    const configInfo = await lstat(root, { bigint: true });
+    if (!configInfo.isDirectory()) return undefined;
     const projects = join(root, "projects");
-    const info = await lstat(projects, { bigint: true });
-    if (!info.isDirectory()) return undefined;
-    return { identity: digest([projects, String(info.dev), String(info.ino), String(info.birthtimeNs)]), project: join(projects, projectKey) };
+    const info = await lstat(projects, { bigint: true }).catch((error: unknown) => {
+      if (missing(error)) return undefined;
+      throw error;
+    });
+    if (info && !info.isDirectory()) return undefined;
+    const dirIdentity = (stat: BigIntStats): string => [stat.dev, stat.ino, stat.birthtimeNs].join(":");
+    return {
+      identity: digest([root, dirIdentity(configInfo), info ? dirIdentity(info) : "absent"]),
+      project: join(projects, projectKey),
+    };
   } catch (error) {
     if (missing(error)) return undefined;
     throw error;
