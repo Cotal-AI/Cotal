@@ -844,8 +844,8 @@ See [`SPEC.md` lines 6343–6366](../../SPEC.md#L6343-L6366),
 | Concern | What the narrower fence must do |
 | --- | --- |
 | Name collision | The host reserves the exact `(owner, actor)` alias. The Manager also uses the bare actor as its local name across owners, so it must reserve that name across owners too. An owner-only fence would miss that collision. Refuse a pinned collision and skip the held name in automatic numbering. A different name need not wait. See [`SPEC.md` lines 6130–6137](../../SPEC.md#L6130-L6137), [`names-capacity.ts` lines 143–161](../../implementations/manager/src/names-capacity.ts#L143-L161) and [`preservation.ts` lines 623–643 and 657–665](../../implementations/manager/src/preservation.ts#L623-L665). |
-| Owner budget | Charge a held, potentially live or pending launch to its original owner. The stock per-owner cap counts managed agents and unplaced reservations, not recovery holds. Count a hold once and transfer its charge when it binds. Blocking that owner entirely covers this concern but is broader than needed. An owner at the cap cannot launch under a different name. The model spend budget is separate, belongs to the owner, and has no field in stock enrollment (see the ownership discussion above). See [`names-capacity.ts` lines 317–355](../../implementations/manager/src/names-capacity.ts#L317-L355) and [`seat-start.ts` lines 642–670](../../implementations/manager/src/seat-start.ts#L642-L670). |
-| Manager ceiling | The Manager's shared cap is 50. Its count includes managed, reserved and cooling slots, but not recovery holds. Charge every potentially occupied slot once, including an ownerless one, until it binds or its release is proved. A different owner can launch if there is room. At a full Manager, any new launch can be refused for capacity, not because another owner's recovery is pending. Apply the same accounting to all allocation paths sharing the cap. See [`resume.ts` line 14](../../implementations/manager/src/resume.ts#L14), [`names-capacity.ts` lines 273–290](../../implementations/manager/src/names-capacity.ts#L273-L290), [`seat-start.ts` lines 240–249](../../implementations/manager/src/seat-start.ts#L240-L249) and [`preserved-resume.ts` lines 570–574 and 949–952](../../implementations/manager/src/preserved-resume.ts#L570-L574). |
+| Owner budget | Charge a held, potentially live or pending launch to its original owner. The stock per-owner cap counts managed agents and unplaced reservations, not recovery holds. Count a hold once and transfer its charge when it binds. Blocking that owner entirely covers this concern but is broader than needed. An owner at the cap cannot launch under a different name. This is a slot count, not a model spend budget. See [`names-capacity.ts` lines 317–355](../../implementations/manager/src/names-capacity.ts#L317-L355) and [`seat-start.ts` lines 642–670](../../implementations/manager/src/seat-start.ts#L642-L670). |
+| Manager ceiling | The host's agent limit is shared across owners. The stock count includes managed, reserved and cooling slots, but not recovery holds. Charge every potentially occupied slot once, including an ownerless one, until it binds or its release is proved. A different owner can launch if there is room. At the limit, any new launch can be refused for capacity, not because another owner's recovery is pending. Apply the same accounting to every allocation path sharing the limit. See [`names-capacity.ts` lines 273–290](../../implementations/manager/src/names-capacity.ts#L273-L290), [`seat-start.ts` lines 240–249](../../implementations/manager/src/seat-start.ts#L240-L249) and the [resume checks](../../implementations/manager/src/preserved-resume.ts#L570-L574). |
 | Unreadable owner | A missing descriptor is not a missing owner: every recovery row has a required target, even with no descriptor. An invalid target currently rejects the page. Recover the charge and alias from the independently pinned admission and execution records, not from caller input. If ownership still cannot be proved but the actor, intent and possible slot count can, quarantine that record: no claim, rebind, redispatch or alias reuse. Reserve the bare actor and intent and count its possible slot globally. If there is no trustworthy owner charge, a capped owner may use only headroom that would still exist if the unknown slots belonged to them. Never assign them to a guessed owner or treat them as free. Without a trusted conflict key or an upper bound on the missing capacity, no safe general opening is possible. Keep the affected admission closed until the host supplies those facts or isolates the affected namespace with a proved capacity bound. See [`SPEC.md` admission](../../SPEC.md#L6046-L6066) and [descriptor rules](../../SPEC.md#L6272-L6280), [`delegated-recovery.ts` target parser](../../packages/core/src/delegated-recovery.ts#L189-L195) and [record and page parsers](../../packages/core/src/delegated-recovery.ts#L297-L349). |
 | Intent replay | Keep the intent ID index across owners and check the authenticated admission and the full execution pin. A different owner cannot consume an old intent by presenting it with a new owner or name. A retry of the original request reads the pinned outcome or joins its flight. It never issues a second create. Do not weaken the assignment, registration, epoch, target or revision checks to open admission. An owner-only fence is not a substitute for the existing consuming CAS. See [`SPEC.md` execution](../../SPEC.md#L6068-L6094) and [retry rules](../../SPEC.md#L6111-L6119). |
 
@@ -856,35 +856,113 @@ cap and the shared cap allow it. Another owner need not wait for the recovery of
 No deadline is needed to let a nonconflicting launch through. Neither design can promise a launch
 against an alias already in use, a full shared Manager, or an inventory too damaged to bound either.
 
-1. At the consuming CAS, pin or transactionally index the intent, owner charge, actor and exact
-   target outside the optional recovery descriptor. Keep those reservations durable through pending
-   dispatch, recovery, retirement and compensation. Bind the reservation set, including any
-   quarantine and conservative capacity charge, to the verified inventory revision. Do not omit a
-   malformed row or accept an ownerless record as an ordinary recovery target.
-2. Keep the initial fence until a complete fenced inventory proves the reservation set, not until
-   each execution rebinds. Replace the all-or-nothing `finish` result with a versioned result for
-   the installed reservations, including held and quarantined members. Replace the Manager's
-   single readiness bit with separate admission and recovery state so retries continue after
-   admission opens. Later scans read revision-pinned snapshots without closing admission again
-   while the host can prove the live reservations are complete. Check pinned aliases, owner charges
-   and remaining shared capacity when admitting a launch, and hold the matching reservation through
-   host consumption. Serialize the check with
-   reservation and use the fresh revision at the host; a lost reply or stale revision cannot spend
-   another slot. A rebind transfers its existing charge without reserving twice. An unrelated local
-   allocation must not race past the shared cap: protect recovered slots before admitting it, or
-   admit it only from independently proved free headroom. Nonlaunch work does not wait for this
-   barrier. Older hosts and Managers keep the current fence. See
-   [`delegated-recovery.ts` lines 218–257](../../implementations/manager/src/delegated-recovery.ts#L218-L257)
-   and [`boot.ts` lines 564–594](../../implementations/manager/src/boot.ts#L564-L594).
-3. In the [live restart smoke](../../implementations/manager/smoke/_delegated-restart.ts#L270-L342),
-   change the second-owner refusal to successful consumption of a distinct intent and actor while
-   the first owner stays held. Add a same-owner nonconflicting launch below cap, a same-owner cap
-   refusal, a cross-owner same-actor refusal, shared last-slot contention and a replay refusal.
-   Change the [host fixture's scan and finish cells](../../implementations/manager/smoke/_delegated-restart-host.ts#L82-L140)
-   and the [Core parser cases](../../packages/core/smoke/delegated-recovery.smoke.ts#L110-L145) to
-   cover scoped admission, an identifiable quarantined row and a missing or unbounded reservation
-   set. Keep the stale epoch, duplicate member and incomplete inventory refusals. Keep the checks
-   for pause, unchanged lifecycle IDs, independent retry, and no replacement after an actual exit.
+**Reservation proof.** At the consuming CAS, the host pins the intent and exact target independently
+of the optional descriptor. At a single fenced inventory revision, every consumed launch whose
+reservation has not been authoritatively released contributes exactly one tuple:
+
+```text
+[intentId, recoveryRevision, actor, lifecycleUid, ownerCharge, 1]
+ownerCharge = ["owner", owner] | ["quarantined", ownerOrNull]
+```
+
+`actor` is the Manager's bare name. `lifecycleUid` and `owner` are the pinned target values.
+Only a quarantined tuple may have a null lifecycle UID or owner. A quarantined tuple still needs a
+trusted intent ID, actor and revision, and must represent at most one potentially occupied slot.
+The host derives these facts from its durable admission and execution records. Missing proof about
+any of them makes the reservation inventory incomplete. A null recovery descriptor changes none
+of these requirements. Consumed, prepared, create-unknown, eligible, bound and retiring records
+retain the reservation until exact terminal release or compensation is proved. A duplicate bare
+actor on distinct intents quarantines both records, blocks that actor and charges both slots. A
+duplicate intent is invalid. No quarantined record can be claimed, rebound or dispatched again.
+
+The proposed versioned scan binding carries `reservationCount` and `reservationsDigest` alongside
+the existing membership proof, coordinates and `sourceRevision`. The digest is lowercase SHA-256
+hex of the UTF-8 bytes of the canonical JSON array of tuples sorted by intent ID in ascending
+ASCII byte order. The existing `membersDigest` cannot substitute for it: it covers only intent ID,
+recovery revision and descriptor digest. The host computes the reservation count and digest from
+the full durable journal, not from the rows it manages to decode for a page. An unreadable row must
+be represented as a trusted quarantine or make the proof incomplete. A quarantine uses a distinct
+member shape, not an ordinary recovery target with an invalid owner. It participates in both proofs
+with the pinned intent ID and revision and a null descriptor digest. The Manager verifies every
+page under the same binding, exactly one tuple per unreleased member and none for released ones,
+the pins for readable targets, the counts and both digests. A missing tuple, even if a page's own
+count is internally consistent, cannot open admission.
+
+**Admission predicate.** The Manager installs the verified holds and charges before requesting
+versioned `finish`. The request names the scan and source revision and supplies the verified
+reservation count and digest. The host returns those same values and `admission: "open"` only if
+current authority and the full reservation set under that revision still match. A stale answer
+does not open delegated admission. A new allocation is allowed only if all applicable checks pass:
+
+1. The Manager has installed a current reservation proof,
+   and the bare actor is not occupied or reserved. A pinned name refuses on conflict. Automatic
+   naming skips the conflict.
+2. With the new allocation included, the Manager's managed, pending, cooling and unmatched held
+   slots do not exceed the host's agent limit. With that allocation included, the owner charge
+   does not exceed the configured owner cap, if any. Count managed, pending and held slots for that
+   owner, plus every quarantined slot with an unknown owner. Do not count cooling against the owner.
+   The Manager checks and reserves together for launch and resume, including batches. It must not
+   charge the same pinned lifecycle in both the hold and the local allocation. Rebind transfers
+   the existing charge to the managed row without taking another slot.
+3. Delegated launches also require a matching open `finish`. The host checks the current reservation
+   revision, exact `(owner, actor)` alias and intent pin at the consuming CAS. A stale revision or
+   conflict refuses before effects. A matching retry can read its prior outcome but cannot allocate
+   or create again. The Manager ties the pending slot to the intent before that call and keeps it
+   while the outcome is uncertain. The matching journal tuple and pending slot then count as one,
+   not two. Only the Manager enforces its configured owner cap and the host's agent limit. The host
+   does not infer a free slot.
+
+**Reclosing and retry.** Recovery and admission have separate state. Retrying a held member does
+not by itself close admission. A durable change to any tuple or to set membership advances the
+reservation proof's source revision, including a new consumption, release or change to a tuple's
+recovery revision. A scan at the same revision must reproduce the installed count and digest.
+A new revision needs a complete verified replacement, and delegated admission also needs a matching
+`finish`. The host refuses consumption against a superseded revision. The Manager
+closes admission to new allocations as soon as it learns the proof is no longer current, or if a
+later scan cannot reproduce the digest, omits a reservation, or cannot complete and verify the
+replacement. Loss of the watch or current authority also closes admission until a new proof is
+installed. Keep existing holds on failure. Do not close nonlaunch work or block retirement. Older
+hosts and Managers keep the current fence. This proposal amends
+[§13.18 Inventory and fencing](../../SPEC.md#L6343-L6366) and
+[Manager recovery](../../SPEC.md#L6368-L6378): unrelated local launches need not wait for rebind,
+but can refuse for a shared name, insufficient slots or unavailable reservation proof.
+
+### Before the first complete scan
+
+**Startup admission rule.** When delegated recovery is enabled, the Manager admits no launch or
+resume until it has installed the first complete, verified reservation inventory. This amends the
+Manager recovery paragraph of §13.18. Gate every allocation entry point, including automatic
+launches and batch and single-agent resumes, before any bare name or capacity slot is reserved.
+Apply the normal collision and slot checks against that inventory as soon as it is installed.
+Delegated launch consumption also needs a matching `finish`. An unavailable host, timeout,
+incomplete scan or invalid proof leaves the gate closed. The initial startup wait expiring does
+not open the gate. The host dependency can delay launch readiness, not unrelated nonlaunch work.
+Stock recovery installs holds only after a verified scan but does not gate ordinary allocations
+this way. See the [launch gate](../../implementations/manager/src/manager.ts#L1801-L1804),
+[hold installation](../../implementations/manager/src/preservation.ts#L611-L634), and
+[startup wait](../../implementations/manager/src/boot.ts#L582-L597).
+
+Keeping ordinary allocations open instead would let an unknown held name or slot be taken and can
+leave either limit exceeded on rebind. A registration-bound alternative would require a new field
+covering both an upper bound on old slots and the old bare actors. A slot count alone cannot protect
+names, and conservative bounds would withhold some valid launches. Neither alternative is used.
+
+### Proposed admission checks
+
+In the [live restart smoke](../../implementations/manager/smoke/_delegated-restart.ts#L270-L342),
+change the second-owner refusal to successful consumption of a distinct intent and actor while the
+first owner stays held. Add a same-owner launch below cap, a same-owner cap refusal, a cross-owner
+bare actor conflict, last-slot contention, a rebind with unchanged charges, and intent replay.
+Hold the first scan past the startup wait. An ordinary launch and a resume that would take a held
+name or the last slot must refuse without reserving either. Show that unrelated nonlaunch work
+continues and a nonconflicting allocation succeeds after the verified inventory is installed.
+In the [host fixture](../../implementations/manager/smoke/_delegated-restart-host.ts#L82-L140)
+and [Core parser cases](../../packages/core/smoke/delegated-recovery.smoke.ts#L110-L145), keep the
+same legacy member digest for a row with a null descriptor but change its actor or owner charge.
+The reservation digest must then fail. Test omission, wrong `finish` digest, a later mismatch that
+recloses admission before any new allocation, and reopening only on a fresh proof. Test duplicate
+actors on distinct intents as quarantined, but reject duplicate intents or incomplete inventory.
+Keep the stale-epoch, unchanged lifecycle, pause, independent retry and no-replacement checks.
 
 ### What lost contact would mean
 
@@ -903,14 +981,36 @@ provider binding, pause or isolation evidence, the reason and the last observati
 owner whether containment is confirmed. Do not mark the record terminal or replace its identity
 proof. A later scan can clear the disposition only on exact rebind or verified terminal release.
 
+On lost contact with a running child, the hosted side cuts unverified authority, requests a pause
+of the exact sandbox from its authenticated create binding, and tells the owner. It does not wait
+for the owner to answer or elect to leave an unverified child running. A known sandbox handle can
+target a provider pause but does not prove execution continuity. If a safe pause cannot be targeted
+or confirmed, keep the authority cut, keep the name and slot held, retry within the provider's
+capabilities, and report that containment is unconfirmed. Do not report the process as paused or
+ended on a timeout.
+
+Before a held paused sandbox's provider deadline, use the hosted sleep design's *Renewing a pause*
+path and tell the owner, who can retire the agent. Keep the same sandbox and lifecycle, the
+credential cut, and the turn and presence gates closed throughout renewal. If the provider needs
+an internal thaw and re-pause, use it only under those gates. There is no turn or peer-visible wake.
+Persist the new deadline only on provider confirmation. Unlike renewal of a verified sleeping
+agent, failed renewal must not fall through to a normal wake. Retry safely and alert the owner
+while there is time to protect the files. Do not deliberately choose expiration or file deletion:
+hosted support must be able to renew or protect the files without restoring authority. A provider
+deadline or a failed renewal is not by itself proof of a terminal lifecycle.
+
 - **Credential.** A recovery hold already refuses the held caller at Manager control. That is
-  not broker revocation. A recoverable hold can keep the original grant subject to its existing
-  deadlines and revocations, provided the host can prove containment where required. If access must
-  end, stopping compute is neither the credential revocation nor the verified eviction. Stock
-  retirement removes the managed grant and footprint, freezes issuance, revokes the credential
-  family and verifies eviction. It is not a suspend-and-restore path. A reversible hold that denies
-  broker access while preserving same-execution recovery would need a separate authority design.
-  See [`seat-stop.ts` lines 609–619](../../implementations/manager/src/seat-stop.ts#L609-L619),
+  not broker revocation. Without proved containment the child's credential must not remain live.
+  Deny new access and verify eviction of existing access without retiring the lifecycle. Keep the
+  credential cut during pause renewal. Once verification proves the original execution and current
+  authority, issue a fresh credential, not a reinstatement of the cut credential. Issuance must not
+  replay enrollment or handoff, wake a paused child, or deliver a turn. This needs a separate
+  reversible authority contract with the hosted side and a change to the stock custody rules. The
+  current rebind path does not remint credentials. Stock retirement removes the managed grant
+  and footprint, freezes issuance, revokes the credential family and verifies eviction. It is not
+  a suspend-and-restore path. Neither a provider pause nor a successful renewal proves revocation.
+  See [§13.18 Custody and identity](../../SPEC.md#L6282-L6299),
+  [`seat-stop.ts` lines 609–619](../../implementations/manager/src/seat-stop.ts#L609-L619),
   [`service-managed-retirement.ts` lines 35–83](../../implementations/auth/src/service-managed-retirement.ts#L35-L83)
   and [`retirement-barrier.ts` lines 658–679](../../implementations/auth/src/retirement-barrier.ts#L658-L679).
 - **Name.** The same child can keep its name and its files. To release the name, stock requires
@@ -929,15 +1029,25 @@ proof. A later scan can clear the disposition only on exact rebind or verified t
 
 Test a confirmed paused hold with files retained, no wake or terminal outcome, a later exact rebind,
 and explicit retirement with a separate supported file export. Also test failure to confirm pause,
-releasing no alias or slot while the execution might still exist, and denying access when the
-original authority actually expires or is revoked.
+denying access throughout renewal, a failed renewal that produces no wake, issuance of a fresh
+credential only after verified recovery, and releasing no alias or slot while the execution might
+still exist.
 
 ### Unknown create and provider lookup
 
-Rider A is accepted for an authenticated provider not-found answer on an exact handle issued and
-recorded by the hosted side, once no create can still materialize. This is not a not-found answer
-for a guessed handle, an empty listing, or a terminal auth result. The host still completes the
-normal release and terminal steps. See [`SPEC.md` lines 6215–6235](../../SPEC.md#L6215-L6235).
+**Rider A (proposed SPEC amendment).** The design author's call is that an authenticated provider
+not-found for a sandbox the host created counts as gone. That would amend the sentence in
+[§13.17 Readiness](../../SPEC.md#L6215-L6220) that a provider answer of no resource is not an
+observed exit or close, and the corresponding
+[`spawnDelegated` comment](../../packages/core/src/runtime.ts#L174-L191). It is not current stock
+behavior or an owner ruling. The proposed exception recognizes close evidence only for the exact
+handle bound by the authenticated original create response and durably recorded against that
+lifecycle key, after no create for that key can still materialize. It does not cover a guessed
+handle, a key-only lookup, an empty listing or an unauthenticated answer. The host still follows
+normal release and auth terminal confirmation. If the amendment is declined, keep the current
+positive exit or fenced close requirement. Test acceptance on the exact recorded handle with the
+create fenced, and refusal on a wrong handle or an unfenced delayed create. See
+[§13.17 Fenced close](../../SPEC.md#L6222-L6235).
 
 For rider B, the hosted side reports from reading its implementation and the provider types that
 delegated create already writes the `cotal-<32 hex>` lifecycle key in session metadata. The provider
