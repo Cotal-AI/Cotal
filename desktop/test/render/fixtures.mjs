@@ -1792,6 +1792,76 @@ export const scenarios = [
       }
     },
   })),
+  // A space removed on this computer leaves the main list. The quiet line opens it with Add.
+  { name: "removed-spaces-other", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, catalogSpaces: [
+    { space: "acme-team", label: "Acme team", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_acme", kind: "team", role: "owner" },
+    { space: "personal-space", label: "Personal space", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_personal", kind: "personal", role: "owner" },
+  ], account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "connected" },
+    { space: "personal-space", desired: true, observed: "removed on this computer" },
+  ] } }, expect: async page => {
+    const main = page.locator('[data-testid="connected-space-row"]');
+    assert.deepEqual(await main.locator("strong").allTextContents(), ["Acme team"]);
+    assert.equal(await main.locator("button").textContent(), "Remove");
+    assert.equal(await page.locator("#spaces-heading").textContent(), "Spaces using this computer (1)");
+    const other = page.locator("#other-spaces");
+    assert.equal(await other.isVisible(), true);
+    assert.equal((await other.locator("summary").textContent())?.trim(), "Other spaces in your account (1)");
+    assert.equal(await page.locator('[data-testid="other-space-row"]').isVisible(), false);
+    await other.locator("summary").click();
+    const removed = page.locator('[data-testid="other-space-row"]');
+    assert.equal(await removed.locator("strong").textContent(), "Personal space");
+    assert.equal(await removed.locator("button").textContent(), "Add");
+    assert.deepEqual(await main.locator("strong").allTextContents(), ["Acme team"]);
+  } },
+  // A failed removal is still on this computer. The row stays in the main list with its fix, and the pill names it.
+  { name: "removed-refusal-main", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "local removal could not stop the space; inspect daemon status" },
+  ] } }, expect: async page => {
+    const row = page.locator('[data-testid="connected-space-row"]');
+    assert.equal(await row.count(), 1);
+    assert.equal(await row.locator("strong").textContent(), "Acme team");
+    assert.equal(await row.locator("button").textContent(), "Check again");
+    assert.match(await row.locator(".space-state").textContent(), /Couldn't remove this space from this computer/);
+    assert.equal(await page.locator("#other-spaces").isVisible(), false);
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+    assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
+    await page.locator("#connection-status").click();
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset.space), "acme-team");
+  } },
+  // The same removed row, held by another sign-in, stays in the main list with Move to this account.
+  { name: "removed-custody-main", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "The local space connection is held by https://old.example/api/auth.", custodyRecovery: { holder: "https://old.example/api/auth", candidate: "b".repeat(64) } },
+  ] } }, expect: async page => {
+    const row = page.locator('[data-testid="connected-space-row"]');
+    assert.equal(await row.count(), 1);
+    assert.equal(await row.locator("strong").textContent(), "Acme team");
+    assert.equal(await row.locator("button").textContent(), "Move to this account");
+    assert.match(await row.locator(".space-state").textContent(), /another sign-in on this computer/);
+    assert.equal(await page.locator("#other-spaces").isVisible(), false);
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+  } },
+  // Once the refusal is gone, the same row leaves the main list and opens from Other spaces.
+  { name: "removed-refusal-clears", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "local removal could not stop the space; inspect daemon status" },
+  ] } }, expect: async page => {
+    assert.equal(await page.locator('[data-testid="connected-space-row"]').count(), 1);
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Can't connect");
+    await page.evaluate(() => {
+      const row = window.__renderState.account.spaces.find(item => item.space === "acme-team");
+      delete row.lastRefusal;
+      window.__pushStatus();
+    });
+    await page.locator("#other-spaces").waitFor({ timeout: 6000 });
+    assert.equal(await page.locator('[data-testid="connected-space-row"]').count(), 0);
+    assert.equal((await page.locator("#other-spaces summary").textContent())?.trim(), "Other spaces in your account (1)");
+    await page.locator("#other-spaces summary").click();
+    const removed = page.locator('[data-testid="other-space-row"]');
+    assert.equal(await removed.locator("strong").textContent(), "Acme team");
+    assert.equal(await removed.locator("button").textContent(), "Add");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    assert.equal(await page.locator("#connection-title").textContent(), "No space is using this computer");
+  } },
   ...[["offline", "Offline", "No internet connection"], ["unreachable", "Can't connect", "Can't reach your space"]].map(([observed, word, title]) => ({
     name: `account-network-${observed}`,
     state: { installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed }] } },
