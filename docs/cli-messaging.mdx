@@ -75,7 +75,8 @@ To send from a UTF-8 file without changing the pipeline encoding, pass its path 
 
 For a channel post, repeat `--mention <agent>` to add explicit wake hints without changing the
 destination. Each one resolves like a direct target and is sent as that agent's name, which is what
-a receiving session compares. An instance id is refused when its name also resolves to another
+a receiving session compares. Invalid mention names are refused before reading the body or connecting.
+An instance id is refused when its name also resolves to another
 participant, and a shared name refuses with the full identities to send to with `--to` instead.
 If a direct recipient or explicit mention does not appear in a stale or unpopulated live roster,
 `send` refuses with `TARGET_UNAVAILABLE` and sends nothing. Check the roster using the suggested
@@ -226,6 +227,8 @@ session still opens and warns on stderr, naming that participant, because a dire
 refuses as ambiguous while both are present.
 
 The mesh is resolved once, and its recorded auth mode picks the admission. No other mode is tried.
+If you interrupt `chat` during the broker check, it opens no session and keeps the signal exit code,
+even if the check fails. For example, `SIGTERM` gives exit 143.
 
 | Mode | Admission | Lifetime |
 |---|---|---|

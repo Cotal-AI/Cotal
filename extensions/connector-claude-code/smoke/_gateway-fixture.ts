@@ -3,6 +3,8 @@
 import { serveGatewayStdio } from "@cotal-ai/connector-core";
 import { createAppHost } from "../src/app-host.js";
 
+export { serveGatewayStdio };
+
 export async function serveFixtureGateway(o: { cli: string[]; cwd: string; sessions: Array<{ session: string; path: string }> }): Promise<void> {
   const host = createAppHost({ cotal: () => o.cli, cwd: o.cwd, env: process.env });
   for (const { session, path } of o.sessions)

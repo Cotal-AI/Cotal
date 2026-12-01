@@ -200,7 +200,7 @@ if (!brokerDisplayOnly) {
   const server = `nats://127.0.0.1:${await freePort()}`;
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = join(home, ".cotal-home");
-  try { recordMesh({ space, server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  try { recordMesh({ space, server, root: home, mode: "open", origin: "up", ts: new Date().toISOString() }); }
   finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
   const webPid = canonicalLocalProcessPath(WEB_PIDFILE, { root: home, space, userAuth: false });
   const args = ["status", "--space", space, "--verbose", "--components"];
@@ -212,6 +212,12 @@ if (!brokerDisplayOnly) {
   const empty = run(args, { NO_COLOR: "1" });
   check("component control: an empty web pidfile has the same classification as a missing file",
     empty.status === missing.status && component(empty, "web") === component(missing, "web"), shown(empty));
+  const brokerPid = join(home, ".cotal", "nats.pid");
+  writeFileSync(brokerPid, "not-a-pid");
+  const malformedBroker = run(args, { NO_COLOR: "1" });
+  check("the refused broker row identifies a malformed PID record and leaves it unchanged", malformedBroker.status === 3
+    && /broker\s+refused.*unattributable pidfile/.test(component(malformedBroker, "broker")) && readFileSync(brokerPid, "utf8") === "not-a-pid", component(malformedBroker, "broker"));
+  rmSync(brokerPid);
   writeFileSync(webPid, "not-a-pid");
   const malformed = run(args, { NO_COLOR: "1" });
   check("component control: a malformed web pidfile is refused, not absent",

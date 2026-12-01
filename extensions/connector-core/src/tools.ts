@@ -11,6 +11,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { cotalToolSpecs, type ToolResult } from "./tool-specs.js";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
+import { stalledInboxNotice } from "./tool-specs-inbox.js";
 
 function toContent(r: ToolResult) {
   const content = [{ type: "text" as const, text: r.text }];
@@ -33,8 +34,15 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
     server.registerTool(
       spec.name,
       { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
-      async (args: Record<string, unknown>, extra) => toContent(await spec.run(agent, config,
-        inboxScope && spec.name === "cotal_inbox" ? { ...args, scope: inboxScope } : args, { signal: extra.signal })),
+      async (args: Record<string, unknown>, extra) => {
+        const input = inboxScope && spec.name === "cotal_inbox" ? { ...args, scope: inboxScope } : args;
+        const result = toContent(await spec.run(agent, config, input, inboxScope ? { signal: extra.signal } : undefined));
+        if (source === "claude-code" && spec.name !== "cotal_inbox") {
+          const notice = stalledInboxNotice(agent);
+          if (notice) result.content.push({ type: "text", text: notice });
+        }
+        return result;
+      },
     );
   }
 }

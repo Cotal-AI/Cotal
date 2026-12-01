@@ -19,5 +19,8 @@ syncBuiltinESMExports();
 
 const { runHookRelay } = await import("../../src/relay.js");
 process.stdout.write("RELAY_READY\n", () => {
-  void runHookRelay().catch(() => process.exit(0));
+  void runHookRelay(undefined, undefined, {
+    decorate: (_event, reply) => process.env.TEST_HOOK_DECORATE === "1" && reply
+      ? JSON.stringify({ ...JSON.parse(reply), systemMessage: "Local notice" }) : reply,
+  }).catch(() => process.exit(0));
 });
