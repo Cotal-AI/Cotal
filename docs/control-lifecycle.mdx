@@ -235,6 +235,25 @@ request deadline as a floor and waits through the accepted readiness budget plus
 so a connector-specific slow boot cannot be reported as a caller timeout while the manager is
 still legitimately waiting for its terminal.
 
+When the built-in PTY sees a declared startup blocker, the Manager settles the spawn goal
+immediately as `failed` with a detail of kind `ai.cotal.manager.startup-blocker`. The detail
+carries `blockerId`, `name`, and `lifecycleUid`. It means the seat is running and waiting for you,
+not that the process exited. The Manager sends no key and keeps the seat. The control client
+returns the same detail in `details[]`. A seat with no blocker can still settle `uncertain` at its
+ordinary readiness deadline.
+
+From Manager revision 61, an authenticated owner can call `confirm-startup-blocker` on the exact
+Manager instance after explicitly opting in. Pass `{name, lifecycleUid, blockerId}` from the
+detail, with `blockerId` set to `claude-bypass-permissions`. The Manager confirms only the
+reported live lifecycle still at that screen. The owner uses an interactive Manager caller with
+spawn access. On a static space the operation requires an instance-pinned admin instrument.
+An unauthenticated caller cannot confirm. A wrong instance route, different blocker, cleared
+screen, or invalid settings gives `failed-precondition`. A missing or finished lifecycle gives
+`not-found`. An unauthorized caller gives `permission-denied`. An I/O failure gives `unavailable`.
+The result `{canRelaunch: true}` says the opt-in was recorded and you can launch again. The Manager
+does not send a key, stop the original seat, or launch a replacement. Stop the blocked seat before
+launching again under the same name.
+
 The manager keeps a spawn or launch exception's error code and details when turning it
 into a refusal. Failed `ControlReply` values keep their code and details at the serving
 boundary. A host enrollment refusal that proves nothing was executed also keeps its

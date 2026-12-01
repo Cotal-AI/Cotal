@@ -233,8 +233,8 @@ try {
       check(`M3 ${duration} window without presence or exit remains uncertain`, f.terminal?.state === "uncertain", f.terminal);
       const reason = (f.terminal?.data as { reason?: string } | undefined)?.reason ?? "";
       check(`M3 uncertain diagnostic reports the configured ${duration} window`, reason.includes(`within ${duration};`), reason);
-      check(`M3 ${duration} diagnostic keeps inspection and no-stop guidance`,
-        reason.includes(`cotal attach ${name}`) && reason.includes("cotal ps") && reason.includes("do not stop it solely because this bounded wait elapsed"), reason);
+      check(`M3 ${duration} diagnostic is rendered without terminal commands`,
+        !reason.includes("cotal attach") && !reason.includes("cotal ps"), reason);
       const held = (mgr as unknown as { agents: Map<string, { handle: { status(): string } }> }).agents.get(name);
       check(`M3 ${duration} uncertain launch keeps its running seat`, held?.handle.status() === "running", held?.handle.status());
     }

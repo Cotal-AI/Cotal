@@ -106,6 +106,8 @@ export interface AgentHandle {
    *  Present on every handle spawned by a runtime that declares {@link Runtime.reportsStartupOutcome}
    *  (an adopted handle may omit it); a launch with no `confirm` reports `pending` forever. */
   startupOutcome?(): StartupOutcome;
+  /** The identified blocker on the live startup screen, if this runtime can keep the seat waiting. */
+  startupBlocker?(): { id: string; reason: string } | undefined;
   /** Open a live attach. Throws on a backend that cannot stream, which is every backend whose
    *  runtime declares {@link Runtime.streamsTerminal} false: the throw carries that backend's own
    *  guidance for watching the agent where it actually runs. */

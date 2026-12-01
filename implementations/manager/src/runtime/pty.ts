@@ -40,7 +40,7 @@ export class LegacyPtyRuntime implements Runtime {
     let confirmGate: StartupConfirmGate | undefined;
     try {
       if ((spec.confirmBefore?.length || spec.confirmReady?.length || spec.confirmBlockers?.length) && spec.confirm === undefined) throw new Error("startup choices require a final confirmation prompt");
-      confirmGate = spec.confirm === undefined ? undefined : new StartupConfirmGate(spec.confirm, spec.confirmBefore, spec.confirmReady, spec.confirmBlockers, spec.confirmNotice);
+      confirmGate = spec.confirm === undefined ? undefined : new StartupConfirmGate(spec.confirm, spec.confirmBefore, spec.confirmReady, spec.confirmBlockers, spec.confirmNotice, spec.confirmNotice === undefined);
     } catch (err) {
       throw new SpawnRefused((err as Error).message);
     }
@@ -106,6 +106,8 @@ export class LegacyPtyRuntime implements Runtime {
     // Why the child ended, as far as its output and this runtime can say, carried on `exit` so the
     // reap line and a launch failure can name it.
     const diagnostic = new ConnectorDiagnosticReader();
+    const readScreen = (): string => Array.from({ length: term.rows }, (_, row) =>
+      term.buffer.active.getLine(term.buffer.active.baseY + row)?.translateToString(true) ?? "").join("\n");
 
     proc.onData((d) => {
       windowsStop?.capture();
@@ -145,6 +147,9 @@ export class LegacyPtyRuntime implements Runtime {
       status: () => (alive || (stopRequested && !stopVerified) ? "running" : "exited"),
       exitInfo: () => exit,
       startupOutcome: () => confirmGate?.outcome ?? "pending",
+      ...(spec.confirmBlockers?.some((blocker) => blocker.id !== undefined) ? {
+        startupBlocker: () => alive ? confirmGate?.blockerOn(readScreen()) : undefined,
+      } : {}),
       stop: (opts) => {
         if (windowsStop) {
           if (stopVerified || (!alive && !stopRequested)) {
@@ -261,7 +266,7 @@ export class LegacyPtyRuntime implements Runtime {
       },
       stop: () => handle.stop(),
     }, {
-      read: () => alive ? Array.from({ length: term.rows }, (_, row) => term.buffer.active.getLine(term.buffer.active.baseY + row)?.translateToString(true) ?? "").join("\n") : undefined,
+      read: () => alive ? readScreen() : undefined,
       key: (key) => proc.write(key === "Down" ? "\x1b[B" : "\r"),
     });
     return handle;

@@ -3648,7 +3648,10 @@ action command's submissions are `class: journal` (§13.3).
    whose connector declares that an idle seat is woken only after a confirmed startup, and
    whose startup watch ended `ready` (the input screen without the confirmation), succeeds
    with the result's `startupNotice` carrying the connector's clause; a reader that does not
-   read it sees an ordinary success. When
+   read it sees an ordinary success. A declared startup blocker that the runtime observes before
+   readiness can settle the spawn as `failed` without stopping the seat. The failure data uses
+   `details[]` with kind `ai.cotal.manager.startup-blocker`, a connector-owned `blockerId`, `name`,
+   and `lifecycleUid`. A follower preserves those details. When
    the deadline passes without the signal, the owner records the goal's terminal **result
    fact** (`goal….result`, §13.2) with the outcome
    `uncertain`, and the goal IS terminal: `uncertain` is a terminal outcome like

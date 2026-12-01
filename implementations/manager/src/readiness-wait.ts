@@ -1,4 +1,4 @@
-import { rejectionText } from "@cotal-ai/core";
+import { rejectionText, STARTUP_BLOCKER_DETAIL_KIND } from "@cotal-ai/core";
 import type { AttachSession } from "@cotal-ai/core";
 import Headless from "@xterm/headless";
 import type { Manager } from "./manager.js";
@@ -18,6 +18,19 @@ const OPERATOR_READINESS_MS = 3_000;
 
 /** Room for a refusal paragraph that names a full filesystem path, while a runaway line stays bounded. */
 const TAIL_MAX = 4096;
+
+type Readiness = { ok: true; operator?: string } | {
+  ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string;
+  blocker?: { kind: typeof STARTUP_BLOCKER_DETAIL_KIND; blockerId: string; name: string; lifecycleUid: string };
+};
+
+function uncertainReadiness(a: ManagedAgent, hasTerminal: boolean, timeoutMs: number): Readiness {
+  const running = (hasTerminal || a.handle.headless === true) && a.handle.status() === "running";
+  const detail = a.handle.headless ? `Structured session did not join the mesh within ${timeoutMs}ms.` : running
+    ? `${a.name} (${a.id}): launch status uncertain - its process is running but did not join the mesh within ${timeoutMs}ms; it may still be starting or waiting at a prompt.`
+    : `${a.name} (${a.id}): launch status uncertain - no process exit and no mesh presence within ${timeoutMs}ms; it may still be booting or stuck before connector startup.`;
+  return { ok: false, uncertain: true, running, detail: `${detail} Check the existing seat before retrying.` };
+}
 
 /** What {@link ReadinessWait} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -52,10 +65,11 @@ export class ReadinessWait {
   private onAgentExit(...args: Parameters<Manager["onAgentExit"]>): ReturnType<Manager["onAgentExit"]> { return this.deps.onAgentExit(...args); }
 
   /** #159 B1: wait for a detached launch to reach a REAL outcome before replying — never a liveness-
-   *  inferring timer. Races three:
+   *  inferring timer. Races these outcomes:
    *   • the assigned id joins presence (live) → **started** — the honest signal (the manager owns mesh
    *     lifecycle, not app health, so `ok:true` means "it joined the mesh", not "fully healthy");
    *   • the child process exits → **failed** — surface its last output and reap the slot;
+   *   • the runtime sees a startup blocker → report it without stopping the seat;
    *   • neither within {@link readinessTimeoutMs} → **uncertain** — a non-success diagnostic that does NOT
    *     deprovision (it may still be booting; the caller keeps {@link watchExit} wired so a later death is
    *     still reaped).
@@ -69,7 +83,7 @@ export class ReadinessWait {
    *  A launch that waits for the operator at `opts.operator`, a screen its connector names, is ready once a
    *  process this runtime owns has run for {@link OPERATOR_READINESS_MS} without exiting. An uncertain verdict
    *  says whether a process this runtime owns is still running. */
-  async awaitReadiness(a: ManagedAgent, readinessTimeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number; operator?: string } = {}): Promise<{ ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string }> {
+  async awaitReadiness(a: ManagedAgent, readinessTimeoutMs: number, opts: { reapOnExit?: boolean; joinedAfter?: number; operator?: string } = {}): Promise<Readiness> {
     let session: AttachSession | undefined;
     try {
       session = a.handle.attach();
@@ -77,9 +91,7 @@ export class ReadinessWait {
       /* external surfaces stream no output or exit; their exit is polled below */
     }
     const s = session;
-    // Presence cards carry the wire PRINCIPAL dot-form (`<owner>.<actor>`), never a raw nkey — match
-    // through managedPrincipal or a static launch can never be seen joining (every static spawn would
-    // resolve "uncertain"; caught by the lifecycle e2e).
+    // Presence cards carry the wire principal, not the raw nkey.
     const wanted = this.managedPrincipal(a);
     // READINESS LIFECYCLE FENCE (SPEC 13.1): match the exact principal AND the exact lifecycle uid
     // the manager minted for THIS spawn (presence carries it, §6). The endpoint's own
@@ -105,8 +117,9 @@ export class ReadinessWait {
       let timer: ReturnType<typeof setTimeout>;
       let unsubExit = (): void => {};
       let joinedPoll: ReturnType<typeof setInterval> | undefined;
+      let blockerPoll: ReturnType<typeof setInterval> | undefined;
       let operatorTimer: ReturnType<typeof setTimeout> | undefined;
-      const finish = (r: { ok: true; operator?: string } | { ok: false; uncertain?: boolean; running?: boolean; deliberate?: boolean; detail: string }): void => {
+      const finish = (r: Readiness): void => {
         if (done) return;
         done = true;
         if (!r.ok && r.uncertain) {
@@ -117,6 +130,7 @@ export class ReadinessWait {
         }
         clearTimeout(timer);
         clearTimeout(operatorTimer);
+        clearInterval(blockerPoll);
         if (joinedPoll !== undefined) clearInterval(joinedPoll);
         this.ep.off("presence", onPresence);
         this.config.shutdownReadiness.signal.removeEventListener("abort", onShutdown);
@@ -125,6 +139,12 @@ export class ReadinessWait {
       };
       const onPresence = (): void => {
         if (joined()) finish({ ok: true });
+      };
+      const onBlocker = (): void => {
+        if (a.terminalizing || a.handle.status() !== "running") return;
+        const blocker = a.handle.startupBlocker?.();
+        if (blocker) finish({ ok: false, detail: blocker.reason.replace(/\p{Cs}/gu, "\uFFFD"),
+          blocker: { kind: STARTUP_BLOCKER_DETAIL_KIND, blockerId: blocker.id, name: a.name, lifecycleUid: a.lifecycleUid } });
       };
       // Shutdown owns the seat's stop and retirement after the lifecycle ticket drains. Do not
       // keep that ticket waiting on a connector's readiness window while shutdown waits on it.
@@ -178,22 +198,7 @@ export class ReadinessWait {
           finish({ ok: false, detail: `${a.name} exited on launch${tail ? ` - last output: ${tail}` : ""}${exitDetail}` });
         })();
       };
-      // A process this runtime owns reports its own exit, so one still running here is running.
-      const uncertain = (): void => {
-        const running = (s !== undefined || a.handle.headless === true) && a.handle.status() === "running";
-        if (a.handle.headless) {
-          finish({ ok: false, uncertain: true, running, detail: `Structured session did not join the mesh within ${readinessTimeoutMs}ms. Check its status with \`cotal ps\`.` });
-          return;
-        }
-        finish({
-          ok: false,
-          uncertain: true,
-          running,
-          detail: running
-            ? `${a.name} (${a.id}): launch status uncertain - its process is running but did not join the mesh within ${readinessTimeoutMs}ms; it may still be starting or waiting at a prompt. Inspect with \`cotal attach ${a.name}\` / \`cotal ps\`; do not stop it solely because this bounded wait elapsed.`
-            : `${a.name} (${a.id}): launch status uncertain - no process exit and no mesh presence within ${readinessTimeoutMs}ms; it may still be booting or stuck before connector startup. Inspect with \`cotal attach ${a.name}\` / \`cotal ps\`; do not stop it solely because this bounded wait elapsed.`,
-        });
-      };
+      const uncertain = (): void => finish(uncertainReadiness(a, s !== undefined, readinessTimeoutMs));
       if (opts.operator !== undefined && s)
         operatorTimer = setTimeout(() => { if (a.handle.status() === "running") finish({ ok: true, operator: opts.operator }); }, OPERATOR_READINESS_MS);
       // The exit poll read the runtime up to a poll ago, and a window can be shorter than a poll, so
@@ -216,7 +221,11 @@ export class ReadinessWait {
       // Subscribe-then-check (TOCTOU): a join or an exit that already landed before we subscribed.
       if (this.config.shutdownReadiness.signal.aborted) onShutdown();
       else if (s && a.handle.status() === "exited") onExit();
-      else onPresence();
+      else {
+        if (a.handle.startupBlocker && !a.once && opts.reapOnExit !== false) blockerPoll = setInterval(onBlocker, 100);
+        onPresence();
+        if (!done && blockerPoll !== undefined) onBlocker();
+      }
     });
   }
 
