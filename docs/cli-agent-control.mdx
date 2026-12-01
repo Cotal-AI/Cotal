@@ -579,7 +579,7 @@ cotal input --name reviewer --text=--verbose          # dash-leading text: use -
 Enter is pressed by default, since a command typed but never submitted has not been delivered.
 `--no-enter` types the text and leaves it sitting at the prompt, which is how you stage a line and
 send it later. If a manager selection refusal prints a retry command, it keeps `--no-enter` and the
-receipt format you selected with `--json` or `--plain`.
+receipt format you selected with `--json` or `--plain`. For an agent name beginning with a dash, the retry uses `--name=<name>` and `--text=<text>` so neither value is parsed as an option.
 
 At a Claude selection menu, including `AskUserQuestion`, text input is refused before any bytes
 are written. Pasting a number or an answer there can otherwise confirm the highlighted option

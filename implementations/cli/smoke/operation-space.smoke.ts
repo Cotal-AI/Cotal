@@ -100,18 +100,21 @@ for (const args of [["reviewer", "Audit text"], ["--name", "reviewer", "--text=-
     missing.envelope.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.message?.includes('"fifth_missing"') === true, shown(missing));
 }
 
-const emptyInputPin = cotal("input", "--name", "reviewer", "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
-const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
-const inputInstance = "a".repeat(26);
-const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
-const inputArgs = inputWords.slice(inputWords.indexOf("input"));
-check("an empty input pin keeps the text, --no-enter, target and JSON format in its retry",
-  emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
-  same(inputArgs, ["input", "reviewer", "/compact", "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
-const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
-check("replacing only the manager instance placeholder keeps the retry refusal on JSON stdout",
-  retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
-  retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+for (const name of ["reviewer", "-reviewer"]) {
+  const emptyInputPin = cotal("input", `--name=${name}`, "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
+  const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
+  const inputInstance = "a".repeat(26);
+  const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
+  const inputArgs = inputWords.slice(inputWords.indexOf("input"));
+  const targetAndText = name === "reviewer" ? [name, "/compact"] : ["--name=-reviewer", "--text=/compact"];
+  check(`an empty input pin keeps the text, --no-enter, target and JSON format for ${name}`,
+    emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
+    same(inputArgs, ["input", ...targetAndText, "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
+  const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
+  check(`replacing only the manager instance placeholder keeps the retry refusal on JSON stdout for ${name}`,
+    retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
+    retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+}
 
 const prepared = cotal("space", "create", "opsp", "--root", ".");
 check("fixture: the space is prepared and not started", prepared.status === 0, shown(prepared));
