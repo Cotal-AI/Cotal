@@ -9,7 +9,7 @@ together with eight changes to it that its plan author confirmed on 1 Dec and th
 scoped access. Like we have entities and we have access, and somehow it needs to be general."
 
 Revision 8 answers the seventh review round. It states one rule for everyone who contributes to a
-grant, names the three patterns and the class address under which a hide cannot be lowered by
+grant, names the two patterns and the class address under which a hide cannot be lowered by
 omission, classifies every principal-route command by whether it reads or acts, covers terminal
 attachments, a run's journal and an agent's own membership answer, gives the two bounds on another
 member's writes one unit each, and says what a sleeping agent on an old client meets when scoped
@@ -185,7 +185,9 @@ A mention in a post on a channel is two things. The post is ambient content for 
 the channel, the target included. The wake is directed. In a space that mediates messages a client
 wakes on a mention only from the daemon's notice, which the daemon sends after it has checked the
 sender against the target. The sender gets the ordinary outcome for the directed part when it is
-refused, while the post itself stands. Live posts are not mediated, so this is enforced at the
+refused, while the post itself stands. Each mention is a checked wake, and main puts no bound on the
+mentions one post carries (`packages/core/src/endpoint-messages.ts:129-130`), so the SPEC text sets
+one. Live posts are not mediated, so this is enforced at the
 receiving client, which is the side it protects. A target whose session runs a client that still
 wakes on the mention field of a raw post keeps doing so. For such a target the rule is reported as
 pending for mention wakes, and as applied for everything else, until its sessions run a client that
@@ -852,15 +854,17 @@ under §15.4 and §15.5.
   it for a pinned instance.
 - The principal route (§13.21) is compiled. It has no versioned form, and the process that serves it
   is the target. Each `owner` and `grant` row a caller holds is narrowed by the decision for that
-  command: `message` for a command that hands over input, visibility for one that only reads. A
-  `grant` row names one target and its lifecycle, and a narrowing keeps that pin. An `owner` row
-  spans every agent of the caller's owner. Where the caller may not reach one of them, the row is
-  replaced by rows that name the reachable targets, each with its actor and lifecycle UID, issued
-  under the alias fence of §15.5 so that a released alias carries nothing to its next holder. That
-  costs one row per reachable target for each command narrowed, and a row that names a lifecycle is
-  issued again when that target restarts. A caller with many agents may not fit, and the write is
-  then refused under the size rule. A
-  change to any of these rows reissues its caller, under the size rule.
+  command: `message` for a command that acts on its target, visibility for one that only reads. A
+  `grant` row names one target and its lifecycle, and a narrowing keeps that pin or leaves the row
+  out. An `owner` row spans every agent of the caller's owner. On main only a person's own session
+  holds one, or the owner's caller on a static space (`provision-permissions.ts:174-181`, §13.21). A
+  person always discovers their own agents, so an `owner` row is never narrowed for a hide. It is
+  narrowed only where that person may not `message` one of their agents, and then by a deny row for
+  that agent's actor on each acting command, under the `owner` row, which stays. The deny names the
+  actor and every lifecycle, so it holds across the agent's restarts and reissues nobody when another
+  agent restarts. It is taken off under the alias fence of §15.5 when the alias is released. That
+  costs one row per forbidden agent for each acting command. A change to any of these rows reissues
+  its caller, under the size rule.
 
 **Hidden and absent at the broker.** The broker answers too. A publish with no row is refused, and a
 publish that a row allows and nobody serves gets "no responders" (§13.21). So on a compiled rail a
@@ -869,23 +873,23 @@ wildcard. A hidden target and an unused name are then both refused the same way.
 wherever the allowed set can be listed: the principal route's `grant` rows, endpoints reached by
 instance and channels granted by name.
 
-Three grants on main are patterns that cover names not in use yet, so they cannot be listed: a `read`
-or a `post` granted by a channel pattern (`provision-permissions.ts:526-531`), the own-owner event
-pattern, and the principal route's `owner` word, which spans every agent of the caller's owner. A
-pattern is kept, because a list in its place would take away the names it covers later. A target
-hidden from a principal inside a pattern it holds is lowered as a deny row, or for the `owner` word as
-the rows that "How a scoped principal reads" describes. That principal can tell the hidden name from
+Two grants on main are patterns that cover names not in use yet, so they cannot be listed: a `read`
+or a `post` granted by a channel pattern (`provision-permissions.ts:526-531`), and the own-owner event
+pattern. The principal route's `owner` word is a third pattern, and it never meets a hide, because
+only a person holds it and a person always discovers their own agents. A pattern is kept, because a
+list in its place would take away the names it covers later. A target hidden from a principal inside
+a pattern it holds is lowered as a deny row. That principal can tell the hidden name from
 an unused one by the broker's refusal, and its credential has a different shape from one with nothing
 hidden. The content and the listing of the hidden target stay hidden.
 
-An endpoint reached by a class row is a fourth case. The class address carries no owner, so one
+An endpoint reached by a class row is a third case. The class address carries no owner, so one
 owner's instances cannot be left out of it. A hide or a `call` forbid that a service owner writes on
 their own instances is enforced at those instances' admission, as base §15.4 allows, and the caller
 keeps its class row. A class request can still land on such an instance and be refused there.
 
 So the promise of this section holds for a viewer that reaches a target by name. The owner's decision
 on hiding is about other people's agents, and no member holds a pattern over another member's agents.
-The preview of a hide that falls under one of the four cases says what it does not hide, and decision
+The preview of a hide that falls under one of the three cases says what it does not hide, and decision
 2 lists them.
 
 **Projection.** Every answer the server writes is the same whether a hidden entity exists or not.
@@ -1014,7 +1018,8 @@ Rules name the permanent `agentUid`. Mediators resolve an alias through the comm
 for the message's own identity, stream incarnation and sequence, so a freed alias taken by another agent
 inherits nothing, neither a rule nor a held message. On the direct-message rail compiled rows name
 aliases only for patterns that quantify over an owner or a kind, and none names one recipient. The
-principal route's `grant` form does name one target and its lifecycle (§13.21).
+principal route's `grant` form does name one target and its lifecycle (§13.21), and a deny under an
+`owner` row names one actor.
 
 ## Change records
 
@@ -1115,10 +1120,10 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       client is counted apart from a stopped session, and turning it off is refused while a rule needs
       it. A member close to the rate of rule 7 writes the first hide in a compatible space. Then a hide
       that removes a compiled read, with the principals reissued counted and not assumed. The size of a
-      credential with no rule is read before and after the switch, because the registry rows that
-      replace the bulk reads are computed to be larger and a credential with no rule is already 14,781 B
-      (issue 11670). The run is repeated with message mediation off, where a role holder still binds its
-      queue.
+      credential with no rule is read before and after the switch, because it sets the room every rule
+      has, and a credential with no rule is already 14,781 B (issue 11670). Whether the switch makes it
+      larger or smaller is not settled by estimates. The run is repeated with message mediation off,
+      where a role holder still binds its queue.
    5. **Compatibility gates.** An issuer on an unrelated path that understands only base §15, in a
       space where a writer tries to store a `message` forbid. Pass: the write is refused and that
       issuer keeps renewing. Then a child launched before the release whose parent alias has since
@@ -1194,12 +1199,12 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
    server writes. It would not cover anonymity, the sender ID on a post in a channel both sides read,
    positions in the streams the space shares, the fact that a name is taken for a target hidden inside a
    pattern its viewer holds (a channel pattern for reading or posting and, between agents of one owner,
-   the event pattern and the principal route's `owner` word), a refusal by one owner's instance of an
-   endpoint that several owners serve under one class address, the fact that someone the viewer cannot
-   discover took part in a run the viewer may read, a mention's wake at a target on an old client, or
-   contention for the resources one broker account shares. It would not match a separate space. It holds
-   only for the read paths in the closed list. Recommendation: yes, once every row of that list applies
-   it, with the product saying what is not yet hidden.
+   the event pattern), a refusal by one owner's instance of an endpoint that several owners serve under
+   one class address, the fact that someone the viewer cannot discover took part in a run the viewer may
+   read, a mention's wake at a target on an old client, or contention for the resources one broker
+   account shares. It would not match a separate space. It holds only for the read paths in the closed
+   list. Recommendation: yes, once every row of that list applies it, with the product saying what is
+   not yet hidden.
 3. **Refusal by outcome.** A refused direct message is accepted by the broker and answered a moment
    later. One alternative is an immediate broker refusal, which fits few recipient rows per
    credential (issue 11647) and lets a sender tell a hidden name from an unused one. Another is a
