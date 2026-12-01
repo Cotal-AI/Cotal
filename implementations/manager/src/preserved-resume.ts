@@ -17,6 +17,7 @@ import type { ManagedAgent } from "./seat-types.js";
 import { ownedBySibling } from "./static-lifecycle.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+import { recoveryHoldRefusal } from "./delegated-recovery.js";
 
 /** Scope written by local user-mode provisioning from the persona capabilities: the tokens a spawner
  *  may hand on ({@link isDelegableCapability}), so a token the mint understands is never dropped here. */
@@ -269,9 +270,11 @@ export class PreservedResume {
             return { mode: "static" as const, id: principal.actor, lifecycleUid: a.lifecycleUid, credential: { kind: "file" as const, path: files.creds, sha256: this.parts.preservation.fileDigestOrEmpty(files.creds) }, ...(a.issued ? { issued: a.issued } : {}) };
           })()
         : { mode: "open", id: principal.actor, lifecycleUid: a.lifecycleUid };
-    const dependencies = [a.launch.source.configPath];
-    if (a.launch.source.kind === "manifest" && a.launch.source.runId)
-      dependencies.unshift(join(this.config.workspaceRoot, ".cotal", "run", `${a.launch.source.runId}.json`));
+    const { source, cwd } = a.launch;
+    if (!source || !cwd) throw new Error("the retained agent has no local launch form");
+    const dependencies = [source.configPath];
+    if (source.kind === "manifest" && source.runId)
+      dependencies.unshift(join(this.config.workspaceRoot, ".cotal", "run", `${source.runId}.json`));
     return structuredClone({
       space: this.config.space,
       name: a.name,
@@ -281,8 +284,8 @@ export class PreservedResume {
       launch: {
         connector: a.agent,
         runtime: a.handle.kind,
-        cwd: a.launch.cwd,
-        source: a.launch.source,
+        cwd,
+        source,
         model: a.launch.model,
         variant: a.launch.variant,
         ...(a.launch.modes ? { modes: a.launch.modes } : {}),
@@ -677,6 +680,11 @@ export class PreservedResume {
     const entries: ManagerResumeAgent[] = [];
     const heldReplies: ManagerResumeResult["agents"] = [];
     for (const entry of inventory) {
+      const recovering = this.state.delegatedRecoveryHolds?.get(entry.name);
+      if (recovering) {
+        heldReplies.push({ name: entry.name, reply: { ok: false, code: "unavailable", error: recoveryHoldRefusal(recovering) } });
+        continue;
+      }
       try {
         checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid);
         entries.push(entry);
@@ -938,6 +946,8 @@ export class PreservedResume {
         return { ok: false, error: `retained agent ${entry.name} requires runtime "${entry.launch.runtime}", which this manager cannot resolve` };
       const nameErr = this.nameError(entry.name);
       if (nameErr) return { ok: false, error: nameErr };
+      const recovering = this.state.delegatedRecoveryHolds?.get(entry.name);
+      if (recovering) return { ok: false, code: "unavailable", error: recoveryHoldRefusal(recovering) };
       if (this.agents.has(entry.name) || (!batchReserved && this.namesCapacity.isReserved(entry.name)))
         return { ok: false, error: `retained agent "${entry.name}" is already managed or reserved; same-principal resume never auto-numbers` };
       const occupancy = batchReserved ? undefined : this.occupancy();
@@ -1226,7 +1236,9 @@ export class PreservedResume {
       if (asked !== undefined && managed.launch.sessionId !== asked)
         throw new Error(`continuity: exact asked for session ${asked}, the connector bound ${managed.launch.sessionId}`);
       if (prepared.exact) {
-        managed.continuity = { space: this.config.space, name: managed.name, connector: managed.agent, cwd: managed.launch.cwd };
+        const cwd = managed.launch.cwd;
+        if (!cwd) throw new Error("continuity: exact requires the original working directory");
+        managed.continuity = { space: this.config.space, name: managed.name, connector: managed.agent, cwd };
         this.recordContinuity(managed, managed.launch.sessionId);
       }
       return undefined;

@@ -1,4 +1,5 @@
 import type { SpaceAuth } from "@cotal-ai/core";
+import type { DelegatedRecoveryHold } from "./delegated-recovery.js";
 
 /** What ManagerBoot.start learns about this manager. Start writes it once; parts read it at use. */
 export interface ManagerStartState {
@@ -10,4 +11,7 @@ export interface ManagerStartState {
   userMode: boolean;
   /** This manager's persisted instance id, restored or minted at start (or the remote authority's). */
   managerInstanceId?: string;
+  delegatedRecoveryReady?: boolean;
+  delegatedRecoveryScanned?: boolean;
+  delegatedRecoveryHolds?: Map<string, DelegatedRecoveryHold>;
 }

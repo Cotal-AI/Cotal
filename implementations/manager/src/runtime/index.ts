@@ -148,6 +148,8 @@ export function ptyPlatformRefusal(): string | undefined {
   return "Cotal's built-in PTY runtime requires glibc on Linux. Alpine and other musl distributions cannot start this runtime. Use a glibc distribution or container such as Debian, Ubuntu, or Fedora.";
 }
 
+export class RuntimeProviderUnavailable extends Error {}
+
 function createBackend(mode: RuntimeMode, session: string): Runtime {
   const kind: RuntimeKind = mode === "auto" ? "pty" : mode;
   if (kind === "pty") {
@@ -168,7 +170,7 @@ function createBackend(mode: RuntimeMode, session: string): Runtime {
   try {
     provider = registry.resolve<RuntimeProvider>("runtime", kind);
   } catch {
-    throw new Error(
+    throw new RuntimeProviderUnavailable(
       `unknown runtime "${kind}" - install its integration with \`cotal ext add <npm-package>\`, or import it in this composition root`,
     );
   }

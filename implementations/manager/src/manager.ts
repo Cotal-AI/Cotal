@@ -9,7 +9,7 @@ import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInst
 import type { PersonaEndpoint, RunAdmission, Connector, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import {
   createRuntime,
-  isCustodialRuntime,
+  isCustodialRuntime, RuntimeProviderUnavailable,
   requireRuntimeAdopt,
   type AgentHandle,
   type Runtime,
@@ -297,8 +297,10 @@ export interface ManagerOptions {
     /** Host-owned execution of one admitted delegated user intent (SPEC 13.16). Absent: a delegated
      * spawn and a delegated retirement are refused before any request. */
     executeDelegatedUserIntent?: (
-      execute: import("@cotal-ai/core").RemoteDelegatedUserIntentExecutionRequest["execute"] & { intentId: string },
-    ) => Promise<import("@cotal-ai/core").RemoteDelegatedUserIntentExecutionResult>;
+      execute: import("@cotal-ai/core").RemoteDelegatedUserIntentExecutionRequest["execute"] & { intentId: string; recoveryPlan?: import("./delegated-recovery.js").DelegatedLaunchPlan },
+    ) => Promise<import("@cotal-ai/core").RemoteDelegatedUserIntentExecutionResult & { recoveryIntentRevision?: number }>;
+    /** Opt in to the host's fenced delegated recovery protocol for this assignment. */
+    delegatedRecovery?: import("./delegated-recovery.js").DelegatedRecoveryHost;
   };
 }
 
@@ -937,7 +939,7 @@ export class Manager {
   protected async loadSeatRuntime(kind: string | undefined): Promise<void> {
     const asked = kind?.trim();
     if (!this.installedExtensions || this.config.execution === "none" || !asked || asked === "auto" || asked === "pty" || asked === this.runtime.kind) return;
-    if (!manifestExtensionNames("runtime").includes(asked)) throw new Error(runtimeInstallHint(asked));
+    if (!manifestExtensionNames("runtime").includes(asked)) throw new RuntimeProviderUnavailable(runtimeInstallHint(asked));
     await materializeFromManifest<RuntimeProvider>({ kind: "runtime", name: asked }, { hint: (ref) => runtimeInstallHint(ref.name), expectedGeneration: this.config.expectedConnectorGeneration });
   }
 
@@ -1721,7 +1723,7 @@ export class Manager {
    *  file with the recorded digest. */
   protected inlineSnapshotChange(a: ManagedAgent): string | undefined {
     const source = a.launch.source;
-    if (source.kind !== "inline") return undefined;
+    if (source?.kind !== "inline") return undefined;
     const path = resolve(inlineSnapshotPath(this.config.workspaceRoot, a.lifecycleUid));
     if (resolve(source.configPath) !== path)
       return `its recorded inline persona snapshot ${source.configPath} is not this lifecycle's snapshot path`;
@@ -1801,6 +1803,8 @@ export class Manager {
    *  ledger (own-children despawn + reap-on-parent-exit). */
   async startAgent(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
     if (this.execution === "none") return { ok: false, error: this.executionRefusal() };
+    if (opts.delegatedIntent && this.config.remoteAuthority?.delegatedRecovery && !this.startState.delegatedRecoveryReady)
+      return { ok: false, code: "unavailable", error: "Delegated launch admission is held for every owner on this Manager until the host verifies the complete inventory. Retrying this intent alone does not reopen admission. If an agent cannot be recovered, its owner can submit a retirement intent or the host can confirm compensation where applicable. Ask the host operator to check recovery." };
     const release = this.beginLifecycle();
     if (!release) return { ok: false, error: this.maintenanceError() };
     try {

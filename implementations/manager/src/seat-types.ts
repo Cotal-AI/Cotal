@@ -137,10 +137,10 @@ export interface StartAgentOpts {
 }
 
 export interface ManagedLaunch {
-  source: ManagerResumeAgent["launch"]["source"];
+  source?: ManagerResumeAgent["launch"]["source"];
   /** The runtime kind this seat was launched on. Absent means the manager's own runtime. */
   runtime?: string;
-  cwd: string;
+  cwd?: string;
   model?: string;
   variant?: string;
   modes?: LaunchModes;

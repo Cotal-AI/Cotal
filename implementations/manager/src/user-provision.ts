@@ -13,6 +13,7 @@ import {
 } from "@cotal-ai/workspace";
 import { caughtEnvelope } from "./turn-relay.js";
 import { pendingEnrollment } from "./pending-enrollment.js";
+import { confirmDelegatedLaunch, type DelegatedLaunchPlan } from "./delegated-recovery.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { TeardownTarget } from "./retirement.js";
 import type { Manager } from "./manager.js";
@@ -49,6 +50,7 @@ export interface ProvisionUserAgentOpts {
    *  alone reads the retirement tombstones), and the returned `lifecycleUid` is that value. */
   lifecycleUid: string;
   delegatedIntent?: { intentId: string; owner: string; parent: string };
+  delegatedRecoveryPlan?: DelegatedLaunchPlan;
   /** The served spawn this enrollment answers, which the hosted arm forwards. */
   spawnRequest?: { served: string; runId?: string };
   /** Authenticated caller identity, so another caller cannot adopt an unanswered enrollment. */
@@ -127,12 +129,20 @@ export class UserProvision {
       const { intentId, owner } = opts.delegatedIntent;
       // The hosted arm with the intent's execution in place of the holder's own enrollment: the
       // spawning owner is the intent's, so its existing owner check refuses any other.
+      const recoveryPlan = opts.delegatedRecoveryPlan;
+      let revision: number | undefined;
       return this.enrollUserAgent(name, { ...opts, specOwner: owner }, async ({ target }) => {
-        const result = await execute({ intentId, operation: "launch", target: { actor: target.actor, tokenHash: target.tokenHash } });
+        const result = await execute({ intentId, operation: "launch", target: { actor: target.actor, tokenHash: target.tokenHash }, ...(recoveryPlan ? { recoveryPlan } : {}) });
         if (result.operation !== "launch" || result.intentId !== intentId)
           throw new Error(`the host answered delegated intent ${intentId} with another execution`);
+        revision = result.recoveryIntentRevision;
         return result.material;
-      });
+      }, recoveryPlan ? async (material) => {
+        if (revision === undefined || !Number.isSafeInteger(revision) || revision < 0)
+          throw new Error("the host did not provide the enrolled delegated intent revision");
+        const { actor, lifecycleUid } = material;
+        await confirmDelegatedLaunch(this.config, intentId, revision, { owner, actor, lifecycleUid }, recoveryPlan);
+      } : undefined);
     }
     if (this.remoteAuthority?.enrollManagedAgent) return this.enrollUserAgent(name, opts, this.remoteAuthority.enrollManagedAgent);
     const spawnerPr = opts.spawner ? parsePrincipalKey(opts.spawner) : null;
@@ -257,6 +267,7 @@ export class UserProvision {
     name: string,
     opts: ProvisionUserAgentOpts,
     enroll: EnrollManagedAgent,
+    confirm?: (material: ManagedEnrollment) => Promise<void>,
   ): Promise<ProvisionedUserAgent | UserAgentRefusal> {
     let provider;
     try {
@@ -345,6 +356,7 @@ export class UserProvision {
         "--health-file", files.health,
       ];
       await runAgentBearer(bearerCmd);
+      await confirm?.(material);
       if (pending) await secrets.delete(pending.key);
       return {
         owner: material.owner,
@@ -354,14 +366,13 @@ export class UserProvision {
         enrolled: { material, actorToken },
       };
     } catch (e) {
-      // Remove launch-file materializations, but retain the pending token and request when the
-      // host may have committed. The next same-authority spawn replays that enrollment.
-      // A failed removal joins the refusal instead of throwing, so every removal is attempted and
-      // the refusal still reaches the caller.
+      // A possibly consumed recovery intent keeps its original local material for host recovery.
+      // Otherwise clean up launch files and keep any pending enrollment for same-authority replay.
       const unshredded: CleanupFailure[] = [];
-      for (const family of files.actorToken === staged.actorToken ? [staged] : [staged, files])
-        await this.deps.shredUserSecrets(unshredded, family);
       const rejected = material === undefined ? caughtEnvelope(e) : undefined;
+      const hostMayHaveConsumed = confirm !== undefined && sent && rejected?.outcome !== "not-executed";
+      for (const family of hostMayHaveConsumed ? [] : files.actorToken === staged.actorToken ? [staged] : [staged, files])
+        await this.deps.shredUserSecrets(unshredded, family);
       // Only a first, definitively refused request proves there was no earlier commit. A refusal
       // during replay cannot prove that an earlier unanswered attempt enrolled nothing.
       const discard = pending?.created && (!sent || rejected?.outcome === "not-executed");

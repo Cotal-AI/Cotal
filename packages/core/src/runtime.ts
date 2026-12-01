@@ -192,7 +192,8 @@ export interface Runtime {
    */
   spawnDelegated?(launch: DelegatedSeatLaunch, handoff: ManagedLifecycleHandoff): AgentHandle;
   /** Rebind only the retained child execution under a current host claim. This must not create,
-   * enroll, replay a handoff or use a resource name as identity evidence. Absence means unsupported. */
+   * enroll, replay a handoff or use a resource name as identity evidence. Leave a paused child
+   * paused and do not deliver a turn. Absence means unsupported. */
   rebindDelegated?(request: DelegatedRebindRequest): Promise<DelegatedRebindResult>;
 }
 

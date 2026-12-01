@@ -158,7 +158,7 @@ export class NamesCapacity {
    *  reserves/manages/retires it OR a roster-live occupant already holds it. Pass a pre-built
    *  {@link liveRosterNames} set when checking many names in one allocation. */
   nameInUse(name: string, live: Set<string> = this.liveRosterNames()): boolean {
-    return this.deps.hasAgent(name) || this.reserved.has(name) || this.deps.hasRetirementHold(name) || live.has(name);
+    return this.deps.hasAgent(name) || this.reserved.has(name) || this.deps.hasRetirementHold(name) || this.state.delegatedRecoveryHolds?.has(name) === true || live.has(name);
   }
 
   /** First free name in the series `base`, `base_2`, `base_3`, … - checked against live slots,
@@ -250,7 +250,7 @@ export class NamesCapacity {
       // below, and a preservation cut suppresses this, so a resumed seat still finds its snapshot.
       // Settled means the file is gone or the seat never had one. A removal that failed is left to
       // the teardown, which retries it and reports what it could not remove.
-      if (a.launch.source.kind !== "inline" || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid)) target.snapshotSettled = true;
+      if (a.launch.source?.kind !== "inline" || this.deps.dropInlineSnapshot(a.name, a.lifecycleUid)) target.snapshotSettled = true;
       this.deps.trackDeprovision(target);
     }
   }
