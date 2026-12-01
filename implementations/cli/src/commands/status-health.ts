@@ -222,6 +222,7 @@ export function processRecord(template: string, context: LocalProcessContext): {
 function pidFacts(record: ReturnType<typeof processRecord>): string[] {
   if (record.kind === "live" || record.kind === "dead" || record.kind === "unknown") return [`pid ${record.pid}`];
   if (record.kind === "unreadable") return [`pidfile unreadable: ${record.error}`];
+  if (record.kind === "unattributable") return ["unattributable pidfile"];
   return [];
 }
 
@@ -380,7 +381,6 @@ async function managerHealth(target: MeshTarget, context: LocalProcessContext, c
   // A corrupt or kernel-unreadable LOCAL record is neither evidence that the manager is absent nor
   // permission to replace it with a network answer.  Name that failed local control surface first.
   if (processVerdict(record) === "refused") {
-    if (record.kind === "unattributable") facts.push("unattributable pidfile");
     if (record.kind === "unknown") facts.push("pid liveness unestablishable");
     return { name: "manager", verdict: "refused", facts };
   }
@@ -525,7 +525,6 @@ async function deliveryHealth(target: MeshTarget, context: LocalProcessContext, 
   }
   if (stopped) {
     if (record.kind === "dead") facts.push("stale pidfile");
-    if (record.kind === "unattributable") facts.push("unattributable pidfile");
     if (record.kind === "unknown") facts.push("pid liveness unestablishable");
     return { name: "delivery", verdict: renewalRefused ? "refused" : stopped, facts };
   }
@@ -602,7 +601,6 @@ async function webHealth(context: LocalProcessContext): Promise<ComponentHealth>
   }
   if (stopped) {
     if (record.kind === "dead") facts.push("stale pidfile");
-    if (record.kind === "unattributable") facts.push("unattributable pidfile");
     if (record.kind === "unknown") facts.push("pid liveness unestablishable");
     return { name: "web", verdict: stopped, facts };
   }

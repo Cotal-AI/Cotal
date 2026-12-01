@@ -1448,7 +1448,8 @@ The dashboard check identifies service instances by their recorded dashboard ada
 If this account lacks read access to a registration file, the target row reports `PERMISSION_DENIED` and names the file. Malformed registration data reports `SCHEMA_INVALID`. Both refuse the component check with exit 3.
 The component pass uses the same selected space as the report above it. On open and static-auth meshes,
 the broker row uses the same connection check as the report. A trailing slash in the broker URL does
-not change which startup records the pass reads.
+not change which startup records the pass reads. If a nonempty legacy broker PID file contains a malformed
+process ID, the broker row says `unattributable pidfile` and the check exits 3.
 That exit replaces the report's own, so a partial report followed by a clean pass exits 0:
 
 - **manager**: local PID record, its liveness-lease holder and PID, then the manager's own typed
