@@ -82,13 +82,20 @@ origin = `http://127.0.0.1:${(idp.address() as { port: number }).port}`;
 const idpUrl = `${origin}/api/auth`;
 
 // ---- a switchable relay in front of the door, so an outage is a real unreachable door ----
-let doorDown = false, doorPosts = 0, doorDelayMs = 0;
+let doorDown = false, doorPosts = 0, doorDelayMs = 0, refuseComputerKey = false;
 let doorTarget = "";
 const relay = createServer(async (req, res) => {
   if (doorDown) { req.socket.destroy(); return; }
   const chunks: Buffer[] = [];
   for await (const ch of req) chunks.push(ch as Buffer);
   if (req.method === "POST") doorPosts++;
+  if (refuseComputerKey && req.method === "POST" && req.headers.authorization?.startsWith("DPoP ")) {
+    const { request } = JSON.parse(Buffer.concat(chunks).toString());
+    const { v, kind, operation, requestId, space, accountPublicKey, endpoint, instanceId } = request;
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ v, kind, operation, requestId, space, accountPublicKey, endpoint, instanceId, state: "denied", reason: "computer-assertion-unknown-key" }));
+    return;
+  }
   if (doorDelayMs > 0) await new Promise((r) => setTimeout(r, doorDelayMs));
   let up: Response;
   try {
@@ -434,6 +441,20 @@ try {
     const records = [...clientStore.values.entries()].filter(([k]) => k.includes("/service-renewal/")).map(([, v]) => JSON.parse(v) as Record<string, any>);
     const outside = records.map(({ material: _m, ...rest }) => JSON.stringify(rest)).join("\n");
     c.check("L9 records hold no token outside their material field", records.length >= 5 && !tokensSeen.some((t) => outside.includes(t)) && !jwtLike.test(outside), records.length);
+  });
+  await cell("L12 an asserted renewal can recover after a key refusal", async () => {
+    const service = await registeredWitness(ep);
+    const source = cotalAuthProvider.serviceEndpointRenewal!({ store: clientStore, dir: clientDir, witness: service.witness,
+      computerAssertion: () => ({ token: "fixture.assertion.only", sign: async () => "fixture.proof.only" }) });
+    try {
+      refuseComputerKey = true;
+      await source.credential().catch(() => undefined);
+      const state = source.state();
+      c.check("L12 computer-key refusal reports a fixed reason and remains retryable", state.state === "unavailable" && state.reason === "computer-assertion-unknown-key", state);
+      refuseComputerKey = false;
+      await source.credential();
+      c.check("L12 successful retry clears the computer-key refusal", source.state().state === "current");
+    } finally { refuseComputerKey = false; await source.close(); }
   });
 } finally {
   for (const f of closers.reverse()) await f().catch(() => {});

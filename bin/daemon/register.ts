@@ -28,6 +28,7 @@ import type { RegisterResult } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
 import type { ObserveWrite } from "./write-observation.js";
+import { machineAssertionFor } from "./machine-assertion.js";
 
 /** The daemon's existing void liveness contract. It reports no machine metadata or vitals.
  *  It is ephemeral, untargeted and ungoverned, the shape the service door admits. */
@@ -82,8 +83,20 @@ const DENIED: Record<string, string> = {
   unauthenticated: "the space did not accept this machine's sign-in",
   "rate-limited": "the space is rate-limiting registrations; try again later",
   "resource-exhausted": "the space has no room left for this daemon's requests",
+  "computer-assertion-required": "the space needs this computer's assertion",
+  "computer-assertion-expired": "this computer's assertion expired before the space could use it",
+  "computer-assertion-invalid": "the space could not use this computer's assertion",
+  "computer-assertion-mismatch": "the assertion does not match this computer and service instance",
+  "computer-assertion-unknown-key": "the space does not know the assertion's signing key",
+  "computer-assertion-bad-signature": "the space could not verify the assertion's signature",
+  "computer-assertion-unsupported": "the space has no computer assertion key configured",
+  "computer-possession-invalid": "the space could not verify this computer's device key",
 };
 const UNRECOGNIZED = "unrecognized";
+
+export function computerRegistrationRefusal(reason: string | undefined): reason is string {
+  return reason !== undefined && reason.startsWith("computer-") && Object.hasOwn(DENIED, reason);
+}
 
 export function closedProposalReason(reason: string | undefined): reason is "proposal-expired" | "proposal-refused" {
   return reason === "proposal-expired" || reason === "proposal-refused";
@@ -206,7 +219,8 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
   try {
     const provider = resolveAuthProvider();
     if (!provider.serviceEndpointAuthority) return { outcome: "unsupported-by-space", space, message: "the space's auth service does not host service endpoints, so the daemon cannot register with it" };
-    result = (await provider.serviceEndpointAuthority({ store: workspaceSecretStore(entry.root), dir: userAuthStateDir(entry.root, space, { readOnly: true }), sessionDir: home, request, signal })).result;
+    result = (await provider.serviceEndpointAuthority({ store: workspaceSecretStore(entry.root), dir: userAuthStateDir(entry.root, space, { readOnly: true }), sessionDir: home, request, signal,
+      computerAssertion: machineAssertionFor(home, space, ready.instanceId) })).result;
   } catch (e) {
     const status = (e as { httpStatus?: number }).httpStatus;
     if (status === 404) return { outcome: "unsupported-by-space", space, message: "the space's auth service does not host service endpoints, so the daemon cannot register with it" };

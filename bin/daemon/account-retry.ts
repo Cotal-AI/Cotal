@@ -7,11 +7,14 @@ import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { REPAIR_CAPABILITY, type CloudRepair } from "./cloud-repair.js";
+import { ComputerDeviceKeyError, machineAssertionHeartbeat } from "./machine-assertion.js";
 
 const ACCOUNT_RETRY_EARLY_WINDOW_MS = 600_000;
 const ACCOUNT_RETRY_CEILING_MS = 300_000;
 /** A Cloud problem stays quiet for the first minute, then names itself. */
 export const ACCOUNT_CLOUD_QUIET_MS = 60_000;
+const ASSERTION_REFRESH_MS = 5000;
+const ASSERTION_MISS_RETRY_MS = 30_000;
 
 export type AccountCloudReason = "refused" | "unreachable" | "rate-limited";
 
@@ -85,10 +88,13 @@ export function accountSignInRequired(reason?: "computer-removed"): { mode: "sig
     : { mode: "sign-in-required", message: "sign in again", logged: "needs a sign-in" };
 }
 
-interface AccountPollContext {
+export interface AccountPollContext {
   state: AccountComputerStatus;
   etag?: string;
   lastHeartbeat: number;
+  assertionSupport?: boolean;
+  assertionRetryAt?: number;
+  assertionKeyWarning?: string;
   sentHosting?: string;
   sentAck?: string;
   snapshot?: SpaceCatalogSnapshot;
@@ -104,6 +110,18 @@ interface AccountPollHooks {
   beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number) => void;
   finishRetry: (context: AccountPollContext) => void;
   requireSignIn: (context: AccountPollContext, reason?: "computer-removed") => void;
+}
+
+function prepareAssertion(assertion: ReturnType<typeof machineAssertionHeartbeat>, context: AccountPollContext) {
+  try {
+    const prepared = assertion?.prepare();
+    if (prepared) delete context.assertionKeyWarning;
+    return prepared;
+  } catch (error) {
+    if (!(error instanceof ComputerDeviceKeyError)) throw error;
+    context.assertionKeyWarning = error.message;
+    return undefined;
+  }
 }
 
 /** Ask the token route whether this cached session still stands. The call carries a cancel signal, so the answer is not a JWT held from an earlier call. A rejection is final. A transport problem is not. */
@@ -135,8 +153,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
   const sampled = vitals;
-  const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
-    ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) } }) });
+  const call = (method: "PUT" | "GET", computerAssertion?: Parameters<typeof requestAccountMachine>[0]["computerAssertion"]) => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
+    ...(method === "GET" ? { etag: context.etag } : { computerAssertion, metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) } }) });
   const settle = async (result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
     const bareRefusal = result.status === 401 || result.status === 403;
     const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
@@ -146,16 +164,25 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     return outcome;
   };
   // A new repair ack goes out on this poll, not at the next minute's heartbeat.
-  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
+  const assertion = machineAssertionHeartbeat(home, account, machineId, spaces.map(row => row.slug), context.assertionSupport === true);
+  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)
+    || (assertion?.refresh && Date.now() >= (context.assertionRetryAt ?? 0))) {
     context.abort.signal.throwIfAborted();
     const sentName = name;
-    const result = await call("PUT");
+    const prepared = prepareAssertion(assertion, context);
+    const result = await call("PUT", prepared?.request ?? "probe");
     const outcome = await settle(result);
     if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };
     if (result.status === 404) { state.mode = "per-space"; state.hostSupport = "unsupported"; state.message = "account computers unsupported; existing per-space connections remain local"; hooks.finishRetry(context); return { transient: false }; }
     if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
+    context.assertionSupport = result.computerAssertion === "v1";
+    context.abort.signal.throwIfAborted();
+    if (assertion?.requested) {
+      const refreshed = context.assertionSupport && assertion.accept(body, prepared?.key);
+      context.assertionRetryAt = Date.now() + (refreshed ? ASSERTION_REFRESH_MS : ASSERTION_MISS_RETRY_MS);
+    }
     context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();

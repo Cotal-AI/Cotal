@@ -12,7 +12,7 @@ import {
   lifecycleHeadKey, mintLifecycleUid, parseNativeUidCustody, uidReservationKey, type ServiceUidCustodyV1,
 } from "@cotal-ai/core";
 import { serviceGateRows, type ServiceAssignmentBinding, type ServiceGateRows } from "./native-service-gate.js";
-import { readNativeServiceName } from "./native-service-name.js";
+import { readServiceSelectorName } from "./native-service-name.js";
 import { ROOT_CREDENTIAL_TTL_MS } from "./root-credential.js";
 import {
   encodeRoundTrip, parseServiceHead, parseServiceNativeGate, parseServiceNativeRoot, serviceCustodyIdentity,
@@ -190,7 +190,7 @@ async function bootstrap(ctx: Ctx, m: BootstrapSnapshot): Promise<ServiceBootstr
   const creationOp = m.id.uid.creation.operationId;
   await readyBefore(ctx);
   ctx.step = "name";
-  const name = await bounded(ctx, () => readNativeServiceName(m.host.registry, { accountPublicKey: m.host.accountPublicKey, space: m.host.space }, m.id.endpoint));
+  const name = await bounded(ctx, () => readServiceSelectorName(m.host.registry, { accountPublicKey: m.host.accountPublicKey, space: m.host.space }, m.id.endpoint, m.id.instanceId));
   if (!name.ok) {
     if ("error" in name && name.error instanceof EpEnvelopeError && name.error.code === "conflict") return { kind: "name-unbound" };
     return held("unavailable", ctx.step, "timedOut" in name ? "the service name read timed out" : message(name.error));

@@ -26,7 +26,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; custodyRecovery?: { holder: string; candidate: string } }
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
   "not-requested": "Starting",
@@ -64,8 +64,27 @@ export function networkState(observed: string): "offline" | "unreachable" | unde
 export function spaceStateKnown(observed: string): boolean {
   return OWN_SPACE_STATE.includes(observed) || Boolean(networkState(observed)) || Object.hasOwn(PASSING_SPACE_STATE, observed) || Object.hasOwn(SETTLED_SPACE_STATE, observed);
 }
-export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove"; label: string }
+export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove" | "check-computer"; label: string }
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
+/** Display machine-service issues separately from launch readiness. */
+export function computerServiceIssue(row: ComputerSpace): { text: string; recovery?: SpaceRowRefusal } | undefined {
+  if (row.machineService === "paused-offline") return { text: "Computer status paused: offline" };
+  return computerServiceRefusal(row.lastRefusal);
+}
+function computerServiceRefusal(reason: string | undefined): { text: string; recovery: SpaceRowRefusal } | undefined {
+  if (reason === "computer-possession-invalid" || reason === "computer-assertion-required") {
+    const text = "Sign in again on this computer to restore computer status.";
+    return { text, recovery: { text, action: "sign-in", label: "Sign in" } };
+  }
+  if (reason === "computer-assertion-mismatch") {
+    const text = "This computer’s registration does not match the space.";
+    return { text, recovery: { text, action: "sign-in", label: "Sign in" } };
+  }
+  if (reason && ["computer-assertion-unknown-key", "computer-assertion-bad-signature", "computer-assertion-expired", "computer-assertion-unsupported", "computer-assertion-invalid"].includes(reason)) {
+    const text = reason === "computer-assertion-expired" ? "This computer’s status update expired." : "This space could not verify the computer’s status update.";
+    return { text, recovery: { text, action: "check-computer", label: "Check again" } };
+  }
+}
 /** What a space row says about the refusal the background service saved, and the one action for it.
  *  The service's own sentence is never shown: it can name a sign-in address or a command. */
 export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
@@ -82,7 +101,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   return check("Can't connect this space.");
 }
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
-  if (row.lastRefusal) return spaceRowRefusal(row).text;
+  if (row.lastRefusal && !computerServiceIssue(row)) return spaceRowRefusal(row).text;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
   if (row.observed === "approval-pending") return "Waiting for owner approval";
   if (row.observed === "removed on this computer") return "Removed on this computer";
@@ -153,7 +172,13 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   return { word: "Connected", dot: "ok", title: input.verified ? "This computer is connected" : input.rows.length ? "No space is using this computer" : "This computer is connected to your account", description: input.verified ? "Your spaces can use the agent applications on this computer." : "Turn on the spaces that can use it in the dashboard." };
 }
 export function computerSpaces(account: { spaces: ComputerSpace[] }): ComputerSpace[] {
-  return account.spaces.filter(row => row.desired || row.observed === "connected" || row.observed === "removed on this computer");
+  return account.spaces.filter(row => row.desired || row.observed === "connected" || row.observed === "removed on this computer").map(row => {
+    if (row.observed !== "removed on this computer") return row;
+    // Removed spaces can be added back, but cannot recover their former machine service.
+    const { machineService: _service, ...removed } = row;
+    if (computerServiceRefusal(removed.lastRefusal)) delete removed.lastRefusal;
+    return removed;
+  });
 }
 
 export function canonicalProvider(value: string): string {

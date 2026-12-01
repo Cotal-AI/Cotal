@@ -41,12 +41,13 @@ import {
 } from "@cotal-ai/core";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { codeSpan, FsSecretStore, findMesh, homeCotalDir, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { closedProposalReason, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
+import { closedProposalReason, computerRegistrationRefusal, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
 import type { RegisterResult, ServiceConnectionResult, ServiceConnectionState } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { removeServiceRecords } from "./service-records.js";
 import { observeAsyncWrite, observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
+import { forgetMachineAssertion, machineAssertionFor } from "./machine-assertion.js";
 
 /** Map registration outcomes consistently for setup and service status. */
 export function fromRegister(r: RegisterResult): ServiceConnectionState {
@@ -130,6 +131,7 @@ async function readyRequestId(store: SecretStore, witness: ServiceRegistrationWi
 }
 
 interface Live {
+  asserted?: boolean;
   abort: AbortController;
   state: ServiceConnectionState;
   reason?: string;
@@ -138,8 +140,7 @@ interface Live {
   source?: ServiceEndpointRenewal;
   sourceClosing?: Promise<void>;
   endpoint?: CotalEndpoint;
-  serving: Set<EpServeHandle>;
-  flush?: () => Promise<void>;
+  serving: Map<EpServeHandle, () => Promise<void>>;
   brokerUp: boolean;
   readying?: Promise<void>;
   closing?: Promise<void>;
@@ -151,6 +152,7 @@ export interface ServiceConnections {
   connect(space: string): Promise<ServiceConnectionResult>;
   disconnect(space: string): Promise<ServiceConnectionResult>;
   status(space: string): ServiceConnectionResult;
+  retryingComputerPossession?(space: string): boolean;
   /** Connect every space with a recorded intent. Resolves with the spaces that reached `connected`. */
   resume(): Promise<readonly string[]>;
   /** Cancel retries and close every connection, source and endpoint. Used at daemon shutdown. */
@@ -179,6 +181,17 @@ function hasDaemonConnectIntent(space: string, home: string): boolean {
   return intentSpace(daemonConnectIntentFile(space, home)) === space;
 }
 
+function connectionResult(space: string, home: string, live: Live | undefined): ServiceConnectionResult {
+  const state = live?.state ?? storedServiceState(space, home);
+  const source = live?.source?.state();
+  const reason = source?.state === "unavailable" ? source.reason ?? live?.reason : live?.reason;
+  const remedy = state === "not-requested" ? `run ${codeSpan(daemonCommandCopy("register", home, [["--space", space]]))} first`
+    : state === "not-signed-in" ? live?.remedy : undefined;
+  return { space, state, message: SENTENCE[state], ...(live?.instanceId ? { instanceId: live.instanceId } : {}),
+    ...(remedy !== undefined ? { remedy } : {}),
+    ...((state === "ended" || state === "refused" || computerRegistrationRefusal(reason)) && reason ? { reason } : {}) };
+}
+
 export function createServiceConnections(home: string = homeCotalDir(), observe?: ObserveWrite): ServiceConnections {
   const live = new Map<string, Live>();
   const queue = new Map<string, Promise<unknown>>();
@@ -187,15 +200,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   const registering = new Map<string, AbortController>();
   let closed = false;
 
-  const result = (space: string): ServiceConnectionResult => {
-    const l = live.get(space);
-    const state = l?.state ?? storedServiceState(space, home);
-    const remedy = state === "not-requested" ? `run ${codeSpan(daemonCommandCopy("register", home, [["--space", space]]))} first`
-      : state === "not-signed-in" ? l?.remedy : undefined;
-    return { space, state, message: SENTENCE[state], ...(l?.instanceId ? { instanceId: l.instanceId } : {}),
-      ...(remedy !== undefined ? { remedy } : {}),
-      ...((state === "ended" || state === "refused") && l?.reason ? { reason: l.reason } : {}) };
-  };
+  const result = (space: string) => connectionResult(space, home, live.get(space));
   /** One operation per space at a time: concurrent connects share the outcome of the first. */
   const serial = <T>(space: string, op: () => Promise<T>): Promise<T> => {
     const next = (queue.get(space) ?? Promise.resolve()).then(op, op);
@@ -217,8 +222,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     l.closing ??= (async () => {
       const ep = l.endpoint;
       cancel(l);
-      l.endpoint = undefined; l.source = undefined; l.brokerUp = false; l.flush = undefined;
-      const drains = [...l.serving].map((handle) => handle.stop().catch(() => {}));
+      l.endpoint = undefined; l.source = undefined; l.brokerUp = false;
+      const drains = [...l.serving.keys()].map((handle) => handle.stop().catch(() => {}));
       await ep?.stop().catch(() => {});
       await Promise.all(drains);
       l.serving.clear();
@@ -235,7 +240,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     const signal = l.abort.signal;
     signal.throwIfAborted();
     const provider = resolveAuthProvider();
-    const flush = l.flush;
+    const flush = l.serving.values().next().value;
     if (!flush) { l.state = "unavailable"; return; }
     await flush();
     signal.throwIfAborted();
@@ -254,7 +259,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       return;
     }
     if (answer.state === "ready") {
-      if (l.brokerUp && l.endpoint && l.flush === flush && l.serving.size > 0) l.state = "connected";
+      delete l.reason;
+      if (l.brokerUp && l.endpoint && l.serving.values().next().value === flush) l.state = "connected";
       else if (l.state !== "unavailable") l.state = "connecting";
       return;
     }
@@ -280,7 +286,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     else if (s?.state === "ended") { l.state = "ended"; l.reason = ENDED.has(s.reason) ? s.reason : "unrecognized"; }
     else if (s?.state === "unavailable" && s.cause === "store") l.state = "local-state-error";
     else if (s?.state === "unavailable" && s.cause === "credential-expired") l.state = "credential-expired";
-    else l.state = "unavailable";
+    else { l.state = "unavailable"; if (s?.state === "unavailable" && computerRegistrationRefusal(s.reason)) l.reason = s.reason; }
   }
 
   /** Any throw inside a connect leaves nothing running: the endpoint and source are torn down and
@@ -301,7 +307,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     if (current) await teardown(current);
     if (closed || disconnecting.has(space)) return { space, state: "disconnected", message: SENTENCE.disconnected };
     // Keep the last dependency failure visible while retrying it, until a new outcome is known.
-    const l: Live = { abort: new AbortController(), state: current?.state === "unavailable" ? "unavailable" : "connecting", brokerUp: false, serving: new Set() };
+    const l: Live = { abort: new AbortController(), state: current?.state === "unavailable" ? "unavailable" : "connecting", brokerUp: false, serving: new Map() };
     const signal = l.abort.signal;
     live.set(space, l);
 
@@ -313,7 +319,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     signal.throwIfAborted();
     if ("outcome" in w) {
       l.state = fromRegister(w); l.remedy = "remedy" in w ? w.remedy : undefined;
-      if ("reason" in w && closedProposalReason(w.reason)) l.reason = w.reason;
+      if ("reason" in w && w.reason === "computer-possession-invalid") { l.state = "unavailable"; l.reason = w.reason; }
+      else if ("reason" in w && closedProposalReason(w.reason)) l.reason = w.reason;
       return result(space);
     }
     const witness = w.witness;
@@ -322,7 +329,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     if (!provider.serviceEndpointRenewal || !provider.serviceEndpointAuthority || !provider.serviceEndpointInfo) { l.state = "unsupported"; return result(space); }
     const store = daemonServiceStore(home, space, workspaceSecretStore(entry.root), observe);
     const dir = userAuthStateDir(entry.root, space, { readOnly: true });
-    const source = provider.serviceEndpointRenewal({ store, dir, sessionDir: home, witness });
+    const source = provider.serviceEndpointRenewal({ store, dir, sessionDir: home, witness,
+      computerAssertion: () => machineAssertionFor(home, space, witness.instanceId) });
     l.source = source;
     let grant: EpServeGrant;
     const pull = async () => {
@@ -334,6 +342,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       if (info.accountPublicKey !== witness.accountPublicKey) throw new Error("the service authority account changed");
       grant = await authorizeGuestServeGrant({ accountPublicKey: witness.accountPublicKey, result: credential,
         registration: DAEMON_REGISTRATION, authenticity: serveAuthenticityOf(info) });
+      l.asserted = grant.descriptor.endpointType === "asserted-machine-status";
       return credential.accessBearer;
     };
     try { await pull(); } catch (e) { sourceFailed(l, e); await teardown(l); return result(space); }
@@ -350,8 +359,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
         if (signal.aborted || l.endpoint !== endpoint) return;
         const contract = compileContract({ root: VOID_SCHEMA });
         const handle = serveEndpoint(nc, space, grant, [{ command: "machine-status", contract: { input: contract, output: contract }, handler: () => null }], { public: true });
-        l.serving.add(handle);
-        l.flush = () => nc.flush();
+        l.serving.set(handle, () => nc.flush());
         void nc.closed().then(() => handle.stop()).catch(() => {}).finally(() => { l.serving.delete(handle); });
       },
       overlapOnConnectionRenewal: true,
@@ -409,10 +417,11 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     cancelRetry(space);
     const r = await connectOnce(space);
     if (!closed && !disconnecting.has(space) && r.state === "unavailable") {
+      const wait = r.reason === "computer-possession-invalid" ? 30_000 : delay;
       const timer = setTimeout(() => {
         retries.delete(space);
         void serial(space, () => connectRemembered(space, fastRetries > 1 ? 1000 : Math.min(delay * 2, 30_000), Math.max(0, fastRetries - 1)));
-      }, delay);
+      }, wait);
       timer.unref();
       retries.set(space, timer);
     }
@@ -432,7 +441,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
         if (!abort.signal.aborted && !closed && !current?.endpoint && current?.state !== "ended") {
           live.set(space, { abort: new AbortController(), state: r.outcome === "registered" ? "disconnected" : fromRegister(r),
             ...("reason" in r && closedProposalReason(r.reason) ? { reason: r.reason } : {}),
-            brokerUp: false, serving: new Set(), ...("remedy" in r ? { remedy: r.remedy } : {}) });
+            brokerUp: false, serving: new Map(), ...("remedy" in r ? { remedy: r.remedy } : {}) });
         }
         return r;
       } finally {
@@ -458,10 +467,10 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
           const l = live.get(space);
           if (l) { await teardown(l); live.delete(space); }
           let removedRecords: string[];
-          try { removedRecords = removeServiceRecords(home, space); }
+          try { forgetMachineAssertion(home, space); removedRecords = removeServiceRecords(home, space, l?.asserted); }
           catch (error) {
             observe?.(error, writeDirectory(error, dirname(daemonConnectIntentFile(space, home))));
-            live.set(space, { abort: new AbortController(), state: "local-state-error", brokerUp: false, serving: new Set() });
+            live.set(space, { abort: new AbortController(), state: "local-state-error", brokerUp: false, serving: new Map() });
             return { ...result(space), message: "the connection is closed, but removing its local service records failed; some records may remain. Repair their permissions and retry service-disconnect; the remote record may remain until you remove the computer in the dashboard" };
           }
           return { space, state: "disconnected", removedRecords,
@@ -472,6 +481,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       });
     },
     status: (space) => result(space),
+    retryingComputerPossession: (space) => Boolean((live.get(space)?.endpoint || retries.has(space)) && result(space).reason === "computer-possession-invalid"),
     async resume() {
       let entries: string[];
       try { entries = readdirSync(join(home, "daemon")); } catch { return []; }

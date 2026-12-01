@@ -1,11 +1,12 @@
 import {
   SERVICE_AUTHORITY_MAX_BYTES, SERVICE_DESCRIBE_QUERY_BUDGET_MS, ServiceAuthorityTransportError,
   parseServiceAuthorityEnvelope, parseServiceAuthorityInfo, parseServiceAuthorityResult,
-  type ServiceAuthorityEnvelope, type ServiceAuthorityInfo, type ServiceAuthorityResult, type ServiceAuthorityRequest,
+  type ServiceAuthorityEnvelope, type ServiceAuthorityInfo, type ServiceAuthorityResult, type ServiceAuthorityRequest, type ServiceComputerProof,
 } from "@cotal-ai/core";
 import { assertPinnedFetchUrl } from "@cotal-ai/workspace";
 
-interface ServiceAuthorityCallOptions { timeoutMs?: number; signal?: AbortSignal }
+interface ServiceAuthorityCallOptions { timeoutMs?: number; signal?: AbortSignal; computerAssertion?: ServiceComputerProof }
+const COMPUTER_HEADER = "cotal-computer-assertion";
 interface ServiceAuthorityBudget { signal: AbortSignal; check(): void; remainingMs(): number }
 const isMutation = (operation: ServiceAuthorityRequest["operation"]) => operation !== "status" && operation !== "describe-view";
 
@@ -97,13 +98,16 @@ async function send(url: string, init: RequestInit, mutation: boolean): Promise<
 }
 
 export async function readRemoteServiceAuthorityInfo(base: string, space: string, signal?: AbortSignal): Promise<ServiceAuthorityInfo> {
-  const response = await send(serviceAuthorityUrl(base), { method: "GET", headers: { "cache-control": "no-store" },
+  const response = await send(serviceAuthorityUrl(base), { method: "GET", headers: { "cache-control": "no-store", [COMPUTER_HEADER]: "v1" },
     signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(signal ? [signal] : [])]) }, false);
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
     throw new ServiceAuthorityTransportError("service authority account metadata request failed", "not-executed", response.status);
   }
-  try { return parseServiceAuthorityInfo(await readBoundedJson(response), space); }
+  try {
+    const info = parseServiceAuthorityInfo(await readBoundedJson(response), space);
+    return response.headers.get(COMPUTER_HEADER) === "v1" ? { ...info, computerAssertion: "v1" } : info;
+  }
   catch { throw new ServiceAuthorityTransportError("service authority returned invalid account metadata", "not-executed", response.status); }
 }
 
@@ -113,9 +117,19 @@ export async function postRemoteServiceAuthority(base: string, raw: ServiceAutho
   const url = serviceAuthorityUrl(base);
   return withServiceAuthorityBudget(envelope.request.operation, options, async (budget) => {
     const mutation = isMutation(envelope.request.operation);
-    const response = await send(url, {
-      method: "POST", headers: { "content-type": "application/json", "cache-control": "no-store" }, body: JSON.stringify(envelope), signal: budget.signal,
+    const computer = options.computerAssertion;
+    const post = async (nonce?: string) => send(url, {
+      method: "POST", headers: { "content-type": "application/json", "cache-control": "no-store", ...(computer ? {
+        authorization: `DPoP ${computer.token}`, dpop: await computer.sign(url, nonce),
+      } : {}) }, body: JSON.stringify(envelope), signal: budget.signal,
     }, mutation);
+    let response = await post();
+    const nonce = response.headers.get("dpop-nonce");
+    if (computer && response.status === 401 && nonce && /^[\w-]{32}$/.test(nonce) && response.headers.get("www-authenticate") === 'DPoP error="use_dpop_nonce"') {
+      await response.body?.cancel().catch(() => {});
+      budget.check();
+      response = await post(nonce);
+    }
     if (response.status >= 500) {
       await response.body?.cancel().catch(() => {});
       throw new ServiceAuthorityTransportError("service authority HTTP failure leaves the request unconfirmed; retain the existing request identity", mutation ? "unknown" : "not-executed", response.status);

@@ -5,7 +5,7 @@ import { checkDir } from "./endpoint.js";
 
 /** Remove only a stopped machine service's private records, never its Manager or the lifetime lock.
  *  The caller must hold the space's operation queue or the daemon's lifetime exclusion. */
-export function removeServiceRecords(home: string, space: string): string[] {
+export function removeServiceRecords(home: string, space: string, keepSelector = false): string[] {
   const root = join(home, "daemon");
   const dir = join(root, spaceSegment(space));
   if (!lstatSync(root, { throwIfNoEntry: false })) return [];
@@ -14,7 +14,7 @@ export function removeServiceRecords(home: string, space: string): string[] {
   checkDir(dir);
   const removed: string[] = [];
   // Forget resume first. A partial removal must not automatically reconnect after a restart.
-  for (const name of ["service-connect.json", "service-store", "register-request.json", "service-identity.json"]) {
+  for (const name of ["service-connect.json", "service-store", ...(keepSelector ? [] : ["register-request.json", "service-identity.json"])]) {
     const path = join(dir, name);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) continue;

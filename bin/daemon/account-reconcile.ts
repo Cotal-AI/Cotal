@@ -10,10 +10,23 @@ import { foldManagerAuthorityRoute, knownMachineAccounts } from "@cotal-ai/auth"
 import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
-import { closedProposalReason } from "./register.js";
+import { closedProposalReason, computerRegistrationRefusal } from "./register.js";
+import { machineAssertionExpired, machineAssertionIssueTime } from "./machine-assertion.js";
 
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number }
 interface Saved { v: 1; spaces: Record<string, ManagedSpace> }
+type AccountRetry = { at: number; registrationAt?: number };
+const RETRY_DELAY = 30_000;
+function nextRetry(registration = false, assertionIssuedAt = 0): AccountRetry {
+  const now = Date.now();
+  return { at: now + RETRY_DELAY, ...(registration ? { registrationAt: Math.max(Math.floor(now / 1000), assertionIssuedAt) } : {}) };
+}
+
+function holdClosedProposal(retryAt: Map<string, AccountRetry>, refusals: Map<string, string>, space: string, reason: string): void {
+  refusals.set(space, reason);
+  const registrationAt = retryAt.get(space)?.registrationAt ?? Math.floor(Date.now() / 1000);
+  retryAt.set(space, { ...nextRetry(), registrationAt });
+}
 interface Managers {
   status(space: string): HostedManager;
   startupFailure(space: string): ManagerStartFailureCode | undefined;
@@ -129,7 +142,7 @@ function clearOwnerState(
   owner: string,
   saved: Saved,
   refusals: Map<string, string>,
-  retryAt: Map<string, number>,
+  retryAt: Map<string, AccountRetry>,
   managerOnly: Set<string>,
   desiredByOwner: Map<string, Set<string>>,
   persist: () => void,
@@ -154,7 +167,7 @@ function transferSpaceCustody(
   signedIn: Set<string>,
   desiredByOwner: Map<string, Set<string>>,
   refusals: Map<string, string>,
-  retryAt: Map<string, number>,
+  retryAt: Map<string, AccountRetry>,
   persist: () => void,
   observe?: ObserveWrite,
 ): void {
@@ -207,16 +220,34 @@ function createHostingReport(saved: Saved, managers: Managers) {
   };
 }
 
+function machineServiceState(service: string, managerOnly: boolean, paused: boolean): string | undefined {
+  if (paused) return "paused-offline";
+  return managerOnly || service === "connected" || service === "not-requested" ? undefined : service;
+}
+
+function safeConnectionRefusal(error: unknown): string {
+  return error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
+}
+
+function refusesClosedProposal(observed: ReturnType<ServiceConnections["status"]>, newer: boolean): observed is typeof observed & { reason: string } {
+  return observed.state === "refused" && closedProposalReason(observed.reason) && !newer;
+}
+
+function registrationRefusal(registered: Awaited<ReturnType<ServiceConnections["register"]>>): Error {
+  return new Error("reason" in registered && (closedProposalReason(registered.reason) || computerRegistrationRefusal(registered.reason)) ? registered.reason : registered.outcome);
+}
+
 /** Reconcile through the same checked service and Manager operations as local setup. */
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
   const persist = () => saveAccountSpaces(file, saved, observe);
   const refusals = new Map<string, string>();
   const report = createHostingReport(saved, managers);
-  const retryAt = new Map<string, number>();
+  const retryAt = new Map<string, AccountRetry>();
   const managerOnly = new Set<string>();
   const conflicts = new Map<string, { owner: string; candidate: string; holder: string }>();
   const health = new Map<string, number>();
+  const offline = new Set<string>();
   let signedIn = new Set<string>();
   const connectedHere = (space: string) => services.status(space).state === "connected" || managers.status(space).state === "answering";
   const disconnect = async (space: string) => {
@@ -232,19 +263,15 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     if (hosted.connection || manager === "answering") return hosted.connection?.state ?? "connected";
     return managerOnly.has(space) ? manager : service;
   };
-  const machineService = (space: string) => {
-    const service = services.status(space).state;
-    return managerOnly.has(space) || service === "connected" || service === "not-requested" ? undefined : service;
-  };
   let queue = Promise.resolve();
-  const serial = <T>(run: () => Promise<T>): Promise<T> => {
-    const next = queue.then(run);
-    queue = next.then(() => {}, () => {});
-    return next;
-  };
+  const serial = <T>(run: () => Promise<T>): Promise<T> => { const next = queue.then(run); queue = next.then(() => {}, () => {}); return next; };
   const localRemoval = (space: string) => {
     const state = saved.spaces[space];
-    if (state) { state.removedAt = state.revision; persist(); }
+    if (state) {
+      state.removedAt = state.revision;
+      persist();
+      if (computerRegistrationRefusal(refusals.get(space))) refusals.delete(space);
+    }
   };
   const localAddition = (space: string) => {
     const state = saved.spaces[space];
@@ -252,6 +279,8 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   };
   const desiredByOwner = new Map<string, Set<string>>();
   const desiredAll = () => new Set([...desiredByOwner.values()].flatMap(set => [...set]));
+  const machineService = (space: string) => machineServiceState(services.status(space).state, managerOnly.has(space),
+    offline.has(saved.spaces[space]?.owner ?? "") && desiredByOwner.get(saved.spaces[space]!.owner)?.has(space) === true && machineAssertionExpired(home, space));
   const apply = (account: AuthSpaceCatalogAccount, snapshot: SpaceCatalogSnapshot, revision: number, bindingRevisions: Record<string, number>, fresh = true, signal?: AbortSignal) => serial(async () => {
     signal?.throwIfAborted();
     if (snapshot.spaces.some(row => !Number.isSafeInteger(bindingRevisions[row.id]) || bindingRevisions[row.id]! <= 0 || bindingRevisions[row.id]! > revision)) throw new Error("invalid binding revisions");
@@ -259,12 +288,12 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     desiredByOwner.set(account.ownerKey, desired);
     const failures = report.desired(account.ownerKey, snapshot.spaces);
     for (const [space, state] of Object.entries(saved.spaces)) {
-      if (state.owner !== account.ownerKey || desired.has(space) || Date.now() < (retryAt.get(space) ?? 0)) continue;
+      if (state.owner !== account.ownerKey || desired.has(space) || Date.now() < (retryAt.get(space)?.at ?? 0)) continue;
       if (state.removedAt !== undefined) { if (fresh) { delete saved.spaces[space]; persist(); } continue; }
       try {
         await disconnect(space);
-        delete saved.spaces[space]; persist(); refusals.delete(space);
-      } catch { refusals.set(space, "disconnect refused; inspect daemon status before retrying"); retryAt.set(space, Date.now() + 30_000); }
+        delete saved.spaces[space]; persist(); refusals.delete(space); retryAt.delete(space);
+      } catch { refusals.set(space, "disconnect refused; inspect daemon status before retrying"); retryAt.set(space, nextRetry()); }
     }
     for (const row of snapshot.spaces) {
       signal?.throwIfAborted();
@@ -280,12 +309,16 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       }
       if (prior?.removedAt !== undefined && (!fresh || bindingRevisions[row.id]! <= prior.removedAt)) continue;
       if (prior && prior.removedAt === undefined && !findMesh(row.slug)) {
-        prior.removedAt = prior.revision; persist();
+        localRemoval(row.slug);
         try { await disconnect(row.slug); }
         catch { refusals.set(row.slug, "local removal could not stop the space; inspect daemon status"); }
         continue;
       }
-      if (Date.now() < (retryAt.get(row.slug) ?? 0)) continue;
+      // A living connection or remembered resume already owns the retry for rejected possession.
+      if (services.retryingComputerPossession?.(row.slug)) continue;
+      const retry = retryAt.get(row.slug), issueTime = machineAssertionIssueTime(home, row.slug, account.ownerKey);
+      const newer = retry?.registrationAt !== undefined && (issueTime ?? 0) > retry.registrationAt;
+      if (retry && Date.now() < retry.at && !newer) continue;
       let awaitingManager = true;
       try {
         if ("unavailable" in row) throw new ManagerStartupError("space-unavailable", "account space is currently unavailable");
@@ -308,23 +341,22 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
         managerOnly.delete(row.slug);
         if (check.outcome !== "ready-to-register") throw new Error(check.outcome);
         const observed = services.status(row.slug);
-        if (observed.state === "refused" && closedProposalReason(observed.reason)) throw new Error(observed.reason);
+        if (refusesClosedProposal(observed, newer)) { holdClosedProposal(retryAt, refusals, row.slug, observed.reason); continue; }
         if (observed.state !== "connected") {
           const registered = await services.register(row.slug);
           if (registered.outcome === "approval-required" || registered.outcome === "pending") {
             // The owner's approval is not this computer's to give. Ask again later, refuse nothing.
-            refusals.delete(row.slug); retryAt.set(row.slug, Date.now() + 30_000);
+            refusals.delete(row.slug); retryAt.set(row.slug, nextRetry(true, issueTime));
             continue;
           }
-          if (registered.outcome !== "registered") throw new Error("reason" in registered && closedProposalReason(registered.reason) ? registered.reason : registered.outcome);
+          if (registered.outcome !== "registered") throw registrationRefusal(registered);
           const connected = await services.connect(row.slug);
-          if (connected.state !== "connected") throw new Error(connected.state);
+          if (connected.state !== "connected") throw new Error(connected.reason ?? connected.state);
         }
         signal?.throwIfAborted();
         refusals.delete(row.slug); conflicts.delete(row.slug); retryAt.delete(row.slug);
       } catch (error) {
-        const safe = error instanceof Error && /^[a-z -]{1,100}$/i.test(error.message) ? error.message : "space connection refused; inspect daemon status";
-        refusals.set(row.slug, safe); retryAt.set(row.slug, Date.now() + 30_000);
+        refusals.set(row.slug, safeConnectionRefusal(error)); retryAt.set(row.slug, nextRetry(!awaitingManager, issueTime));
         if (awaitingManager && !managers.hasLiveChild(row.slug) && (error instanceof ManagerStartupError || !managers.startupFailure(row.slug)))
           failures.set(row.id, managerStartupCode(error));
       }
@@ -338,17 +370,19 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ? { holder: conflict.holder, candidate: conflict.candidate } : undefined;
   };
   return { apply, localRemoval, localAddition, serial,
-    accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
-    transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {
-      transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, retryAt, persist, observe);
-    }),
+    computerRefusalOwners: () => new Set(Object.entries(saved.spaces).flatMap(([space, row]) => computerRegistrationRefusal(services.status(space).reason ?? refusals.get(space)) ? [row.owner] : [])),
+    accountHealth(owner: string, answering: boolean, unreachable = false) {
+      health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1);
+      if (unreachable) offline.add(owner); else offline.delete(owner);
+    },
+    transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, retryAt, persist, observe)),
     hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: (account: AuthSpaceCatalogAccount, rows: readonly ReportSpace[]) => report.managerStartFailures(account.ownerKey, rows, row => movedToCurrentCloud(saved.spaces[row.slug], account, row)),
     custody: (owner: string) => accountCustody(saved, owner),
     retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const key of desiredByOwner.keys()) if (!signedIn.has(key)) { desiredByOwner.delete(key); report.forget(key); } },
     logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, retryAt, managerOnly, desiredByOwner, persist); report.forget(owner); },
     spacesForOwner: (owner: string): string[] => Object.entries(saved.spaces).filter(([, state]) => state.owner === owner && state.removedAt === undefined).map(([space]) => space),
     ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner,
-    view: () => [...new Set([...desiredAll(), ...Object.keys(saved.spaces), ...readMeshRegistry().entries.filter(entry => connectedHere(entry.space)).map(entry => entry.space)])].map(space => ({ space, desired: desiredAll().has(space), observed: observedState(space), ...(machineService(space) ? { machineService: machineService(space)! } : {}), ...(refusals.has(space) ? { lastRefusal: refusals.get(space)! } : {}), custodyRecovery: recoveryFor(space) })),
+    view: () => [...new Set([...desiredAll(), ...Object.keys(saved.spaces), ...readMeshRegistry().entries.filter(entry => connectedHere(entry.space)).map(entry => entry.space)])].map(space => { const reason = services.status(space).reason, refusal = refusals.get(space) ?? (computerRegistrationRefusal(reason) ? reason : undefined), service = machineService(space); return { space, desired: desiredAll().has(space), observed: observedState(space), ...(service ? { machineService: service } : {}), ...(refusal ? { lastRefusal: refusal } : {}), custodyRecovery: recoveryFor(space) }; }),
     settled: () => queue,
   };
 }

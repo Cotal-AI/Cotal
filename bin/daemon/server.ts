@@ -448,7 +448,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       if (req.op === "spaces") {
-        replyTask(desktopSpaces(machineHome, req.refresh === true).then((result) => {
+        replyTask(desktopSpaces(machineHome, req.refresh === true).then(async (result) => {
+          if (req.refresh === true) await account.refreshComputerAssertions();
           counters.spacesAnswered++;
           return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
         }, (error: unknown) => {
