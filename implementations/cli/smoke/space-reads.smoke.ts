@@ -751,6 +751,28 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
   } finally { removeMesh(space); }
 }
 
+// Losing the broker half of static trust does not make the matching account a foreign one.
+{
+  const { createSpaceAuth, createSpaceAccountAuth } = await import("@cotal-ai/core");
+  const { authDir, saveBrokerAuth, saveSpaceAccountAuth } = await import("@cotal-ai/workspace");
+  for (const command of ["who", "whoami"]) {
+    const space = `partial-${command}`, root = join(home, space), dir = authDir(root);
+    const trust = await createSpaceAuth(space);
+    saveSpaceAccountAuth(dir, trust);
+    if (command === "whoami") saveSpaceAccountAuth(dir, await createSpaceAccountAuth(trust, "other-account"));
+    recordMesh({ space, server: DEAD, root, mode: "auth", origin: "up", ts: new Date().toISOString() });
+    try {
+      const denied = json([command, "--space", space]), error = denied.env?.error;
+      check(`${command} refuses incomplete static trust and keeps the matching registration`, denied.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
+        error.remedy?.includes("broker trust") && findMesh(space)?.root === root, { status: denied.status, code: error?.code });
+      saveBrokerAuth(dir, trust);
+      const repaired = json(["whoami", "--space", space]);
+      check(`${command}: restoring matching broker trust recovers the signer without re-registering`, repaired.status === 0 && repaired.env?.target?.space === space &&
+        repaired.env.result?.identity?.kind === "space-signer", { status: repaired.status, code: repaired.env?.error?.code });
+    } finally { removeMesh(space); }
+  }
+}
+
 // The broker and the listener would keep the process alive past the last cell.
 await killAndAwaitExit(broker);
 catalogServer.close();
