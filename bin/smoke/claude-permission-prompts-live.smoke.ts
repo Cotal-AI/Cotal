@@ -27,8 +27,8 @@
  * Claude's login is CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY when set, else the access token from
  * the operator's Claude credentials file, never its refresh token. It travels only in the child env and
  * is never written or printed. HOME, CLAUDE_CONFIG_DIR, COTAL_HOME and the XDG dirs are scratch, and
- * nothing is written to the operator's own config. The model is haiku (CLAUDE_PROMPTS_MODEL), each case
- * asks for one or two `touch` calls, and CLAUDE_PROMPTS_CASES=a,b runs a subset. Evidence (every hook
+ * nothing is written to the operator's own config. CLAUDE_PROMPTS_MODEL selects the model and
+ * CLAUDE_PROMPTS_CASES=a,b runs a subset. Evidence (every hook
  * event, every prompt state with its card, screens) goes to CLAUDE_PROMPTS_LOG_DIR when set. Kills only
  * what it starts.
  *
@@ -59,7 +59,8 @@ const WT = resolve(import.meta.dirname, "..", "..");
 const PLUGIN_ROOT = join(WT, "extensions", "connector-claude-code");
 const HOOK = join(PLUGIN_ROOT, "dist", "hook.cjs");
 const SEAT_ENTRY = join(PLUGIN_ROOT, "dist", "seat.cjs");
-const MODEL = process.env.CLAUDE_PROMPTS_MODEL?.trim() || "haiku";
+// Pin the current Claude model so live runs do not depend on a moving model alias.
+const MODEL = process.env.CLAUDE_PROMPTS_MODEL?.trim() || "claude-opus-5-5";
 const ONLY = new Set((process.env.CLAUDE_PROMPTS_CASES ?? "").split(",").map((s) => s.trim()).filter(Boolean));
 const LOG_DIR = process.env.CLAUDE_PROMPTS_LOG_DIR?.trim() || undefined;
 const COLS = 200, ROWS = 50;
@@ -115,9 +116,6 @@ Object.assign(process.env, {
   XDG_STATE_HOME: dir("xdg", "state"), XDG_CACHE_HOME: dir("xdg", "cache"), COTAL_HOME: cotalHome, CLAUDE_CONFIG_DIR: claudeConfig,
   ...credential,
 });
-// A profile that has run Claude once, with the work directory trusted.
-writeFileSync(join(claudeConfig, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, theme: "dark", projects: { [work]: { hasTrustDialogAccepted: true } } }), { mode: 0o600 });
-
 /** Launch artifacts of seats still open. On any exit, these and the scratch directory are removed. */
 const artifacts = new Set<string>();
 process.on("exit", () => {
@@ -387,6 +385,11 @@ function pluginCopy(name: string, seatArgs: string[]): string {
 }
 const SEAT_ARGS = ["--optimize-for-size", "--max-semi-space-size=1", SEAT_ENTRY];
 const plugin = pluginCopy("shimmed", SEAT_ARGS);
+// A managed launch needs the server declared in Claude's own profile.
+writeFileSync(join(claudeConfig, ".claude.json"), JSON.stringify({
+  hasCompletedOnboarding: true, theme: "dark", projects: { [work]: { hasTrustDialogAccepted: true } },
+  mcpServers: { cotal: { command: "node", args: SEAT_ARGS } },
+}), { mode: 0o600 });
 
 // ---- a seat: one real Claude Code, launched from the shipped launch material ------------------------
 
@@ -416,7 +419,7 @@ const READY = ["? for shortcuts", "(shift+tab to cycle)"];
 let seatSeq = 0;
 const open: Seat[] = [];
 
-async function launch(name: string, o: { launchOptions?: Record<string, unknown>; plugin?: string; seatArgs?: string[] } = {}): Promise<Seat> {
+async function launch(name: string, o: { launchOptions?: Record<string, unknown>; managed?: boolean; askPermissions?: boolean; plugin?: string; seatArgs?: string[] } = {}): Promise<Seat> {
   const actor = `pp${++seatSeq}`;
   runLabel.set(actor, name);
   const who: Who = { owner: A, actor, uid: mintLifecycleUid(), kind: "managed-agent" };
@@ -427,9 +430,9 @@ async function launch(name: string, o: { launchOptions?: Record<string, unknown>
   const spec = claudeConnector.buildLaunch({
     space, name: actor, servers: SERVERS, lifecycleUid: who.uid, model: MODEL, events: false,
     userAuth: { owner: who.owner, actor: who.actor, sentinelCredsPath: sentinelPath, bearerCmd: [process.execPath, join(bearerDir, "bearer.mjs"), whoFile] },
-    // The account's own default can be auto mode, which asks nothing. Every case runs in default mode
-    // unless it names another, the way an operator passes `--opt permission-mode=<mode>`.
-    launchOptions: { "permission-mode": "default", ...o.launchOptions },
+    ...(o.managed ? { cwd: work } : {}),
+    ...(o.askPermissions ? { askPermissions: true, launchOptions: o.launchOptions ?? {} }
+      : { launchOptions: { "permission-mode": "default", ...o.launchOptions } }),
   });
   for (const a of spec.artifacts ?? []) artifacts.add(a);
   const args = [...spec.args];
@@ -671,9 +674,106 @@ const decisionOf = (h: HookRun | undefined) => printed(h)?.hookSpecificOutput?.d
 /** Each card the run showed for `id`, so a case can say what no card claims. */
 const cardsOf = (id: string) => (timelines.get(id)?.states ?? []).join(" ");
 const NO_FALSE_CLAIM = /did not run|ran after|too late|late|stopped waiting/i;
+const ORIENTATION_TOOL = "mcp__cotal__cotal_orientation";
+const ORIENTATION_PROMPT = "Call the Cotal orientation tool once, then reply done.";
+const DENIED_ORIENTATION_PROMPT = "Call the Cotal orientation tool once. If it is unavailable or denied, call cotal_connection_status once instead. Then reply done.";
+const CONNECTION_STATUS_TOOL = "mcp__cotal__cotal_connection_status";
+const permissionRequested = (s: Seat, tool: string) => hooksOf(s, "PermissionRequest").some((h) => h.event.tool_name === tool);
+function toolResults(s: Seat, tool: string): unknown[] {
+  return hooksOf(s, "PostToolBatch").flatMap((h) => {
+    const calls = h.event.tool_calls as { tool_name?: string; tool_response?: unknown }[] | undefined;
+    return calls?.filter((call) => call.tool_name === tool).map((call) => call.tool_response) ?? [];
+  });
+}
+const gotOrientation = (s: Seat) => toolResults(s, ORIENTATION_TOOL).some((response) => JSON.stringify(response)?.includes("Identity state: bound"));
 
 type Case = { name: string; run: (name: string) => Promise<void> };
 const cases: Case[] = [
+  {
+    name: "managed-mesh-tools",
+    run: async (name) => {
+      for (const askPermissions of [false, true]) {
+        const mode = askPermissions ? "askPermissions" : "permission-mode=default";
+        const s = await launch(name, { managed: true, askPermissions });
+        await s.say(ORIENTATION_PROMPT);
+        const result = await until(() => {
+          if (permissionRequested(s, ORIENTATION_TOOL)) return "asked";
+          return gotOrientation(s) && s.presence()?.status === "idle" ? "completed" : undefined;
+        }, 90_000, 200);
+        const prompts = await list(s);
+        check(`${name}: ${mode} completes the first Cotal call without a permission prompt`,
+          result === "completed" && !permissionRequested(s, ORIENTATION_TOOL) && prompts.open.length === 0 && prompts.closed.length === 0,
+          { result, prompts, screen: s.screen() });
+        if (result === "completed") {
+          const { hook } = await ask(s, touch(target("managed-bash")));
+          check(`${name}: ${mode} still prompts for Bash`, hook?.event.tool_name === "Bash", hook?.event.tool_name);
+        }
+        await s.close();
+      }
+    },
+  },
+  {
+    name: "managed-mesh-modes",
+    run: async (name) => {
+      for (const mode of ["acceptEdits", "plan", "dontAsk"]) {
+        const s = await launch(name, { managed: true, launchOptions: { "permission-mode": mode } });
+        await s.say(ORIENTATION_PROMPT);
+        const result = await until(() => {
+          if (permissionRequested(s, ORIENTATION_TOOL)) return "prompted";
+          if (!hooksOf(s, "Stop").length || s.presence()?.status !== "idle") return undefined;
+          if (gotOrientation(s)) return "completed";
+          if (toolResults(s, ORIENTATION_TOOL).some((response) => JSON.stringify(response)?.includes("don't ask mode"))) return "denied";
+          return undefined;
+        }, 30_000);
+        const expected = mode === "plan" ? "prompted" : mode === "dontAsk" ? "denied" : "completed";
+        check(`${name}: orientation in ${mode} is ${expected}`,
+          result === expected && (expected === "prompted" || (await list(s)).open.length === 0),
+          { result, screen: s.screen() });
+        await s.close();
+      }
+    },
+  },
+  {
+    name: "managed-mesh-permission-boundary",
+    run: async (name) => {
+      const f = target("operator-allow");
+      const s = await launch(name, { managed: true, launchOptions: { allowedTools: `Bash(touch ${f})` } });
+      await s.say(touch(f));
+      const ran = await until(() => permissionRequested(s, "Bash") ? "asked"
+        : existsSync(f) && s.presence()?.status === "idle" ? "completed" : undefined, 90_000);
+      check(`${name}: Claude honors an operator allow rule alongside the mesh rules`, ran === "completed", { ran, screen: s.screen() });
+      if (ran === "completed") {
+        const { p, hook } = await ask(s, "Call the Cotal endpoint inventory tool cotal_endpoints once, then reply done.");
+        check(`${name}: endpoint inventory still asks and is waiting for its owner`,
+          hook?.event.tool_name === "mcp__cotal__cotal_endpoints" && p.state.kind === "open" &&
+          (await until(() => s.presence()?.condition?.code === "approval", 10_000)) === true, p);
+        await answer(s, p, "deny");
+        if (await idle(s)) {
+          const { p: rolePrompt, hook: roleHook } = await ask(s, "Call cotal_anycast once with seq 1 to read a role request status, then reply done.");
+          check(`${name}: anycast follows Claude's native permission rules`,
+            roleHook?.event.tool_name === "mcp__cotal__cotal_anycast" && rolePrompt.state.kind === "open", rolePrompt);
+          await answer(s, rolePrompt, "deny");
+        } else {
+          throw new Error(`${name}: Claude did not finish the endpoint inventory turn`);
+        }
+      }
+      await s.close();
+
+      const denied = await launch(name, { managed: true, launchOptions: {
+        settings: JSON.stringify({ permissions: { deny: [ORIENTATION_TOOL] } }),
+      } });
+      await denied.say(DENIED_ORIENTATION_PROMPT);
+      const result = await until(() => {
+        if (permissionRequested(denied, ORIENTATION_TOOL)) return "asked";
+        if (gotOrientation(denied)) return "completed";
+        const fallback = toolResults(denied, CONNECTION_STATUS_TOOL).some((response) => JSON.stringify(response)?.includes("transportConnected"));
+        return fallback && hooksOf(denied, "Stop").length > 0 ? "blocked" : undefined;
+      }, 90_000);
+      check(`${name}: Claude's explicit deny wins over the exact orientation allow rule`,
+        result === "blocked" && (await idle(denied)) === true && !gotOrientation(denied) && (await list(denied)).open.length === 0,
+        { result, responses: toolResults(denied, ORIENTATION_TOOL), screen: denied.screen() });
+    },
+  },
   {
     name: "remote-allow",
     run: async (name) => {

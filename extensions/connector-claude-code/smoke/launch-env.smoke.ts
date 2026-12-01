@@ -23,7 +23,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
+import { configFromEnv, cotalToolSpecs } from "@cotal-ai/connector-core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
+import { CLAUDE_MESH_AUTO_ALLOWED_TOOLS } from "../src/mesh-permissions.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -191,6 +193,12 @@ check(
 // a managed launch with its `cwd`; a foreground launch has none and keeps Claude's own mode.
 const permissionModes = (args: string[]): string[] =>
   args.flatMap((a, i) => (a === "--permission-mode" ? [args[i + 1] ?? ""] : []));
+const allowedTools = (args: string[]): string[] => args.flatMap((a, i) => {
+  if (a !== "--allowedTools" && a !== "--allowed-tools") return [];
+  const end = args.findIndex((value, j) => j > i && value.startsWith("--"));
+  return args.slice(i + 1, end >= 0 ? end : undefined);
+});
+const allowedMeshTools = (args: string[]): string[] => allowedTools(args).filter((rule) => rule.startsWith("mcp__cotal"));
 // A managed launch needs a declared cotal server: this project's .mcp.json names one, so the cells
 // below launch; a cwd without one, under a user config without one, refuses.
 const managedRoot = mkdtempSync(join(tmpdir(), "cotal-launch-env-"));
@@ -228,6 +236,56 @@ check(
   JSON.stringify(permissionModes(promptedArgs)) === JSON.stringify(["default"]),
   permissionModes(promptedArgs),
 );
+const expectedMeshRules = CLAUDE_MESH_AUTO_ALLOWED_TOOLS.map((name) => `mcp__cotal__${name}`);
+check("a managed seat in an explicit prompting mode pre-allows exactly the named mesh tools",
+  JSON.stringify(allowedMeshTools(promptedArgs)) === JSON.stringify(expectedMeshRules), promptedArgs);
+check("default bypass mode and a foreground launch do not add a Cotal MCP allow rule",
+  [defaultArgs, foregroundArgs].every((args) => allowedMeshTools(args).length === 0));
+
+const offered = cotalToolSpecs(configFromEnv({ COTAL_NAME: "smoke", COTAL_SPACE: "smoke" }), "claude-code")
+  .map(({ name }) => name).sort();
+const classifications = ["tool-specs", "tool-specs-inbox", "tool-specs-manager"].flatMap((file) => {
+  const source = readFileSync(new URL(`../../connector-core/src/${file}.ts`, import.meta.url), "utf8");
+  return [...source.matchAll(/name: "(cotal_[a-z_]+)",\s*claudePermission: "(mesh|native)"/g)];
+});
+const classified = classifications.map(([, name]) => name).sort();
+const meshNames = [...CLAUDE_MESH_AUTO_ALLOWED_TOOLS].sort();
+check("every managed tool has exactly one deliberate permission classification",
+  JSON.stringify(offered) === JSON.stringify(classified), { offered, classified });
+check("only tools classified for mesh access are named in the private launch allowlist",
+  JSON.stringify(classifications.filter(([, , permission]) => permission === "mesh").map(([, name]) => name).sort()) === JSON.stringify(meshNames));
+
+for (const page of ["claude-connector-reference", "connect-claude", "connectors"]) {
+  const text = readFileSync(new URL(`../../../docs/${page}.mdx`, import.meta.url), "utf8");
+  const lists = text.split("Cotal tools pre-allowed: ").slice(1).map((part) =>
+    [...(part.split("\n", 1)[0] ?? "").matchAll(/`(cotal_[a-z_]+)`/g)].map((m) => m[1]).sort());
+  check(`${page} names exactly the pre-allowed Cotal tools`, lists.length === 1 && JSON.stringify(lists[0]) === JSON.stringify(meshNames), lists);
+}
+
+for (const mode of ["acceptEdits", "plan", "dontAsk", "auto", "bypassPermissions", "future-mode"]) {
+  const spec = claudeConnector.buildLaunch({ space: "smoke", name: "claude-mode", events: false, cwd: managedCwd,
+    launchOptions: { "permission-mode": mode } });
+  const addsMeshRules = mode === "acceptEdits";
+  check(`a managed ${mode} launch keeps its native mode and only adds explicitly scoped rules`,
+    permissionModes(spec.args)[0] === mode && JSON.stringify(allowedMeshTools(spec.args)) === JSON.stringify(addsMeshRules ? expectedMeshRules : []), spec.args);
+  discardLaunchArtifacts(spec.artifacts ?? []);
+}
+
+for (const key of ["allowedTools", "allowed-tools"]) {
+  const own = claudeConnector.buildLaunch({ space: "smoke", name: "claude-own-allow", events: false, cwd: managedCwd,
+    launchOptions: { "permission-mode": "default", [key]: "Bash(touch *)", disallowedTools: "mcp__cotal__cotal_inbox" },
+  });
+  check(`an operator's ${key} value shares one native allow flag and keeps the deny rule`,
+    own.args.filter((arg) => arg === "--allowedTools" || arg === "--allowed-tools").length === 1 &&
+      allowedTools(own.args).includes("Bash(touch *)") && allowedMeshTools(own.args).length === expectedMeshRules.length &&
+      own.args[own.args.indexOf("--disallowedTools") + 1] === "mcp__cotal__cotal_inbox", own.args);
+  discardLaunchArtifacts(own.artifacts ?? []);
+  const empty = claudeConnector.buildLaunch({ space: "smoke", name: "claude-empty-allow", events: false, cwd: managedCwd,
+    launchOptions: { "permission-mode": "default", [key]: "" } });
+  check(`an empty ${key} value reaches Claude as a bare flag without automatic mesh rules`,
+    empty.args.at(-1) === `--${key}` && allowedMeshTools(empty.args).length === 0, empty.args);
+  discardLaunchArtifacts(empty.artifacts ?? []);
+}
 const skippedArgs = claudeConnector.buildLaunch({
   space: "smoke",
   name: "claude-5",
@@ -261,6 +319,8 @@ check(
   const settings = (args: string[]): string[] => args.flatMap((a, i) => (a === "--settings" ? [args[i + 1] ?? ""] : []));
   check("askPermissions launches a managed seat in Claude's default mode, not bypass", JSON.stringify(permissionModes(asking.args)) === JSON.stringify(["default"]), permissionModes(asking.args));
   check("askPermissions launches a foreground seat in the default mode too", JSON.stringify(permissionModes(foreground.args)) === JSON.stringify(["default"]), permissionModes(foreground.args));
+  check("askPermissions pre-allows the named mesh tools for managed seats only",
+    JSON.stringify(allowedMeshTools(asking.args)) === JSON.stringify(expectedMeshRules) && allowedMeshTools(foreground.args).length === 0);
   for (const option of [{ "permission-mode": "plan" }, { "dangerously-skip-permissions": "" }]) {
     const why = refusalOf({ askPermissions: true, launchOptions: option });
     check(`askPermissions with the launch option ${Object.keys(option)[0]} refuses the launch`, /askPermissions/.test(why) && why.includes(Object.keys(option)[0]!), why);
@@ -292,7 +352,7 @@ check(
 if (process.platform !== "win32") {
   const spec = claudeConnector.buildLaunch({ space: "smoke", name: "claude-10", events: false, cwd: managedCwd, askPermissions: true } as never);
   const dir = spec.env!.COTAL_CLAUDE_TURN_IMAGES ?? "";
-  const rules = spec.args.flatMap((a, i) => (a === "--allowedTools" ? [spec.args[i + 1] ?? ""] : []));
+  const rules = allowedTools(spec.args);
   check("the launch names a private image folder that is one of its artifacts",
     dir !== "" && (statSync(dir).mode & 0o777) === 0o700 && (spec.artifacts ?? []).includes(dir), { dir, artifacts: spec.artifacts });
   check("the model may read that folder without asking", rules.includes(`Read(/${dir}/**)`), rules);

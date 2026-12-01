@@ -54,5 +54,6 @@ export interface ToolCall {
  *  `cotalToolSpecs` in tool-specs.ts — including the empty case, so "no arguments" and "any arguments" cannot
  *  be confused by an author's omission. */
 export interface CotalToolSpecDecl extends Omit<CotalToolSpec, "schema"> {
+  claudePermission: "mesh" | "native";
   schema?: z.ZodRawShape;
 }

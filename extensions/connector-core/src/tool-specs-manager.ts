@@ -111,7 +111,7 @@ export function spawnResult(s: {
 export function managerToolSpecs(config: AgentConfig, source: string, env?: NodeJS.ProcessEnv): CotalToolSpecDecl[] {
   return [
     {
-      name: "cotal_spawn",
+      name: "cotal_spawn", claudePermission: "native",
       title: "Cotal: spawn a new teammate",
       description:
         "Start another agent on the mesh to do a job. It runs as its own process: it shows up on the roster, the user can watch it work, and any agent can message it. " +
@@ -298,7 +298,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       },
     },
     {
-      name: "cotal_feedback",
+      name: "cotal_feedback", claudePermission: "native",
       title: "Cotal: send beta feedback",
       description:
         "Send feedback about Cotal to its developers. With a configured feedback key it goes to the keyed beta intake; without one it goes to the public cotal.ai intake, which requires a contact email.",
@@ -334,7 +334,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       },
     },
     {
-      name: "cotal_despawn",
+      name: "cotal_despawn", claudePermission: "native",
       title: "Cotal: stop a teammate",
       description:
         "Stop a helper when its job is done, or stop yourself by leaving out name. The manager that started you then ends your process. This works only for an agent a manager started; a session someone connected by hand is refused. Graceful by default; pass graceful: false only for a hung agent.",
@@ -370,7 +370,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       },
     },
     {
-      name: "cotal_yield",
+      name: "cotal_yield", claudePermission: "mesh",
       title: "Cotal: yield a run turn",
       description:
         "Report the outcome of a workflow turn assigned to you. Use this only when your context contains a pending run turn; it does not start a workflow or resolve a checkpoint/ask.\n\nUsually finish your session turn normally: that yields `done` automatically. If you cannot progress, call `{\"status\":\"blocked\",\"note\":\"<what prevents progress>\"}`. To hand the assigned turn to another agent, call `{\"status\":\"handoff\",\"to\":\"<agent-name>\",\"note\":\"<handoff context>\"}`.\n\nWhen you hold several assigned turns, pass `turn` with the exact goal id from the relevant run-turn context block. Without `turn`, the oldest turn already shown to your session is selected. A turn that has not been shown cannot be yielded, and neither can one the run already settled, such as a turn whose deadline elapsed: that refusal names the turn and its deadline. A turn already yielded, including by the automatic `done` when your session turn ended, is refused the same way, and the refusal says how it was yielded. A successful reply confirms the turn was yielded, not that the whole workflow completed; the run's coordinator can inspect progress with `cotal_run` status.",
@@ -393,7 +393,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       },
     },
     {
-      name: "cotal_run",
+      name: "cotal_run", claudePermission: "native",
       title: "Cotal: run a workflow program",
       description:
         "Use for coordination with several steps, waits on a person, or work that must survive restarts. For one job done by one helper, use cotal_spawn. Use Cotal Lang to program multi-step coordination between agents: sequence work, run tasks in parallel, branch on results, wait for events, and request human decisions. Agents own their reasoning and conversations; the workflow specifies when they act and which outcomes determine the next step.\n\nBefore writing a program, read cotal_docs pages `workflows` and `lang-card`. Hosted execution requires a running execution-capable manager, the `run` capability, and issued caller authority. A managed agent on a user-auth mesh uses its own bearer command and selected participant manager; both its current grant and its direct parent's current grant must allow `run`. Open meshes, unsupported local user-mode hosts and execution-free control managers refuse hosted runs. `@cotal-ai/lang` provides validation and simulation separately; those are not verbs of this tool.\n\nSTART: pass `verb: \"start\"` and the program text in `source`. Example: `{\"verb\":\"start\",\"source\":\"await sleep(\\\"1s\\\", { name: \\\"first-run\\\" });\"}`. Optional `file` labels diagnostics only; it reads nothing from disk. The manager validates before recording the run and returns a runId. Acceptance is not completion.\n\nINSPECT: use `verb: \"status\"` with that `runId` for state and step journal, or `verb: \"ps\"` to list runs. Both are read-only. Report completion only after observing state `completed`; surface failures or unresolved steps.\n\nANSWER: first inspect status, then pass `verb: \"answer\"`, `runId`, the exact open `stepKey`, and, when requested, `value` matching the answer shape. An ask requires its requested record; a checkpoint can resolve without a value. `artifact` may name the evidence reviewed. Answer only with authority to make that decision; never invent an approval.\n\nRESUME: pass `verb: \"resume\"` and `runId` to continue a run from its recorded source. A held run appears as `released` in status. Do not start a duplicate run to continue it or resume one the manager is already driving.\n\nRuns continue independently of your session and can recover after a manager restart. Their channel effects are bounded by the starting credential's issued channel scope. To report that your assigned agent turn is blocked or handed off, use `cotal_yield` instead. Pass `instance` for the exact manager when an unbound user-auth caller has several managers; a failed pin does not fall back.",
@@ -480,7 +480,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       },
     },
     {
-      name: "cotal_persona",
+      name: "cotal_persona", claudePermission: "native",
       title: "Cotal: define a persona",
       description:
         "Save a persona that cotal_spawn can start by name. Most jobs need a persona written for them. For one job, pass persona to cotal_spawn instead, and save one here only when it is worth reusing. Reuse one from cotal_personas only when it really fits, such as a general reviewer. Every persona you save stays in the user's workspace after the helper stops. No cotal_* tool removes one: remove one you own with cotal_invoke, endpoint `manager`, command `remove-persona`, args `{ name }`; the operator removes any with `cotal persona remove <name>`. " +
@@ -586,7 +586,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       },
     },
     {
-      name: "cotal_personas",
+      name: "cotal_personas", claudePermission: "native",
       title: "Cotal: list or show personas",
       description:
         "Read the workspace persona catalog the manager owns (.cotal/agents). Omit `name` to list spawnable persona names (role, model, and a one-line description when you own the file). Pass `name` to show one card you own, including the persona body. Same ownership as cotal_persona: a file you do not own lists as a name only, while unauthorized, unknown, and unparseable shows are all not-found. Use this to see whether a name is taken before cotal_persona, or what a teammate's persona says, without shelling out. Pass `instance` to read one manager's catalog when the owner has several managers.",
