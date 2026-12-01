@@ -7826,6 +7826,11 @@ listing and, after it, MUST check again that the handle is still held, still cla
 and not expired, so two requests at once never both resolve it and a listing that ends after the
 120 s refuses. A listing that failed releases a claim the same request made. Every refusal is
 `failed-precondition`, `not-executed`, and MUST NOT fall back to reading the value as a session id.
+For an admitted handle, the Manager passes the resolved native id and host-only `resumeFromHandle`
+to the connector. The connector can refuse launch options that would select a different store or
+source or bypass the fork. The flag is neither a wire argument nor a persisted launch field.
+If the connector supports side-effect-free launch validation, the Manager validates the resolved
+handle launch before provisioning the seat.
 The resolved id forks as any `resume` does: the source session is not written. A Manager that
 restarts holds no handle. A `resume` that does not start with `ncs1_` is unchanged.
 

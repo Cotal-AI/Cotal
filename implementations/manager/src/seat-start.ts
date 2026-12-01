@@ -5,6 +5,7 @@ import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, c
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
+import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -527,6 +528,7 @@ export class SeatStart {
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact
     // session or the recorded assignment does not match this declaration.
     const exact = opts.resolved?.continuity === "exact";
+    const resumeFromHandle = isSessionHandle(opts.resume);
     const unsupported = this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, events })
       ?? (opts.firstCommand && this.firstCommandRefusal(runtime, { prompt, once: opts.once !== undefined }))
       ?? await this.choiceRefusal(connector, runtime, hostFields, { model, variant, modes: opts.modes })
@@ -540,6 +542,20 @@ export class SeatStart {
         reopenSession = readContinuityAssignment(this.config.workspaceRoot, { space: this.config.space, name: identityName, connector: agent, cwd: resolvedCwd ?? this.config.workspaceRoot });
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
+      }
+    }
+    if (resumeFromHandle && connector.supportsLaunchValidation) {
+      try {
+        connector.buildLaunch({
+          ...hostFields, space: this.config.space, name: identityName, role, configPath, model, variant,
+          modes: opts.modes, launchOptions, resume: opts.resume, resumeFromHandle: true, reopenSession,
+          cwd: resolvedCwd ?? this.config.workspaceRoot, events, eventPayloads,
+          prompt: reopenSession === undefined && opts.once === undefined ? prompt : undefined,
+          ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
+          validateOnly: true,
+        });
+      } catch (error) {
+        return { ok: false, error: rejectionText(error) };
       }
     }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
@@ -919,6 +935,7 @@ export class SeatStart {
         // control arg), never from `opts.resolved` — so the manifest launch path carries no resume by
         // construction. An unsupported connector throws here before any process is spawned.
         resume: opts.resume,
+        ...(resumeFromHandle ? { resumeFromHandle: true } : {}),
         reopenSession,
         // Initial prompt: the `--prompt` flag, or the manifest entry's `prompt:` on a resolved launch.
         // A reopened session already had its kickoff turn, so it is not submitted again. A once
