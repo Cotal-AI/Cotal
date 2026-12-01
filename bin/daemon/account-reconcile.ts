@@ -224,18 +224,6 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     try { await managers.disconnect(space, { account: true }); }
     finally { if (services.status(space).state !== "not-requested") await services.disconnect(space); }
   };
-  const observedState = (space: string) => {
-    if (saved.spaces[space]?.removedAt !== undefined) return "removed on this computer";
-    const service = services.status(space).state;
-    const hosted = managers.status(space), manager = hosted.state;
-    // An answering Manager lets the account launch here; one that lost its connection names why.
-    if (hosted.connection || manager === "answering") return hosted.connection?.state ?? "connected";
-    return managerOnly.has(space) ? manager : service;
-  };
-  const machineService = (space: string) => {
-    const service = services.status(space).state;
-    return managerOnly.has(space) || service === "connected" || service === "not-requested" ? undefined : service;
-  };
   let queue = Promise.resolve();
   const serial = <T>(run: () => Promise<T>): Promise<T> => {
     const next = queue.then(run);
@@ -337,6 +325,16 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       && signedIn.has(conflict.candidate) && desiredByOwner.get(conflict.candidate)?.has(space)
       ? { holder: conflict.holder, candidate: conflict.candidate } : undefined;
   };
+  const spaceView = (space: string, desired: boolean) => {
+    const removed = saved.spaces[space]?.removedAt !== undefined, managerOnlyHere = managerOnly.has(space);
+    const hosted = removed ? undefined : managers.status(space), service = services.status(space).state;
+    // An answering Manager lets the account launch here; one that lost its connection names why.
+    const observed = removed ? "removed on this computer" : hosted?.connection?.state ?? (hosted?.state === "answering" ? "connected" : managerOnlyHere ? hosted?.state ?? service : service);
+    const deferred = desired && !conflicts.has(space) && hosted?.windowsActivationDeferred === true;
+    const lastRefusal = refusals.get(space) ?? (deferred ? hosted.lastRefusal : undefined);
+    return { space, desired, observed, ...(!managerOnlyHere && service !== "connected" && service !== "not-requested" ? { machineService: service } : {}),
+      ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
+  };
   return { apply, localRemoval, localAddition, serial,
     accountHealth(owner: string, answering: boolean) { health.set(owner, answering ? 0 : (health.get(owner) ?? 0) + 1); },
     transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {
@@ -348,7 +346,10 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, retryAt, managerOnly, desiredByOwner, persist); report.forget(owner); },
     spacesForOwner: (owner: string): string[] => Object.entries(saved.spaces).filter(([, state]) => state.owner === owner && state.removedAt === undefined).map(([space]) => space),
     ownerForSpace: (space: string): string | undefined => saved.spaces[space]?.owner,
-    view: () => [...new Set([...desiredAll(), ...Object.keys(saved.spaces), ...readMeshRegistry().entries.filter(entry => connectedHere(entry.space)).map(entry => entry.space)])].map(space => ({ space, desired: desiredAll().has(space), observed: observedState(space), ...(machineService(space) ? { machineService: machineService(space)! } : {}), ...(refusals.has(space) ? { lastRefusal: refusals.get(space)! } : {}), custodyRecovery: recoveryFor(space) })),
+    view: () => {
+      const desired = desiredAll();
+      return [...new Set([...desired, ...Object.keys(saved.spaces), ...readMeshRegistry().entries.filter(entry => connectedHere(entry.space)).map(entry => entry.space)])].map(space => spaceView(space, desired.has(space)));
+    },
     settled: () => queue,
   };
 }

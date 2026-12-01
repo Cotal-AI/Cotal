@@ -104,6 +104,7 @@ const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: 
   slots: { command: "slots" },
   models: { command: "models" },
   listPersonas: { command: "list-personas" },
+  harnessSessions: { command: "harness-sessions" },
   launch: { command: "launch" },
   purge: { command: "purge" },
   resumePreserved: { command: "resume-preserved" },

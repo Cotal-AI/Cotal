@@ -9,6 +9,23 @@ The `opencode` connector runs the Cotal bridge as a native plugin inside an Open
 An attached OpenCode TUI uses the session that the plugin drives.
 [Connect OpenCode](connect-opencode.mdx) covers launch procedures.
 
+## Native controls [#native-controls]
+
+On OpenCode 2.0.20, an authenticated owner can read these kinds through `native-controls`:
+
+| Kind | What the seat returns |
+| --- | --- |
+| `mcp` | Configured servers and their native connection state. No endpoints, commands, headers or authentication details. |
+| `extensions` | Plugins loaded by the private server and its discovered skills, kept separate. No install catalog or plugin source paths. |
+| `sessions` | The current seat's own OpenCode session with an opaque ID and a generic title. The seat does not enumerate earlier launches, unrelated sessions or other worktrees. |
+| `accounts` | On a local static-auth seat, credential presence without identity or values. User-auth seats do not serve this kind because the execution host can share one credential profile across owners. An empty inventory does not establish that every provider is signed out. |
+| `rules` | Rules on the current session, without raw matchers or project-wide saved permissions. |
+| `settings` | The configured auto-update setting when the returned documents agree. No provider, agent or permission config is returned. |
+
+This dispatcher does not serve history, checkpoints, tasks, limits or hooks. It offers no actions.
+The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
+OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
+
 ## Version support
 
 OpenCode needs no setup step. The picker in `cotal setup` just records that you want it; there

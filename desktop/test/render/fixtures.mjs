@@ -2436,6 +2436,14 @@ export const scenarios = [
     assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
   } },
+  { name: "windows-deferred-space-restart", state: { platform: "win32", installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "refused", lastRefusal: "The installed release takes effect the next time the background service starts.", windowsActivationDeferred: true },
+  ] } }, expect: async page => {
+    const row = page.locator('#connected-spaces [data-space="acme-team"]');
+    assert.match(await row.textContent(), /The installed release takes effect the next time the background service starts\./);
+    assert.equal(await row.locator("button").count(), 1);
+    assert.equal(await row.getByRole("button", { name: /Restart background service/ }).isVisible(), true);
+  } },
   { name: "welcome", state: {} },
   { name: "four-steps", state: {}, expect: async page => assert.equal(await page.locator('#connection-view #journey li').count(), 4) },
   { name: "link", state: { link } },

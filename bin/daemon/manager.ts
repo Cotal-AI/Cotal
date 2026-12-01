@@ -16,7 +16,7 @@ import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerA
 import { remoteManagerClient } from "@cotal-ai/manager";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, findMesh, homeCotalDir, isCommandFailure, isDiskFull, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
-import { installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
+import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
@@ -74,6 +74,7 @@ export interface ProbeSession {
 export interface Live {
   view: HostedManager;
   startupFailure?: ManagerStartFailureCode;
+  deferredWindowsTarget?: string;
   agents?: HostedAgents;
   child?: ChildProcess;
   exited?: Promise<void>;
@@ -458,9 +459,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const file = refusalFile(l.view.space), directory = dirname(file);
     observeWrite(writes?.failed, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify({ ...l.view, startupFailure: l.startupFailure })); });
   };
-  const refuse = (l: Live, reason: string, next: string, code?: ManagerStartFailureCode) => {
+  const refuse = (l: Live, reason: string, next: string, code?: ManagerStartFailureCode, deferredWindowsTarget?: string) => {
     reason = safeDiagnostic(reason).slice(0, 1500);
     l.startupFailure = code;
+    l.deferredWindowsTarget = deferredWindowsTarget;
     l.view = { ...l.view, state: "refused", reason, lastRefusal: reason, next };
     persistRefusal(l);
     notify();
@@ -469,7 +471,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const status = (space: string): HostedManager => {
     const view = rawStatus(space);
     const code = view.state === "refused" ? startupFailure(space) : undefined;
-    return { ...view, hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(code ? { startupFailure: code } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
+    const target = code === "update-pending" ? live.get(space)?.deferredWindowsTarget : undefined;
+    return { ...view, hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
   };
   const cleanupRemedy = (space: string, instanceId: string | undefined, idpUrl?: string): string => cleanupRemedyForSpace(home, space, instanceId, idpUrl);
   const rawStatus = (space: string): HostedManager => {
@@ -754,6 +757,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     catch (error) {
       const reason = `${CONNECTOR_SETUP_REFUSAL}: ${error instanceof Error ? error.message : String(error)}`;
       if (error instanceof ReplacedDaemonGeneration) {
+        const deferred = deferredWindowsManagerStart(error.installed, daemonHome);
+        if (deferred) return refuse(l, deferred.reason, deferred.next, "update-pending", error.installed);
         const paths = daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome);
         let next: string;
         if (daemonStartedByOwnedService(paths, daemonHome)) {

@@ -190,9 +190,10 @@ function base(name: string, provider: MockProvider | undefined, mockModel: strin
 /** OpenCode 2.x (`opencode serve`). On the mock, the sandbox's global opencode.json names an
  *  openai-compatible provider at the mock; the connector's own config layer merges over it. */
 export function opencode(provider: MockProvider | undefined): Harness {
-  const b = base("opencode", provider, "mock/mock-model", "anthropic/claude-sonnet-4-5");
+  const b = base("opencode", provider, "mock/gpt-6.2-sol", "openai/gpt-6.2-sol");
   return {
     ...b,
+    otherModel: b.mock ? "mock/mock-model-2" : b.otherModel,
     supports: { askPermissions: true, reasoningEvents: true },
     setup({ config, cwd, home }, p) {
       if (!b.mock) {
@@ -201,12 +202,18 @@ export function opencode(provider: MockProvider | undefined): Harness {
       }
       const file = {
         $schema: "https://opencode.ai/config.json",
-        provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "mock" }, models: Object.fromEntries(MOCK_MODELS.map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true }])) } },
+        autoupdate: false,
+        provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "mock" }, models: Object.fromEntries(["gpt-6.2-sol", "mock-model-2"].map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true }])) } },
+        mcp: {
+          "native-live-connected": { type: "local", command: [process.execPath, join(cwd, "native-live-mcp.cjs")] },
+          "native-live-unavailable": { type: "local", command: [join(cwd, "native-live-no-such-server")] },
+        },
       };
       // The global config, as an operator's provider sits, and the seat folder's project config,
       // which every OpenCode server started there reads under the connector's own layer.
       writeJson(join(config, "opencode", "opencode.json"), file);
       writeJson(join(cwd, "opencode.json"), file);
+      opencodeNativeFixtures(cwd);
       return { env: {} };
     },
     writeFilePrompt: (file) => say(`Create a file named ${file} in the current folder containing the word done, using your bash tool, then say finished.`, `TOOL:bash:{"command":"echo done > ${file}","description":"write the file"}`),
@@ -228,6 +235,25 @@ export function opencode(provider: MockProvider | undefined): Harness {
       },
     },
   };
+}
+
+function opencodeNativeFixtures(cwd: string): void {
+  const skill = join(cwd, ".opencode", "skills", "native-live-skill");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), "---\nname: native-live-skill\ndescription: A local fixture for reading the skill catalog.\n---\nFollow the user's instructions.\n");
+  writeFileSync(join(cwd, "native-live-mcp.cjs"), `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", line => {
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  const result = request.method === "initialize" ? {
+    protocolVersion: request.params.protocolVersion,
+    serverInfo: { name: "native-live-connected", version: "1" },
+    capabilities: { tools: {} },
+  } : request.method === "tools/list" ? { tools: [] } : {};
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
+});
+`);
 }
 
 /** pi runs the embedded connector. On the mock, the suite adds a provider and a skill to its profile. */

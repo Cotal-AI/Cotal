@@ -723,6 +723,12 @@ need, run the original command and Cotal options using the installed `cotal` exe
 
 On Linux, repeating `cotal daemon install` verifies an unchanged recorded service from this installation. It leaves the unit, receipt and running daemon unchanged. It reports `Already installed` when the unit is enabled and linger is on. Otherwise, it reports why autostart is unavailable or could not be verified. `cotal daemon status` reports confirmed autostart problems even when the daemon is running. A modified source or another installation still refuses installation.
 
+If the Linux service record is missing and the existing unit can be verified, `cotal daemon install`
+restores the record without starting or stopping the service or changing automatic start.
+On Linux and Windows, choose **Repair** in the app if the record is damaged. Repair restores the
+record when it can verify the existing unit or task. It leaves the running service and its agents alone.
+From a terminal, run `cotal daemon repair` to check a damaged record.
+
 When the running service's own cached report says an application is missing, and this shell can run that application, `cotal status` and `cotal setup` say the background service cannot see it and name `cotal daemon setup` as the step to run when no agent is running on this computer. They name that command only while one sign-in is unexpired, the recorded unit pins this installation, this shell's PATH holds only absolute entries, and no unfinished service repair is recorded. The report is the service's first status-watch frame, which does not probe. They stay quiet with no report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a unit another installation recorded, a relative PATH entry, an unfinished service repair, or a local setup destination. The report itself changes nothing. macOS and Windows take the same path and are untested.
 
 On Linux, if a daemon already answers but there is no install receipt or service unit, desktop
@@ -1687,7 +1693,8 @@ process answers on, removes nothing and refuses `CONFLICT` (`ALREADY_RUNNING`), 
 When a process answers, the refusal says another process is listening at that path and `serve` does
 not start until it releases it, and Next names `ss -xlp` and `fuser <path>` to find that process. A
 clean shutdown or a refused socket check clears the record, so a socket at the path afterwards
-is refused the same way, and the reason says the record names no socket. A start that fails before
+is refused the same way. Inspect the reported socket path with your operating system before changing it.
+Retrying cannot start this daemon while the unrecorded socket remains there. A start that fails before
 checking the socket, such as a runtime-directory permission refusal, preserves its predecessor's
 record while releasing the lock. Once the directory is corrected, the next start can recover the
 same dead socket. A non-socket entry there refuses `PERMISSION_DENIED` (`SOCKET_NOT_SOCKET`) and
