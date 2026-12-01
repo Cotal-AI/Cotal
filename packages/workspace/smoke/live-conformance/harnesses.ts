@@ -13,7 +13,8 @@
  */
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { RunCtx, SeatProbe } from "./cells.js";
+import type { Cell, RunCtx, SeatProbe } from "./cells.js";
+import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
 import type { MockProvider } from "./mock-provider.js";
 
 export type Route = "mock" | "real";
@@ -61,6 +62,8 @@ export interface Harness {
   modelAtProvider?: (since: number) => string;
   /** Per settable option: change it and observe its effect. Answers "ok: ..." or what failed. */
   readonly optionEffect?: Record<string, (p: SeatProbe, ctx: RunCtx, set: SetOption) => Promise<string>>;
+  /** The harness's own native control cells (16 to 24), by number with their names. */
+  readonly nativeCells?: Readonly<Record<number, readonly [string, Cell]>>;
 }
 
 export const route = (): Route => (process.env.COTAL_LIVE_PROVIDER === "real" ? "real" : "mock");
@@ -131,6 +134,7 @@ export function codex(provider: MockProvider | undefined): Harness {
       return skill ? { name: skill.name, target: "skill", args: (t) => say(`Reply with ${t}.`, `ECHO:${t}`), expectToken: mock } : undefined;
     },
     modelAtProvider: mockSaw(provider),
+    nativeCells: CODEX_NATIVE_CELLS,
     optionEffect: {
       "collaboration-mode": async (p, ctx, set) => {
         const r = await set("plan");
