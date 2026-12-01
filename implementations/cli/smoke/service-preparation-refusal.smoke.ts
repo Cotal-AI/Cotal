@@ -584,7 +584,11 @@ if (process.platform === "linux") {
   writeFileSync(file, definition(join(dir, "nosuch.sh")));
   const missingAdd = run(["service", "add", "moved", "--file", file, "--space", "b1"]);
   check("add of an executable that does not exist refuses DEPENDENCY_UNAVAILABLE, exit 2, naming it and the field to correct",
-    unavailable(missingAdd, `the declared executable ${join(dir, "nosuch.sh")} does not exist`, "correct launch.executable in the definition, then run the command again"), shown(missingAdd));
+    unavailable(missingAdd, `the declared executable ${join(dir, "nosuch.sh")} does not exist`, "correct the program path in --exec or launch.executable in the definition file, then run the command again"), shown(missingAdd));
+  for (const [program, cwd, option] of [[join(dir, "nosuch.sh"), work, "--exec"], [script, join(dir, "nosuch-dir"), "--cwd"]] as const) {
+    const missing = run(["service", "add", "moved", "--exec", JSON.stringify(program), "--cwd", cwd, "--space", "b1"]);
+    check(`a missing path supplied on the command line names ${option} as the correction`, missing.status === 2 && missing.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && missing.envelope.error.remedy?.includes(option) === true, shown(missing));
+  }
   writeFileSync(file, definition(script));
   check("rig: the definition is saved", run(["service", "add", "moved", "--file", file, "--space", "b1"]).status === 0);
   renameSync(script, `${script}.moved`);
