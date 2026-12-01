@@ -1,6 +1,6 @@
 # Access rules for every entity
 
-Status: design draft, revision 27, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 28, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
@@ -10,12 +10,12 @@ re-pinned in revision 27, the `AGENT_COMMANDS` range included, are at aa8c6ee6d2
 general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities
 and we have access, and somehow it needs to be general."
 
-Revision 27 answers the confirming read of revision 26 against main. The earlier revisions are in the
-pull request's history. What happens when a space turns scoped discovery on, in short: an agent's event
-posts move to a rail of their own that no channel pattern covers, retained reads under a channel pattern
-and of event channels go through the trusted history reader, and the size bound is on before any change
-that alters a compiled row. Hiding a member's agent then needs no deny row and no history grant on any
-other member's credential.
+Revision 28 answers the first read of the SPEC text drawn from revision 27. The earlier revisions are in
+the pull request's history. What happens when a space turns scoped discovery on, in short: an agent's
+event posts move to a rail of their own that no channel pattern covers, retained reads under a channel
+pattern and of event channels go through the trusted history reader, and the size bound is on before any
+change that alters a compiled row. Hiding a member's agent then needs no deny row and no history grant
+on any other member's credential.
 
 ## Why
 
@@ -1138,7 +1138,9 @@ space owner's repair operations in step 1 of the decision. A server-directed wak
 mention of a hidden target is not made. Text a member writes in a post is out of scope.
 
 Scoped discovery withdraws or replaces every read that can return a hidden record. The SPEC text MUST
-carry this closed list with a test per row, and a later server view joins the list before it ships.
+carry this list with a test per row, and an implementation maps every answer it serves that can carry
+a governed entity to a row, to a path under `message` or to a stated disclosure, and serves no unmapped
+answer in a scoped space.
 Review rounds built the list by reading main, and each round found a read the one before had missed.
 Reading will not show it complete. Measurement 8 does that mechanically, for this list, for the paths
 under `message` and for the commands of the principal route and the Manager.
@@ -1236,9 +1238,21 @@ The SPEC text states the decision and a cost bound, not an index. The scale revi
 evaluation at 4 x 10^8 pairs for 20,000 agents and at about 10^4 when equal subjects are decided once.
 Sharing is allowed only under the equality condition in "Decision".
 
-Credential reissue caused by a policy change is the authority's own act. It runs under its own budget
-and MUST NOT be counted against the connect rate limits that protect the exchange from clients
-(600 per owner per minute by default on main). How a sweep reads the broker's connection list is
+Credential reissue caused by a policy change is the authority's own act. It runs under the
+authority's reissue budget, which is finite and is not counted against the connect rate limits that
+protect the exchange from clients (600 per owner per minute by default on main). The budget counts
+credentials reissued in a window, per space and within it per member, and each member's limit is set
+below the space's so no one member can spend it. Every reissue a write causes counts against the space
+and against the member the writer acts for, within the writer's reach as well as outside it, so
+toggling a rule on one's own agents is bounded too. A retirement or end of lifecycle that a member's
+own principal requested counts against that member. When either count is spent, a write that newly
+allows access is refused, nothing is stored, and the reason names the budget and when it refills. A
+write that only withdraws access, a loss nobody wrote and a change with no compiled effect always
+proceed, and their reissues wait for room in later batches without postponing revocation or eviction.
+A loss no member requested is charged to nobody, and an activation is charged under rule 7: each
+follows a write or a lifecycle that the budget or the exchange limit already bounded. The numbers are
+deployment settings, and a later SPEC revision gives defaults. The space owner's switch runs as
+resumable batches over as many windows as it needs. How a sweep reads the broker's connection list is
 part of measurement 4.
 
 ## Consistency
@@ -1443,16 +1457,17 @@ history of their own entities is an owner decision (12).
   evaluator serves today's access: the stock baseline, and any base §15 rule already stored. It
   writes no policy.
 - **Old clients.** A client session declares at credential exchange and at each renewal that it reads
-  through scoped discovery. The declaration belongs to that session. It can only reduce what the
-  session is offered and never restores a bulk read, and one upgraded session says nothing about a
-  person's other sessions. In a space with the setting on, a session that has not declared it gets
-  no credential, and the refusal names the update. The space owner sees the counts before turning
-  the setting on, which is where the interruption is chosen (decision 7). A principal that is asleep
-  at the switch and wakes on an old client is refused the same way. Base §15.5 says a policy change
-  alone must not make a wake refuse. The space owner's explicit switch is an exception to that
-  sentence, counted in the preview apart from stopped sessions and put to the owner in decision 7.
-  The switch that a member's first hide causes makes no such exception. It waits until no such
-  principal is left.
+  through scoped discovery. The declaration belongs to that session. It can only reduce what the session
+  is offered and never restores a bulk read, and one upgraded session says nothing about a person's
+  other sessions. In a space with the setting on, a session that has not declared it gets no credential,
+  and the refusal names the update. That refusal comes only after the exchange's proof verifies, so an
+  unauthenticated caller learns nothing about the space's setting. The space owner sees the counts
+  before turning the setting on, which is where the interruption is chosen (decision 7). A principal
+  that is asleep at the switch and wakes on an old client is refused the same way. Base §15.5 says a
+  policy change alone must not make a wake refuse. The space owner's explicit switch is an exception to
+  that sentence, counted in the preview apart from stopped sessions and put to the owner in decision 7.
+  The switch that a member's first hide causes makes no such exception. It waits until no such principal
+  is left.
 - **Launch edges.** Recording a parent's permanent ID starts dormant, as "A forbid on a launcher"
   says. Installing the release refuses no running child.
 - **Running agents.** Reissue follows "Who is reissued" under "Enforcement". Channel and `call` rules
@@ -1776,7 +1791,8 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     traffic. The owner chose 65,024 B on every mint path, and §13.9 is reworded to say so, with the
     precommit refusal of §15.5 for a write that does not fit. Carrying such a write another way would be
     its own enforcement path with its own cost and is not proposed. A client check of a credential it
-    receives moves with the bound, such as the Manager's check of a run's credentials at 16,384 B
+    receives accepts up to 65,024 B in every space, since the issuer enforces the lower gate where the
+    switch is off, such as the Manager's check of a run's credentials at 16,384 B
     (`implementations/manager/src/remote-authority.ts:134`). A bound is switched on per space after a
     census of the credentials already above it, and no unchanged renewal is refused before that. The
     switch comes first: no policy change that alters a compiled row is storable in a space before its
