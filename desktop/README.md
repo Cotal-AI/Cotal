@@ -100,7 +100,27 @@ After verification, installation blocks new app operations and gives existing re
 
 Replacement and relaunch run together. On macOS, the background service's existing generation watcher handles activation and waits for running agent seats. On Windows, the guarded NSIS installer prepares and restarts the background service task in update mode, refuses while agent seats are running, and records its outcome for the relaunched app session. The app shows any waiting or refusal reason and says **Updated** only when the target background service and readable agent and ready application inventories are confirmed. A failed download or installation reports its reason and keeps the installer link.
 
-Linux deb/rpm builds require the matching platform installer because package installation needs administrator rights. There is no automatic rollback. The app does not update a command line installed separately through npm or the shell installer.
+Linux deb/rpm builds configured for a signed repository check for updates on a system timer. The **Install updates automatically** switch applies to everyone who uses Cotal on the computer. Off reports a new version without installing it. **Check now** checks the repository and **Update now** installs the offered package. The package update leaves the background service, Managers and agents running. **Restart to update** reopens the app on the installed version. Linux builds without a configured repository still use the matching installer. There is no automatic rollback. The app does not update a command line installed separately through npm or the shell installer.
+
+The package enables the timer when it first creates updater state, including on an upgrade from an installer-only build. An administrator's mask or unit override takes precedence, and upgrades with existing updater state preserve disabled timers and the Off setting. After an automatic update fails, **Check again** checks without installing. Failed and unsupported updates also offer the matching installer when Settings can verify a release asset, or the release page.
+
+The DEB and RPM pre-removal hook blocks new update jobs and drains active workers. If a job already holds the package manager's transaction lock, removal may wait or report a lock error. Debian 12 and Fedora 44 both reported a lock error in the lifecycle test and removed successfully on retry. The updater service orders after `network-online.target`, uses nice level 10 and idle I/O scheduling, and has a 30-minute start timeout. Its units do not recreate a missing `/var/lib/cotal-package-update` directory. Reinstalling the configured package can recreate it, but cannot recover a deleted Off preference.
+
+### Build Linux package repositories
+
+`desktop/scripts/build-linux-repository.sh` stages existing Cotal `.deb` and `.rpm` files in a new directory. Set `COTAL_LINUX_REPO_SIGNING_FINGERPRINT` to the full fingerprint of the signing key in `GNUPGHOME`. Use `apt-ftparchive`, `dpkg-deb` and GnuPG for Debian packages, and `rpm`, `rpmsign`, `createrepo_c` and GnuPG for RPM packages. Run the script with `bash`, passing the output directory and the package files.
+
+The script writes a signed `stable` apt repository under `apt/` and a signed RPM repository per architecture under `rpm/`. APT verifies `InRelease` and the package index hashes. RPM packages are signed before the metadata is generated, and `repomd.xml.asc` signs the repository metadata. The source packages are unchanged. The script does not upload anything or add a repository to the machine.
+
+APT metadata expires after 14 days. Refresh the signed metadata before it expires, even when there is no new desktop version. RPM metadata has no equivalent expiry in this setup. The updater reads `Acquire::http::Proxy` and `Acquire::https::Proxy` from APT, including host-specific overrides and `DIRECT`. It does not import proxy discovery commands, hooks, sources, trust overrides or cache settings. The updater uses its own source, key and cache.
+
+Do not set the release repository URL until the HTTPS repository is published and the signed metadata is reachable. Tagged installers point at that URL once set. The workflow stages signed files but does not publish them or enforce the publication check.
+
+To build a package that carries the updater, run `node desktop/scripts/prepare-linux-repository.mjs <repository-address> <public-key.asc>` and pass the returned configuration path to the Tauri build with `--config`. The address must use HTTPS or literal loopback HTTP for testing. The signing key stays in the repository builder. The package carries only the public key. Use a disposable system for an end-to-end test.
+
+Run `bash desktop/scripts/check-linux-repository.sh apt desktop/scripts/build-linux-repository.sh` inside a disposable Debian container. Run the same check with `rpm` inside a disposable Fedora container with `rpm-build` and DNF. Each check builds two versions of a fixture package and makes two short-lived test keys. It upgrades the fixture through the repository with the pinned key and rejects metadata signed with the other key. The APT check also rejects expired metadata signed with the pinned key.
+
+Before a signed Linux release, run `bash desktop/scripts/check-linux-package-lifecycle.sh deb desktop` and `bash desktop/scripts/check-linux-package-lifecycle.sh rpm desktop` in disposable Debian and Fedora LXD systemd containers with the desktop source copied in. CI does not run this release check. It uses real package managers and a loopback repository to check installer-only migration, administrator timer settings, removal during updates, and the Debian proxy path.
 
 ## Develop
 

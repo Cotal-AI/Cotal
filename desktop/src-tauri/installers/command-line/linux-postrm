@@ -1,7 +1,36 @@
 #!/bin/sh
 # Removes the /usr/bin/cotal link on package removal (deb: remove, purge or abort-install;
 # rpm: no installed copy left), only while it still points at this package's command.
-case "$1" in remove | purge | abort-install | 0) ;; *) exit 0 ;; esac
+case "$1" in
+  remove | purge | abort-install | 0) remove_cli=yes ;;
+  upgrade | 1) remove_cli=no ;;
+  *) exit 0 ;;
+esac
 link=/usr/bin/cotal
-if [ -L "$link" ] && [ "$(readlink "$link")" = /usr/lib/Cotal/bin/cotal ]; then rm -f "$link"; fi
+if [ "$remove_cli" = yes ] && [ -L "$link" ] && [ "$(readlink "$link")" = /usr/lib/Cotal/bin/cotal ]; then rm -f "$link"; fi
+owned_link() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
+unlink_owned() { if owned_link "$1" "$2"; then rm -f -- "$1"; fi; }
+timer=/usr/lib/systemd/system/cotal-package-update.timer
+wants=/etc/systemd/system/timers.target.wants/cotal-package-update.timer
+if [ ! -e "$timer" ] && { owned_link "$wants" "$timer" ||
+  owned_link /etc/apt/sources.list.d/cotal-desktop.sources /usr/lib/Cotal/cotal-system.sources ||
+  owned_link /etc/yum.repos.d/cotal-desktop.repo /usr/lib/Cotal/cotal.repo ||
+  [ -d /var/lib/cotal-package-update ]; }; then
+  if [ -d /var/lib/cotal-package-update ]; then touch /var/lib/cotal-package-update/removing || exit $?; fi
+  if [ -d /run/systemd/system ]; then
+    systemctl stop cotal-package-update.timer 2>/dev/null || :
+    if [ "$remove_cli" = yes ]; then
+      systemctl stop cotal-package-update@scheduled.service cotal-package-update@install.service \
+        cotal-package-update@check.service cotal-package-update@enable.service cotal-package-update@disable.service 2>/dev/null || :
+    fi
+  fi
+  unlink_owned /etc/apt/sources.list.d/cotal-desktop.sources /usr/lib/Cotal/cotal-system.sources
+  unlink_owned /etc/yum.repos.d/cotal-desktop.repo /usr/lib/Cotal/cotal.repo
+  unlink_owned "$wants" "$timer"
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || :
+  fi
+  rm -f -- /var/lib/systemd/timers/stamp-cotal-package-update.timer
+  rm -rf -- /var/lib/cotal-package-update
+fi
 exit 0

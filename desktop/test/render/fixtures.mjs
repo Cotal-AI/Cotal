@@ -32,6 +32,7 @@ export function nativeStub(scenario) {
         state.appChecks = [...(state.appChecks ?? []), { manual: args?.manual === true }];
         if (state.nativeCheckError) throw new Error("Native check unavailable");
         if (state.nativeCheckPending) await new Promise(() => {});
+        if (args?.manual && state.manualCheckResult) state.appUpdate = state.manualCheckResult;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
       if (command === "app_update_receipt") return state.appReceipt;
@@ -39,7 +40,10 @@ export function nativeStub(scenario) {
       if (command === "app_update_apply") {
         state.appApplies = [...(state.appApplies ?? []), { explicit: args.explicit }];
         if (state.applyError) throw state.applyError;
-        if (state.applyResult) return state.applyResult;
+        if (state.applyResult) {
+          if (state.linuxPackage) state.appUpdate = state.applyResult;
+          return state.applyResult;
+        }
         return state.appUpdate ?? { phase: "unconfigured" };
       }
       if (command === "move_to_applications") {
@@ -1077,7 +1081,56 @@ export const scenarios = [
     expect: async page => { assert.deepEqual(await page.evaluate(() => window.__renderState.appChecks), [{ manual: false }, { manual: true }]); },
   })),
 
-  // #11267: on Linux the app has no built-in updater, so Check now reads the release feed itself.
+  { name: "linux-signed-package-update", state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", linuxPackage: "deb", autoUpdates: true,
+      appUpdate: { phase: "available", version: "0.161.0" }, applyResult: { phase: "ready", version: "0.161.0" }, update },
+    act: async page => { await page.click("#view-settings"); await page.click("#check-updates"); },
+    expect: async page => {
+      await page.waitForFunction(() => window.__renderState.appChecks.some(check => check.manual) && !document.querySelector("#check-updates").disabled);
+      assert.equal(await page.locator("#update-preference-label").textContent(), "Install updates automatically");
+      await page.uncheck("#update-preference");
+      await page.waitForFunction(() => window.__renderState.autoUpdates === false);
+      assert.equal(await page.locator("#restart-update").textContent(), "Update now");
+      assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+      await page.click("#restart-update");
+      await page.waitForFunction(() => document.querySelector("#restart-update").textContent === "Restart to update");
+      assert.equal(await page.locator("#settings-update-summary").textContent(), "Cotal 0.161.0 is installed. Restart Cotal to use it.");
+      const state = await page.evaluate(() => window.__renderState);
+      assert.deepEqual(state.appApplies, [{ explicit: true }]);
+      assert.equal(state.linuxChecks ?? 0, 0);
+    },
+  },
+
+  ...[["unsupported", true], ["failed", true], ["failed", false]].map(([phase, asset]) => ({
+    name: `linux-signed-package-${phase}${asset ? "" : "-release-page"}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", linuxPackage: "rpm", autoUpdates: true, update, linuxFeedVersion: "0.161.0",
+      releaseAssets: asset ? [{ name: "Cotal-0.161.0-1.x86_64.rpm", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal-0.161.0-1.x86_64.rpm" }] : [],
+      appUpdate: { phase, reason: phase === "failed" ? "Another software update is running." : "Automatic updates need DNF on this Linux system." }, manualCheckResult: { phase: "current" } },
+    act: async page => { await page.click("#view-settings"); },
+    expect: async page => {
+      await page.waitForFunction(expected => document.querySelector("#settings-update-summary").dataset.updateState === expected, phase);
+      assert.equal(await page.locator("#settings-download-row").isVisible(), true);
+      assert.equal(await page.locator("#restart-update").isVisible(), false);
+      assert.equal(await page.locator("#check-updates").isVisible(), phase === "failed", "only an unsupported updater hides Check again");
+      await page.getByRole("button", { name: asset ? "Download update" : "Open release page" }).click();
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      const state = await page.evaluate(() => window.__renderState);
+      assert.equal(state.openedUrls.at(-1), asset
+        ? "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal-0.161.0-1.x86_64.rpm"
+        : "https://github.com/Cotal-AI/Cotal/releases/tag/v0.161.0");
+      assert.deepEqual(state.appApplies ?? [], []);
+      if (phase === "failed") {
+        assert.deepEqual(state.appChecks.filter(check => check.manual), []);
+        await page.getByRole("button", { name: "Check again" }).click();
+        await page.waitForFunction(() => document.querySelector("#settings-update-summary").dataset.updateState === "current");
+        const recovered = await page.evaluate(() => window.__renderState);
+        assert.deepEqual(recovered.appChecks.filter(check => check.manual), [{ manual: true }]);
+        assert.deepEqual(recovered.appApplies ?? [], []);
+        assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+      }
+    },
+  })),
+
+  // Installer-only Linux builds check the release feed directly.
   // realUpdateCheckGate makes the service's update-check refuse while the service is stopped, as the real
   // bridge does (bin/daemon/desktop.ts answers update-check only after queryDaemon succeeds), so these
   // cells also prove the check never goes to the service.
