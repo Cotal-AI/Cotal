@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
+import { discardLaunchArtifacts, loadAgentFile, writeLaunchArtifact, type LaunchOpts, type LaunchSpec, type SeatModeInfo, type SeatModeOpts } from "@cotal-ai/core";
 import { aclEnv, controlEndpoint, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys, nameEnv } from "@cotal-ai/connector-core";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { resolveHostExe } from "./once-exit.js";
@@ -36,8 +36,8 @@ function qualifiedBinary(opts: Pick<LaunchOpts, "resolvedBinaries">, env: Record
   return version.status === 0 && named === STRUCTURED_VERSION ? bin : undefined;
 }
 
-export function claudeSeatModes(opts: Pick<LaunchOpts, "resolvedBinaries"> = {}): readonly { id: string; label: string }[] {
-  const rows = [{ id: "interactive", label: "Interactive" }];
+export function claudeSeatModes(opts: SeatModeOpts = {}): readonly SeatModeInfo[] {
+  const rows: SeatModeInfo[] = [{ id: "interactive", label: "Interactive" }];
   if (qualifiedBinary(opts, launchEnv())) rows.push({ id: "structured", label: "Structured" });
   return rows;
 }
