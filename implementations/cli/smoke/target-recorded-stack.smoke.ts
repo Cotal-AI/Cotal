@@ -622,6 +622,11 @@ for (const command of ["whoami", "ps", "who", "endpoints"]) {
     check("a legacy root with two accounts still refuses an unselected target",
       bare.status === 2 && bare.envelope?.error?.code === "TARGET_AMBIGUOUS" && bare.envelope.error.remedy?.includes("--space") === true, shown(bare));
 
+    const supervisor = run(["supervise"], project);
+    check("supervise refuses an unselected legacy tenant with a typed code and an explicit-space remedy",
+      supervisor.status === 2 && /Code:\s+TARGET_AMBIGUOUS/.test(supervisor.stderr) &&
+      supervisor.stderr.includes(project) && supervisor.stderr.includes("--space"), shown(supervisor));
+
     const use = run(["use", "alpha", "--json"], project);
     check("use selects the registered space without naming a folder tenant",
       use.status === 0 && use.envelope?.result?.current === "alpha" && use.envelope.result.folder === null, shown(use));
@@ -633,12 +638,24 @@ for (const command of ["whoami", "ps", "who", "endpoints"]) {
         identity.status === 0 && identity.envelope?.target?.space === "alpha" && !identity.envelope.warnings?.some((w) => w.code === "FOLDER_SPACE_NOT_RUNNING"), shown(identity));
     }
 
+    const localRecord = join(home, ".cotal", "meshes", "space.61.json");
+    writeFileSync(localRecord, JSON.stringify({ space: "a", server: "nats://127.0.0.1:24714", root: project, mode: "open", origin: "manual", ts: new Date().toISOString() }), { mode: 0o600 });
+    try {
+      const status = run(["status", "--space", "a", "--json"], project);
+      check("status --space targets the named and registered tenant in a multi-account legacy folder",
+        (status.status === 0 || status.status === 4) && status.envelope?.target?.space === "a" &&
+        status.envelope.result?.selected?.resolved === true && status.envelope.result.selected.space === "a", shown(status));
+    } finally { rmSync(localRecord); }
+
+    writeFileSync(selection, "previous\n", { mode: 0o600 });
+    const previous = readFileSync(selection, "utf8");
     rmSync(accountFile("b"));
     writeFileSync(accountFile("a"), "{", { mode: 0o600 });
     const corrupt = run(["use", "alpha", "--json"], project);
-    check("use reports a typed refusal and a repair for an unreadable legacy account",
+    check("use reports a typed refusal and a repair for an unreadable legacy account without changing the saved selection",
       corrupt.status === 2 && corrupt.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" &&
-      corrupt.envelope.error.message.includes(project) && corrupt.envelope.error.remedy?.includes(accountFile("a")) === true, shown(corrupt));
+      corrupt.envelope.error.message.includes(project) && corrupt.envelope.error.remedy?.includes(accountFile("a")) === true &&
+      readFileSync(selection, "utf8") === previous, shown(corrupt));
   } finally {
     for (const path of [record, selection, `${selection}.adopted`]) rmSync(path, { force: true });
   }

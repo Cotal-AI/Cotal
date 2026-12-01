@@ -30,7 +30,7 @@ import {
   rejectionText,
 } from "@cotal-ai/core";
 import {
-  assertManagerName, authDir, canonicalLocalProcessPath, canonicalRoot, claimServicePid, consumeManagerShutdownIntent, findCotalRoot, getSpaceAuth, hasUserAuthState, isWorkspaceTargetError, listenForLocalStop, loadManagerInstanceIdentity, loadSpaceAccountAuth, parsePositiveIntegerFlag, parseSeatCapFlag, publishManagerSpareCapability, readManagerName, readManagerSeatCap, reclaimDeadPreUpgradeRecord, recordManagerName, recordManagerSeatCap, removePidPair, resolveMeshTarget, soleSpaceOf, userAuthStateDir, workspaceSecretStore, writePidPair,
+  accountInventory, assertManagerName, authDir, canonicalLocalProcessPath, canonicalRoot, claimServicePid, consumeManagerShutdownIntent, findCotalRoot, getSpaceAuth, hasUserAuthState, isWorkspaceTargetError, listenForLocalStop, loadManagerInstanceIdentity, loadSpaceAccountAuth, parsePositiveIntegerFlag, parseSeatCapFlag, publishManagerSpareCapability, readManagerName, readManagerSeatCap, reclaimDeadPreUpgradeRecord, recordManagerName, recordManagerSeatCap, removePidPair, resolveMeshTarget, userAuthStateDir, workspaceSecretStore, writePidPair,
   c, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_PIDFILE, stderrLines, UNTRUSTED_CERTIFICATE, untilInputEnds,
   brokerAddressForDisplay, brokerUrlCredentialRefusal, brokerUrlHasUserinfo, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, jsonFlag, plainFlag, presentationOf, renderReport, resolveNativeServiceTarget, writeResult, type Report,
   refreshRegistrationPolicy, publishServiceIdleExit, publishServiceStartup, serviceStartupPath, publishServiceStopReceipt, publishServedContract, protectedCredentialReference, readLocalRecordSource, type NativeServiceStopRequest,
@@ -134,7 +134,18 @@ export function recordManagerPid(root: string, space: string): () => void {
 /** The space to operate on: explicit `--space`, else this folder's `.cotal/auth` space, else the
  *  default — so a manually-run manager matches the folder's mesh instead of assuming the default. */
 function spaceFor(v: Values, root = findCotalRoot()): string {
-  return v.space ?? soleSpaceOf(authDir(root)) ?? DEFAULT_SPACE;
+  if (v.space !== undefined) return v.space;
+  const dir = authDir(root);
+  const { spaces, corrupt } = accountInventory(dir);
+  if (corrupt.length)
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the account records under ${dir} cannot all be read`, {
+      target: { root }, remedy: "restore the unreadable account records from backup, or name a space with `--space <name>`",
+    });
+  if (spaces.length > 1)
+    throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `the broker in ${root} holds multiple space accounts`, {
+      target: { root, spaces }, remedy: "name one of this folder's spaces with `--space <name>`",
+    });
+  return spaces[0] ?? DEFAULT_SPACE;
 }
 
 /** The space and root a `supervise` runs for. `--space` or `COTAL_SPACE` names the space, and the
