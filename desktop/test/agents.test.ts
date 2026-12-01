@@ -33,8 +33,8 @@ test("one records public application and pinned model", () => {
   assert.equal(result.agents[0]?.model, "model-pin");
 });
 test("many and several spaces keep deterministic ordering", () => {
-  const result = agentInventory({ agents: [read("z"), read("a", Array.from({ length: 12 }, (_, i) => ({ ...agent, name: `agent-${i}` })))] });
-  assert.equal(result.agents.length, 13);
+  const result = agentInventory({ agents: [read("z"), read("a", Array.from({ length: 80 }, (_, i) => ({ ...agent, name: `agent-${i}` })))] });
+  assert.equal(result.agents.length, 81);
   assert.equal(result.agents[0]?.space, "a");
 });
 test("could not read remains explicit beside successful spaces", () => {

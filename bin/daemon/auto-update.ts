@@ -7,6 +7,7 @@ import { homeCotalDir, isDiskFull, isWaitingRestore, isWorkflowUpdateWait, loadE
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
+import { readWindowsActivation, windowsActivationDeferred } from "./update-windows-result.js";
 import { WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
 import { cleanLaunchUpdate, startLaunchUpdate } from "./update-launchd.js";
 import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-observation.js";
@@ -94,11 +95,13 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
     if (process.platform === "win32") {
       try {
-        const activation = JSON.parse(readFileSync(join(homeCotalDir(), "update-windows-activation.json"), "utf8"));
-        if (activation?.v !== 1 || !["pending", "ready", "failed", "not-needed"].includes(activation.activation) || typeof activation.target !== "string" || !Number.isFinite(activation.deadline)) throw new Error("invalid Windows activation result");
-        if (activation.target === state.version && activation.activation === "failed" && !readWindowsUpdatePause()) reason = `release ${activation.target} installed; automatic activation failed; use Start service`;
+        const activation = readWindowsActivation();
+        if (activation && activation.target === state.version && activation.target !== host.version && !readWindowsUpdatePause()) {
+          if (activation.activation === "deferred") reason = windowsActivationDeferred;
+          if (activation.activation === "failed" || activation.activation === "interrupted") reason = `The automatic update did not finish activating the background service. ${windowsActivationDeferred}`;
+        }
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") { automatic = false; reason = `automatic activation status unreadable: ${String(error)}`; }
+        automatic = false; reason = `automatic activation status unreadable: ${String(error)}`;
       }
     }
     if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;

@@ -2,10 +2,12 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { claimUpdateClosureAccess, connectorConfigDir, deferredUpdateActivation, installationWriter, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, installationWriter, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import { ManagerStartupError } from "./manager-start-failure.js";
+import { windowsActivationDeferral, windowsActivationDeferred } from "./update-windows-result.js";
+import { daemonCommandCopy } from "./guidance.js";
 
 export function installedGenerationVersion(): string {
   const selected = selectExecutionProgram(dirname(packageFile()));
@@ -19,6 +21,20 @@ export class ReplacedDaemonGeneration extends Error {
     super(`daemon loaded CLI ${loaded}, but the installed CLI is ${installed}; refusing to launch a hosted Manager from the replaced installation`);
     this.name = "ReplacedDaemonGeneration";
   }
+}
+
+export function hasDeferredWindowsManagerStart(installed: string): boolean {
+  if (process.platform !== "win32") return false;
+  try { return !updateActivationBlocked() && windowsActivationDeferral(installed) === windowsActivationDeferred; }
+  catch { return false; }
+}
+
+export function deferredWindowsManagerStart(installed: string, home?: string): { reason: string; next: string } | undefined {
+  if (!hasDeferredWindowsManagerStart(installed)) return;
+  return {
+    reason: windowsActivationDeferred,
+    next: `Choose Restart in Background service in the app, or run ${codeSpan(daemonCommandCopy("stop", home))} and then ${codeSpan(daemonCommandCopy("start", home))}. Review which agents will stop before confirming.`,
+  };
 }
 
 export async function reconcileHostedConnectors(version: string): Promise<void> {
@@ -102,6 +118,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     if (!isWorkflowUpdateWait(reason)) delay = Math.min(300_000, delay * 2);
     busy = false;
   };
+  const deferral = (next: string) => (process.platform === "win32" ? windowsActivationDeferral(next) : undefined) ?? deferredUpdateActivation(entry, next);
   const timer = setInterval(() => {
     if (busy || closed) return;
     try { if (updateActivationBlocked()) return; } catch { return; }
@@ -122,7 +139,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
       return;
     }
     try {
-      const deferred = deferredUpdateActivation(entry, next);
+      const deferred = deferral(next);
       if (deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) {
         announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`);
         if (!workflowWait) { pending(next, deferred); return; }
@@ -163,7 +180,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
       }
       if (code !== 0 || output.split(/\r?\n/, 1)[0] !== `cotal-ai ${next}`) { failed(next, `entry verification did not confirm its version (exit ${code})`); return; }
       try {
-        const deferred = deferredUpdateActivation(entry, next);
+        const deferred = deferral(next);
         if (updateActivationBlocked() || deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) { busy = false; return; }
       } catch { busy = false; return; }
       void changed(next).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : "the replacement could not be activated"); });

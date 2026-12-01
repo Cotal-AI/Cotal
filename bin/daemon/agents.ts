@@ -3,8 +3,11 @@ import { randomUUID } from "node:crypto";
 import type { ChildProcess } from "node:child_process";
 import type { HostedAgent, HostedManager } from "./protocol.js";
 
+/** Leave room in the 64 KiB local status frame for Manager and daemon metadata. */
+export const HOSTED_AGENT_INVENTORY_BYTES = 48 * 1024;
+
 export function parseHostedAgents(value: unknown): HostedAgent[] {
-  if (!Array.isArray(value) || value.length > 50 || Buffer.byteLength(JSON.stringify(value)) > 24 * 1024) throw new Error("invalid agent inventory");
+  if (!Array.isArray(value) || Buffer.byteLength(JSON.stringify(value)) > HOSTED_AGENT_INVENTORY_BYTES) throw new Error("invalid agent inventory");
   const text = (v: unknown, max: number): v is string => typeof v === "string" && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/.test(v);
   return value.map(raw => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid agent row");

@@ -1,14 +1,15 @@
 # @cotal-ai/owner-session
 
-One reader of an agent's session for its owner, at agent cluster revision 10. It runs in a browser
+One reader of an agent's session for its owner, at agent cluster revision 11. It runs in a browser
 or in Node and depends on [`@cotal-ai/core/agent-contract`](../core) only.
 
 `openSession(transport)` takes a transport the host implements for one seat: calls to the agent's
 own endpoint, its presence, its frames live and retained, and optionally its reconnects. It gives
 one state a UI subscribes to, with `turn`, `steer`, `interrupt`, `prompt`, `answer`, `commands`,
-`run`, `cancel`, `follow`, `setModel`, `options`, `setOption`, `sentDetail` and `usage`. What the
-agent serves comes from its presence, and a control it does not serve rejects with `NotServed`
-before anything is sent.
+`run`, `cancel`, `follow`, `setModel`, `options`, `setOption`, `sentDetail`, `usage`,
+`readNativeControls`, `runNativeAction` and `readNativeActionState`. What the agent serves comes
+from its presence, and a control it does not serve rejects with `NotServed` before anything is
+sent.
 
 The parts are exported too: `decodeFrame` and `FrameLog` decode, order, deduplicate and pair the
 frames of one seat's event channel and payload rail; `PromptList` and `promptRefusal` apply the

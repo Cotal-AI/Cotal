@@ -51,6 +51,11 @@ export const AGENT_NATIVE_PREVIEW_TTL_MS = 120_000;
 export const AGENT_NATIVE_SIGN_IN_TTL_MS = 300_000;
 /** A sign-in link is at most this many UTF-8 bytes. */
 export const AGENT_NATIVE_URL_MAX_BYTES = 2048;
+/** The one rule for a sign-in link, shared by the wire schema and the serving agent so they never
+ *  disagree: lowercase `https://`, a host that starts with a letter, digit, `[` or `-`, then printable
+ *  ASCII with no `"`, no `#` (so no fragment) and no `@` (so no user info). Printable ASCII makes the
+ *  2048 code-unit bound the 2048-byte bound. One repetition, so the schema profile admits it. */
+export const AGENT_NATIVE_SIGN_IN_URL_PATTERN = "^https://[A-Za-z0-9\\[-][!$-?A-~]*$";
 /** How many action records one runtime holds, settled ones included. */
 export const AGENT_NATIVE_RECORDS_MAX = 256;
 /** Integer bounds: counts are at most 2^31 - 1, measured numbers at most 2^53 - 1. */
@@ -250,7 +255,7 @@ const STATE = { oneOf: [
   closed(["status"], { status: { const: "applied" } }),
   closed(["status", "code", "reason"], { status: { const: "refused" }, code: { enum: [...AGENT_NATIVE_REFUSAL_CODES] }, reason: line(240) }),
   closed(["status"], { status: { const: "unknown" } }),
-  closed(["status", "url", "expiresAt"], { status: { const: "authorizing" }, url: { type: "string", maxLength: AGENT_NATIVE_URL_MAX_BYTES, pattern: "^https://[^\\s\\p{C}#]+$" }, expiresAt: TIMESTAMP }),
+  closed(["status", "url", "expiresAt"], { status: { const: "authorizing" }, url: { type: "string", maxLength: AGENT_NATIVE_URL_MAX_BYTES, pattern: AGENT_NATIVE_SIGN_IN_URL_PATTERN }, expiresAt: TIMESTAMP }),
   closed(["status", "restorable", "expiresAt"], { status: { const: "preview" }, restorable: BOOL, filesAffected: COUNT, reason: line(240), expiresAt: TIMESTAMP }),
 ] };
 /** `native-action` and `native-action-state` answer the same shape, so they share one output digest. */
@@ -264,15 +269,16 @@ export const AGENT_NATIVE_ACTION_STATE_OUTPUT_SCHEMA = AGENT_NATIVE_ACTION_OUTPU
  *  say. Each action is offered once and belongs to the row's kind; a catalog MCP row offers only
  *  `mcp-add` and a configured one never does; a setting offers `setting-set` only with `choices`, its
  *  choices are unique and hold its value; a limit's `used` is not above its `limit`. A reader runs it
- *  before it renders a row, and the agent before it replies. */
+ *  before it renders a row, and the agent before it replies. It never throws, whatever it is given,
+ *  and its answer never quotes the row's own text or id. */
 export function nativeRowDefect(kind: NativeKind, row: unknown): string | undefined {
   if (typeof row !== "object" || row === null || Array.isArray(row)) return "a row is not an object";
   const r = row as Record<string, unknown>;
-  const at = typeof r.id === "string" ? `row ${r.id}` : "a row";
+  const at = "a row";
   if (!Array.isArray(r.actions)) return `${at}: actions is not a list`;
   const seen = new Set<string>();
-  for (const o of r.actions as { action?: unknown }[]) {
-    const a = o?.action;
+  for (const o of r.actions as unknown[]) {
+    const a = typeof o === "object" && o !== null ? (o as { action?: unknown }).action : undefined;
     if (typeof a !== "string" || !Object.hasOwn(AGENT_NATIVE_ACTION_KINDS, a)) return `${at}: offers an unknown action`;
     if (AGENT_NATIVE_ACTION_KINDS[a as NativeActionName] !== kind) return `${at}: offers ${a}, which is not a ${kind} action`;
     if (seen.has(a)) return `${at}: offers ${a} twice`;
@@ -281,9 +287,10 @@ export function nativeRowDefect(kind: NativeKind, row: unknown): string | undefi
   if (kind === "mcp" && r.origin === "catalog" && [...seen].some((a) => a !== "mcp-add")) return `${at}: a catalog server offers only mcp-add`;
   if (kind === "mcp" && r.origin === "configured" && seen.has("mcp-add")) return `${at}: a configured server never offers mcp-add`;
   if (kind === "settings") {
-    const choices = r.choices as unknown[] | undefined;
+    const choices = r.choices;
     if (seen.has("setting-set") && choices === undefined) return `${at}: setting-set is offered without choices`;
     if (choices !== undefined) {
+      if (!Array.isArray(choices)) return `${at}: choices is not a list`;
       if (new Set(choices).size !== choices.length) return `${at}: a choice repeats`;
       if (!choices.includes(r.value)) return `${at}: the value is not among the choices`;
     }

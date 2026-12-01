@@ -194,6 +194,8 @@ export interface HostedManager {
   readonly connection?: ManagerConnection;
   /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs. */
   readonly startupFailure?: ManagerStartFailureCode;
+  /** Local recovery guidance only, never part of the Cloud failure report. */
+  readonly windowsActivationDeferred?: true;
 }
 
 /** What a person needs to approve the sign-in, and when the code stops working. */

@@ -935,7 +935,7 @@ try {
     check("N6 quoted directories never execute shell text or publish a unit", !existsSync(join(quotedRoot, "NEVER")) && !existsSync(join(quotedRoot, "daemon", "service-unit.json")));
     check("N6 quoted directory previews use only directory and linger reads", readFileSync(quotedCalls, "utf8").trim().split("\n").every(line => ["directory-read", "linger-read"].includes(JSON.parse(line).operation)));
     const runtime = join(root, "rt"); mkdirSync(runtime, { mode: 0o700 });
-    for (const kind of ["default", "managed", "lost-source-stop", "outside-path", "wrong-unit", "copied-home", "unrecorded-default", "unrecorded-managed", "unrecorded-directory", "unrecorded-symlink", "unrecorded-uninspectable"]) {
+    for (const kind of ["default", "managed", "lost-source-read", "outside-path", "wrong-unit", "copied-home", "unrecorded-default", "unrecorded-managed", "unrecorded-directory", "unrecorded-symlink", "unrecorded-uninspectable"]) {
       const dir = join(root, `${kind}\u2014unicode`); mkdirSync(dir, { mode: 0o700 });
       for (const name of ["home", "cotal", "a", "b", "config", "native"]) mkdirSync(join(dir, name), { mode: 0o700 });
       const a = join(dir, "a"), b = join(dir, "b");
@@ -989,15 +989,17 @@ try {
       const installed = call("install", home, [], true);
       if (installed.status !== 0) throw new Error(`N6 ${kind} install fixture refused: exit=${installed.status} stdout=${installed.out} stderr=${installed.err}`);
       const receipt = JSON.parse(readFileSync(receiptFile, "utf8")) as UnitReceipt;
-      if (kind === "lost-source-stop") {
+      if (kind === "lost-source-read") {
         rmSync(receiptFile);
         const sourceBefore = readFileSync(receipt.unitPath, "utf8");
-        writeFileSync(configFile, JSON.stringify({ ...context, changeSourceDuringStop: receipt.unitPath }), { mode: 0o600 });
+        writeFileSync(configFile, JSON.stringify({ ...context, changeSourceDuringUnitRead: receipt.unitPath }), { mode: 0o600 });
         const before = readFileSync(context.calls, "utf8");
         const recovery = call("install", home);
         const native = readFileSync(context.calls, "utf8").slice(before.length).trim().split("\n").map(line => JSON.parse(line) as { operation: string });
-        check("N7 lost receipt recovery refuses a source changed during native stop", recovery.status === 2 && recovery.doc.error?.code === "CONFLICT", recovery);
-        check("N7 changed source during stop gains no receipt or start", !existsSync(receiptFile) && native.some(row => row.operation === "stop") && !native.some(row => row.operation === "start") && readFileSync(receipt.unitPath, "utf8") !== sourceBefore, native);
+        check("N7 lost receipt recovery refuses a source changed after planning verification", recovery.status === 2 && recovery.doc.error?.code === "CONFLICT"
+          && JSON.parse(readFileSync(configFile, "utf8")).recoveryUnitReads === 2, recovery);
+        check("N7 changed source gains no receipt or native mutation", !existsSync(receiptFile) && native.filter(row => row.operation === "unit-read").length === 2
+          && !native.some(row => ["start", "stop", "restart", "daemon-reload", "enable", "disable", "enable-linger"].includes(row.operation)) && readFileSync(receipt.unitPath, "utf8") !== sourceBefore, native);
         continue;
       }
       if (kind === "default" || kind === "managed") {

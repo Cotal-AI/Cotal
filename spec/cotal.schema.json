@@ -648,7 +648,8 @@
       "required": [
         "seq"
       ],
-      "type": "object"
+      "type": "object",
+      "additionalProperties": false
     },
     "PresenceOptions": {
       "description": "The settings counter: it moves on every change `options` would show, and restarts with the runtime, so it means something only together with `runtime.id`.",
