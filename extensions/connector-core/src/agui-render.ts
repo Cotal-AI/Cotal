@@ -40,6 +40,7 @@
  * text it is and never as a degenerate frame. The two cannot be confused because the routing is on
  * the part kind and not on a guess about shape.
  */
+import { stripVTControlCharacters } from "node:util";
 import { AGUI_EVENT_TYPE, AGUI_FRAME_KIND, isAguiFramePart, registry, type Part, type PartRenderer } from "@cotal-ai/core";
 import { TOOL_RESULT_EVENT, toolResultValue } from "./agui.js";
 
@@ -134,7 +135,8 @@ function renderEvents(events: readonly LooseEvent[]): string[] {
    * establish a line start, they only indent one.
    */
   const emit = (first: string, cont: string, body: string): void => {
-    const [head, ...rest] = body.split("\n");
+    const plain = stripVTControlCharacters(body).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+    const [head, ...rest] = plain.split("\n");
     lines.push(first + head);
     for (const l of rest) lines.push(cont + l);
   };

@@ -114,6 +114,23 @@ const reasoning = draw(
 );
 c("reasoning is drawn and labelled as such", reasoning === "(thinking) thinking hard", reasoning);
 
+const terminalText = draw(
+  ev("TEXT_MESSAGE_START", { messageId: "m1" }),
+  ev("TEXT_MESSAGE_CONTENT", { messageId: "m1", delta: "before\rafter\t\x1b[" }),
+  ev("TEXT_MESSAGE_CONTENT", { messageId: "m1", delta: "31mred\x1b[0m\r\nnext" }),
+  ev("TEXT_MESSAGE_END", { messageId: "m1" }),
+  ev("REASONING_MESSAGE_START", { messageId: "m2" }),
+  ev("REASONING_MESSAGE_CONTENT", { messageId: "m2", delta: "one\x00\x7f\x85two" }),
+  ev("REASONING_MESSAGE_END", { messageId: "m2" }),
+  ev("TOOL_CALL_START", { toolCallId: "t1", toolCallName: "inspect" }),
+  ev("TOOL_CALL_ARGS", { toolCallId: "t1", delta: "a\rb\x07" }),
+  ev("TOOL_CALL_END", { toolCallId: "t1" }),
+  ev("TOOL_CALL_RESULT", { toolCallId: "t1", content: "do\x08ne\x1b" }),
+);
+c("frame output strips controls from text, reasoning, tool arguments, and results but keeps tabs and line breaks",
+  terminalText === "» beforeafter\tred\n» next\n(thinking) onetwo\n⚙ inspect(ab)\n  ↳ done",
+  [...terminalText].map((character) => character.codePointAt(0)));
+
 c("RUN_FINISHED with no outcome asserts nothing about how it ended",
   draw(ev("RUN_FINISHED", { runId: "r1" })) === "◂ run r1 finished",
   draw(ev("RUN_FINISHED", { runId: "r1" })));
