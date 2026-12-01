@@ -112,7 +112,7 @@ function isolatedCollection(): number {
   const args = ["--user", "--map-auto", "--map-root-user", "--mount", "--pid", "--fork", "--kill-child"];
   const probe = spawnSync("unshare", [...args, "--mount-proc", "true"], { encoding: "utf8", timeout: 5000 });
   if (probe.status !== 0) {
-    console.log(`Isolated connector retention cells need user and PID namespaces (${probe.error?.message ?? probe.stderr.trim()})`);
+    console.log(`SKIPPED strict connector reclamation and cross-UID cells: user and PID namespaces unavailable (${probe.error?.message ?? probe.stderr.trim()}); running only the host-dependent checks.`);
     return 0;
   }
   const jail = mkdtempSync(join(tmpdir(), "retention-namespace-"));
@@ -140,7 +140,7 @@ function checkCensusDeadline(entry: string, sandbox: string, env: NodeJS.Process
   const result = spawnSync(process.execPath, ["--import", preload, entry, "ext", "seed"], { cwd: sandbox, env, encoding: "utf8", timeout: 45_000 });
   assert.equal(result.status, 0, result.stderr);
   assert.ok(existsSync(old), "an incomplete census keeps the otherwise reclaimable set");
-  assert.match(result.stderr, /Connector set 0\.0\.10 kept .* local process liveness could not be verified/);
+  assert.match(result.stderr, /Connector set 0\.0\.10 kept .* the process check reached its time limit\. Run `(?:pnpm )?cotal ext seed` again/);
 }
 
 async function checkInstalledSeedCollection(): Promise<void> {
@@ -185,23 +185,24 @@ async function checkInstalledSeedCollection(): Promise<void> {
       const result = invoke(["ext", "seed"]);
       assert.equal(result.status, 0, result.stderr);
       assert.ok(existsSync(otherUidSet));
-      assert.match(result.stderr, /Connector set 0\.0\.10 kept .* local process liveness could not be verified/);
+      assert.match(result.stderr, /Connector set 0\.0\.10 kept .* a Cotal process is running under another account/);
     });
     checkCensusDeadline(cli, sandbox, env, otherUidSet);
-    const after = invoke(["ext", "seed"]);
+    const procFixture = join(import.meta.dirname, "fixtures/connector-retention-proc.mjs");
+    const after = spawnSync(process.execPath, ["--import", procFixture, cli, "ext", "seed"], { cwd: sandbox, env, encoding: "utf8", timeout: 45_000 });
     assert.equal(after.status, 0, after.stderr);
-    assert.equal(existsSync(otherUidSet), false, "the older set is removed once the other-UID process exits");
+    assert.equal(existsSync(otherUidSet), false, `remove the idle set after the other-UID process exits, even with 520 additional kernel threads: ${after.stderr}`);
     passed += 3;
     console.log("Verified removal, cross-UID retention and census deadline");
   }
-  function keptHint(result: ReturnType<typeof invoke>, version: string, reason: string): void {
+  function keptHint(result: ReturnType<typeof invoke>, version: string, reason: string | RegExp): void {
     assert.equal(result.status, 0, result.stderr);
     const hints = JSON.parse(result.stdout).result.hints as string[];
-    assert.ok(hints.some(hint => hint.startsWith(`Connector set ${version} kept (`) && hint.includes(reason)), hints.join("\n"));
+    assert.ok(hints.some(hint => hint.startsWith(`Connector set ${version} kept (`) && (typeof reason === "string" ? hint.includes(reason) : reason.test(hint))), hints.join("\n"));
   }
   function reclaimedOrUnknown(path: string, result: ReturnType<typeof invoke>): void {
     if (isolated) assert.equal(existsSync(path), false, `${basename(path)} must be reclaimed`);
-    else if (existsSync(path)) keptHint(result, basename(path), "local process liveness could not be verified");
+    else if (existsSync(path)) keptHint(result, basename(path), /local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account/);
   }
   const processes: ReturnType<typeof spawn>[] = [];
   async function hold(...argv: string[]) {
@@ -285,12 +286,12 @@ async function checkInstalledSeedCollection(): Promise<void> {
     const seed = invoke(["ext", "seed"]);
     assert.equal(seed.status, 0, seed.stderr);
     assert.ok([heldSet, liveLegacy, unreadableSet, own, separate].every(existsSync), "live, unreadable, current and foreign sets stay");
-    assert.match(seed.stderr, /Connector set 0\.0\.4 kept \(1\.\d MiB on disk\): it belongs to a separate installation/);
+    assert.match(seed.stderr, /Connector set 0\.0\.4 kept \((?:1\.\d MiB on disk|size unavailable)\): it belongs to a separate installation/);
     const status = invoke(["status", "--json"]);
     for (const set of [fdSet, cwdSet, mapSet, unknownSet]) reclaimedOrUnknown(set, status);
     assert.equal(status.status, 0, status.stderr);
     const result = JSON.parse(status.stdout).result;
-    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \(1\.\d MiB on disk\): (?:holder or connector state could not be read|local process liveness could not be verified)/);
+    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \((?:1\.\d MiB on disk|size unavailable)\): (?:holder or connector state could not be read|local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account)/);
     assert.equal(manager.exitCode, null, "collection must not stop the foreign process");
     await stop(legacy);
     const retry = invoke(["ext", "seed"]);

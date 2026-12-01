@@ -139,8 +139,10 @@ function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holde
 }
 
 /** Reclaim older sets only after selecting this installation's reconciled connector graph. */
-export function pruneRetainedConnectorConfig(holders?: readonly (string | undefined)[]): void {
-  pruneConnectorSets(holders);
+export function pruneRetainedConnectorConfig(holders?: readonly (string | undefined)[], report = false): void {
+  const kept = report ? new Map<string, string>() : undefined;
+  pruneConnectorSets(holders, kept);
+  for (const [path, reason] of kept ?? []) console.error(keptSetLine(path, reason));
 }
 
 function pruneConnectorSets(holders?: readonly (string | undefined)[], kept?: Map<string, string>): boolean {
@@ -177,7 +179,17 @@ function retainedBytes(path: string, checkBudget: () => void): number {
   return size;
 }
 
-function keptSetNote(path: string, reason: string, checkBudget: () => void): string {
+function keptSetLine(path: string, reason: string, size?: string, separate = false): string {
+  const next = separate ? "Leave it in place for that installation."
+    : process.platform !== "linux" ? "Leave it in place. Cleanup requires Linux process checks."
+    : reason === "the process check reached its time limit" ? "Run `cotal ext seed` again when the system is less busy."
+    : reason === "local process liveness could not be verified" ? "Run `cotal ext seed` again when local processes can be inspected."
+    : reason.startsWith("a Cotal process ") || reason.startsWith("a running ") ? "Run `cotal ext seed` again after the process exits."
+    : "Run `cotal ext seed` again to retry cleanup.";
+  return `Connector set ${basename(path)} kept${size ? ` (${size})` : ""}: ${reason}. ${next}`;
+}
+
+function keptSetNote(path: string, reason: string, checkBudget: () => void, separate = false): string {
   let size = "size unavailable";
   try {
     ownedAncestors(path);
@@ -185,7 +197,7 @@ function keptSetNote(path: string, reason: string, checkBudget: () => void): str
     checkBudget();
     size = `${(bytes / (1024 * 1024)).toFixed(1)} MiB on disk`;
   } catch { /* No estimate for a set that could not be measured. */ }
-  return `Connector set ${basename(path)} kept (${size}): ${reason}.`;
+  return keptSetLine(path, reason, size, separate);
 }
 
 /** Read-only retention notes for the selected installation. */
@@ -228,7 +240,7 @@ function connectorNotes(kept?: ReadonlyMap<string, string>): string[] {
         if (!record || retentionKey(record.entry) !== key || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version) || comparePeerVersions(record.version, id.version) !== -1) continue;
         const path = join(sets, record.version);
         selectedRoot(record.root, path, selectionDiffers);
-        notes.push(keptSetNote(path, `it belongs to a separate installation at ${record.entry.replace(/[\p{Cc}\p{Cf}]/gu, "?")}`, checkBudget));
+        notes.push(keptSetNote(path, `it belongs to a separate installation at ${record.entry.replace(/[\p{Cc}\p{Cf}]/gu, "?")}`, checkBudget, true));
       } catch { /* A foreign selection that cannot be validated is left untouched. */ }
     }
   } catch { /* A retention note must not fail the command. */ }

@@ -156,7 +156,7 @@ ${scenario === "desktop" ? `writeFileSync(${JSON.stringify(join(installed, "desk
 const {connectorConfigDir,retainConnectorConfig,inheritConnectorConfig,canRecoverConnectorConfig,prepareConnectorConfigForUpdate}=await import(${JSON.stringify(module)});
 const {connectorProcessHolds}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/connector-process-holds.ts")).href)});
 function unreadableProcessEvidence(path) {
-  return connectorProcessHolds({entry:${JSON.stringify(entry)},path},true).forSet(path)==='local process liveness could not be verified';
+  return /local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account|local process checks are unavailable/.test(connectorProcessHolds({entry:${JSON.stringify(entry)},path},true).forSet(path) ?? '');
 }
 function assertRootPermissionRefusal(path) {
   if (process.getuid?.()===0) return;

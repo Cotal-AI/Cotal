@@ -140,11 +140,11 @@ async function collectConnectorSets(): Promise<void> {
         holders.push(reply.result.version);
       }
       if (managers.some(manager => !manager.process || assertRecordIdentity(manager.process).kind !== "match")) return;
-      pruneRetainedConnectorConfig(holders);
+      pruneRetainedConnectorConfig(holders, true);
       collected = true;
     } finally { release(); }
   } catch { /* An incomplete inventory never fails the update. */ }
-  finally { if (!collected) pruneRetainedConnectorConfig(); }
+  finally { if (!collected) pruneRetainedConnectorConfig(undefined, true); }
 }
 
 /** Keep the same-generation package proof stable through the integration refresh. */
@@ -713,7 +713,7 @@ const composed: Command = { ...command, async run(args) {
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
   reconcileInstalledLinuxPolicy();
   if (packageCheck !== "current") {
-    if (hasUnreadMappedUpdateManager(args.values)) pruneRetainedConnectorConfig();
+    if (hasUnreadMappedUpdateManager(args.values)) pruneRetainedConnectorConfig(undefined, true);
     else await collectConnectorSets();
   }
   if (admission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)) refreshPinnedLauncher();

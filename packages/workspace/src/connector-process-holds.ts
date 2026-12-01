@@ -3,9 +3,9 @@ import { dirname, isAbsolute, join, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 
 const unreadable = "local process liveness could not be verified";
+const timedOut = "the process check reached its time limit";
 const running = "a running process could still use this set";
 const scanTimeMs = 100;
-const scanProcessLimit = 512;
 const controlVerb = /^(?:supervise|__daemon-manager|__service-manager|__machine-manager|daemon|__service-web|web)$/;
 const disappeared = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
 const executionParent = (entry: string) => dirname(dirname(dirname(dirname(entry))));
@@ -47,8 +47,7 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
   let legacy: string | undefined, unknown: string | undefined, controlHold: string | undefined;
   const direct = new Set<string>();
   const sets = `${dirname(id.path)}${sep}`;
-  const prefixes = new Set([sets, `${realpathSync.native(dirname(id.path))}${sep}`]);
-  const config = realpathSync.native(globalConfigDir());
+  const prefixes = new Set([sets]);
   const ownStore = join(executionParent(id.entry), ".cotal-generations") + sep;
   const remember = (value: string) => {
     for (const prefix of prefixes) {
@@ -59,16 +58,17 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
     }
   };
   const deadline = performance.now() + scanTimeMs;
-  const checkTime = () => { if (performance.now() >= deadline) throw new Error(unreadable); };
+  const expired = new Error(timedOut);
+  const checkTime = () => { if (performance.now() >= deadline) throw expired; };
   try {
-    if (process.platform !== "linux") throw new Error(unreadable);
+    if (process.platform !== "linux") return { forSet: () => "local process checks are unavailable on this platform" };
+    prefixes.add(`${realpathSync.native(dirname(id.path))}${sep}`);
+    const config = realpathSync.native(globalConfigDir());
     const uid = process.geteuid?.(), mount = readlinkSync("/proc/self/ns/mnt"), root = readlinkSync("/proc/self/root");
     if (uid === undefined) throw new Error(unreadable);
-    let scanned = 0;
     for (const pid of readdirSync("/proc")) {
       checkTime();
       if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
-      if (++scanned > scanProcessLimit) throw new Error(unreadable);
       try {
         const proc = `/proc/${pid}`;
         const status = readFileSync(`${proc}/status`, "utf8");
@@ -79,7 +79,7 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
         for (const arg of argv) remember(arg);
         if (Number(effective) !== uid) {
           if (argv.some(arg => arg === id.entry || arg.startsWith(ownStore) && arg.endsWith("/dist/cotal.js")) ||
-              argv.some(arg => /(?:^|\/)(?:cotal|cotal\.js)$/.test(arg))) unknown = unreadable;
+              argv.some(arg => /(?:^|\/)(?:cotal|cotal\.js)$/.test(arg))) unknown ??= "a Cotal process is running under another account";
           continue;
         }
         const control = argv.some(arg => controlVerb.test(arg)) && !isForeignEntry(argv, id.entry, pid);
@@ -97,6 +97,7 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
             if (seat) legacy ??= running;
           }
         } catch (error) {
+          if (error === expired) throw error;
           if (disappeared(error)) {
             // A live process can lack a readable cwd or fd directory. Confirm it exited.
             const after = readFileSync(`${proc}/status`, "utf8");
@@ -105,11 +106,12 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
           if (control || custodian || !loginProcess(argv[0] ?? "")) unknown = unreadable;
         }
       } catch (error) {
+        if (error === expired) throw error;
         if (!disappeared(error)) unknown = unreadable;
       }
     }
     checkTime();
-  } catch { unknown = unreadable; }
+  } catch (error) { unknown = error === expired ? timedOut : unreadable; }
   return {
     legacy,
     forSet: path => direct.has(path.slice(sets.length)) ? running : unknown ?? controlHold,
