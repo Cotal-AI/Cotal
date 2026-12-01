@@ -9242,6 +9242,12 @@ unchecked message. Once enabled, mediation stays on. Intake keeps the direct-mes
 limits. During an outage messages may accumulate, publication may fail, and configured limits
 may discard originals before evaluation. No outage permits unchecked delivery.
 
+Before the switch, the authority MUST verify that every broker eligible to host the mediated
+streams supports the configured recovery mechanism. The reference implementation targets NATS
+Server 2.15.3 for new DM mediation. This does not change the broker minimum for other stock
+spaces. Refuse the enabling write if compatibility cannot be verified. Once mediation is on,
+an incompatible placement, restart or restore MUST NOT reopen unchecked delivery (§15.26).
+
 Only the daemon may write to the path a recipient reads. Deliver a record the deployed reader
 accepts with the original authenticated sender. Otherwise compatible readers MUST be admitted
 first (§15.26). Capture each original once. Identify it by the incarnation and sequence of its
