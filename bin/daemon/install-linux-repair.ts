@@ -218,6 +218,16 @@ function readSystemdPolicyUnitState(run: NativeRun, unit: string, unitPath: stri
   } catch { return { loaded: false }; }
 }
 
+export function reloadRecoveredSystemdSource(receipt: UnitReceipt): void {
+  const env = daemonUserServiceEnv();
+  const state = readSystemdPolicyUnitState(nativeRun, receipt.unit, receipt.unitPath, env);
+  if (!state.loaded || state.dropInPaths !== "" || state.dropInOnDisk
+    || (state.needsReload && observeOtherUnitsNeedDaemonReload(nativeRun, receipt.unit, env) !== "none")) {
+    throw new CommandFailure("refused", "CONFLICT", "Cotal couldn't confirm that reloading the background service definition would leave other services unchanged. Nothing was reloaded.");
+  }
+  if (state.needsReload) submitSystemdUnitRegistration("reload", receipt.unit, env);
+}
+
 function isInPlaceOomPolicyIntent(intent: ServiceRepairIntent): boolean {
   return (intent.receipt.mechanism ?? "systemd-user") === "systemd-user" && upgradedSystemdOomPolicy(intent.previousSource) === intent.nextSource;
 }

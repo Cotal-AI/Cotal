@@ -50,6 +50,7 @@ if (basename(process.argv[1]) === "loginctl") {
   }
   operation = "unit-read";
   if (!context.units.includes(unit)) process.exit(89);
+  if (context.changeSourceDuringUnitRead && args.includes("--property=FragmentPath")) appendFileSync(context.changeSourceDuringUnitRead, "\n# changed during unit read\n");
   const fields = {
     Id: unit,
     LoadState: "loaded",
@@ -99,7 +100,6 @@ if (basename(process.argv[1]) === "loginctl") {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
   }
-  if (operation === "stop" && context.changeSourceDuringStop) appendFileSync(context.changeSourceDuringStop, "\n# changed during stop\n");
   if (operation === "start" && context.failStart) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
