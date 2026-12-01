@@ -106,7 +106,7 @@ import { connect as connectNats } from "@nats-io/transport-node";
 import {
   CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand,
-  writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type SecretStore,
+  writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type RunStatusView, type SecretStore,
 } from "@cotal-ai/core";
 import {
   deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
@@ -150,6 +150,7 @@ const proxyUpdateRepro = process.argv.includes("--proxy-update-repro");
 const tlsUpdateRepro = wholeHostUpdateRepro || proxyUpdateRepro || serviceDnsUpdateRepro || liveWssUpdateRepro;
 const managerUpdateRepro = tlsUpdateRepro || brokerUpdateRepro || invalidManagerRepro || liveBrokerUpdateRepro;
 const deferredActivationEmpty = process.argv.includes("--deferred-activation-empty");
+const workflowActivationRepro = process.argv.includes("--workflow-activation-repro");
 if (manualAdmissionRace && (!process.argv.includes("--hosting-only") || !process.argv.includes("--update-repro"))) throw new Error("manual admission repro requires --hosting-only --update-repro");
 const setupHintsOnly = process.argv.includes("--setup-hints-only");
 const cancelOnly = process.argv.includes("--cancel-only");
@@ -4357,6 +4358,99 @@ process.stdin.once('data', () => {
             assert.ok(activationRecord, "staged update must leave an activation record");
             const record = join(home, activationRecord);
             const validRecord = readFileSync(record, "utf8");
+            if (workflowActivationRepro) {
+              const withoutRecord = process.argv.includes("--workflow-activation-without-record");
+              if (withoutRecord) {
+                const stopped = await request("stop", { name: seat });
+                assert.ok(stopped.ok, stopped.error);
+              }
+              const file = join(root, "activation.cotal.js");
+              writeFileSync(file, 'await checkpoint("release", "Continue the workflow?", { timeout: "3m" });');
+              const run = async (...args: string[]) => {
+                const reply = await installed("run", ...args, "--space", ON, "--json");
+                assert.equal(reply.code, 0, reply.text);
+                return JSON.parse(reply.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result;
+              };
+              let runId: string;
+              if (!withoutRecord) {
+                const launcher = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
+                const terminal = spawn("script", ["-qefc", `${launcher} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
+                const prompt = "Stop these agents and continue the update? [y/N]";
+                let text = "", prompted = false;
+                const closed = new Promise<number | null>((resolve, reject) => { terminal.once("error", reject); terminal.once("close", resolve); });
+                try {
+                  await Promise.race([closed.then(code => { throw new Error(`update exited ${code} before asking about the seat: ${text}`); }), new Promise<void>(resolve => {
+                    terminal.stdout.on("data", chunk => { text += String(chunk); if (!prompted && text.includes(prompt)) { prompted = true; resolve(); } });
+                    terminal.stderr.on("data", chunk => { text += String(chunk); });
+                  })]);
+                  ({ runId } = (await run("start", "--file", file)).result);
+                  terminal.stdin.write("y\n");
+                  assert.equal(await closed, 0, text);
+                  assert.ok(text.includes(`workflow run ${runId} in space ${ON}`), text);
+                } finally { terminal.stdin.end(); if (terminal.exitCode === null && terminal.signalCode === null) terminal.kill(); await closed.catch(() => {}); }
+                check("a workflow started at the consent prompt prevents the approved stop", (await daemon()).agents?.some((row: any) => row.space === ON && row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)) === true);
+              } else ({ runId } = (await run("start", "--file", file)).result);
+              const show = async (): Promise<RunStatusView> => (await run("show", runId)).view;
+              const awaitRun = async (reached: (view: RunStatusView) => boolean) => {
+                const deadline = Date.now() + 15_000;
+                for (;;) {
+                  const view = await show();
+                  if (reached(view)) return view;
+                  assert.ok(Date.now() < deadline, JSON.stringify(view));
+                  await sleep(200);
+                }
+              };
+              const open = (view: RunStatusView) => view.journal.some(row => row.kind === "step" && row.state === "pending" && row.asks === "Continue the workflow?");
+              const active = await awaitRun(open);
+              assert.equal(active.status?.state, "running");
+              const during = await daemon();
+              const waitLine = (text: string) => text.split(/\r?\n/).map(line => line.trim()).find(line => line.startsWith("The new Cotal version is waiting for "));
+              let reason: string | undefined;
+              for (const flags of [["--self", "--stop-agents"], ["--self"], []]) {
+                const retry = await installed("update", ...flags);
+                const after = await daemon();
+                const observed = await show();
+                assert.equal(retry.code, 0, retry.text);
+                const line = waitLine(retry.text);
+                assert(line?.includes(`workflow run ${runId} in space ${ON}`) && line.includes("can take days"), retry.text);
+                reason ??= line;
+                assert.equal(line, reason);
+                assert.equal(after.pid, during.pid);
+                assert.equal(after.managers?.[0]?.pid, during.managers?.[0]?.pid);
+                assert.deepEqual(observed.journal, active.journal);
+                assert.equal(observed.status?.epoch, active.status?.epoch);
+                if (!withoutRecord) assert(after.agents?.some((row: any) => row.space === ON && row.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid)));
+              }
+              check("updates return without changing the Manager, the workflow journal or any consented seat", true);
+              if (withoutRecord) rmSync(record);
+              else assert.equal(JSON.parse(readFileSync(record, "utf8")).reason, reason);
+              const deadline = Date.now() + 30_000;
+              for (;;) {
+                const watching = await daemon();
+                assert.equal(watching.pid, during.pid);
+                if (watching.generation?.waiting === reason) break;
+                assert.ok(Date.now() < deadline, JSON.stringify(watching.generation));
+                await sleep(250);
+              }
+              const status = await installed("status", "--space", ON, "--json");
+              assert.equal(status.code, 0, status.text);
+              const report = JSON.parse(status.text.split(/\r?\n/).find(line => line.startsWith("{"))!);
+              assert(report.result.hints.includes(reason));
+              check("the generation watcher and status carry the same live reason as update", true);
+              if (!withoutRecord) assert.ok((await request("stop", { name: seat })).ok);
+              await run("answer", runId, "/checkpoint:release#0");
+              const activationDeadline = Date.now() + 45_000;
+              for (;;) {
+                const ready = await daemon().catch(() => undefined);
+                if (ready?.version === "0.151.3" && ready.pid !== during.pid && !ready.generation && !existsSync(record) && ready.managers?.some((manager: any) => manager.space === ON && manager.state === "answering")) break;
+                assert.ok(Date.now() < activationDeadline, JSON.stringify(ready));
+                await sleep(250);
+              }
+              const completed = await awaitRun(view => view.status?.state === "completed");
+              assert.equal(completed.status?.epoch, active.status?.epoch);
+              check("the service activates the release and clears the reason without another update command", true);
+              return;
+            }
             if (deferredActivationEmpty) {
               const quotedEntry = `'${join(globalPrefix, "bin", "cotal").replaceAll("'", "'\\''")}'`;
               const terminal = spawn("script", ["-qefc", `${quotedEntry} update --self`, "/dev/null"], { cwd: root, env: { ...env, TERM: "xterm", npm_config_prefix: globalPrefix }, stdio: ["pipe", "pipe", "pipe"], timeout: 90_000 });
@@ -4408,8 +4502,25 @@ process.stdin.once('data', () => {
             const occupied = await request("managerStatus");
             check("Current self-update without consent keeps activation pending and preserves the same seat", retry.code === 0 && retry.text.includes(currentPackages) && retry.text.includes("activation is still waiting") && hint.test(retry.text) && pending.pid === before.pid && pending.version === "0.151.2" && pending.generation?.installed === "0.151.3" && pending.generation?.running === "0.151.2" && hint.test(pending.generation.waiting) && occupied.ok && (occupied.data as any).stopImpact?.agents?.some((agent: any) => agent.name === seat && agent.lifecycleUid === (started.data as any).lifecycleUid), { retry, pending, occupied });
             if (deferredActivationEmpty) {
-              const stopped = await request("stop", { name: seat });
-              assert.ok(stopped.ok, stopped.error);
+              const file = join(root, "consent-hold.cotal.js");
+              writeFileSync(file, 'log("not during a workflow admission hold");');
+              const held = await ask(paths.socket, { op: "managers-prepare-restart", holdWorkflowsOnly: true });
+              assert.equal(held.ok, true, JSON.stringify(held));
+              try {
+                const launch = await installed("run", "start", "--file", file, "--space", ON, "--json");
+                assert.notEqual(launch.code, 0, launch.text);
+                assert.match(launch.text, /Manager is preserving its generation/);
+                assert.ok((await request("stop", { name: seat })).ok, "the workflow hold must not fence agent controls");
+              } finally {
+                const released = await ask(paths.socket, { op: "managers-abort-restart" });
+                assert.equal(released.ok, true, JSON.stringify(released));
+              }
+              const launch = await installed("run", "start", "--file", file, "--space", ON, "--json");
+              assert.equal(launch.code, 0, launch.text);
+              const runId = JSON.parse(launch.text.split(/\r?\n/).find(line => line.startsWith("{"))!).result.result.runId;
+              const show = await installed("run", "show", runId, "--space", ON, "--json");
+              assert.equal(show.code, 0, show.text);
+              check("the consent hold allows an agent stop and releases workflow admission on abort", true);
               const gate = join(root, "deferred-fence-gate.cjs"), entered = join(root, "deferred-fence-entered"), proceed = join(root, "deferred-fence-proceed");
               writeFileSync(gate, `const fs = require('node:fs'); const net = require('node:net'); const write = net.Socket.prototype.write;
 if (process.argv.includes('update')) net.Socket.prototype.write = function(chunk, ...args) {
@@ -4670,7 +4781,9 @@ if (result.status === 0 && args[0] === 'install' && args.includes('-g') && args.
 let receipt = ''; const original = process.stdout.write.bind(process.stdout);
 process.stdout.write = text => { receipt += String(text); return true; };
 await executionPreinstall(process.argv[2]); process.stdout.write = original;
-const fs = await import('node:fs'); fs.writeFileSync(${JSON.stringify(rootEntered)}, JSON.stringify({pid:process.pid,checkpoint:'target-preinstall-receipt',receipt:JSON.parse(receipt.split('\\n').find(line=>line.startsWith('COTAL_PREINSTALL_RESULT ')).slice('COTAL_PREINSTALL_RESULT '.length))}));
+const fs = await import('node:fs'); const marker = ${JSON.stringify(rootEntered)}, staged = marker + '.' + process.pid;
+fs.writeFileSync(staged, JSON.stringify({pid:process.pid,checkpoint:'target-preinstall-receipt',receipt:JSON.parse(receipt.split('\\n').find(line=>line.startsWith('COTAL_PREINSTALL_RESULT ')).slice('COTAL_PREINSTALL_RESULT '.length))}), {flag:'wx',mode:0o600});
+fs.renameSync(staged, marker);
 const deadline=Date.now()+120000; while(!fs.existsSync(${JSON.stringify(rootRelease)})){if(Date.now()>deadline)throw Error('MANUAL_ADMISSION_HOLD_TIMEOUT');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);}
 process.stdout.write(receipt);
 `)});

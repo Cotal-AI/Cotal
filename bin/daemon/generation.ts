@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { codeSpan, connectorConfigDir, deferredUpdateActivation, loadExtensionsManifest, logicalExecutionEntry, updateActivationBlocked } from "@cotal-ai/workspace";
+import { claimUpdateClosureAccess, codeSpan, connectorConfigDir, deferredUpdateActivation, installationWriter, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, recordUpdateActivation, updateActivationBlocked } from "@cotal-ai/workspace";
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import { ManagerStartupError } from "./manager-start-failure.js";
@@ -102,19 +102,20 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
 }
 
 /** Poll cheap package metadata. Expensive validation and activation attempts back off on failure. */
-export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true): () => void {
+export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true, workflowWait?: () => Promise<string | undefined>): () => void {
   const file = packageFile();
   const entry = join(dirname(file), "dist", "cotal.js");
   const initialProbeMs = 5000, maxProbeMs = 60_000;
   let busy = false, closed = false, candidate: string | undefined;
   let retryAt = 0, delay = 5000, lastReport = "";
   let probeMs = initialProbeMs;
+  let nextWorkflowRead = 0;
   const announce = (line: string) => { if (line !== lastReport) { lastReport = line; report(line); } };
   const failed = (next: string, reason: string) => {
     pending(next, reason);
-    announce(`daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
-    retryAt = Date.now() + delay;
-    delay = Math.min(300_000, delay * 2);
+    announce(isWorkflowUpdateWait(reason) ? reason : `daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
+    retryAt = Date.now() + (isWorkflowUpdateWait(reason) ? 5_000 : delay);
+    if (!isWorkflowUpdateWait(reason)) delay = Math.min(300_000, delay * 2);
     busy = false;
   };
   const deferral = (next: string) => (process.platform === "win32" ? windowsActivationDeferral(next) : undefined) ?? deferredUpdateActivation(entry, next);
@@ -125,10 +126,31 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     try {
       next = observeExecutionVersion(dirname(file));
     } catch { return; }
-    if (next === version) { candidate = undefined; retryAt = 0; delay = 5000; probeMs = initialProbeMs; pending(undefined); return; }
+    if (next === version) {
+      candidate = undefined; retryAt = 0; delay = 5000; probeMs = initialProbeMs; pending(undefined);
+      try {
+        if (!installationWriter() && isWorkflowUpdateWait(deferredUpdateActivation(entry, next))) {
+          const release = claimUpdateClosureAccess();
+          try { if (isWorkflowUpdateWait(deferredUpdateActivation(entry, next))) recordUpdateActivation(entry, next); }
+          finally { release(); }
+        }
+      }
+      catch { /* Leave unreadable or inaccessible activation authority untouched. */ }
+      return;
+    }
     try {
       const deferred = deferral(next);
-      if (deferred) { pending(next, deferred); announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`); return; }
+      if (deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) {
+        announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`);
+        if (!workflowWait) { pending(next, deferred); return; }
+        if (Date.now() < nextWorkflowRead) return;
+        nextWorkflowRead = Date.now() + 5000;
+        busy = true;
+        void workflowWait().then(reason => { if (!closed) pending(next, reason ?? deferred); }).catch(() => {
+          if (!closed) pending(next, deferred);
+        }).finally(() => { busy = false; });
+        return;
+      }
     } catch { pending(next, "activation authority is unreadable; current generation remains loaded"); return; }
     if (candidate !== next) {
       candidate = next; retryAt = 0; delay = 5000; probeMs = initialProbeMs;
@@ -157,8 +179,10 @@ export function watchDaemonGeneration(version: string, changed: (version: string
         return;
       }
       if (code !== 0 || output.split(/\r?\n/, 1)[0] !== `cotal-ai ${next}`) { failed(next, `entry verification did not confirm its version (exit ${code})`); return; }
-      try { if (updateActivationBlocked()) { busy = false; return; } } catch { busy = false; return; }
-      try { if (deferral(next)) { busy = false; return; } } catch { busy = false; return; }
+      try {
+        const deferred = deferral(next);
+        if (updateActivationBlocked() || deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) { busy = false; return; }
+      } catch { busy = false; return; }
       void changed(next).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : "the replacement could not be activated"); });
     });
   }, 1000);

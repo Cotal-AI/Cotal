@@ -1686,6 +1686,10 @@ The daemon replies with a `status` event carrying the request `id` and the statu
 Manager state, hosted agent inventory, update status or pending generation changes. The stream
 ends when the connection closes.
 
+An updater can send `managers-prepare-restart` with `checkWorkflowsOnly: true` before asking to stop
+agents. This request reads the hosted Managers and acquires no restart fence. A live or recovering
+workflow replies `GENERATION_PENDING`. Its message and remedy identify the workflow and space.
+
 `status` with no daemon running refuses `TARGET_UNAVAILABLE` (`NOT_RUNNING`).
 SIGTERM and SIGINT shut down cleanly and remove only the daemon's own socket. SIGKILL or SIGHUP,
 including closing the terminal, leaves a stale socket. On Linux, a `serve` in a different runtime

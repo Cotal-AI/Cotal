@@ -322,6 +322,10 @@ export function selfCotal(): string {
  * this installation. A command never fills this itself.
  */
 let serviceHiddenNote: { readonly command: string; readonly names: readonly string[] } | undefined;
+let serviceWorkflowUpdateNote: string | undefined;
+
+export function noteServiceWorkflowUpdate(reason: string | undefined): void { serviceWorkflowUpdateNote = reason; }
+export function serviceWorkflowUpdate(): string | undefined { return serviceWorkflowUpdateNote; }
 
 /** Record the applications the service's cached report says this shell can see and the service cannot,
  *  with the command that refreshes this installation. No command means the line stays as it is. */

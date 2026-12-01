@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
-import { isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
+import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
 import { releaseArchiveMetadata } from "../lib/release-archive.js";
 import { readUpdatePending } from "../lib/update-pending.js";
@@ -66,6 +66,18 @@ function npmOfflineCacheMiss(result: CommandResult): boolean {
 
 export function reportConnectorAccessRestored(rt: UpdateRuntime, permissionsRestored: boolean, offline = false): void {
   if (permissionsRestored) rt.out(`Restored owner access to the Cotal connector configuration${offline ? "; no installed packages were replaced." : "."}`);
+}
+
+export function reportRestartAdmission(error: unknown, targetVersion: string, rt: UpdateRuntime): number {
+  if (isCommandFailure(error) && error.native?.code === "GENERATION_PENDING") {
+    const reason = error.remedy ?? error.message;
+    recordUpdateDeferral(targetVersion, reason);
+    rt.out(reason);
+    return 0;
+  }
+  recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+  rt.err(`update admission refused: ${message(error)}`);
+  return 1;
 }
 
 function offlineGenerationMismatch(current: string): boolean {
