@@ -53,7 +53,7 @@ export function spaceStreamCreationBase(name: string, subjects: string[]): Canon
 
 export type SpaceResourceDefinition =
   | { kind: "stream"; stream: string; config: Partial<StreamConfig> & { name: string }; verification: "canonical-backup" | "declared-fields" | "contract" }
-  | { kind: "kv"; stream: string; bucket: string; createOptions: NonNullable<Parameters<Kvm["create"]>[1]>; hardenAfterCreate?: Partial<StreamConfig>; verification: "native-runtime-check-required" | "records" | "auth" | "sessions" | "issued" | "admission" | "artifact-index" }
+  | { kind: "kv"; stream: string; bucket: string; createOptions: NonNullable<Parameters<Kvm["create"]>[1]>; hardenAfterCreate?: Partial<StreamConfig>; verification: "native-runtime-check-required" | "records" | "auth" | "sessions" | "issued" | "admission" | "artifact-index" | "prepare-dir" }
   | { kind: "object-store"; stream: string; bucket: string; createOptions: NonNullable<Parameters<Objm["create"]>[1]>; verification: "artifact" };
 
 /** Project only explicit public KV/object option fields used by native bootstrap. No SDK

@@ -20,6 +20,7 @@ import {
   newIdentity,
   reconcileSpaceMemoryBuckets,
   reconcileArtifactIndexStores,
+  reconcilePrepareDirStore,
   LEASE_TTL_MS,
   type AuthPrepared,
   type SpaceAuth,
@@ -1658,6 +1659,8 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             : `  reconciled ${r.stream} TTL ${r.fromMs === 0 ? "none" : `${r.fromMs}ms`} -> ${r.toMs}ms`));
         for (const stream of await reconcileArtifactIndexStores({ servers: server, space: held.space, creds: reconcileCreds }))
           console.log(c.dim(`  created ${stream}: the space predates the artifact index stores`));
+        const prepareDir = await reconcilePrepareDirStore({ servers: server, space: held.space, creds: reconcileCreds });
+        if (prepareDir) console.log(c.dim(`  created ${prepareDir}: the space predates the prepare-dir job store`));
         // The dashboard cred is minted on a refresh too: a space that predates it may never boot again.
         if (held.mode === "auth" && spaceAuth) await provisionWebCreds(spaceAuth, root, held.space);
       } catch (e) {

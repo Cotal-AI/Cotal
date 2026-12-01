@@ -148,6 +148,7 @@ export * from "./delegated-recovery.js";
 export * from "./canonical.js";
 export * from "./artifact.js";
 export * from "./artifact-index-stores.js";
+export * from "./prepare-dir-bucket.js";
 export * from "./artifacts-contract.js";
 export * from "./artifacts-client.js";
 export * from "./parts.js";

@@ -13,6 +13,7 @@ import { REGISTRY_ENDPOINTS_GRANT } from "./registry-contract.js";
 import { recordsBucket, recordSpecKey, recordStatusKey, recordAtomicKey, RECORD_KINDS, GOVERN_HEAD } from "./endpoint-records.js";
 import { epgateKey, epcredFamilyPrefix, eprepairKey } from "./lifecycle-state.js";
 import { snapshotAckGrant } from "./backup.js";
+import { prepareDirGrantRows } from "./prepare-dir-bucket.js";
 import { legacyPluginChannelFilters, pluginChannelStream, PLUGIN_CHANNEL_ROOT, type ChannelRoute } from "./plugin-channel-route.js";
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 
@@ -293,6 +294,9 @@ export function remoteManagerPermissions(
         // liveness REQUEST subjects and therefore cannot forge a probe that appears to come from a
         // peer, exactly as the supervisor row cannot.
         ...(isSupervisorActor ? [livenessReplyGrant(space, "manager")] : []),
+        // The executor holds this instance's own prepare-dir job records, as the local
+        // endpoint-serve executor does.
+        ...(isSupervisorActor ? [] : prepareDirGrantRows(space, iid)),
       ],
     },
     sub: {

@@ -59,18 +59,20 @@ assert.equal(new Set(endpointStreams).size, 15);
 const workflowStreams = inventory.backedUp.filter((stream) => stream.class === "workflow").map((stream) => stream.name);
 assert.deepEqual(workflowStreams, [wfjStreamName(space), recordsKvStreamName(space), `KV_${admissionBucket(space)}`]);
 // The anycast request records (SPEC 8.1) are control state as well: a row is keyed by the TASK
-// stream's creation time, which a restore changes, so the daemon recreates the bucket empty.
+// stream's creation time, which a restore changes, so the daemon recreates the bucket empty. The
+// Manager's prepare-dir job records name folders on the computers that ran the jobs, so a restore
+// recreates that bucket empty too.
 assert.deepEqual(
   inventory.excluded.filter((stream) => stream.class === "control").map((stream) => stream.name).sort(),
-  [...endpointStreams.filter((name) => !workflowStreams.includes(name)), `KV_${anycastBucket(space)}`].sort(),
+  [...endpointStreams.filter((name) => !workflowStreams.includes(name)), `KV_${anycastBucket(space)}`, "KV_cotal_preparedir_backup_smoke"].sort(),
 );
-// The five legacy exclusions remain alongside twelve nonportable endpoint/control resources and the
-// anycast request records. The artifact object store keeps its own class because pin extends
-// lifetime, not durability; endpoint state is recreated empty after restore rather than
-// misrepresented as derived or transient data. The issued-authority stores (SPEC 13.15) stay
-// excluded and come back empty. The three artifact index stores share the object store's class:
+// The five legacy exclusions remain alongside twelve nonportable endpoint/control resources, the
+// anycast request records and the prepare-dir job records. The artifact object store keeps its own
+// class because pin extends lifetime, not durability; endpoint state is recreated empty after
+// restore rather than misrepresented as derived or transient data. The issued-authority stores
+// (SPEC 13.15) stay excluded and come back empty. The three artifact index stores share the object store's class:
 // an index row without its bytes, or bytes without their rows, is not a durable record of anything.
-assert.equal(inventory.excluded.length, 21);
+assert.equal(inventory.excluded.length, 22);
 assert.deepEqual(
   inventory.excluded.filter((stream) => stream.class === "artifact").map((stream) => stream.name).sort(),
   ["KV_cotal_artattach_backup_smoke", "KV_cotal_artpossess_backup_smoke", "KV_cotal_artreserve_backup_smoke", "OBJ_cotal_artifacts_backup_smoke"],

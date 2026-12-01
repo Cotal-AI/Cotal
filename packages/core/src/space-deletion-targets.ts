@@ -5,6 +5,7 @@ import {
 } from "./subjects.js";
 import { endpointPlaneStreamNames } from "./endpoint-binding.js";
 import { artifactIndexStreamNames } from "./artifact-index-stores.js";
+import { prepareDirBucket } from "./prepare-dir-bucket.js";
 import { eventPayloadStream } from "./event-payloads.js";
 import { pluginChannelStream } from "./plugin-channel-route.js";
 
@@ -20,7 +21,7 @@ export function spaceDeletionStreams(space: string, observedNames: readonly stri
     chatStream(space), eventPayloadStream(space), dmStream(space), taskStream(space), inboxStream(space), dlvStream(space),
     `KV_${presenceBucket(space)}`, `KV_${channelBucket(space)}`, `KV_${membersBucket(space)}`,
     `KV_${aclBucket(space)}`, `KV_${membershipBucket(space)}`, `KV_${anycastBucket(space)}`,
-    `KV_${deliveryBucket(space)}`, `KV_${managerBucket(space)}`,
+    `KV_${deliveryBucket(space)}`, `KV_${managerBucket(space)}`, `KV_${prepareDirBucket(space)}`,
     ...endpointPlaneStreamNames(space), objectStoreStream(artifactBucket(space)), ...artifactIndexStreamNames(space),
   ];
   return [...base, ...spacePluginStreams(space).filter((name) => observedNames.includes(name)),

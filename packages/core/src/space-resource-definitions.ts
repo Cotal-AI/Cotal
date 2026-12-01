@@ -12,6 +12,7 @@ import {
 import { issuedStoreDefinitions } from "./issued-authority.js";
 import { admissionStoreDefinition } from "./run-admission.js";
 import { artifactIndexBuckets, artifactIndexStoreDefinition } from "./artifact-index-stores.js";
+import { prepareDirStoreDefinition } from "./prepare-dir-bucket.js";
 import {
   anycastStoreDefinition,
   artifactStoreDefinition,
@@ -37,6 +38,7 @@ export function spaceResourceDefinitions(space: string, options: EndpointStreamO
     ...ttlBuckets(space).map(([bucket, ttl, storage]) => ({ bucket, createOptions: { ttl, storage }, verification: "native-runtime-check-required" as const })),
     { ...membershipStoreDefinition(space), verification: "native-runtime-check-required" as const },
     { ...anycastStoreDefinition(space), verification: "native-runtime-check-required" as const },
+    { ...prepareDirStoreDefinition(space), verification: "prepare-dir" as const },
     { ...authority.records, verification: "records" as const },
     { ...authority.auth, verification: "auth" as const },
     ...issuedStoreDefinitions(space).map((definition) => ({ ...definition, verification: "issued" as const })),

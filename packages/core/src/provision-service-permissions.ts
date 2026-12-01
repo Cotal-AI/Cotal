@@ -6,6 +6,8 @@ import { PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-rou
 import { pluginChannelSpaceStateSubject } from "./plugin-channel-space-state.js";
 import { eventPayloadStream } from "./event-payloads.js";
 import { artifactIndexStreamNames } from "./artifact-index-stores.js";
+import { prepareDirBucket, prepareDirGrantRows } from "./prepare-dir-bucket.js";
+import { BASELINE_LIFECYCLE_ENDPOINT } from "./endpoint-grants.js";
 import { TTL_RECONCILE_CANARY_KEY, ttlBuckets } from "./streams.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
 import { spacePrefix, principalKey, deprovisionTargetPrincipal, unicastSubject, artifactBucket, objectStoreStream, chatStream, dmStream, taskStream, dlvStream, inboxStream, dmDurable, dlvDurable, presenceBucket, channelBucket, membersBucket, aclBucket, aclKey, memberKey, assertLifecycleToken, type DeprovisionTarget, membershipBucket, deliveryBucket, managerBucket, connzRequestSubject, accountConnectSubject, accountDisconnectSubject, MEMBERSHIP_INBOX_PREFIX, INBOX_READER_DURABLE, livenessServeFilter, livenessReplyGrant, takeServeFilter, takeReplyGrant, anycastBucket } from "./subjects.js";
@@ -80,6 +82,7 @@ export function provisionerPermissions(space: string, pr: MintPrincipal, opts: P
   // those authority stores; lifecycle/session writes ride their narrower executor credentials.
   const buckets = [
     presenceBucket, channelBucket, membersBucket, aclBucket, membershipBucket, anycastBucket, deliveryBucket, managerBucket,
+    prepareDirBucket,
   ].map((b) => `KV_${b(space)}`);
   // STREAM.CREATE + INFO for each (idempotent setup at `cotal up`; CREATE is create-if-matching, INFO covers
   // the client's existence checks). NO DELETE/PURGE — provisioning never tears a stream down.
@@ -487,6 +490,8 @@ export function endpointServeExecutorPermissions(
         `$JS.FC.KV_${AUTH}.>`,
         ...recordKeys.map((k) => `$JS.API.DIRECT.GET.KV_${REC}.$KV.${REC}.${k}`),
         `$JS.API.STREAM.MSG.GET.KV_${REC}`,
+        // A Manager instance's own prepare-dir job records, and no other instance's.
+        ...(pin.endpoint === BASELINE_LIFECYCLE_ENDPOINT ? prepareDirGrantRows(space, pin.instanceId) : []),
       ],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`] },

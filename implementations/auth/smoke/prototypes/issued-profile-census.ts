@@ -9,7 +9,7 @@ import {
   eptStreamName, eptReqStreamName, epwStreamName,
   channelBucket, presenceBucket, membershipBucket, deliveryBucket, managerBucket,
   membersBucket, aclBucket, epAuthBucket, recordsBucket, sessionsBucket, anycastBucket, transferBucket, objectStoreStream,
-  artifactBucket, artifactIndexBuckets,
+  artifactBucket, artifactIndexBuckets, prepareDirBucket,
   type Profile, type MintOpts, type MintPrincipal, type EpCapability,
 } from "@cotal-ai/core";
 import { calloutPermissions } from "../../src/permissions.js";
@@ -209,6 +209,9 @@ export function streamSubjects(space: string): Record<string, string> {
     // writes and reads them, the named trusted overlap the census must see.
     [objectStoreStream(artifactBucket(space))]: `$O.${artifactBucket(space)}.>`,
     ...Object.fromEntries(artifactIndexBuckets(space).map((bucket) => [`KV_${bucket}`, kv(bucket)])),
+    // The Manager's prepare-dir job records: each Manager executor writes and Direct Gets its own
+    // instance's keys, a trusted overlap.
+    [`KV_${prepareDirBucket(space)}`]: kv(prepareDirBucket(space)),
   };
 }
 

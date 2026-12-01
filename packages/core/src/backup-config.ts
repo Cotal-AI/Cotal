@@ -6,6 +6,7 @@ import { recordsBucket } from "./endpoint-records.js";
 import { admissionBucket, admissionStoreDefinition } from "./run-admission.js";
 import { spaceDeletionStreams, spacePluginStreams } from "./space-deletion-targets.js";
 import { artifactIndexStreamNames } from "./artifact-index-stores.js";
+import { prepareDirBucket } from "./prepare-dir-bucket.js";
 import { eventPayloadStream } from "./event-payloads.js";
 import { pluginChannelFilter, pluginChannelStream } from "./plugin-channel-route.js";
 import {
@@ -93,6 +94,7 @@ export function spaceBackupInventory(space: string, pluginChannels = false): Spa
     { name: `KV_${deliveryBucket(space)}`, class: "lease" },
     { name: `KV_${managerBucket(space)}`, class: "lease" },
     { name: `KV_${anycastBucket(space)}`, class: "control" },
+    { name: `KV_${prepareDirBucket(space)}`, class: "control" },
     ...endpointPlaneStreamNames(space).filter((name) => !workflow.has(name)).map((name) => ({ name, class: "control" as const })),
     { name: objectStoreStream(artifactBucket(space)), class: "artifact" },
     ...artifactIndexStreamNames(space).map((name) => ({ name, class: "artifact" as const })),

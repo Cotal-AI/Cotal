@@ -28,6 +28,7 @@ import {
   createEndpointStreams,
   ensureArtifactStore,
   ensureArtifactIndexStores,
+  ensurePrepareDirStore,
   hardenedAuthorityStreamNames,
   setHistoryLimit,
   type HistoryLimit,
@@ -298,6 +299,7 @@ async function createOmittedInfrastructure(
     // an operator is least able to tell an inherited config from a fresh one.
     await ensureArtifactStore(nc, space);
     await ensureArtifactIndexStores(jsm, kvm, space);
+    await ensurePrepareDirStore(jsm, space);
     for (const stream of [...create, ...excluded]) await jsm.streams.info(stream);
     // The normal listener is exposed only over a complete space: assert the exact stream inventory
     // (restored + created + excluded transient) before the coordinator may write commit intent.

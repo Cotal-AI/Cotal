@@ -940,6 +940,7 @@ KV buckets are also streams and are pre-created:
 | `cotal_channels_<space>` | channel registry (§7), File storage | none |
 | `cotal_membership_<space>` | derived channel-membership feed (below), Memory storage, history 1 per key, maximum value 262144 bytes, no global byte reservation | none |
 | `cotal_anycast_<space>` | anycast request records (§8.1), File storage, history 1 per key, maximum value 65536 bytes, no global byte reservation | none |
+| `cotal_preparedir_<space>` | Manager `prepare-dir` job records (below), File storage, history 1 per key, maximum value 16384 bytes, no global byte reservation, rollup headers refused | 7 days |
 
 **Derived channel-membership feed (observability).** `cotal_membership_<space>` is a per-agent
 (key = `card.id`) derived view of who is subscribed to each channel: the **union** of an agent's
@@ -968,6 +969,20 @@ base36 characters as its nonce. The feed writer recognizes this marker on the co
 principal and also recognizes legacy names starting with `ibx_observer_`. The markers exclude only
 the connection's live subscriptions. They do not change grants, durable memberships, or the feed
 record format.
+
+**Manager job records.** `cotal_preparedir_<space>` keeps the Manager's `prepare-dir` job records.
+Every key starts with the Manager instance id: `<instanceId>.<callerKey>.<requestKey>` for a job and
+`<instanceId>.left.<sha256 of path>` for a folder a failed job left behind. A Manager instance holds
+`$KV.cotal_preparedir_<space>.<instanceId>.>`, the Direct Get of that subtree, a consumer create
+whose filter is that subtree, consumer info and flow control on the bucket's stream, and nothing
+else on it: one Manager cannot read, write or delete another's keys. The local Manager holds these
+rows in its `endpoint-serve-executor` credential and a remote Manager in the executor actor of its
+`remote-manager` credential. No caller, launcher or agent credential holds a row on the bucket. The
+bucket refuses rollup headers, because `Nats-Rollup: all` on a key a Manager holds would empty
+every Manager's records. A record expires 7 days after its last write through the bucket's
+`max_age`; nothing sweeps it. A job's first write is a create that fails when the key exists, and
+every later write names the revision it read. Setup creates the bucket and refuses one whose
+configuration differs. A backup does not hold it: it is control state and comes back empty.
 
 ### 8.1 Anycast request status
 
@@ -8878,6 +8893,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-01 | **The Manager's job record bucket (§8), additive.** Setup creates `cotal_preparedir_<space>` for the Manager's `prepare-dir` job records: File storage, history 1, a 7-day `max_age`, rollup headers refused. Keys start with the Manager instance id, and the local `endpoint-serve-executor` and the remote `remote-manager` executor of the `manager` endpoint gain write, Direct Get and listing rows on their own instance's keys only. No caller credential reads it. No cluster revision or digest changes. |
 | 2026-12-01 | **A launcher makes the empty folder a project starts in (§9), additive.** The Manager cluster advances to revision 59 with `make-dir`, an untargeted `manager.spawn` command granted where `list-dir` is. It creates an empty folder under a parent directory on the Manager's host, answers its canonical path, and refuses a name that exists without changing it. Earlier commands, schemas and digests are unchanged. No subject changes. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
 | 2026-11-30 | **`options` and `set-option` on the `agent` endpoint (§6, §13.21, §13.22), additive.** The `agent` cluster advances to revision 10 with the owner-only `options` (`agent.options.read`) and `set-option` (`agent.options.write`): the harness's session settings, read fresh from the connector, and one write at a time in turn with `set-model`. A write the harness has not answered shows as `unsettled` until its own late answer. Presence `agentEndpoint` gains optional `options` and `setOption` flags, and a new `options: { seq }` field moves on every change a read would show. The earlier commands and their digests are unchanged. |

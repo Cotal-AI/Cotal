@@ -1,5 +1,6 @@
 import { drainAndClose } from "./connection-cleanup.js";
 import { ensureArtifactIndexStores } from "./artifact-index-stores.js";
+import { ensurePrepareDirStore } from "./prepare-dir-bucket.js";
 import { eventPayloadStream } from "./event-payloads.js";
 import {
   jetstream,
@@ -608,8 +609,9 @@ export async function reconcileBucketTtl(
   return { stream: streamName, fromMs: fromNs / 1e6, toMs: wantNs / 1e6 };
 }
 
-/** The TTL'd buckets and their intended `max_age`, in ONE place — and the ONLY place any of them is
- *  created.
+/** The TTL'd buckets whose `max_age` `cotal up` reconciles in place, in ONE place — and the ONLY
+ *  place any of them is created. The prepare-dir job bucket has a TTL and is not listed: it never
+ *  had another one, so `ensurePrepareDirStore` refuses a drifted `max_age` instead of reconciling it.
  *
  *  Creation is DRIVEN from this list, not merely checked against it. That distinction is the whole
  *  point: an earlier version had the reconcile paths read the list while `setupSpaceStreams` still
@@ -617,7 +619,7 @@ export async function reconcileBucketTtl(
  *  therefore "never" be TTL'd on one path and forgotten on the other. It could — a fourth bucket
  *  added at a create site would have been created with a TTL and never reconciled, which is #286's
  *  shape exactly, recreated by the fix for it. (Caught in review; the claim was false when written.)
- *  Now a TTL'd bucket cannot be created without appearing here, so it cannot be missed on upgrade.
+ *  Now a reconciled bucket cannot be created without appearing here, so it cannot be missed on upgrade.
  *
  *  NOT mode-gated: an open mesh carries the same buckets and drifts identically. */
 export function ttlBuckets(space: string): ReadonlyArray<readonly [string, number, StorageType]> {
@@ -988,6 +990,9 @@ export async function setupSpaceStreams(opts: {
     await ensureMembershipStore(jsm, kvm, opts.space);
     const anycast = anycastStoreDefinition(opts.space);
     await kvm.create(anycast.bucket, anycast.createOptions);
+    // The Managers' prepare-dir job records: create-or-verify, so a drifted TTL or a bucket that
+    // accepts rollups refuses rather than being adopted.
+    await ensurePrepareDirStore(jsm, opts.space);
     // The two §13.12 AUTHORITY stores (records + auth): every auth-mode mesh now carries a
     // lifecycle registry — user mode's service re-ensures at its own boot, the STATIC manager's
     // start reconcile re-ensures for pre-existing spaces — and the up-time seed creates
