@@ -26,7 +26,7 @@
  * Capability labels (describe/grant vocabulary, one per tier class):
  *   manager.vitals read host CPU, memory and filesystem capacity on this exact Manager
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
- *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands / make-dir   (privileged-grade creation)
+ *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands / make-dir / prepare-dir   (privileged-grade creation)
  *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
  *   manager.self     stop                                  (self-mode halt; baseline)
  *   manager.persona  definePersona / removePersona         (privileged-grade; ownership-checked)
@@ -37,7 +37,8 @@
  */
 import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
 import type { ManagerVitals } from "./vitals.js";
-import { MAKE_DIR_INPUT_SCHEMA, MAKE_DIR_OUTPUT_SCHEMA } from "./project-folder-schemas.js";
+import { FOLDER_SOURCES_STATUS_SCHEMA, MAKE_DIR_INPUT_SCHEMA, MAKE_DIR_OUTPUT_SCHEMA, PREPARE_DIR_INPUT_SCHEMA, PREPARE_DIR_OUTPUT_SCHEMA } from "./project-folder-schemas.js";
+import type { ManagerFolderSourceStatus } from "./folder-source-catalog.js";
 import {
   AGENT_COMMAND_ENTRY_SCHEMA,
   AGENT_COMMAND_LIST_MAX,
@@ -216,6 +217,9 @@ const STATUS_OUTPUT_SCHEMA = {
         },
       },
     },
+    /** The folder sources `prepare-dir` takes here, empty where it refuses by execution mode. A
+     *  revision-59 Manager always sends it; a payload without it is an older Manager's. */
+    folderSources: FOLDER_SOURCES_STATUS_SCHEMA,
     /** Caller-scoped native seat policy as observed now, not a stop reservation or cleanup receipt. */
     stopImpact: STOP_IMPACT_SCHEMA,
     /** Current startup/post-adoption static lifecycle convergence state. */
@@ -290,6 +294,8 @@ export interface ManagerStatus {
   staticReconciliation: ManagerStaticReconciliationStatus;
   /** Absent on older managers. Its presence grants no stop authority. */
   stopImpact?: ManagerStopImpact;
+  /** Absent on managers before revision 59. */
+  folderSources?: ManagerFolderSourceStatus[];
 }
 
 export interface ManagerStopImpact {
@@ -1105,6 +1111,7 @@ const ROWS: CommandRow[] = [
   { name: "resolve-agent", capability: "manager.spawn", input: RESOLVE_AGENT_INPUT_SCHEMA, output: RESOLVE_AGENT_OUTPUT_SCHEMA, targeted: false, handler: "resolveAgent" },
   { name: "harness-commands", capability: "manager.spawn", input: HARNESS_COMMANDS_INPUT_SCHEMA, output: HARNESS_COMMANDS_OUTPUT_SCHEMA, targeted: false, handler: "harnessCommands" },
   { name: "make-dir", capability: "manager.spawn", input: MAKE_DIR_INPUT_SCHEMA, output: MAKE_DIR_OUTPUT_SCHEMA, targeted: false, handler: "makeDir" },
+  { name: "prepare-dir", capability: "manager.spawn", input: PREPARE_DIR_INPUT_SCHEMA, output: PREPARE_DIR_OUTPUT_SCHEMA, targeted: false, handler: "prepareDir" },
   { name: "spawn", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
   // `owner` = the caller's own domain (the spawn capability's standing mint); `any` = the operator
   // instrument's cross-agent reach (rev 3): the any-mode subject row
@@ -1373,8 +1380,8 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  against the connector's model catalog. The input schema is closed, so a revision-57 contract
  *  rejects the field.
  *
- *  59 = `make-dir` makes the empty folder a launch starts in on this Manager's host. A new served
- *  command is what a revision is for. */
+ *  59 = `make-dir` makes the empty folder a launch starts in on this Manager's host, `prepare-dir`
+ *  has a folder source set one up, and `status` lists the folder sources in `folderSources`. */
 export function managerClusterDocument(): ClusterDocument {
   return buildClusterDocument(MANAGER_CLUSTER_URN, 59, ROWS);
 }
@@ -1437,6 +1444,7 @@ interface ManagerServiceHandlers {
   harnessCommands(ctx: EpServeContext): unknown | Promise<unknown>;
   listDir(ctx: EpServeContext): unknown | Promise<unknown>;
   makeDir(ctx: EpServeContext): unknown | Promise<unknown>;
+  prepareDir(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveCwd(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
   spawn(ctx: EpServeContext): unknown | Promise<unknown>;

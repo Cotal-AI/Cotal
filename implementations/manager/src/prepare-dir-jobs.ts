@@ -9,7 +9,8 @@ import { randomBytes } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { assertIdToken, contractDigest, DIGEST_PREFIX, EpEnvelopeError, FolderSourceRefusal, registry, type EpCaller, type FolderSource, type FolderSourceArgs, type PrepareDirReason } from "@cotal-ai/core";
+import { assertIdToken, contractDigest, DIGEST_PREFIX, EpEnvelopeError, FolderSourceRefusal, rejectionText, type EpCaller, type FolderSource, type FolderSourceArgs, type PrepareDirReason } from "@cotal-ai/core";
+import type { FolderSourceCatalog } from "./folder-source-catalog.js";
 import { canonicalArgsDigest, type PrepareDirCleanup, type PrepareDirJobRecord } from "./prepare-dir-record.js";
 import type { PrepareDirStore } from "./prepare-dir-store.js";
 import { isFolderName } from "./project-folders.js";
@@ -19,7 +20,6 @@ import type { SeatLaunch } from "./seat-launch.js";
 export const PREPARE_DIR_JOB_LIMIT_MS = 30 * 60_000;
 /** How long a request waits for its job before it answers `running`. */
 const ANSWER_WITHIN_MS = 2_000;
-const KIND = "folder-source";
 
 type RunningRecord = Extract<PrepareDirJobRecord, { state: "running" }>;
 
@@ -43,6 +43,7 @@ export type PrepareDirAnswer =
 export interface PrepareDirJobsDeps {
   store: PrepareDirStore;
   instanceId: string;
+  sources: Pick<FolderSourceCatalog, "find">;
   /** The `make-dir` parent resolution. */
   parents: Pick<SeatLaunch, "resolveSpawnCwd">;
   /** Overrides {@link PREPARE_DIR_JOB_LIMIT_MS}; only a test sets it. */
@@ -80,7 +81,12 @@ export class PrepareDirJobs {
     const argsDigest = canonicalArgsDigest(args);
     const existing = await this.deps.store.read(callerKey, requestKey);
     if (existing) return answerFor(existing.record, { source: sourceName, argsDigest, parent });
-    const source = await findSource(sourceName);
+    let source: FolderSource | undefined;
+    try {
+      source = await this.deps.sources.find(sourceName);
+    } catch (error) {
+      return refused("unavailable", `folder source "${sourceName}" could not be loaded on this computer: ${rejectionText(error)}`);
+    }
     if (!source) return refused("unavailable", `folder source "${sourceName}" is not installed on this computer`);
     const availability = await source.availability();
     if (!availability.available)
@@ -172,7 +178,7 @@ export class PrepareDirJobs {
   async #recover(): Promise<void> {
     for (const { record, revision } of await this.deps.store.list()) {
       if (record.state !== "running") continue;
-      const cleanup = await this.#cleanup(record, await findSource(record.source));
+      const cleanup = await this.#cleanup(record, await this.deps.sources.find(record.source).catch(() => undefined));
       if (await this.deps.store.update({ ...record, state: "failed", reason: "source-failed", cleanup }, revision) === null)
         throw new Error(`the record of prepare-dir job ${record.jobId} changed during restart recovery`);
       log(`job ${record.jobId} from source "${record.source}" was running when the Manager restarted; failed (source-failed); cleanup ${cleanup.outcome}`);
@@ -215,11 +221,6 @@ function targetOf(source: FolderSource, args: FolderSourceArgs): string | undefi
     return badRequest(`the arguments do not fit folder source "${source.name}"`);
   }
   return typeof target === "string" && isFolderName(target) ? target : undefined;
-}
-
-async function findSource(name: string): Promise<FolderSource | undefined> {
-  if (!registry.has(KIND, name) && !registry.provides(KIND, name)) return undefined;
-  return registry.load<FolderSource>(KIND, name);
 }
 
 /** The stored job's state, when the request matches the one that started it. */

@@ -12,10 +12,14 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { PREPARE_DIR_JOB_LIMIT_MS, PrepareDirJobs, type PrepareDirAnswer, type PrepareDirRequest } from "../src/prepare-dir-jobs.js";
 import { canonicalArgsDigest, type PrepareDirJobRecord } from "../src/prepare-dir-record.js";
 import { PrepareDirStore } from "../src/prepare-dir-store.js";
+import { FolderSourceCatalog } from "../src/folder-source-catalog.js";
 import { SeatLaunch } from "../src/seat-launch.js";
-import { bootBrokerAccounts } from "./_boot-broker.js";
+import { PrepareDir } from "../src/prepare-dir.js";
+import type { ManagerConfig } from "../src/manager-config.js";
+import type { ManagerStartState } from "../src/manager-start-state.js";
+import { bootBroker, bootBrokerAccounts, type Broker } from "./_boot-broker.js";
 
-const EXPECTED_CELLS = 46;
+const EXPECTED_CELLS = 49;
 let passed = 0, failed = 0;
 const cell = (name: string, ok: boolean, seen?: unknown) => {
   if (ok) { passed++; console.log("PASS " + name); return; }
@@ -79,6 +83,7 @@ registry.register(fake,
   { kind: "folder-source", name: "fake-off", args: [], availability: async () => ({ available: false, reason: "unavailable", detail: "the fake source is switched off" }) } as unknown as FolderSource);
 
 // The shipped `make-dir` parent resolution, on a host-executing Manager.
+const sources = new FolderSourceCatalog(() => false, () => "");
 const parents = Object.assign(Object.create(SeatLaunch.prototype) as SeatLaunch, {
   config: { execution: "runtime" }, deps: { requiredRuntime: () => ({ kind: "pty", spawnDelegated: false }) },
 });
@@ -87,12 +92,13 @@ const space = "preparedirjobs";
 const auth = await createSpaceAuth(space);
 const broker = await bootBrokerAccounts(auth, [auth]);
 const connections: NatsConnection[] = [];
+let bareBroker: Broker | undefined;
 const storeFor = async (instanceId: string) => {
   const id = newIdentity();
   const creds = await mintCreds(auth, id, "endpoint-serve-executor", { endpointServeExecutor: { endpoint: "manager", instanceId } });
   const nc = await connect({ servers: broker.servers, authenticator: credsAuthenticator(new TextEncoder().encode(creds)), inboxPrefix: `_INBOX_${id.id}`, reconnect: false });
   connections.push(nc);
-  return PrepareDirStore.open(nc, space, instanceId);
+  return PrepareDirStore.open((fn) => fn(nc), space, instanceId);
 };
 const caller = { owner: `u_${"a".repeat(26)}`, actor: "launcher", uid: mintLifecycleUid() };
 const callerKey = "1f4f6d0d1c5c7a3fe1b2bd4b9b7a0c5e2fcd8a3a7f0f7d1b5d1e6a1c9b0d3e2f";
@@ -103,7 +109,7 @@ try {
   const parent = join(root, "projects"), otherParent = join(root, "elsewhere");
   await mkdir(parent); await mkdir(otherParent);
   const instanceA = mintLifecycleUid(), storeA = await storeFor(instanceA);
-  const jobs = await PrepareDirJobs.start({ store: storeA, instanceId: instanceA, parents });
+  const jobs = await PrepareDirJobs.start({ store: storeA, instanceId: instanceA, sources, parents });
   const ask = (requestKey: string, args: Record<string, string>, more: Partial<PrepareDirRequest> = {}) =>
     jobs.submit({ caller, requestKey, source: "fake", parent, args, ...more });
   const stored = async (answer: PrepareDirAnswer, store = storeA) =>
@@ -215,7 +221,7 @@ try {
 
   // The deadline, on a Manager whose limit the test shortens.
   const instanceT = mintLifecycleUid();
-  const timed = await PrepareDirJobs.start({ store: await storeFor(instanceT), instanceId: instanceT, parents, limitMs: 500 });
+  const timed = await PrepareDirJobs.start({ store: await storeFor(instanceT), instanceId: instanceT, sources, parents, limitMs: 500 });
   const hang = await timed.submit({ caller, requestKey: "r-hang", source: "fake", parent, args: { name: "hang", mode: "hang" } });
   cell("a job past its limit fails as timed-out, through the source's signal",
     hang.state === "failed" && hang.reason === "timed-out" && sawAbort, hang);
@@ -224,7 +230,7 @@ try {
   // Restart recovery: the state a Manager leaves when it stops mid-job. The first Manager's job
   // stays gated, as if its process had died; the second starts on the same instance's records.
   const instanceR = mintLifecycleUid(), storeR = await storeFor(instanceR);
-  const stopped = await PrepareDirJobs.start({ store: storeR, instanceId: instanceR, parents });
+  const stopped = await PrepareDirJobs.start({ store: storeR, instanceId: instanceR, sources, parents });
   const crashedPath = join(parent, "crashed");
   const crashedAnswer = await stopped.submit({ caller, requestKey: "r-crashed", source: "fake", parent, args: { name: "crashed", mode: "slow" } });
   await writeFile(join(crashedPath, "half.pack"), "x");
@@ -236,7 +242,7 @@ try {
   await storeR.create(running("r-theirs", "theirs", true));
   await storeR.create(running("r-orphan", "orphan", false, "uninstalled"));
   const doneRevision = await storeR.create({ ...base, state: "done", jobId: "job_r-done", requestKey: "r-done", target: "done", preExisting: false, path: join(parent, "done"), reused: false });
-  const recovered = await PrepareDirJobs.start({ store: storeR, instanceId: instanceR, parents });
+  const recovered = await PrepareDirJobs.start({ store: storeR, instanceId: instanceR, sources, parents });
   const after = new Map((await storeR.list()).map((job) => [job.record.requestKey, job]));
   const crashed = after.get("r-crashed")?.record, theirs = after.get("r-theirs")?.record, orphan = after.get("r-orphan")?.record;
   cell("restart fails a running job as source-failed and removes the folder it created",
@@ -250,12 +256,36 @@ try {
   cell("asking again after a restart reads the failed job and never runs it again",
     reask.state === "failed" && reask.reason === "source-failed" && prepareCalls.get(crashedPath) === 1, [reask, prepareCalls.get(crashedPath)]);
   cell("the restart was logged as such", managerLog.some((line) => line.includes(crashed?.jobId ?? "no-job") && line.includes("restarted")), managerLog);
+
+  // A space set up before the job bucket existed: the Manager refuses prepare-dir, naming the
+  // bucket and the fix, and uses the bucket once setup adds it, without a restart.
+  const bareSpace = "preparedirbare", bareAuth = await createSpaceAuth(bareSpace);
+  bareBroker = await bootBroker(bareAuth);
+  const bareInstance = mintLifecycleUid(), bareId = newIdentity();
+  const bareCreds = await mintCreds(bareAuth, bareId, "endpoint-serve-executor", { endpointServeExecutor: { endpoint: "manager", instanceId: bareInstance } });
+  const bareNc = await connect({ servers: bareBroker.servers, authenticator: credsAuthenticator(new TextEncoder().encode(bareCreds)), inboxPrefix: `_INBOX_${bareId.id}`, reconnect: false });
+  connections.push(bareNc);
+  const bare = new PrepareDir({ space: bareSpace, execution: "runtime", expectedConnectorGeneration: "" } as ManagerConfig, { installedExtensions: () => false },
+    { brokerTransport: { withEndpointServeExecutor: (fn: (kvs: { nc: NatsConnection }) => Promise<unknown>) => fn({ nc: bareNc }) }, seatLaunch: parents } as never,
+    { userMode: false, auth: bareAuth, managerInstanceId: bareInstance } as ManagerStartState);
+  await bare.start();
+  const bareRequest = { source: "fake", parent, args: { name: "bare" }, requestKey: "bare-1" };
+  const bareAnswer = await bare.submit(caller, bareRequest);
+  cell("a space without the job bucket refuses prepare-dir as unavailable, naming the bucket and the fix",
+    bareAnswer.state === "refused" && bareAnswer.reason === "unavailable" && bareAnswer.detail.includes("cotal_preparedir_preparedirbare") && bareAnswer.detail.includes("`cotal up`")
+      && !prepareCalls.has(join(parent, "bare")), bareAnswer);
+  cell("the Manager's start logged that refusal", managerLog.some((line) => line.includes("prepare-dir is refused until its jobs start") && line.includes("cotal_preparedir_preparedirbare")), managerLog);
+  await setupSpaceStreams({ servers: bareBroker.servers, space: bareSpace, creds: await mintCreds(bareAuth, newIdentity(), "provisioner") });
+  const bareDone = await bare.submit(caller, bareRequest);
+  cell("once setup adds the bucket, the same Manager prepares the folder without a restart",
+    bareDone.state === "done" && bareDone.path === join(parent, "bare") && prepareCalls.get(join(parent, "bare")) === 1, bareDone);
 } catch (error) {
   failed++;
   console.log("FAIL the run stopped early - " + (error instanceof Error ? error.stack : String(error)));
 } finally {
   await Promise.all(connections.map((nc) => nc.close()));
   await broker.stop();
+  await bareBroker?.stop();
   for (const release of gates.values()) release();
 }
 

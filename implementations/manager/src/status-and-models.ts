@@ -215,7 +215,7 @@ export class StatusAndModels {
 
   /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
    *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not
-   *  learn how many seats other owners hold on it. */
+   *  learn how many seats other owners hold on it. The `status` command adds `folderSources`. */
   managerStatusData(ownerFilter: string | undefined, setupClaude = false): ManagerStatus {
     this.parts.connectorInventory.refreshConnectors(undefined, setupClaude, false);
     const machine = hostMachine();

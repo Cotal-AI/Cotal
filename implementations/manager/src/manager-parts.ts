@@ -6,6 +6,7 @@ import type { HarnessResolution } from "./harness-resolution.js";
 import type { LeaseKeeper } from "./lease-keeper.js";
 import type { NamesCapacity } from "./names-capacity.js";
 import type { PersonaCatalog } from "./persona-catalog.js";
+import type { PrepareDir } from "./prepare-dir.js";
 import type { Preservation } from "./preservation.js";
 import type { SeatLaunch } from "./seat-launch.js";
 import type { SeatStop } from "./seat-stop.js";
@@ -24,6 +25,7 @@ export interface ManagerParts {
   lease: LeaseKeeper;
   namesCapacity: NamesCapacity;
   personaCatalog: PersonaCatalog;
+  prepareDir: PrepareDir;
   preservation: Preservation;
   seatLaunch: SeatLaunch;
   seatStop: SeatStop;

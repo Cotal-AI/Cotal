@@ -137,7 +137,7 @@ function spawnArgs(ctx: EpServeContext): Record<string, unknown> {
 
 /** The typed manager command table, the control admission both doors share, and the admin reach it reads. */
 export class CommandDispatch {
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
+  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "prepareDir" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -183,6 +183,14 @@ export class CommandDispatch {
   private runAnswerer(...args: Parameters<Manager["runAnswerer"]>): ReturnType<Manager["runAnswerer"]> { return this.deps.runAnswerer(...args); }
   private runHost(...args: Parameters<Manager["runHost"]>): ReturnType<Manager["runHost"]> { return this.deps.runHost(...args); }
   private serveGated<T>(ctx: EpServeContext, fn: () => T | Promise<T>): Promise<T> { return this.deps.serveGated(ctx, fn); }
+
+  /** `make-dir` and `prepare-dir`, which make the folder a launch starts in. */
+  private folderCommands(args: (ctx: EpServeContext) => Record<string, unknown>): Record<"makeDir" | "prepareDir", (ctx: EpServeContext) => Promise<unknown>> {
+    return {
+      makeDir: (ctx) => this.serveGated(ctx, () => makeProjectDirectory(args(ctx), this.parts.seatLaunch)),
+      prepareDir: (ctx) => this.serveGated(ctx, () => this.parts.prepareDir.submit(ctx.subject.caller, args(ctx))),
+    };
+  }
   private serveObservation<T>(ctx: EpServeContext, fn: () => T | Promise<T>): Promise<T> { return this.deps.serveObservation(ctx, fn); }
   private serveSpawnGoal(...args: Parameters<Manager["serveSpawnGoal"]>): ReturnType<Manager["serveSpawnGoal"]> { return this.deps.serveSpawnGoal(...args); }
   private serveTurnCancel(...args: Parameters<Manager["serveTurnCancel"]>): ReturnType<Manager["serveTurnCancel"]> { return this.deps.serveTurnCancel(...args); }
@@ -328,7 +336,7 @@ export class CommandDispatch {
         await this.parts.connectorInventory.refreshConnectors(undefined, false, true);
         // The daemon's status deadline is shorter than an install. Report the current inventory
         // without waiting for the install, which has its own lifecycle admission below.
-        return this.managerStatusData(ownerFilter, !this.resumeRequired);
+        return { ...this.managerStatusData(ownerFilter, !this.resumeRequired), folderSources: await this.parts.prepareDir.folderSources() };
       }),
       ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false))),
       inspect: (ctx) => this.serveGated(ctx, async () => {
@@ -415,7 +423,7 @@ export class CommandDispatch {
       listDir: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.listSpawnDirectory(args(ctx))),
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
-      makeDir: (ctx) => this.serveGated(ctx, () => makeProjectDirectory(args(ctx), this.parts.seatLaunch)),
+      ...this.folderCommands(args),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);

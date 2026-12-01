@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 59. 47 commands.
+Cluster `ai.cotal.manager`, revision 59. 48 commands.
 
 | Command                                                   | Capability          | Class     | Target modes |
 | --------------------------------------------------------- | ------------------- | --------- | ------------ |
@@ -41,6 +41,7 @@ Cluster `ai.cotal.manager`, revision 59. 47 commands.
 | [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`     | ephemeral | untargeted   |
 | [`harness-commands`](#manager-harness-commands)           | `manager.spawn`     | ephemeral | untargeted   |
 | [`make-dir`](#manager-make-dir)                           | `manager.spawn`     | ephemeral | untargeted   |
+| [`prepare-dir`](#manager-prepare-dir)                     | `manager.spawn`     | ephemeral | untargeted   |
 | [`spawn`](#manager-spawn)                                 | `manager.spawn`     | ephemeral | untargeted   |
 | [`despawn`](#manager-despawn)                             | `manager.lifecycle` | ephemeral | owner, any   |
 | [`attach`](#manager-attach)                               | `manager.lifecycle` | ephemeral | owner, any   |
@@ -212,7 +213,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:7ddc01b2950b21aa624051d4cc8f679f63a189101833422af3869171f02ad4f4"
+  "outputDigest": "sha256:8722f8db11f19473fcc74cedbf6568d816a3aca0a721a8cfa9df1ecb5e350344"
 }
 ```
 
@@ -337,6 +338,99 @@ Output schema:
           },
           "reason": {
             "type": "string"
+          }
+        }
+      }
+    },
+    "folderSources": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "args",
+          "availability"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "args": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "required",
+                "label"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "required": {
+                  "type": "boolean"
+                },
+                "label": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "availability": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "available"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "state",
+                  "tool"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "tool-missing"
+                  },
+                  "tool": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "state",
+                  "detail"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "unavailable"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
           }
         }
       }
@@ -1617,6 +1711,206 @@ Output schema:
       "type": "string"
     }
   }
+}
+```
+
+### manager prepare-dir
+
+Registered declaration:
+
+```json
+{
+  "name": "prepare-dir",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.spawn",
+  "inputDigest": "sha256:2f0cff085d973c4d721f76da441751437bfce1398e1bcc9fa6668d25f35c01b8",
+  "outputDigest": "sha256:a6c4ba7e4c24f576bb415ab68d6cfcb8e4eb3c33749566306357db499b214ee5"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "source",
+    "parent",
+    "args",
+    "requestKey"
+  ],
+  "properties": {
+    "source": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "parent": {
+      "type": "string",
+      "minLength": 1
+    },
+    "args": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "maxLength": 64
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
+    "requestKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "reason",
+        "detail"
+      ],
+      "properties": {
+        "state": {
+          "const": "refused"
+        },
+        "reason": {
+          "enum": [
+            "tool-missing",
+            "access-refused",
+            "ref-not-found",
+            "unreachable",
+            "folder-not-empty",
+            "source-failed",
+            "unavailable",
+            "path-not-allowed",
+            "timed-out"
+          ]
+        },
+        "detail": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "jobId"
+      ],
+      "properties": {
+        "state": {
+          "const": "running"
+        },
+        "jobId": {
+          "type": "string"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "jobId",
+        "path",
+        "reused"
+      ],
+      "properties": {
+        "state": {
+          "const": "done"
+        },
+        "jobId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "reused": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "jobId",
+        "reason",
+        "cleanup"
+      ],
+      "properties": {
+        "state": {
+          "const": "failed"
+        },
+        "jobId": {
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "tool-missing",
+            "access-refused",
+            "ref-not-found",
+            "unreachable",
+            "folder-not-empty",
+            "source-failed",
+            "unavailable",
+            "path-not-allowed",
+            "timed-out"
+          ]
+        },
+        "cleanup": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "outcome"
+              ],
+              "properties": {
+                "outcome": {
+                  "enum": [
+                    "not-needed",
+                    "removed"
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "outcome",
+                "path"
+              ],
+              "properties": {
+                "outcome": {
+                  "const": "left"
+                },
+                "path": {
+                  "type": "string"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
 }
 ```
 

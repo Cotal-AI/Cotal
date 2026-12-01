@@ -24,7 +24,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -35,7 +35,7 @@ import {
   MANAGER_VITALS_SCOPE,
   resolveService, invokeCommand, registry, parseGoalResultFact, goalResultSubject, epfStreamName,
   parseEpSubject, deriveReplySubject, epCallerReplyFilter, epRequestSubject,
-  type Connector, type EpCaller, type EpAttributedReply, type LaunchOpts, type LaunchSpec,
+  type Connector, type EpCaller, type EpAttributedReply, type FolderSource, type LaunchOpts, type LaunchSpec,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
@@ -77,6 +77,15 @@ const envFor = (o: LaunchOpts): Record<string, string> => ({
 const CONNECTOR_READINESS_MS = 45_000;
 registry.register({ kind: "connector", name: "e2e-stub", requires: ["node"], readinessTimeoutMs: CONNECTOR_READINESS_MS, buildLaunch: (o): LaunchSpec => ({ command: "node", args: [STUB], env: envFor(o) }) } as Connector);
 
+// A folder source as a plugin registers one: it makes `parent/<name>`.
+const invokeFake: FolderSource = {
+  kind: "folder-source", name: "invoke-fake", args: [{ name: "name", required: true, label: "Folder name" }],
+  availability: async () => ({ available: true }), target: (args) => args.name!,
+  prepare: async ({ parent, target }) => { mkdirSync(join(parent, target)); return { path: join(parent, target), reused: false }; },
+  abandon: async ({ path }) => rmSync(path, { recursive: true, force: true }),
+};
+registry.register(invokeFake);
+
 const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot });
 const connections: NatsConnection[] = [];
 // The §13.2 one-rail currency reader for a static mesh: the manager's processEpoch is 0 (no
@@ -109,7 +118,7 @@ try {
 
   console.log("1. resolveService: describe + fetch + recompile the full surface (no hand-imported schemas)");
   const service = await resolveService(nc, space, MANAGER_ENDPOINT, caller, { deadlineMs: 10_000 });
-  check("make-dir advances the manager cluster revision and the existing commands remain", shipped.revision === 59 && service.commands.has("make-dir") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
+  check("make-dir and prepare-dir advance the manager cluster revision and the existing commands remain", shipped.revision === 59 && service.commands.has("make-dir") && service.commands.has("prepare-dir") && service.commands.has("harness-commands") && service.commands.has("interrupt") && service.commands.has("list-dir") && service.commands.has("turn-unconfirmed") && service.commands.has("turn-participate") && service.commands.has("remove-persona") && service.commands.has("vitals") && service.commands.has("run-cancel") && service.commands.has("run-start-keyed") && service.commands.has("run-submission-status") && service.commands.has("chat-session-open") && service.commands.has("chat-session-retire") && service.commands.has("cancel") && service.commands.has("transcript-receive") && service.commands.has("goal-result") && service.commands.has("resolve-cwd"), shipped);
   const spawnInput = service.commands.get("spawn")!.contract.input;
   check("resolved spawn contract accepts both payload policies and omission", [undefined, true, false].every((eventPayloads) => spawnInput.validate({ name: "payload-probe", ...(eventPayloads === undefined ? {} : { eventPayloads }) })));
   check("resolved spawn contract refuses a nonboolean payload policy", !spawnInput.validate({ name: "payload-probe", eventPayloads: "false" }));
@@ -187,6 +196,22 @@ try {
   catch (e) { vitalsRefusal = `${(e as { code?: string }).code ?? ""}: ${(e as Error).message}`; }
   check("an exact-instance manager-caller without machine-vitals is broker-denied before execution",
     vitalsRefusal.includes("permission-denied") && vitalsRefusal.includes("vitals"), vitalsRefusal);
+
+  console.log("2c. a local Manager prepares a folder over its own executor credential");
+  const launchId = newIdentity();
+  const launchUid = mintLifecycleUid();
+  const launchCaller: EpCaller = { owner: DEV_OWNER, actor: launchId.id, uid: launchUid };
+  const launchCreds = await mintCreds(auth, launchId, "manager-caller", { lifecycleUid: launchUid, capabilities: ["spawn"], managerInstanceId: instanceId });
+  const launchNc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: launchCreds, tls: false }), maxReconnectAttempts: 0 });
+  connections.push(launchNc);
+  const launchService = await resolveService(launchNc, space, MANAGER_ENDPOINT, launchCaller, { instanceId, deadlineMs: 10_000 });
+  const launchStatus = await invokeCommand(launchNc, space, launchService, "status", undefined, { currentEpoch });
+  check("status lists the registered folder source",
+    JSON.stringify((launchStatus.reply.data as { folderSources?: unknown }).folderSources) === JSON.stringify([{ name: "invoke-fake", args: [{ name: "name", required: true, label: "Folder name" }], availability: { state: "available" } }]), launchStatus.reply);
+  const parent = realpathSync(mkdtempSync(join(dir, "projects-")));
+  const prepared = await invokeCommand(launchNc, space, launchService, "prepare-dir", { source: "invoke-fake", parent, args: { name: "app" }, requestKey: "invoke-1" }, { currentEpoch });
+  const preparedData = prepared.reply.data as { state?: string; path?: string };
+  check("prepare-dir runs the source to done and the folder exists", prepared.reply.ok === true && preparedData.state === "done" && preparedData.path === join(parent, "app") && existsSync(join(parent, "app")), prepared.reply);
 
   console.log("3. invoke spawn (the recompiled input contract gates args)");
   let badCode: string | undefined;
@@ -335,7 +360,7 @@ try {
   }
 }
 
-const EXPECTED = 45;
+const EXPECTED = 47;
 check("every declared manager service invoke cell ran", pass + fail === EXPECTED, { ran: pass + fail, expected: EXPECTED });
 console.log(`\n${fail === 0 ? "MANAGER SERVICE INVOKE SMOKE OK ✅" : "MANAGER SERVICE INVOKE SMOKE FAILED"}  (${pass} passed, ${fail} failed)`);
 emitSentinel({ passed: pass, failed: fail });

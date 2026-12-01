@@ -171,6 +171,21 @@ checks a cwd, and `name`, one folder name. It answers `{ path }`. A name that ex
 cotal invoke manager make-dir --on <instance> --args '{"parent":"/abs/projects","name":"new-app"}'
 ```
 
+`prepare-dir`, granted beside it, has a folder source set up the folder instead, such as a clone of
+a repository. A plugin registers a folder source, and the Manager's `status` lists each one under
+`folderSources` with the arguments it takes (`name`, `required`, `label`) and whether it works on that
+computer: `available`, `tool-missing` with the missing `tool`, or `unavailable` with a `detail`. A
+launcher builds its form from that list. `prepare-dir` takes `source`, `parent`, `args` and a
+`requestKey` the caller picks. It answers within seconds with `running`, `done` with the `path`, or
+`refused` or `failed` with a `reason`. Send the same request again to read the job's state; the
+same key never starts a second job, and a key reused with other arguments is refused. The Manager
+checks the folder before and after the source runs, and removes a folder a failed job made. Arguments
+never reach a log or a job record, so a token pasted into one stays out of both:
+
+```sh
+cotal invoke manager prepare-dir --on <instance> --args '{"source":"clone","parent":"/abs/projects","args":{"url":"https://example.com/app.git"},"requestKey":"r1"}'
+```
+
 The full contract is in [SPEC §9](../SPEC.md#9-nats--jetstream-security-and-authorization).
 
 ## Spawn input resolution [#agent-selection-and-spawn-inputs]
@@ -222,10 +237,10 @@ the whole id, because both surfaces take nothing else.
 On a user-auth mesh, manager commands obtain a short-lived `manager-caller` view from the
 exchange. It authorizes one concrete manager instance using the caller's current actor grant and
 the host's registered service records. Discovery and invocation both use that instance's `inst`
-route. This view grants no registry scan or class queue. It adds six reads and one folder
-command for an actor that holds `spawn`. The view may call `status`, `models`, `resolve-cwd`,
-`list-dir` and `harness-commands` on that instance, the reads a launch needs, and `make-dir`,
-which makes the folder it starts in, subject to the execution-mode limit above. It may also call `ps` there to
+route. This view grants no registry scan or class queue. It adds six reads and two folder
+commands for an actor that holds `spawn`. The view may call `status`, `models`, `resolve-cwd`,
+`list-dir` and `harness-commands` on that instance, the reads a launch needs, and `make-dir` and
+`prepare-dir`, which make the folder it starts in, subject to the execution-mode limit above. It may also call `ps` there to
 list the caller's own agents. An `admin` actor's view carries the operator reads there, `slots`
 included. A `run`-only or no-scope agent view gets none of them. A
 person's own view, minted from their sign-in, calls `inspect` and `ps` there whatever its scope,

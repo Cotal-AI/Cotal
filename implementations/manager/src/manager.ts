@@ -33,6 +33,7 @@ import { SeatStop, seatStopDeps } from "./seat-stop.js";
 import { CommandDispatch, commandDispatchDeps, participantKey } from "./command-dispatch.js";
 import { SpawnGoal, spawnGoalDeps } from "./spawn-goal.js";
 import { PersonaCatalog, personaCatalogDeps } from "./persona-catalog.js";
+import { PrepareDir, prepareDirDeps } from "./prepare-dir.js";
 import { TerminalInput, terminalInputDeps } from "./terminal-input.js";
 import { StatusAndModels, statusAndModelsDeps, MANAGER_VERSION } from "./status-and-models.js";
 import { ReadinessWait, readinessWaitDeps } from "./readiness-wait.js";
@@ -788,6 +789,9 @@ export class Manager {
   /** The launch pipeline's leaf steps. Every dependency reads through at its use. */
   private readonly seatLaunch = new SeatLaunch(this.config, seatLaunchDeps(this), this.parts, this.startState);
 
+  /** The `prepare-dir` jobs and the folder sources `status` lists. Every dependency reads through at its use. */
+  private readonly prepareDirComponent = new PrepareDir(this.config, prepareDirDeps(this), this.parts, this.startState);
+
   /** Manager boot: execution admission, connect, registration and lease. Every dependency reads through at its use. */
   private readonly bootComponent = new ManagerBoot(this.config, bootDeps(this), this.parts, this.startState);
 
@@ -894,6 +898,7 @@ export class Manager {
       lease: this.lease,
       namesCapacity: this.namesCapacity,
       personaCatalog: this.personaCatalogComponent,
+      prepareDir: this.prepareDirComponent,
       preservation: this.preservationComponent,
       seatLaunch: this.seatLaunch,
       seatStop: this.seatStopComponent,

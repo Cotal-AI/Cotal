@@ -74,8 +74,8 @@ try {
   const execB = `manager_exec_${instanceB}`;
   const ncA = await open(await mintCreds(auth, a, "endpoint-serve-executor", { endpointServeExecutor: { endpoint: "manager", instanceId: instanceA } }), a.id);
   const ncB = await open(await mintCreds(auth, b, "remote-manager", { principal: { owner, actor: execB }, remoteManager: { instanceId: instanceB, owner, actor: execB } }), b.id);
-  const storeA = await PrepareDirStore.open(ncA, space, instanceA);
-  const storeB = await PrepareDirStore.open(ncB, space, instanceB);
+  const storeA = PrepareDirStore.open((fn) => fn(ncA), space, instanceA);
+  const storeB = PrepareDirStore.open((fn) => fn(ncB), space, instanceB);
 
   const first = await storeA.create(record(instanceA, "req-1"));
   cell("create writes a new job", typeof first === "number" && first > 0, first);
