@@ -28,6 +28,10 @@ This dispatcher does not serve checkpoints, limits or hooks. It offers no action
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
+Cotal does not offer MCP reconnect. In OpenCode 2.4.3 the native reconnect route can restart a
+replacement with the same name or undo a disable made from another client. It cannot require the
+server to match what the owner saw, and a successful HTTP response can still leave it failed.
+
 ## Version support
 
 OpenCode needs no setup step. The picker in `cotal setup` just records that you want it; there
