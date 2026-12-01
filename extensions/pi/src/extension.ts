@@ -145,7 +145,7 @@ function cleanPersonaFile(runtime: PiRuntime): void {
 
 function createRuntime(
   config: AgentConfig, control: ReturnType<typeof controlFromEnv>, piVersion: string,
-  custody?: { id: string; cwd: string },
+  custody?: { id: string; cwd: string; fresh: boolean },
 ): PiRuntime {
   let runtime: PiRuntime | undefined;
   // The seat's one session setting, asking before tools (options.ts), held across reloads.
@@ -165,6 +165,7 @@ function createRuntime(
     host: () => runtime?.commandHost,
     context: () => runtime?.session,
     custody,
+    idle: () => runtime?.driver.nativeIdle === true,
   }) : undefined;
   const mesh = new MeshAgent(config, undefined, { commands: { ...commands, options, native } });
   const driver = new PiDriver(mesh);
@@ -243,7 +244,7 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
     // over that, so there the version is the copy's.
     const { VERSION } = await import("@earendil-works/pi-coding-agent");
     const custody = config.lifecycleUid && control && expectedSessionId && supervisedCwd
-      ? { id: expectedSessionId, cwd: supervisedCwd } : undefined;
+      ? { id: expectedSessionId, cwd: supervisedCwd, fresh: freshManagedSession } : undefined;
     runtime = createRuntime(config, control, VERSION, custody);
     runtimes.set(key, runtime);
   }
@@ -260,6 +261,7 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
   }
   runtime.driver.bind(pi);
   runtime.commandHost = pi;
+  if (runtime.native) watchPiNativeChanges(pi, runtime.native);
   registerCotalTools(pi, runtime.mesh, runtime.config);
   // Every load hooks the gate; it asks while the launch or the owner's set-option turned it on.
   askBeforeTools(pi, () => runtime.mesh.prompts, runtime.askGate);
@@ -339,4 +341,13 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
     await runtime.mesh.stop().catch(() => {});
     runtimes.delete(key);
   });
+}
+
+function watchPiNativeChanges(pi: ExtensionAPI, native: ReturnType<typeof piNativeControls>): void {
+  // The pinned extension type predates this event. Native controls require pi 0.84.3 or later.
+  const nativeEvents = pi as unknown as { on(event: "session_info_changed", listener: () => void): void };
+  nativeEvents.on("session_info_changed", () => native.changed());
+  pi.on("session_tree", () => native.changed());
+  pi.on("session_compact", () => native.changed());
+  pi.on("resources_discover", () => native.changed());
 }

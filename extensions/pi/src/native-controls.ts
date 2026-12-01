@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { AGENT_NATIVE_HISTORY_TEXT_MAX, type NativeKind, type NativeRow, type NativeRows } from "@cotal-ai/core";
-import type { NativeDispatcher, NativeReadPage, NativeReadQuery } from "@cotal-ai/connector-core";
+import { lstatSync } from "node:fs";
+import { AGENT_NATIVE_HISTORY_TEXT_MAX, type NativeActionName, type NativeKind, type NativeRow, type NativeRows } from "@cotal-ai/core";
+import { NativeRefused, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const kinds: ReadonlySet<NativeKind> = new Set(["extensions", "sessions", "history", "checkpoints"]);
@@ -9,10 +10,11 @@ type Entry = ReturnType<Session["getBranch"]>[number];
 type Id = (...coordinates: string[]) => string;
 
 interface PiNativeHooks {
-  host(): Pick<ExtensionAPI, "getCommands"> | undefined;
+  host(): Pick<ExtensionAPI, "getCommands" | "setSessionName"> | undefined;
   context(): ExtensionContext | undefined;
   /** The session the managed launcher selected, never a choice made by a mesh caller. */
-  custody: { id: string; cwd: string };
+  custody: { id: string; cwd: string; fresh: boolean };
+  idle(): boolean;
 }
 
 function display(value: string | undefined, otherwise: string): string {
@@ -48,12 +50,20 @@ function resources(host: Pick<ExtensionAPI, "getCommands">, id: Id): NativeRows[
   return [...rows.values()].sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
 }
 
-function sessionRow(session: Session, id: string): NativeRows["sessions"] {
+function sessionRow(session: Session, id: string, canRename: boolean, saved: boolean): NativeRows["sessions"] {
   const updated = session.getLeafEntry()?.timestamp ?? session.getHeader()?.timestamp;
+  const actions: NativeRows["sessions"]["actions"] = canRename ? [saved
+    ? { action: "session-rename", availability: "enabled" }
+    : { action: "session-rename", availability: "locked", reason: "pi has no regular saved journal for this session" }] : [];
   return {
-    id, title: display(session.getSessionName(), "Pi session"), scope: "session", actions: [],
+    id, title: display(session.getSessionName(), "Pi session"), scope: "session", actions,
     state: "active", current: true, ...(updated === undefined ? {} : { updatedAt: timestamp(updated) }),
   };
+}
+
+function journalStat(file: string): string {
+  const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat?.isFile() && stat.nlink === 1n ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "";
 }
 
 /** Only text from native user/assistant entries, never tool, custom, image or thinking payloads. */
@@ -128,11 +138,19 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
   const { custody } = hooks;
   const sessionId = id("session", custody.id);
   let launchFile: string | undefined;
+  let observedSession: string | undefined;
   let notify: (() => void) | undefined;
   const matches = (ctx: ExtensionContext) => ctx.cwd === custody.cwd && ctx.sessionManager.getCwd() === custody.cwd &&
     ctx.sessionManager.getSessionId() === custody.id;
+  const ownedFile = (ctx: ExtensionContext) => launchFile && matches(ctx) && ctx.sessionManager.getSessionFile() === launchFile ? launchFile : undefined;
+  const currentSession = (session: Session, file: string) => {
+    const journal = custody.fresh ? journalStat(file) : "";
+    const row = sessionRow(session, sessionId, custody.fresh, journal !== "");
+    return { row, snapshot: id("sessions", session.getLeafId() ?? "", session.getSessionName() ?? "", journal, JSON.stringify(row)) };
+  };
   return {
     kinds,
+    ...(custody.fresh ? { actions: new Set<NativeActionName>(["session-rename"]) } : {}),
     watchNative(changed) { notify = changed; },
     changed() { notify?.(); },
     bind(context) {
@@ -143,20 +161,22 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
       const ctx = hooks.context();
       const host = hooks.host();
       if (!ctx || !host) throw new Error("pi has not started its native session");
+      const file = ownedFile(ctx);
       if (query.kind === "extensions") {
-        const rows = resources(host, id);
+        const rows = file ? resources(host, id) : [];
         return page(query, id("extensions", JSON.stringify(rows)), rows);
       }
       const session = ctx.sessionManager;
-      if (!launchFile || !matches(ctx) || session.getSessionFile() !== launchFile) {
+      if (!file) {
         if (query.kind === "history") throw new Error("the launch's native session is not open");
         return page(query, id(query.kind, "no-owned-session"), []);
       }
       const leaf = session.getLeafId() ?? "";
       switch (query.kind) {
         case "sessions": {
-          const row = sessionRow(session, sessionId);
-          return page(query, id("sessions", leaf, JSON.stringify(row)), [row]);
+          const { row, snapshot } = currentSession(session, file);
+          observedSession = snapshot;
+          return page(query, snapshot, [row]);
         }
         case "history":
           if (query.resourceId !== sessionId) throw new Error("the requested history is not the launch's native session");
@@ -166,6 +186,29 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
         default:
           throw new Error("pi does not serve this native kind");
       }
+    },
+    async act(request) {
+      const ctx = hooks.context();
+      const host = hooks.host();
+      const file = ctx && ownedFile(ctx);
+      if (!custody.fresh || request.action !== "session-rename" || request.resourceId !== sessionId || !ctx || !host || !file)
+        throw new NativeRefused("the requested session is not the launch's native session", "not-found");
+      const title = request.args.title;
+      if (typeof title !== "string" || title !== display(title, "") || !title || title.startsWith("/") || /:\/\//u.test(title))
+        throw new NativeRefused("use a plain session title without leading or trailing whitespace, a slash command or a URL", "bad-request");
+      if (!hooks.idle() || !ctx.isIdle() || ctx.hasPendingMessages()) throw new NativeRefused("wait for pi to finish its turn");
+      const session = ctx.sessionManager;
+      const { row, snapshot } = currentSession(session, file);
+      if (snapshot !== observedSession || row.actions[0]?.availability !== "enabled")
+        throw new NativeRefused("the saved session changed; read it again");
+      // The embedded write and native read-back are synchronous and run against the same open manager.
+      if (session.getSessionName() !== title) {
+        host.setSessionName(title);
+        const entry = session.getLeafEntry();
+        if (entry?.type !== "session_info" || entry.name !== title || session.getSessionName() !== title)
+          throw new Error("pi did not confirm the session rename");
+      }
+      return { status: "applied" };
     },
   };
 }

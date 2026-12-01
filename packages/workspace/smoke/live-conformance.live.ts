@@ -18,14 +18,16 @@
  * plain checkout. It is listed only where a machine has the harnesses and a provider, never in CI.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
+import { AGENT_ENDPOINT, CotalEndpoint, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { runCells, type CellResult, type RunCtx, type SeatProbe } from "./live-conformance/cells.js";
 import { HARNESSES, route, type Harness } from "./live-conformance/harnesses.js";
 import { startMockProvider, type MockProvider } from "./live-conformance/mock-provider.js";
 import type { SeatRow } from "../src/owner-session/index.js";
+import { resolveTargetOrThrow } from "../src/connect.js";
 import { renderResults } from "./live-conformance/report.js";
 
 const REPO = resolve(import.meta.dirname, "..", "..", "..");
@@ -55,7 +57,7 @@ const sandbox = {
 };
 for (const d of [HOME, ...Object.values(sandbox)]) mkdirSync(d, { recursive: true });
 
-const provider: MockProvider | undefined = route() === "mock" ? await startMockProvider(["mock-model", "mock-model-2"]) : undefined;
+const provider: MockProvider | undefined = route() === "mock" ? await startMockProvider(["mock-model", "mock-model-2", "gpt-6.2-sol"]) : undefined;
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
 const space = `live${process.pid}`;
@@ -186,6 +188,10 @@ try {
           fileExists: (file) => existsSync(join(cwd, file)),
           fileText: (file) => { try { return readFileSync(join(cwd, file), "utf8"); } catch { return undefined; } },
           connectOwner,
+          ...(staticAuth ? { nativeObserverRefused: (seat, runtimeId) => nativeObserverRefused(seat, runtimeId) } : {}),
+          ...(h.name === "pi" && provider ? {
+            piJournals: () => piJournals(HOME),
+          } : {}),
           respawn: ({ name, ...extra }) => launch(name, extra),
         };
         result.cells = await runCells(probe, ctx, onlyCells);
@@ -217,5 +223,38 @@ try {
   console.log(`\nresults: ${join(OUT, "results.md")}`);
   if (process.env.COTAL_LIVE_KEEP !== "1") for (const dir of new Set([scratch, SEAT_TMP])) rmSync(dir, { recursive: true, force: true });
 }
-const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured")) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
+const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && r.harness === "pi"))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
 process.exit(failed ? 1 : 0);
+
+/** Use the sandbox's ordinary observer grant, which is not the owner caller. */
+async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string): Promise<boolean> {
+  const target = await resolveTargetOrThrow({ space, server });
+  if (!target.auth) return false;
+  const auth = target.auth;
+  const identity = newIdentity();
+  const lifecycleUid = mintLifecycleUid();
+  const observer = new CotalEndpoint({
+    space, servers: server, lifecycleUid,
+    creds: () => mintCreds(auth, identity, "observer", { lifecycleUid }),
+    card: { id: identity.id, name: "native-observer", kind: "endpoint" }, channels: [],
+    registerPresence: false, watchPresence: false, consume: false, watchChannels: false,
+  });
+  observer.on("error", () => {});
+  try {
+    await observer.start();
+    const result = await observer.callPrincipal({ endpoint: AGENT_ENDPOINT, command: "native-controls", authority: "owner",
+      principal: { owner: seat.owner, actor: seat.actor, uid: seat.lifecycleUid, runtimeId }, args: { runtimeId, kind: "catalog" }, deadlineMs: 5000 });
+    return !result.ok && result.error.code === "permission-denied";
+  } catch (error) {
+    return error instanceof EpEnvelopeError && error.code === "permission-denied";
+  } finally { await observer.stop(); }
+}
+
+/** Read the disposable mock profile's native entries, independently of the connector and mesh. */
+function piJournals(home: string): Map<string, string> {
+  const dir = join(home, ".pi", "agent", "sessions");
+  if (!existsSync(dir)) return new Map();
+  return new Map(readdirSync(dir, { withFileTypes: true, recursive: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".jsonl"))
+    .map((entry) => [entry.name, readFileSync(join(entry.parentPath, entry.name), "utf8")]));
+}

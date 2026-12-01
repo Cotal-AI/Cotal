@@ -203,7 +203,9 @@ On an authenticated mesh, a managed pi seat running 0.84.3 or later can serve `n
 | `history` | Text from user and assistant messages on the active conversation branch of that session. Tool payloads, extension messages, images, and reasoning are not returned. |
 | `checkpoints` | Conversation points on that branch. They do not represent file snapshots or undo operations. |
 
-pi does not offer native writes here. Its own resource reload can replace the Cotal extension, and `native-controls` does not expose host provider accounts, persistent settings, or stock MCP, task, permission rule, hook, or rate limit views. Use `usage` for context and cost, and `options` for `ask-before-tools`.
+`native-action` offers `session-rename` for a fresh managed session after pi saves it. The session must be idle and the action must name the current session row. Reopened sessions are read-only here.
+
+pi does not offer other native writes. Its resource reload can replace the Cotal extension, and `native-controls` does not expose host provider accounts, persistent settings, or stock MCP, task, permission rule, hook, or rate limit views. Use `usage` for context and cost, and `options` for `ask-before-tools`.
 
 ## Event plane
 

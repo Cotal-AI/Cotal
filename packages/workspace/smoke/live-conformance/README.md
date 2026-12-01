@@ -57,13 +57,14 @@ cannot show it, with the reason).
 14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
 16. pi's native catalog matches on two owner connections (revision 11).
+17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
 18. Stock pi refuses native MCP reads.
 19. pi lists the loaded skill fixture without a package or reload offer.
 20. pi pages the launched session's transcript and refuses an unrelated history handle.
 21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot.
 22. pi does not expose a native setting that can widen a locked `ask-before-tools` option.
 23. Stock pi refuses native task reads.
-24. pi refuses a native read pinned to another runtime.
+24. pi refuses a native read pinned to another runtime and races two owner rename requests. One native journal entry changes and other sessions stay unchanged.
 
 ## The scripted provider
 
