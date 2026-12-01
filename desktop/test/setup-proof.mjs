@@ -45,7 +45,7 @@ const cli = join(runtime, 'dist', 'cotal.js');
 const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const proofStartedAt = new Date().toISOString();
-const report = { head: process.env.GITHUB_SHA, repeat: process.env.COTAL_SETUP_REPEAT ?? null, inheritedPSModulePath: process.env.PSModulePath ?? null, candidate: { kind: process.env.COTAL_SETUP_CANDIDATE_KIND ?? 'untraced', file: candidate, sha256: createHash('sha256').update(readFileSync(candidate)).digest('hex') }, cell, calls: [], checks: [], limits: [] };
+const report = { proofPid: process.pid, head: process.env.GITHUB_SHA, repeat: process.env.COTAL_SETUP_REPEAT ?? null, inheritedPSModulePath: process.env.PSModulePath ?? null, candidate: { kind: process.env.COTAL_SETUP_CANDIDATE_KIND ?? 'untraced', file: candidate, sha256: createHash('sha256').update(readFileSync(candidate)).digest('hex') }, cell, calls: [], checks: [], limits: [] };
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('COTAL_') && !['NODE_OPTIONS', 'NODE_PATH', 'PSModulePath'].includes(key)));
 Object.assign(env, { COTAL_SKIP_CONNECTOR_SEED: '1', COTAL_TELEMETRY: 'off', DO_NOT_TRACK: '1', COTAL_SETUP_ROOT: root, COTAL_SETUP_VERSION: expectedVersion });
 const save = () => writeFileSync(join(output, 'result.json'), JSON.stringify(report, null, 2));
@@ -910,6 +910,8 @@ try {
         report.retry = await run(candidate, ['/S'], 420_000);
         report.retryDiagnostic = JSON.parse(readText(join(setupHome, 'result.json')));
         report.retryHeld = heldRecord();
+        // This proof's own process must hold no file of the installation, or it stops the retry itself.
+        check('The proof itself holds no installation file', !(report.retryHeld ?? '').split(/\r?\n/).some(line => line.endsWith(`(${process.pid})`)));
         await observeSeatStop('after-first-retry');
         if (report.retry.code !== 0) {
           report.delayedRetries = [];
