@@ -1,6 +1,6 @@
 # Access rules for every entity
 
-Status: design draft, revision 10, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 11, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 85f9c67663 (SPEC §15, "Tags and access rules"), which already
 has the management actions `tags` and `access`, a person as a rule target and the audit trail (§15.6),
 together with eight changes to it that its plan author confirmed on 1 Dec and that are listed under
@@ -8,27 +8,30 @@ together with eight changes to it that its plan author confirmed on 1 Dec and th
 5b7297cb8b. The owner asked for a general model on 1 Dec 2026: "I want everything to be able to be
 scoped access. Like we have entities and we have access, and somehow it needs to be general."
 
-Revision 10 answers the ninth review round, in which usability found the design ready again and the
-other three lenses raised eleven items between them. The largest is from the scale lens: the stock
-grants on main are the pattern `>`, which covers every agent's event channel, so a hide would have cost
-every other member a row. Turning scoped discovery on now moves event posts to a rail no channel pattern
-covers and moves retained reads under a pattern to the trusted history reader, so a later hide needs no
-deny row and no history grant on any other member's credential. Revision 9 answered the eighth round.
-Policy stays with a channel's name while the channel is absent, rules and tags alike. A person's reach
-over their own agents is narrowed by a deny per forbidden agent, or by a list where a forbid covers
-agents not launched yet. A loss of access that does not fit a credential costs a whole row and is
-reported. Retained event data belongs to the agent that published it. The share of a credential that
-others may occupy is attributed against the owner's rules alone. Revision 8 answered the seventh round.
-It stated one rule for everyone who contributes to a grant, named the two patterns and the class address
-under which a hide cannot be lowered by omission, classified every principal-route command by whether it
-reads or acts, covered terminal attachments, a run's journal and an agent's own membership answer, gave
-the two bounds on another member's writes one unit each, and said what a sleeping agent on an old client
-meets when scoped discovery is turned on. Revision 7 answered the sixth round, in which the usability
-lens found the design ready. It gave a controller an independent grant to see what is theirs, kept the
-cap on the writer of each tag, lowered a hide by omission so the broker answers a hidden name like an
-unused one, said what a reply, a run's turn and a mention's wake are under `message`, and charged
-changes to another member's credentials to the member who caused them. Revision 6 said which paths count
-as a message, who may enforce a decision and how stored content is kept from being redirected.
+Revision 11 answers the tenth review round, in which usability found the design ready for the third time
+and the other lenses found one error in revision 10: a deny row cannot take event channels out of a
+channel pattern, because on the broker a deny beats every allow on the same subject. In a space with
+scoped discovery on, an agent's event posts now ride a rail of their own that no channel pattern covers,
+and retained reads under a pattern go through the trusted history reader, so a hide needs no deny row
+and no history grant on any other member's credential. The size bound is switched on before the first
+rule that changes a compiled row. Revision 10 answered the ninth round, where the scale lens showed that
+the stock grants on main are the pattern `>`, which covers every agent's event channel. Revision 9
+answered the eighth round. Policy stays with a channel's name while the channel is absent, rules and
+tags alike. A person's reach over their own agents is narrowed by a deny per forbidden agent, or by a
+list where a forbid covers agents not launched yet. A loss of access that does not fit a credential
+costs a whole row and is reported. Retained event data belongs to the agent that published it. The share
+of a credential that others may occupy is attributed against the owner's rules alone. Revision 8
+answered the seventh round. It stated one rule for everyone who contributes to a grant, named the two
+patterns and the class address under which a hide cannot be lowered by omission, classified every
+principal-route command by whether it reads or acts, covered terminal attachments, a run's journal and
+an agent's own membership answer, gave the two bounds on another member's writes one unit each, and said
+what a sleeping agent on an old client meets when scoped discovery is turned on. Revision 7 answered the
+sixth round, in which the usability lens found the design ready. It gave a controller an independent
+grant to see what is theirs, kept the cap on the writer of each tag, lowered a hide by omission so the
+broker answers a hidden name like an unused one, said what a reply, a run's turn and a mention's wake
+are under `message`, and charged changes to another member's credentials to the member who caused them.
+Revision 6 said which paths count as a message, who may enforce a decision and how stored content is
+kept from being redirected.
 
 ## Why
 
