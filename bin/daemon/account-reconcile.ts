@@ -267,7 +267,11 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   const serial = <T>(run: () => Promise<T>): Promise<T> => { const next = queue.then(run); queue = next.then(() => {}, () => {}); return next; };
   const localRemoval = (space: string) => {
     const state = saved.spaces[space];
-    if (state) { state.removedAt = state.revision; persist(); }
+    if (state) {
+      state.removedAt = state.revision;
+      persist();
+      if (computerRegistrationRefusal(refusals.get(space))) refusals.delete(space);
+    }
   };
   const localAddition = (space: string) => {
     const state = saved.spaces[space];
@@ -305,7 +309,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       }
       if (prior?.removedAt !== undefined && (!fresh || bindingRevisions[row.id]! <= prior.removedAt)) continue;
       if (prior && prior.removedAt === undefined && !findMesh(row.slug)) {
-        prior.removedAt = prior.revision; persist();
+        localRemoval(row.slug);
         try { await disconnect(row.slug); }
         catch { refusals.set(row.slug, "local removal could not stop the space; inspect daemon status"); }
         continue;

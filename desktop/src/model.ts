@@ -66,7 +66,9 @@ const KEEPS_TRYING = "Cotal keeps trying by itself.";
 /** Display machine-service issues separately from launch readiness. */
 export function computerServiceIssue(row: ComputerSpace): { text: string; recovery?: SpaceRowRefusal } | undefined {
   if (row.machineService === "paused-offline") return { text: "Computer status paused: offline" };
-  const reason = row.lastRefusal;
+  return computerServiceRefusal(row.lastRefusal);
+}
+function computerServiceRefusal(reason: string | undefined): { text: string; recovery: SpaceRowRefusal } | undefined {
   if (reason === "computer-possession-invalid" || reason === "computer-assertion-required") {
     const text = "Sign in again on this computer to restore computer status.";
     return { text, recovery: { text, action: "sign-in", label: "Sign in" } };
@@ -167,7 +169,13 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   return { word: "Connected", dot: "ok", title: input.verified ? "This computer is connected" : input.rows.length ? "No space is using this computer" : "This computer is connected to your account", description: input.verified ? "Your spaces can use the agent applications on this computer." : "Turn on the spaces that can use it in the dashboard." };
 }
 export function computerSpaces(account: { spaces: ComputerSpace[] }): ComputerSpace[] {
-  return account.spaces.filter(row => row.desired || row.observed === "connected" || row.observed === "removed on this computer");
+  return account.spaces.filter(row => row.desired || row.observed === "connected" || row.observed === "removed on this computer").map(row => {
+    if (row.observed !== "removed on this computer") return row;
+    // Removed spaces can be added back, but cannot recover their former machine service.
+    const { machineService: _service, ...removed } = row;
+    if (computerServiceRefusal(removed.lastRefusal)) delete removed.lastRefusal;
+    return removed;
+  });
 }
 
 export function canonicalProvider(value: string): string {

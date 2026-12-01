@@ -21,6 +21,16 @@ test("computer list follows desired intent while retaining connected local space
   assert.deepEqual(computerSpaces({ spaces: [desired, local] }).map(row => row.space), ["mine", "legacy"]);
 });
 
+test("removed rows omit stale computer status and preserve removal failures and custody", () => {
+  const removed = { space: "removed", desired: true, observed: "removed on this computer" };
+  const stale = { ...removed, machineService: "paused-offline", lastRefusal: "computer-possession-invalid" };
+  const failed = { ...removed, space: "failed", lastRefusal: "local removal could not stop the space; inspect daemon status" };
+  const held = { ...removed, space: "held", custodyRecovery: { candidate: "candidate", holder: "holder" } };
+  const connected = { ...stale, space: "connected", observed: "connected" };
+  assert.deepEqual(computerSpaces({ spaces: [stale, failed, held, connected] }), [removed, failed, held, connected]);
+  assert.equal(stale.lastRefusal, "computer-possession-invalid");
+});
+
 test("computer rows use observed account state and actionable refusal", () => {
   const row = { space: "mine", desired: true, observed: "connected" };
   assert.equal(computerSpaceState(row), "Starting");

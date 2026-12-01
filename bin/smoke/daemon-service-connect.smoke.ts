@@ -361,7 +361,8 @@ const accountTargets = new Map<string, string>();
 const closedProposal = process.argv.includes("--account-closed-proposal");
 const assertedProposal = process.argv.includes("--account-asserted-proposal");
 const proxyBackoff = process.argv.includes("--account-proxy-backoff");
-const assertedBackoff = proxyBackoff || process.argv.includes("--account-asserted-backoff");
+const removeRefusedAssertion = process.argv.includes("--account-remove-refused-assertion");
+const assertedBackoff = proxyBackoff || removeRefusedAssertion || process.argv.includes("--account-asserted-backoff");
 const assertionPacing = process.argv.includes("--account-assertion-pacing");
 const lastingComputerRefusal = proxyBackoff ? "computer-possession-invalid" : "computer-assertion-bad-signature";
 let omitComputerAssertions = false, shortComputerAssertions = false;
@@ -3280,6 +3281,22 @@ process.stdin.once('data', () => {
                 computerEnabled = true;
                 if (assertedBackoff) {
                   await waitAccount(s => accountRow(s)?.lastRefusal === lastingComputerRefusal, "live authority gives a lasting assertion refusal", detail);
+                  if (removeRefusedAssertion) {
+                    const disconnected = await ask(paths.socket, { op: "service-disconnect", space: ON }, 60_000);
+                    assert.equal(resultOf(disconnected).state, "disconnected");
+                    const snapshot = resultOf(await ask(paths.socket, { op: "status" }, 60_000));
+                    const row = accountRow(snapshot);
+                    console.log("  removed assertion observation", JSON.stringify({ observed: row?.observed, lastRefusal: row?.lastRefusal ?? null }));
+                    assert.equal(row?.observed, "removed on this computer");
+                    check("local removal clears the computer refusal", row?.lastRefusal === undefined);
+                    const poll = accountPolls, registers = accountRegisters.length;
+                    await ask(paths.socket, { op: "spaces", refresh: true }, 90_000);
+                    for (let i = 0; i < 80 && accountPolls === poll; i++) await sleep(250);
+                    const later = accountRow(resultOf(await ask(paths.socket, { op: "status" }, 60_000)));
+                    check("account polling leaves the removed space out without re-registering it", accountPolls > poll
+                      && later?.observed === "removed on this computer" && later.lastRefusal === undefined && accountRegisters.length === registers);
+                    return;
+                  }
                   await observeRefusedAssertionRetries();
                   const waitUntil = Date.now() + 40_000;
                   while (Date.now() - lastAssertionRefusalAt > 10_000 && Date.now() < waitUntil) await sleep(250);

@@ -249,6 +249,14 @@ export function nativeStub(scenario) {
         delete row.custodyRecovery; delete row.lastRefusal; row.observed = "connected";
         return ok({ state: "ready" });
       }
+      if (request.op === "space-intent" && state.restoreRemovedSpace) {
+        state.accountRequests.push({ ...request });
+        const row = state.account.spaces.find(item => item.space === request.space);
+        if (row && request.enabled) {
+          delete row.lastRefusal; delete row.machineService; row.desired = true; row.observed = "connected";
+        }
+        return ok({ state: "ready" });
+      }
       if (request.op === "service-disconnect") {
         if (state.accountAction) {
           state.accountRequests.push({ ...request });
@@ -1847,6 +1855,43 @@ export const scenarios = [
     await row.getByRole("button", { name: "Remove Acme team" }).waitFor();
     assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Connected"]);
   } },
+  ...[
+    ["computer-assertion-unknown-key", "Check again"],
+    ["computer-possession-invalid", "Sign in"],
+  ].map(([lastRefusal, oldAction]) => ({
+    name: `removed-${lastRefusal}`,
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, multiple: true, restoreRemovedSpace: true,
+      account: { mode: "account", hostSupport: "supported", spaces: [
+        { space: "acme-team", desired: true, observed: "connected", machineService: "unavailable", lastRefusal },
+        { space: "research", desired: true, observed: "connected" },
+      ] },
+    },
+    expect: async page => {
+      const active = page.locator('[data-testid="connected-space-row"][data-space="acme-team"]');
+      const removed = page.locator('[data-testid="other-space-row"][data-space="acme-team"]');
+      await active.getByRole("button", { name: `${oldAction} for Acme team` }).waitFor();
+      await page.evaluate(() => {
+        window.__renderState.account.spaces[0].observed = "removed on this computer";
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => Array.from(document.querySelectorAll('li[data-space="acme-team"] .space-state'))
+        .some(node => node.textContent === "Removed on this computer"));
+      if (await active.count()) {
+        const before = await page.evaluate(() => ({ refreshes: window.__renderState.catalogRefreshes ?? 0, logins: window.__renderState.logins ?? 0 }));
+        await active.getByRole("button", { name: `${oldAction} for Acme team` }).click();
+        await page.waitForFunction(({ refreshes, logins }) => (window.__renderState.catalogRefreshes ?? 0) > refreshes || (window.__renderState.logins ?? 0) > logins, before);
+        const after = await page.evaluate(() => ({ refreshes: window.__renderState.catalogRefreshes ?? 0, logins: window.__renderState.logins ?? 0,
+          observed: window.__renderState.account.spaces[0].observed }));
+        assert.fail(`${lastRefusal}: removed row stayed in the main list with ${oldAction}; refreshes +${after.refreshes - before.refreshes}, sign-ins +${after.logins - before.logins}, state ${after.observed}`);
+      }
+      await page.locator("#other-spaces summary").click();
+      assert.deepEqual(await removed.locator(".space-state").allTextContents(), ["Removed on this computer"]);
+      assert.deepEqual(await removed.locator("button").allTextContents(), ["Add"]);
+      await removed.getByRole("button", { name: "Add Acme team" }).click();
+      await active.getByRole("button", { name: "Remove Acme team" }).waitFor();
+      assert.deepEqual(await page.evaluate(() => window.__renderState.accountRequests), [{ op: "space-intent", space: "acme-team", enabled: true }]);
+    },
+  })),
   // A failed removal is still on this computer. The row stays in the main list with its fix, and the pill names it.
   { name: "removed-refusal-main", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "removed on this computer", lastRefusal: "local removal could not stop the space; inspect daemon status" },

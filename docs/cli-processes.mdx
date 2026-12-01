@@ -2001,6 +2001,9 @@ that window. The daemon never prints the assertion or the device key. Acquiring 
 assertion does not stop or restart a running Manager or agent.
 If the lease expires while the account host is unreachable, the app shows **Computer status paused: offline**.
 The message clears when the background service obtains a new assertion and reconnects.
+Removing a space from this computer clears its computer assertion refusal. In the app, the removed
+space appears under **Other spaces in your account** with **Add**. A failed removal still appears
+in the main list with its own recovery action.
 
 An older account host or space auth service stays on the existing proposal path. A computer with
 no assertion also uses that path, except that it cannot claim an instance already bound by an
