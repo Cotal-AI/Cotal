@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { CommandFailure, decodeLocalJson, protectedLocalDirectory, readLocalRecordSource } from "@cotal-ai/workspace";
-import { seedDir, seedGeneration } from "../seed/paths.js";
+import { seedDir, seedGeneration, stampPath } from "../seed/paths.js";
 import { selfArgv } from "./self-exec.js";
 import { renderSystemdServiceEnvironment } from "./service-systemd-unit.js";
 
@@ -18,7 +18,7 @@ export function assertPrivateSystemdGeneration(privateHome: string, generation: 
       try { lstatSync(join(dir, name)); throw new Error("unsettled seed marker"); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
-    const bytes = readLocalRecordSource(join(dir, "stamp.json"), 8192, true);
+    const bytes = readLocalRecordSource(stampPath(), 8192, true);
     const stamp = bytes && decodeLocalJson(bytes) as { generation?: unknown; writtenBy?: unknown };
     if (!stamp || stamp.generation !== generation || stamp.writtenBy !== realpathSync(entry)) throw new Error("private generation or entry mismatch");
   } catch {

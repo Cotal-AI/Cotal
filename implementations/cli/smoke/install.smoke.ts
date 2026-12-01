@@ -9,7 +9,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { retainConnectorConfig } from "@cotal-ai/workspace";
+import { isCommandFailure, retainConnectorConfig } from "@cotal-ai/workspace";
 import { daemonArgv, displayCmd, isNpx, isPnpmDlx, cotalOnPath, selfArgv, verifiedCotalExecutables } from "../src/lib/self-exec.js";
 import { renderSystemdServiceUnit } from "../src/lib/service-systemd-unit.js";
 import { renderLaunchdServiceUnit } from "../src/lib/service-launchd-unit.js";
@@ -287,6 +287,19 @@ if (process.platform !== "win32") {
     lines.includes("WorkingDirectory=/home/u/work %%data /.") && lines.includes("EnvironmentFile=/home/u/config %%unit/environment"));
   check("systemd ExecStart keeps each argument quoted and escapes variables and specifiers",
     lines.some((line) => line.startsWith('ExecStart="/usr/bin/node" "--max-semi-space-size=1" "/home/u/My CLI $$data%%/dist/cotal.js" "__service-unit" ')));
+  const trailing = renderSystemdServiceUnit({ ...unit, workingDirectory: "/srv/app\\", environmentFile: "/home/u/environment" });
+  check("systemd WorkingDirectory avoids trailing backslash continuation", trailing.bytes.includes("WorkingDirectory=/srv/app\\/.\n"));
+  function refusedPath(workingDirectory: string, environmentFile: string, character?: string): boolean {
+    try { renderSystemdServiceUnit({ ...unit, workingDirectory, environmentFile }); }
+    catch (error) { return isCommandFailure(error) && error.code === "USAGE_INVALID" && (character === undefined || error.message.includes(JSON.stringify(character)) && error.message.includes(JSON.stringify(environmentFile))); }
+    return false;
+  }
+  for (const character of ["*", "?", "[", "]", "{", "}", "\\"]) {
+    check(`systemd rejects ${JSON.stringify(character)} in a literal environment-file path`, refusedPath("/srv/app", `/home/u/${character}/environment`, character));
+  }
+  check("systemd rejects a trailing space or backslash in EnvironmentFile", refusedPath("/srv/app", "/home/u/environment ", " ") && refusedPath("/srv/app", "/home/u/environment\\", "\\"));
+  check("systemd rejects a control character and a relative unit path", refusedPath("/srv/app", "/home/u/line\nbreak") && refusedPath("srv/app", "/home/u/environment"));
+  check("systemd bounds the rewritten WorkingDirectory", refusedPath(`/${"x".repeat(4094)}\\`, "/home/u/environment"));
   const launchd = renderLaunchdServiceUnit({ ...unit, privateHome: "/home/u/.cotal/service-launchd/x", searchPath: "/usr/bin:/bin" });
   check("the LaunchAgent preview runs its entry under node --max-semi-space-size=1",
     launchd.bytes.includes("<array><string>/usr/bin/node</string><string>--max-semi-space-size=1</string><string>/opt/cotal/dist/cotal.js</string><string>__service-unit</string>"));
@@ -318,6 +331,20 @@ if (process.platform === "linux") {
     catch { /* The assertion below reports a refused stamp. */ }
     check("a native unit accepts the seed stamp in its selected install-scoped connector set", accepted);
     check("a native unit seed check preserves the caller's config home", process.env.XDG_CONFIG_HOME === join(root, "caller-config"));
+    writeFileSync(join(seed, "reconcile.cursor.json"), "{}", { mode: 0o600 });
+    let blocked = false;
+    try { assertPrivateSystemdGeneration(privateHome, generation, entry); }
+    catch (error) { blocked = isCommandFailure(error) && error.code === "LIFECYCLE_BLOCKED"; }
+    check("a marker in the selected connector set blocks a native unit seed", blocked);
+    check("a refused native unit seed check also preserves the caller's config home", process.env.XDG_CONFIG_HOME === join(root, "caller-config"));
+
+    const legacyHome = join(root, "legacy-unit"), legacySeed = join(legacyHome, "config", "cotal", "seed");
+    mkdirSync(legacySeed, { recursive: true, mode: 0o700 });
+    writeFileSync(join(legacySeed, "stamp.json"), JSON.stringify({ generation, writtenBy: entry }), { mode: 0o600 });
+    let legacyAccepted = false;
+    try { assertPrivateSystemdGeneration(legacyHome, generation, entry); legacyAccepted = true; }
+    catch { /* The assertion below reports a refused stamp. */ }
+    check("a native unit accepts a legacy seed stamp with no selected connector set", legacyAccepted);
   } finally {
     if (originalIdentity) Object.defineProperty(globalThis, identity, originalIdentity);
     else Reflect.deleteProperty(globalThis, identity);

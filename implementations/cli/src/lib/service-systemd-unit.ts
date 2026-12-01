@@ -24,6 +24,12 @@ function path(value: string): string {
   return value;
 }
 
+/** EnvironmentFile treats these characters as pattern syntax, not as literal path components. */
+export function assertSystemdEnvironmentPath(value: string): void {
+  const character = /[*?\[\]{}\\]|\s$/u.exec(path(value))?.[0];
+  if (character !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", `the systemd environment-file path ${JSON.stringify(value)} contains ${JSON.stringify(character)}, which cannot be used as a literal in EnvironmentFile=; no unit was installed`);
+}
+
 /** ExecStart splits and unquotes arguments before expanding specifiers and variables. */
 function execArgument(value: string): string {
   if (value === ";") return "\\;";
@@ -54,13 +60,14 @@ export function renderSystemdServiceEnvironment(input: { controlHome: string; co
 export function renderSystemdServiceUnit(input: UnitInput) {
   const definition = localRecordName(input.definition), instanceId = serviceOperationId(input.instanceId);
   const controlHome = path(input.controlHome), workingDirectory = path(input.workingDirectory);
-  const environmentFile = path(input.environmentFile);
+  const environmentFile = input.environmentFile;
+  assertSystemdEnvironmentPath(environmentFile);
   if (input.cli.length !== 2) throw new CommandFailure("refused", "UNSUPPORTED", "the owned unit needs the durable two-token Node and CLI entry; a transient loader or extra launch flag was not pinned");
   const cli = input.cli.map((part) => path(part));
   if (cli[0]!.includes("$")) throw new CommandFailure("refused", "UNSUPPORTED", "the native executable path contains a systemd variable marker; the installer did not guess its first-token expansion");
   const unit = systemdServiceUnitName(input.space, definition, instanceId);
   // Keep the last path character out of systemd's line trimming and continuation syntax.
-  const workingPath = /[\s\\]$/u.test(workingDirectory) ? `${workingDirectory}/.` : workingDirectory;
+  const workingPath = bounded(/[\s\\]$/u.test(workingDirectory) ? `${workingDirectory}/.` : workingDirectory);
   // The unit entry is a daemon launch, so Node runs it under the daemon node flags.
   const argv = [cli[0]!, ...DAEMON_NODE_FLAGS, cli[1]!, "__service-unit", "--control-home", controlHome, "--space", input.space, "--definition", definition, "--instance", instanceId];
   const bytes = [

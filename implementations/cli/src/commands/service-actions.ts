@@ -8,6 +8,7 @@ import { reportOnInterrupt } from "../lib/interrupt-report.js";
 import { observeRecordedSupervisor, systemdUserUnitDirectory } from "../lib/service-systemd.js";
 import { observeSystemdAttempt } from "../lib/service-systemd-attempt-read.js";
 import { inspectSystemdInstall } from "../lib/service-systemd-plan.js";
+import { assertSystemdEnvironmentPath } from "../lib/service-systemd-unit.js";
 import { inspectLaunchdInstall } from "../lib/service-launchd-plan.js";
 import { installSystemdService } from "../lib/service-systemd-install.js";
 import { uninstallSystemdService } from "../lib/service-systemd-uninstall.js";
@@ -83,7 +84,7 @@ function previewNativeInstall(definition: ServiceDefinitionSnapshot, selected: S
     if (process.platform !== "linux" && process.platform !== "darwin") throw new CommandFailure("refused", "UNSUPPORTED", "native user-unit installation inspection requires Linux or macOS; no instance was allocated");
     if (definition.record.value.launch.type !== "process" || Object.keys(definition.record.value.envRefs ?? {}).length || definition.record.value.credentialRef) throw new CommandFailure("refused", "UNSUPPORTED", "native unit allocation requires a direct process without host environment or credential references");
     prepareProcessService(definition);
-    if (process.platform === "linux") systemdUserUnitDirectory();
+    if (process.platform === "linux") assertSystemdEnvironmentPath(systemdUserUnitDirectory());
     let cli: string[];
     try { cli = selfArgv(); }
     catch { throw new CommandFailure("refused", "UNSUPPORTED", "the native unit inspection needs a durable installed Cotal executable before any instance can be allocated"); }
@@ -256,7 +257,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     if (process.platform !== "linux") throw new CommandFailure("refused", "UNSUPPORTED", "native service installation currently needs the supported Linux user manager; no detached process was substituted", { target });
     const allocated = selected === undefined;
     if (allocated) {
-      systemdUserUnitDirectory();
+      assertSystemdEnvironmentPath(systemdUserUnitDirectory());
       let cli: string[];
       try { cli = selfArgv(); }
       catch { throw new CommandFailure("refused", "UNSUPPORTED", "the native user unit requires a durable installed Cotal executable before allocating an instance"); }
