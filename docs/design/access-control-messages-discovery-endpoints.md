@@ -1,15 +1,15 @@
 # Access rules for every entity
 
-Status: design draft, revision 15, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 16, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
 Code citations are at main 5cd2165efe, those added since revision 7 at 5b7297cb8b and those added in
-revisions 12 to 15 at cfecdb5af9. The owner asked for a general model on 1 Dec 2026: "I want everything
+revisions 12 to 16 at cfecdb5af9. The owner asked for a general model on 1 Dec 2026: "I want everything
 to be able to be scoped access. Like we have entities and we have access, and somehow it needs to be
 general."
 
-Revision 15 answers the fourteenth review round. The earlier revisions are in the pull request's history.
+Revision 16 answers the fifteenth review round. The earlier revisions are in the pull request's history.
 What happens when a space turns scoped discovery on, in short: an agent's event posts move to a rail of
 their own that no channel pattern covers, retained reads under a channel pattern and of event channels
 go through the trusted history reader, and the size bound is on before any change that alters a compiled
@@ -909,13 +909,17 @@ pattern on the event rail and on the payload rail is replaced by rows naming eac
 for the principal route's `owner` row. Unlike a pinned `owner` row, such a row names an alias and no
 lifecycle, as event subjects do (`packages/core/src/event-payloads.ts:5-7`), so it follows the holder
 under the alias fence as "A change of holder" in "Aliases" says: when the alias passes to a publisher
-the viewer may not reach, the row comes off before that publisher's activation is confirmed. A new
-publisher is reached only after the viewer's credential is issued again, and one that does not fit is
-left out with reduced access, as that item says. A `read` forbid on an event channel inside the pattern
-is lowered the same way. Main has no trusted reader for the payload stream. It is part of step 4 of the
-build order and a prerequisite of the switch. A hide that also removes compiled access does reissue:
-hiding a channel from one of its readers removes that reader's subscribe row, and hiding an endpoint
-from one of its callers removes that caller's `call` and `describe` rows, under §15.4 and §15.5.
+the viewer may not reach, the row comes off before that publisher's activation is confirmed. A successor
+the viewer may reach under the same alias is served by the row the viewer already holds, with no
+reissue, and the row stays through the time the alias is free. The authority decides that again under
+the alias fence before the successor's activation is confirmed. Reissue is for a row that is missing or
+must change: a publisher under an alias the list does not name is reached only after the viewer's
+credential is issued again, and one that does not fit is left out with reduced access, as that item
+says. A `read` forbid on an event channel inside the pattern is lowered the same way. Main has no
+trusted reader for the payload stream. It is part of step 4 of the build order and a prerequisite of the
+switch. A hide that also removes compiled access does reissue: hiding a channel from one of its readers
+removes that reader's subscribe row, and hiding an endpoint from one of its callers removes that
+caller's `call` and `describe` rows, under §15.4 and §15.5.
 
 **How a scoped principal reads.**
 
@@ -978,23 +982,26 @@ from one of its callers removes that caller's `call` and `describe` rows, under 
   through a launch or a new session granted to the person. Neither is refused for this list. Where the
   rows for such a target do not fit a caller's credential, the launch or the grant goes ahead and the
   caller is recorded with reduced access as rule 2 says. What is left out is chosen by rule 2's group
-  and not by order. The group is every eligible target that the caller's last full issuance did not
-  hold, a full issuance being one that held every target eligible then. Targets that become eligible
-  later join the same group, and a target that retires or is forbidden leaves it. The whole group stays
-  out of every issuance, reduced ones included, until one issuance holds all of it, which is then a full
-  issuance. The record of the group survives every reduced renewal. So a renewal gives the same list
-  whichever target came first. Nothing is revoked in that case, so nobody is
-  evicted. A policy write is different. A rule that admits a target, or a forbid that turns the wildcard
-  into a list, is checked before it commits like any compiled write and is refused when the rows it
-  needs do not fit (rule 2, §15.5). That check sizes the credential the write would issue, with every
-  omission already recorded for reduced access kept in force, so taking a pinned target out of a list
-  never fails it. Taking a pinned target out of a list follows the usual fence. By estimate, not yet by
-  measurement, one target costs eleven rows, one per acting command on main
+  and not by order. The group is every target that became eligible without a policy write and that the
+  caller's last full issuance did not hold, a full issuance being one that held every target eligible
+  then. Targets that become eligible later in the same way join the group, and a target that retires or
+  is forbidden leaves it. A target the last full issuance held is never in the group: if it lapses and
+  becomes eligible again with the same lifecycle, it comes back on its own when its rows fit. The whole
+  group stays out of every issuance, reduced ones included, until one issuance holds all of it, which is
+  then a full issuance. The authority's record of which targets are in the group survives every reduced
+  renewal. So a renewal gives the same list whichever target came first. Nothing is revoked in that
+  case, so nobody is evicted. A policy write is different. A rule that admits a target, or a forbid that
+  turns the wildcard into a list, is checked before it commits like any compiled write and is refused
+  when the rows it needs do not fit (rule 2, §15.5). That check sizes the credential the write would
+  issue, with every omission already recorded for reduced access kept in force, so taking a pinned
+  target out of a list never fails it. A target a policy write admits does not join a group already left
+  out: the write is checked with that group still out, its target is held if the rows fit, and the write
+  is refused if they do not. Taking a pinned target out of a list follows the usual fence. By estimate,
+  not yet by measurement, one target costs eleven rows, one per acting command on main
   (`packages/core/src/agent-endpoint-schema.ts:786-808`), of about 268 B signed, so about 16 targets fit
-  at 65,024 B and
-  none at 16,384 B. A person with more agents than that cannot store such a forbid at that bound, and
-  the refusal says why. Agents launched after a list is full are left out as above. A change to any of
-  these rows reissues its caller, under the size rule.
+  at 65,024 B and none at 16,384 B. A person with more agents than that cannot store such a forbid at
+  that bound, and the refusal says why. Agents launched after a list is full are left out as above. A
+  change to any of these rows reissues its caller, under the size rule.
 
 **Hidden and absent at the broker.** The broker answers too. A publish with no row is refused, and a
 publish that a row allows and nobody serves gets "no responders" (§13.21). So on a compiled rail a
@@ -1252,7 +1259,8 @@ event channels and payloads off every credential and fenced the consumers they c
 or a reused alias changes none. In a space without scoped discovery nothing is hidden, credentials keep
 their pattern history rows and the native readers answer by owner and actor as on main. Installing this
 design changes no read there, live or retained. A forbid stored under base §15 before install keeps the
-enforcement base §15.4 gave it, rail by rail, on every profile and at every renewal, and gains none.
+enforcement base §15.4 gave it, rail by rail, on every profile and at every renewal, the chat rail and
+the payload rail having the separate ceilings "Enforcement" describes, and gains none.
 Where it was enforced on the chat rail only and an admin profile still reads every payload, that read
 stays until the scoped switch fences it, and the table's rule that a forbid covers every form applies
 from then on. Install never reopens a denial and never adds one. Forbids written after install follow
@@ -1262,11 +1270,15 @@ shape. Main defines that shape as `events.` followed by a well-formed principal 
 ("Selectors"), and it covers such a name when that set holds one: a name of that shape by ID, a pattern
 that matches some such name and that no exception takes back out, or a tag on one. So `>` except
 `events.*.*` covers none and is storable, since every name of event shape has that form. A tag write
-that would change whether a stored `read` forbid's set holds such a name, by adding a tag the forbid
-selects or removing one its exception selects, is refused the same way. The test is on the name and not
-on who holds the alias, so an agent's activation never changes it. A `read` forbid over a pattern as
-wide as `>`, with no exception for those names, therefore waits for scoped discovery too. Such a forbid
-becomes storable once the space is scoped, because the switch is the step that takes those rows off.
+that would add to a stored `read` forbid's set any name of event shape it did not hold before, by adding
+a tag the forbid selects or removing one its exception selects, is refused the same way. The test is per
+name, so it holds for a forbid stored before install that already covers another such name. A tag write
+that only takes names out of such a forbid's set is not refused by it and is checked like any other
+write. The test is
+on the name and not on who holds the alias, so an agent's activation never changes it. A `read` forbid
+over a pattern as wide as `>`, with no exception for those names, therefore waits for scoped discovery
+too. Such a forbid becomes storable once the space is scoped, because the switch is the step that takes
+those rows off.
 
 **Listing.** The name's own `discover` decision comes first, with the controller's exception of step 1
 of the decision. A viewer forbidden to discover the name
@@ -1471,25 +1483,24 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       whose repeated answer can carry the first caller and the present holder; the history create and
       bind rows of the plugin channel stream; the payload stream's limit read before an event payload is
       published and the loss check in a focus recall, both of which read stream state a scoped client no
-      longer holds; the operator, channel-writer and
-      channel-purger profiles of a governed person, the remaining user token views and the agent-caller
-      and manager-caller profiles, the
-      purger, backup, restore, quiescence-reader, teardown and deployer profiles and the run driver's
-      channel seeding; the authority's refusal of a renewal, which names a missing ancestor; the read of
-      the delivery lease, which carries its holder; the Manager's refusal of `run-answer`, which carries
-      who revoked; the `dm-reader` profile's fetch and acknowledgement on its own durable; the principal
-      route's `sent`, `sent-item`, `native-controls`, `native-action-state` and `native-action`; the
-      Manager's catalogue of saved harness sessions; the history reader's read of the oldest retained
-      record and a writer's read of the last payload after a lost acknowledgement; and an event writer's
-      own use of the chat stream's state, which a scoped client loses at the switch and measurement 4
-      must cover with a writer as well as a joiner. The rules above already say what each must do. One
-      more case runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a
-      credential budget or stops halfway. Pass: either nothing is stored, or it is stored, fenced and
-      reported as not confirmed, with one audit record and a safe recovery (§15.5, §15.6). The size of a
-      credential was measured under Cotal issue 11670 for a managed agent. Memory on the broker was
-      measured there for idle clients only. A person's session, which also carries the principal route's
-      `owner` rows, memory under subscriptions and traffic, and the acceptance of a rule write at the
-      bound are not measured yet.
+      longer holds; the operator, channel-writer and channel-purger profiles of a governed person, the
+      remaining user token views and the agent-caller and manager-caller profiles, the purger, backup,
+      restore, quiescence-reader, teardown and deployer profiles and the run driver's channel seeding;
+      the authority's refusal of a renewal, which names a missing ancestor; the read of the delivery
+      lease, which carries its holder; the Manager's refusal of `run-answer`, which carries who revoked;
+      the amendments of a run's answer, each of which carries who amended it; the `dm-reader` profile's
+      fetch and acknowledgement on its own durable; the principal route's `sent`, `sent-item`,
+      `native-controls`, `native-action-state` and `native-action`; the Manager's catalogue of saved
+      harness sessions; the history reader's read of the oldest retained record and a writer's read of
+      the last payload after a lost acknowledgement; and an event writer's own use of the chat stream's
+      state, which a scoped client loses at the switch and measurement 4 must cover with a writer as
+      well as a joiner. The rules above already say what each must do. One more case runs with 3, 4 and
+      7: a change with compiled and mediated effects that exceeds a credential budget or stops halfway.
+      Pass: either nothing is stored, or it is stored, fenced and reported as not confirmed, with one
+      audit record and a safe recovery (§15.5, §15.6). The size of a credential was measured under Cotal
+      issue 11670 for a managed agent. Memory on the broker was measured there for idle clients only. A
+      person's session, which also carries the principal route's `owner` rows, memory under
+      subscriptions and traffic, and the acceptance of a rule write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry questions
@@ -1632,20 +1643,22 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     at all. The bound also has a price in availability: a loss of access that cannot be lowered within
     it costs the affected principal a whole row, more than the rules take, until someone makes room
     (rule 2). The design issues that reduced credential once the loss is confirmed. The alternative is
-    to issue nothing until there is room, which stops that principal altogether. The bound has a price for
-    protection too. A forbid or a hide that makes a credential larger, by a deny row or by turning a
-    wildcard into a list, is refused when the result would not fit, as base §15.5 requires of any
-    compiled write, and its writer narrows the rule or makes room. The alternative would apply it and
-    leave out the whole row being narrowed, so a protective write always lands at the cost of reach
-    nobody chose to remove. That would change §15.5 and is not recommended. What the switch does with a
-    credential above the bound is part of this decision: refuse the switch until that access is
-    narrowed, which is the recommendation, or stop that credential. The chosen bound also sets the share
-    of a credential kept for the subject's owner and how often one member's writes may reissue another
-    member's agents (rule 7 under "Enforcement"). The space that others can occupy on one credential is
-    bounded for all of them together, except that the owner's own change can leave more of it to them
-    than their part, since an owner's change is never refused for the share. How often many members
-    together make one member's agents reconnect is not, and is a risk the owner accepts or asks to have
-    bounded.
+    to issue nothing until there is room, which stops that principal altogether. The bound has a price
+    for protection too, though most protective writes never meet it. A `message` forbid between agents
+    is mediated and changes no credential, and a forbid that takes away a row naming its target makes
+    the credential smaller. Only a forbid inside a pattern can make one larger. A forbid or a hide that
+    makes a credential larger, by a deny row or by turning a wildcard into a list, is refused when the
+    result would not fit, as base §15.5 requires of any compiled write, and its writer narrows the rule
+    or makes room. The alternative would apply it and leave out the whole row being narrowed, so a
+    protective write always lands at the cost of reach nobody chose to remove. That would change §15.5
+    and is not recommended. What the switch does with a credential above the bound is part of this
+    decision: refuse the switch until that access is narrowed, which is the recommendation, or stop that
+    credential. The chosen bound also sets the share of a credential kept for the subject's owner and
+    how often one member's writes may reissue another member's agents (rule 7 under "Enforcement"). The
+    space that others can occupy on one credential is bounded for all of them together, except that the
+    owner's own change can leave more of it to them than their part, since an owner's change is never
+    refused for the share. How often many members together make one member's agents reconnect is not,
+    and is a risk the owner accepts or asks to have bounded.
 
 ## Not in this design
 
