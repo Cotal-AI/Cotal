@@ -2,7 +2,6 @@
   "version": 1,
   "files": {
     "bin/daemon/account.ts": [166],
-    "bin/daemon/auto-update.ts": [157],
     "bin/daemon/desktop.ts": [287],
     "bin/daemon/install.ts": [192, 168],
     "bin/daemon/manager.ts": [901, 215],

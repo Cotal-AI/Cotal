@@ -61,6 +61,43 @@ export function updateHandoffRefusal(platform: "Windows" | "launchd", error: unk
   return platform === "launchd" ? `${message}. Run \`cotal update --self\`` : message;
 }
 
+function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolean): DaemonUpdateStatus {
+  const cached = readUpdateCheck();
+  let automatic = false, notify = false, capped = false, reason = state.result;
+  try {
+    const settings = readUpdateSettings();
+    notify = settings.notify;
+    const eligibility = host.eligible();
+    automatic = ["linux", "darwin", "win32"].includes(process.platform) && !desktop && settings.auto && process.env.COTAL_NO_UPDATE_CHECK !== "1" && eligibility !== false;
+    if (automatic && eligibility === "pending") reason = "verifying native service ownership";
+    const recovery = readUpdateRecovery();
+    const decision = recovery && recoveryDisposition(recovery);
+    if (recovery && decision) {
+      const waiting = decision.action === "restore" && isWaitingRestore(recovery);
+      const retiring = decision.action === "retire";
+      if (!retiring && !waiting) automatic = false;
+      if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
+    }
+    capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
+    if (capped && state.version) reason = failureLimit(state.version);
+    if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
+  } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
+  if (process.platform === "win32") {
+    try {
+      const activation = readWindowsActivation();
+      if (activation && activation.target === state.version && activation.target !== host.version && !readWindowsUpdatePause()) {
+        if (activation.activation === "deferred") reason = windowsActivationDeferred;
+        if (activation.activation === "failed" || activation.activation === "interrupted") reason = `The automatic update did not finish activating the background service. ${windowsActivationDeferred}`;
+      }
+    } catch (error) {
+      automatic = false; reason = `automatic activation status unreadable: ${String(error)}`;
+    }
+  }
+  if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
+  if (desktop) reason = "update the desktop app with its signed platform installer";
+  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+}
+
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
 export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { status(): DaemonUpdateStatus; check(): Promise<DaemonUpdateStatus>; updating(): boolean; close(): Promise<void> } {
   const desktop = existsSync(fileURLToPath(new URL("../../desktop-runtime.json", import.meta.url)));
@@ -86,40 +123,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         if (recorded && Number.isInteger(recorded.failures) && typeof recorded.result === "string" && Number.isFinite(recorded.next)) state = recorded;
       } catch { /* The last validated state remains visible if a read fails. */ }
     }
-    const cached = readUpdateCheck();
-    let automatic = false, notify = false, capped = false, reason = state.result;
-    try {
-      const settings = readUpdateSettings();
-      notify = settings.notify;
-      const eligibility = host.eligible();
-      automatic = ["linux", "darwin", "win32"].includes(process.platform) && !desktop && settings.auto && process.env.COTAL_NO_UPDATE_CHECK !== "1" && eligibility !== false;
-      if (automatic && eligibility === "pending") reason = "verifying native service ownership";
-      const recovery = readUpdateRecovery();
-      const decision = recovery && recoveryDisposition(recovery);
-      if (recovery && decision) {
-        const waiting = decision.action === "restore" && isWaitingRestore(recovery);
-        const retiring = decision.action === "retire";
-        if (!retiring && !waiting) automatic = false;
-        if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
-      }
-      capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
-      if (capped && state.version) reason = failureLimit(state.version);
-      if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
-    } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
-    if (process.platform === "win32") {
-      try {
-        const activation = readWindowsActivation();
-        if (activation && activation.target === state.version && activation.target !== host.version && !readWindowsUpdatePause()) {
-          if (activation.activation === "deferred") reason = windowsActivationDeferred;
-          if (activation.activation === "failed" || activation.activation === "interrupted") reason = `The automatic update did not finish activating the background service. ${windowsActivationDeferred}`;
-        }
-      } catch (error) {
-        automatic = false; reason = `automatic activation status unreadable: ${String(error)}`;
-      }
-    }
-    if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
-    if (desktop) reason = "update the desktop app with its signed platform installer";
-    return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+    return automaticUpdateStatus(host, state, desktop);
   };
   const tick = async (): Promise<void> => {
     if (closed) return;
