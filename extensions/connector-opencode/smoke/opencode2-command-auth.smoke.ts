@@ -57,7 +57,7 @@ import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import {
   AGENT_CONTRACTS, AGENT_ENDPOINT, CotalEndpoint, EpEnvelopeError, createSpaceAuth, epPrincipalCallerReplyFilter,
   epPrincipalNoRespondersSubject, epPrincipalReplySubject, epPrincipalRequestSubject, isReachable, mintCreds, mintLifecycleUid,
-  newIdentity, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
+  newIdentity, presenceBucket, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
   type CommandEntry, type CommandState, type EndpointReply, type EpPrincipal, type Presence,
 } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
@@ -247,7 +247,8 @@ const verdict = (r: { ok: true; value: EndpointReply } | { ok: false; error: unk
 
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
-  const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
+  const provisionerIdentity = newIdentity();
+  const provisionerCreds = await mintCreds(auth, provisionerIdentity, "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
   const provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
   provisioner.on("error", () => {});
@@ -536,6 +537,24 @@ try {
     await ctx.sessionHooks.get("model.request")!({ model: { id: "m3", providerID: "opencode", variant: "low" }, kind: "primary", agent: "cotal" } as never);
     const shown = await until(() => card()?.meta?.model === "opencode/m3" && card()?.meta?.variant === "low");
     check("a primary model.request shows its model and its variant on the card", shown, card()?.meta);
+    const admin = await connect({ servers, authenticator: credsAuthenticator(enc(provisionerCreds)), inboxPrefix: `_INBOX_${provisionerIdentity.id}` });
+    stops.push(() => admin.close());
+    const stream = `KV_${presenceBucket(space)}`;
+    const info = (await admin.request(`$JS.API.STREAM.INFO.${stream}`, undefined, { timeout: 5000 })).json<{ config: Record<string, unknown> }>();
+    const setLimit = async (limit: unknown) => {
+      const reply = (await admin.request(`$JS.API.STREAM.UPDATE.${stream}`, enc(JSON.stringify({ ...info.config, max_msg_size: limit })),
+        { timeout: 5000 })).json<{ error?: { description: string } }>();
+      if (reply.error) throw new Error(reply.error.description);
+    };
+    await setLimit(256);
+    try {
+      const refused = await settled(Promise.resolve(ctx.sessionHooks.get("model.request")!({
+        model: m3high, kind: "primary", agent: "cotal",
+      } as never)));
+      check("a connected primary model request returns the broker's presence refusal to OpenCode",
+        !refused.ok && /message size|max message/i.test(String(refused.error)), refused);
+    } finally { await setLimit(info.config.max_msg_size); }
+    await ctx.sessionHooks.get("model.request")!({ model: { ...m3high, variant: "low" }, kind: "primary", agent: "cotal" } as never);
     const variantOnly = await switchTo({ variant: "high" });
     check("set-model with no model then switches the model model.request named: it reads GET /api/model, POSTs the session's model with the variant, and answers them",
       same(variantOnly.data, { model: "opencode/m3", variant: "high" }) && same(calls.slice(beforeSwitch), ["models", "model"]) && same(bodies.at(-1), { model: m3high }),
