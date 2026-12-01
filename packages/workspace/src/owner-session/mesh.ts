@@ -5,7 +5,7 @@
  * client, so a smoke can drive either with a fake space and `live-mesh.ts` binds it to a real one.
  * Its frames are the shared session reader's (`@cotal-ai/owner-session`).
  */
-import type { Presence, PresenceAgentEndpoint } from "@cotal-ai/core";
+import type { NativeActionInput, NativeActionOutput, NativeActionStateInput, NativeControlsInput, NativeControlsOutput, Presence, PresenceAgentEndpoint } from "@cotal-ai/core";
 import type { AguiEventLike as SessionAguiEvent, SessionFrame } from "@cotal-ai/owner-session";
 
 /** One application a manager can launch, with its model catalog. */
@@ -138,6 +138,31 @@ export class AgentCallFailed extends Error {
   }
 }
 
+/** What a native controls call takes beside the process pin: the revision 11 input without its
+ *  `runtimeId`, which the transport sets from the pin so the two guards always agree (SPEC 13.22). */
+export type NativeControlsCall = DistributiveOmit<NativeControlsInput, "runtimeId">;
+export type NativeActionCall = Omit<NativeActionInput, "runtimeId">;
+export type NativeActionStateCall = Omit<NativeActionStateInput, "runtimeId">;
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+
+/** One saved session a Manager lists for a harness and a directory (Manager revision 59
+ *  `harness-sessions`): an opaque `ncs1_` handle that only a `spawn`'s `resume` on the same Manager
+ *  resolves, within 120 s, and what to show for it. */
+export interface HarnessSessionRow {
+  readonly handle: string;
+  readonly title: string;
+  readonly updatedAt?: string;
+  readonly state: "saved" | "active" | "archived" | "unknown";
+}
+
+/** A Manager's `harness-sessions` answer: the seat modes the connector's launch offers, default
+ *  first and absent for a connector with no selector, and its saved sessions or why it lists none. */
+export interface HarnessSessions {
+  readonly modes?: readonly { readonly id: string; readonly label: string }[];
+  readonly sessions: { readonly supported: true; readonly items: readonly HarnessSessionRow[] } | { readonly supported: false; readonly reason: string };
+  readonly nextCursor?: string;
+}
+
 /** What a seat's presence says about the prompts its `agent` endpoint holds. `runtime` is the serving
  *  process, and `seq` goes up each time one of its prompts opens or changes state. */
 export interface PromptCounter {
@@ -244,6 +269,26 @@ export interface Mesh {
   /** The seat's settings counter from its presence (`options.seq` with its runtime), or undefined
    *  when its presence shows none (SPEC §6). It moves on every change `options` would show. */
   optionsCounter?(seat: SeatRef): { readonly runtime: string; readonly seq: number } | undefined;
+  /** The seat's native controls counter from its presence (`nativeControls.seq` with its runtime),
+   *  or undefined when its presence shows none (SPEC §6). It moves on every native change the
+   *  connector detects and every change of an action's state. */
+  nativeCounter?(seat: SeatRef): { readonly runtime: string; readonly seq: number } | undefined;
+  /** Read the seat's native controls (SPEC 13.22 `native-controls`) as its owner, at the one process
+   *  `runtimeId` names: the broker routes the call to that runtime only, and the input carries the
+   *  same `runtimeId`. Nothing looks the runtime up again, so a call never reaches a process that
+   *  replaced the one the caller read. Rejects with {@link AgentCallFailed}. */
+  readNativeControls?(seat: SeatRef, runtimeId: string, args: NativeControlsCall): Promise<NativeControlsOutput>;
+  /** Carry out one native action (SPEC 13.22 `native-action`) at the process `runtimeId` names, pinned
+   *  as {@link readNativeControls}. A rejection's `outcome` says whether it may have run: only
+   *  `not-executed` proves it did not. Never retried here. */
+  runNativeAction?(seat: SeatRef, runtimeId: string, args: NativeActionCall): Promise<NativeActionOutput>;
+  /** Read how far a native action got (SPEC 13.22 `native-action-state`) at the process that took it. */
+  readNativeActionState?(seat: SeatRef, runtimeId: string, args: NativeActionStateCall): Promise<NativeActionOutput>;
+  /** The saved sessions a harness keeps for `cwd` on one Manager's host, before any seat exists
+   *  (Manager revision 59 `harness-sessions`), asked of that Manager instance only. Rejects with
+   *  {@link AgentCallFailed}: `unimplemented` from a Manager that lists none, `permission-denied`
+   *  for a caller whose view does not carry the read. */
+  listHarnessSessions?(managerInstanceId: string, args: { readonly agent: string; readonly cwd: string; readonly cursor?: string; readonly limit?: number }): Promise<HarnessSessions>;
   /** Which `agent` endpoint commands the seat's presence says it serves now (SPEC §6), or undefined
    *  when it shows none or the space has no agent endpoint. The bridge reads it once to pick a path
    *  before it sends anything. */

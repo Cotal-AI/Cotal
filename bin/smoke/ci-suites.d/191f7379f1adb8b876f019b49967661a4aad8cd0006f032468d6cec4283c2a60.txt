@@ -1,0 +1,3 @@
+# The owner session reader's native controls through the workspace transport on a real broker: paging,
+# a stale revision, a lost reply, process replacement, a second owner connection, an adapterless seat.
+smoke:owner-session-native

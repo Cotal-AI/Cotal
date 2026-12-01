@@ -48,8 +48,12 @@ import {
 import {
   authDir, parseSeatCapFlag, readManagerSeatCap, recordManagerSeatCap, recordMesh, saveSpaceAuth,
   SEAT_CAP_UNLIMITED, isCommandFailure,
+  canonicalLocalProcessPath, inspectManagerMaxAgents, MANAGER_MAX_AGENTS_RECORD, MAX_MANAGER_MAX_AGENTS, parseManagerMaxAgentsFlag, readManagerMaxAgents, recordManagerMaxAgents,
+  acquireMaintenanceLock, maintenanceResumeVersion, readMaintenanceResumeDocument, releaseMaintenanceLock, workspaceSecretStore, writeMaintenanceResumeDocument, type JsonValue,
 } from "@cotal-ai/workspace";
 import { launchEnv } from "@cotal-ai/connector-core";
+import { parseResumeControlArgs } from "../src/resume.js";
+import { bootDeliveryDaemon } from "./_boot-delivery.js";
 // Dev-only smoke import of the sibling package's source, as the auth suites do: the tool spec
 // is not on connector-core's published surface, and the point of the cell is the shipped renderer.
 import { cotalToolSpecs } from "../../../extensions/connector-core/src/tool-specs.js";
@@ -91,7 +95,8 @@ const UNCAPPED = ["u1", "u2", "u3"];
 const CAPPED = ["c1", "c2", "c3", "c4", "c5"];
 const BURST = ["b1", "b2", "b3"];
 const ROOMY = ["r1", "r2", "r3"];
-const PERSONAS = [...UNCAPPED, ...CAPPED, ...BURST, ...ROOMY, "cli1"];
+const HOST_SEATS = Array.from({ length: 52 }, (_, i) => `host${i + 1}`);
+const PERSONAS = [...UNCAPPED, ...CAPPED, ...BURST, ...ROOMY, "cli1", ...HOST_SEATS];
 /** One workspace root per manager. Two managers of one space sharing a root re-register the same
  *  logical instance, and the second one's startup then tries to verify-evict the first's serve
  *  family through a delivery daemon this suite does not run. Separate roots keep each manager its
@@ -179,8 +184,8 @@ type MgrPriv = {
   };
 };
 const managers: InstanceType<typeof Manager>[] = [];
-async function bootManager(workspaceRoot: string, seatCap?: number | typeof SEAT_CAP_UNLIMITED): Promise<InstanceType<typeof Manager>> {
-  const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot, ...(seatCap !== undefined ? { seatCap } : {}) });
+async function bootManager(workspaceRoot: string, seatCap?: number | typeof SEAT_CAP_UNLIMITED, maxAgents?: number, resumeAttemptId?: string): Promise<InstanceType<typeof Manager>> {
+  const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot, seatCap, maxAgents, resumeAttemptId });
   await mgr.start();
   managers.push(mgr);
   return mgr;
@@ -188,6 +193,48 @@ async function bootManager(workspaceRoot: string, seatCap?: number | typeof SEAT
 const priv = (m: InstanceType<typeof Manager>): MgrPriv => m as unknown as MgrPriv;
 const spawnSeat = (m: InstanceType<typeof Manager>, name: string): Promise<ControlReply> =>
   priv(m).startAgent({ name, agent: "joiner", events: false });
+
+async function checkWideRestart(raisedRoot: string): Promise<void> {
+  const raised = await bootManager(raisedRoot, undefined, parseManagerMaxAgentsFlag("51"));
+  const replies: ControlReply[] = [];
+  for (const name of HOST_SEATS) replies.push(await spawnSeat(raised, name));
+  const reached = replies.slice(0, 51).every(reply => reply.ok) && replies[51]?.ok === false
+    && replies[51].error?.includes("51 of 51 slots") === true;
+  check("a live Manager admits seat 51 and refuses seat 52", reached, replies.filter(reply => !reply.ok));
+  if (!reached) return;
+  const lifecycles = new Map(raised.hostedAgents().map(row => [row.name, row.lifecycleUid]));
+  const lock = acquireMaintenanceLock(raisedRoot);
+  let descriptor: ReturnType<typeof writeMaintenanceResumeDocument> | undefined;
+  try {
+    const cut = await raised.preserveState({ attemptId: "wide-restart", persistInventory: async inventory => {
+      const wire = JSON.parse(JSON.stringify(inventory)) as JsonValue;
+      descriptor = writeMaintenanceResumeDocument(lock, { version: maintenanceResumeVersion(wire), inventory: wire, launch: { space } });
+    } });
+    check("the live writer preserves all 51 seats before it exits", cut.ok && cut.inventory.agents.length === 51 && descriptor?.version === 2, cut.failures);
+    if (!cut.ok || !descriptor) return;
+  } finally { releaseMaintenanceLock(lock); }
+  await raised.stop();
+  await wait(7_000);
+  const attemptId = "wide-restart";
+  const restarted = await bootManager(raisedRoot, undefined, 50, attemptId);
+  const document = readMaintenanceResumeDocument(raisedRoot, descriptor);
+  const activation = restarted as unknown as {
+    opResumePreserved(args: unknown): Promise<ControlReply>;
+    opCommitResume(args: unknown): Promise<ControlReply>;
+    opFinalizeResume(args: unknown): Promise<ControlReply>;
+  };
+  const resume = await activation.opResumePreserved(parseResumeControlArgs({ attemptId, inventory: document.inventory }));
+  const rows = restarted.hostedAgents();
+  check("the replacement restores all 51 live PTY seats under their exact lifecycles", resume.ok && rows.length === 51
+    && rows.every(row => row.state === "running" && lifecycles.get(row.name) === row.lifecycleUid), resume.error);
+  if (!resume.ok) return;
+  const commit = await activation.opCommitResume({ attemptId });
+  const final = commit.ok ? await activation.opFinalizeResume({ attemptId, durableCommitToken: (commit.data as { durableCommitToken: string }).durableCommitToken }) : commit;
+  check("the replacement commits and finalizes the exact wide inventory", final.ok, final.error);
+  const refuse = await spawnSeat(restarted, HOST_SEATS[51]!);
+  check("the replacement refuses new seats without ending retained seats", !refuse.ok && refuse.error?.includes("51 of 50 slots") === true
+    && restarted.hostedSeatCount() === 51, refuse);
+}
 
 try {
   let up = false;
@@ -342,6 +389,35 @@ try {
     check(`--seat-cap ${JSON.stringify(bad)} is a usage refusal, never a silent ceiling`,
       isCommandFailure(refusal) && refusal.code === "USAGE_INVALID", refusal);
   }
+  const hostMax = priv(await bootManager(mkRoot("host-max"), undefined, 1));
+  const firstHostSeat = await hostMax.startAgent({ name: "host1", agent: "joiner", events: false });
+  const full = await hostMax.startAgent({ name: "host2", agent: "joiner", events: false });
+  check("configured host ceiling refuses the next live spawn with its own remedy", firstHostSeat.ok && !full.ok
+    && full.error?.includes("1 of 1 slots: 1 managed, 0 reserved, 0 cooling") === true
+    && full.error.includes("--max-agents") && hostMax.agents.size === 1, full);
+  const raisedRoot = mkRoot("host-raised");
+  const delivery = await bootDeliveryDaemon({ space, servers: SERVERS, auth, reloadStoreIdentity: workspaceSecretStore(raisedRoot).identity });
+  const beforeWide = managers.length;
+  try { await checkWideRestart(raisedRoot); }
+  finally {
+    for (const manager of managers.slice(beforeWide)) await manager.stop({ withAgents: true }).catch(() => {});
+    await delivery.stop();
+  }
+  check("host setting uses a separate root record", readManagerMaxAgents(ctx) === undefined);
+  recordManagerMaxAgents(ctx, MAX_MANAGER_MAX_AGENTS);
+  check("the protected host record round-trips independently of the per-owner record", readManagerMaxAgents(ctx) === MAX_MANAGER_MAX_AGENTS && readManagerSeatCap(ctx) === SEAT_CAP_UNLIMITED);
+  for (const bad of ["unlimited", "0", String(MAX_MANAGER_MAX_AGENTS + 1)]) {
+    let refusal: unknown;
+    try { parseManagerMaxAgentsFlag(bad); } catch (error) { refusal = error; }
+    check(`host flag rejects ${bad} with the supported range`, isCommandFailure(refusal) && refusal.code === "USAGE_INVALID" && refusal.message.includes(String(MAX_MANAGER_MAX_AGENTS)));
+  }
+  writeFileSync(canonicalLocalProcessPath(MANAGER_MAX_AGENTS_RECORD, ctx), "{broken", { mode: 0o600 });
+  let corrupt: unknown;
+  try { readManagerMaxAgents(ctx); } catch (error) { corrupt = error; }
+  check("the protected reader reports corruption and startup inspection provides a repair warning", isCommandFailure(corrupt) && corrupt.code === "SCHEMA_INVALID"
+    && inspectManagerMaxAgents(ctx).warning?.includes("cotal up --max-agents") === true);
+  recordManagerMaxAgents(ctx, 51);
+  check("an explicit startup setting can replace bad record bytes", readManagerMaxAgents(ctx) === 51);
 } finally {
   for (const m of managers) { try { await m.stop(); } catch { /* teardown */ } }
   releaseBroker();

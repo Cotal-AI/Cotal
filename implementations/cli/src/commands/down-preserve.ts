@@ -43,7 +43,7 @@ import {
   writePreservationPrepareIntent,
   type LocalProcess,
   type LocalProcessContext,
-  MAINTENANCE_RESUME_DOCUMENT_VERSION,
+  maintenanceResumeVersion,
   writeMaintenanceResumeDocument,
   loadSeatWriterGeneration,
   materializeFromManifest,
@@ -266,7 +266,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           throw new Error(reprepared.error ?? "manager could not re-prepare the recorded preservation attempt");
         try {
           writeMaintenanceResumeDocument(lock, {
-            version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+            version: maintenanceResumeVersion(replan.inventory),
             inventory: replan.inventory as JsonValue,
             launch: { attemptId, space: mesh.space, server: mesh.server, storeDir, ...cap, mode: mesh.mode },
           });
@@ -291,6 +291,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           target: { root, space: mesh.space, server: mesh.server },
           remedy: "start this stack's manager with `cotal up`, then run `cotal down --preserve-state` again",
         });
+      const target = await resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin");
       // The attempt binding is durable BEFORE the manager is fenced: a crash between manager
       // preparation and the cut-intent journal retries with the exact attempt the manager holds.
       const intent = readPreservationPrepareIntent(root);
@@ -304,7 +305,6 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           attemptId, space: mesh.space, mode: mesh.mode, server: mesh.server, storeDir,
         });
       }
-      const target = await resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin");
       // Fence Plane 3 BEFORE any inventory work: with the delivery daemon stopped, no durable
       // join/leave can mutate MEMBERS at or after the moment the inventory is taken.
       const delivery = all.find((component) => component.name === "delivery");
@@ -372,7 +372,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         throw cause;
       }
       resume = writeMaintenanceResumeDocument(lock, {
-        version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+        version: maintenanceResumeVersion(plan.inventory),
         inventory: plan.inventory as JsonValue,
         launch: {
           attemptId,

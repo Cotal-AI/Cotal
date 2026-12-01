@@ -1,6 +1,7 @@
 // After building, run with pnpm exec tsx implementations/cli/smoke/update-runtime-entry.smoke.ts.
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -12,6 +13,7 @@ import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
 
 const currentClosure = /installed package closure is current/;
+const integrityOf = (archive: Buffer): string => `sha512-${createHash("sha512").update(archive).digest("base64")}`;
 
 function run(args: string[], cwd: string, env: NodeJS.ProcessEnv, onSpawn?: (child: ReturnType<typeof spawn>) => void): Promise<{ status: number | null; output: string; stdout: string }> {
   return new Promise((resolveRun, reject) => {
@@ -38,8 +40,10 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
     const name = decodeURIComponent(request.url ?? "");
     if (name === "/cotal-ai" || name === `/${pkg}`) {
       const packageName = name.slice(1);
+      response.setHeader("content-type", request.headers.accept?.includes("install-v1") ? "application/vnd.npm.install-v1+json" : "application/json");
+      response.setHeader("vary", "Accept");
       response.end(JSON.stringify({ name: packageName, "dist-tags": { latest: version }, versions: {
-        [version]: { name: packageName, version, dist: { tarball: `${origin}/tmux.tgz` } },
+        [version]: { name: packageName, version, dist: { tarball: `${origin}/tmux.tgz`, integrity: integrityOf(archive) } },
       } }));
     } else if (name === "/tmux.tgz" && !refuseArchive) {
       response.end(archive);
@@ -63,7 +67,7 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
       COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_TELEMETRY: "off" });
     mkdirSync(env.COTAL_HOME!, { mode: 0o700 });
     mkdirSync(join(home, ".cotal"), { mode: 0o700 });
-    const packed = spawnSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", home], {
+    const packed = spawnSync("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", home, "--cache", join(home, "pack-cache")], {
       cwd: join(repo, "extensions/tmux"), env, encoding: "utf8", shell: process.platform === "win32", timeout: 30_000,
     });
     assert.equal(packed.status, 0, packed.stdout + packed.stderr);
@@ -213,8 +217,10 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     const path = decodeURIComponent(req.url ?? "");
     if (path === "/tmux.tgz") return archiveResponse(res);
     if (path !== `/${pkg}`) { res.writeHead(404).end(); return; }
+    res.setHeader("content-type", req.headers.accept?.includes("install-v1") ? "application/vnd.npm.install-v1+json" : "application/json");
+    res.setHeader("vary", "Accept");
     res.end(JSON.stringify({ name: pkg, "dist-tags": { latest: version }, versions: {
-      [version]: { name: pkg, version, dist: { tarball: `${origin}/tmux.tgz` } },
+      [version]: { name: pkg, version, dist: { tarball: `${origin}/tmux.tgz`, integrity: integrityOf(archive) } },
     } }));
   });
   let archive: Buffer, origin: string;
@@ -235,7 +241,7 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     assert.equal(npm.status, 0, npm.stderr);
     const seeded = await success("ext", "seed");
     assert.match(seeded.output, /built-in claude reconciled/);
-    const packed = spawnSync(npm.stdout.trim(), ["pack", "--ignore-scripts", "--json", "--pack-destination", home], {
+    const packed = spawnSync(npm.stdout.trim(), ["pack", "--ignore-scripts", "--json", "--pack-destination", home, "--cache", join(home, "pack-cache")], {
       cwd: join(repo, "extensions/tmux"), env, encoding: "utf8", timeout: 30_000,
     });
     assert.equal(packed.status, 0, packed.stdout + packed.stderr);
@@ -293,8 +299,10 @@ process.exit(result.status ?? 1);
     assert.equal(readFileSync(marker, "utf8"), "keep me");
     assert.equal(readlinkSync(peer), peerTarget);
     assert.match((await success("runtimes", "--plain")).output, /tmux\s+installed - (?:un)?reachable/);
-    assert.deepEqual(installs().map(args => args.slice(args.indexOf("--update-notifier=false") + 1, args.indexOf("--prefix"))),
-      [[join(dirname(root), "seed/store", version, "claude")], [`${pkg}@${version}`]]);
+    const operands = installs().map(args => args.slice(args.indexOf("--update-notifier=false") + 1, args.indexOf("--prefix")));
+    assert.deepEqual(operands[0], [join(dirname(root), "seed/store", version, "claude")]);
+    assert.equal(operands[1]?.length, 1);
+    assert.match(operands[1]![0]!, /[\\/]archive-[^\\/]+[\\/]cotal-ai-tmux-.*\.tgz$/);
     const before = filesWithTimes(config);
     const healthy = await update();
     assert.equal(healthy.output.trim(), "npm is in offline mode. The latest-version check was skipped.");

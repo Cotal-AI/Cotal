@@ -31,6 +31,8 @@ export class StructuredOptions implements OptionDispatcher {
 
   constructor(private readonly ask: AskClaude, private readonly fixed: FixedOptions | undefined) {}
 
+  get permissionMode(): ClaudePermissionMode | undefined { return this.known; }
+
   watchOptions(changed: () => void): void { this.changed = changed; }
 
   observe(value: unknown): void {
