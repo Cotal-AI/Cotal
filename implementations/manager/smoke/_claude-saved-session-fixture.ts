@@ -40,8 +40,8 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     const reply = JSON.parse(stdout);
     assert.ok(reply.subtype === "success" && reply.session_id === source && reply.result.includes(sourceToken), "fixture source did not finish");
     const sourcePath = join(project, `${source}.jsonl`);
-    const hash = async () => createHash("sha256").update(await readFile(sourcePath)).digest("hex");
-    const before = await hash();
+    const hash = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
+    const before = await hash(sourcePath);
     const copyWithMtime = async (target: string) => {
       await copyFile(sourcePath, target);
       await exec("touch", ["-r", sourcePath, target], { timeout: 10_000 });
@@ -50,7 +50,8 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     const otherProfile = join(await realpath(root), "other-claude-profile");
     const otherProject = join(otherProfile, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
     await mkdir(otherProject, { recursive: true });
-    await copyWithMtime(join(otherProject, `${source}.jsonl`));
+    const otherSourcePath = join(otherProject, `${source}.jsonl`);
+    await copyWithMtime(otherSourcePath);
 
     const journals = async () => Promise.all((await readdir(project))
       .filter((name) => name.endsWith(".jsonl") && name !== `${source}.jsonl`)
@@ -71,7 +72,12 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
         const requests = provider.requests().filter((request) => request.last.includes(`ECHO:${turn}`));
         return requests.length > 0 && requests.every((request) => request.text.includes(sourceToken) === includeSource);
       },
-      sourceUnchanged: async () => await hash() === before,
+      sourceUnchanged: async () => await hash(sourcePath) === before,
+      async onlyOriginals() {
+        const dirs = await Promise.all([readdir(project), readdir(otherProject)]);
+        return dirs.every((names) => names.filter((name) => name.endsWith(".jsonl")).join() === `${source}.jsonl`)
+          && await hash(sourcePath) === before && await hash(otherSourcePath) === before;
+      },
       async withOtherProfile<T>(run: () => Promise<T>): Promise<T> {
         process.env.CLAUDE_CONFIG_DIR = otherProfile;
         try { return await run(); }

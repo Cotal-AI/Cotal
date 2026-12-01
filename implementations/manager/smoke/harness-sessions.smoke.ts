@@ -454,6 +454,7 @@ try {
     await refusedSpawn("Claude owner: a saved handle cannot start a structured seat", launcher,
       { ...launch, resume: await relist(), launchOptions: { "seat-mode": "structured" } }, /requires an interactive seat/);
     cell("Claude owner: refused spawns made no provider requests", fixture.requestCount() === requests);
+    cell("Claude owner: refused spawns created no fork and left both originals unchanged", await fixture.onlyOriginals());
     const fork = await call(launcher, "spawn", { ...launch, resume: await relist(), prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
     cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === "claude-fork", fork.kind);
     cell("Claude owner: the distinct fork has both assistant replies in order", fork.kind === "answered" && await until(() => fixture.hasFork(), 450));
