@@ -313,10 +313,12 @@ class MemoryHidden implements HiddenSessions {
   add(id: string) { this.ids.add(id); }
 }
 
-function connect(open: () => Promise<Mesh>, terminal = true, canSignIn = async () => true) {
+function connect(open: () => Promise<Mesh>, terminal = true, canSignIn = async () => true, forms = false) {
   const updates: SessionNotification[] = [];
   const asked: RequestPermissionRequest[] = [];
   const answers: { pick: (r: RequestPermissionRequest) => RequestPermissionResponse | Promise<RequestPermissionResponse> } = { pick: () => ({ outcome: { outcome: "cancelled" } }) };
+  const elicited: { message: string; requestedSchema: unknown }[] = [];
+  const formReply: { reply: () => unknown } = { reply: () => ({ action: "cancel" }) };
   const hidden = new MemoryHidden();
   const links = new MemoryLinks();
   const logs: string[] = [];
@@ -325,9 +327,10 @@ function connect(open: () => Promise<Mesh>, terminal = true, canSignIn = async (
   const conn = client({ name: "smoke" })
     .onNotification(methods.client.session.update, ({ params }) => void updates.push(params))
     .onRequest(methods.client.session.requestPermission, async ({ params }) => { asked.push(params); return answers.pick(params); })
+    .onRequest(methods.client.elicitation.create, async ({ params }) => { elicited.push(params as { message: string; requestedSchema: unknown }); return formReply.reply() as never; })
     .connect(app);
-  const init = conn.agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: terminal ? { auth: { terminal: true } } : {} });
-  return { agent: conn.agent, conn, updates, hidden, links, init, asked, answers, logs };
+  const init = conn.agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: { ...(terminal ? { auth: { terminal: true } } : {}), ...(forms ? { elicitation: { form: {} } } : {}) } as never });
+  return { agent: conn.agent, conn, updates, hidden, links, init, asked, answers, logs, elicited, formReply };
 }
 const errorOf = async (p: Promise<unknown>): Promise<{ code?: number; message?: string; data?: unknown } | undefined> => {
   try { await p; return undefined; } catch (e) { return e as { code?: number; message?: string; data?: unknown }; }
@@ -1262,6 +1265,69 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   c.conn.close();
 }
 
+// Review-7 Y2: a form's accept sends only the one option the person was shown. A prompt with two
+// form options, one for this time and one that persists, is not offered as a form: the bridge never
+// picks one of them. A prompt with one form option names it, its effect and how long it lasts.
+{
+  const space = new FakeMesh();
+  space.serving = { interrupt: true, turn: true, images: true, usage: true };
+  const c = connect(async () => space, true, async () => true, true);
+  await c.init;
+  const at = new Date().toISOString();
+  const form = { schema: { type: "object", properties: { reason: { type: "string", title: "Reason" } } } };
+  const twoForms: PromptContent = {
+    kind: "permission", title: "Grant access?", form,
+    options: [
+      { id: "once", label: "Allow with reason", effect: "proceed", form: "required" },
+      { id: "forever", label: "Always allow with reason", effect: "proceed", persists: "every session", form: "required" },
+      { id: "deny", label: "Deny", effect: "refuse" },
+    ],
+    source: { harness: "claude", toolCallId: "tc-form2" },
+  } as PromptContent;
+  const oneForm: PromptContent = { ...twoForms, options: [twoForms.options[1]!, twoForms.options[2]!], source: { harness: "claude", toolCallId: "tc-form1" } } as PromptContent;
+  const promptOf = (id: string, content: PromptContent): AgentPrompt => ({ id, digest: agentPromptDigest(content), openedAt: at, expiresAt: at, state: { kind: "open" }, content });
+  const prompts = new Map<string, AgentPrompt>();
+  let seq = 1;
+  space.onAgentCall = (_seat, command, args) => {
+    switch (command) {
+      case "prompts": return { runtime: { id: "rt", startedAt: 1 }, seq, open: [...prompts.values()].map((p) => ({ id: p.id, digest: p.digest, openedAt: at, expiresAt: at, state: p.state, kind: p.content.kind, title: p.content.title, contentBytes: 1 })), closed: [] };
+      case "prompt": return { prompt: prompts.get(args.id as string) };
+      case "prompt-answer": return { state: { kind: "sent" } };
+      case "commands": return { supported: true, commands: [] };
+      case "turn": return { id: "turn1" };
+      case "usage": return { supported: false };
+    }
+    throw new AgentCallFailed(`unexpected ${command}`, "unimplemented");
+  };
+  const answered = () => space.agentCalls.filter((x) => x.command === "prompt-answer");
+  c.formReply.reply = () => ({ action: "accept", content: { reason: "needed" } });
+  c.answers.pick = (r) => ({ outcome: { outcome: "selected", optionId: r.options.find((o) => o.kind === "reject_once")!.optionId } });
+  const s = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
+  space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [] };
+  const first = within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }), 10_000);
+  await tick(50);
+  const seat: SeatRef = { name: "acp-s1", owner: "local", actor: "actor-acp-s1", lifecycleUid: "life-acp-s1" };
+  prompts.set("f2", promptOf("f2", twoForms));
+  space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+  await tick(700);
+  const sent2 = answered().filter((a) => a.args.id === "f2");
+  check("Y2: a prompt with two form options is not answered with a form option the person was never shown", !sent2.some((a) => a.args.option === "once" || a.args.option === "forever"), sent2.map((a) => a.args));
+  check("...it is not sent to the client as one form", c.elicited.length === 0, c.elicited.map((e) => e.message));
+  prompts.delete("f2");
+  prompts.set("f1", promptOf("f1", oneForm));
+  seq += 1;
+  space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+  await tick(700);
+  const message = c.elicited.at(-1)?.message ?? "";
+  check("Y2 control: a prompt with one form option is a form whose message names that option, its effect and how long it lasts", message.includes("Always allow with reason") && message.includes("allows it") && message.includes("every session"), message);
+  const sent1 = answered().filter((a) => a.args.id === "f1");
+  check("...and accepting it sends that option with the values", sent1.length === 1 && sent1[0]!.args.option === "forever" && (sent1[0]!.args.values as { reason?: string } | undefined)?.reason === "needed", sent1.map((a) => a.args));
+  space.present.set(seat.actor, "idle");
+  space.emit(seat, [{ type: "RUN_FINISHED", runId: "r1" }]);
+  await first;
+  c.conn.close();
+}
+
 // The seat's agent endpoint: the prompts its harness opens and the commands it runs.
 {
   const space = new FakeMesh();
@@ -1427,6 +1493,49 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
     check("ACP_PRESENCE_GAP_SAME_CURSOR: nothing is asked while presence shows no counter (control)", askedInGap === 0, askedInGap);
     check("ACP_PRESENCE_GAP_SAME_CURSOR: back at the same runtime and seq, a still-open prompt is read again and asked", asked.length === 1, asked);
     prompts.delete(pid);
+  }
+  // Review-7 X3 (ACP_PARALLEL_READS_STRADDLE_GAP): one list names two open prompts. The first full
+  // read lands during a presence gap, the second after the same counter came back. The first must not
+  // be lost: the list is read again and both are asked.
+  {
+    const [pa, pb] = ["q1", "q2"];
+    prompts.set(pa, promptOf(pa)); prompts.set(pb, promptOf(pb));
+    let releaseA!: () => void, releaseB!: () => void;
+    const gateA = new Promise<void>((r) => { releaseA = r; }), gateB = new Promise<void>((r) => { releaseB = r; });
+    let gated = true;
+    space.onAgentCall = (s2, command, args) => gated && command === "prompt" && (args.id === pa || args.id === pb)
+      ? (args.id === pa ? gateA : gateB).then(() => ({ prompt: promptOf(args.id as string) }))
+      : listed!(s2, command, args);
+    seq += 1;
+    const straddleSeq = seq;
+    const before = c.asked.length;
+    space.counters.set(seat.actor, { runtime: "rt", open: 2, seq: straddleSeq });
+    await tick(400);
+    space.counters.delete(seat.actor);
+    await tick(50);
+    releaseA();
+    await tick(50);
+    space.counters.set(seat.actor, { runtime: "rt", open: 2, seq: straddleSeq });
+    gated = false;
+    releaseB();
+    await tick(900);
+    const asked = c.asked.slice(before).map((a) => a.toolCall.toolCallId);
+    check("ACP_PARALLEL_READS_STRADDLE_GAP: both prompts of a list whose reads straddle a presence gap are asked", asked.length === 2, asked);
+    prompts.delete(pa); prompts.delete(pb);
+  }
+  // Review-7 X4: the title of an asked prompt shows U+061C ARABIC LETTER MARK, as every direction mark.
+  {
+    const marked: PromptContent = { ...content, title: "Run \u061Cls?", source: { harness: "claude", toolCallId: "tc-alm" } };
+    const pm: AgentPrompt = { id: "q3", digest: agentPromptDigest(marked), openedAt: at, expiresAt: at, state: { kind: "open" }, content: marked };
+    prompts.set("q3", pm);
+    space.onAgentCall = listed;
+    const before = c.asked.length;
+    seq += 1;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+    await tick(700);
+    const title = c.asked.slice(before).find((a) => a.toolCall.toolCallId === "tc-alm")?.toolCall.title;
+    check("X4: an asked prompt's title shows U+061C as a visible code point", title === "acp-s1 asks: Run <U+061C>ls?", title);
+    prompts.delete("q3");
   }
   space.onAgentCall = listed;
   space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: 7 });
