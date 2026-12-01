@@ -102,7 +102,8 @@ writeFileSync(join(sandbox.XDG_CONFIG_HOME, "cotal", "config.json"), JSON.string
 const env = cliEnv(forwarded);
 const anchor = recordSmokeSandbox({ root: sandbox.ROOT, cotalHome: sandbox.COTAL_HOME, xdgConfigHome: sandbox.XDG_CONFIG_HOME });
 
-writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}" }\nchannels:\n  general: { description: Live conformance. }\n`);
+const staticAuth = process.env.COTAL_LIVE_STATIC_AUTH === "1";
+writeFileSync(join(sandbox.ROOT, "mesh.yaml"), `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker: { servers: "${server}"${staticAuth ? ", auth: static" : ""} }\nchannels:\n  general: { description: Live conformance. }\n`);
 mkdirSync(join(sandbox.ROOT, ".cotal", "agents"), { recursive: true });
 writeFileSync(join(sandbox.ROOT, ".cotal", "agents", "default.md"), "---\nname: default\n---\nYou are a test seat. Follow the owner's instructions exactly.\n");
 
@@ -114,7 +115,8 @@ try {
   process.chdir(sandbox.ROOT);
   Object.assign(process.env, { HOME, XDG_CONFIG_HOME: sandbox.XDG_CONFIG_HOME, COTAL_HOME: sandbox.COTAL_HOME });
   const { openLiveMesh } = await import("../src/owner-session/index.js");
-  const mesh = await openLiveMesh({ space, server, log: () => {}, stop: () => {}, startManager: async () => "", recordedManager: async () => undefined });
+  const connectOwner = () => openLiveMesh({ space, server, log: () => {}, stop: () => {}, startManager: async () => "", recordedManager: async () => undefined });
+  const mesh = await connectOwner();
   const frames = new Map<string, import("../src/owner-session/index.js").SeatFrame[]>();
   const stopFollow = mesh.followFrames((f) => {
     const key = `${f.owner}.${f.actor}`;
@@ -183,6 +185,7 @@ try {
           cwd,
           fileExists: (file) => existsSync(join(cwd, file)),
           fileText: (file) => { try { return readFileSync(join(cwd, file), "utf8"); } catch { return undefined; } },
+          connectOwner,
           respawn: ({ name, ...extra }) => launch(name, extra),
         };
         result.cells = await runCells(probe, ctx, onlyCells);

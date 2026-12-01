@@ -192,6 +192,19 @@ request to its model, so the rest of that turn can already run on it. Before Pi 
 defaults, so an older Pi does not serve `set-model`. When the Manager starts the seat again, such
 as after a crash, it launches Pi on the switched model and level.
 
+## Native controls
+
+On an authenticated mesh, a managed pi seat running 0.84.3 or later can serve `native-controls` for the owner. Its catalog lists the following read views:
+
+| Kind | What pi reads |
+| --- | --- |
+| `extensions` | Skills available in the active session and loaded extensions that register commands. This is not a package catalog. Paths and package metadata are not returned. |
+| `sessions` | The session pinned by the launcher, while it is open. Other sessions in the same pi profile or working directory are not listed. |
+| `history` | Text from user and assistant messages on the active conversation branch of that session. Tool payloads, extension messages, images, and reasoning are not returned. |
+| `checkpoints` | Conversation points on that branch. They do not represent file snapshots or undo operations. |
+
+pi does not offer native writes here. Its own resource reload can replace the Cotal extension, and `native-controls` does not expose host provider accounts, persistent settings, or stock MCP, task, permission rule, hook, or rate limit views. Use `usage` for context and cost, and `options` for `ask-before-tools`.
+
 ## Event plane
 
 A managed Pi seat publishes AG-UI runs, assistant text as Pi streams it, and tool start/end

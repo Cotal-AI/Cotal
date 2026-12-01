@@ -24,6 +24,7 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 | `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode` or the opt-in `claude-structured`. |
 | `COTAL_LIVE_CELLS=1,3,15` | Pick cells. |
 | `COTAL_LIVE_SKIP_BUILD=1` | Use the tree as built. |
+| `COTAL_LIVE_STATIC_AUTH=1` | Use a sandbox-local static-auth mesh and the restricted owner caller. Required for pi's native control cells. |
 | `COTAL_LIVE_KEEP=1` | Keep the sandbox (`$TMPDIR/cotal-live-*`) for its logs. |
 
 Each run is a sandbox: HOME, `XDG_CONFIG_HOME`, `COTAL_HOME` and `TMPDIR` all sit under one scratch
@@ -55,6 +56,14 @@ cannot show it, with the reason).
 13. `sent` reads back the turn and the command from a second connection (revision 8).
 14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
+16. pi's native catalog matches on two owner connections (revision 11).
+18. Stock pi refuses native MCP reads.
+19. pi lists the loaded skill fixture without a package or reload offer.
+20. pi pages the launched session's transcript and refuses an unrelated history handle.
+21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot.
+22. pi does not expose a native setting that can widen a locked `ask-before-tools` option.
+23. Stock pi refuses native task reads.
+24. pi refuses a native read pinned to another runtime.
 
 ## The scripted provider
 
