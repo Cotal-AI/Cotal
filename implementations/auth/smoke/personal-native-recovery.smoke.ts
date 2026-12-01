@@ -281,7 +281,9 @@ if (process.argv[2] === "child-renewal") {
     owner = await cotalAuthProvider.ownerForLogin({ store, dir: stateDir, space });
     grantActor(stateDir, { owner, actor: "cli", scope: restartMatrix ? ["spawn", "run", "role:default"] : ["spawn"],
       allowSubscribe: restartMatrix ? ["team.>"] : [], allowPublish: [`events.${owner}.>`, ...(restartMatrix ? ["team.>"] : [])], label: "isolated fixture operator" });
-    const provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false,
+    // A restart group can outlast the normal five-minute provisioning window on a slow runner.
+    const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner", restartMatrix ? { expiresInSeconds: 900 } : undefined);
+    const provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, channels: [], consume: false,
       registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "fixture-provisioner", kind: "endpoint" } });
     provisioner.on("error", () => {});
     endpoints.push(provisioner);
