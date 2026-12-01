@@ -111,6 +111,13 @@ const MAX_FINISHED_TURNS = 256;
 /** Sentinel key in the MCP status map meaning "this incarnation is gone". Not a server name. */
 const MCP_DEAD = "\u0000dead";
 
+/** The app-server methods the native controls may send (native.ts): reads only. Each was measured to
+ *  change nothing on codex-cli 0.172.0. `account/read` is sent without a token refresh. */
+export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
+  "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/items/list",
+  "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list",
+]);
+
 /** Written into the thread at start so a rollout exists on disk for the TUI to resume. It lands
  *  in model-visible history, so it reads as a plain statement of fact rather than an instruction. */
 const PRIMER = "[cotal] This session is a Cotal mesh peer.";
@@ -369,6 +376,20 @@ export class AppServerDriver extends EventEmitter {
 
   get thread(): string | undefined {
     return this.threadId;
+  }
+
+  /** The working directory the thread runs in. */
+  get cwd(): string {
+    return this.opts.cwd;
+  }
+
+  /** One read for the native controls, to this seat's own app-server. Only a method in
+   *  {@link NATIVE_READ_METHODS} is sent, and `account/read` never refreshes a token. An error answer
+   *  throws {@link AppServerRpcError}. */
+  nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+    if (!NATIVE_READ_METHODS.has(method)) return Promise.reject(new Error(`${method} is not a native read`));
+    if (method === "account/read" && params.refreshToken !== false) return Promise.reject(new Error("account/read is sent without a token refresh"));
+    return this.request(method, params);
   }
 
   constructor(opts: DriverOpts) {
@@ -1110,6 +1131,8 @@ export class AppServerDriver extends EventEmitter {
   }
 
   private onNotification(method: string, params: Record<string, unknown>): void {
+    // The native controls hear every notification and pick the ones that change a view (native.ts).
+    this.emit("native", method);
     switch (method) {
       case "turn/started": {
         const turn = params.turn as { id?: string } | undefined;
