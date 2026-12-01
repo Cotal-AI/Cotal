@@ -157,6 +157,33 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     return { snapshot: snapshot("sessions"), items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }) };
   }
 
+  const naming = sessionNaming(host, threads);
+  return {
+    kinds: CODEX_NATIVE_KINDS,
+    actions: CODEX_NATIVE_ACTIONS,
+    async read(q) {
+      const reader = readers[q.kind];
+      if (!reader) throw new Error(`Codex serves no ${q.kind}`);
+      return reader(q);
+    },
+    async act(req, settle) {
+      if (req.action !== "session-rename") throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
+      return naming.rename(req, settle);
+    },
+    watchNative(changed) {
+      host().on("native", (method, params) => {
+        if (method === "thread/name/updated") naming.observe(params);
+        if (!CODEX_NATIVE_CHANGES.has(method)) return;
+        // A deleted thread is gone from Codex's store, and its row id is forgotten with it.
+        if (method === "thread/deleted" && typeof params?.threadId === "string") threads.delete(idOf("sessions", params.threadId));
+        generation++;
+        changed();
+      });
+    },
+  };
+}
+
+function sessionNaming(host: () => NativeHost, threads: ReadonlyMap<string, string>) {
   /** `session-rename` of the seat's own thread. The row was offered by the latest view; the thread
    *  it names is checked again here, against the thread the seat runs now. A rename whose answer was
    *  lost, or that Codex answered but does not read back, is `unknown`; it settles `applied` once
@@ -207,27 +234,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
   const renames = new Set<{ threadId: string; title: string; applied: () => void }>();
 
   return {
-    kinds: CODEX_NATIVE_KINDS,
-    actions: CODEX_NATIVE_ACTIONS,
-    async read(q) {
-      const reader = readers[q.kind];
-      if (!reader) throw new Error(`Codex serves no ${q.kind}`);
-      return reader(q);
-    },
-    async act(req, settle) {
-      if (req.action !== "session-rename") throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
-      return rename(req, settle);
-    },
-    watchNative(changed) {
-      host().on("native", (method, params) => {
-        if (method === "thread/name/updated")
-          for (const w of [...renames]) if (params?.threadId === w.threadId && params.threadName === w.title) w.applied();
-        if (!CODEX_NATIVE_CHANGES.has(method)) return;
-        // A deleted thread is gone from Codex's store, and its row id is forgotten with it.
-        if (method === "thread/deleted" && typeof params?.threadId === "string") threads.delete(idOf("sessions", params.threadId));
-        generation++;
-        changed();
-      });
+    rename,
+    observe(params?: Record<string, unknown>) {
+      for (const w of [...renames]) if (params?.threadId === w.threadId && params.threadName === w.title) w.applied();
     },
   };
 }
