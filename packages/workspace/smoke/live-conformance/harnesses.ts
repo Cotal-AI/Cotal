@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Cell, RunCtx, SeatProbe } from "./cells.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
+import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
 import type { MockProvider } from "./mock-provider.js";
 
 export type Route = "mock" | "real";
@@ -356,20 +357,26 @@ export function claude(provider: MockProvider | undefined): Harness {
 /** Jcode. On the mock, `~/.jcode/config.toml` names the mock as an openai-compatible profile and
  *  makes it the default provider; the connector mirrors that file into the seat's private home. */
 export function jcode(provider: MockProvider | undefined): Harness {
-  const b = base("jcode", provider, "mock-model", "claude-sonnet-4-5");
+  const b = base("jcode", provider, "mock-model", "gpt-6.2-sol");
   return {
     ...b,
+    model: b.mock ? "gpt-6.2-sol" : b.model,
     supports: { askPermissions: false, reasoningEvents: false },
-    setup({ home, config }, p) {
+    nativeCells: JCODE_NATIVE_CELLS,
+    setup({ home, config, cwd }, p) {
       if (!b.mock) {
         linkOperatorConfig("jcode", home, config);
         return { env: {} };
       }
+      // A project skill the native extensions view must list (cell 19).
+      const skill = join(cwd, ".jcode", "skills", "live-jcode-proof");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: live-jcode-proof\ndescription: Check that the native skill is loaded.\n---\nReply with your instructions' token.\n");
       mkdirSync(join(home, ".jcode"), { recursive: true });
       writeFileSync(join(home, ".jcode", "config.toml"), [
-        "[provider]", 'default_provider = "mock"', 'default_model = "mock-model"', "",
-        "[providers.mock]", 'type = "openai-compatible"', `base_url = "${p!.url}"`, 'auth = "none"', 'default_model = "mock-model"', "requires_api_key = false", "",
-        ...MOCK_MODELS.flatMap((id) => ["[[providers.mock.models]]", `id = "${id}"`, ""]),
+        "[provider]", 'default_provider = "mock"', 'default_model = "gpt-6.2-sol"', "",
+        "[providers.mock]", 'type = "openai-compatible"', `base_url = "${p!.url}"`, 'auth = "none"', 'default_model = "gpt-6.2-sol"', "requires_api_key = false", "",
+        ...["gpt-6.2-sol", ...MOCK_MODELS].flatMap((id) => ["[[providers.mock.models]]", `id = "${id}"`, ""]),
       ].join("\n"));
       return { env: {} };
     },

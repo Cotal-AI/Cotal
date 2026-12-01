@@ -104,9 +104,8 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const env = { ...process.env };
 for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-env.COTAL_HOME = home;
-env.XDG_CONFIG_HOME = xdgConfigHome;
-env.COTAL_SKIP_CONNECTOR_SEED = "1";
+Object.assign(env, { HOME: home, USERPROFILE: home, LOCALAPPDATA: home, COTAL_HOME: home, XDG_CONFIG_HOME: xdgConfigHome, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" });
+const telemetryFile = join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json");
 
 async function portOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -716,14 +715,16 @@ try {
   check("REPRO: existing ps cannot identify the live lease-holder as a component",
     oldPresent.status !== 0 && /service registry.*stream not found|no manager reachable/i.test(oldPresentText), oldPresentText);
 
+  check("ordinary component probes create no telemetry identity", !existsSync(telemetryFile));
   const captureHealth = async () => {
     const intake = await openTelemetryIntake();
     const result = await cliAsync(["status", "--components", "--space", SPACE, "--server", server], {
-      ...env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+      ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
     }).finally(() => intake.server.close());
     return { ...result, events: intake.received.filter((body) => body.event === "command") };
   };
   const present = await captureHealth();
+  check("the explicit local capture uses the fixture's telemetry identity", existsSync(telemetryFile));
   const { events } = present;
   const [nonServing] = events;
   check("the non-serving Manager is named in telemetry without local probe details",

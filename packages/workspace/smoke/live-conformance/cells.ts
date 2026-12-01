@@ -94,7 +94,7 @@ function runTexts(p: SeatProbe, since = 0): Map<string, string> {
   return out;
 }
 const anyRunHas = (p: SeatProbe, since: number, needle: string) => [...runTexts(p, since).values()].some((t) => t.includes(needle));
-const runStarts = (p: SeatProbe, since: number) => p.frames().slice(since).filter((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_STARTED")).map((f) => f.runId);
+export const runStarts = (p: SeatProbe, since: number) => p.frames().slice(since).filter((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_STARTED")).map((f) => f.runId);
 const runFinished = (p: SeatProbe, since: number) => p.frames().slice(since).some((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_FINISHED" || e.type === "RUN_ERROR"));
 export const idle = (p: SeatProbe) => p.mesh.presence(p.seat)?.status === "idle";
 
@@ -542,7 +542,7 @@ export function nativeUnavailable(n: number, name: string, refusal: { code?: str
     : cell(n, name, "fail", `${refusal.code}: ${refusal.error}`);
 }
 
-async function nativeKindRefusal(p: SeatProbe, n: number, kind: NativeKind): Promise<CellResult> {
+export async function nativeKindRefusal(p: SeatProbe, n: number, kind: NativeKind): Promise<CellResult> {
   const unsupported = await nativeRead(p, kind);
   return !unsupported.ok && unsupported.code === "unimplemented"
     ? notServed(n, `native ${kind}`, unsupported.error)
