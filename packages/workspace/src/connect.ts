@@ -38,7 +38,7 @@ import {
 import { brokerAddressForDisplay } from "./broker-display.js";
 import { checkServer, tlsIntent } from "./broker-url.js";
 import { c, paintFor } from "./colors.js";
-import { findCotalRoot, getSpaceAuth, hasUserAuthState, userAuthStateDir } from "./auth-paths.js";
+import { authDir, findCotalRoot, getSpaceAuth, hasUserAuthState, userAuthStateDir } from "./auth-paths.js";
 import { agentGrants, grantMintFlags } from "./agent-grants.js";
 import { workspaceSecretStore } from "./secret-store-fs.js";
 import { brokerUrlKey, canonicalRoot, findMesh, loadMeshes, movedProject, pruneMesh, type MeshEntry, type UserAuthInfo } from "./mesh-registry.js";
@@ -852,11 +852,11 @@ export async function connectTargetOrThrow(target: MeshTarget, role: Profile, op
       const parts = { message: `mesh "${target.space}" is registered for ${target.root}, which no longer exists`, remedy: `if that folder was moved or renamed, move it back to ${target.root} and run the command again; otherwise forget the space with \`cotal space forget ${target.space}\`` };
       throw new ConnectRefusal(`✗ ${parts.message} - ${parts.remedy}`, undefined, { code: "TARGET_UNAVAILABLE", parts, target: { space: target.space, root: target.root } });
     }
-    throw new ConnectRefusal(
-      `✗ mesh "${target.space}" is a static-auth mesh but the seed under ${target.root} is missing. Restore the seed at that checkout. This mesh is not open.`,
-      undefined,
-      { code: "DEPENDENCY_UNAVAILABLE", target: { space: target.space, root: target.root } },
-    );
+    const parts = {
+      message: `mesh "${target.space}" is a static-auth mesh but the seed under ${target.root} is missing. This mesh is not open.`,
+      remedy: `restore the missing trust material for this space from its matching backup under ${shellPath(authDir(target.root))}, then retry`,
+    };
+    throw new ConnectRefusal(`✗ ${parts.message}`, `  ${parts.remedy}`, { code: "DEPENDENCY_UNAVAILABLE", parts, target: { space: target.space, root: target.root } });
   }
   await preflightOrThrow(target, creds, opts.readOnly === true);
   // THE REGISTRY-RESOLVED PATH, and the one that must inherit the recorded decision: if the mesh
