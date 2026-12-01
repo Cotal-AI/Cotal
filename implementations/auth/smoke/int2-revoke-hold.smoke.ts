@@ -98,7 +98,7 @@ const { spawn } = await import("node:child_process");
 const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, chmodSync, renameSync, symlinkSync } = await import("node:fs");
 
 if (!connectionCase) {
-  for (const mode of ["retirement", "short", "revocation", "damage", "js-outage", "continuity"]) {
+  for (const mode of ["retirement", "short", "revocation", "damage", "js-outage", "continuity", "renewal-row-fault"]) {
     const result = await new Promise<number>((resolve, reject) => {
       const child = spawn(process.execPath, [...process.execArgv, process.argv[1]!], {
         env: { ...process.env, SMOKE_MANAGED_CONNECTION_CASE: mode }, stdio: "inherit",
@@ -207,7 +207,10 @@ const CHILD = [
   "const sentinel=fs.readFileSync(process.env.COTAL_SENTINEL_CREDS,'utf8');",
   "import(pathToFileURL(process.env.CORE_DIST).href).then(async(m)=>{",
   "const f=process.env.FSB_REQUEST;",
-  "const ep=new m.CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,bearer:()=>m.runAgentBearer(argv),sentinelCreds:sentinel,lifecycleUid:process.env.COTAL_LIFECYCLE_UID,channels:[],consume:!!f,registerPresence:true,watchPresence:false,card:{name:process.env.COTAL_NAME,owner:process.env.COTAL_OWNER,actor:process.env.COTAL_ACTOR,kind:'agent'}});",
+  "const log=process.env.FSB_BEARER_LOG;",
+  "const record=(error)=>{if(log)fs.appendFileSync(log,JSON.stringify({at:Date.now(),error})+'\\n');};",
+  "const bearer=async()=>{try{const token=await m.runAgentBearer(argv);record(null);return token;}catch(e){record(e.message);throw e;}};",
+  "const ep=new m.CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,bearer,sentinelCreds:sentinel,lifecycleUid:process.env.COTAL_LIFECYCLE_UID,channels:[],consume:!!f,registerPresence:true,watchPresence:false,card:{name:process.env.COTAL_NAME,owner:process.env.COTAL_OWNER,actor:process.env.COTAL_ACTOR,kind:'agent'}});",
   "if(f)ep.on('message',(msg,delivery,meta)=>{if(meta?.kind!=='dm')return;fs.appendFileSync(f+'.dm',JSON.stringify({id:msg.id,durable:delivery.durable})+'\\n');delivery.ack();});",
   "ep.on('error',()=>{});await ep.start();",
   "if(f){const tick=setInterval(async()=>{if(!fs.existsSync(f+'.go'))return;const subject=fs.readFileSync(f+'.go','utf8').trim();if(!subject)return;clearInterval(tick);try{const r=await ep.controlPlane.requestBoundReply(ep.conn.nc,subject,'',subject+'.reply.'+require('node:crypto').randomUUID(),15000);fs.writeFileSync(f+'.result',r.string());}catch(e){fs.writeFileSync(f+'.result','error: '+e.message);}},50);}",
@@ -234,6 +237,7 @@ const e2eCon: Connector = {
       // its lifecycle against its dm_ durable before presence, SPEC 13.1 fail-before-presence).
       ...(o.lifecycleUid ? { COTAL_LIFECYCLE_UID: o.lifecycleUid } : {}),
       FSB_READY: join(root, "child-connected"),
+      ...(connectionCase === "renewal-row-fault" && o.userAuth?.actor === AGENT ? { FSB_BEARER_LOG: join(root, "renewal-attempts") } : {}),
       ...(connectionCase === "continuity" && o.userAuth?.actor === AGENT ? { FSB_REQUEST: join(root, "renewal-request") } : {}),
     },
   }),
@@ -675,6 +679,32 @@ async function verifyHalfLifeRenewal(owner: string, original: BrokerSeat[], read
   console.log("durable DM pull retained its consumer and ack floor across the reconnect");
 }
 
+async function verifyRenewalRowFault(owner: string, original: BrokerSeat, read: ReadSeats): Promise<void> {
+  if (typeof process.getuid !== "function" || process.getuid() === 0) {
+    console.warn("SKIP: live renewal row fault needs an unprivileged user for EACCES");
+    return;
+  }
+  const path = managedRowPath(owner);
+  const log = join(root, "renewal-attempts");
+  const attempts = (): Array<{ at: number; error: string | null }> => readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const start = Date.parse(original.start);
+  await wait(Math.max(0, start + connectionSec * 500 - Date.now() - 3_000));
+  const armed = Date.now();
+  const failed = await (async () => {
+    chmodSync(path, 0);
+    try {
+      return await untilObserved(13_000, async () => attempts().find(({ at, error }) => at >= armed && error?.includes("unknown agent or wrong secret")));
+    } finally { chmodSync(path, 0o600); }
+  })();
+  assert(failed, "the real agent-bearer renewal must get the indistinguishable 401 while the row is unreadable");
+  const success = await untilObserved(12_000, async () => attempts().find(({ at, error }) => at > failed.at && error === null));
+  assert(success, "the real bearer renewal must succeed after the row is readable again");
+  const closed = await untilObserved(9_000, async () => (await read(true)).find(({ cid }) => cid === original.cid));
+  const closeAt = Date.parse(closed?.stop ?? "");
+  console.log(`row-fault renewal: refusal at ${failed.at}, successful retry at ${success.at}, original CID ${original.cid} closed at ${closeAt}: ${closed?.reason}`);
+  assert(closed?.reason === "Client Closed" && closeAt >= success.at, "a transient row fault must not close the original seat before successful renewal");
+}
+
 async function verifyManagedConnections(mode: string, owner: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, nc: import("@nats-io/transport-node").NatsConnection): Promise<void> {
   const other = "unrevoked";
   writeFileSync(join(root, ".cotal", "agents", `${other}.md`), `---\nname: ${other}\nrole: worker\nsubscribe: [general]\nallowPublish: [general]\n---\nControl seat.\n`);
@@ -701,6 +731,7 @@ async function verifyManagedConnections(mode: string, owner: string, auth: Await
     assert(original, "both managed seats must be present on the broker before the probe");
     for (const { authorized_user, cid, start } of original) console.log(`online ${authorized_user} cid=${cid} start=${start}`);
     if (mode === "short") await verifyAuthorityOutage(original, read);
+    else if (mode === "renewal-row-fault") await verifyRenewalRowFault(owner, original[0]!, read);
     else if (mode === "continuity") {
       await verifyHalfLifeRenewal(owner, original, read, nc);
       const renewed = await untilObserved(12_000, async () => {
