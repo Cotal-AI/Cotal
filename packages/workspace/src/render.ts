@@ -308,7 +308,7 @@ function reachableParts(
   const server = brokerAddressForDisplay(rawServer) ?? "an invalid broker address";
   if (reason === "stale-auth")
     return parts(`credential EXPIRED at ${server}; bounded lifetime reached (credential death)`, "run `cotal doctor auth` where the mesh runs, or re-mint the credential");
-  if (reason === "unreachable") return parts(`can't reach a broker at ${server}`, "is it running? (`cotal up`)");
+  if (reason === "unreachable") return parts(`can't reach a broker at ${server}`, "check that address and that a broker runs there");
   if (reason === "tls-unsupported") return parts(`the listener at ${server} does not offer the required TLS`, "check the address and configure TLS on the broker");
   if (reason === "timeout")
     return parts(`the broker at ${server} accepted the connection but is not answering: the connect did not complete within ${PREFLIGHT_CONFIRM_TIMEOUT_MS / 1000}s`, NOT_ANSWERING_REMEDY);

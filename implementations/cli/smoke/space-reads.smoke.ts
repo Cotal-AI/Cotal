@@ -383,6 +383,20 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   removeMesh(space);
 }
 
+{
+  const { createSpaceAuth, mintCreds, newIdentity } = await import("@cotal-ai/core");
+  const space = "external-read", creds = join(home, "external-observer.creds");
+  writeFileSync(creds, await mintCreds(await createSpaceAuth(space), newIdentity(), "observer"), { mode: 0o600 });
+  const flags = ["--space", space, "--server", DEAD];
+  const open = json(["who", ...flags]);
+  check("an unreachable unregistered address calls for checking that broker", open.status === 2 && open.env?.error?.code === "TARGET_UNAVAILABLE" && open.env.error.remedy === "check that address and that a broker runs there", shown(open));
+  for (const command of [["who"], ["history", "general"]]) {
+    const keyed = json([...command, ...flags, "--creds", creds]);
+    check(`${command[0]} reports the same unreachable address when a credential file was supplied`, keyed.status === 2 && keyed.env?.error?.code === "TARGET_UNAVAILABLE" && keyed.env.error.message === open.env?.error?.message, shown(keyed));
+    check(`${command[0]} does not suggest starting a local stack for the broker that did not answer`, keyed.env?.error?.remedy === open.env?.error?.remedy && !keyed.env?.error?.remedy?.includes("cotal up"), shown(keyed));
+  }
+}
+
 const brokerPort = await freePort();
 const LIVE = `nats://127.0.0.1:${brokerPort}`;
 const broker = spawn("nats-server", ["-a", "127.0.0.1", "-p", String(brokerPort), "-sd", mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN))], { stdio: "ignore" });
