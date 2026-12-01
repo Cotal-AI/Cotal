@@ -7,6 +7,7 @@ export interface ManagedGrantCoordinate {
   readonly lifecycleUid: string;
 }
 
+/** A point-in-time read of a managed grant root and its leaf-first managed descendants. */
 export interface ManagedGrantSubtreeSnapshot {
   readonly root: ManagedGrantCoordinate;
   readonly descendants: readonly (ManagedGrantCoordinate & { readonly parent: string })[];

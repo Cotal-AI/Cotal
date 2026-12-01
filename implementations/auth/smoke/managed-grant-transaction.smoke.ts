@@ -315,6 +315,25 @@ try {
     });
   }
   putLinked({});
+  check("version 2 managed rows revoke leaf first as both a descendant and the root", () => {
+    const rootUid = mintLifecycleUid(), leafUid = mintLifecycleUid();
+    const rootFile = join(managedActorLedgerDir(versionsDir), `${owner}.linked_root.json`);
+    const leafFile = join(managedActorLedgerDir(versionsDir), `${owner}.linked_leaf.json`);
+    writeFileSync(rootFile, JSON.stringify({ ...linked, actor: "linked_root", lifecycleUid: rootUid }), { mode: 0o600 });
+    writeFileSync(leafFile, JSON.stringify({
+      ...linked, actor: "linked_leaf", lifecycleUid: leafUid, parent: `${owner}.linked_root`,
+    }), { mode: 0o600 });
+    const before = auth.snapshotManagedGrantSubtree(versionsDir, owner, "linked_root", rootUid);
+    if (typeof before === "string") assert.fail(`Expected a subtree snapshot, got ${before}`);
+    const rootCoord = { owner, actor: "linked_root", lifecycleUid: rootUid };
+    const leafCoord = { owner, actor: "linked_leaf", lifecycleUid: leafUid };
+    assert.deepEqual(before, { root: rootCoord, descendants: [{ ...leafCoord, parent: `${owner}.linked_root` }] });
+    assert.deepEqual(auth.commitManagedGrantSubtreeRevoke(versionsDir, before), {
+      status: "removed", removed: [leafCoord, rootCoord],
+    });
+    assert.equal(findManagedActor(versionsDir, owner, "linked_leaf"), undefined);
+    assert.equal(findManagedActor(versionsDir, owner, "linked_root"), undefined);
+  });
   check("version 2 is refused in the interactive row space", () => {
     writeFileSync(humanFile, JSON.stringify({ ...interactiveV1, ver: 2, agentUid, linkOperationId }));
     assert.throws(() => loadActorLedger(versionsDir), /human\.json: unreadable actor grant/);
