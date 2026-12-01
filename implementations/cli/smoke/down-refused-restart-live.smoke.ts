@@ -13,6 +13,9 @@
  * old address, stop preview, refused restart, stop preview again), and the journal on disk is
  * read back to confirm the recorded operation is still the completed stop.
  *
+ * On Linux, the live inventory lists a dotted exec endpoint and retains readable registrations
+ * when the registry contains malformed endpoint and instance tokens.
+ *
  * Sandboxes COTAL_HOME and a project root under a scratch base with proven-clean `.cotal` ancestry;
  * kills only its own children. Needs `nats-server` on PATH.
  * Run: pnpm smoke:down-refused-restart:live  (BUILD FIRST - the subprocess runs built dist.)
@@ -59,6 +62,7 @@ const ok = (name: string, cond: boolean, extra?: unknown) => {
 const sandboxEnv = (() => {
   const copy = { ...process.env };
   for (const key of Object.keys(copy)) if (key.startsWith("COTAL_")) delete copy[key];
+  // Keep the stack and exec service out of the user's systemd session during the smoke.
   return { ...copy, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, XDG_RUNTIME_DIR: undefined, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
 })();
 
@@ -178,17 +182,21 @@ async function checkContractShortcut(space: string, server: string): Promise<voi
   ok("the lifecycle checks keep the original space selected", restored.status === 0, restored.out);
 }
 
-async function writeMalformedRegistration(space: string, server: string): Promise<void> {
+async function writeMalformedRegistrations(space: string, server: string, badTokenInstance: string): Promise<void> {
   const auth = await getSpaceAuth(workspaceSecretStore(root), space);
   if (!auth) throw new Error("the static-auth smoke fixture has no account signer");
-  const subject = `$KV.${recordsBucket(space)}.svc.aaa.bad-instance.spec`;
+  const prefix = `$KV.${recordsBucket(space)}.svc`;
+  const subjects = [`${prefix}.aaa.bad-instance.spec`, `${prefix}.a__b.${badTokenInstance}.spec`];
   const identity = newIdentity(), signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
   const inboxPrefix = `_INBOX_${identity.id}`;
   const jwt = await encodeUser("malformed-registration-fixture", fromPublic(identity.id), fromPublic(auth.account.pub), {
-    pub: { allow: [subject] }, sub: { allow: [`${inboxPrefix}.>`] },
+    pub: { allow: subjects }, sub: { allow: [`${inboxPrefix}.>`] },
   }, { signer, exp: Math.floor(Date.now() / 1000) + 60 }).finally(() => signer.clear());
   const nc = await connect({ servers: server, ...standaloneConnectOpts({ creds: credsFromJwt(jwt, identity), tls: false }), inboxPrefix, reconnect: false });
-  try { await jetstream(nc, { checkAPI: false }).publish(subject, "{}"); }
+  try {
+    const js = jetstream(nc, { checkAPI: false });
+    for (const subject of subjects) await js.publish(subject, "{}");
+  }
   finally { await nc.close(); }
 }
 
@@ -217,12 +225,16 @@ async function checkLiveEndpointInventory(space: string, server: string): Promis
     ok("live endpoint plain output shows the dotted name, not the registry token",
       plain.status === 0 && plain.stdout.includes(endpoint) && !plain.stdout.includes("com_example_orders"), plain.out);
 
-    await writeMalformedRegistration(space, server);
+    const badTokenInstance = "b".repeat(26);
+    await writeMalformedRegistrations(space, server, badTokenInstance);
     const partial = await run([...args, "--json"]), partialDoc = JSON.parse(partial.stdout);
-    ok("one malformed service key makes the inventory partial without discarding healthy rows",
+    const rows: LiveRow[] | undefined = partialDoc.result?.live?.items;
+    const unreadable = partialDoc.warnings?.filter((warning: { code: string }) => warning.code === "REGISTRATION_SPEC_UNREADABLE");
+    ok("malformed endpoint and instance tokens make the inventory partial without discarding healthy rows",
       partial.status === 4 && partialDoc.result?.liveCompleteness === "partial" && partialDoc.result.liveUnavailable === null
-      && present(partialDoc.result.live?.items)
-      && partialDoc.warnings?.some((warning: { code: string }) => warning.code === "REGISTRATION_SPEC_UNREADABLE"), partial.out);
+      && present(rows) && rows?.every(row => row.instanceId !== badTokenInstance && row.instanceId !== "bad-instance")
+      && unreadable?.length === 2
+      && unreadable.every((warning: { target: { space?: string } }) => warning.target.space === space && Object.keys(warning.target).length === 1), partial.out);
   } finally {
     const stopped = await run(["service", "stop", "orders", "--space", space, "--yes"]);
     ok("the dotted exec endpoint stops", stopped.status === 0, stopped.out);
@@ -277,6 +289,7 @@ try {
 
   try {
     if (process.platform === "linux") await checkLiveEndpointInventory(space, server);
+    else console.log("  - SKIP live endpoint inventory: the exec endpoint preset requires Linux");
   } finally {
     const stopped = await run(["down", "--yes"]);
     ok("external down stops the stack", stopped.status === 0, stopped.out.slice(-800));

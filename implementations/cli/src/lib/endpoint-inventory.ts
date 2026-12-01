@@ -40,7 +40,7 @@ export async function readEndpointInventory(values: { space?: string; server?: s
         const [kind, token, instanceId, part, extra] = key.split(".");
         if (!subject.startsWith(prefix) || kind !== "svc" || !token || !instanceId || part !== "spec" || extra !== undefined) throw new Error("invalid service registration subject");
         const endpoint = endpointNameOf(token);
-        endpointToken(endpoint);
+        if (endpointToken(endpoint) !== token) throw new Error("noncanonical service registration endpoint token");
         assertLifecycleToken(instanceId, "instance");
         target = { space, endpoint, instanceId };
         const record = await readSvcRecordLeader(jsm, space, key);
