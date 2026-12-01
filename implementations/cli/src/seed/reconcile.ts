@@ -764,8 +764,10 @@ async function installVerifiedSet(
   try {
     await installExtensionSet([...builtIns, ...operators], console.error, { verifyOfflineReleases: true });
   } catch (error) {
-    if (builtIns.length || !operators.length || !(error instanceof Error) || isCommandFailure(error)) throw error;
-    throw new Error(`${operators.map(({ pkg }) => pkg).join(", ")}: ${error.message}`, { cause: error });
+    if (builtIns.length || !operators.length || !(error instanceof Error)) throw error;
+    const detail = `${operators.map(({ pkg }) => pkg).join(", ")}: ${error.message}`;
+    if (isCommandFailure(error)) throw new CommandFailure(error.outcome, error.code, detail, { ...error, cause: error });
+    throw new Error(detail, { cause: error });
   }
 }
 
