@@ -210,6 +210,14 @@ const QUESTION = "Which one?";
           inventory.stdout.includes("example.beta") && !inventory.stdout.includes("example.gamma") && inventory.stdout.includes("not-checked"), shown(inventory));
       }
     }
+    const ambiguous = run(["endpoint", "show", "--json", "--", "probe"], root);
+    const choices = Array.from(String(envelope(ambiguous)?.error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+    check("a reference after -- still needs a space", ambiguous.status === 2 && choices.length === 2);
+    for (const space of ["beta", "gamma"]) {
+      const choice = choices.find(words => words.includes(space));
+      const read = choice && run(choice.slice(choice.indexOf("endpoint")), root);
+      check(`the printed retry keeps the reference after -- and reads it in ${space}`, read?.status === 0 && envelope(read)?.result?.reference?.endpoint === `example.${space}` && getCurrent() === undefined);
+    }
     const betaRef = join(home, "beta-ref.json");
     const alphaRef = join(home, "alpha-ref.json");
     writeFileSync(alphaRef, JSON.stringify({ schemaVersion: 1, space: "alpha", endpoint: "example.alpha" }));
