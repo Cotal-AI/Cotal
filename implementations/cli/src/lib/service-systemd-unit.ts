@@ -24,11 +24,11 @@ function path(value: string): string {
   return value;
 }
 
-/** systemd unquotes a whole item, then expands specifiers and ExecStart variables. */
-function unitValue(value: string, exec = false): string {
-  if (exec && value === ";") return "\\;";
+/** ExecStart splits and unquotes arguments before expanding specifiers and variables. */
+function execArgument(value: string): string {
+  if (value === ";") return "\\;";
   const escaped = bounded(value).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%");
-  return `"${exec ? escaped.replaceAll("$", "$$") : escaped}"`;
+  return `"${escaped.replaceAll("$", () => "$$")}"`;
 }
 
 /** A name is a locator, not ownership evidence; the receipt binds the full source bytes. */
@@ -59,6 +59,8 @@ export function renderSystemdServiceUnit(input: UnitInput) {
   const cli = input.cli.map((part) => path(part));
   if (cli[0]!.includes("$")) throw new CommandFailure("refused", "UNSUPPORTED", "the native executable path contains a systemd variable marker; the installer did not guess its first-token expansion");
   const unit = systemdServiceUnitName(input.space, definition, instanceId);
+  // Keep the last path character out of systemd's line trimming and continuation syntax.
+  const workingPath = /[\s\\]$/u.test(workingDirectory) ? `${workingDirectory}/.` : workingDirectory;
   // The unit entry is a daemon launch, so Node runs it under the daemon node flags.
   const argv = [cli[0]!, ...DAEMON_NODE_FLAGS, cli[1]!, "__service-unit", "--control-home", controlHome, "--space", input.space, "--definition", definition, "--instance", instanceId];
   const bytes = [
@@ -67,9 +69,9 @@ export function renderSystemdServiceUnit(input: UnitInput) {
     "",
     "[Service]",
     "Type=simple",
-    `WorkingDirectory=${unitValue(workingDirectory)}`,
-    `EnvironmentFile=${unitValue(environmentFile)}`,
-    `ExecStart=${argv.map((part) => unitValue(part, true)).join(" ")}`,
+    `WorkingDirectory=${workingPath.replaceAll("%", "%%")}`,
+    `EnvironmentFile=${environmentFile.replaceAll("%", "%%")}`,
+    `ExecStart=${argv.map(execArgument).join(" ")}`,
     "Restart=no",
     "",
     "[Install]",
