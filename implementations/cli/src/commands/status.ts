@@ -292,9 +292,10 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (!recovery && !heldRestartBlocked && held && !stackStarting && !folder.stackBlock && !folder.stackUnfinished && unsettledStackOperation(held.root, held.space)) hints.push(`start it with \`cotal up\` in ${held.root}`);
   const services = readOwnedServices(selected, gaps);
   const bootAttempts: StatusResult["bootAttempts"] = blocked ? { root, state: "partial", observedAt: new Date().toISOString(), unsettled: [], additive: [], unreadable: [], elsewhere: [] } : readBootAttempts(root, gaps);
-  const logged = selected.ok ? brokerStoreWrite(selected.target.root, selected.target.space) : undefined;
+  const storeTarget = selected.ok && usesRecordedBroker(selected.target) ? selected.target : undefined;
+  const logged = storeTarget ? brokerStoreWrite(storeTarget.root, storeTarget.space) : undefined;
   // A store write failure holds until the broker restarts, so it is named before a full store.
-  const full = selected.ok && target.resolved && target.storedBytes !== null && logged?.state !== "write-failed" ? storeFull(selected.target.root, selected.target.space, target.storedBytes) : undefined;
+  const full = storeTarget && target.resolved && target.storedBytes !== null && logged?.state !== "write-failed" ? storeFull(storeTarget.root, storeTarget.space, target.storedBytes) : undefined;
   const store = full ?? logged;
   const stackManager = selected.ok ? await readStackManager(selected.target, services) : undefined;
   const outsideStackManager = selected.ok && target.resolved && servedStack(folder, target) && folder.noManager && !folder.managerService && !stackManager

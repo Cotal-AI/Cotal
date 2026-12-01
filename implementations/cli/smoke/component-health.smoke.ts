@@ -538,6 +538,41 @@ function checkAbsentAlternateStreams(root: string, space: string, alternate: str
   }
 }
 
+const LOCAL_FILE_CAP = 10 * 1024 * 1024;
+
+async function checkStoreBrokerScope(root: string, space: string, recorded: string, alternate: string, auth: NonNullable<ReturnType<typeof loadSpaceAuth>>): Promise<void> {
+  const id = newIdentity();
+  const writer = new CotalEndpoint({ space, servers: alternate, creds: await mintCreds(auth, id, "operator"), channels: [], card: { id: id.id, name: "store-writer", kind: "endpoint" }, consume: false, watchChannels: false, watchPresence: false, registerPresence: false });
+  writer.on("error", () => {});
+  await writer.start();
+  try {
+    for (let i = 0; i < 14; i++) await writer.multicast("x".repeat(900_000), { channel: "general" });
+    check("the alternate broker stores more bytes than the original broker's cap without refusing writes", await writer.storedBytes() > LOCAL_FILE_CAP);
+  } finally { await writer.stop(); }
+
+  const args = ["status", "--space", space, "--server"];
+  function read(address: string): StatusResult {
+    const shown = cliIn(root, [...args, address, "--json"]);
+    assert.equal(shown.status, 0, `status did not complete (${shown.error?.name ?? shown.status})`);
+    return (JSON.parse(shown.stdout) as { result: StatusResult }).result;
+  }
+  const original = read(recorded), selected = read(alternate);
+  const localBytes = original.selected.resolved ? original.selected.storedBytes : null;
+  const otherBytes = selected.selected.resolved ? selected.selected.storedBytes : null;
+  check("the recorded broker's stored bytes remain below its cap",
+    localBytes !== null && localBytes < LOCAL_FILE_CAP && original.store?.state !== "full", { localBytes, store: original.store?.state });
+  check("status retains the alternate broker's actual bytes without judging them against local records",
+    selected.selected.resolved && selected.selected.server === alternate && otherBytes !== null && otherBytes > LOCAL_FILE_CAP && selected.store === undefined,
+    { otherBytes, store: selected.store?.state });
+  const shown = cliIn(root, [...args, alternate, "--plain"]);
+  const text = shown.stdout.replace(/\s+/g, " ");
+  check("alternate storage does not lead to local capacity repair advice",
+    shown.status === 0 && !text.includes("Store: full") && !text.includes("with a larger cap"), { exit: shown.status });
+  const health = cliIn(root, [...args, alternate, "--components"]).stdout.split("Component Health")[1] ?? "";
+  check("component health does not grade the alternate broker with the original cap",
+    /broker\s+serving[^\n]*reachable/.test(health) && !health.includes("store full"));
+}
+
 async function checkDeliveryBrokerScope(root: string, space: string, recorded: string): Promise<void> {
   const auth = loadSpaceAuth(authDir(root), space);
   assert.ok(auth, "the fixture stack created its own trust material");
@@ -553,6 +588,7 @@ async function checkDeliveryBrokerScope(root: string, space: string, recorded: s
     checkAbsentAlternateStreams(root, space, alternate);
     const creds = await mintCreds(auth, newIdentity(), "provisioner");
     await setupSpaceStreams({ space, servers: alternate, creds });
+    await checkStoreBrokerScope(root, space, recorded, alternate, auth);
     const json = (address: string) => {
       const result = cliIn(root, ["status", "--space", space, "--server", address, "--json"]);
       return { exit: result.status, report: (JSON.parse(result.stdout) as { result: StatusResult }).result };
@@ -1199,7 +1235,7 @@ try {
   const prepare = cliIn(controllerRoot, ["space", "create", controllerSpace]);
   check("prepare the controller health stack", prepare.status === 0, `${prepare.stdout}${prepare.stderr}`);
   const controllerServer = `nats://127.0.0.1:${await freePort()}`;
-  const controllerUp = cliIn(controllerRoot, ["up", "--no-manager", "--server", controllerServer], 120_000);
+  const controllerUp = cliIn(controllerRoot, ["up", "--no-manager", "--server", controllerServer, "--max-file-store", String(LOCAL_FILE_CAP)], 120_000);
   controllerStack = controllerUp.status === 0;
   check("start the controller without a manager", controllerStack, `${controllerUp.stdout}${controllerUp.stderr}`);
   await checkDeliveryBrokerScope(controllerRoot, controllerSpace, controllerServer);
