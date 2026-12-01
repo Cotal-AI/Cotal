@@ -825,9 +825,11 @@ stop another member's session. Whether it may make every principal reconnect onc
 - An existing space has it turned on by its space owner, as an explicit act with a preview, or as
   decision 7 settles for a member's first hide. The preview counts the principals that will be reissued,
   the sessions whose client has not declared scoped discovery and would be stopped, and, counted apart,
-  the admitted sessions whose support is unknown because they are offline. These are administrative
-  counts for the space owner, who reads every policy record in the audit trail anyway, and they are the
-  one stated exception to "Projection".
+  the admitted sessions whose support is unknown because they are offline. It also names what changes
+  for everyone at the switch besides hiding: an agent's event posts move to their own rail, a channel
+  pattern stops covering other owners' agents' event channels, and history under a pattern is read
+  through the trusted history reader. These are administrative counts for the space owner, who reads
+  every policy record in the audit trail anyway, and they are the one stated exception to "Projection".
 - A `discover` forbid, and a baseline that withholds `discover`, are storable only when the setting is
   on. Before that the write is refused with the reason. So in a space where it is off, a member can
   block messages and cannot hide anything. The owner decided that a member may hide their own agents, so
@@ -937,9 +939,10 @@ caller's `call` and `describe` rows, under §15.4 and §15.5.
   and one target pinned is a new form, which the SPEC text adds. It does not make an owner-only command
   one that a `grant` row can carry. A new target is reached only after the person's credential is issued
   again. Such a row changes when its target's lifecycle or the allowed set changes. A supervised restart
-  keeps the lifecycle (§13.21) and changes nothing. A launch is never refused for this list. Where a new
-  agent's rows do not fit, it is left out, and the person is recorded with reduced access as rule 2
-  says. A change to any of these rows reissues its caller, under the size rule.
+  keeps the lifecycle (§13.21) and changes nothing. A
+  launch is never refused for this list. Where a new agent's rows do not fit, it is left out, and the
+  person is recorded with reduced access as rule 2 says. Nothing is revoked in that case, so nobody
+  is evicted. A change to any of these rows reissues its caller, under the size rule.
 
 **Hidden and absent at the broker.** The broker answers too. A publish with no row is refused, and a
 publish that a row allows and nobody serves gets "no responders" (§13.21). So on a compiled rail a
@@ -1137,8 +1140,10 @@ channel exists for a viewer only through records that viewer may read, and its c
 its history are computed over those records alone. Main's direct history reads filter by name and not by
 permanent ID (`packages/core/src/endpoint-messaging.ts:326-330`). The switch already took those rows for
 event channels and payloads off every credential and fenced the consumers they created, on both rails,
-so a retirement or a reused alias changes none. In a space without scoped discovery nothing is hidden,
-and a `read` forbid on an event channel there is refused unless the reader serves the viewers it covers.
+so a retirement or a reused alias changes none. In a space without scoped discovery nothing is
+hidden, and credentials keep their pattern history rows. A `read` forbid on an event channel there is
+refused until the trusted history reader serves that space and the viewers the forbid covers have had
+those rows taken off.
 Main does not reserve the event prefix, so an ordinary channel can carry a name of event shape
 (`:93-103`), and a person can have posted there before any agent held that owner and actor. The two
 are told apart per record and not per name. On the chat rail a retained record under such a name is an
