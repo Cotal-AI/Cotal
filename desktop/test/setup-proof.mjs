@@ -485,6 +485,45 @@ async function pollRelaunchedApp(previousPid, previousBirth, timeoutMs = 30_000)
   return { allDesktopProcesses: lastRows, appInstances: lastRows.filter(row => !row.commandLine?.includes('--daemon')) };
 }
 
+// The occupied cells' cleanup uninstall has been refused because the service started by the retried setup
+// was gone (#11323). From the post-retry status on, the proof records that service's parent chain, every
+// process from the installation and when each exits, and Task Scheduler's events for the service task.
+let serviceWatch;
+const serviceWatchFile = join(output, 'service-watch.jsonl');
+const serviceWatchStop = join(output, 'service-watch.stop');
+async function watchService(servicePid) {
+  const task = existsSync(join(root, 'daemon', 'service-unit.json')) ? JSON.parse(readText(join(root, 'daemon', 'service-unit.json'))).unit ?? null : null;
+  const tree = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+    `$ErrorActionPreference='Stop'; $rows=@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine,CreationDate); ` +
+    `$byPid=@{}; foreach($r in $rows){$byPid[[int]$r.ProcessId]=$r}; $row=$byPid[${Number(servicePid)}]; $chain=@(); ` +
+    `while($row -and $chain.Count -lt 4){ $chain+=@{pid=[int]$row.ProcessId;parentPid=[int]$row.ParentProcessId;name=$row.Name;executablePath=$row.ExecutablePath;commandLine=$row.CommandLine;created=$(if($row.CreationDate){$row.CreationDate.ToUniversalTime().ToString('o')}else{$null})}; $row=$byPid[[int]$row.ParentProcessId] }; ` +
+    `$installed=@($rows | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${root.replaceAll("'", "''")}\\', [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { @{pid=[int]$_.ProcessId;parentPid=[int]$_.ParentProcessId;name=$_.Name;commandLine=$_.CommandLine;created=$(if($_.CreationDate){$_.CreationDate.ToUniversalTime().ToString('o')}else{$null})} }); ` +
+    `@{observedAt=[DateTime]::UtcNow.ToString('o');chain=$chain;installed=$installed} | ConvertTo-Json -Depth 5 -Compress`], 30_000);
+  let observed = null;
+  try { observed = JSON.parse(tree.stdout); } catch {}
+  const pids = [...new Set([...(observed?.chain ?? []).map(row => row.pid), ...(observed?.installed ?? []).map(row => row.pid)])].filter(Number.isInteger);
+  report.serviceWatch = { task, servicePid, observed, watched: pids, treeError: observed ? undefined : tree.stderr || tree.stdout };
+  save();
+  if (!pids.length) return;
+  serviceWatch = spawn(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', join(repo, 'desktop/test/setup-service-watch.ps1'), '-Pids', pids.join(','), '-Out', serviceWatchFile, '-Stop', serviceWatchStop], { env, windowsHide: true, stdio: 'ignore' });
+}
+async function finishServiceWatch() {
+  if (!report.serviceWatch) return;
+  if (running(serviceWatch)) {
+    const ended = new Promise(resolve => serviceWatch.once('exit', resolve));
+    writeFileSync(serviceWatchStop, '');
+    await Promise.race([ended, delay(5_000)]);
+    if (running(serviceWatch)) { serviceWatch.kill(); await ended; }
+  }
+  report.serviceWatch.events = existsSync(serviceWatchFile) ? readText(serviceWatchFile).split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return { unreadable: line }; } }) : [];
+  const task = report.serviceWatch.task;
+  if (task) {
+    const events = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; $start=[DateTime]::Parse('${proofStartedAt}').ToUniversalTime(); $events=@(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-TaskScheduler/Operational';StartTime=$start} -ErrorAction SilentlyContinue | Where-Object { $_.Message -like '*${task.replaceAll("'", "''")}*' } | Sort-Object TimeCreated); ConvertTo-Json -InputObject @($events|ForEach-Object{@{time=$_.TimeCreated.ToUniversalTime().ToString('o');id=$_.Id;message=$_.Message}}) -Compress`], 30_000);
+    try { report.serviceWatch.taskEvents = JSON.parse(events.stdout); } catch { report.serviceWatch.taskEventsError = events.stderr || events.stdout; }
+  }
+  save();
+}
+
 let fixture, seat, locker, app, bridge, elevatedExternalPid, systemExternalTask, stopExternalSpawner;
 let pathProbeProcess;
 let serviceInstalled = false;
@@ -688,6 +727,9 @@ try {
       }
     }
     if (cell === 'occupied' || cell === 'occupied-ui') {
+      // Task Scheduler's own log is off by default on the runner; turn it on so the service task's starts and
+      // stops are recorded. The runner account is an administrator.
+      report.taskSchedulerLog = await run(join(process.env.SystemRoot, 'System32', 'wevtutil.exe'), ['sl', 'Microsoft-Windows-TaskScheduler/Operational', '/e:true'], 30_000);
       Object.assign(process.env, env);
       const { createFixtureSpace } = await import('../../bin/smoke/_fixture-space.mjs');
       const { installFixtureSeat } = await import('../../bin/smoke/_fixture-seat.mjs');
@@ -941,6 +983,7 @@ try {
         }
         check('Setup completes after the real seat stops and the user retries', report.retry.code === 0);
         report.after = await ready(expectedVersion);
+        await watchService(report.after.pid);
         check('Retry confirms the new running service', report.after.version === expectedVersion);
       }
       if (cell === 'locker' || cell === 'locker-filtered' || cell === 'locker-short') {
@@ -1065,6 +1108,10 @@ finally {
     await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "Name = 'cotal-desktop.exe'" | Where-Object { $_.CommandLine -notlike '*--daemon*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`], 15_000);
   }
   if (running(locker)) { const ended = new Promise(resolve => locker.once('exit', resolve)); locker.kill(); await ended; }
+  if (report.serviceWatch) {
+    const alive = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$p=Get-Process -Id ${Number(report.serviceWatch.servicePid)} -ErrorAction SilentlyContinue; @{observedAt=[DateTime]::UtcNow.ToString('o');alive=[bool]($null -ne $p)} | ConvertTo-Json -Compress`], 15_000);
+    try { report.serviceWatch.beforeUninstall = JSON.parse(alive.stdout); } catch {}
+  }
   if (serviceInstalled) {
     const runtimePkgPath = report.foreignCli
       ? join(process.env.RUNNER_TEMP, 'cli-service', 'node_modules', 'cotal-ai', 'package.json')
@@ -1143,6 +1190,7 @@ finally {
       report.cleanupOutcome = 'ok';
     }
   }
+  await finishServiceWatch();
   const events = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; $start=[DateTime]::Parse('${proofStartedAt}').ToUniversalTime(); $events=@(Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=$start} -ErrorAction SilentlyContinue); ConvertTo-Json -InputObject @($events|ForEach-Object{@{time=$_.TimeCreated.ToUniversalTime().ToString('o');id=$_.Id;message=$_.Message}}) -Compress`], 30_000);
   writeFileSync(join(output, 'application-events-1000.json'), JSON.stringify(events, null, 2));
   await fixture?.close();
