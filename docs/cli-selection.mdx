@@ -301,7 +301,8 @@ When a broker registered by hand does not answer, commands such as `send` and th
 name `cotal space forget <name>` as the way to unregister it. The refusal keeps the registration
 and does not start a local replacement. The broker may still be running on its host. Check the registered address and your connection to that host before restarting it.
 When `status` reports a manually registered open or static-auth broker as unreachable, its Next
-section gives the same recovery steps instead of offering the live roster.
+section gives the same recovery steps instead of offering the live roster. For a legacy name
+beginning with a hyphen, the suggested forget command puts `--` before the name.
 For a discovered space, the next step names removal from the provider's catalog followed by
 `cotal sync`, because `space forget` cannot remove a catalog-owned registration.
 
