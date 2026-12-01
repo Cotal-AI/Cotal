@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { constants, type BigIntStats } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
+import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const PREFIX_BYTES = 64 * 1024;
+const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 const MAX_PLAIN_PROJECT_KEY = 200;
 
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
@@ -61,6 +62,17 @@ export async function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): Pro
  * to identify this session and cwd. Hash the stat identity so a replacement or same-mtime edit
  * invalidates a listing without exposing native paths. */
 export async function claudeRecordRevision(store: ClaudeLocalStore, cwd: string, sessionId: string): Promise<string | undefined> {
+  return (await withClaudeRecord(store, cwd, sessionId, async (file) => {
+    const buffer = Buffer.allocUnsafe(PREFIX_BYTES);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    const prefix = buffer.toString("utf8", 0, bytesRead);
+    return exactClaudeRows(prefix.slice(0, prefix.lastIndexOf("\n") + 1), cwd, sessionId, false) ? true : undefined;
+  }))?.revision;
+}
+
+/** Use only the exact regular file and reject an append or replacement during the read. */
+async function withClaudeRecord<T>(store: ClaudeLocalStore, cwd: string, sessionId: string,
+  read: (file: FileHandle, size: bigint) => Promise<T | undefined>): Promise<{ revision: string; value: T } | undefined> {
   if (!isClaudeSessionId(sessionId)) return undefined;
   const path = join(store.project, `${sessionId}.jsonl`);
   try {
@@ -71,24 +83,11 @@ export async function claudeRecordRevision(store: ClaudeLocalStore, cwd: string,
     try {
       const before = fileIdentity(entry);
       if (fileIdentity(await file.stat({ bigint: true })) !== before) return undefined;
-      const buffer = Buffer.allocUnsafe(PREFIX_BYTES);
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
-      const prefix = buffer.toString("utf8", 0, bytesRead);
-      const lines = prefix.slice(0, prefix.lastIndexOf("\n") + 1).split("\n");
-      let exact = false;
-      for (const line of lines) {
-        if (!line) continue;
-        const row: unknown = JSON.parse(line);
-        if (row === null || typeof row !== "object") continue;
-        const { type, cwd: recorded, sessionId: id, isSidechain } = row as Record<string, unknown>;
-        if ((type !== "user" && type !== "assistant") || isSidechain === true || id !== sessionId || typeof recorded !== "string") continue;
-        if (recorded !== cwd) return undefined;
-        exact = true;
-      }
-      if (!exact) return undefined;
+      const value = await read(file, entry.size);
+      if (value === undefined) return undefined;
       const after = fileIdentity(await file.stat({ bigint: true }));
       if (after !== before || after !== fileIdentity(await lstat(path, { bigint: true }))) return undefined;
-      return digest([store.identity, cwd, sessionId, after]);
+      return { revision: digest([store.identity, cwd, sessionId, after]), value };
     } finally {
       await file.close();
     }
@@ -96,4 +95,38 @@ export async function claudeRecordRevision(store: ClaudeLocalStore, cwd: string,
     if (missing(error) || error instanceof SyntaxError || (error as NodeJS.ErrnoException)?.code === "ELOOP") return undefined;
     throw error;
   }
+}
+
+/** The full history snapshot also rejects every message carrying a mismatched session or folder. */
+function exactClaudeRows(text: string, cwd: string, sessionId: string, full: boolean): boolean {
+  let exact = false;
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    const row: unknown = JSON.parse(line);
+    if (row === null || typeof row !== "object") continue;
+    const { type, cwd: recorded, sessionId: id, isSidechain } = row as Record<string, unknown>;
+    if (type !== "user" && type !== "assistant") continue;
+    if (full && (id !== sessionId || (typeof recorded === "string" && recorded !== cwd))) return false;
+    if (isSidechain === true || id !== sessionId || typeof recorded !== "string") continue;
+    if (recorded !== cwd) return false;
+    exact = true;
+  }
+  return exact;
+}
+
+/** Capture one complete bounded transcript for an isolated SDK read. Scope validation uses the
+ * same bytes the child will see. Never reopen the original by ID in the SDK. */
+export async function claudeRecordSnapshot(store: ClaudeLocalStore, cwd: string, sessionId: string): Promise<{ revision: string; bytes: Buffer } | undefined> {
+  const record = await withClaudeRecord(store, cwd, sessionId, async (file, size) => {
+    if (size <= 0n || size > BigInt(MAX_SNAPSHOT_BYTES)) return undefined;
+    const bytes = Buffer.allocUnsafe(Number(size));
+    for (let offset = 0; offset < bytes.length;) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) return undefined;
+      offset += bytesRead;
+    }
+    if (bytes[bytes.length - 1] !== 10 || !exactClaudeRows(bytes.toString("utf8"), cwd, sessionId, true)) return undefined;
+    return bytes;
+  });
+  return record && { revision: record.revision, bytes: record.value };
 }

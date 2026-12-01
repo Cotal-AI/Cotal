@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
+import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "../src/saved-session-record.js";
 import { claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
 
@@ -102,4 +106,42 @@ const long = projectHistory(message("🙂".repeat(AGENT_NATIVE_HISTORY_TEXT_MAX 
 assert.ok(long?.cut);
 assert.equal([...long.text].length, AGENT_NATIVE_HISTORY_TEXT_MAX);
 checkRows("history", [long]);
-console.log("structured-native.smoke: 5 groups passed (catalog, paging and privacy, settings, refusal, history projection)");
+if (process.platform === "linux") {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "claude-history-custody-")));
+  try {
+    const cwd = join(root, "exact"), otherCwd = join(root, "other"), profile = join(root, "profile");
+    await mkdir(profile);
+    const store = await claudeLocalStore(cwd, { CLAUDE_CONFIG_DIR: profile });
+    assert.ok(store);
+    await mkdir(store.project, { recursive: true });
+    const path = join(store.project, `${sessionId}.jsonl`);
+    const nativeMessage = (folder: string, id = sessionId) => JSON.stringify({ type: "user", cwd: folder, sessionId: id });
+    const clean = `${nativeMessage(cwd)}\n`;
+    await writeFile(path, clean);
+    const snapshot = await claudeRecordSnapshot(store, cwd, sessionId);
+    assert.equal(snapshot?.bytes.toString(), clean);
+    assert.equal(snapshot?.revision, await claudeRecordRevision(store, cwd, sessionId));
+
+    const padding = JSON.stringify({ type: "metadata", text: "x".repeat(64 * 1024) });
+    for (const foreign of [nativeMessage(otherCwd), nativeMessage(cwd, messageId)]) {
+      await writeFile(path, `${clean}${padding}\n${foreign}\n`);
+      assert.ok(await claudeRecordRevision(store, cwd, sessionId));
+      assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    }
+    await writeFile(path, clean.trimEnd());
+    assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    await writeFile(path, `${clean}${"x".repeat(1024 * 1024)}\n`);
+    assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+
+    await writeFile(path, clean);
+    const alias = join(root, "alias");
+    await link(path, alias);
+    assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    await rm(path);
+    await symlink(alias, path);
+    assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+}
+console.log(`structured-native.smoke: 5 groups passed (catalog, paging and privacy, settings, refusal, history projection); Linux snapshot custody ${process.platform === "linux" ? "passed" : "skipped"}`);
