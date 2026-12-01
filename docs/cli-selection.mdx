@@ -1091,7 +1091,7 @@ speak for: one running on another machine, a shared broker, a hosted space. Like
 refuses a space name `space create` refuses, exit 1, with nothing written, even with `--force`. A
 mesh an earlier release registered under such a name still lists, shows and removes as before. `--root` is the folder
 whose `.cotal/auth` holds that mesh's credentials and whose `.cotal/agents` holds its personas.
-The default is the project you run it in. The registry stores that path, never a secret. `--mode`
+Omit `--root` to use the current project. An explicit empty or whitespace-only value refuses before registration, even with `--force`. The registry stores that path, never a secret. `--mode`
 defaults to `auth` when the root holds the space's account record and to `open` otherwise. The
 broker is probed before anything is recorded. An open broker must serve the named space. A wrong
 address or credentials that mesh will not accept fail here instead of at the first `spawn`.
