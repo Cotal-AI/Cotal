@@ -88,7 +88,8 @@ export class PrepareDirJobs {
     const target = targetOf(source, checkArgs(source, args));
     if (target === undefined) return refused("path-not-allowed", `folder source "${sourceName}" named a target that is not one folder name`);
     const path = join(parent, target);
-    if (await this.deps.store.isLeft(path)) return refused("path-not-allowed", `a failed job left ${JSON.stringify(path)} behind; remove it by hand`);
+    if (await this.deps.store.isLeft(path) && await exists(path))
+      return refused("path-not-allowed", `a failed job left ${JSON.stringify(path)} behind; remove it by hand`);
     const createdAt = Date.now();
     const record: RunningRecord = { v: 1, state: "running", jobId: `job_${randomBytes(12).toString("hex")}`, instanceId: this.deps.instanceId,
       callerKey, requestKey, source: sourceName, argsDigest, parent, target, preExisting: false, createdAt, deadlineAt: createdAt + this.#limitMs };
@@ -155,20 +156,13 @@ export class PrepareDirJobs {
   }
 
   /** Removes a folder the job created, through its source, and proves it gone. A folder that existed
-   *  before the job is never touched. */
+   *  before the job is never touched. Whether the folder is still there decides the outcome, not
+   *  whether `abandon` threw. */
   async #cleanup(record: PrepareDirJobRecord, source: FolderSource | undefined): Promise<PrepareDirCleanup> {
     if (record.preExisting) return { outcome: "not-needed" };
     const path = join(record.parent, record.target);
-    let removed = false;
-    try {
-      if (source) {
-        await source.abandon({ path, signal: AbortSignal.timeout(this.#limitMs) });
-        removed = !await exists(path);
-      }
-    } catch {
-      removed = false;
-    }
-    if (removed) return { outcome: "removed" };
+    if (source) await source.abandon({ path, signal: AbortSignal.timeout(this.#limitMs) }).catch(() => undefined);
+    if (!await exists(path).catch(() => true)) return { outcome: "removed" };
     await this.deps.store.markLeft(path);
     return { outcome: "left", path };
   }

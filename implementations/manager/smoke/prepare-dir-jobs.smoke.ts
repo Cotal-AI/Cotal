@@ -15,7 +15,7 @@ import { PrepareDirStore } from "../src/prepare-dir-store.js";
 import { SeatLaunch } from "../src/seat-launch.js";
 import { bootBrokerAccounts } from "./_boot-broker.js";
 
-const EXPECTED_CELLS = 44;
+const EXPECTED_CELLS = 46;
 let passed = 0, failed = 0;
 const cell = (name: string, ok: boolean, seen?: unknown) => {
   if (ok) { passed++; console.log("PASS " + name); return; }
@@ -46,7 +46,8 @@ const gates = new Map<string, () => void>();
 let sawAbort = false;
 
 /** Modes: make, slow (waits for its gate), hang (honours only its signal), outside, symlink, secret,
- *  refuse, dirty (writes into the folder, then refuses). Abandon fails for a target named `stuck-*`. */
+ *  refuse, dirty (writes into the folder, then refuses), half (makes the folder, then refuses).
+ *  Abandon fails for a target named `stuck-*`. */
 const fake: FolderSource = {
   kind: "folder-source", name: "fake",
   args: [{ name: "name", required: true, label: "Folder" }, { name: "mode", required: false, label: "Mode" }, { name: "url", required: false, label: "URL" }],
@@ -58,6 +59,7 @@ const fake: FolderSource = {
     const mode = args.mode ?? "make";
     if (mode === "dirty") { await writeFile(join(path, "half.txt"), "x"); throw new FolderSourceRefusal("folder-not-empty", "the folder is not empty"); }
     if (mode === "refuse") throw new FolderSourceRefusal("ref-not-found", "the branch was not found");
+    if (mode === "half") { await mkdir(path); throw new FolderSourceRefusal("ref-not-found", "the branch was not found"); }
     await mkdir(path);
     if (mode === "slow") await new Promise<void>((resolve) => gates.set(path, resolve));
     if (mode === "hang") await new Promise((_, reject) => signal.addEventListener("abort", () => { sawAbort = true; reject(new Error("aborted")); }));
@@ -196,13 +198,20 @@ try {
     secretLines.length === 1 && secretLines[0]!.includes("source-failed") && !managerLog.join("\n").includes("SECRET-TOKEN"), managerLog);
 
   const stuck = join(parent, "stuck-1");
-  const left = await ask("r-stuck", { name: "stuck-1", mode: "refuse" });
+  const left = await ask("r-stuck", { name: "stuck-1", mode: "half" });
   cell("an abandon that fails leaves the folder recorded as left",
     left.state === "failed" && left.cleanup.outcome === "left" && left.cleanup.path === stuck && await storeA.isLeft(stuck), left);
   const callsBefore = prepareCalls.get(stuck);
   const blocked = await ask("r-stuck-again", { name: "stuck-1" });
   cell("a later request for a left folder is refused before the source runs",
     blocked.state === "refused" && blocked.reason === "path-not-allowed" && prepareCalls.get(stuck) === callsBefore, blocked);
+  const never = await ask("r-stuck-never", { name: "stuck-2", mode: "refuse" });
+  cell("an abandon that fails on a folder the source never made records it removed, not left",
+    never.state === "failed" && never.cleanup.outcome === "removed" && !await storeA.isLeft(join(parent, "stuck-2")), never);
+  await rm(stuck, { recursive: true, force: true });
+  const cleared = await ask("r-stuck-cleared", { name: "stuck-1" });
+  cell("once a person removes the left folder, a request for it runs again",
+    cleared.state === "done" && cleared.path === stuck && prepareCalls.get(stuck) === (callsBefore ?? 0) + 1, cleared);
 
   // The deadline, on a Manager whose limit the test shortens.
   const instanceT = mintLifecycleUid();
