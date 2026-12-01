@@ -166,6 +166,17 @@ export class SeatStart {
     return undefined;
   }
 
+  private prepareResume(connector: Connector, agent: string, launch: LaunchOpts & { cwd: string }, exact: boolean, resumeFromHandle: boolean): string | undefined {
+    const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
+      space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
+    }) : undefined;
+    if (resumeFromHandle && connector.supportsLaunchValidation) {
+      connector.buildLaunch({ ...launch, resumeFromHandle: true, reopenSession,
+        prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
+    }
+    return reopenSession;
+  }
+
   async startActive(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
     // Before the first await, so the grant, the launch, the retained form and the restart slot all read
     // the lists and the restart policy as admitted.
@@ -537,27 +548,12 @@ export class SeatStart {
     const onceRefused = opts.once && this.onceRefusal(connector, runtime, { ...opts, launchOptions, prompt }, spawner, hooks);
     if (onceRefused) return { ok: false, error: onceRefused };
     let reopenSession: string | undefined;
-    if (exact) {
-      try {
-        reopenSession = readContinuityAssignment(this.config.workspaceRoot, { space: this.config.space, name: identityName, connector: agent, cwd: resolvedCwd ?? this.config.workspaceRoot });
-      } catch (e) {
-        return { ok: false, error: rejectionText(e) };
-      }
-    }
-    if (resumeFromHandle && connector.supportsLaunchValidation) {
-      try {
-        connector.buildLaunch({
-          ...hostFields, space: this.config.space, name: identityName, role, configPath, model, variant,
-          modes: opts.modes, launchOptions, resume: opts.resume, resumeFromHandle: true, reopenSession,
-          cwd: resolvedCwd ?? this.config.workspaceRoot, events, eventPayloads,
-          prompt: reopenSession === undefined && opts.once === undefined ? prompt : undefined,
-          ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
-          validateOnly: true,
-        });
-      } catch (error) {
-        return { ok: false, error: rejectionText(error) };
-      }
-    }
+    try {
+      reopenSession = this.prepareResume(connector, agent, { ...hostFields, name: identityName, role, configPath, model, variant,
+        modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
+        eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
+      }, exact, resumeFromHandle);
+    } catch (error) { return { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
     const unportable = runtime.spawnDelegated ? Object.keys(launchOptions ?? {}).filter((k) => typeof launchOptions![k] !== "string") : [];
     if (unportable.length)
