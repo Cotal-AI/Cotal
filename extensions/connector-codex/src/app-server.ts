@@ -410,6 +410,16 @@ export class AppServerDriver extends EventEmitter {
   /** Native reads sent and not yet answered or given up. */
   private nativeInFlight = 0;
 
+  /** Name the seat's own running thread with `thread/name/set`, the one native write the native
+   *  controls carry out. Any other thread is refused before anything is sent. An error answer throws
+   *  {@link AppServerRpcError} and Codex changed nothing (measured on codex-cli 0.172.0: an empty name
+   *  and an unknown thread are refused with -32600). Like a native read it has the native deadline
+   *  and does not count toward the consecutive timeouts; a rename that timed out may have landed. */
+  async nameThread(threadId: string, name: string): Promise<void> {
+    if (!this.threadId || threadId !== this.threadId) throw new Error("only the seat's own thread is named");
+    await this.request("thread/name/set", { threadId, name }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false });
+  }
+
   constructor(opts: DriverOpts) {
     super();
     this.opts = opts;

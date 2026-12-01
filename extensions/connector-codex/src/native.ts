@@ -20,17 +20,23 @@
  * `thread/revert` rewinds a thread's history and restores no files), the app-server has no typed
  * permission rule listing, and the seat's own settings are its `options` (revision 10).
  *
- * The seat carries out no native action: every row offers none. Resource ids are HMACs of the
+ * The one native action is `session-rename` of the seat's own thread, offered only on its `current`
+ * row: `thread/name/set`, then `thread/read` to see the name Codex keeps. It is refused while a turn
+ * runs, for a title that starts with `/` or names a URL, and for any other session. Every other row
+ * offers no action. Resource ids are HMACs of the
  * native id under a key this process draws, so a session keeps its id across reads and nothing
  * outside this process can turn one back into a Codex thread id.
  */
 import { createHmac, randomBytes } from "node:crypto";
-import type { NativeDispatcher, NativeReadPage, NativeReadQuery } from "@cotal-ai/connector-core";
+import { NativeRefused, type NativeActRequest, type NativeDispatcher, type NativeReadPage, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { NativeKind, NativeSessionRow } from "@cotal-ai/core";
+import { AppServerRpcError } from "./app-server.js";
 import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, sessionRow, taskRows, type CodexHistoryItem } from "./native-rows.js";
 
 /** The kinds the Codex seat reads. */
 export const CODEX_NATIVE_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"]);
+/** The one action the Codex seat carries out. */
+export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename"> = new Set(["session-rename"]);
 
 /** What the native reads need from the seat's app-server client. */
 export interface NativeHost {
@@ -40,6 +46,10 @@ export interface NativeHost {
   readonly cwd: string;
   /** One read request to the seat's own app-server. An error answer throws. */
   nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown>;
+  /** Name the seat's own thread. An error answer throws `AppServerRpcError`, and Codex changed nothing. */
+  nameThread(threadId: string, name: string): Promise<void>;
+  /** A turn runs on the thread, the host's or one typed into the attached TUI. */
+  readonly busy: boolean;
   /** Every notification Codex sends, by method, with its params. */
   on(event: "native", listener: (method: string, params?: Record<string, unknown>) => void): unknown;
 }
@@ -125,6 +135,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       const id = idOf("sessions", nativeId);
       threads.set(id, nativeId);
       const row = sessionRow({ thread: t, archived, current: own }, id, (parent) => (threads.has(idOf("sessions", parent)) ? idOf("sessions", parent) : undefined));
+      if (row && own) row.actions = [{ action: "session-rename", availability: "enabled" }];
       if (row) items.push(row);
     };
     if (q.position === undefined) {
@@ -146,15 +157,71 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     return { snapshot: snapshot("sessions"), items, ...(ended ? {} : { next: `${phase}${cursor ?? ""}` }) };
   }
 
+  /** `session-rename` of the seat's own thread. The row was offered by the latest view; the thread
+   *  it names is checked again here, against the thread the seat runs now. A rename whose answer was
+   *  lost, or that Codex answered but does not read back, is `unknown`; it settles `applied` once
+   *  Codex reports or reads back the new name on that thread, and stays unknown otherwise. */
+  async function rename(req: NativeActRequest, settle: (o: NativeSettlement) => void): Promise<{ status: "applied" }> {
+    const nativeId = threads.get(req.resourceId);
+    const current = host().thread;
+    if (!nativeId || !current || nativeId !== current) throw new NativeRefused("only the seat's own session is renamed", "failed-precondition");
+    const title = typeof req.args.title === "string" ? req.args.title.trim() : "";
+    if (!title || title.startsWith("/") || /[a-z][a-z0-9+.-]*:\/\//i.test(title)) throw new NativeRefused("a session title is plain words, not a command or a URL", "bad-request");
+    if (host().busy) throw new NativeRefused("a turn is running on the session", "failed-precondition");
+    // A name the thread already has would read back as applied whether or not this rename landed.
+    if (await readsName(current, title)) throw new NativeRefused("the session already has this title", "failed-precondition");
+    try {
+      await host().nameThread(current, title);
+    } catch (e) {
+      // An error answer is Codex refusing the name, so nothing changed. Anything else may have landed.
+      if (e instanceof AppServerRpcError) throw new NativeRefused("Codex refused the name", "failed-precondition");
+      watchRename(current, title, settle);
+      throw e;
+    }
+    if (await readsName(current, title)) return { status: "applied" };
+    watchRename(current, title, settle);
+    throw new Error("Codex answered the rename but reads another name");
+  }
+
+  /** Does Codex read `title` as the name of `threadId`? A failed read is no evidence either way. */
+  async function readsName(threadId: string, title: string): Promise<boolean> {
+    const read = (await host().nativeRequest("thread/read", { threadId }).catch(() => undefined)) as { thread?: { name?: unknown } } | undefined;
+    return read?.thread?.name === title;
+  }
+
+  /** Settle an unknown rename `applied` when Codex reports the new name on that thread, or when a
+   *  later read shows it. Nothing here ever settles it refused: a name that never shows proves nothing. */
+  function watchRename(threadId: string, title: string, settle: (o: NativeSettlement) => void): void {
+    let done = false;
+    const applied = (): void => {
+      if (done) return;
+      done = true;
+      renames.delete(watch);
+      settle({ status: "applied" });
+    };
+    const watch = { threadId, title, applied };
+    renames.add(watch);
+    void readsName(threadId, title).then((yes) => { if (yes) applied(); });
+  }
+  /** Unknown renames waiting for Codex to report their name. */
+  const renames = new Set<{ threadId: string; title: string; applied: () => void }>();
+
   return {
     kinds: CODEX_NATIVE_KINDS,
+    actions: CODEX_NATIVE_ACTIONS,
     async read(q) {
       const reader = readers[q.kind];
       if (!reader) throw new Error(`Codex serves no ${q.kind}`);
       return reader(q);
     },
+    async act(req, settle) {
+      if (req.action !== "session-rename") throw new NativeRefused(`Codex carries out no ${req.action}`, "unimplemented");
+      return rename(req, settle);
+    },
     watchNative(changed) {
       host().on("native", (method, params) => {
+        if (method === "thread/name/updated")
+          for (const w of [...renames]) if (params?.threadId === w.threadId && params.threadName === w.title) w.applied();
         if (!CODEX_NATIVE_CHANGES.has(method)) return;
         // A deleted thread is gone from Codex's store, and its row id is forgotten with it.
         if (method === "thread/deleted" && typeof params?.threadId === "string") threads.delete(idOf("sessions", params.threadId));

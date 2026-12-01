@@ -1,10 +1,11 @@
 /**
  * Cells 16 to 24 for Codex (revision 11 native controls), against the real `codex app-server` the
- * seat runs. The Codex seat reads eight kinds and carries out no action, so each cell observes a
- * read against what the seat's own Codex holds, and the refusals for what it does not serve.
+ * seat runs. The Codex seat reads eight kinds and renames its own session; each cell observes a read
+ * against what the seat's own Codex holds, the refusals for what it does not serve, and the rename
+ * against Codex's own session index on disk.
  */
 import type { NativeActionOutput } from "@cotal-ai/core";
-import { call, cell, idle, nativeRead, nativeUnavailable, notServed, steerKey, token, turnFor, until, type Cell, type CellResult, type SeatProbe } from "./cells.js";
+import { call, cell, idle, nativeRead, nativeUnavailable, notServed, steerKey, token, turnFor, until, type Cell, type CellResult, type PiRead, type SeatProbe } from "./cells.js";
 
 const KINDS = "mcp,extensions,sessions,history,tasks,accounts,limits,hooks";
 
@@ -18,9 +19,10 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
     try {
       const again = await nativeRead({ ...p, mesh: other }, "catalog");
       const served = p.mesh.served(p.seat);
-      const ok = kinds === KINDS && catalog.data.items.every((row) => !row.writable) && served?.nativeControls === true && served.nativeActions === false &&
+      const writable = catalog.data.items.filter((row) => row.writable).map((row) => row.kind).join(",");
+      const ok = kinds === KINDS && writable === "sessions" && served?.nativeControls === true && served.nativeActions === true &&
         again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data);
-      return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; none writable ${catalog.data.items.every((r) => !r.writable)}; presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection identical ${again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data)}`);
+      return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; writable ${writable || "none"}; presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection identical ${again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data)}`);
     } finally { await other.close(); }
   }],
   17: ["Codex native controls answer only the owner caller", async (p, ctx) => {
@@ -67,7 +69,7 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
     const ok = rows.every((r) => r.actions.length === 0 && (r.taskType === "terminal" || r.taskType === "goal"));
     return cell(23, "native tasks", ok ? "pass" : "fail", `${rows.length} tasks (${rows.map((r) => `${r.taskType}:${r.state}`).join(", ") || "a genuine empty list"}); no stop offer ${ok}`);
   }],
-  24: ["Codex native reads fence a stale runtime, revision and cursor", async (p, ctx) => codexFenceProof(p, ctx)],
+  24: ["Codex native reads fence a stale runtime, revision and cursor; the seat renames its own session once", async (p, ctx) => codexFenceProof(p, ctx)],
 };
 
 async function codexHistoryProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {
@@ -142,11 +144,45 @@ async function codexFenceProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<
     const oldCursor = before?.nextCursor ? await nativeRead(p, "sessions", { cursor: before.nextCursor }) : undefined;
     const moved = turn.replied && after.ok && before !== undefined && after.data.revision !== before.revision;
     const cursorGone = oldCursor === undefined || (!oldCursor.ok && oldCursor.code === "not-found");
-    const act = before && before.items[0]
-      ? await call<NativeActionOutput>(p, "native-action", { runtimeId: before.runtime.id, revision: before.revision, key: steerKey(), action: "session-rename", resourceId: before.items[0].id, args: { title: "Not offered" } })
+    const staleAct = before && before.items[0]
+      ? await call<NativeActionOutput>(p, "native-action", { runtimeId: before.runtime.id, revision: before.revision, key: steerKey(), action: "session-rename", resourceId: before.items[0].id, args: { title: "Stale view" } })
       : undefined;
-    const noAction = act !== undefined && !act.ok && act.code === "unimplemented";
-    const ok = !stale.ok && stale.code === "failed-precondition" && sameView && moved && cursorGone && noAction;
-    return cell(24, name, ok ? "pass" : "fail", `wrong runtime ${stale.ok ? "answered" : stale.code}; a second owner connection reads the same view ${sameView}; a finished turn moved the revision ${moved}; the old cursor ${oldCursor === undefined ? "was not issued" : oldCursor.ok ? "answered" : oldCursor.code}; a native action ${act === undefined ? "not sent" : act.ok ? "answered" : act.code}`);
+    const staleRefused = staleAct !== undefined && !staleAct.ok && staleAct.code === "failed-precondition";
+    const rename = after.ok ? await codexRenameProof(p, q, after.data, ctx) : "no fresh sessions view";
+    const ok = !stale.ok && stale.code === "failed-precondition" && sameView && moved && cursorGone && staleRefused && rename.startsWith("ok");
+    return cell(24, name, ok ? "pass" : "fail", `wrong runtime ${stale.ok ? "answered" : stale.code}; a second owner connection reads the same view ${sameView}; a finished turn moved the revision ${moved}; the old cursor ${oldCursor === undefined ? "was not issued" : oldCursor.ok ? "answered" : oldCursor.code}; a rename on the stale view ${staleAct === undefined ? "not sent" : staleAct.ok ? "answered" : staleAct.code}; rename: ${rename}`);
   } finally { await other.close(); }
+}
+
+/** The seat's own `session-rename`, observed in Codex's own session index on disk: a slash command
+ *  or a URL as a title is refused with nothing written, an archived row offers nothing, and two owner
+ *  connections racing one rename write exactly one index line, for this seat's thread only. */
+async function codexRenameProof(p: SeatProbe, q: SeatProbe, view: PiRead<"sessions">, ctx: Parameters<Cell>[1]): Promise<string> {
+  if (!ctx.codexSessionIndex) return "ok: no evidence (the run does not expose the seat's Codex home)";
+  const own = view.items.find((r) => r.current);
+  if (!own || JSON.stringify(own.actions) !== JSON.stringify([{ action: "session-rename", availability: "enabled" }])) return "the seat's own row does not offer session-rename";
+  if (view.items.some((r) => !r.current && r.actions.length > 0)) return "a row other than the seat's own offers an action";
+  const lines = (m: ReadonlyMap<string, string>) => [...m.values()].reduce((n, t) => n + t.split("\n").filter(Boolean).length, 0);
+  const before = ctx.codexSessionIndex();
+  const args = (title: string) => ({ runtimeId: view.runtime.id, revision: view.revision, key: steerKey(), action: "session-rename", resourceId: own.id, args: { title } });
+  const slash = await call<NativeActionOutput>(p, "native-action", args("/approvals never"));
+  const url = await call<NativeActionOutput>(p, "native-action", args("see https://example.test/x"));
+  const badRefused = [slash, url].every((r) => r.ok && r.data.state.status === "refused" && r.data.state.code === "bad-request");
+  if (!badRefused || lines(ctx.codexSessionIndex()) !== lines(before)) return "a slash or URL title was not refused, or Codex's index changed";
+  const fresh = await nativeRead(p, "sessions");
+  if (!fresh.ok) return `sessions: ${fresh.code}`;
+  const title = token("Codex session title");
+  const race = { runtimeId: fresh.data.runtime.id, revision: fresh.data.revision, key: steerKey(), action: "session-rename", resourceId: own.id, args: { title } };
+  const [a, b] = await Promise.all([call<NativeActionOutput>(p, "native-action", race), call<NativeActionOutput>(q, "native-action", race)]);
+  const applied = [a, b].filter((r) => r.ok && r.data.state.status === "applied").length;
+  const repeat = [a, b].filter((r) => !r.ok && r.code === "failed-precondition").length;
+  const state = await call<NativeActionOutput>(q, "native-action-state", { runtimeId: race.runtimeId, key: race.key });
+  const after = ctx.codexSessionIndex();
+  const grew = [...after].filter(([seat, text]) => text !== before.get(seat));
+  const added = grew.length === 1 ? grew[0]![1].slice((before.get(grew[0]![0]) ?? "").length).split("\n").filter(Boolean) : [];
+  const entry = added.length === 1 ? JSON.parse(added[0]!) as { thread_name?: string } : undefined;
+  const readBack = await nativeRead(q, "sessions");
+  const shown = readBack.ok && readBack.data.items.find((r) => r.current)?.title === title;
+  const ok = applied === 1 && repeat === 1 && state.ok && state.data.state.status === "applied" && grew.length === 1 && entry?.thread_name === title && shown;
+  return `${ok ? "ok: " : ""}slash and URL refused, applied ${applied}, repeat refused ${repeat}, one index line for one seat ${grew.length === 1 && added.length === 1}, Codex keeps the title ${entry?.thread_name === title}, second owner read-back ${shown}`;
 }

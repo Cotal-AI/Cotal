@@ -128,6 +128,8 @@ export interface RunCtx {
   fileText?(path: string): string | undefined;
   connectOwner(): Promise<Mesh>;
   piJournals?(): ReadonlyMap<string, string>;
+  /** Every Codex seat's `session_index.jsonl` under the workspace, by seat folder, read from disk. */
+  codexSessionIndex?(): ReadonlyMap<string, string>;
   nativeObserverRefused?(seat: SeatRef, runtimeId: string): Promise<boolean>;
 }
 
