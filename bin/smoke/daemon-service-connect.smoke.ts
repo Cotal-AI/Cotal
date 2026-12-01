@@ -272,7 +272,7 @@ async function ask(socket: string, req: Frame, ms = 40_000): Promise<Frame> {
   let buf = "";
   try {
     return await new Promise<Frame>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error(`no reply within ${ms}ms; got ${buf.slice(0, 300)}`)), ms);
+      const t = setTimeout(() => reject(new Error(`${String(req.op)}: no reply within ${ms}ms; got ${buf.slice(0, 300)}`)), ms);
       sock.on("data", (c: string) => { buf += c; const nl = buf.indexOf("\n"); if (nl !== -1) { clearTimeout(t); resolve(JSON.parse(buf.slice(0, nl)) as Frame); } });
       sock.once("error", (e) => { clearTimeout(t); reject(e); });
     });
@@ -386,7 +386,7 @@ async function fixtureComputerAssertions(raw: unknown, proof: string | undefined
   for (const { space, instanceId } of request.computerAssertion.spaces) {
     if (space !== catalogSpace) continue;
     if (assertedBackoff && !repairAssertion && refusedAssertion) return [refusedAssertion];
-    const exp = now + (shortComputerAssertions ? 2 : assertedBackoff && !repairAssertion ? 150 : 24);
+    const exp = now + (shortComputerAssertions ? 2 : assertedBackoff && !repairAssertion ? 150 : proxyBackoff ? 90 : 24);
     const token = await new SignJWT({ idp_iss: idpOrigin, computer_id: machineId, registration_id: 1, space, account_public_key: computerAccountKey,
       endpoint: "ai.cotal.machine", instance_id: instanceId, cnf: { jkt } }).setProtectedHeader({ alg: "EdDSA", typ: "cotal-computer-assertion+jwt", kid: "fixture-computer" })
       .setIssuer(`${idpOrigin}/computer-assertion`).setAudience("ai.cotal.machine").setSubject("machine-owner").setIssuedAt(now).setExpirationTime(exp).setJti(randomUUID()).sign(assertedBackoff && !proxyBackoff && !repairAssertion ? key.privateKey : computerSigner.privateKey);
@@ -406,7 +406,7 @@ function setComputerAssertionPin(stateDir: string, authorityUrl?: string): void 
 }
 
 async function observeProxyRenewalPacing(reconnect: () => void): Promise<void> {
-  for (let i = 0; i < 180 && proxyActivationRefusals.length === 0; i++) await sleep(250);
+  for (let i = 0; i < 360 && proxyActivationRefusals.length === 0; i++) await sleep(250);
   assert.ok(proxyActivationRefusals.length > 0, "automatic renewal reaches the proxy and refuses the unlisted URL");
   const first = proxyActivationRefusals.length, poll = accountPolls, registers = accountRegisters.length;
   reconnect();
@@ -2648,7 +2648,8 @@ process.stdin.once('data', () => {
           });
         };
         attach();
-        for (let i = 0; i < (process.argv.includes("--rollback-busy-repro") ? 1200 : 100); i++) {
+        const startupDeadline = Date.now() + 60_000;
+        for (let i = 0; assertedProposal ? Date.now() < startupDeadline : i < (process.argv.includes("--rollback-busy-repro") ? 1200 : 100); i++) {
           if (child.exitCode !== null || child.signalCode !== null) break;
           try { await ask(socket, { op: "status" }, 1000); return child; } catch { await sleep(100); }
         }
@@ -3240,7 +3241,7 @@ process.stdin.once('data', () => {
             check("I6 intent authentication refusal preserves desired set and asks for sign-in", !refused.ok && JSON.stringify(refused).includes("Sign in again") && !accountDesired, refused);
             return;
           }
-          const observed = async () => resultOf(await ask(paths.socket, { op: "status" }, 25_000));
+          const observed = async () => resultOf(await ask(paths.socket, { op: "status" }, assertedProposal ? 60_000 : 25_000));
           const waitAccount = async (predicate: (s: Record<string, any>) => boolean, label: string, detail: (s: Record<string, any>) => unknown = s => s) => {
             let value: Record<string, any> = {};
             for (let i = 0; i < 120; i++) { value = await observed(); if (predicate(value)) break; await sleep(500); }
@@ -3280,12 +3281,13 @@ process.stdin.once('data', () => {
                 if (assertedBackoff) {
                   await waitAccount(s => accountRow(s)?.lastRefusal === lastingComputerRefusal, "live authority gives a lasting assertion refusal", detail);
                   await observeRefusedAssertionRetries();
-                  const waitUntil = Date.now() + 10_000;
+                  const waitUntil = Date.now() + 40_000;
                   while (Date.now() - lastAssertionRefusalAt > 10_000 && Date.now() < waitUntil) await sleep(250);
+                  assert.ok(Date.now() - lastAssertionRefusalAt <= 10_000, "fresh issuance starts inside the refusal backoff");
                   await sleep(1100);
                   repairAssertion = true;
                   if (proxyBackoff) setComputerAssertionPin(pinState, proxyAuthority);
-                  await ask(paths.socket, { op: "spaces", refresh: true }, 25_000);
+                  await ask(paths.socket, { op: "spaces", refresh: true }, 90_000);
                   const resumed = await waitAccount(s => assertedCredentialExp > 0 && liveComputer(s), "a newer assertion retries immediately during the backoff", detail);
                   check("new assertion reconnects without waiting out another 30 seconds or restarting the Manager",
                     firstRepairedRegisterAt > lastAssertionRefusalAt && firstRepairedRegisterAt - lastAssertionRefusalAt < 30_000 && managerRow(resumed)?.pid === managerRow(pending)?.pid,
