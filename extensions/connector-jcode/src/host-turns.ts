@@ -77,6 +77,9 @@ export interface HostTurnState {
    *  `info` reported for a model. A window is read for the model it names only. */
   model?: string;
   contextWindow?: JcodeContextWindow;
+  /** Set by the native controls: told of each client the host starts watching, so they follow its
+   *  events from the first one. */
+  nativeWatch?: () => void;
 }
 
 /** One prompt a host-owned turn hands to Jcode. */
@@ -901,6 +904,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
 
   const watchClient = (connected: JcodeClient): void => {
     connected.on("close", () => void recoverBridge(connected));
+    hostState.nativeWatch?.();
     deltaStream.watch(connected, () => hostState.sessionId);
     const flushNativeEvent = (event: ApiEvent): void => {
       if (!("session_id" in event) || event.session_id !== hostState.sessionId) return;

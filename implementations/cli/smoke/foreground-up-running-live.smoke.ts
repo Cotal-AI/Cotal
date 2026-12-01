@@ -41,7 +41,7 @@ for (const p of [home, mesh, join(mesh, ".cotal"), join(home, "xdg"), join(home,
 const sandbox = recordSmokeSandbox({ root: mesh, cotalHome: join(home, "machine"), xdgConfigHome: join(home, "xdg") });
 const port = await freePort(); assert.notEqual(port, 4222);
 const space = "foreground-running";
-const env = { ...cleanEnv, HOME: home, COTAL_HOME: join(home, "machine"), XDG_CONFIG_HOME: join(home, "xdg"), XDG_RUNTIME_DIR: join(home, "runtime"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const env = { ...cleanEnv, HOME: home, USERPROFILE: home, LOCALAPPDATA: join(home, "local"), DO_NOT_TRACK: "1", COTAL_HOME: join(home, "machine"), XDG_CONFIG_HOME: join(home, "xdg"), XDG_RUNTIME_DIR: join(home, "runtime"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
 const server = `nats://127.0.0.1:${port}`;
 const stack = ["--server", server, "--space", space, "--open", "--no-manager"];
 const logs: Record<string, { code: number | null; out: string; err: string }> = {};
@@ -134,6 +134,8 @@ try {
   }
 }
 assert.equal(await portOpen(port), false, "cleanup stopped the broker"); passed++;
+const settingsDir = process.platform === "win32" ? join(env.LOCALAPPDATA, "Cotal") : join(home, ".cotal");
+assert.equal(existsSync(join(settingsDir, "telemetry.json")), false, "ordinary fixture commands create no telemetry identity"); passed++;
 
 if (process.platform !== "win32") {
   const intake = await openTelemetryIntake();
@@ -143,13 +145,12 @@ if (process.platform !== "win32") {
       const scope = recordSmokeSandbox({ root: project, cotalHome: env.COTAL_HOME, xdgConfigHome: env.XDG_CONFIG_HOME });
       const selected = `foreground-private-${blocked ? "blocked" : signal.toLowerCase()}`, listener = await freePort();
       const broker = `nats://127.0.0.1:${listener}`;
-      const privateEnv = { ...env, DO_NOT_TRACK: "1" };
-      const probe = (...args: string[]) => foregroundCliProbe(cliEntry, tsx, project, privateEnv, args);
+      const probe = (...args: string[]) => foregroundCliProbe(cliEntry, tsx, project, env, args);
       const prepared = await probe("space", "create", selected, "--root", project);
       assert.equal(prepared.code, 0, "the signal fixture prepared its own project");
       const offset = intake.received.length;
       const child = spawn(process.execPath, ["--import", tsx, cliEntry, "up", "--foreground", "--open", "--no-manager", "--server", broker], {
-        cwd: project, env: { ...privateEnv, DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+        cwd: project, env: { ...env, DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
         stdio: ["ignore", "pipe", "pipe"], timeout: blocked ? 75_000 : 45_000,
       });
       const close = once(child, "close");
@@ -192,7 +193,7 @@ if (process.platform !== "win32") {
         await killAndAwaitExit(child);
         if (serviceAttempted) await probe("service", "stop", "independent", "--space", selected, "--yes");
         if (await portOpen(listener)) {
-          assertSmokeSandboxDown(scope, ["down", "--yes"], { cwd: project, env: privateEnv });
+          assertSmokeSandboxDown(scope, ["down", "--yes"], { cwd: project, env });
           const stopped = await probe("down", "--yes");
           assert.equal(stopped.code, 0, "fixture cleanup stopped the owned stack");
         }

@@ -243,10 +243,12 @@ export class EndpointPrincipalServe {
   /**
    * Set this process's `agentEndpoint` presence field (SPEC §6): the `agent` endpoint commands it
    * serves now. It shows under the same gate as `prompts`, and presence is written at once when the
-   * value changed. An absent `setModel`, `sent` or `steer` is written as false. Throws when the
-   * `agent` endpoint is not served, and a TypeError for a flag that is not a boolean.
+   * value changed. An absent `setModel`, `sent` or `steer` is written as false. `native`, when given,
+   * is the `nativeControls` counter written in the same presence record as the flags, so no reader
+   * sees the flag without its counter or the counter without its flag; `null` removes it. Throws when
+   * the `agent` endpoint is not served, and a TypeError for a flag that is not a boolean.
    */
-  async setAgentEndpointPresence(served: PresenceAgentEndpoint): Promise<void> {
+  async setAgentEndpointPresence(served: PresenceAgentEndpoint, native?: PresenceNativeControls | null): Promise<void> {
     for (const k of ["interrupt", "turn", "images", "usage"] as const)
       if (typeof served?.[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
     for (const k of ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions"] as const)
@@ -256,8 +258,12 @@ export class EndpointPrincipalServe {
     const was = this.agentEndpointPresence;
     const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false, steer: served.steer ?? false, options: served.options ?? false, setOption: served.setOption ?? false,
       nativeControls: served.nativeControls ?? false, nativeActions: served.nativeActions ?? false };
-    if (was && (Object.keys(next) as (keyof PresenceAgentEndpoint)[]).every((k) => was[k] === next[k])) return;
+    if (native !== undefined && native !== null && (!Number.isSafeInteger(native?.seq) || native.seq < 0)) throw new TypeError("nativeControls.seq must be a non-negative safe integer");
+    const nativeNext = native === undefined ? this.nativePresence : native === null ? undefined : { seq: native.seq };
+    const sameFlags = was && (Object.keys(next) as (keyof PresenceAgentEndpoint)[]).every((k) => was[k] === next[k]);
+    if (sameFlags && this.nativePresence?.seq === nativeNext?.seq) return;
     this.agentEndpointPresence = next;
+    this.nativePresence = nativeNext;
     await this.parts.presence.publishPresence();
   }
 
@@ -365,9 +371,11 @@ export class EndpointPrincipalServe {
     await this.parts.presence.publishPresence();
   }
 
-  /** The `nativeControls` field this process's presence carries now, or none. */
+  /** The `nativeControls` field this process's presence carries now, or none: only while the
+   *  `agentEndpoint` it shows says `nativeControls` is served, and only its `seq`. */
   servedNativeControls(): PresenceNativeControls | undefined {
-    return this.agentEndpointShown() ? this.nativePresence : undefined;
+    if (!this.agentEndpointShown() || this.agentEndpointPresence?.nativeControls !== true || this.nativePresence === undefined) return undefined;
+    return { seq: this.nativePresence.seq };
   }
 
   /** The `options` field this process's presence carries now, or none. */

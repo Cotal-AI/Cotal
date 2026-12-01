@@ -328,6 +328,8 @@ Send text and images, stop a running turn, or answer an approval through the age
 
 Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
 
+On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP connection status and selected applied settings without starting a model turn. These reads do not include MCP configuration, credential data, or raw native errors. Context token counts and cost remain on `usage`. The structured seat does not offer native rate limits or `native-action` writes. Interactive seats do not serve these native reads.
+
 ## Resume a session [#resume-a-session]
 
 Use a session ID to create a new meshed Claude session from an existing transcript:

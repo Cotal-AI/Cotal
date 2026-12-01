@@ -165,6 +165,8 @@ const oc = createServer((req, res) => {
   req.on("end", () => {
     if (req.method === "POST" && req.url === "/api/session") return json(res, 200, { data: { id: SID } });
     if (req.method === "GET" && req.url === "/api/command") return json(res, 200, { location, data: answerList(req.url, COMMANDS) });
+    if (req.method === "GET" && req.url === "/api/mcp") return json(res, 200, { data: [] });
+    if (req.method === "GET" && req.url === "/api/config") return json(res, 500, { message: "never-forward-this-value" });
     if (req.method === "GET" && req.url === "/api/skill") {
       if (failSkills) return json(res, 500, { _tag: "UnknownError", message: "skill index unavailable" });
       return json(res, 200, { location, data: answerList(req.url, SKILLS) });
@@ -309,6 +311,7 @@ try {
     COTAL_OWNER: A, COTAL_ACTOR: "cody", COTAL_SENTINEL_CREDS: sentinelFile,
     COTAL_BEARER_CMD: JSON.stringify([process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile]),
     COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${(oc.address() as { port: number }).port}`,
+    COTAL_OPENCODE_VERSION: "opencode v2.0.20",
     OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: "smoke-secret",
   });
   dispose = await bootPlugin2(ctx);
@@ -317,7 +320,21 @@ try {
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
   check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }), row?.agentEndpoint);
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: false }), row?.agentEndpoint);
+
+  const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId! };
+  const [accounts, empty, failed, nativeSibling] = await Promise.all([
+    call(webEp, "native-controls", { ...nativeArgs, kind: "accounts" }),
+    call(webEp, "native-controls", { ...nativeArgs, kind: "mcp" }),
+    call(webEp, "native-controls", { ...nativeArgs, kind: "settings" }),
+    call(siblingEp, "native-controls", { ...nativeArgs, kind: "catalog" }),
+  ]);
+  const nativeWire = JSON.stringify([accounts, empty, failed]);
+  check("read-only native controls are owner-only, omit credentials on a shared profile, and distinguish empty from unavailable without exposing native errors",
+    verdict(accounts) === "unimplemented/not-executed" && verdict(empty) === "ok" && nativeWire.includes('"items":[]') &&
+    verdict(failed) === "unavailable/not-executed" && verdict(nativeSibling) === "permission-denied/not-executed" &&
+    !nativeWire.includes("never-forward-this-value") && calls.length === 0,
+    [verdict(accounts), verdict(empty), verdict(failed), verdict(nativeSibling)]);
 
   const listStart = Date.now();
   const listed = await call(webEp, "commands");

@@ -8,7 +8,7 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string): Agen
   if (process.platform !== "linux" || spec.confirm !== undefined) {
     throw new SpawnRefused("A headless connector needs the direct Linux runtime and cannot answer terminal prompts.");
   }
-  const child = spawn(spec.command, spec.args, { cwd, env: spec.env ?? {}, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(spec.command, spec.args, { cwd, env: spec.env ?? {}, detached: true, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   const diagnostic = new ConnectorDiagnosticReader();
   let exit: ReturnType<NonNullable<AgentHandle["exitInfo"]>>;
   let force: NodeJS.Timeout | undefined;

@@ -25,6 +25,7 @@ if (!existsSync(BIN)) {
 }
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "ZDOTDIR" && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
+HOST_ENV.DO_NOT_TRACK = "1";
 // A fixture that tests a group-writable path sets that mode itself. Everything else is created at
 // 0755, including on a host whose umask would otherwise make a new directory 0775.
 process.umask(0o022);
@@ -201,6 +202,7 @@ if (platform() === "win32") {
   check("--plain writes the report with no ANSI", plain.status === 0 && !/\x1b\[/.test(plain.stdout) && plain.stdout.includes("modified owned integration"), shown(plain));
   const both = s.run(["completion", "--json", "--plain"]);
   check("--json with --plain is a USAGE_INVALID refusal", both.status === 1 && codeOf(both.stdout) === "USAGE_INVALID", shown(both));
+  check("completion reads and refusals do not create a telemetry identity for the fixture", !existsSync(join(s.home, ".cotal", "telemetry.json")));
 }
 
 // ── A machine with no completion installed: every cell says something ──────────────────────────────
@@ -929,8 +931,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("docs offers the pages, the spec among them", pages.status === 0 && pages.directive === ":nofiles" && ["architecture", "cli", "spec", "lang", "schema"].every((page) => pages.values.includes(page)), shown(pages));
   const afterPage = offered(["docs", "architecture"]);
   check("docs offers nothing after a page", exactly(afterPage, []), shown(afterPage));
+  const publicViews = ["feed", "events", "messages", "roster", "channels", "waiting", "dms", "topology"];
   const views = offered(["watch", "--view"]);
-  check("watch --view offers its views", exactly(views, ["feed", "events", "messages", "roster", "channels", "waiting", "dms", "topology"]), shown(views));
+  check("watch --view offers its views", exactly(views, publicViews), shown(views));
+  const attachedView = offered(["watch"], "--view=ro");
+  check("attached watch views keep their option prefix", exactly(attachedView, publicViews.map(view => `--view=${view}`)), shown(attachedView));
+  const endedWatch = offered(["watch", "--"], "--view=ro");
+  check("watch takes no positional completions after the option separator", exactly(endedWatch, []), shown(endedWatch));
   const modes = offered(["space", "add", "x", "--mode"]);
   check("space add --mode offers its modes", exactly(modes, ["auth", "open", "user"]), shown(modes));
   const history = offered(["history", "--space", "rr"]);
@@ -941,6 +948,12 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     [["send", "--space", "cc", "--role"], ["default"]], [["spawn", "--space", "cc", "--role"], ["default"]], [["send", "--space", "nosuch", "--channel"], []]] as const) {
     const r = offered([...words]);
     check(`${words.join(" ")} offers ${values.length ? values.join(" ") : "nothing for a space that does not resolve"}`, exactly(r, [...values]), shown(r));
+  }
+  for (const [space, flag, value] of [["rr", "channel", "review"], ["cc", "role", "default"]] as const) {
+    const words = ["send", "--space", space], cursor = `--${flag}=${value[0]}`;
+    const attached = offered(words, cursor), positional = offered([...words, "--"], cursor);
+    check(`send completes an attached ${flag} as one word`, exactly(attached, [`--${flag}=${value}`]), shown(attached));
+    check(`send does not complete ${flag} in a positional body`, exactly(positional, []), shown(positional));
   }
   // A catalog file name holding a control character is not offered: the shell would write it to the
   // terminal, and a newline or tab would forge another candidate or the directive line.

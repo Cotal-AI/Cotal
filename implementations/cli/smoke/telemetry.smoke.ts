@@ -1003,6 +1003,37 @@ for (const prepared of [false, true]) {
 }
 
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const s = sandbox(), space = "private-prepared-space", root = join(s.home, "private-prepared-root");
+  mkdirSync(root, { mode: 0o700 });
+  const made = await s.run(["space", "create", space, "--root", root, "--json"], { DO_NOT_TRACK: "1" });
+  check("fixture prepares the named space", made.status === 0, shown(made));
+  const args = ["status", "--components", "--space", space];
+  chmodSync(root, 0o000);
+  try {
+    const r = await s.run(args), health = r.stdout.split("Component Health").at(-1) ?? "";
+    check("a component check that cannot enter the prepared project refuses instead of claiming absence", r.status === 3 && /target\s+refused · inaccessible/.test(health) && health.includes("could not be accessed") && health.includes("restore access"), { exit: r.status, health });
+    const [event] = r.sent.filter(body => body.event === "command");
+    check("the inaccessible target records a refused check without the project path or space", event?.outcome === "refused" && event.exitCode === 3 && event.errorCode === "TARGET_UNAVAILABLE" && ![space, root].some(detail => JSON.stringify(r.sent).includes(detail)), { outcome: event?.outcome, exit: event?.exitCode, code: event?.errorCode });
+  } finally { chmodSync(root, 0o700); }
+  const restored = await s.run(args);
+  check("once the project is accessible its never-started stack is absent", restored.status === 1 && /target\s+absent · not-started/.test(restored.stdout), shown(restored));
+}
+
+{
+  const s = sandbox(), space = "fixture-component-space", root = join(s.home, "fixture-component-path");
+  const dir = join(s.env.COTAL_HOME, "meshes"), file = join(dir, `${spaceSegment(space)}.json`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(root, "fixture obstruction");
+  writeFileSync(file, JSON.stringify({ space, root, server: "nats://127.0.0.1:9", mode: "auth", origin: "manual", ts: new Date().toISOString() }), { mode: 0o600 });
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    check(`component status refuses a blocked project path locally at ${level}`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes("unreadable-auth") && r.stdout.includes(root), shown(r));
+    check(`component status keeps the target refusal code without local details at ${level}`, events.length === 1 && event?.outcome === "refused" && event.exitCode === 3 && !JSON.stringify(r.sent).includes(space) && !JSON.stringify(r.sent).includes(root) && (level === "regular" ? sameKeys(event, REGULAR) && event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)), { exit: r.status, code: event?.errorCode });
+  }
+}
+
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const s = sandbox(), space = "private-registration", dir = join(s.env.COTAL_HOME, "meshes");
   const file = join(dir, `${spaceSegment(space)}.json`);
   mkdirSync(dir, { recursive: true });

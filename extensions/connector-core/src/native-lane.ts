@@ -12,12 +12,19 @@
  * One action is with the connector at a time per runtime. The slot is held from the hand-over until
  * the connector settles the action, and a timeout never frees it: an action whose outcome is not
  * known stays `unknown` and keeps the slot, so no second write can race a first that may still land.
+ *
+ * Every read runs under the generation it started in. A native change, an attach or a detach moves
+ * the generation, so a read still in flight then answers a refusal and keeps nothing: no cursor, no
+ * admission view. A page is fully validated, then measured, before the lane keeps anything of it,
+ * and admission keeps frozen copies of the offers and choices, never the connector's own objects.
+ * Connector text (an error, a refusal reason, an `unsupported()` cause) never reaches a reply or a
+ * log: the lane names the rule that was broken, and a refusal carries its typed code.
  */
 import { createHmac, randomBytes } from "node:crypto";
 import {
   AGENT_CONTRACTS, AGENT_NATIVE_ACTION_KINDS, AGENT_NATIVE_CURSOR_TTL_MS, AGENT_NATIVE_KINDS, AGENT_NATIVE_PREVIEW_ACTION,
   AGENT_NATIVE_PREVIEW_TTL_MS, AGENT_NATIVE_RECORDS_MAX, AGENT_NATIVE_REFUSAL_CODES, AGENT_NATIVE_ROW_MAX_BYTES,
-  AGENT_NATIVE_SIGN_IN_ACTIONS, AGENT_NATIVE_SIGN_IN_TTL_MS, AGENT_NATIVE_URL_MAX_BYTES, nativeRowDefect,
+  AGENT_NATIVE_SIGN_IN_ACTIONS, AGENT_NATIVE_SIGN_IN_TTL_MS, AGENT_NATIVE_SIGN_IN_URL_PATTERN, AGENT_NATIVE_URL_MAX_BYTES, nativeRowDefect,
   type EpErrorCode, type NativeActionInput, type NativeActionName, type NativeActionOutput, type NativeActionState, type NativeCatalogItem,
   type NativeControlsInput, type NativeControlsOutput, type NativeKind, type NativeRefusalCode, type NativeRow, type NativeRuntime,
 } from "@cotal-ai/core";
@@ -101,9 +108,12 @@ export interface NativeBudget {
   readonly deadlineMs: number;
   readonly receivedAt: number;
 }
-/** Who asks and with which envelope: the lane refuses the agent itself and remembers envelope ids. */
+/** Who asks and with which envelope. `caller` is the authenticated caller triple from the request
+ *  subject (`owner.actor.uid`); a second delivery of an action is the same `caller` with the same
+ *  `envelopeId`, never an equal id from another caller. */
 export interface NativeCaller {
   readonly self: boolean;
+  readonly caller: string;
   readonly envelopeId: string;
   readonly runtimeId: string;
   /** The reply's byte check on the serving connection, from the principal serve. */
@@ -125,25 +135,40 @@ export function nativeFlags(d: NativeDispatcher | undefined, authed: boolean): {
   return { nativeControls, nativeActions };
 }
 
-interface Cursor { kind: NativeKind; resourceId?: string; limit: number; revision: string; snapshot: string; position: string; issuedAt: number }
-interface KindView { revision: string; rows: Map<string, NativeRow> }
+/** What admission keeps of a row: frozen copies of the fields it decides on, taken when the page
+ *  was validated, so a connector that later changes its own row objects changes nothing here. */
+interface Admitted {
+  readonly offers: ReadonlyMap<NativeActionName, { readonly locked: boolean; readonly reason?: string }>;
+  readonly choices?: readonly (string | boolean)[];
+}
+interface Cursor { kind: NativeKind; resourceId?: string; limit: number; revision: string; snapshot: string; position: string; issuedAt: number; generation: number; parent?: string }
+interface KindView { revision: string; rows: Map<string, Admitted> }
 interface ActionRecord {
   readonly key: string;
   readonly coords: string;
-  /** The envelope that bound the key: a second delivery of it reads the record's state. */
+  /** The caller triple and envelope that bound the key: only that pair is a second delivery. */
+  readonly caller: string;
   readonly envelope: string;
   readonly action: NativeActionName;
   readonly resourceId: string;
   state: NativeActionState;
   /** Wall time a sign-in link or a preview stops counting, in ms. */
   expiresAt?: number;
+  /** The hand-over's own answer came, or its bound passed: a later hand-over answer changes nothing. */
+  answered: boolean;
   settled: boolean;
+  expiry?: ReturnType<typeof setTimeout>;
 }
 
 const fail = (code: EpErrorCode, message: string, outcome: NativeOutcome = "not-executed"): NativeFailure => ({ ok: false, code, outcome, message });
-const iso = (ms: number): string => new Date(ms).toISOString();
 const utf8 = (s: string): number => new TextEncoder().encode(s).length;
 const keyOf = (n = 24): string => randomBytes(n).toString("base64url");
+const SIGN_IN_URL = new RegExp(AGENT_NATIVE_SIGN_IN_URL_PATTERN);
+/** The latest wall time an expiry may name: the timestamp form has a four-digit year. */
+const LATEST_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
+/** A connector-given expiry as epoch ms, or undefined when it is not a finite time this lane can show. */
+const validMs = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= LATEST_MS ? v : undefined);
+const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** The native lane of one runtime. */
 export class NativeLane {
@@ -153,10 +178,17 @@ export class NativeLane {
   private seqValue = 0;
   private attached = 0;
   private authed = false;
+  /** Moves on every native change and every attach. A read started under an earlier generation
+   *  remembers nothing, mints nothing and answers nothing but a refusal. */
+  private generation = 0;
   private dispatcher: NativeDispatcher | undefined;
   private watched: NativeDispatcher | undefined;
   private runtime: NativeRuntime | undefined;
   private readonly views = new Map<NativeKind, KindView>();
+  /** Per kind, the issue number of the newest first page whose view admission holds: an older first
+   *  page that finishes later never replaces it. */
+  private readonly viewTicket = new Map<NativeKind, number>();
+  private ticket = 0;
   private readonly cursors = new Map<string, Cursor>();
   private readonly records = new Map<string, ActionRecord>();
   private slot: ActionRecord | undefined;
@@ -202,12 +234,17 @@ export class NativeLane {
       done = true;
       this.attached--;
       if (onSeq) this.listeners.delete(onSeq);
+      // A detach is a fence too: a read in flight under this serve answers nothing usable.
+      this.generation++;
     };
   }
 
-  /** A native change: every revision is stale and every cursor forgotten. */
+  /** A native change: every revision is stale, every cursor forgotten, and every read in flight
+   *  fenced off. */
   private changed(): void {
+    this.generation++;
     this.views.clear();
+    this.viewTicket.clear();
     this.cursors.clear();
     this.bump();
   }
@@ -221,26 +258,33 @@ export class NativeLane {
     return b.deadlineMs - (this.now() - b.receivedAt);
   }
 
+  /** Tell the operator about a connector fault. Connector text never reaches the log either: the
+   *  message names the rule, never the connector's words. */
+  private warn(message: string): void {
+    this.opts.warn?.(message);
+  }
+
   /** The refusals every command shares, in order: the agent itself, another runtime, nothing served,
-   *  a stopping serve. */
+   *  a stopping serve. A connector's own `unsupported()` cause is not repeated to the caller. */
   private gate(c: NativeCaller, runtimeId: string, what: string): NativeFailure | undefined {
     if (c.self) return fail("permission-denied", `an agent never ${what} its own native controls`);
-    if (runtimeId !== c.runtimeId) return fail("failed-precondition", `runtime ${runtimeId} is not the one serving this request; read presence and ask the current runtime`);
+    if (runtimeId !== c.runtimeId) return fail("failed-precondition", "the runtime named is not the one serving this request; read presence and ask the current runtime");
     const d = this.dispatcher;
     if (!this.authed) return fail("unimplemented", "native controls are served only where the mesh authenticates the agent's owner");
-    const cause = d?.unsupported?.();
-    if (cause !== undefined) return fail("unimplemented", `this agent's connector serves no native controls now: ${cause}`);
+    if (d?.unsupported?.() !== undefined) return fail("unimplemented", "this agent's connector serves no native controls now");
     if (!this.flags().nativeControls) return fail("unimplemented", "this agent's connector serves no native controls");
     if (this.attached === 0) return fail("unavailable", "this agent is stopping");
     return undefined;
   }
 
-  private revisionOf(kind: string, snapshot: string): string {
-    return createHmac("sha256", this.salt).update(`${kind}\u0000${snapshot}`).digest("base64url").slice(0, 32);
+  /** A revision names one view of one generation: a snapshot the connector reuses after a detected
+   *  change gets a revision no earlier reply carried. */
+  private revisionOf(scope: string, snapshot: string, generation: number): string {
+    return createHmac("sha256", this.salt).update(`${generation}\u0000${scope}\u0000${snapshot}`).digest("base64url").slice(0, 32);
   }
 
   private fault(why: string): NativeFailure {
-    this.opts.warn?.(`native-controls: the connector's read was refused: ${why}`);
+    this.warn(`native-controls: the connector's read was refused: ${why}`);
     return fail("internal", `the connector's read broke the native controls contract: ${why}`);
   }
 
@@ -250,21 +294,24 @@ export class NativeLane {
     if (early) return early;
     const d = this.dispatcher!;
     const runtime = this.runtime ?? { id: c.runtimeId, startedAt: 0 };
+    const generation = this.generation;
     if (input.kind === "catalog") {
       const items: NativeCatalogItem[] = AGENT_NATIVE_KINDS.filter((k) => d.kinds.has(k)).map((kind) => ({ kind, writable: this.writable(kind) }));
-      return { ok: true, data: { runtime, kind: "catalog", revision: this.revisionOf("catalog", JSON.stringify(items)), items } };
+      return { ok: true, data: { runtime, kind: "catalog", revision: this.revisionOf("catalog", JSON.stringify(items), generation), items } };
     }
     const kind = input.kind;
-    if (!d.kinds.has(kind)) return fail("unimplemented", `this agent's connector does not read ${kind}`);
+    if (!d.kinds.has(kind)) return fail("unimplemented", "this agent's connector does not read that kind");
     const resourceId = "resourceId" in input ? input.resourceId : undefined;
-    if (resourceId !== undefined && !this.views.get("sessions")?.rows.has(resourceId))
+    // History belongs to one row of the latest sessions view, and stays tied to that view.
+    const parent = resourceId === undefined ? undefined : this.views.get("sessions");
+    if (resourceId !== undefined && !parent?.rows.has(resourceId))
       return fail("not-found", "the latest sessions view has no such session; read sessions again");
     let position: string | undefined;
     let limit = input.limit ?? 20;
     let held: Cursor | undefined;
     if (input.cursor !== undefined) {
       held = this.cursors.get(input.cursor);
-      if (!held || this.wall() - held.issuedAt > AGENT_NATIVE_CURSOR_TTL_MS) {
+      if (!held || held.generation !== generation || this.wall() - held.issuedAt > AGENT_NATIVE_CURSOR_TTL_MS || (held.parent !== undefined && held.parent !== parent?.revision)) {
         this.cursors.delete(input.cursor);
         return fail("not-found", "the cursor expired or the view changed; read from the first page");
       }
@@ -275,21 +322,37 @@ export class NativeLane {
     }
     const bound = Math.min(NATIVE_HARNESS_MS, this.remaining(budget) - NATIVE_REPLY_RESERVE_MS);
     if (bound <= 0) return fail("unavailable", "too little of the request's time is left to read the harness");
+    const ticket = ++this.ticket;
     let page: NativeReadPage;
     try {
       page = await withBound(d.read({ kind, ...(resourceId ? { resourceId } : {}), ...(position !== undefined ? { position } : {}), limit }), bound);
-    } catch (e) {
-      return fail("unavailable", `the harness did not answer the read: ${String((e as Error)?.message ?? e)}`);
+    } catch {
+      return fail("unavailable", "the harness did not answer the read");
     }
-    const why = this.pageFault(kind, page, limit);
-    if (why) return this.fault(why);
-    if (held && page.snapshot !== held.snapshot) return fail("failed-precondition", "the view changed since the first page; read from the first page");
+    // A change, a detach or a re-attach since the read began: its page belongs to no current view.
+    if (generation !== this.generation) return fail("failed-precondition", "the view changed while it was read; read from the first page");
     if (this.attached === 0) return fail("unavailable", "this agent is stopping");
-    const revision = this.revisionOf(`${kind}\u0000${resourceId ?? ""}`, page.snapshot);
-    const out = { runtime, kind, revision, items: [...page.items], ...(page.next !== undefined ? { nextCursor: this.mintCursor({ kind, resourceId, limit, revision, snapshot: page.snapshot, position: page.next }) } : {}) } as NativeControlsOutput;
-    if (!AGENT_CONTRACTS["native-controls"].output.validate(out)) return this.fault("the page does not match the row schema of its kind");
-    if (c.fits && !c.fits(out)) return fail("resource-exhausted", "the page does not fit one reply; read it with a smaller limit");
-    if (kind !== "history") this.remember(kind, revision, page.items, held === undefined);
+    if (resourceId !== undefined && this.views.get("sessions") !== parent) return fail("failed-precondition", "the sessions view changed while the history was read; read sessions again");
+    // Validate the whole page before anything is kept: shape, schema, rules, then size.
+    const shaped = this.pageFault(kind, page, limit);
+    if (shaped) return this.fault(shaped);
+    if (held && page.snapshot !== held.snapshot) return fail("failed-precondition", "the view changed since the first page; read from the first page");
+    const revision = held?.revision ?? this.revisionOf(`${kind}\u0000${resourceId ?? ""}\u0000${parent?.revision ?? ""}`, page.snapshot, generation);
+    const items = structuredClone([...page.items]) as NativeRow[];
+    const body = { runtime, kind, revision, items } as NativeControlsOutput;
+    if (!AGENT_CONTRACTS["native-controls"].output.validate(body)) return this.fault("the page does not match the row schema of its kind");
+    const rules = this.rulesFault(kind, items);
+    if (rules) return this.fault(rules);
+    // The size check counts a cursor of the longest form the reply could carry, before one exists.
+    const sized = page.next !== undefined ? { ...body, nextCursor: "c".repeat(96) } : body;
+    if (c.fits && !c.fits(sized)) return fail("resource-exhausted", "the page does not fit one reply; read it with a smaller limit");
+    // Only now is state committed: the admission view, then the cursor.
+    if (kind !== "history" && !this.remember(kind, revision, items, held === undefined, ticket)) {
+      // A newer first page of this kind already holds admission, so this page is not the latest view.
+      return fail("failed-precondition", "a newer view of this kind was read meanwhile; read from the first page");
+    }
+    const out = page.next === undefined ? body
+      : { ...body, nextCursor: this.mintCursor({ kind, resourceId, limit, revision, snapshot: page.snapshot, position: page.next, generation, ...(parent ? { parent: parent.revision } : {}) }) } as NativeControlsOutput;
     return { ok: true, data: out };
   }
 
@@ -301,20 +364,36 @@ export class NativeLane {
     return [...(d.actions ?? [])].some((a) => AGENT_NATIVE_ACTION_KINDS[a] === kind && a !== AGENT_NATIVE_PREVIEW_ACTION);
   }
 
+  /** Why the page's frame or a row's size is wrong, before the schema reads it. Names no row text. */
   private pageFault(kind: NativeKind, page: NativeReadPage, limit: number): string | undefined {
     if (typeof page !== "object" || page === null || !Array.isArray(page.items)) return "the page is not an object with items";
     if (typeof page.snapshot !== "string" || page.snapshot.length === 0) return "the page names no snapshot";
     if (page.next !== undefined && (typeof page.next !== "string" || page.next.length === 0)) return "the page's next position is not a string";
     if (page.items.length > limit) return `the page carries ${page.items.length} rows, over the limit ${limit}`;
-    const ids = new Set<string>();
     for (const row of page.items) {
-      const id = (row as { id?: unknown })?.id;
-      if (typeof id === "string" && ids.has(id)) return `row ${id} is listed twice`;
-      if (typeof id === "string") ids.add(id);
+      let bytes: number;
+      try {
+        bytes = utf8(JSON.stringify(row));
+      } catch {
+        return "a row does not serialize";
+      }
+      if (bytes > AGENT_NATIVE_ROW_MAX_BYTES) return `a ${kind} row is over ${AGENT_NATIVE_ROW_MAX_BYTES} bytes`;
+    }
+    return undefined;
+  }
+
+  /** The rules the schema cannot say, run on rows the schema already accepted. Names no row text. */
+  private rulesFault(kind: NativeKind, items: readonly NativeRow[]): string | undefined {
+    const ids = new Set<string>();
+    for (const row of items) {
+      if (ids.has(row.id)) return "a row id is listed twice";
+      ids.add(row.id);
       const defect = nativeRowDefect(kind, row);
       if (defect) return defect;
-      for (const o of row.actions) if (!this.dispatcher?.actions?.has(o.action)) return `a row offers ${o.action}, which the connector does not declare`;
-      if (utf8(JSON.stringify(row)) > AGENT_NATIVE_ROW_MAX_BYTES) return `row ${row.id} is over ${AGENT_NATIVE_ROW_MAX_BYTES} bytes`;
+      for (const o of row.actions) {
+        if (!this.dispatcher?.actions?.has(o.action) || typeof this.dispatcher.act !== "function")
+          return `a row offers ${o.action}, which the connector does not carry out`;
+      }
     }
     return undefined;
   }
@@ -326,20 +405,23 @@ export class NativeLane {
     return token;
   }
 
-  /** Keep the ids and offers of the latest revision of a kind, for admission. A first page starts the
-   *  view; a later page adds to it only while it is still the latest. */
-  private remember(kind: NativeKind, revision: string, rows: readonly NativeRow[], first: boolean): void {
+  /** Keep frozen admission copies of the latest revision of a kind. A first page starts the view
+   *  unless a newer first page already did; a later page adds to it only while it is still the
+   *  latest. Answers whether the page belongs to the view admission now holds. */
+  private remember(kind: NativeKind, revision: string, rows: readonly NativeRow[], first: boolean, ticket: number): boolean {
     let view = this.views.get(kind);
     if (!view || view.revision !== revision) {
-      if (!first) return;
+      if (!first || ticket < (this.viewTicket.get(kind) ?? 0)) return false;
       view = { revision, rows: new Map() };
       this.views.set(kind, view);
+      this.viewTicket.set(kind, ticket);
     }
     for (const row of rows) {
       view.rows.delete(row.id);
-      view.rows.set(row.id, row);
+      view.rows.set(row.id, admitted(row));
     }
     while (view.rows.size > NATIVE_ROWS_KEPT) view.rows.delete(view.rows.keys().next().value!);
+    return true;
   }
 
   /** `native-action-state`. */
@@ -352,16 +434,7 @@ export class NativeLane {
   }
 
   private output(r: ActionRecord): NativeActionOutput {
-    this.expire(r);
     return { runtime: this.runtime ?? { id: "unbound", startedAt: 0 }, key: r.key, state: r.state };
-  }
-
-  /** A sign-in link past its expiry is gone: its state reads `unknown` until the harness settles. */
-  private expire(r: ActionRecord): void {
-    if (r.state.status === "authorizing" && r.expiresAt !== undefined && this.wall() >= r.expiresAt) {
-      r.state = { status: "unknown" };
-      this.bump();
-    }
   }
 
   /** `native-action`. */
@@ -372,7 +445,7 @@ export class NativeLane {
     const held = this.records.get(input.key);
     if (held) {
       if (held.coords !== coords) return fail("bad-request", "this key names an earlier action with other coordinates");
-      if (held.envelope === c.envelopeId) return { ok: true, data: this.output(held) };
+      if (held.caller === c.caller && held.envelope === c.envelopeId) return { ok: true, data: this.output(held) };
       return fail("failed-precondition", "this key names an earlier action; read its state with native-action-state");
     }
     const refused = this.admit(input, budget);
@@ -387,12 +460,12 @@ export class NativeLane {
     if (!this.flags().nativeActions || !d.actions?.has(input.action)) return fail("unimplemented", `this agent's connector does not carry out ${input.action}`);
     if (this.records.size >= AGENT_NATIVE_RECORDS_MAX) return fail("resource-exhausted", `this runtime holds ${AGENT_NATIVE_RECORDS_MAX} action records`);
     const view = this.views.get(kind);
-    if (!view || view.revision !== input.revision) return fail("failed-precondition", `revision ${input.revision} is not the latest view of ${kind}; read it again`);
+    if (!view || view.revision !== input.revision) return fail("failed-precondition", `that revision is not the latest view of ${kind}; read it again`);
     const row = view.rows.get(input.resourceId);
-    if (!row) return fail("not-found", `the latest view of ${kind} has no row ${input.resourceId}`);
-    const offer = row.actions.find((o) => o.action === input.action);
-    if (!offer) return fail("failed-precondition", `row ${input.resourceId} does not offer ${input.action}`);
-    if (offer.availability === "locked") return fail("failed-precondition", `${input.action} is locked on this row: ${offer.reason}`);
+    if (!row) return fail("not-found", `the latest view of ${kind} has no such row`);
+    const offer = row.offers.get(input.action);
+    if (!offer) return fail("failed-precondition", `the row does not offer ${input.action}`);
+    if (offer.locked) return fail("failed-precondition", `${input.action} is locked on this row`);
     const args = this.argsRefusal(input, row);
     if (args) return args;
     if (this.slot) return fail("unavailable", "another native action is still with the harness; read its state and try again once it settled");
@@ -400,12 +473,10 @@ export class NativeLane {
     return undefined;
   }
 
-  private argsRefusal(input: NativeActionInput, row: NativeRow): NativeFailure | undefined {
+  private argsRefusal(input: NativeActionInput, row: Admitted): NativeFailure | undefined {
     const args = input.args as Record<string, unknown>;
-    if (input.action === "setting-set") {
-      const s = row as Extract<NativeRow, { setting: string }>;
-      if (!s.choices || !(s.choices as unknown[]).includes(args.value)) return fail("bad-request", "the value is not one of the setting's choices");
-    }
+    if (input.action === "setting-set" && !row.choices?.includes(args.value as string | boolean))
+      return fail("bad-request", "the value is not one of the setting's choices");
     if (input.action === "checkpoint-restore") {
       const p = this.records.get(args.previewKey as string);
       const ok = p && p.action === AGENT_NATIVE_PREVIEW_ACTION && p.resourceId === input.resourceId && p.state.status === "preview" && p.state.restorable
@@ -416,12 +487,17 @@ export class NativeLane {
   }
 
   private handOver(input: NativeActionInput, budget: NativeBudget, c: NativeCaller, coords: string): Promise<NativeAnswer<NativeActionOutput>> {
-    const record: ActionRecord = { key: input.key, coords, envelope: c.envelopeId, action: input.action, resourceId: input.resourceId, state: { status: "applying" }, settled: false };
+    const record: ActionRecord = {
+      key: input.key, coords, caller: c.caller, envelope: c.envelopeId, action: input.action, resourceId: input.resourceId,
+      state: { status: "applying" }, answered: false, settled: false,
+    };
     this.records.set(input.key, record);
     this.slot = record;
     this.bump();
     const d = this.dispatcher!;
-    const request: NativeActRequest = { action: input.action, kind: AGENT_NATIVE_ACTION_KINDS[input.action], resourceId: input.resourceId, args: input.args, key: input.key };
+    const request: NativeActRequest = Object.freeze({
+      action: input.action, kind: AGENT_NATIVE_ACTION_KINDS[input.action], resourceId: input.resourceId, args: structuredClone(input.args), key: input.key,
+    });
     const settle = (o: NativeSettlement): void => this.settle(record, o);
     let call: Promise<NativeActResult>;
     try {
@@ -431,59 +507,92 @@ export class NativeLane {
     }
     const bound = Math.min(NATIVE_HARNESS_MS, this.remaining(budget) - NATIVE_REPLY_RESERVE_MS);
     return new Promise((resolve) => {
-      let answered = false;
-      const answer = (): void => {
-        if (answered) return;
-        answered = true;
+      let replied = false;
+      const reply = (): void => {
+        if (replied) return;
+        replied = true;
         clearTimeout(timer);
         resolve({ ok: true, data: this.output(record) });
       };
       const timer = setTimeout(() => {
-        if (!record.settled && record.state.status === "applying") { record.state = { status: "unknown" }; this.bump(); }
-        answer();
+        // The hand-over has no answer in time: unknown, and a later answer of the hand-over is ignored.
+        // Only a settlement moves it on.
+        record.answered = true;
+        if (!record.settled) this.mark(record, { status: "unknown" });
+        reply();
       }, Math.max(0, bound));
       timer.unref?.();
-      call.then((r) => { this.took(record, r); answer(); }, (e: unknown) => { this.failed(record, e); answer(); });
+      const after = (step: () => void): void => {
+        try {
+          step();
+        } catch {
+          this.warn(`native-action ${record.action}: the connector's answer could not be applied`);
+          if (!record.settled && !record.answered) { record.answered = true; this.mark(record, { status: "unknown" }); }
+        }
+        reply();
+      };
+      call.then((r) => after(() => this.took(record, r)), (e: unknown) => after(() => this.failed(record, e)));
     });
   }
 
-  /** The connector's answer to the hand-over. */
+  /** The connector's answer to the hand-over. It counts only before the bound passed. */
   private took(r: ActionRecord, result: NativeActResult): void {
-    if (r.settled) return;
-    const s = result?.status;
+    if (r.answered || r.settled) return;
+    r.answered = true;
+    const s = (result as { status?: unknown } | null | undefined)?.status;
     if (s === "applied") return this.end(r, { status: "applied" });
-    if (s === "applying") return void (r.state.status !== "applying" && this.mark(r, { status: "applying" }));
+    if (s === "applying") return; // already applying
     if (s === "authorizing" && AGENT_NATIVE_SIGN_IN_ACTIONS.includes(r.action)) {
-      const why = urlFault(result.url);
-      if (why) {
-        this.opts.warn?.(`native-action ${r.action}: the sign-in link was refused: ${why}`);
+      const res = result as Extract<NativeActResult, { status: "authorizing" }>;
+      const why = urlFault(res.url);
+      const until = validMs(res.expiresAt);
+      if (why || until === undefined) {
+        this.warn(`native-action ${r.action}: the sign-in answer was refused: ${why ?? "its expiry is not a time"}`);
         return this.mark(r, { status: "unknown" });
       }
-      const at = Math.min(result.expiresAt, this.wall() + AGENT_NATIVE_SIGN_IN_TTL_MS);
+      const at = Math.min(until, this.wall() + AGENT_NATIVE_SIGN_IN_TTL_MS);
+      if (at <= this.wall()) return this.mark(r, { status: "unknown" });
       r.expiresAt = at;
-      return this.mark(r, { status: "authorizing", url: result.url, expiresAt: iso(at) });
+      this.mark(r, { status: "authorizing", url: res.url, expiresAt: iso(at) });
+      this.expireAt(r, at);
+      return;
     }
     if (s === "preview" && r.action === AGENT_NATIVE_PREVIEW_ACTION) {
-      const at = Math.min(result.expiresAt ?? Infinity, this.wall() + AGENT_NATIVE_PREVIEW_TTL_MS);
-      r.expiresAt = at;
-      const state: NativeActionState = { status: "preview", restorable: result.restorable === true, expiresAt: iso(at),
-        ...(result.filesAffected !== undefined ? { filesAffected: result.filesAffected } : {}), ...(result.reason !== undefined ? { reason: result.reason } : {}) };
-      if (!AGENT_CONTRACTS["native-action-state"].output.validate({ runtime: { id: "x", startedAt: 0 }, key: r.key, state })) {
-        this.opts.warn?.(`native-action ${r.action}: the preview breaks the state schema`);
+      const res = result as Extract<NativeActResult, { status: "preview" }>;
+      const until = res.expiresAt === undefined ? Infinity : validMs(res.expiresAt);
+      const at = until === undefined ? undefined : Math.min(until, this.wall() + AGENT_NATIVE_PREVIEW_TTL_MS);
+      const state = at === undefined || typeof res.restorable !== "boolean" ? undefined : {
+        status: "preview" as const, restorable: res.restorable, expiresAt: iso(at),
+        ...(res.filesAffected !== undefined ? { filesAffected: res.filesAffected } : {}), ...(res.reason !== undefined ? { reason: res.reason } : {}),
+      };
+      if (!state || !AGENT_CONTRACTS["native-action-state"].output.validate({ runtime: { id: "x", startedAt: 0 }, key: r.key, state })) {
+        this.warn(`native-action ${r.action}: the preview answer breaks the state schema`);
         return this.mark(r, { status: "unknown" });
       }
+      r.expiresAt = at;
       return this.end(r, state);
     }
-    this.opts.warn?.(`native-action ${r.action}: the connector answered ${String(s)}, which this action cannot answer`);
+    this.warn(`native-action ${r.action}: the connector's answer is not one this action takes`);
     this.mark(r, { status: "unknown" });
   }
 
   private failed(r: ActionRecord, e: unknown): void {
-    if (r.settled) return;
+    if (r.answered || r.settled) return;
+    r.answered = true;
     if (e instanceof NativeRefused && (AGENT_NATIVE_REFUSAL_CODES as readonly string[]).includes(e.code))
-      return this.end(r, { status: "refused", code: e.code, reason: reasonOf(e.message) });
-    this.opts.warn?.(`native-action ${r.action}: the harness failed: ${String((e as Error)?.message ?? e)}`);
+      return this.end(r, { status: "refused", code: e.code, reason: REFUSED_REASON });
+    this.warn(`native-action ${r.action}: the harness failed`);
     this.mark(r, { status: "unknown" });
+  }
+
+  /** A sign-in link stops counting at its expiry, whether or not anyone reads it: the state becomes
+   *  `unknown`, the link is dropped, and the counter moves. */
+  private expireAt(r: ActionRecord, at: number): void {
+    clearTimeout(r.expiry);
+    r.expiry = setTimeout(() => {
+      if (!r.settled && r.state.status === "authorizing") this.mark(r, { status: "unknown" });
+    }, Math.max(0, at - this.wall()));
+    r.expiry.unref?.();
   }
 
   /** A late native outcome. It ends the record and frees the slot, once. */
@@ -491,47 +600,50 @@ export class NativeLane {
     if (r.settled) return;
     if (o?.status === "applied") return this.end(r, { status: "applied" });
     if (o?.status === "refused" && (AGENT_NATIVE_REFUSAL_CODES as readonly string[]).includes(o.code))
-      return this.end(r, { status: "refused", code: o.code, reason: reasonOf(o.reason) });
-    this.opts.warn?.(`native-action ${r.action}: a settlement that is neither applied nor a typed refusal was ignored`);
+      return this.end(r, { status: "refused", code: o.code, reason: REFUSED_REASON });
+    this.warn(`native-action ${r.action}: a settlement that is neither applied nor a typed refusal was ignored`);
   }
 
   private mark(r: ActionRecord, state: NativeActionState): void {
     r.state = state;
+    if (state.status !== "authorizing") { clearTimeout(r.expiry); r.expiry = undefined; }
     this.bump();
   }
 
   private end(r: ActionRecord, state: NativeActionState): void {
     r.settled = true;
-    r.state = state;
+    r.answered = true;
     if (state.status !== "preview") r.expiresAt = undefined;
     if (this.slot === r) this.slot = undefined;
-    this.bump();
+    this.mark(r, state);
   }
 }
 
-/** Why a sign-in link may not be shown, or undefined: an HTTPS URL of at most 2048 bytes with no
- *  user info and no fragment. */
+/** The one reason a refused state carries. The harness's own words stay with the connector, which
+ *  may hold paths, accounts or secrets; the code says which kind of refusal it was. */
+const REFUSED_REASON = "the harness refused the action and nothing changed";
+
+/** The admission copy of a validated row: its offers and, for a setting, its choices, frozen. */
+function admitted(row: NativeRow): Admitted {
+  const offers = new Map<NativeActionName, { readonly locked: boolean; readonly reason?: string }>();
+  for (const o of row.actions) offers.set(o.action, Object.freeze(o.availability === "locked" ? { locked: true, reason: o.reason } : { locked: false }));
+  const choices = (row as { choices?: (string | boolean)[] }).choices;
+  return Object.freeze({ offers, ...(choices ? { choices: Object.freeze([...choices]) } : {}) });
+}
+
+/** Why a sign-in link may not be shown, or undefined. It is the wire schema's own rule
+ *  (`AGENT_NATIVE_SIGN_IN_URL_PATTERN`, at most 2048 bytes), so the agent never stores a link the
+ *  schema would then refuse to send. */
 export function urlFault(url: unknown): string | undefined {
   if (typeof url !== "string") return "it is not a string";
   if (utf8(url) > AGENT_NATIVE_URL_MAX_BYTES) return `it is over ${AGENT_NATIVE_URL_MAX_BYTES} bytes`;
-  let u: URL;
+  if (!SIGN_IN_URL.test(url)) return "it is not an https link with a plain host and no user info or fragment";
   try {
-    u = new URL(url);
+    if (new URL(url).protocol !== "https:") return "it is not https";
   } catch {
     return "it does not parse";
   }
-  if (u.protocol !== "https:") return "it is not https";
-  if (u.username || u.password) return "it carries user info";
-  if (u.hash || url.includes("#")) return "it carries a fragment";
-  if (/[\s\p{C}]/u.test(url)) return "it carries white space or a control character";
   return undefined;
-}
-
-/** One line of at most 240 code points, the reason a refused state carries. */
-function reasonOf(message: string): string {
-  const line = String(message ?? "").replace(/[\p{C}\u2028\u2029]+/gu, " ").trim();
-  const points = Array.from(line.length ? line : "the harness refused the action");
-  return points.length > 240 ? points.slice(0, 239).join("") + "\u2026" : points.join("");
 }
 
 function withBound<T>(p: Promise<T>, ms: number): Promise<T> {

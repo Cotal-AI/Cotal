@@ -326,8 +326,8 @@ A runtime bundled with the desktop app refuses `update --self` before changing i
 Update that app with its signed platform installer so the app, CLI and runtime stay together.
 
 If npm is missing from `PATH`, `update --self` exits 1 and `update --check` reports partial results
-with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure still
-leaves the installation unchanged without failing `update --self`.
+with exit 4. Install npm or add it to `PATH`, then retry. A registry connection failure does not
+fail `update --self` or replace the CLI. A manual run can still reconcile out-of-date extensions locally.
 On Linux and macOS, an installed self-update restores owner read, write, and search access to its
 own connector directories before staging a release, and reports when it restores that access. If it
 cannot restore access, it names the directory to fix and stops before staging.
@@ -613,15 +613,22 @@ keeps a single attempt. If npm reports a refused connection to the proxy set by 
 `HTTPS_PROXY`, manual `cotal update --self` fails and leaves installed packages unchanged. Check those
 proxy settings and retry. For a refused proxy set in npm configuration, the command names the
 `https-proxy` or `proxy` setting to check and exits 0 without replacing installed packages. Cotal
-neither prints the proxy URL nor bypasses it. An unavailable registry without a confirmed proxy
-refusal remains a no-op.
+neither prints the proxy URL nor bypasses it. When the registry is unreachable and no proxy refusal
+is detected, a manual run can still reconcile out-of-date extensions locally.
 If npm is in offline mode and the latest-version lookup misses Cotal's temporary cache,
 `cotal update --self` reports that the check was skipped and exits 0. It does not retry with network
 access or replace the CLI. A manual run can restore missing or damaged bundled connectors from the
 shipped payloads. It can also repair first-party extensions at the running CLI's version from npm's
 existing cache. If the recorded spec is a tag or range, or is absent, a missing or empty entry file
-also qualifies for repair. The run uses the usual continuity checks, names any extensions it could
-not repair and does not stop agents or restart the daemon for this repair.
+also qualifies for repair.
+Whether npm is offline or the registry is unreachable, a manual self-update uses the usual
+continuity checks before reconciling version skew. It does not stop agents or restart the daemon.
+It uses the installed CLI's bundled payloads and verifies cached first-party operator archives
+against the integrity values in npm's cached metadata. Plain `cotal update` uses the same check
+when npm is offline. If an archive or its integrity value is missing, or the bytes do not match,
+the command leaves that extension unchanged and names it. For self-update, it also prints the
+retry command. If the seed generation is still old, run `cotal update` with registry access to complete seeding and
+refresh the connector copies used by your harnesses.
 Before the lookup, the updater can still recover an interrupted update or finish a pending
 extension promotion. It reports a completed promotion separately. Run the command with npm offline
 mode disabled to check for a newer release.
@@ -1355,8 +1362,10 @@ persona files. It does not contact the mesh or refresh extensions. Every `--spac
 `cotal use` offers. When the shell passes `--space=` as one word, the candidates keep that prefix.
 Every `--creds` lets the shell complete a file name. `space show`, `forget`
 and `delete` offer the spaces registered or prepared here. `config` offers its keys, and `config set color` and `config set harness` the
-values a write accepts. `docs` offers its pages, `watch --view` its views and `space add --mode` its
-modes. A channel name for `send -c`, `history` or `channel show`, `members`, `set` and `remove` comes
+values a write accepts. `docs` offers its pages and `space add --mode` its modes. `watch --view`
+offers view names. When the shell passes `--view=` as one word, each name keeps the prefix.
+`send` likewise keeps `--channel=` or `--role=` when completing a destination in one word.
+A channel name for `send -c`, `history` or `channel show`, `members`, `set` and `remove` comes
 from the channels the target space's personas declare, as `spawn` reads them, so a space prepared
 and not started offers its own. The broker keeps the others, so a persona that declares only `>`
 offers none. A

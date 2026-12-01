@@ -338,6 +338,7 @@ export type ManagerServiceStatus = {
   instanceId?: unknown;
   runtime?: unknown;
   stopImpact?: unknown;
+  slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string };
   staticReconciliation?: {
     state?: unknown;
     lastSweep?: { error?: unknown };
@@ -436,6 +437,8 @@ async function managerHealth(target: MeshTarget, context: LocalProcessContext, c
     facts.push(`service instance ${served.instanceId ?? "unreported"}`);
     facts.push(`runtime ${served.runtime ?? "unreported"}`);
     facts.push(...managerStopImpactFacts(served.stopImpact));
+    if (served.slotLimit?.aboveLimit) facts.push(`above the Manager's new-spawn slot limit of ${served.slotLimit.maxAgents}`);
+    if (served.slotLimit?.warning) facts.push(served.slotLimit.warning);
     const reconcile = served.staticReconciliation;
     if (!reconcile) {
       facts.push("static reconciliation not reported by this manager build");
@@ -723,7 +726,8 @@ export async function printComponentHealth(selected: Selected, preflight: Select
         const { message, remedy } = workspaceErrorParts({ kind: "target", error: e });
         return printComponents([{ ...moved, facts: [...moved.facts, remedy === undefined ? message : `${message} - ${displayRemedy(remedy)}`] }]);
       }
-      const verdict = e.code === "not-started" ? "absent" : "refused";
+      const reason = e.code === "not-started" && e.details.rootProblem === "inaccessible" ? "inaccessible" : e.code;
+      const verdict = reason === "not-started" ? "absent" : "refused";
       const { message, remedy } = workspaceErrorParts({ kind: "target", error: e });
       const step = verdict === "absent" ? selectedHint : remedy === undefined ? undefined : displayRemedy(remedy);
       const diagnostic = e.code === "unknown-space" ? "the component status target is not registered"
@@ -731,7 +735,7 @@ export async function printComponentHealth(selected: Selected, preflight: Select
         : e.code === "not-started" ? "the component status target is not available"
         : undefined;
       if (diagnostic !== undefined) recordTelemetryError(diagnostic);
-      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], diagnostic === undefined ? undefined : targetErrorCode(e.code));
+      return printComponents([{ name: "target", verdict, facts: [reason, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], targetErrorCode(e.code));
     }
     if (e instanceof UnregisteredRoot)
       return printComponents([{ name: "target", verdict: "refused", facts: ["unregistered-root", `no space is registered or prepared here for ${e.root}`] }]);
