@@ -136,6 +136,7 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
   else { fail++; console.log(`  ✗ FAIL: ${name}`, extra ?? ""); }
 };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const canTestFolderPermissions = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
 
 const PORT = await pickFreePort();
 const SERVER = `nats://127.0.0.1:${PORT}`;
@@ -461,7 +462,7 @@ try {
   const unknownAgent = await post(`${PUBLIC}/exchange`, { owner: OWNER, actor: "ghost", actorToken: secret.actorToken });
   check("an unknown agent is refused with the SAME sentence (no existence oracle)",
     unknownAgent.status === 401 && unknownAgent.body.error === wrongSecret.body.error, { unknownAgent: unknownAgent.body, wrongSecret: wrongSecret.body });
-  if (typeof process.getuid !== "function" || process.getuid() === 0) {
+  if (!canTestFolderPermissions) {
     console.warn("SKIP: public exchange row-space EACCES needs an unprivileged user");
   } else {
     const folder = managedActorLedgerDir(dir);
@@ -896,7 +897,7 @@ try {
 }
 
 // Counts, not just "no failures": a cell that stops running stops protecting anything.
-const EXPECTED = 127;
+const EXPECTED = canTestFolderPermissions ? 128 : 127;
 console.log(`\nremote-exchange smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED) {
   console.log(`  ✗ FAIL: expected ${EXPECTED} cells, ran ${pass + fail} - a cell was added or silently skipped`);
