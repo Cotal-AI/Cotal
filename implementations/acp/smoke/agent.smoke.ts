@@ -1401,6 +1401,33 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
     check(stillOpen ? "ACP_SAME_RUNTIME_NEWER_COUNTER control: a prompt the newer list still names open is asked once" : "ACP_SAME_RUNTIME_NEWER_COUNTER: a full read landing after the same process's counter moved to open:0 is not asked", stillOpen ? asked.length === 1 : asked.length === 0, asked);
     prompts.delete(pid);
   }
+  // Review-6 X3 (ACP_PRESENCE_GAP_SAME_CURSOR): presence loses the counter for a moment and comes
+  // back at the same runtime and seq. A prompt opened just before the gap, whose full read lands in
+  // it, is dropped then; back at the same cursor the list is read again and the prompt is asked.
+  {
+    const pid = "p9";
+    prompts.set(pid, promptOf(pid));
+    let releaseGap!: () => void;
+    const gapGate = new Promise<void>((r) => { releaseGap = r; });
+    let gated = true;
+    space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === pid && gated ? gapGate.then(() => ({ prompt: promptOf(pid) })) : listed!(s2, command, args);
+    seq += 1;
+    const gapSeq = seq;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: gapSeq });
+    await tick(400);
+    const before = c.asked.length;
+    space.counters.delete(seat.actor);
+    gated = false;
+    releaseGap();
+    await tick(400);
+    const askedInGap = c.asked.length - before;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: gapSeq });
+    await tick(700);
+    const asked = c.asked.slice(before).map((a) => a.toolCall.title);
+    check("ACP_PRESENCE_GAP_SAME_CURSOR: nothing is asked while presence shows no counter (control)", askedInGap === 0, askedInGap);
+    check("ACP_PRESENCE_GAP_SAME_CURSOR: back at the same runtime and seq, a still-open prompt is read again and asked", asked.length === 1, asked);
+    prompts.delete(pid);
+  }
   space.onAgentCall = listed;
   space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: 7 });
   space.present.set(seat.actor, "idle");

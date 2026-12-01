@@ -126,7 +126,9 @@ export class PromptFollower {
     }
     const fresh = open.filter((summary) => !this.asked.has(summary.id) && !this.held.has(summary.id));
     const read = await Promise.all(fresh.map((summary) => this.fetch(summary.id, out.runtime.id, out.seq)));
-    if (read.every(Boolean)) this.read = { runtime: out.runtime.id, seq: out.seq };
+    // The list counts as read only while presence still shows its runtime: one that went away during
+    // the reads (a gap, or another process) leaves nothing that marks the list read.
+    if (read.every(Boolean) && this.current(out.runtime.id)) this.read = { runtime: out.runtime.id, seq: out.seq };
     this.release();
   }
 
@@ -182,6 +184,9 @@ export class PromptFollower {
       this.held.delete(id);
       this.log(`${this.seat.name}: prompt ${id} not asked: its process is no longer the seat's`);
     }
+    // With no counter, the gap may pass with the same process at the same counter (SPEC 13.22), and
+    // what was dropped must then be read again: the list read is forgotten along with what it held.
+    if (runtime === undefined) this.read = undefined;
   }
 
   /** Ask each held prompt while a turn runs, without waiting for the answers. Presence is read again
