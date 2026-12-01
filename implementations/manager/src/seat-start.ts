@@ -221,7 +221,8 @@ export class SeatStart {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", connectorLaunchRestriction, undefined, "not-executed");
       return { ok: false, error: connectorLaunchRestriction };
     }
-    // Read here, beside the connector, so the capacity check and the reserve below take no new await.
+    // Resolve the run binding before launch preflight. The host checks here are fail-fast;
+    // the check beside the reservation is binding.
     const run = await this.spawnRun(authenticatedCaller, opts.runId);
     if (run !== undefined && "refused" in run) return { ok: false, error: `spawn: ${run.refused}` };
     const bound = await this.staticSpawnBound(authenticatedCaller, run);
@@ -242,9 +243,8 @@ export class SeatStart {
       if (occupancy.used >= MAX_AGENTS) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     }
 
-    // Harness preflight before reserving a slot or minting — a missing `claude`/`opencode` binary
-    // fails here with a clear name, not obscurely at process spawn. No fallback. All synchronous, so
-    // the reserve gate stays atomic. (The connector itself was resolved up top, before the capacity gate.)
+    // Check the harness before reserving a slot or minting. A missing `claude` or `opencode`
+    // binary is named here rather than discovered at process spawn. There is no fallback.
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return { ok: false, error: this.harnessUnavailableError(harness.refusal, opts.route) };
     // Resume is a connector capability: reject an unsupported resume HERE, before the reserve/mint, so

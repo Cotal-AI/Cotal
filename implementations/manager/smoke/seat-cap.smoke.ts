@@ -1,19 +1,13 @@
 /**
- * MANAGER SEAT CAP smoke. Run: pnpm smoke:seat-cap   (build first; it drives bin/cotal.ts, which
- * imports dist, and it boots its own broker and real seat processes.)
+ * MANAGER SEAT CAP smoke. Run: pnpm smoke:seat-cap (build first; bin/cotal.ts imports dist).
  *
- * A manager bounds the HOST with MAX_AGENTS, and nothing bounded ONE OWNER'S share of it. Measured
- * on this tree at 43a3e79e4 against a private stack: four `cotal spawn -d` for one owner, each
- * `exit 0 outcome=ok`, with a fourth admitted after a stop. On a manager hosting several owners
- * that lets the first one to ask take every slot, and the owners that arrive later read the host
- * ceiling's refusal, which tells them to despawn a seat they do not own.
+ * The host ceiling bounds all managed launches. The per-owner cap bounds how many seats one
+ * owner can hold and reports that owner's count and remedy when it refuses a launch.
  *
- * The cap closes that: live seats this manager supervises for one owner, refused at accept with
- * the owner's count, the cap and a remedy that names what THAT owner can do.
- *
- * WHAT THIS GRADES, against a real broker, a real Manager and real seat processes:
- *   1  THE FIXTURE. The default admits more than any cap below, so every refusal here is the cap
- *      and not the host ceiling, and a single-owner mesh keeps the slots it had.
+ * WHAT THIS GRADES, against a real broker and Manager. The per-owner cells use real seat processes;
+ * cell 6b uses in-memory runtime handles so it can fill the host without starting dozens of processes.
+ *   1  THE FIXTURE. The default admits more than the per-owner caps under test, so the per-owner
+ *      refusals are not host-ceiling refusals.
  *   2  THE CEILING. Two launches land, the third refuses `resource-exhausted` carrying
  *      {owner, seats, cap} and `not-executed`.
  *   3  NOTHING LEFT BEHIND. The refusal reserves no name and the owner's count is unchanged.
