@@ -1510,7 +1510,8 @@ The client reads `refusal` when it is `"definitive"` or `"transient"` and falls 
 the `error` text when `refusal` is absent or holds any other value. Issuers do not emit `refusal`
 in this revision. Either recognized value applies even when there is no `error` field. A fallback
 refusal of "unknown agent or wrong secret" retains the connection. The seat closes that connection
-only if the next attempt, after the normal retry interval, receives the same refusal. An HTTP 401
+only if the next attempt, after the normal retry interval, receives the same refusal. An intervening
+rate limit, server error, timeout, or other different answer resets confirmation. An HTTP 401
 or 403 classified as a definitive refusal of the seat's identity, whether by `refusal: "definitive"`
 or by a proven refusal such as narrowed delegation or a retired lifecycle in `error`, makes a
 cooperating endpoint discard its bearer and close the resident connection immediately. An HTTP 401
@@ -1529,11 +1530,13 @@ with no grace period. Each pass scans at most 64 receipt sequence entries before
 milliseconds, and a complete pass waits at most one second before starting the next pass, so
 detection grows linearly with active receipt count (past one second above roughly 640 receipts,
 with up to four concurrent evictions in flight). An unreachable reader, local row-space fault, or
-unclassified store error retains the receipt and retries without an eviction decision. Row-level
-read faults before secret verification on `/exchange` refuse with the same 401 and peer-budget
-charge as an absent grant. Row-space or post-secret row-read faults on `/exchange` answer 503 with
-an integer-seconds `Retry-After` header and a fixed error sentence rather than a definitive 401
-refusal. Filesystem paths and errno details remain in the authority log. A stream-not-found
+unclassified store error retains the receipt and retries without an eviction decision. On
+`/exchange`, invalid row-space shape and row-level read faults before secret verification return
+the same 401 body and peer-budget charge as an absent grant. This includes a row-level read
+fault when the authority rechecks the secret and current row after reading the routing state.
+Transient filesystem failures inspecting a row-space directory or reading a spawner's row after
+secret verification return 503 with an integer-seconds `Retry-After` header and a fixed error
+sentence. Filesystem paths and errno details for these faults remain in the authority log. A stream-not-found
 response alone does not prove a live connection lost its authority.
 The authority requests verified native eviction through delivery-admin for the exact broker
 connection. An unanswered target broker does not verify absence. Lifecycle retirement also evicts

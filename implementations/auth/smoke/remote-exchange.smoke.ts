@@ -248,13 +248,20 @@ try {
   // and `--exchange-public-port 0` on purpose: both faces take OS-assigned ports, which is also
   // what makes B's "endpoints.url is finalized after bind" assertion meaningful.
   const publicPort = await pickFreePort();
+  const directoryFaultLogs = new Set<string>();
   authChild = spawn(
     process.execPath,
     [...process.execArgv, SELF, "auth-service", "--space", SPACE, "--server", SERVER,
      "--exchange-public-port", String(publicPort), "--exchange-public-url", PUBLIC_URL,
      "--exchange-trusted-proxy"],
-    { cwd: root, env: childEnv, stdio: "ignore" },
+    { cwd: root, env: childEnv, stdio: ["ignore", "ignore", "pipe"] },
   );
+  const { createInterface } = await import("node:readline");
+  createInterface({ input: authChild.stderr! }).on("line", (line) => {
+    for (const folder of [managedActorLedgerDir(dir), join(dir, "chat-sessions")]) {
+      if (line.includes("row space refused before secret check") && line.includes(`${folder}:`)) directoryFaultLogs.add(folder);
+    }
+  });
   let info: ReturnType<typeof loadAuthServiceInfo>;
   {
     const end = Date.now() + 20000;
@@ -474,6 +481,8 @@ try {
         check(`linked ${label} row space sends the ordinary pre-secret 401 without the authority path`,
           replies.every(({ status, headers, body }) => status === 401 && headers.get("retry-after") === null &&
             JSON.stringify(body) === JSON.stringify(unknownAgent.body)), replies.map(({ status, body }) => ({ status, body })));
+        for (let i = 0; i < 10 && !directoryFaultLogs.has(folder); i++) await wait(50);
+        check(`linked ${label} row-space path is retained in the authority log`, directoryFaultLogs.has(folder));
       } finally { unlinkSync(folder); }
     } finally { renameSync(saved, folder); }
   }
@@ -912,7 +921,7 @@ try {
 }
 
 // Counts, not just "no failures": a cell that stops running stops protecting anything.
-const EXPECTED = canTestFolderPermissions ? 130 : 129;
+const EXPECTED = canTestFolderPermissions ? 132 : 131;
 console.log(`\nremote-exchange smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED) {
   console.log(`  ✗ FAIL: expected ${EXPECTED} cells, ran ${pass + fail} - a cell was added or silently skipped`);

@@ -287,7 +287,9 @@ present and falls back to matching the `error` text when `refusal` is absent or 
 value (this release reads `refusal` without emitting it). Either recognized value applies even
 without an `error` field. A definitive exchange refusal closes the existing connection immediately.
 If the exchange only says "unknown agent or wrong secret", the seat waits for the next normal
-retry and closes only if it gets the same answer again. An unreachable or restarting authority, or
+retry and closes only if it gets the same answer again. A different answer, rate limit, server
+error, or timeout resets the confirmation, so a removed seat can remain connected until its broker
+credential expires. An unreachable or restarting authority, or
 `refusal: "transient"`, does not close it. While renewal fails it retries with growing, randomized
 waits of up to a minute, and the broker closes the connection when its credential expires. If the
 broker connection drops sooner, the seat cannot reconnect until the authority is available.

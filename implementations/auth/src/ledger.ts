@@ -940,15 +940,22 @@ export function ledgerAuthorizeAgentExchange(
 ): AuthorizedAgentExchange | Promise<AuthorizedAgentExchange> {
   const deny = () =>
     definitiveLedgerRefusal("agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant");
-  assertSessionsDirectory(dir);
-  const managedSpace = assertRowSpaceDirectory(dir, "managed-agent");
+  let managedSpace: string | undefined;
+  try {
+    assertSessionsDirectory(dir);
+    managedSpace = assertRowSpaceDirectory(dir, "managed-agent");
+  } catch (e) {
+    // A definite directory-shape refusal has the same public response as a missing grant.
+    // Filesystem failures with an OS cause still reach the exchange's retryable 503 path.
+    if (!isDefinitiveLedgerRefusal(e) && !(e instanceof EpEnvelopeError && e.cause === undefined)) throw e;
+    console.error(`auth-service: agent exchange row space refused before secret check: ${e instanceof Error ? e.message : String(e)}`);
+    throw deny();
+  }
   let row: ActorRow | undefined;
   try {
     // Reader isolation: a chat alias or unreadable per-actor row before secret verification refuses
     // with the SAME counted 401 sentence as a missing row, so an unauthenticated caller cannot tell
-    // whether an actor or chat row exists or bypass the face's refused-exchange budget. Whole
-    // row-space directory faults (`assertRowSpaceDirectory` above) behave identically for existing
-    // and absent actors and propagate as 503.
+    // whether an actor or chat row exists or bypass the face's refused-exchange budget.
     if (chatSessionAliasPresent(dir, owner, actor)) throw deny();
     row = managedSpace ? findManagedActor(dir, owner, actor) : undefined;
   } catch (e) {
