@@ -36,9 +36,9 @@ function qualifiedBinary(opts: Pick<LaunchOpts, "resolvedBinaries">, env: Record
   return version.status === 0 && named === STRUCTURED_VERSION ? bin : undefined;
 }
 
-export function claudeSeatModes(opts: Pick<LaunchOpts, "resolvedBinaries" | "envAllow"> = {}) {
-  const rows = [{ id: "interactive", label: "Interactive terminal" }];
-  if (qualifiedBinary(opts, launchEnv({ envAllow: opts.envAllow }))) rows.push({ id: "structured", label: "Structured session" });
+export function claudeSeatModes(opts: Pick<LaunchOpts, "resolvedBinaries"> = {}): readonly { id: string; label: string }[] {
+  const rows = [{ id: "interactive", label: "Interactive" }];
+  if (qualifiedBinary(opts, launchEnv())) rows.push({ id: "structured", label: "Structured" });
   return rows;
 }
 

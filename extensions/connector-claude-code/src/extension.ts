@@ -13,7 +13,7 @@ import { imageFolder } from "./turn-images.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
-import { buildStructuredLaunch, claudeSeatMode, PERMISSION_MODE_ID } from "./structured-launch.js";
+import { buildStructuredLaunch, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
 
 export { CLAUDE_PROVIDER_KEYS };
 
@@ -97,7 +97,7 @@ function modelFlags(opts: LaunchOpts, passthrough: readonly (readonly [string, s
  * wakes on incoming peer messages. Self-registers on import; the manager resolves it
  * by agent type "claude".
  */
-export const claudeConnector: Connector = {
+export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } = {
   kind: "connector",
   name: "claude",
   setup: { kind: "connector-setup", name: "claude" },
@@ -151,6 +151,7 @@ export const claudeConnector: Connector = {
   waitsForOperator: (launchOptions) => (launchOptions?.resume === "" ? "Claude's session picker" : undefined),
 
   supportsLaunchValidation: true,
+  seatModes: claudeSeatModes,
   fixedOptions: [PERMISSION_MODE_ID],
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     if (claudeSeatMode(opts.launchOptions?.["seat-mode"]) === "structured") {
