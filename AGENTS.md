@@ -268,6 +268,19 @@ supersede a plan, update its row there in the same change; add a `planned` row f
 **Commit the plan file and its STATUS row together as their own `.internal` commit** (a
 `plans: …` message) as you make the change — never leave plan/STATUS edits uncommitted in the
 shared submodule working tree, where another agent's commit could sweep in your half-done work.
+- **Keep Linear current, always.** Linear is the task tracker for every agent that works on this
+project. GitHub holds the code, the pull requests and the evidence, and it is not a second task
+list. Update the Linear issue in the same step as the event, never as a sweep later:
+  - when you start work, set the issue to In progress. Create the issue first if there is none;
+  - when a pull request opens or its head changes, link it on the issue;
+  - at a review verdict, a landing, a blocker or an owner decision, add a short dated checkpoint.
+  Read the clock before you write the time;
+  - a question for the owner is its own issue in the state Needs you, assigned to them;
+  - a fix that landed and is not released yet stays In progress and says so. Done means the
+  result is verified.
+
+  An agent without Linear access reports each of these moments to its coordinator, who records
+  it. Live work never sits at New or Ready.
 
 ## Closing out a lane
 
