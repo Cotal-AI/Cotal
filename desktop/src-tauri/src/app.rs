@@ -129,6 +129,10 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         Err(_) => return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_INTERRUPTED","message":"Run the installer again to finish updating Cotal."}})),
     };
     if setup_interrupted {
+        // The handover is open while every setup runs. Only one that is no longer running was interrupted.
+        if crate::setup_state::running() {
+            return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_RUNNING","message":"Cotal is being updated. This window updates when it finishes."}}));
+        }
         return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{"code":"SETUP_INTERRUPTED","message":"Run the installer again to finish updating Cotal."}}));
     }
     let entry = runtime.join("dist").join("cotal.js");

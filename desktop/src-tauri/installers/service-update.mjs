@@ -31,9 +31,9 @@ const script = fileURLToPath(new URL('service-task.ps1', import.meta.url));
 const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath')), COTAL_SETUP_ROOT: root, COTAL_SETUP_VERSION: targetVersion };
 const write = (file, value) => { const temp = `${file}.${process.pid}.tmp`; writeFileSync(temp, `${JSON.stringify(value)}\n`); renameSync(temp, file); };
-const task = action => {
+const task = (action, extra = {}) => {
   lastStep = `task:${action}`;
-  try { return JSON.parse(execFileSync(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action], { env, windowsHide: true, encoding: 'utf8', timeout: 30_000, maxBuffer: 256 * 1024 })); }
+  try { return JSON.parse(execFileSync(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Action', action], { env: { ...env, ...extra }, windowsHide: true, encoding: 'utf8', timeout: 30_000, maxBuffer: 256 * 1024 })); }
   catch (error) { throw new Error(`The owned task could not complete ${action}: ${String(error.stderr ?? error.message).trim()}`); }
 };
 let state;
@@ -197,10 +197,31 @@ function reopenedApps(rows, launcher) {
   // app window: the census tells it apart by its parent, the Task Scheduler, never another Cotal process.
   return rows.filter(row => row.path.toLowerCase() === desktop && !(launcher && row.pid === launcher.pid && row.birth === launcher.birth) && !(row.daemon === true));
 }
+/** Ends exactly these census rows. The owned task opens each process once and, through that one handle,
+ *  checks it is still the same program started at the same time, then ends it and waits for it to exit,
+ *  so a process id reused since the census is never ended. Returns the process ids it ended. */
+function endOwned(rows) {
+  if (!rows.length) return [];
+  const result = task('end', { COTAL_SETUP_END: JSON.stringify({ targets: rows.map(({ pid, birth, path }) => ({ pid, birth, path })) }) });
+  if (!Array.isArray(result?.ended)) throw new Error('The owned task returned an invalid end response.');
+  return result.ended;
+}
 function endReopenedApps(rows) {
-  let ended = 0;
-  for (const row of reopenedApps(rows, state.launcher)) { try { process.kill(row.pid); ended++; } catch { /* It exited, or the next census reports it. */ } }
-  return ended;
+  return endOwned(reopenedApps(rows, state.launcher));
+}
+/** close-app, before each pass of the copy. It never refuses the update and never writes a result: if
+ *  the census or the end fails, the copy goes on, and a window still holding a file is met by the
+ *  copy's own retries and, at worst, code 25, which opens the app to finish the update. */
+function closeReopenedApps() {
+  lastStep = 'close-app';
+  try {
+    const scan = task('census');
+    if (!Array.isArray(scan?.processes)) throw new Error('The owned task returned an invalid census response.');
+    const ended = endReopenedApps(scan.processes).length;
+    return ended ? `Closed ${ended} Cotal window(s) opened during the update.` : 'No Cotal window was opened during the update.';
+  } catch (error) {
+    return `Cotal windows opened during the update could not be checked (${error.message}). Setup continues.`;
+  }
 }
 /**
  * Runs after setup has closed the app and before it replaces any file. A bridge the app started can
@@ -223,12 +244,15 @@ async function drain() {
     const scan = task('census');
     if (!Array.isArray(scan?.processes)) throw new Error('The owned task returned an invalid census response.');
     let running = scan.processes.filter(row => row.pid !== process.pid);
-    if (endReopenedApps(running)) running = running.filter(row => !reopenedApps([row], state.launcher).length);
+    // A failed end leaves the process in the next census, and the limit below decides.
+    let closed = [];
+    try { closed = endReopenedApps(running); } catch { /* reported by the next pass if it still runs */ }
+    if (closed.length) running = running.filter(row => !closed.includes(row.pid));
     if (running.length === 0) return;
     const elapsed = Date.now() - started;
     if (!ended && elapsed >= DRAIN_GRACE_MS) {
       ended = true;
-      for (const row of running) if (recorded.get(row.pid) === row.birth) { try { process.kill(row.pid); } catch { /* It exited, or the next pass reports it. */ } }
+      try { endOwned(running.filter(row => recorded.get(row.pid) === row.birth)); } catch { /* reported by the next pass if it still runs */ }
     }
     if (elapsed >= DRAIN_LIMIT_MS) {
       const names = running.map(row => `${row.name} (${row.pid})`).join(', ');
@@ -319,10 +343,7 @@ try {
     // Ends installed app windows opened again during the copy; never the launcher, never anything else.
     state = JSON.parse(readFileSync(stateFile, 'utf8'));
     if (state.schema !== 1 || state.installPath !== root || state.phase !== 'copying') throw new Error('The setup handover is missing or not copying.');
-    const scan = task('census');
-    if (!Array.isArray(scan?.processes)) throw new Error('The owned task returned an invalid census response.');
-    const ended = endReopenedApps(scan.processes);
-    if (ended) { await delay(1000); process.stdout.write(`Closed ${ended} Cotal window(s) opened during the update.\n`); }
+    process.stdout.write(`${closeReopenedApps()}\n`);
   } else if (mode === 'finish' || mode === 'abort') {
     if (mode === 'abort' && !existsSync(stateFile)) { outcome(0, 'Setup cancelled. No service state changed.', 'cancelled'); }
     else await finish(mode === 'abort');

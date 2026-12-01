@@ -69,6 +69,10 @@ test("a program still running from the installation is named as the thing to clo
     "Setup code 24: x. No files were replaced by this run. The background service stays off until setup finishes, so run the update again once that program has closed.",
   ]) assert.doesNotMatch(appliedUpdateSummary({ ...receipt, reason }, "0.164.8", undefined)!, /Nothing changed/);
   assert.match(appliedUpdateSummary({ ...receipt, reason: "Setup code 24: x. No files were replaced. The previous version is still installed. Its background service was not running before the update, so it was left off." }, "0.164.8", undefined)!, /Nothing changed/);
+  // Prepare's code 21 says it only when its own recovery was confirmed (no "Recovery was not confirmed").
+  const unconfirmed = { ...receipt, reason: "Setup code 21: Close programs using this installation before retrying: node.exe (5724). No files were replaced. Recovery was not confirmed: The owned task could not complete enable. Run the installer again." };
+  assert.equal(updateStillClosing(unconfirmed), true);
+  assert.equal(appliedUpdateSummary(unconfirmed, "0.164.8", undefined), "Cotal 0.164.9 wasn't installed because a Cotal command or program is still running from this installation. Close it, then choose Try again.");
   // Other code-21 refusals keep their own row.
   assert.equal(updateStillClosing({ ...receipt, reason: "Setup code 21: Another Cotal setup is running. Wait for it to finish, then retry." }), false);
   assert.equal(updateStillClosing({ ...receipt, phase: "installed" }), false);

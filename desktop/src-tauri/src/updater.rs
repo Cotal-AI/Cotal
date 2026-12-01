@@ -144,7 +144,10 @@ mod configured {
         if matches!(crate::native_presence::transient(app), Ok(true)) {
             if let Ok(mut pending) = state.pending.lock() { pending.view.move_required = Some(true); }
         }
-        let saved = match receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) {
+        // A window opened while setup still runs must not read the update result: setup has not written it
+        // yet, so it would be recorded as failed. The receipt stays for the app setup opens when it ends.
+        let saved = if crate::setup_state::running() { Ok(None) } else { receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) };
+        let saved = match saved {
             Ok(Some(receipt)) => {
                 #[cfg(target_os = "windows")]
                 let receipt = {

@@ -71,8 +71,8 @@ export function nativeStub(scenario) {
       if (command.startsWith("plugin:")) return null;
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
-      // run_request refuses every request while setup is interrupted, before it starts a bridge (app.rs).
-      if (state.statusRefusal?.code === "SETUP_INTERRUPTED") return fail(state.statusRefusal.code, state.statusRefusal.message);
+      // run_request refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
+      if (["SETUP_INTERRUPTED", "SETUP_RUNNING"].includes(state.statusRefusal?.code)) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
       if (request.op === "status" && state.stopReadyForMs && state.stopRequestedAt && Date.now() - state.stopRequestedAt >= state.stopReadyForMs) {
         state.serviceStopped = true;
@@ -1417,6 +1417,35 @@ export const scenarios = [
       assert.match(row, /a Cotal command or program is still running from this installation\. Nothing changed\. Close it, then choose Try again\./);
       assert.doesNotMatch(row, /node\.exe|\(\d+\)|Setup code/);
       assert.equal(await page.locator("#applied-update-retry").isVisible(), true);
+    } },
+  // The same refusal when prepare could not confirm it put the previous service back: the row must not
+  // claim that nothing changed.
+  { name: "update-still-closing-unconfirmed",
+    state: { recordApplyVersion: true, installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 21: Close programs using this installation before retrying: node.exe (5724). No files were replaced. Recovery was not confirmed: The owned task could not complete enable. Run the installer again." },
+      appUpdate: { phase: "available", version: "0.161.0" } },
+    expect: async page => {
+      await page.waitForFunction(() => !document.querySelector("#applied-update")?.hidden);
+      const row = await page.locator("#applied-update").textContent();
+      assert.equal(row, "Cotal 0.161.0 wasn't installed because a Cotal command or program is still running from this installation. Close it, then choose Try again.");
+      assert.doesNotMatch(row, /Nothing changed/);
+    } },
+  // The app opened while setup is still running (the Start menu during an update): the handover is open,
+  // so every bridge request is refused, but this is an update in progress, not an interrupted one. The
+  // window says so, offers no installer, and reads no update result yet.
+  { name: "update-setup-running",
+    state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+      statusRefusal: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." },
+      appUpdate: { phase: "idle" } },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#recover")?.textContent === "Check again");
+      const main = await page.locator("main").innerText();
+      assert.match(main, /Cotal is being updated/);
+      assert.match(main, /Setup is still replacing Cotal's files\. Check again once it finishes\./);
+      assert.doesNotMatch(main, /Setup was interrupted|Download installer|didn't finish updating/i);
+      assert.equal(await page.locator("#setup-installer").isVisible(), false);
+      assert.equal(await page.evaluate(() => (window.__renderState.appApplies ?? []).length), 0);
+      assert.equal(await page.evaluate(() => (window.__renderState.openedUrls ?? []).length), 0);
     } },
   ...["checking", "current", "downloading", "ready", "preparing", "unconfigured", "failed", "off"].map(phase => ({
     name: `app-updater-${phase}`,

@@ -21,7 +21,9 @@ const baseCandidate = process.env.COTAL_SETUP_CANDIDATE;
 // drain-reopen opens the app again while setup waits, which setup ends and completes (main completes it too).
 // copy-exe-held and copy-held hold a file open across the copy: the app executable (B1, no dialog may
 // appear) and a runtime file (code 25 is reached, the service stays off, and the app opens to say so).
-const holdCells = ['copy-exe-held', 'copy-held', 'recover-drain-unrelated'];
+const holdCells = ['copy-exe-held', 'copy-held', 'copy-reopen', 'recover-drain-unrelated'];
+// copy-reopen is copy-held with the app opened again during the copy's retries, as the Start menu would:
+// each pass ends that window first, so setup still stops with code 25 and opens exactly one app, visibly.
 // recover-drain-unrelated first stops a copy partway (code 25), then runs the update again while a program
 // setup never recorded runs from the installation: drain must refuse without restarting the previous
 // service on the partly replaced files, and leave the handover open (B5).
@@ -762,6 +764,23 @@ try {
           }
         })();
       }
+      if (cell === 'copy-reopen') {
+        // Reopen the app once the file is held and a close-app pass has run (each pass logs on exit), so a
+        // later pass, among the copy's retries, meets the reopened window.
+        const started = Date.now();
+        void (async () => {
+          while (Date.now() - started < 180_000 && !reopened) {
+            if (holder && existsSync(join(setupHome, 'helper.log')) && readText(join(setupHome, 'helper.log')).includes('"mode":"close-app"')) {
+              reopened = spawn(join(root, 'cotal-desktop.exe'), [], { env, stdio: 'ignore', windowsHide: false });
+              report.reopened = { pid: reopened.pid, startedAt: new Date().toISOString() };
+              reopened.once('exit', (code, signal) => { report.reopened.exitedAt = new Date().toISOString(); report.reopened.code = code; report.reopened.signal = signal; save(); });
+              save();
+              return;
+            }
+            await delay(100);
+          }
+        })();
+      }
       result = await runUpdateModeSetup(candidate, app);
     } else result = await runUser(candidate, ['/S'], 420_000);
     if (stopExternalSpawner) stopExternalSpawner();
@@ -799,6 +818,11 @@ try {
       check('A cleared Create desktop shortcut leaves no desktop shortcut', !existsSync(report.desktopShortcut));
       const startMenu = JSON.parse((await required(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "@(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Programs')) -Recurse -Filter 'Cotal.lnk' -ErrorAction SilentlyContinue).Count | ConvertTo-Json"])).stdout.trim());
       check('The Start menu shortcut is still created', startMenu >= 1);
+    }
+    if (cell === 'copy-reopen') {
+      check('The app was reopened while the copy was retrying', report.reopened?.pid !== undefined);
+      check('A pass of the copy ended the reopened window', report.reopened?.exitedAt !== undefined);
+      // The relaunch check below then sees one visible app: the one setup opened after code 25.
     }
     if (cell === 'drain-reopen') {
       check('The app was reopened while setup prepared', report.reopened?.pid !== undefined);

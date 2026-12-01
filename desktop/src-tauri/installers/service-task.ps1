@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][ValidateSet('inspect','disable','enable','start','census','recover')][string]$Action)
+param([Parameter(Mandatory=$true)][ValidateSet('inspect','disable','enable','start','census','end','recover')][string]$Action)
 function Write-SetupStep([string]$Step) {
   try {
     $elapsed=[long]([DateTime]::UtcNow-[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()).TotalMilliseconds
@@ -83,16 +83,8 @@ try {
   Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
   Write-SetupStep 'module-cim'
   Import-Module "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1"
-  function Read-OwnedProcesses {
-    Write-SetupStep 'process-list'
-    if (!(Test-Path -LiteralPath $root -PathType Container)) {
-      return @{ processes=@(); skipped=@(); executableNames=@() }
-    }
-    $exeSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.exe')) {
-      $null = $exeSet.Add([string]$file.Name)
-    }
-    $rows = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath,Name,CreationDate,CommandLine)
+  function Add-CensusType {
+    if ('CensusProcess' -as [type]) { return }
     $savedCurrentDir = [Environment]::CurrentDirectory
     try {
       [Environment]::CurrentDirectory = $PSHOME
@@ -115,11 +107,17 @@ public static class CensusProcess {
   public static extern uint GetFinalPathNameByHandleW(IntPtr file, StringBuilder path, uint size, uint flags);
   [DllImport("kernel32.dll", SetLastError = true)]
   public static extern bool CloseHandle(IntPtr handle);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern bool TerminateProcess(IntPtr process, uint exitCode);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  public static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
 }
 '@
     } finally {
       [Environment]::CurrentDirectory = $savedCurrentDir
     }
+  }
+  function Get-FinalRoot {
     $finalRoot = $null
     $rootHandle = [CensusProcess]::CreateFileW($root, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
     if ($rootHandle -eq [IntPtr]::new(-1) -or $rootHandle -eq [IntPtr]::Zero) {
@@ -140,6 +138,20 @@ public static class CensusProcess {
     if ([string]::IsNullOrWhiteSpace($finalRoot)) {
       throw "Cannot identify installation folder $root (empty final path). Run the installer again."
     }
+    return $finalRoot
+  }
+  function Read-OwnedProcesses {
+    Write-SetupStep 'process-list'
+    if (!(Test-Path -LiteralPath $root -PathType Container)) {
+      return @{ processes=@(); skipped=@(); executableNames=@() }
+    }
+    $exeSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*.exe')) {
+      $null = $exeSet.Add([string]$file.Name)
+    }
+    $rows = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,ExecutablePath,Name,CreationDate,CommandLine)
+    Add-CensusType
+    $finalRoot = Get-FinalRoot
     $owned = @()
     $skipped = @()
     foreach ($row in $rows) {
@@ -238,8 +250,61 @@ public static class CensusProcess {
     }
     return @{ processes=$owned; skipped=$skipped; executableNames=@($exeSet | Sort-Object) }
   }
+  # Ends exactly the processes the helper names (pid, start time and program, as a census reported them).
+  # Each is opened once, and that one handle both checks it is still that process and ends it, so a process
+  # id reused after the census is never ended. One that exited, changed, or belongs to another user is left.
+  function Stop-OwnedProcesses {
+    Write-SetupStep 'process-end'
+    # An object, not a bare array: Windows PowerShell 5.1 returns a JSON array as one item.
+    $targets = @(([string]$env:COTAL_SETUP_END | ConvertFrom-Json).targets)
+    Add-CensusType
+    $finalRoot = Get-FinalRoot
+    $ended = @(); $left = @()
+    foreach ($target in $targets) {
+      # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE
+      $handle = [CensusProcess]::OpenProcess(0x00101001, $false, [int]$target.pid)
+      if ($handle -eq [IntPtr]::Zero) {
+        $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($err -eq 87 -or $err -eq 5) { $left += [int]$target.pid; continue }
+        throw "Cannot open process $($target.pid) to end it (Win32 error $err)."
+      }
+      try {
+        $exitCode = [uint32]0
+        if (![CensusProcess]::GetExitCodeProcess($handle, [ref]$exitCode) -or $exitCode -ne 259) { $left += [int]$target.pid; continue }
+        $creationTime = [long]0; $exitTime = [long]0; $kernelTime = [long]0; $userTime = [long]0
+        if (![CensusProcess]::GetProcessTimes($handle, [ref]$creationTime, [ref]$exitTime, [ref]$kernelTime, [ref]$userTime) -or $creationTime.ToString() -cne [string]$target.birth) { $left += [int]$target.pid; continue }
+        $sb = [Text.StringBuilder]::new(32768)
+        $size = [uint32]32768
+        if (![CensusProcess]::QueryFullProcessImageNameW($handle, 0, $sb, [ref]$size)) { $left += [int]$target.pid; continue }
+        $fileHandle = [CensusProcess]::CreateFileW($sb.ToString(), 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+        if ($fileHandle -eq [IntPtr]::new(-1) -or $fileHandle -eq [IntPtr]::Zero) { $left += [int]$target.pid; continue }
+        try {
+          $finalSb = [Text.StringBuilder]::new(32768)
+          $finalLen = [CensusProcess]::GetFinalPathNameByHandleW($fileHandle, $finalSb, [uint32]$finalSb.Capacity, 0)
+          $finalImagePath = if ($finalLen -gt 0 -and $finalLen -lt $finalSb.Capacity) { $finalSb.ToString() } else { '' }
+        } finally {
+          [CensusProcess]::CloseHandle($fileHandle) | Out-Null
+        }
+        if (!$finalImagePath.StartsWith($finalRoot+'\',[StringComparison]::OrdinalIgnoreCase) -or ![string]::Equals(($root + $finalImagePath.Substring($finalRoot.Length)), [string]$target.path, [StringComparison]::OrdinalIgnoreCase)) { $left += [int]$target.pid; continue }
+        if (![CensusProcess]::TerminateProcess($handle, 1)) {
+          $err = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          if ([CensusProcess]::GetExitCodeProcess($handle, [ref]$exitCode) -and $exitCode -ne 259) { $left += [int]$target.pid; continue }
+          throw "Could not end $($target.path) process $($target.pid) (TerminateProcess error $err)."
+        }
+        if ([CensusProcess]::WaitForSingleObject($handle, 10000) -ne 0) { throw "$($target.path) process $($target.pid) did not end within 10 seconds." }
+        $ended += [int]$target.pid
+      } finally {
+        [CensusProcess]::CloseHandle($handle) | Out-Null
+      }
+    }
+    return @{ ended=$ended; left=$left }
+  }
   if ($Action -eq 'census') {
     ConvertTo-Json -InputObject (Read-OwnedProcesses) -Depth 5 -Compress
+    Write-SetupStep 'return'; exit 0
+  }
+  if ($Action -eq 'end') {
+    ConvertTo-Json -InputObject (Stop-OwnedProcesses) -Depth 5 -Compress
     Write-SetupStep 'return'; exit 0
   }
   $owned = Get-OwnedTask

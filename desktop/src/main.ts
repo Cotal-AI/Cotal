@@ -1945,7 +1945,7 @@ async function start(): Promise<void> {
     let info: Record<string, unknown> | undefined;
     try { info = await request({ op: "about" }); }
     catch (error) {
-      if (!(error instanceof DaemonRefusal && error.code === "SETUP_INTERRUPTED")) throw error;
+      if (!(error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING"))) throw error;
       interrupted = error;
       text("machine-details", "Computer information is unavailable while setup is incomplete.");
       appPlatform = await invoke<string>("app_platform").catch(() => "");
@@ -2000,7 +2000,7 @@ async function start(): Promise<void> {
       else if (!linked && !isSignedOutComputerAccount(computerAccount) && el<HTMLSelectElement>("space").options.length > 1) showStage("connect");
     }
   } catch (error) {
-    if (error instanceof DaemonRefusal && error.code === "SETUP_INTERRUPTED") text("machine-details", "Computer information is unavailable while setup is incomplete.");
+    if (error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING")) text("machine-details", "Computer information is unavailable while setup is incomplete.");
     refusal(error);
   }
   initialized = true;

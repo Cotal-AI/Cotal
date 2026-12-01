@@ -394,8 +394,60 @@ test('drain may end only the app window\'s own bridge children, never the servic
   assert.match(readText('service-task.ps1'), /\$daemonLauncher = \[bool\]\(\[string\]\$row\.CommandLine -match '\(\^\|\\s\)--daemon\(\\s\|\$\)'\)/);
   assert.match(helper, /if \(state && launcher\) state\.launcher = \{ pid: launcher\.pid, birth: launcher\.birth \};/);
   // Drain ends a process only when both its pid and its start time match what prepare recorded.
-  assert.match(helper, /if \(recorded\.get\(row\.pid\) === row\.birth\) \{ try \{ process\.kill\(row\.pid\); \}/);
-  // Setup ends processes in two places only: recorded bridges in drain, and reopened app windows.
-  assert.equal(helper.split('process.kill(').length, 3);
-  assert.match(helper, /for \(const row of reopenedApps\(rows, state\.launcher\)\) \{ try \{ process\.kill\(row\.pid\)/);
+  assert.match(helper, /try \{ endOwned\(running\.filter\(row => recorded\.get\(row\.pid\) === row\.birth\)\); \}/);
+  // Setup ends processes in two places only, both through the owned task's end action: recorded bridges in
+  // drain, and reopened app windows. The helper never ends a process by id itself.
+  assert.equal(helper.split('process.kill(').length, 1);
+  assert.equal(helper.split("task('end'").length, 2);
+  assert.equal(helper.split('endOwned(').length, 4, 'defined once, called for windows and for recorded bridges');
+  assert.match(helper, /function endReopenedApps\(rows\) \{\n  return endOwned\(reopenedApps\(rows, state\.launcher\)\);\n\}/);
+  // The end action checks and ends through one handle, as the uninstaller's pass in main.rs does: opened
+  // once with query, terminate and synchronize rights, the same handle confirms the start time and the
+  // program, then terminates and waits. No second open, so no gap between the check and the end.
+  const task = readText('service-task.ps1');
+  const endStart = task.indexOf('function Stop-OwnedProcesses');
+  const endBody = task.slice(endStart, task.indexOf("\n  if ($Action -eq 'census')", endStart));
+  assert.equal(endBody.split('OpenProcess(').length, 2, 'one handle per process');
+  assert.match(endBody, /OpenProcess\(0x00101001, \$false, \[int\]\$target\.pid\)/);
+  const order = ['GetExitCodeProcess($handle', 'GetProcessTimes($handle', 'QueryFullProcessImageNameW($handle', 'TerminateProcess($handle', 'WaitForSingleObject($handle', 'CloseHandle($handle)'].map(call => endBody.indexOf(call));
+  assert.ok(order.every((at, index) => at > 0 && (index === 0 || at > order[index - 1])), `checks, then end, then wait, on one handle: ${order}`);
+  assert.match(endBody, /\$creationTime\.ToString\(\) -cne \[string\]\$target\.birth\) \{ \$left \+= \[int\]\$target\.pid; continue \}/);
+  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','recover'\)/);
+});
+
+test('close-app never refuses the update: a census or end failure is reported and the copy goes on', () => {
+  const helper = readText('service-update.mjs');
+  const start = helper.indexOf('function reopenedApps(');
+  const end = helper.indexOf('\n/**\n * Runs after setup has closed the app', start);
+  const root = 'C:\\Users\\a\\AppData\\Local\\Cotal';
+  const join = (...parts: string[]) => parts.join('\\');
+  const window = { pid: 10, parentPid: 1, name: 'cotal-desktop.exe', path: `${root}\\cotal-desktop.exe`, birth: 'window' };
+  const launcher = { pid: 20, parentPid: 4, name: 'cotal-desktop.exe', path: `${root}\\cotal-desktop.exe`, birth: 'launcher', daemon: true };
+  function exercise(task: (action: string, extra?: Record<string, string>) => unknown) {
+    const calls: { action: string; targets?: unknown }[] = [];
+    const close = runInNewContext(`let lastStep;\n${helper.slice(start, end)}\ncloseReopenedApps;`, {
+      root, join, state: { launcher: { pid: 20, birth: 'launcher' } },
+      task: (action: string, extra?: Record<string, string>) => { calls.push({ action, targets: extra?.COTAL_SETUP_END && JSON.parse(extra.COTAL_SETUP_END).targets }); return task(action, extra); },
+    }) as () => string;
+    return { message: close(), calls: JSON.parse(JSON.stringify(calls)) as { action: string; targets?: unknown }[] };
+  }
+  // The census fails: nothing is ended, nothing throws, and the message says setup continues.
+  const failed = exercise(() => { throw new Error('The owned task could not complete census: timed out'); });
+  assert.equal(failed.message, 'Cotal windows opened during the update could not be checked (The owned task could not complete census: timed out). Setup continues.');
+  assert.deepEqual(failed.calls.map(call => call.action), ['census']);
+  // An invalid census answer is the same.
+  assert.match(exercise(() => ({})).message, /could not be checked \(The owned task returned an invalid census response\.\)\. Setup continues\./);
+  // The census works and the end fails: still no throw.
+  const endFailed = exercise(action => { if (action === 'census') return { processes: [window, launcher] }; throw new Error('end refused'); });
+  assert.match(endFailed.message, /could not be checked \(end refused\)\. Setup continues\./);
+  // A working pass ends only the reopened window, by pid, start time and path, never the launcher.
+  const ok = exercise(action => action === 'census' ? { processes: [window, launcher] } : { ended: [10], left: [] });
+  assert.equal(ok.message, 'Closed 1 Cotal window(s) opened during the update.');
+  assert.deepEqual(ok.calls, [{ action: 'census' }, { action: 'end', targets: [{ pid: 10, birth: 'window', path: `${root}\\cotal-desktop.exe` }] }]);
+  // Nothing reopened: no end call at all.
+  const none = exercise(() => ({ processes: [launcher] }));
+  assert.equal(none.message, 'No Cotal window was opened during the update.');
+  assert.deepEqual(none.calls.map(call => call.action), ['census']);
+  // close-app writes no result and never exits with a refusal: its mode only prints the pass's sentence.
+  assert.match(helper, /\} else if \(mode === 'close-app'\) \{\n(?:.*\n){3}    process\.stdout\.write\(`\$\{closeReopenedApps\(\)\}\\n`\);\n  \} else if/);
 });

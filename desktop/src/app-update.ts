@@ -28,9 +28,12 @@ export interface AppUpdateReceipt {
 export function updateStillClosing(receipt: AppUpdateReceipt | undefined): boolean {
   return receipt?.phase === "failed" && /^Setup code (24|21: Close programs using this installation)/.test(receipt.reason ?? "");
 }
-/** Whether the rollback after code 24 confirmed that nothing changed. */
+/** Whether setup confirmed that nothing changed: the rollback after code 24 named the restored service, or
+ *  the code-21 refusal at prepare's census carried no unconfirmed recovery. */
 function rollbackConfirmed(receipt: AppUpdateReceipt): boolean {
-  return /background service is running again|was not running before the update/.test(receipt.reason ?? "") || /^Setup code 21:/.test(receipt.reason ?? "");
+  const reason = receipt.reason ?? "";
+  if (/^Setup code 21:/.test(reason)) return !/Recovery was not confirmed/.test(reason);
+  return /background service is running again|was not running before the update/.test(reason);
 }
 
 /** Setup stopped partway through replacing files. Its executable is written last, so this app is still
