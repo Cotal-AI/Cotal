@@ -327,7 +327,7 @@ A connector opts in with a `native` dispatcher on its `commands` option:
 The runtime checks the runtime pin, the latest revision, the row and its offer before it calls `act`, and runs one action per seat at a time.
 An action that the harness has not answered within 10 seconds reads `unknown` and keeps that slot until `settle` is called.
 Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
-The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves a read-only native dispatcher on OpenCode 2.0.20.
+Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves read-only native controls on OpenCode 2.0.20.
 
 ## Commands before launch [#commands-before-launch]
 
