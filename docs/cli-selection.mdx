@@ -1388,7 +1388,7 @@ The JSON `spaceStreams.root` and `spaceStreams.stack` fields are `null` in that 
 When permission to read a selected local space's broker PID file is denied, `status` keeps the
 rest of the report and exits `4`. The warning names the unreadable record, and Next says which
 permissions to restore. A roster read that needs the same file refuses with `PERMISSION_DENIED`.
-Check that your account can read the file and enter its parent directories. The registration is kept.
+Check that your account can read the file and enter its parent directories. If `ps` or `history` finds a directory at the broker PID file path, it refuses with `CONFLICT` (exit 2) and names the path to inspect. The directory and registration are left untouched.
 A failed connection does not establish that the broker process stopped.
 
 
