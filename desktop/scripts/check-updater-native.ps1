@@ -6,6 +6,14 @@ $key = Join-Path $root 'throwaway.key'
 $out = Join-Path $env:RUNNER_TEMP 'desktop-updater-native'
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 $prior = [Environment]::GetEnvironmentVariable('COTAL_UPDATER_PUBLIC_KEY', 'Process')
+# Cargo exits 0 when a filter selects no test, so each run must also report at least one passed test.
+function Native-Tests($filter, $log, $failure) {
+  $path = Join-Path $out $log
+  & cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib $filter 1> $path 2>&1
+  if ($LASTEXITCODE -ne 0) { throw $failure }
+  $passed = (Select-String -LiteralPath $path -Pattern '^test result: ok\. (\d+) passed' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Sum).Sum
+  if ($passed -lt 1) { throw "No native test matched $filter. See $log." }
+}
 try {
   # Writing a key pair avoids the signer's stdout mode that prints private material.
   & pnpm --dir desktop exec tauri signer generate --ci --write-keys $key 1> (Join-Path $root 'signer.log') 2>&1
@@ -21,12 +29,9 @@ try {
   Remove-Item Env:COTAL_UPDATER_PUBLIC_KEY
   & pnpm --dir desktop exec tauri build --debug --no-bundle 1> (Join-Path $out 'no-key.log') 2>&1
   if ($LASTEXITCODE -ne 0) { throw 'No-key updater branch did not compile. See no-key.log.' }
-  & cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib updater::disabled_tests 1> (Join-Path $out 'no-key-tests.log') 2>&1
-  if ($LASTEXITCODE -ne 0) { throw 'No-key updater commands did not pass native tests.' }
-  & cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib app_activity::tests 1> (Join-Path $out 'activity-tests.log') 2>&1
-  if ($LASTEXITCODE -ne 0) { throw 'App update activity admission did not pass native tests.' }
-  & cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib update_receipt::tests 1> (Join-Path $out 'receipt-tests.log') 2>&1
-  if ($LASTEXITCODE -ne 0) { throw 'App update receipt lifecycle did not pass native tests.' }
+  Native-Tests 'updater::disabled_tests' 'no-key-tests.log' 'No-key updater commands did not pass native tests.'
+  Native-Tests 'app_activity::tests' 'activity-tests.log' 'App update activity admission did not pass native tests.'
+  Native-Tests 'update_receipt::tests' 'receipt-tests.log' 'App update receipt lifecycle did not pass native tests.'
   @{ schema = 1; configured = 'compiled'; noKey = 'compiled'; platform = $env:RUNNER_OS; source = $env:GITHUB_SHA; installed = $false } | ConvertTo-Json | Set-Content (Join-Path $out 'result.json')
 } finally {
   if ($null -eq $prior) { Remove-Item Env:COTAL_UPDATER_PUBLIC_KEY -ErrorAction SilentlyContinue }
