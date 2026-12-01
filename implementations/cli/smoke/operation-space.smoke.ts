@@ -264,6 +264,13 @@ const emptyPsPin = cotal("ps", "--slots", "--space", "elsewhere", "--json", "--o
 const lookupHint = emptyPsPin.envelope?.error?.message ?? "";
 check("an empty slot pin names the JSON manager lookup and a separate JSON slot retry", emptyPsPin.status === 1
   && lookupHint.includes("`cotal ps --json --space elsewhere`") && lookupHint.includes("`cotal ps --slots --json --space elsewhere --on <instance>`"), shown(emptyPsPin));
+for (const flags of [[], ["--components"]]) {
+  for (const pin of ["", "local.U123"]) {
+    const result = cotal("status", ...flags, "--space", "elsewhere", `--on=${pin}`);
+    check(`${flags.length ? "component" : "infrastructure"} status rejects ${pin ? "a principal" : "an empty pin"} without offering another pin`,
+      result.status === 1 && result.stderr.includes("--on selects a named agent read") && !result.stderr.includes("--on <instance>"), shown(result));
+  }
+}
 const widePsPin = cotal("ps", "--wide", "--plain", "--on", "local.U123");
 check("a roster principal leaves the wide plain view on the pin retry", widePsPin.status === 1
   && widePsPin.stderr.includes("cotal ps --wide --plain --on <instance>"), shown(widePsPin));
