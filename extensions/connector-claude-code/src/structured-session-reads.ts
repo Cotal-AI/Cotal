@@ -21,7 +21,7 @@ export interface StructuredSessionReads {
 
 async function runReader(reader: string, cwd: string, env: NodeJS.ProcessEnv, kind: "sessions" | "history", sessionId?: string): Promise<unknown> {
   const { stdout } = await exec(process.execPath, [reader, kind, cwd, ...(sessionId ? [sessionId] : [])], {
-    cwd, env, timeout: READER_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024,
+    cwd, env, timeout: READER_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 2 * 1024 * 1024, windowsHide: true,
   });
   return JSON.parse(stdout);
 }
