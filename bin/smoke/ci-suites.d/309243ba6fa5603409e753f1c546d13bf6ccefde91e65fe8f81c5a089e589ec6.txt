@@ -1,0 +1,2 @@
+# The prepare-dir job engine with a fake folder source, on a real broker.
+smoke:manager-prepare-dir-jobs

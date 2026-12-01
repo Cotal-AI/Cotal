@@ -364,6 +364,7 @@
     "smoke:manager-project-folders": "tsx implementations/manager/smoke/project-folders.smoke.ts",
     "smoke:manager-prepare-dir-record": "tsx implementations/manager/smoke/prepare-dir-record.smoke.ts",
     "smoke:manager-prepare-dir-store": "tsx implementations/manager/smoke/prepare-dir-store.smoke.ts",
+    "smoke:manager-prepare-dir-jobs": "tsx implementations/manager/smoke/prepare-dir-jobs.smoke.ts",
     "smoke:manager-chat-session": "tsx implementations/manager/smoke/chat-session.smoke.ts",
     "smoke:static-chat-pure": "tsx packages/workspace/smoke/static-chat-pure.smoke.ts",
     "smoke:chat-compose": "tsx packages/workspace/smoke/chat-compose.smoke.ts",
