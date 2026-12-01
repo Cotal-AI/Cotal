@@ -39,6 +39,12 @@ try {
     && view.next?.includes("Restart") === true
     && view.next?.includes("`cotal daemon stop`") === true && view.next?.includes("`cotal daemon start`") === true
     && !view.next?.includes("automatically"), view);
+  check("the deferred refusal carries a local Restart signal", view.windowsActivationDeferred === true, view);
+  for (const [activation, version] of [["pending", target], ["deferred", "0.0.3"]] as const) {
+    writeSecretFile(join(home, "update-windows-activation.json"), JSON.stringify({ v: 1, nonce: "a".repeat(32), source, target: version, activation, observedAt: Date.now() }));
+    const latest = await managers.start(space);
+    check(`${activation} activation for ${version} does not offer a local Restart signal`, latest.startupFailure === "update-pending" && latest.windowsActivationDeferred === undefined, latest);
+  }
 } catch (error) {
   check("Windows deferred Manager refusal (fixture/setup error)", false, error instanceof Error ? error.message : String(error));
 } finally {
