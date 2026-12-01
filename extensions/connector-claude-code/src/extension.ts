@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { claudeStartupAcceptance } from "./startup-acceptance.js";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, loadAgentFile, registry, writeLaunchArtifact, type Connector, type CommandListOpts, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv, mcpServerEnvKeys } from "@cotal-ai/connector-core";
@@ -378,6 +379,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
         ...(opts.once ? { confirmNotice: `messages from ${CHANNEL_REF} inject directly in this session` } : {}),
         confirmReady: CLAUDE_READY_TEXTS,
         confirmBlockers: CLAUDE_STARTUP_BLOCKERS,
+        ...(!opts.carried && opts.cwd !== undefined ? { confirmStartupBlocker: claudeStartupAcceptance(env) } : {}),
         ...(opts.cwd ? { confirmBefore: CLAUDE_WORKSPACE_TRUST_REPLIES } : {}),
         control,
         ...(opts.carried ? { resumeRecordPath: carriedForkRecord(opts.carried.home) } : {}),

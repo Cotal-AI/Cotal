@@ -26,9 +26,14 @@ export interface StartupReply {
  * warning only its user may accept. No key is sent while one is on screen. When the startup bound
  * ends with one on screen, the failure names its `reason` instead of the prompt that did not appear. */
 export interface StartupBlocker {
+  /** Stable connector-defined ID for runtimes that can leave the seat waiting. */
+  id?: string;
   prompt: string;
   reason: string;
 }
+
+/** Detail on a spawn that could not become ready because the seat is waiting for its user. */
+export const STARTUP_BLOCKER_DETAIL_KIND = "ai.cotal.manager.startup-blocker";
 
 /** How a watch ended, from the screen read that ended it: `confirmed` answered the final prompt
  * (and then saw the declared notice), `ready` saw the input screen without the final prompt. */

@@ -1175,14 +1175,14 @@ export class PreservedResume {
         return await this.stopFailedResume(managed, "resume-custody-unrecorded", `${managed.name} resumed, but ${rejectionText(error)}`);
       }
       const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, supervised ? { joinedAfter: supervised.joinedAfter } : {});
-      if (!readiness.ok && !readiness.uncertain) return { ok: false, error: readiness.detail };
+      if (!readiness.ok && !readiness.uncertain && !readiness.blocker) return { ok: false, error: readiness.detail };
       if (!readiness.ok) {
         this.watchExit(managed);
         // The restart was counted when it launched, so the record carries that crash whether or not
         // the seat ever joins: a successor reads the record to decide whether another fits the budget.
         if (supervised) this.refreshSeatRecord(managed);
         this.watchResumeAdoption(managed, supervised?.joinedAfter, () => this.armLateResume(managed, connector, prepared, supervised));
-        return { ok: false, error: readiness.detail };
+        return { ok: false, error: readiness.detail, ...(readiness.blocker ? { code: "failed", details: [readiness.blocker] } : {}) };
       }
       const unbound = await this.armResumedSeat(managed, connector, prepared, supervised);
       if (unbound !== undefined) return await this.stopFailedResume(managed, "resume-session-rebind-failed", unbound);

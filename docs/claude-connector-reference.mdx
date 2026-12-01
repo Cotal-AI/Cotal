@@ -56,9 +56,13 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   tool permission ([Tool permissions](#tool-permissions)). Claude refuses
   the bypass mode as root and under a policy that disables it; such a host must pass a mode.
   Claude also asks each user to accept the bypass mode once, in a warning only that user may answer.
-  Cotal never answers it. A managed seat that stops on it fails at the startup bound, and the error
-  names both ways forward: accept it yourself once with `claude --permission-mode bypassPermissions`
-  in a terminal, or launch with `--opt permission-mode=default`. A launch with `askPermissions`
+  The built-in PTY reports `claude-bypass-permissions` as soon as the warning appears and leaves
+  the seat waiting without sending a key. On supported surfaces, **Turn on Full access** records
+  your explicit opt-in in the Claude Code user settings for the account running the seat. It sets
+  `skipDangerousModePermissionPrompt` to `true` without answering the terminal or restarting the
+  seat. This setting applies to future Claude Code launches for that account. You can also launch
+  with `--opt permission-mode=default` to keep ordinary permission prompts.
+  See [Manager lifecycle contracts](control-lifecycle.mdx#spawn-is-a-goal). A launch with `askPermissions`
   ([opt-in launch fields](connectors.mdx#opt-in-launch-fields)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or
   `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
@@ -130,12 +134,11 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   within 15 seconds, the seat ends with a bounded error naming the unmatched prompt instead of
   hanging silently or answering another dialog. The PTY runtimes include a short excerpt from the
   last visible screen, or say that no text was visible. Claude's first-run screens, the text style picker and
-  the login method choice, and its Bypass Permissions warning are screens Cotal never answers. When
-  the bound ends on one of them, the error names it and the step that clears it, such as running
-  `claude` once in a terminal as that user to finish setup and log in. The PTY runtime writes that error to the seat's output and
-  stops the child as a graceful stop does, so a child that ignores SIGTERM is killed 3 seconds
-  later. Confirmation ends before the stop begins, so later child output receives no startup
-  response. The other runtimes write the error to the manager's log.
+  the login method choice, and its Bypass Permissions warning are screens the startup watch never
+  answers. For a regular managed launch on the built-in PTY, each pauses the startup bound and
+  returns a typed result. The seat stays on that screen. A `once` launch requires confirmed
+  startup, so it remains bounded. A runtime that does not report blockers names the screen
+  in its bounded error.
 - **Trusted directory.** An authorized supervised spawn accepts the selected workspace through
   Claude's native trust dialog, which Claude draws in one of two layouts. When a numbered list
   shows Yes first and selected, the runtime confirms it with Enter. When No comes first and is

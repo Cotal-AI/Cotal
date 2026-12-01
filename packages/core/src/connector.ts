@@ -238,9 +238,12 @@ export interface LaunchSpec {
   confirmReady?: readonly string[];
   /** Optional native startup screens the watch never answers, such as a harness's first-run setup or
    * a safety warning only its user may accept. Each is matched like a confirmBefore prompt. While one
-   * is on screen no key is sent, and when the startup bound ends with one on screen the failure names
-   * its reason. Requires confirm. */
+   * is on screen no key is sent. A runtime that reports identified blockers leaves the child
+   * waiting. Other runtimes name the reason if the startup bound ends on that screen. Requires confirm. */
   confirmBlockers?: readonly StartupBlocker[];
+  /** Record an explicitly approved startup blocker without writing to the terminal. The Manager
+   *  checks the live screen and authorization before calling this for the named blocker. */
+  confirmStartupBlocker?: { id: string; accept(): void };
   /** A line the startup watch must see on a screen read after the Enter that answered
    *  {@link confirm}, before it records `confirmed`. It is read across consecutive lines however a
    *  narrow pane wraps it, ignoring whitespace and the box or bar marks at each line's edges. It has

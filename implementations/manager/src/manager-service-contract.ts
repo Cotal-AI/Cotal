@@ -43,6 +43,7 @@ import { ATTEMPT_INPUT_SCHEMA, FINALIZE_INPUT_SCHEMA, PRESERVATION_PREPARE_INPUT
 import {
   AGENT_COMMAND_ENTRY_SCHEMA,
   AGENT_COMMAND_LIST_MAX,
+  CONFIRM_STARTUP_BLOCKER_COMMAND,
   buildClusterArtifacts,
   buildClusterDocument,
   serviceContractTable,
@@ -1097,6 +1098,10 @@ const ROWS: CommandRow[] = [
   { name: "harness-commands", capability: "manager.spawn", input: HARNESS_COMMANDS_INPUT_SCHEMA, output: HARNESS_COMMANDS_OUTPUT_SCHEMA, targeted: false, handler: "harnessCommands" },
   { name: "harness-sessions", capability: "manager.sessions.read", input: HARNESS_SESSIONS_INPUT_SCHEMA, output: HARNESS_SESSIONS_OUTPUT_SCHEMA, targeted: false, handler: "harnessSessions" },
   { name: "spawn", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
+  { name: CONFIRM_STARTUP_BLOCKER_COMMAND, capability: "manager.admin", targeted: false, handler: "confirmStartupBlocker",
+    input: { type: "object", additionalProperties: false, required: ["name", "lifecycleUid", "blockerId"], properties: {
+      name: { type: "string", minLength: 1, maxLength: 64 }, lifecycleUid: { type: "string", minLength: 1, maxLength: 64 }, blockerId: { type: "string", pattern: "^[a-z][a-z0-9-]{0,63}$" },
+    } }, output: { type: "object", additionalProperties: false, required: ["canRelaunch"], properties: { canRelaunch: { const: true } } } },
   // `owner` = the caller's own domain (the spawn capability's standing mint); `any` = the operator
   // instrument's cross-agent reach (rev 3): the any-mode subject row
   // is mintable only under operator policy (§13.2), so the broker grant is the tier boundary and
@@ -1369,9 +1374,11 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  new served command cannot fold into 58. Every earlier command keeps its schemas and digests.
  *
  *  60 = `status` reports the Manager slot limit to operators and `prepare-preservation` accepts
- *  an optional resume inventory version for wide cuts. */
+ *  an optional resume inventory version for wide cuts.
+ *
+ *  61 = `confirm-startup-blocker` records the owner's opt-in on the exact Manager instance. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 60, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 61, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1435,6 +1442,7 @@ interface ManagerServiceHandlers {
   resolveCwd(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
   spawn(ctx: EpServeContext): unknown | Promise<unknown>;
+  confirmStartupBlocker(ctx: EpServeContext): unknown | Promise<unknown>;
   despawn(ctx: EpServeContext): unknown | Promise<unknown>;
   attach(ctx: EpServeContext): unknown | Promise<unknown>;
   input(ctx: EpServeContext): unknown | Promise<unknown>;

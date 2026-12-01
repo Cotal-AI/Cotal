@@ -1005,6 +1005,7 @@ export class SeatStart {
         authorityParent: userLaunch && spawner && parsePrincipalKey(spawner) ? spawner : undefined,
         startedAt: Date.now(),
         handle,
+        confirmStartupBlocker: spec?.confirmStartupBlocker,
         control: spec?.control,
         ...(spec ? {} : { handedOff: true as const }),
         launch: {
@@ -1098,16 +1099,7 @@ export class SeatStart {
       // goal terminal. Return BEFORE the failed/uncertain arms so this emits no competing
       // outcome and does not re-arm an exit watcher on an agent already gone.
       if (!readiness.ok && readiness.deliberate) { hooks?.onTerminalDeferred?.(); return { ok: false, error: readiness.detail }; }
-      if (!readiness.ok && !readiness.uncertain) { // failed → already reaped
-        // A reopen fails before readiness when the host no longer has the recorded session, which
-        // is refused rather than replaced by an empty one; name the record that pins it.
-        const error = reopenSession === undefined ? readiness.detail
-          : `${readiness.detail} (continuity: exact was reopening recorded session ${reopenSession}; if the harness no longer has it, ` +
-            `remove ${join(this.config.workspaceRoot, ".cotal", "continuity", `${name}.json`)} to start a new session)`;
-        if (managed.once) managed.once.stopReason ??= "launch-failed";
-        await hooks?.onOutcome?.({ kind: "failed", data: { error } });
-        return { ok: false, error };
-      }
+      if (!readiness.ok && !readiness.uncertain) return await this.failedReadiness(managed, readiness, reopenSession, hooks);
       // Started OR uncertain: the agent stays managed, so wire the ongoing exit reaper (it reaps a later
       // death — including one that follows an `uncertain` verdict, which deliberately does NOT deprovision).
       if (!readiness.ok) {
@@ -1253,6 +1245,23 @@ export class SeatStart {
         this.trackDeprovision(orphan, "(orphaned spawn)");
       }
     }
+  }
+
+  private async failedReadiness(managed: ManagedAgent, readiness: Extract<Awaited<ReturnType<Manager["awaitReadiness"]>>, { ok: false }>, reopenSession?: string, hooks?: SpawnHooks): Promise<ControlReply> {
+    if (readiness.blocker) {
+      managed.reportedStartupBlocker = { id: readiness.blocker.blockerId, handle: managed.handle };
+      this.watchExit(managed);
+      const details = [readiness.blocker];
+      await hooks?.onOutcome?.({ kind: "failed", data: { error: readiness.detail, details } });
+      return { ok: false, code: "failed", error: readiness.detail, details };
+    }
+    // The failed seat has exited. A failed exact reopen names the record that pins its session.
+    const error = reopenSession === undefined ? readiness.detail
+      : `${readiness.detail} (continuity: exact was reopening recorded session ${reopenSession}; if the harness no longer has it, ` +
+        `remove ${join(this.config.workspaceRoot, ".cotal", "continuity", `${managed.name}.json`)} to start a new session)`;
+    if (managed.once) managed.once.stopReason ??= "launch-failed";
+    await hooks?.onOutcome?.({ kind: "failed", data: { error } });
+    return { ok: false, error };
   }
 
   private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {

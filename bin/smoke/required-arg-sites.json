@@ -123,6 +123,7 @@
   "implementations/manager/smoke/launch-reads.smoke.ts": 1,
   "implementations/manager/smoke/lease-renew-no-answer.smoke.ts": 1,
   "implementations/manager/smoke/managed-event-payloads.smoke.ts": 1,
+  "implementations/manager/smoke/managed-launch-fields.smoke.ts": 2,
   "implementations/manager/smoke/manager-deregister.smoke.ts": 2,
   "implementations/manager/smoke/manager-multi-live.smoke.ts": 1,
   "implementations/manager/smoke/manager-name-claim.smoke.ts": 2,

@@ -300,17 +300,7 @@ export class CommandDispatch {
       if (!r.ok) throw new EpEnvelopeError((r.code ?? "failed-precondition") as EpErrorCode, r.error ?? "the operation failed", r.details, r.outcome);
       return r.data;
     };
-    // The admin-family serve gate: every `manager.admin`-class
-    // command re-checks operator reach AT SERVE TIME - static: true (the mint boundary already
-    // gates the rows to instruments); user mesh: the caller's CURRENT ledger scope must still
-    // carry `admin` ({@link epAdminReach}'s fresh read), so a revoked scope demotes the very next
-    // call instead of riding the bearer's remaining JWT-row lifetime. The resume family keeps its
-    // serveGated BYPASS (those ops must run while the maintenance fence holds) but not the gate.
-    const adminGated = async <T>(ctx: EpServeContext, fn: () => T | Promise<T>): Promise<T> => {
-      if (!(await this.epAdminReach(ctx.subject.caller)))
-        throw new EpEnvelopeError("permission-denied", `${ctx.subject.command} is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2)`, undefined, "not-executed");
-      return fn();
-    };
+    const adminGated = this.adminGated.bind(this);
     const targetAgent = (ctx: EpServeContext): ManagedAgent => {
       if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
       const t = ctx.request.target!; // targeted commands only: the serve boundary enforced body-target presence + fresh currency
@@ -415,6 +405,7 @@ export class CommandDispatch {
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
       harnessSessions: (ctx) => this.serveGated(ctx, () => this.serveHarnessSessions(ctx)),
+      confirmStartupBlocker: (ctx) => this.serveGated(ctx, () => this.confirmStartupBlocker(ctx, args(ctx))),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);
@@ -560,6 +551,32 @@ export class CommandDispatch {
         return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
       })),
     });
+  }
+
+  /** Recheck operator reach against the current caller. Maintenance commands use this even while
+   *  the maintenance fence prevents other work. Static reach is bounded by the instrument mint. */
+  private async adminGated<T>(ctx: EpServeContext, fn: () => T | Promise<T>): Promise<T> {
+    if (!(await this.epAdminReach(ctx.subject.caller)))
+      throw new EpEnvelopeError("permission-denied", `${ctx.subject.command} is operator reach; the caller's current ledger grant does not carry "admin" (SPEC 13.2)`, undefined, "not-executed");
+    return fn();
+  }
+
+  private async confirmStartupBlocker(ctx: EpServeContext, args: Record<string, unknown>): Promise<{ canRelaunch: true }> {
+    const caller = ctx.subject.caller;
+    const owner = this.remoteAuthority?.owner;
+    if (ctx.subject.route !== "inst")
+      throw new EpEnvelopeError("failed-precondition", "Confirmation must address the Manager instance that launched the seat.", undefined, "not-executed");
+    if ((!this.userMode && !this.auth) || (owner !== undefined ? caller.owner !== owner : !(await this.epAdminReach(caller))))
+      throw new EpEnvelopeError("permission-denied", "Only the Manager owner or a space administrator may confirm this startup blocker.", undefined, "not-executed");
+    const seat = this.agents.get(args.name as string);
+    if (!seat || seat.lifecycleUid !== args.lifecycleUid || seat.terminalizing || seat.handle.status() !== "running")
+      throw new EpEnvelopeError("not-found", "This Manager does not hold that running seat lifecycle.", undefined, "not-executed");
+    const confirmation = seat.confirmStartupBlocker;
+    if (seat.agent !== "claude" || args.blockerId !== "claude-bypass-permissions" || confirmation?.id !== args.blockerId
+      || seat.reportedStartupBlocker?.id !== args.blockerId || seat.reportedStartupBlocker.handle !== seat.handle || seat.handle.startupBlocker?.()?.id !== args.blockerId)
+      throw new EpEnvelopeError("failed-precondition", "This seat is not waiting at Claude Code's Bypass Permissions warning.", undefined, "not-executed");
+    confirmation.accept();
+    return { canRelaunch: true };
   }
 
   /** `harness-sessions`, for the caller the broker authenticated. NONE serves no host. */

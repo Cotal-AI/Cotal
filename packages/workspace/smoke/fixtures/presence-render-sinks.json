@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1234,
+    "total": 1235,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 24,
-    "non-render/control": 990
+    "non-render/control": 991
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -6822,9 +6822,16 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "reportStarting({ name: startedName, managerInstanceId: reply.managerInstanceId, ...(typeof started?.waitingFor === \"string\" ? { waitingFor: started.waitingFor } : {}), ...(expected ? { expected } : {}) }, values, t.space, t.server, target)",
+      "anchor": "reportStarting(startingSeat(reply, reply.managerInstanceId, startedName, started, blocker !== undefined), values, t.space, t.server, target)",
       "class": "non-render/control",
       "rationale": "Spawn start report: the spawn reply is tainted only through the local `mesh` registry target used to release a held name; no peer presence is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
+      "kind": "derived-output",
+      "anchor": "startingSeat(reply, reply.managerInstanceId, startedName, started, blocker !== undefined)",
+      "class": "non-render/control",
+      "rationale": "Spawn receipt shaping: extracts the allocated lifecycle and startup blocker from the Manager reply, without reading or rendering any peer's presence."
     },
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",

@@ -4,10 +4,13 @@ import { hostname } from "node:os";
 import {
   mintCreds,
   newIdentity,
+  DEV_OWNER,
+  principalKey,
   parseShareSelection,
   spawnNameError,
   resolveAuthProvider,
   GOAL_ENTITY_RUNNING_DETAIL_KIND,
+  STARTUP_BLOCKER_DETAIL_KIND,
   EP_UNDECLARED_ARG,
   seatCapFrom,
   transferBucket,
@@ -307,14 +310,15 @@ export async function launchManagedPersona(
   const started = reply.ok ? reply.data as { name?: unknown; id?: unknown; lifecycleUid?: unknown; waitingFor?: unknown } | undefined : undefined;
   const running = !reply.ok && reply.code === "uncertain" && reply.details?.some((d) => d.kind === GOAL_ENTITY_RUNNING_DETAIL_KIND) === true;
   const startedName = typeof started?.name === "string" ? started.name : reply.request?.allocation?.name;
-  if (!observer && reply.managerInstanceId && startedName && (typeof started?.waitingFor === "string" || running)) {
-    const expected = typeof started?.id === "string" && typeof started.lifecycleUid === "string" ? { id: started.id, lifecycleUid: started.lifecycleUid } : undefined;
-    return reportStarting({ name: startedName, managerInstanceId: reply.managerInstanceId, ...(typeof started?.waitingFor === "string" ? { waitingFor: started.waitingFor } : {}), ...(expected ? { expected } : {}) }, values, t.space, t.server, target);
+  const blocker = reply.ok ? undefined : reply.details?.find((d) => d.kind === STARTUP_BLOCKER_DETAIL_KIND);
+  if (!observer && reply.managerInstanceId && startedName && (typeof started?.waitingFor === "string" || running || blocker)) {
+    return reportStarting(startingSeat(reply, reply.managerInstanceId, startedName, started, blocker !== undefined), values, t.space, t.server, target);
   }
   if (!reply.ok) {
     const refusal: Record<string, RefusalCode> = { "permission-denied": "PERMISSION_DENIED", "unauthenticated": "AUTH_REQUIRED", "not-found": "TARGET_NOT_FOUND", "unavailable": "TARGET_UNAVAILABLE", "bad-request": "SCHEMA_INVALID", "failed-precondition": "LIFECYCLE_BLOCKED", "already-exists": "CONFLICT", "conflict": "CONFLICT", "unimplemented": "UNSUPPORTED" };
     const code = reply.code === undefined ? undefined : refusal[reply.code];
-    const native = { code: reply.code, outcome: reply.nativeOutcome, ...(reply.request || reply.intent ? { detail: { request: reply.request ?? null, intent: reply.intent ?? null, observation: reply.observationCause ?? null } } : {}) };
+    const native = { code: reply.code, outcome: reply.nativeOutcome, ...(reply.request || reply.intent || blocker ? { detail: { request: reply.request ?? null, intent: reply.intent ?? null, observation: reply.observationCause ?? null, ...(blocker ? { blocker } : {}) } } : {}) };
+    if (blocker) throw new CommandFailure("partial", "OPERATION_PARTIAL", reply.error ?? "The seat is waiting for you.", { target, native, remedy: "inspect `cotal ps` before starting another seat" });
     // The broker attested that no manager received an unpinned launch: none takes the class queue.
     if (on === undefined && !t.auth.bearer && reply.unanswered && reply.nativeOutcome === "not-executed")
       throw await unservedClassLaunch(seat ? undefined : flags, t, values.agent ?? defaultAgent, { target, native });
@@ -429,11 +433,18 @@ export function meshRelease(mesh: MeshTarget | undefined): ((lifecycleUid: strin
   return (lifecycleUid, agent) => provider.releaseAgentLifecycle!({ url, idpUrl: ua.idp.url, lifecycleUid, actor: agent });
 }
 
+function startingSeat(reply: ManagerReply, managerInstanceId: string, name: string, started: { id?: unknown; lifecycleUid?: unknown; waitingFor?: unknown } | undefined, blocked: boolean): Parameters<typeof reportStarting>[0] {
+  const allocation = reply.request?.allocation;
+  const expected = typeof started?.id === "string" && typeof started.lifecycleUid === "string" ? { id: started.id, lifecycleUid: started.lifecycleUid }
+    : blocked && allocation ? { id: allocation.owner === DEV_OWNER ? allocation.actor : principalKey(allocation.owner, allocation.actor).key, lifecycleUid: allocation.lifecycleUid } : undefined;
+  return { name, managerInstanceId, waitingFor: typeof started?.waitingFor === "string" ? started.waitingFor : undefined, blockerMessage: blocked ? reply.error : undefined, expected };
+}
+
 /** A managed launch whose process runs but has not joined the mesh: say where it runs and, when its
  *  harness waits for the operator, at which screen. A terminal attaches to an operator screen at once,
  *  even with -d, and to a starting agent only when the spawn was not detached; otherwise the attach
  *  command is printed. */
-async function reportStarting(start: { name: string; managerInstanceId: string; waitingFor?: string; expected?: { id: string; lifecycleUid: string } }, values: FlagValues<typeof spawnFlags>, space: string, server: string, target: Record<string, unknown>): Promise<void> {
+async function reportStarting(start: { name: string; managerInstanceId: string; waitingFor?: string; blockerMessage?: string; expected?: { id: string; lifecycleUid: string } }, values: FlagValues<typeof spawnFlags>, space: string, server: string, target: Record<string, unknown>): Promise<void> {
   const selection = await managerSelection(values, start.managerInstanceId).catch(() => undefined);
   const selector = selection?.selector ?? start.managerInstanceId, host = selection?.manager.host ?? null;
   const explicitServer = values.server === undefined ? undefined : brokerAddressForDisplay(values.server);
@@ -444,9 +455,9 @@ async function reportStarting(start: { name: string; managerInstanceId: string; 
   writeResult(presentation, {
     command: "spawn",
     target,
-    result: { kind: "managed-launch-running", name: start.name, managerInstanceId: start.managerInstanceId, host, waitingFor: start.waitingFor ?? null, attach },
-  }, (r) => ({ sections: [{ title: r.waitingFor ? "Waiting for you" : "Agent starting", blocks: [{ kind: "lines", lines: [
-    r.waitingFor ? `${r.name} is running ${place} and waiting for you at ${r.waitingFor}.` : `${r.name} is running ${place} and has not joined the mesh yet; it may still be starting or waiting at a prompt.`,
+    result: { kind: "managed-launch-running", name: start.name, managerInstanceId: start.managerInstanceId, host, waitingFor: start.waitingFor ?? null, ...(start.blockerMessage ? { blockerMessage: start.blockerMessage } : {}), attach },
+  }, (r) => ({ sections: [{ title: r.waitingFor || r.blockerMessage ? "Waiting for you" : "Agent starting", blocks: [{ kind: "lines", lines: [
+    r.blockerMessage ?? (r.waitingFor ? `${r.name} is running ${place} and waiting for you at ${r.waitingFor}.` : `${r.name} is running ${place} and has not joined the mesh yet; it may still be starting or waiting at a prompt.`),
     { text: now ? "Attaching to it now." : `Attach to it: ${codeSpan(r.attach)}`, tone: "hint" },
   ] }] }] }));
   if (!now) return;

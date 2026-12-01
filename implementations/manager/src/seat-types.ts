@@ -1,4 +1,4 @@
-import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
+import type { ControlEndpoint, EpErrorCode, FirstCommand, FixedOptions, GoalRef, Identity, InlinePersona, IssuedBinding, LaunchModes, LaunchOpts, LaunchSpec, MeshLaunchAgent, PersonaEndpoint } from "@cotal-ai/core";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ContinuityAssignment } from "./launch.js";
 import type { FreeSlotCause, ForkProvenance, ManagerResumeAgent } from "./manager.js";
@@ -219,6 +219,8 @@ export interface ManagedAgent {
   authorityParent?: string;
   startedAt: number;
   handle: AgentHandle;
+  confirmStartupBlocker?: LaunchSpec["confirmStartupBlocker"];
+  reportedStartupBlocker?: { id: string; handle: AgentHandle };
   /** This agent's local control endpoint (path + first-frame auth token), when its connector runs
    *  one. Kept in memory only (never persisted — token hygiene) so a graceful stop on a signal-less
    *  runtime (ConPTY/Windows) can send a cooperative `{op:"shutdown"}` over it instead of a hard

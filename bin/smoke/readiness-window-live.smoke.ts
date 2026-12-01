@@ -357,10 +357,10 @@ try {
       // wording one below; keep them separable.
       ok(`...delivered at the window, not the caller's deadline (${elapsed}ms, window ${SHORT_MS}ms, caller ${CLIENT_MS}ms)`, elapsed < SHORT_MS + 6_000, elapsed);
       // The wording half: THE ASSERTION THE FIX EXISTS FOR. Both halves of the guidance are named
-      // explicitly: the diagnosis ("launch status uncertain") and the instruction ("Inspect with"),
+      // explicitly: the diagnosis ("launch status uncertain") and the instruction to check the seat,
       // which is the half that stops the duplicate.
       ok("...carrying the MANAGER's diagnosis, not core's generic line", msg.includes("launch status uncertain"), msg);
-      ok("...and the instruction that prevents a duplicate re-issue", msg.includes("Inspect with"), msg);
+      ok("...and the instruction that prevents a duplicate re-issue", msg.includes("Check the existing seat before retrying.") && !/cotal (attach|ps)/.test(msg), msg);
       ok("...naming the agent it is about", msg.includes("ghost"), msg);
     } finally {
       (mgr as unknown as { config: { readinessTimeoutMs: number } }).config.readinessTimeoutMs = restore;

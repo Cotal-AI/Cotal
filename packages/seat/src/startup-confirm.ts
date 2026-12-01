@@ -43,7 +43,7 @@ export class StartupConfirmMatcher {
 
 export interface StartupReply { prompt: string; key: "Down" | "Enter"; optional?: boolean }
 /** A native startup screen the watch never answers; see core's StartupBlocker. */
-export interface StartupBlocker { prompt: string; reason: string }
+export interface StartupBlocker { id?: string; prompt: string; reason: string }
 
 /** How a watch ended; see core's StartupWatchOutcome. */
 export type StartupWatchOutcome = "confirmed" | "ready";
@@ -56,9 +56,9 @@ export class StartupConfirmSequence {
   readonly #final: string;
   readonly #before: { prompt: string; key: "Down" | "Enter"; optional: boolean }[];
   readonly #ready: string[];
-  readonly #blockers: { prompt: string; reason: string }[];
+  readonly #blockers: StartupBlocker[];
   readonly #notice: string | undefined;
-  #blocked: string | undefined;
+  #blocker: StartupBlocker | undefined;
   #step = 0;
   #seen: number | undefined;
   #readySeen = false;
@@ -85,10 +85,11 @@ export class StartupConfirmSequence {
     if (!Array.isArray(blockers) || blockers.length > 8) throw new Error("invalid startup blockers");
     this.#blockers = blockers.map((blocker) => {
       if (!blocker || typeof blocker.prompt !== "string" || blocker.prompt.length > 1024
-        || typeof blocker.reason !== "string" || !blocker.reason.trim() || blocker.reason.length > 1024) throw new Error("invalid startup blocker");
+        || typeof blocker.reason !== "string" || !blocker.reason.trim() || blocker.reason.length > 1024
+        || (blocker.id !== undefined && (typeof blocker.id !== "string" || !/^[a-z][a-z0-9-]{0,63}$/.test(blocker.id)))) throw new Error("invalid startup blocker");
       const normalized = blocker.prompt.split(/\r?\n/).map(normalizeConfirmText).filter(Boolean).join("\n");
       if (!normalized) throw new Error("startup blocker prompt is empty after normalization");
-      return { prompt: normalized, reason: blocker.reason };
+      return { ...blocker, prompt: normalized };
     });
     if (notice !== undefined) {
       this.#notice = typeof notice === "string" && notice.length <= 1024 ? normalizeConfirmText(notice) : "";
@@ -97,7 +98,10 @@ export class StartupConfirmSequence {
   }
   /** The reason of the declared blocker on the last screen read, if one was there. */
   get blocked(): string | undefined {
-    return this.#blocked;
+    return this.#blocker?.reason;
+  }
+  get blockerId(): string | undefined {
+    return this.#blocker?.id;
   }
   /** True after the final prompt was answered while the declared notice has not been seen yet. */
   get awaitingNotice(): boolean {
@@ -107,6 +111,16 @@ export class StartupConfirmSequence {
   get outcome(): StartupWatchOutcome | undefined {
     return this.#outcome;
   }
+  blockerOn(screen: string): { id: string; reason: string } | undefined {
+    const blocker = this.findBlocker(screen.split(/\r?\n/).map(normalizeConfirmText).filter(Boolean));
+    return blocker?.id === undefined ? undefined : { id: blocker.id, reason: blocker.reason };
+  }
+  private findBlocker(lines: string[]): StartupBlocker | undefined {
+    return this.#blockers.find(({ prompt }) => {
+      const expected = prompt.split("\n");
+      return lines.some((_, start) => expected.every((line, offset) => lines[start + offset] === line));
+    });
+  }
   /** The key to press, if any; `done` ends the watch. */
   observe(screen: string): { key?: "Down" | "Enter"; done: boolean } | undefined {
     if (this.#done) return undefined;
@@ -115,8 +129,8 @@ export class StartupConfirmSequence {
       const expected = prompt.split("\n");
       return lines.some((_, start) => expected.every((line, offset) => lines[start + offset] === line));
     };
-    this.#blocked = this.#blockers.find((blocker) => matches(blocker.prompt))?.reason;
-    if (this.#blocked !== undefined) { this.#seen = undefined; this.#readySeen = false; return undefined; }
+    this.#blocker = this.findBlocker(lines);
+    if (this.#blocker !== undefined) { this.#seen = undefined; this.#readySeen = false; return undefined; }
     if (this.#awaitingNotice) {
       if (!lines.map((line) => line.replace(EDGE_MARKS, "")).join("").includes(this.#notice!)) return undefined;
       this.#awaitingNotice = false;
@@ -188,7 +202,7 @@ export class StartupConfirmGate {
 
   /** Throws for a prompt that can never match, so a runtime refuses it before it starts a child.
    * Choices, ready texts and a notice are read from the screen; a bare prompt is matched in the output. */
-  constructor(prompt: string, before: readonly StartupReply[] = [], ready: readonly string[] = [], blockers: readonly StartupBlocker[] = [], private readonly notice?: string) {
+  constructor(prompt: string, before: readonly StartupReply[] = [], ready: readonly string[] = [], blockers: readonly StartupBlocker[] = [], private readonly notice?: string, private readonly holdBlockers = false) {
     this.matcher = new StartupConfirmMatcher(prompt);
     const sequence = new StartupConfirmSequence(prompt, before, ready, blockers, notice);
     this.sequence = before.length || ready.length || blockers.length || notice !== undefined ? sequence : undefined;
@@ -197,6 +211,11 @@ export class StartupConfirmGate {
   /** How the watch ended, set once from the event that ended it. */
   get outcome(): StartupOutcome {
     return this.#outcome;
+  }
+
+  /** Read a blocker from the current screen buffer. */
+  blockerOn(screen: string): { id: string; reason: string } | undefined {
+    return this.active && this.holdBlockers ? this.sequence?.blockerOn(screen) : undefined;
   }
 
   /** The failure becomes the exit's diagnostic, because a TUI may never show it where an operator looks. */
@@ -214,6 +233,7 @@ export class StartupConfirmGate {
     let lastScreen = "";
     const bound = (notice?: string): void => {
       clearTimeout(this.timer);
+      deadline = Date.now() + CONFIRM_TIMEOUT_MS;
       this.timer = setTimeout(() => {
         const blocked = this.sequence?.blocked;
         const message = unmatchedConfirmMessage(this.matcher.prompt, CONFIRM_TIMEOUT_MS, blocked, notice);
@@ -232,9 +252,14 @@ export class StartupConfirmGate {
           lastScreen = screen;
           const awaiting = this.sequence!.awaitingNotice;
           const action = this.sequence!.observe(screen);
+          if (this.holdBlockers && this.sequence!.blockerId !== undefined) {
+            clearTimeout(this.timer);
+            this.timer = undefined;
+            deadline = Infinity;
+          } else if (this.timer === undefined) bound(awaiting ? this.notice : undefined);
           if (action?.key) pane.key(action.key);
           // The notice gets a bound of its own, from the Enter that answered the prompt.
-          if (!awaiting && this.sequence!.awaitingNotice) { deadline = Date.now() + CONFIRM_TIMEOUT_MS; bound(this.notice); }
+          if (!awaiting && this.sequence!.awaitingNotice) bound(this.notice);
           if (action?.done) { this.end(this.sequence!.outcome!); return; }
           this.pollTimer = setTimeout(poll, 250);
         } catch (error) { fail(`Cotal startup confirmation failed: ${(error as Error).message}`); }
