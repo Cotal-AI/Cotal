@@ -4,9 +4,48 @@ import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, readdir, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { startMockProvider } from "../../../packages/workspace/smoke/live-conformance/mock-provider.js";
 
 const exec = promisify(execFile);
+
+export async function seedInteractiveClaude(opts: { bin: string; cwd: string; profile: string; model: string; id: string; token: string; env: NodeJS.ProcessEnv }): Promise<void> {
+  const { spawn } = await import("@lydell/node-pty");
+  const path = join(opts.profile, "projects", opts.cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${opts.id}.jsonl`);
+  const terminal = spawn(opts.bin, [
+    ` Reply with ${opts.token}. ECHO:${opts.token}`, "--model", opts.model, "--session-id", opts.id,
+    "--strict-mcp-config", "--setting-sources", "", "--settings", JSON.stringify({ disableAllHooks: true }),
+  ], { cwd: opts.cwd, env: { ...opts.env, TERM: "xterm-256color" }, name: "xterm-256color", cols: 120, rows: 36 });
+  let exited = false;
+  const exit = new Promise<number>((resolve) => terminal.onExit(({ exitCode }) => { exited = true; resolve(exitCode); }));
+  const output = terminal.onData(() => {});
+  try {
+    const deadline = Date.now() + 45_000;
+    let replied = false;
+    while (!exited && Date.now() < deadline) {
+      const text = await readFile(path, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      replied = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).some((line) => {
+        const row = JSON.parse(line);
+        return row.type === "assistant" && row.sessionId === opts.id && JSON.stringify(row.message ?? null).includes(opts.token);
+      });
+      if (replied) break;
+      await delay(100);
+    }
+    assert.ok(replied, "interactive Claude source did not write the expected assistant reply");
+    terminal.write("/exit\r");
+    const status = await Promise.race([exit, delay(8_000, undefined, { ref: false })]);
+    assert.equal(status, 0, "interactive Claude source did not exit cleanly");
+  } finally {
+    if (!exited) {
+      try { terminal.kill("SIGKILL"); } catch (error) { if (!exited) throw error; }
+      await Promise.race([exit, delay(3_000, undefined, { ref: false })]);
+    }
+    output.dispose();
+  }
+}
 
 export async function claudeSavedSessionFixture(bin: string, root: string, cwd: string) {
   assert.ok(isAbsolute(bin), "the fixture requires the absolute pinned Claude binary");
@@ -21,6 +60,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   const childEnv = { HOME: profile, PATH: process.env.PATH, DO_NOT_TRACK: "1" };
   assert.equal((await exec(bin, ["--version"], { cwd, env: childEnv, timeout: 10_000 })).stdout.trim(), "2.1.332 (Claude Code)");
   await writeFile(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true,
+    projects: { [cwd]: { hasTrustDialogAccepted: true } },
     mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } } }), { mode: 0o600 });
   await writeFile(join(profile, "settings.json"), JSON.stringify({ skipDangerousModePermissionPrompt: true }), { mode: 0o600 });
   const provider = await startMockProvider([model]);
@@ -34,12 +74,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     await provider.close();
   };
   try {
-    const { stdout } = await exec(bin, ["-p", "--output-format", "json", "--strict-mcp-config", "--setting-sources", "", "--model", model,
-      "--session-id", source, `Reply with ${sourceToken}. ECHO:${sourceToken}`], {
-      cwd, env: { ...childEnv, ...profileEnv }, timeout: 45_000, maxBuffer: 512 * 1024,
-    });
-    const reply = JSON.parse(stdout);
-    assert.ok(reply.subtype === "success" && reply.session_id === source && reply.result.includes(sourceToken), "fixture source did not finish");
+    await seedInteractiveClaude({ bin, cwd, profile, model, id: source, token: sourceToken, env: { ...childEnv, ...profileEnv } });
     const sourcePath = join(project, `${source}.jsonl`);
     const hash = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
     const before = await hash(sourcePath);
