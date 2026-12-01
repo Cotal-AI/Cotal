@@ -8644,22 +8644,25 @@ First determine the applicable forbids. A forbid matches using the stored select
 without testing whether its author holds the forbidden action. Then start with the space's
 independent grants, excluding forbidden access. An independent grant comes from the
 space's authority or membership and does not depend on any rule. Launch and other delegated
-grants retain their existing authority limits. Add a subject-side delegated rule's grant only if
-its author and, for an agent subject, the subject's owner hold the concrete access. For each required
-tag, at least one assignment the rule can read MUST name a writer in `addedBy` who holds that access.
-One eligible assignment per tag is enough. An assignment whose writer lacks access neither supplies
-nor invalidates another writer's authority. These caps apply at each evaluation, not only when the
-tag or rule was written. They do not apply to a forbid. Evaluate the caps against the same effective
-access, including forbids. Keep adding justified grants until there are no more.
+grants retain their existing authority limits. At each evaluation, a grant's author and the
+recorded writer of each assignment that supplies a match MUST hold the authority that kind of
+grant requires of its author. Each required tag needs its own eligible record: one assignment
+for that tag which the rule can read and whose `addedBy` meets the cap. A writer who lacks that
+authority does not invalidate another eligible assignment. These caps do not apply to forbids.
+
+A subject-side delegation requires its author and each contributing recorded tag writer to hold
+the concrete access being granted. For an agent subject, the subject's owner must also hold that
+access. Evaluate the caps against the same effective access, including forbids. Keep adding
+justified grants until there are no more.
 Rules that depend only on each other do not create authority. Loss of a prerequisite removes the
 access it supported.
 
-A future object-side grant written by the object's controller is an admission. For an admission,
-the author's cap is `access` reaching that object, checked at each evaluation. The author need
-not hold the admitted action. If the author loses that authority or is retired, the admission
-supplies no access until an authorized writer writes it again. The tag-writer cap still requires
-one readable assignment per required tag whose recorded writer holds the admitted action. This
-revision does not define an admission record or write interface.
+A future object-side grant written by the object's controller is an admission. Its author and
+each contributing recorded tag writer must hold `access` reaching that object, not the admitted
+action. Tagging someone into an admission requires the same authority as admitting them directly.
+If the author loses that authority or is retired, the admission supplies no access until an
+authorized writer writes it again. This revision does not define an admission record or write
+interface.
 
 An action is allowed only if at least one applicable source grants it and no applicable rule
 forbids it. A match on `may-not` overrides direct, launch, and rule grants, including exact grants
