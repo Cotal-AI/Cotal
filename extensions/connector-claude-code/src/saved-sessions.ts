@@ -2,7 +2,7 @@ import { claudeRecordRevision, isClaudeSessionId, type ClaudeLocalStore } from "
 
 const MAX_SESSIONS = 256;
 
-interface ListedSession {
+export interface ListedSession {
   id: string;
   title: string;
   updatedAt: string;
