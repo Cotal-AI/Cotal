@@ -166,7 +166,13 @@ export function idpTimeoutMs(): number {
 }
 
 /** An IdP request that got no answer: the transport failed or the per-request timeout fired. */
-export class IdpUnreachableError extends Error {}
+export class IdpUnreachableError extends Error {
+  readonly code = "unavailable";
+  readonly remedy = "check that this computer can reach the identity provider, then retry the original command";
+}
+
+/** The HTTP request deadline elapsed before the provider sent response headers. */
+class IdpRequestTimeoutError extends IdpUnreachableError {}
 
 /** The IdP answered a token request with a server error. */
 export class IdpTokenServerError extends Error {}
@@ -174,8 +180,16 @@ export class IdpTokenServerError extends Error {}
 /** The provider refused the initial device-code request, before approval or persistence. */
 export class IdpDeviceAuthorizationRefusedError extends Error {}
 
+/** The provider explicitly denied this device approval. */
+export class IdpDeviceApprovalDeniedError extends Error {}
+
+/** The device approval grant expired without a session. An unanswered provider is a separate failure. */
+export class IdpDeviceCodeExpiredError extends Error {}
+
 /** The IdP answered 401 to a cached session: it expired or was revoked there. */
-export class IdpSessionRejectedError extends Error {}
+export class IdpSessionRejectedError extends Error {
+  readonly code = "session-rejected";
+}
 
 /** A token read still answered 429. The provider's minimum delay is in seconds, without the
  *  client's retry floor, or undefined when neither retry header is usable. */
@@ -234,7 +248,7 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
   } catch (e) {
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
-      throw new IdpUnreachableError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
+      throw new IdpRequestTimeoutError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
     throw new IdpUnreachableError(`idp request to ${url} failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
@@ -346,7 +360,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
         userCode: grant.user_code,
         expiresInSec: grant.expires_in,
       }),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(expired)), deadline - Date.now()); }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new IdpDeviceCodeExpiredError(expired)), deadline - Date.now()); }),
       stop.promise,
     ]);
   } finally {
@@ -364,7 +378,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     const remaining = Math.max(0, deadline - Date.now());
     const interval = intervalSec * 1000;
     await sleepUnlessCancelled(Math.min(interval, remaining), opts.signal);
-    if (remaining <= interval || Date.now() >= deadline) throw unanswered ?? new Error(expired);
+    const remainingForPoll = deadline - Date.now();
+    if (remaining <= interval || remainingForPoll <= 0) throw unanswered ?? new IdpDeviceCodeExpiredError(expired);
     let poll: Response;
     try {
       poll = await idpFetch(`${base}/device/token`, {
@@ -375,9 +390,11 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
           device_code: grant.device_code,
           client_id: opts.clientId,
         }),
-      }, opts.signal);
+      }, opts.signal, Math.min(idpTimeoutMs(), Math.ceil(remainingForPoll)));
     } catch (e) {
       if (!(e instanceof IdpUnreachableError)) throw e;
+      // RFC 8628 §3.5 requires slower polling after a connection timeout.
+      if (e instanceof IdpRequestTimeoutError) intervalSec *= 2;
       unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);
       continue;
     }
@@ -415,9 +432,10 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       intervalSec += 5;
       continue;
     }
-    if (e.error === "access_denied") throw new Error("idp login: the sign-in was denied at the verification page");
+    if (e.error === "access_denied")
+      throw new IdpDeviceApprovalDeniedError("idp login: the sign-in was denied at the verification page");
     if (e.error === "expired_token")
-      throw new Error(`idp login: the device code expired before the sign-in was approved - ${retry}`);
+      throw new IdpDeviceCodeExpiredError(`idp login: the device code expired before the sign-in was approved - ${retry}`);
     throw new Error(
       `idp login: ${base} rejected the poll (${e.error ?? `HTTP ${poll.status}`}: ${e.error_description ?? "no detail"})`,
     );

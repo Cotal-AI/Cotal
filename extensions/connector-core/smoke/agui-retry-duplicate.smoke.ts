@@ -69,9 +69,9 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, nanos } from "@nats-io/transport-node";
-import { jetstreamManager } from "@nats-io/jetstream";
-import { CotalEndpoint, chatStream, isReachable, mintLifecycleUid, type Part } from "@cotal-ai/core";
-import { aguiFrame, runFinished, runStarted } from "../src/agui.js";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { CotalEndpoint, chatStream, eventPayloadStream, eventPayloadSubject, isCasLoss, isReachable, mintLifecycleUid, setupSpaceStreams, type Part } from "@cotal-ai/core";
+import { aguiFrame, runFinished, runStarted, toolCallResult } from "../src/agui.js";
 import { AguiEmitter, AguiEmitterHalted } from "../src/agui-emitter.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
@@ -442,6 +442,73 @@ const endedThread = async (url: string, seed: "landed" | "none" | "moved-tip" | 
   }
 };
 
+async function payloadRecovery(url: string, mode: "landed" | "different-body" | "moved-tip") {
+  const space = `p${randomUUID().slice(0, 8)}`;
+  await setupSpaceStreams({ servers: dial(url), space });
+  const loc = await ensureEventWalDir({ workspaceRoot: root, space, principal: PRINCIPAL_KEY, threadId: "thread-1" });
+  const ep = new CotalEndpoint({
+    space, servers: dial(url), lifecycleUid: mintLifecycleUid(),
+    card: { name: "payload-retry", kind: "agent", owner: OWNER, actor: ACTOR, id: ACTOR },
+  });
+  ep.on("error", () => {});
+  const nc = await connect({ servers: dial(url) });
+  try {
+    await ep.start();
+    const stream = eventPayloadStream(space);
+    const jsm = await jetstreamManager(nc);
+    await jsm.streams.update(stream, { duplicate_window: nanos(100) });
+    const walOptions = { space, threadId: "thread-1", principal: PRINCIPAL_KEY, subjectMayExist: false };
+    const frontier = await FileSubjectFrontier.open(loc.subjectPath, { space, principal: PRINCIPAL_KEY });
+    const wal = await EventWal.open(loc.walPath, walOptions);
+    await wal.bindSubjectFrontier(frontier);
+    const payload = (content: string): Part[] => [aguiFrame({ threadId: "thread-1", runId: "r1", epoch: wal.epoch, seq: 1,
+      events: [toolCallResult({ messageId: "result", toolCallId: "tool", content, timestamp: 2 })],
+    }) as unknown as Part];
+    const id = randomUUID(), body = payload("frozen result");
+    await wal.beginSend({ id: randomUUID(), E: 0, seq: 1, sourceCursor: "frozen-cursor",
+      body: frameBody(wal.epoch), brackets: BR, payload: { id, E: 0, body } });
+    const { ack } = await ep.publishEventPayload({ id, parts: mode === "different-body" ? payload("other result") : body, expectedLastSubjectSeq: 0 });
+    const subject = eventPayloadSubject(space, OWNER, ACTOR);
+    const js = jetstream(nc);
+    const deadline = performance.now() + 10_000;
+    for (;;) {
+      try {
+        const proof = await js.publish(subject, "{}", { msgID: id, expect: { lastSubjectSequence: ack.seq, lastMsgID: randomUUID() } });
+        if (!proof.duplicate || proof.seq !== ack.seq) throw new Error("unexpected payload expiry probe result");
+      } catch (e) {
+        if ((e as { code?: number }).code !== 10070) throw e;
+        break;
+      }
+      if (performance.now() >= deadline) throw new Error("payload duplicate window did not expire");
+      await wait(50);
+    }
+    if (mode === "moved-tip")
+      await ep.publishEventPayload({ id: randomUUID(), parts: payload("later result"), expectedLastSubjectSeq: ack.seq });
+    const reopened = await EventWal.open(loc.walPath, walOptions);
+    const src = join(loc.threadDir, "session.jsonl");
+    writeFileSync(src, "");
+    const error = await AguiEmitter.start({ endpoint: ep, wal: reopened, subjectFrontier: frontier,
+      source: new JsonlFileSource(src), map: () => null }).then(() => undefined, (e: unknown) => e);
+    const disk = await EventWal.open(loc.walPath, walOptions);
+    const publicRows = await ep.channelHistoryPage(`events.${PRINCIPAL_KEY}`, { limit: 1 });
+    const retained = (await jsm.streams.info(stream)).state.messages;
+    if (mode === "landed") {
+      c("payload retry after expiry settles the stored sibling and publishes the public frame once",
+        error === undefined && disk.pending === null && disk.frontier.sourceCursor === "frozen-cursor" && publicRows.items[0]?.id === wal.pending?.id && retained === 1,
+        { error, frontier: disk.frontier, retained, publicRows });
+    } else {
+      c(`payload retry with ${mode} preserves the pending WAL without publishing`,
+        isCasLoss(error) && disk.pending?.payload?.id === id && disk.pending.payload.ackSeq === undefined && disk.frontier.seq === 0 &&
+          publicRows.items.length === 0 && retained === (mode === "moved-tip" ? 2 : 1),
+        { error, frontier: disk.frontier, retained, publicRows });
+    }
+  } finally {
+    await ep.stop();
+    await nc.close();
+    await loc.lock.release();
+  }
+}
+
 try {
   for (const [config, boot] of [
     ["standalone-R1", startStandalone],
@@ -455,6 +522,13 @@ try {
       continue;
     }
     c(`${config}: the broker came up on an ephemeral loopback port`, true);
+
+    if (config === "standalone-R1") {
+      for (const mode of ["landed", "different-body", "moved-tip"] as const) {
+        try { await payloadRecovery(url, mode); }
+        catch (error) { c(`payload retry ${mode} ran`, false, error); }
+      }
+    }
 
     try {
       const r = await endedThread(url);

@@ -1,0 +1,2 @@
+# One person through the old and the current Cotal Cloud address is one owner in account-spaces.json, the repair scope and the old address's own snapshot.
+smoke:daemon-one-owner

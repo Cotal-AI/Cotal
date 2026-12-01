@@ -56,6 +56,7 @@ A managed preview leaves execution-host checks to the selected manager.
 A positional name such as `reviewer` selects `.cotal/agents/reviewer.md` in the target space's catalog.
 Without an explicit persona, Cotal checks `COTAL_DEFAULT_PERSONA`, the space's saved persona, and your saved persona, in that order.
 The final default is `default`, which selects `.cotal/agents/default.md`.
+If `cotal status` cannot read or validate the selected default persona, it leaves the effective application unknown and shows the reason. Repair the persona file or change the default setting that selected it.
 
 Use `--file <persona-file>` for a file on the execution host.
 The path is not an implicit upload and cannot name a Mesh manifest.

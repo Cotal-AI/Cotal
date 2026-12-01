@@ -6,8 +6,8 @@ import { createToolResultConsentSigner, type ToolResultConsentSignerOptions } fr
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
-import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { dialerFor, endpointToken, assertDerivedOwnerToken, EpEnvelopeError, isReachable, parseSecretStoreIdentity, sameSecretStoreIdentity, invokeCommand, resolveService, mintLifecycleUid, type EpAttributedReply, type EpCaller, type EpGateState, type ParsedArgs, type PlatformControlAssignment, type PlatformControlAuthorityRequest, type PlatformControlAuthorityResult, type PlatformControlInnerRequest, type RemoteRetainedAgentValidationRequest, type SecretStore } from "@cotal-ai/core";
+import type { NatsConnection } from "@nats-io/transport-node";
+import { dialerFor, endpointToken, assertDerivedOwnerToken, EpEnvelopeError, isReachable, parseSecretStoreIdentity, sameSecretStoreIdentity, invokeCommand, resolveService, mintLifecycleUid, nativeCredsAuthenticator, type EpAttributedReply, type EpCaller, type EpGateState, type ParsedArgs, type PlatformControlAssignment, type PlatformControlAuthorityRequest, type PlatformControlAuthorityResult, type PlatformControlInnerRequest, type RemoteRetainedAgentValidationRequest, type SecretStore } from "@cotal-ai/core";
 import { findCotalRoot, loadManagerInstanceIdentity, runSpaceHost, userAuthStateDir, workspaceSecretStore, type SpaceLane, type HostedContextInputs, type HostedContextKey, type HostedServiceHandle, type HostedServiceState, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { platformControlOwner } from "./derive.js";
 import { makePlatformControlAuthority, makePlatformControlReadiness, type ManagerAuthorityHolder } from "./platform-control.js";
@@ -589,7 +589,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
       servers: server,
-      authenticator: credsAuthenticator(new TextEncoder().encode(callout.calloutCreds)),
+      authenticator: nativeCredsAuthenticator(callout.calloutCreds),
       name: `cotal:auth-service:${space}`,
     });
     onConnection(nc, `cotal:auth-service:${space}`);

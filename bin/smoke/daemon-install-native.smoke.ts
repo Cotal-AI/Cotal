@@ -49,7 +49,7 @@
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CommandFailure, spaceSegment } from "@cotal-ai/workspace";
@@ -64,7 +64,7 @@ import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, se
 import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsArgument } from "../daemon/install-win32.js";
 
 import { recoverPausedTask } from "../daemon/restart-recovery.js";
-import { daemonCommandCopy, parseWindowsHome, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
+import { daemonCommandCopy, parseWindowsHome, readWindowsAccount, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
 import { createSuite } from "@cotal-ai/smoke-kit";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
@@ -604,6 +604,7 @@ try {
     let nativeFailure = false;
     let keepRunning = false;
     let ignoreDisable = false;
+    let reenableOnEnd = false;
     const refreshRunner = recorder(c => {
       if (c.file.endsWith("whoami.exe")) return { stdout: `"host\\user","${sid}"\r\n` };
       if (c.file.endsWith("powershell.exe")) return { stdout: JSON.stringify(task) };
@@ -611,11 +612,19 @@ try {
       if (c.args.includes("/DISABLE") && !ignoreDisable) task.enabled = false;
       if (c.args.includes("/ENABLE")) task.enabled = true;
       if (c.args[0] === "/End" && !keepRunning) task.instances = 0;
+      if (c.args[0] === "/End" && reenableOnEnd) task.enabled = true;
       if (c.args[0] === "/Run") task.instances = 1;
       return {};
     });
     const asyncCode = async (fn: () => Promise<void>) => {
       try { await fn(); return "none"; } catch (error) { return error instanceof CommandFailure ? error.code : "unexpected"; }
+    };
+    const stopCause = async (action: () => void | Promise<void>, code: string, autostart: string, message: string) => {
+      try { await action(); } catch (error) {
+        return error instanceof CommandFailure && error.outcome === "unknown" && error.code === "OPERATION_UNKNOWN"
+          && error.native?.code === code && JSON.stringify(error.native.detail) === JSON.stringify({ autostart }) && error.message === message;
+      }
+      return false;
     };
     const refreshService = scheduledTaskService(refreshRunner.run);
     const runningTask = { present: true, ...security, state: "Running", actions: 1, ...recorded, enabled: true, instances: 1 };
@@ -643,15 +652,25 @@ try {
     check("the person's stop ends the task only after it is disabled", endAt > 0 && disabledBeforeEnd && !finished.some((call) => call.args.includes("/DISABLE")) && task.enabled === false && task.instances === 0, finished);
     refreshRunner.calls.length = 0;
     task = { ...runningTask, enabled: true, instances: 1 };
-    ignoreDisable = true;
-    let unconfirmed = "";
-    try { refreshService.prepareStop(receipt); } catch (error) { unconfirmed = error instanceof CommandFailure ? error.message : String(error); }
-    ignoreDisable = false;
-    check("a disable that does not confirm is not ended", unconfirmed.includes("did not confirm disabled") && !refreshRunner.calls.some((call) => call.args[0] === "/End") && task.enabled === true, unconfirmed);
+    nativeFailure = true;
+    check("a failed Disable records unknown automatic start without ending the task",
+      await stopCause(() => refreshService.prepareStop(receipt), "STOP_DISABLE_FAILED", "unknown", "automatic start could not be turned off, so the service was not stopped")
+      && schtasks(refreshRunner.calls) === `/Change /TN ${name} /DISABLE`);
+    nativeFailure = false;
     refreshRunner.calls.length = 0;
-    let endedEnabled = "";
-    try { await refreshService.finishStop(receipt); } catch (error) { endedEnabled = error instanceof CommandFailure ? error.message : String(error); }
-    check("an enabled task is not ended", endedEnabled.includes("not disabled, so it was not ended") && !refreshRunner.calls.some((call) => call.args[0] === "/End"), endedEnabled);
+    ignoreDisable = true;
+    check("a disable that does not confirm records that the task is still enabled",
+      await stopCause(() => refreshService.prepareStop(receipt), "STOP_DISABLE_UNCONFIRMED", "on", "the owned task did not confirm disabled state; it was not ended")
+      && schtasks(refreshRunner.calls) === `/Change /TN ${name} /DISABLE` && task.enabled === true);
+    ignoreDisable = false;
+    refreshRunner.calls.length = 0;
+    check("an enabled task is not ended and records that automatic start is on",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_NOT_DISABLED", "on", "the owned task is not disabled, so it was not ended")
+      && schtasks(refreshRunner.calls) === "");
+    task = { present: false };
+    check("a task absent at End leaves automatic start unknown",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_NOT_DISABLED", "unknown", "the owned task is not disabled, so it was not ended")
+      && schtasks(refreshRunner.calls) === "");
     refreshRunner.calls.length = 0;
     task = { ...runningTask, enabled: true, instances: 1 };
     await refreshService.stop(receipt);
@@ -675,9 +694,13 @@ try {
     keepRunning = true;
     task = { ...runningTask, enabled: false, instances: 1 };
     refreshRunner.calls.length = 0;
-    let endMessage = "";
-    try { await refreshService.finishStop(receipt); } catch (error) { endMessage = error instanceof CommandFailure ? error.message : String(error); }
-    check("an end that leaves an instance says automatic start is already off", endMessage.includes("automatic start is already off") && endMessage.includes("cotal daemon stop") && !endMessage.includes("cotal daemon start") && task.enabled === false, endMessage);
+    check("an end that leaves an instance records that automatic start is already off",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_END_UNCONFIRMED", "off", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again.")
+      && schtasks(refreshRunner.calls) === `/End /TN ${name}` && task.enabled === false);
+    reenableOnEnd = true;
+    check("the final task read records automatic start coming back on during End",
+      await stopCause(() => refreshService.finishStop(receipt), "STOP_TASK_END_UNCONFIRMED", "on", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again."));
+    reenableOnEnd = false;
     task = { ...runningTask };
     check("Disabled state alone cannot prove End completed", await asyncCode(() => refreshService.pause(receipt)) === "OPERATION_UNKNOWN");
     refreshRunner.calls.length = 0;
@@ -1059,6 +1082,23 @@ try {
       const operations = readFileSync(context.calls, "utf8").trim().split("\n").map((line) => (JSON.parse(line) as { operation: string }).operation);
       check(`N7 ${available ? "ready" : "missing loginctl"} performs only prerequisite reads`, JSON.stringify(operations) === JSON.stringify(available ? ["directory-read", "linger-read", "directory-read", "linger-read"] : ["directory-read", "directory-read"]), operations);
       if (available) {
+        const beforeFlags = readFileSync(context.calls, "utf8");
+        const preview = (nodeOptions: string[]) => {
+          const child = spawnSync(process.execPath, [...nodeOptions, cli, "daemon", "install", "--daemon-home", daemonHome, "--dry-run", "--json"],
+            { cwd: dir, env, encoding: "utf8", timeout: 30_000 });
+          const doc = JSON.parse(child.stdout) as { error?: { code?: string; message?: string; remedy?: string }; result?: { state?: string } };
+          return { status: child.status, doc, containsValue: child.stdout.includes("cotal-smoke-condition") };
+        };
+        const split = preview(["--conditions", "cotal-smoke-condition"]);
+        check("N7 split Node option refusal explains how to run the same daemon install", split.status === 2 && split.doc.error?.code === "UNSUPPORTED"
+          && split.doc.error.message?.includes("--name=value") === true && /original command.*installed.*--name=value/.test(split.doc.error.remedy ?? "")
+          && !split.containsValue, split);
+        const joined = preview(["--conditions=cotal-smoke-condition"]);
+        check("N7 supported Node option spelling reaches the same dry-run plan", joined.status === 0 && joined.doc.result?.state === "would-install", joined);
+        const readsAfterFlags = readFileSync(context.calls, "utf8").slice(beforeFlags.length).trim().split("\n");
+        check("N7 Node option previews only read native state and leave no unit or receipt", readsAfterFlags.length > 0
+          && readsAfterFlags.every(line => ["directory-read", "linger-read"].includes(JSON.parse(line).operation))
+          && !existsSync(join(context.config, "systemd")) && !existsSync(join(daemonHome, "service-unit.json")), readsAfterFlags);
         renameSync(daemonHome, join(dir, "saved-daemon-home"));
         const before = readFileSync(context.calls, "utf8");
         for (const [verb, flags, message] of [
@@ -1551,6 +1591,7 @@ try {
     for (const name of ["systemctl", "loginctl"]) writeFileSync(join(fixtureNative, name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
     if (process.platform === "win32") {
       windowsHomeDecisions(base, shellHome);
+      windowsBusyAccountRead(shellHome);
       windowsRedirectedCli(cli, base, shellHome);
       windowsPrintedRemedyCli(cli, base, shellHome);
     } else {
@@ -1774,18 +1815,42 @@ function windowsLocalAppDataAlias(base: string, shellHome: string): void {
     && remedyAccepted(redirected, { profile }, refusal));
 }
 
-/** Ask the built CLI about a redirected home without registering a task even if the read fails. */
-function windowsRedirectedCli(cli: string, base: string, shellHome: string): void {
-  const saved = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = shellHome;
-  let decision: CommandFailure | undefined;
-  try { decision = serviceHomeMismatch(); }
-  finally {
-    if (saved === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = saved;
+/** The real account read while every processor runs one busy loop, which is past the two seconds the read
+ *  was first given. The read must answer, and its answer must refuse the redirected home. An empty read and a
+ *  read that does not refuse are separate failures. An unavailable read adds no refusal. Two loops per
+ *  processor is more than the read's 15 seconds cover on a hosted four-processor Windows runner: it took
+ *  16.0 to 16.7 seconds there on three runs and the read came back empty. */
+function windowsBusyAccountRead(shellHome: string): void {
+  const spinners = Array.from({ length: availableParallelism() }, () =>
+    spawn(process.execPath, ["-e", "for (;;) {}"], { stdio: "ignore", windowsHide: true }));
+  let account: WindowsAccountValues | undefined;
+  let elapsed = 0;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+    const started = Date.now();
+    account = readWindowsAccount({ ...process.env, COTAL_HOME: shellHome });
+    elapsed = Date.now() - started;
+  } finally {
+    for (const spinner of spinners) spinner.kill();
   }
+  check("N10 a busy computer still reads the account", account !== undefined, { elapsed, spinners: spinners.length });
+  const decision = account === undefined ? undefined : decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, account);
+  check("N10 the busy account read refuses the redirected home", account !== undefined && decision?.code === "CONFLICT"
+    && decision.message.includes(shellHome) && decision.message.endsWith("Nothing was registered."), { account, decision: decision?.message });
+  check("N10 an unavailable account read adds no refusal", decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, undefined) === undefined);
+}
+
+/** Ask the built CLI about a redirected home without registering a task even if the read fails.
+ *  The account is read once on its own, so an empty read and a read that does not refuse are named apart. */
+function windowsRedirectedCli(cli: string, base: string, shellHome: string): void {
+  const account = readWindowsAccount({ ...process.env, COTAL_HOME: shellHome });
+  if (!account) {
+    check("N10 redirected shell home refuses before registration", false, "the account read gave no answer, so the check made no decision and the CLI was not started");
+    return;
+  }
+  const decision = decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, account);
   if (!decision) {
-    check("N10 redirected shell home refuses before registration", false, "the account read did not refuse, so the CLI was not started");
+    check("N10 redirected shell home refuses before registration", false, { reason: "the account was read and the check did not refuse, so the CLI was not started", account });
     return;
   }
   const marked = (dir: string): string[] => existsSync(dir)
@@ -1810,18 +1875,16 @@ function namesUnder(dir: string): string[] | undefined {
 /** The built CLI again, after the printed line is applied to the shell. `--dry-run` does not register a task.
  *  Observe the account's daemon directory without changing it. */
 function windowsPrintedRemedyCli(cli: string, base: string, shellHome: string): void {
-  const saved = process.env.COTAL_HOME;
-  process.env.COTAL_HOME = shellHome;
-  let decision: CommandFailure | undefined;
-  try { decision = serviceHomeMismatch(); }
-  finally {
-    if (saved === undefined) delete process.env.COTAL_HOME;
-    else process.env.COTAL_HOME = saved;
+  const account = readWindowsAccount({ ...process.env, COTAL_HOME: shellHome });
+  if (!account) {
+    check("N10 printed shell line is not refused", false, "the account read gave no answer, so no line was printed to apply");
+    return;
   }
+  const decision = decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, account);
   const shell: NodeJS.ProcessEnv = { ...process.env, COTAL_HOME: shellHome, DO_NOT_TRACK: "1", NO_COLOR: "1" };
   const applied = decision?.remedy ? applyPrintedPowershell(shell, decision.remedy) : undefined;
   if (!applied) {
-    check("N10 printed shell line is not refused", false, decision?.remedy ?? "the account read did not refuse");
+    check("N10 printed shell line is not refused", false, decision?.remedy ?? "the account was read and the check did not refuse");
     return;
   }
   const home = applied.COTAL_HOME ?? (applied.LOCALAPPDATA ? join(applied.LOCALAPPDATA, "Cotal") : "");

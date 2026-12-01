@@ -8,6 +8,7 @@ pub mod app;
 mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
+pub mod linux_package;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
 pub mod app_activity;
@@ -35,6 +36,9 @@ pub enum DesktopRequest {
     UpdateCheck {},
     #[serde(rename = "update-release")]
     UpdateRelease { version: String },
+    /// The newest released desktop version, read from the release feed without the background service.
+    #[serde(rename = "update-latest")]
+    UpdateLatest {},
     #[serde(rename = "update-settings")]
     UpdateSettings {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,6 +58,22 @@ pub enum DesktopRequest {
     Install {},
     #[serde(rename = "start")]
     Start {},
+    #[serde(rename = "service")]
+    Service {},
+    #[serde(rename = "restart")]
+    Restart {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirm: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agents: Option<Vec<String>>,
+    },
+    #[serde(rename = "remove-service")]
+    RemoveService {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirm: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agents: Option<Vec<String>>,
+    },
     #[serde(rename = "stop")]
     Stop {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,8 +93,16 @@ pub enum DesktopRequest {
     },
     #[serde(rename = "login")]
     Login { idp: String },
-    #[serde(rename = "logout")]
-    Logout { idp: String },
+    #[serde(rename = "logout", rename_all = "camelCase")]
+    Logout {
+        idp: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stop_agents: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        fix_permissions: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        local_only: Option<bool>,
+    },
     #[serde(rename = "setup")]
     Setup { space: String, idp: String },
     #[serde(rename = "space-recover")]
@@ -110,13 +138,26 @@ pub enum DesktopRequest {
     RepairApply { digest: String, consent: Vec<String> },
 }
 
+// Omission means no option was sent. An explicit null is not a boolean.
+fn deserialize_present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
+}
+
 impl DesktopRequest {
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            Self::Stop { confirm, agents } => match (confirm, agents) {
+            Self::Stop { confirm, agents } | Self::Restart { confirm, agents } => match (confirm, agents) {
                 (None, None) => {},
                 (Some(true), Some(names)) if !names.is_empty() && names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 256) => {},
                 _ => return Err("Invalid background service stop confirmation.".into()),
+            },
+            Self::RemoveService { confirm, agents } => match (confirm, agents) {
+                (None, None) => {},
+                (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 256) => {},
+                _ => return Err("Invalid background service removal confirmation.".into()),
             },
             Self::SpaceRecover { space, candidate, holder } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
@@ -131,7 +172,7 @@ impl DesktopRequest {
                     return Err("Invalid release version.".into());
                 }
             }
-            Self::Login { idp } | Self::Logout { idp } | Self::Setup { idp, .. } => {
+            Self::Login { idp } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
                 let u = browser_url(idp)?;
                 if u.query().is_some() || u.fragment().is_some() {
                     return Err("A provider URL cannot contain a query or fragment.".into());
@@ -189,7 +230,7 @@ impl DesktopRequest {
 
     pub fn timeout_seconds(&self) -> u64 {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
-        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. }) {
+        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
         } else {
             150
@@ -301,9 +342,17 @@ mod tests {
         let start = serde_json::from_str::<DesktopRequest>(r#"{"op":"start"}"#).unwrap();
         assert!(start.validate().is_ok());
         assert_eq!(serde_json::to_value(start).unwrap(), serde_json::json!({"op": "start"}));
+        let service = serde_json::from_str::<DesktopRequest>(r#"{"op":"service"}"#).unwrap();
+        assert!(service.validate().is_ok());
+        let remove = serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service"}"#).unwrap();
+        assert!(remove.validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":["alpha"]}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":[]}"#).unwrap().validate().is_err());
         for input in [
-            // Only the uninstaller removes the background service; the window can never ask for it.
-            r#"{"op":"remove-service"}"#,
+            r#"{"op":"remove-service","path":"/tmp/foreign"}"#,
+            r#"{"op":"service","path":"/tmp/foreign"}"#,
             r#"{"op":"exec","command":"sh"}"#,
             r#"{"op":"status","args":[]}"#,
             r#"{"op":"status-watch","args":[]}"#,
@@ -318,6 +367,10 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<DesktopRequest>(input).is_err());
         }
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","stopAgents":true}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","stopAgents":"yes"}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","local":true}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","path":"/foreign"}"#).is_err());
@@ -360,8 +413,56 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check","force":true}"#).is_err());
         assert!(DesktopRequest::UpdateRelease { version: "0.160.5".into() }.validate().is_ok());
         assert!(DesktopRequest::UpdateRelease { version: "../latest".into() }.validate().is_err());
+        let latest: DesktopRequest = serde_json::from_str(r#"{"op":"update-latest"}"#).unwrap();
+        assert!(latest.validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-latest","url":"https://evil.example"}"#).is_err(), "the feed address is never supplied by the window");
         // Names are stdin JSON values, never concatenated into argv or interpreted by a shell.
     }
+    fn assert_native_logout_forwards(option: &str, value: bool) {
+        let input = format!(
+            r#"{{"op":"logout","idp":"https://example.com/api/auth","{option}":{value}}}"#
+        );
+        let request = serde_json::from_str::<DesktopRequest>(&input)
+            .unwrap_or_else(|error| panic!("native logout rejected {option}: {error}"));
+        request.validate().unwrap();
+        let forwarded = serde_json::to_vec(&request).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&forwarded).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
+            "native logout must forward {option} without adding fields"
+        );
+    }
+
+    #[test]
+    fn logout_fix_permissions_crosses_native_request_boundary() {
+        assert_native_logout_forwards("fixPermissions", true);
+        assert_native_logout_forwards("fixPermissions", false);
+    }
+
+    #[test]
+    fn logout_local_only_crosses_native_request_boundary() {
+        assert_native_logout_forwards("localOnly", true);
+        assert_native_logout_forwards("localOnly", false);
+    }
+
+    #[test]
+    fn logout_recovery_rejects_non_boolean_and_unknown_fields() {
+        for (field, value, reason) in [
+            ("fixPermissions", r#""yes""#, "invalid type"),
+            ("localOnly", "1", "invalid type"),
+            ("fixPermissions", "null", "invalid type"),
+            ("localOnly", "null", "invalid type"),
+            ("setAsideSession", "true", "unknown field"),
+            ("path", r#""other""#, "unknown field"),
+        ] {
+            let input = format!(
+                r#"{{"op":"logout","idp":"https://example.com/api/auth","{field}":{value}}}"#
+            );
+            let error = serde_json::from_str::<DesktopRequest>(&input).unwrap_err();
+            assert!(error.to_string().contains(reason), "{field}: {error}");
+        }
+    }
+
     #[test]
     fn browser_refuses_non_web_and_credential_urls() {
         for input in [

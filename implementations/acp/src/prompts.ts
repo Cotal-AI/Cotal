@@ -13,7 +13,7 @@
  */
 import { AGENT_CMD_PROMPT, AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, agentPromptDigest, type AgentPrompt, type PromptOption, type PromptsOutput } from "@cotal-ai/core";
 import type { PermissionOption, RequestPermissionRequest, ToolKind } from "@agentclientprotocol/sdk";
-import { AgentCallFailed, type Mesh, type SeatRef } from "./mesh.js";
+import { AgentCallFailed, type Mesh, type SeatRef } from "@cotal-ai/workspace/owner-session";
 import { describeTool } from "./tools.js";
 
 /** Direction overrides, isolates and invisible format characters, which SPEC 13.22 has a renderer

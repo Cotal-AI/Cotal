@@ -54,9 +54,10 @@ import {
   serveIssuanceGateKv,
   writeServiceStatus,
 } from "@cotal-ai/core";
-import { DELIVERY_PIDFILE, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, canonicalLocalProcessPath, defaultStartToken, deliveryCredsKey, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, writeRenewalRecord } from "@cotal-ai/workspace";
+import { DELIVERY_PIDFILE, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, assertRecordIdentity, canonicalLocalProcessPath, defaultStartToken, deliveryCredsKey, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, writeRenewalRecord } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, freePort, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { StatusResult } from "../src/commands/status.js";
+import { readStackJournal } from "../src/lib/stack-journal.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -210,8 +211,8 @@ function checkStoppedDirectoryRepair(cwd: string, space: string): void {
   } finally { chmodSync(control, mode); }
 }
 
-async function cliAsync(args: string[], childEnv = env): Promise<{ status: number | null; stdout: string; stderr: string }> {
-  const child = spawn(process.execPath, ["--import", TSX_LOADER, CLI, ...args], { cwd: root, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+async function cliAsync(args: string[], childEnv = env, cwd = root): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, ["--import", TSX_LOADER, CLI, ...args], { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
   let stdout = "";
   let stderr = "";
   child.stdout?.setEncoding("utf8");
@@ -221,10 +222,10 @@ async function cliAsync(args: string[], childEnv = env): Promise<{ status: numbe
   const status = await new Promise<number | null>((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error(`CLI timed out: ${args.join(" ")}`));
+      reject(new Error("CLI timed out"));
     }, 30_000);
     child.once("error", (error) => { clearTimeout(timer); reject(error); });
-    child.once("exit", (code) => { clearTimeout(timer); resolve(code); });
+    child.once("close", (code) => { clearTimeout(timer); resolve(code); });
   });
   return { status, stdout, stderr };
 }
@@ -258,11 +259,26 @@ async function stop(target: ChildProcess | undefined): Promise<void> {
 async function writeDeliveryHolder(): Promise<ChildProcess> {
   const script = join(WT, "implementations", "cli", "smoke", "component-health-delivery-holder.mjs");
   const child = spawn(process.execPath, [script, server, SPACE], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  teardownOnSignal(child);
   child.stderr?.on("data", (chunk) => process.stderr.write(`delivery fixture: ${chunk}`));
-  assert.ok(child.pid, "delivery holder received a pid");
-  writeFileSync(join(root, ".cotal", "delivery.pid"), String(child.pid));
-  await sleep(300);
-  return child;
+  try {
+    // The holder prints its PID after the broker acknowledges the not-ready lease.
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("delivery holder did not report its lease")), 60_000);
+      child.once("error", (error) => { clearTimeout(timer); reject(error); });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        reject(new Error(`delivery holder exited before reporting its lease (${signal ?? code})`));
+      });
+      child.stdout.once("data", () => { clearTimeout(timer); resolve(); });
+    });
+    assert.ok(child.pid, "delivery holder received a pid");
+    writeFileSync(join(root, ".cotal", "delivery.pid"), String(child.pid));
+    return child;
+  } catch (error) {
+    await stop(child);
+    throw error;
+  }
 }
 
 const SERVED_INSTANCE = "s".repeat(26);
@@ -399,12 +415,24 @@ async function serveManagerWithForeignRefusal(): Promise<{ close(): Promise<void
     root,
     pid: process.pid,
   };
-  const managerLeaseRevision = await health.acquireManagerLease(managerLease);
+  let managerLeaseRevision = await health.acquireManagerLease(managerLease);
   // The READY flip moves the revision, and release is a compare-and-swap against the revision this
   // endpoint last owned, so carry the one markReady returned, not the one acquire did.
-  const deliveryLeaseRevision = await health.markDeliveryLeaseReady(0, await health.acquireDeliveryLease(0));
-  writeFileSync(join(root, ".cotal", "manager.pid"), String(process.pid));
-  writeFileSync(join(root, ".cotal", "delivery.pid"), String(process.pid));
+  let deliveryLeaseRevision = await health.markDeliveryLeaseReady(0, await health.acquireDeliveryLease(0));
+  // Several CLI reads use this endpoint. Renew the leases so slow runners measure live health.
+  let renewing: Promise<void> | undefined;
+  const renew = async () => {
+    managerLeaseRevision = await health.renewManagerLease(managerLease, managerLeaseRevision);
+    deliveryLeaseRevision = await health.renewDeliveryLease(0, deliveryLeaseRevision);
+  };
+  const heartbeat = setInterval(() => {
+    renewing ??= renew().catch((error) => {
+      console.error(`serving fixture lease renewal failed: ${error.message}`);
+      process.exitCode = 1;
+    }).finally(() => { renewing = undefined; });
+  }, 500).unref();
+  for (const pidfile of [MANAGER_PIDFILE, DELIVERY_PIDFILE])
+    writeFileSync(canonicalLocalProcessPath(pidfile, { root, space: SPACE }), String(process.pid));
   // The per-space renewal record, through the workspace seam (#1850): the root-only spelling
   // this fixture used to write is a pre-per-space leftover that `status` deliberately does not read.
   writeRenewalRecord(root, SPACE, {
@@ -413,14 +441,75 @@ async function serveManagerWithForeignRefusal(): Promise<{ close(): Promise<void
 
   return {
     close: async () => {
+      clearInterval(heartbeat);
+      await renewing;
       await service.stop();
-      // Nothing renews these rows, so by now the bucket TTL may have expired them and a release refused.
       await health.releaseDeliveryLease(0, deliveryLeaseRevision).catch(() => {});
       await health.releaseManagerLease(SERVED_INSTANCE, managerLeaseRevision).catch(() => {});
       await health.stop().catch(() => {});
       await nc.drain().catch(() => nc.close());
     },
   };
+}
+
+async function checkFolderProcessScope(): Promise<void> {
+  const otherSpace = "component-health-other";
+  const otherRoot = join(home, "other-mesh");
+  mkdirSync(otherRoot, { mode: 0o700 });
+  const nc = await connect({ servers: server });
+  try {
+    await createSpaceStreams(await jetstreamManager(nc), otherSpace);
+    await new Kvm(nc).create(deliveryBucket(otherSpace), { ttl: 10_000 });
+  } finally { await nc.close(); }
+  const add = await cliAsync(["space", "add", otherSpace, "--server", server, "--root", otherRoot, "--mode", "open"]);
+  check("register a second space on the live broker", add.status === 0, add.stderr);
+  const report = async (space: string) => {
+    const result = await cliAsync(["status", "--space", space, "--json"]);
+    check(`status reads ${space}`, result.status === 0, result.stderr);
+    return (JSON.parse(result.stdout) as { result: StatusResult }).result;
+  };
+  const row = (report: StatusResult, name: string) => report.folder.processes?.find((process) => process.name === name);
+  const local = await report(SPACE);
+  const localManager = row(local, "manager"), localDelivery = row(local, "delivery");
+  check("status verifies the live Manager and responder in the selected folder",
+    local.folder.processSpace === SPACE && localManager?.pid === process.pid && localManager.state === "running" &&
+    !localManager.detail?.includes("unchecked") && localDelivery?.detail === "responder bound", { localManager, localDelivery });
+  const other = await report(otherSpace);
+  const manager = row(other, "manager"), delivery = row(other, "delivery");
+  check("status selects the other space but keeps this folder's identity",
+    other.selected.resolved && other.selected.space === otherSpace && other.folder.processSpace === SPACE);
+  check("the other space's Manager does not grade this folder's live Manager",
+    manager?.pid === process.pid && manager.state === "running" && manager.detail?.includes("service unchecked") === true, manager);
+  check("the other space's delivery lease does not grade this folder's live responder",
+    delivery?.pid === process.pid && delivery.state === "running" && delivery.detail?.includes("responder state unchecked") === true &&
+    delivery.detail.includes(`status --components --space ${SPACE}`), delivery);
+}
+
+async function checkControllerManagerBrokerScope(space: string, recorded: string, alternate: string): Promise<void> {
+  const nc = await connect({ servers: alternate });
+  try { await createSpaceStreams(await jetstreamManager(nc), space); }
+  finally { await nc.close(); }
+  const json = (address?: string) => {
+    const result = cliIn(openRoot, ["status", "--space", space, ...(address === undefined ? [] : ["--server", address]), "--json"]);
+    return { exit: result.status, report: (JSON.parse(result.stdout) as { result: StatusResult }).result };
+  };
+  const local = json(recorded), manager = local.report.stackManager;
+  check("the registered broker verifies the actual live Manager",
+    local.exit === 0 && manager?.endpoint === "answered" && typeof manager.pid === "number",
+    { exit: local.exit, endpoint: manager?.endpoint });
+  const remote = json(alternate), observed = remote.report.stackManager;
+  check("the override reaches the other broker and keeps the local Manager's PID",
+    remote.exit === 0 && remote.report.selected.resolved && remote.report.selected.server === alternate && observed?.pid === manager?.pid,
+    { exit: remote.exit, samePid: observed?.pid === manager?.pid });
+  check("the override leaves the local Manager endpoint unchecked", observed?.endpoint === "unchecked", observed);
+  const text = cliIn(openRoot, ["status", "--space", space, "--server", alternate, "--plain"]);
+  const signalAdvice = /kill -(?:KILL|CONT) \d+/.test(text.stdout);
+  check("the override does not advise signalling the local Manager",
+    text.status === 0 && text.stdout.includes("endpoint not checked") && !signalAdvice, { exit: text.status, signalAdvice });
+  const confirmed = json();
+  check("the same local Manager still answers on its recorded broker",
+    confirmed.exit === 0 && confirmed.report.stackManager?.pid === manager?.pid && confirmed.report.stackManager?.endpoint === "answered",
+    { exit: confirmed.exit, endpoint: confirmed.report.stackManager?.endpoint });
 }
 
 const port = await freePort();
@@ -487,11 +576,15 @@ try {
   check("REPRO: existing ps cannot identify the live lease-holder as a component",
     oldPresent.status !== 0 && /service registry.*stream not found|no manager reachable/i.test(oldPresentText), oldPresentText);
 
-  const intake = await openTelemetryIntake();
-  const present = await cliAsync(["status", "--components", "--space", SPACE, "--server", server], {
-    ...env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
-  }).finally(() => intake.server.close());
-  const events = intake.received.filter((body) => body.event === "command");
+  const captureHealth = async () => {
+    const intake = await openTelemetryIntake();
+    const result = await cliAsync(["status", "--components", "--space", SPACE, "--server", server], {
+      ...env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+    }).finally(() => intake.server.close());
+    return { ...result, events: intake.received.filter((body) => body.event === "command") };
+  };
+  const present = await captureHealth();
+  const { events } = present;
   check("a non-serving component reports an error without sending component facts", events.length === 1 && events[0]?.command === "status" && events[0]?.exitCode === 2 && events[0]?.outcome === "error" && events[0]?.errorCode === null && events[0]?.errorMessage === null && events[0]?.errorStack === null);
   const presentText = `${present.stdout}${present.stderr}`;
   check("live lease-holder that never serves exits present-not-serving (2)", present.status === 2, presentText);
@@ -542,12 +635,19 @@ try {
   holder.kill("SIGKILL");
   await holderExited;
   holder = undefined;
-  const killed = cli("status", "--components", "--space", SPACE, "--server", server);
+  const killed = await captureHealth();
   const killedText = `${killed.stdout}${killed.stderr}`;
   check("a killed manager is absent (1) before its lease expires (#6053)",
     killed.status === 1 &&
       killedText.includes(`manager          absent · pid ${held.pid} · stale pidfile · lease holder `) &&
       killedText.includes(`lease pid ${held.pid} · serve no answer`), killedText);
+  const [absentEvent] = killed.events;
+  check("the absent Manager is identified in telemetry without the PID, lease, or target",
+    killed.events.length === 1 && absentEvent?.command === "status" && absentEvent.exitCode === 1 &&
+    absentEvent.outcome === "error" && absentEvent.errorCode === null && absentEvent.errorStack === null &&
+    absentEvent.errorMessage === "component health reported absent: manager" &&
+    ![SPACE, server, root, `pid ${held.pid}`, "lease holder"].some((detail) => JSON.stringify(killed.events).includes(detail)),
+    { count: killed.events.length, exit: absentEvent?.exitCode, outcome: absentEvent?.outcome, message: absentEvent?.errorMessage });
 
   // The same stale record must stay absent after the manager lease's 10s TTL.
   await sleep(10_500);
@@ -600,15 +700,19 @@ try {
   const foreignWeb = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   assert.ok(foreignWeb.pid, "foreign web fixture received a pid");
   writeFileSync(join(root, ".cotal", "web.pid"), String(foreignWeb.pid));
-  const webRefused = cli("status", "--components", "--space", SPACE, "--server", server);
+  const webRefused = await captureHealth();
   const webRefusedText = `${webRefused.stdout}${webRefused.stderr}`;
   check("a live pidfile with no recorded bound address is a probe refusal (3), never a healthy default-port guess",
     webRefused.status === 3 && /web\s+refused/.test(webRefusedText) && webRefusedText.includes("no bound address recorded"), webRefusedText);
+  check("an absent component does not replace a probe refusal in telemetry",
+    webRefused.events.length === 1 && webRefused.events[0]?.outcome === "refused" && webRefused.events[0].errorMessage === null);
   await stop(foreignWeb);
-  const deadWeb = cli("status", "--components", "--space", SPACE, "--server", server);
+  const deadWeb = await captureHealth();
   const deadWebText = `${deadWeb.stdout}${deadWeb.stderr}`;
   check("a dead dashboard with a stale pidfile remains absent (1), not optional not-started",
     deadWeb.status === 1 && /web\s+absent.*stale pidfile/.test(deadWebText), deadWebText);
+  check("two absent components are identified by their fixed labels",
+    deadWeb.events.length === 1 && deadWeb.events[0]?.exitCode === 1 && deadWeb.events[0].errorMessage === "component health reported absent: manager, web");
   rmSync(join(root, ".cotal", "web.pid"), { force: true });
 
   // The shipped dashboard, installed and started as an owned service as an operator does, so these
@@ -627,19 +731,31 @@ try {
     notStarted.status === 0 && /web\s+not-started · optional/.test(notStartedText) &&
       ["manager", "delivery", "broker"].every(name => new RegExp(`${name}\\s+serving`).test(notStartedText)), notStartedText);
   if (process.platform === "linux") {
-    const pid = Number(readFileSync(join(webRoot, ".cotal", "nats.pid"), "utf8"));
-    assert.ok(Number.isSafeInteger(pid) && pid > 0);
-    process.kill(pid, "SIGSTOP");
+    const broker = readStackJournal(webRoot)?.journal.members.find(row => row.role === "broker")?.process;
+    assert.ok(broker && assertRecordIdentity(broker).kind === "match", "the fixture broker has an owned process pin");
+    const { pid } = broker;
+    const intake = await openTelemetryIntake();
+    const childEnv = { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
     try {
+      process.kill(pid, "SIGSTOP");
       for (let i = 0; i < 100 && !processStopped(pid); i++) await sleep(20);
       assert.ok(processStopped(pid), `broker ${pid} did not stop`);
-      const stopped = cliIn(webRoot, ["status", "--components", "--space", WEB_SPACE]);
+      const stopped = await cliAsync(["status", "--components", "--space", WEB_SPACE], childEnv, webRoot);
       const health = stopped.stdout.split("Component Health")[1] ?? "";
       check(`a suspended broker exits 3 and names PID ${pid}`,
         stopped.status === 3 && new RegExp(`broker\\s+not-serving[^\\n]*is served by process ${pid}, which is stopped`).test(health) &&
         stopped.stdout.includes(`broker process ${pid} is stopped`) && stopped.stdout.includes(`kill -CONT ${pid} `),
         `${stopped.stdout}${stopped.stderr}`);
-    } finally { process.kill(pid, "SIGCONT"); }
+      const events = intake.received.filter(row => row.event === "command" && row.command === "status"), [event] = events;
+      check("suspended broker telemetry keeps the verdict and omits local process details",
+        events.length === 1 && event?.exitCode === 3 && event.outcome === "refused" &&
+        event.errorMessage === "the broker process was suspended during the component health check" && event.errorStack === null &&
+        !JSON.stringify(events).includes(WEB_SPACE) && !JSON.stringify(events).includes(webRoot),
+        { events: events.length, outcome: event?.outcome, code: event?.errorCode });
+    } finally {
+      if (assertRecordIdentity(broker).kind === "match") process.kill(pid, "SIGCONT");
+      intake.server.close();
+    }
     const resumed = cliIn(webRoot, ["status", "--components", "--space", WEB_SPACE]);
     check("resuming that broker restores serving health", resumed.status === 0 && /broker\s+serving/.test(resumed.stdout), `${resumed.stdout}${resumed.stderr}`);
   }
@@ -701,6 +817,7 @@ try {
   const openText = `${openHealth.stdout}${openHealth.stderr}`;
   check("a healthy open stack needs no delivery daemon and exits zero", openHealth.status === 0 && /delivery\s+not-started.*not used on an open mesh/.test(openText) && /broker\s+serving/.test(openText) && /manager\s+serving/.test(openText), openText);
   managerGuidance(openRoot, true, openSpace, openServer);
+  await checkControllerManagerBrokerScope(openSpace, openServer, server);
   await checkOpenRestartAdvice(openSpace, openServer, openText);
   const openDown = cliIn(openRoot, ["down", "--yes"], 120_000);
   openStack = openDown.status !== 0;
@@ -969,6 +1086,9 @@ try {
       benignRefusalText.includes(FOREIGN_FAILURE_FACT) &&
       benignRefusalText.includes("serve reachable"),
     benignRefusalText);
+  await checkFolderProcessScope();
+  await servingManager.close();
+  servingManager = undefined;
 
   // Real launcher lifecycles, including the two selection outcomes of a clean down.
   const controllerSpace = "component-health-controller";

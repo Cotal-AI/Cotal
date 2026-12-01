@@ -24,12 +24,14 @@ export interface ObserverOptions {
   /** The lifecycle of a user-mode sign-in, so the observer can read history through that
    *  lifecycle's own `chathist_` reader ({@link CotalEndpoint.channelHistoryPage}). */
   lifecycleUid?: string;
+  /** Called when the broker connection opens, before observer setup. */
+  onConnection?: () => void;
 }
 
 /** A read-only endpoint over one space, invisible to peers: it registers no presence, binds no
  *  durables, and reads through tap, history and presence watch. It is returned unstarted; the
  *  caller's `MeshView` or lifecycle owns `start` and `stop`. */
-export function openObserver({ space, server, name, auth = {}, operator = false, lifecycleUid }: ObserverOptions): CotalEndpoint {
+export function openObserver({ space, server, name, auth = {}, operator = false, lifecycleUid, onConnection }: ObserverOptions): CotalEndpoint {
   if (auth.creds && credsClaims(auth.creds).name === "agent") {
     throw new CommandFailure("refused", "PERMISSION_DENIED", "an agent-profile credential cannot watch the space's chat feed", {
       remedy: "mint a separate observer credential with `cotal auth mint <label> --profile observer --out <file>`, then pass that file with --creds",
@@ -39,6 +41,7 @@ export function openObserver({ space, server, name, auth = {}, operator = false,
   const ep = new CotalEndpoint({
     space,
     servers: server,
+    ...(onConnection === undefined ? {} : { onConnection }),
     ...(operator ? { lifecycleUid: mintLifecycleUid() } : lifecycleUid !== undefined ? { lifecycleUid } : {}),
     ...(auth.user
       ? {

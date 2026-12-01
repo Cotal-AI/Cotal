@@ -18,6 +18,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { cliControl } from "../lib/control.js";
 import { declaredFrom } from "./send.js";
 import { loadChatFrontEnd, selectFrontEnd, type FrontEnd } from "../chat/frontend.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { USER_CHAT_TTL_SEC, closeSummary, nameInUse, nameInUseText, openChatSession, resolveChatName, type AdmittedChatSession, type ChatAdmission, type ChatWords, type CloseReport, type Recipient } from "@cotal-ai/workspace/chat";
 
 export const chatFlags = [
@@ -223,7 +224,19 @@ export async function chat(args: ParsedArgs): Promise<void> {
   // The terminal view leaves its screen with nothing on it; `--plain` and `--stdio` report their own end.
   if (input.frontEnd === "tui" && close) console.log(oneLine(closeSummary(session.identity(), close)));
   // A signal the front end handled already set 129, 130 or 143.
-  process.exitCode ??= closeExitCode(close);
+  if (process.exitCode !== undefined) return;
+  const exit = closeExitCode(close);
+  if (exit === 3) {
+    // The detailed close report stays local; telemetry only needs the unconfirmed step.
+    recordTelemetryError(!close ? "no chat session close report was observed"
+      : close.connectionClosed !== "confirmed" ? "the chat session connection close was not confirmed"
+      : "the chat session retirement was not confirmed");
+  } else if (exit === 4) {
+    recordTelemetryError("the chat session retirement was requested but not confirmed");
+  } else if (exit === 5) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "the chat session could not continue");
+  }
+  process.exitCode = exit;
 }
 
 /** Complete the channel from the target mesh's persona catalog, offline. Other values have nothing

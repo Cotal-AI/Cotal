@@ -3,10 +3,11 @@
  *  `endpoint-invoke.ts`; the store fetch, recompile and split repair stay there. */
 import { base64url } from "./base64url.js";
 import type { NatsConnection, Subscription } from "@nats-io/transport-node";
+import { tracksServiceReplies, withServiceReplyTracking } from "./endpoint-service-replies.js";
 import { BROKER_REFUSAL_CAUSE, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, parseEndpointReply } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
-import { epCall, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
+import { epCall, type EpArgsFit, type EpVerbTarget, type EpAttributedReply } from "./endpoint-call.js";
 import { epRequestSubject, epCallerReplyFilter, epPlaneTokens, parseEpSubject, assertLifecycleToken, type EpCaller, type EpRoute, type IssuedCaller } from "./endpoint-subjects.js";
 
 export const dec = new TextDecoder(), enc = new TextEncoder();
@@ -230,6 +231,8 @@ export async function invokeCommand(
     /** The issued caller this one call rides, in place of the describe's: a registry listing rides
      *  its listing generation (SPEC 13.15). It must name the describe's triple. */
     caller?: IssuedCaller;
+    /** Size the args inside each attempt against that attempt's own frame (see {@link EpArgsFit}). */
+    fitArgs?: EpArgsFit;
   },
 ): Promise<EpAttributedReply> {
   const resolved = service.commands.get(command);
@@ -289,7 +292,8 @@ export async function invokeCommand(
     ? { instanceId: service.pinnedInstanceId ?? service.responder.instanceId, epoch: service.responder.epoch }
     : undefined;
   const deadline = Date.now() + (opts.deadlineMs ?? 10_000);
-  const call = (route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number }) => epCall(nc, space, route, {
+  const track = tracksServiceReplies(nc);
+  const issue = (route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number }) => epCall(nc, space, route, {
     endpoint: service.endpoint, command, contract: resolved.contract, caller,
     ...(sendArgs !== undefined ? { args: sendArgs } : {}),
     ...(opts.target ? { target: opts.target } : {}),
@@ -298,12 +302,14 @@ export async function invokeCommand(
   }, {
     deadlineMs: deadline - Date.now(),
     signal: opts.signal,
+    ...(opts.fitArgs ? { fitArgs: opts.fitArgs } : {}),
     currentEpoch: opts.currentEpoch ?? describeBound,
     // What the currency hook returns decides how a stale-epoch refusal is worded and marked: the
     // describe-bound default is this handle's own bind (a responder ahead of it is a successor and
     // the handle is the stale side); a caller-supplied hook is a registry read by epCall's contract.
     currencyReference: opts.currentEpoch ? "registry" : "bind",
   });
+  const call = (route: Parameters<typeof issue>[0]) => track ? withServiceReplyTracking(nc, () => issue(route)) : issue(route);
   // `--on`: a PINNED service routes to its exact instance's `inst` rail (the same instance the
   // describe resolved to, at its resolved epoch), never the class `one` queue — so the command reaches
   // the addressed manager in a multi-manager space. The describeBound currency check still holds:

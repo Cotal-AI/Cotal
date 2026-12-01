@@ -8,6 +8,7 @@ import {
   realDirNoSymlink,
   newIdentity,
   personaDir,
+  oneLine,
   type FlagValues,
   type ParsedArgs,
 } from "@cotal-ai/core";
@@ -61,17 +62,18 @@ import {
   type Preferences,
 } from "@cotal-ai/workspace";
 import { localProcessSurface } from "../ext-loader.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { cliVersion, cliProvenance, readExtensionVersions } from "../lib/version.js";
 import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { clientStatusRows, connectorHarnesses, connectorStatusRows, machineStatus, recordedWebUrl, webInstalled, type HarnessStatus } from "../lib/status.js";
-import { legacyManagerStopped, statusRuntimeSpace } from "./status-legacy.js";
+import { legacyManagerStopped, statusRuntimeSpace, targetAtFolder, usesRecordedBroker } from "./status-legacy.js";
 import { deliveryResponderState, deliveryRowSuffix, type DeliveryResponderState } from "../lib/delivery-responder.js";
 import { brokerStoreWrite, storeFull } from "../lib/broker-store-health.js";
 import { pidfileState, type PidfileState } from "./down.js";
 import { selectResetTarget } from "./reset-store-apply.js";
-import { displayCmd } from "../lib/self-exec.js";
+import { displayCmd, serviceHiddenApplicationNames } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { readPersonas } from "../lib/personas.js";
 import { defaultPersonaPin, directPersonaPath } from "../lib/spawn-defaults.js";
@@ -331,9 +333,23 @@ export async function status(args: ParsedArgs): Promise<void> {
         ? preferences.spaces[selected.error.details.space]?.harness : undefined,
       seed, currentJournalUnreadable,
       recovery, stoppedForeignListener, stackStarting, selectedStarting,
+      beyondService: serviceHiddenApplicationNames(),
     }),
   );
-  if (values.components) await printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  if (values.components) return printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  recordPartialStatus(gaps.warnings);
+}
+
+/** Report fixed text for an incomplete infrastructure read. Warning details stay local. */
+function recordPartialStatus(warnings: readonly { code: string }[]): void {
+  if (warnings.some((warning) => warning.code === "DEFAULT_PERSONA_UNREADABLE"))
+    recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the default launch persona could not be read");
+  else if (warnings.some((warning) => warning.code === "PREFERENCES_UNREADABLE"))
+    recordTelemetryFailure("partial", "OPERATION_PARTIAL", "the saved agent defaults could not be read");
+  else if (warnings.length)
+    recordTelemetryError(warnings.some((warning) => warning.code === "MESH_REGISTRY_UNREADABLE")
+      ? "the mesh registry could not be read"
+      : "the infrastructure status report was incomplete");
 }
 
 /** Why this account cannot list or search `root`, or undefined when it can. */
@@ -448,7 +464,9 @@ async function readMachine(selected: Selected, gaps: Gaps, hints: string[]): Pro
         defaults.harness = resolvePreference("harness", { ...context, pin: defaultPersonaPin(path, persona.winner?.source === "default") }).value;
       } catch (error) {
         defaults.harness = null;
-        gaps.add("DEFAULT_PERSONA_UNREADABLE", "the default launch persona could not be read and validated; its effective harness is unknown", { path: path ?? (error as NodeJS.ErrnoException).path });
+        const reason = oneLine(error instanceof Error ? error.message : String(error));
+        gaps.add("DEFAULT_PERSONA_UNREADABLE", `the default launch persona could not be read and validated (${reason}); its effective harness is unknown`, { path: path ?? (error as NodeJS.ErrnoException).path });
+        hints.push("repair the selected default persona file or change the default setting that selected it");
       }
     }
   } catch (e) {
@@ -717,6 +735,10 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
     return { folder: folder({ state: "none", spaces: [], userAuth: false, error: null }), stackStarting: false };
   }
   const context: LocalProcessContext = { root, space, userAuth: userDisk };
+  // The selected broker's health does not describe this folder's processes unless it serves this scope.
+  const folderTarget = selected.ok && selected.target.space === space && targetAtFolder(root, selected.target) ? selected.target : undefined;
+  const folderResponder = folderTarget ? responder : "unknown";
+  const checkSpace = selected.ok && !folderTarget ? space : undefined;
   const processes: ProcessRow[] = [];
   let nats: PidfileState | undefined;
   for (const component of localProcessSurface().filter((component) => localProcessVisible(component, context)).sort((a, b) => (a.order ?? 50) - (b.order ?? 50))) {
@@ -742,13 +764,13 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
     // endpoint now decides the row; see `managerProcess`.
     if (component.name === "manager") {
       const pinned = verifiedMembers?.find((row) => row.role === "manager");
-      processes.push(pinned ? { name: "manager", state: "running", pid: pinned.pid, detail: "verified from the stack journal; service instance record missing" } : await managerProcess(selected.ok ? selected.target : undefined, state, context.space, gaps));
+      processes.push(pinned ? { name: "manager", state: "running", pid: pinned.pid, detail: "verified from the stack journal; service instance record missing" } : await managerProcess(folderTarget, state, space, gaps));
     }
     // THE #1576 ROW. A live delivery PID is not the fact an operator needs; the responder is.
     // A live pid alone read as `delivery running (pid N)` identically over a bound responder and one
     // that never bound. The detail names which it is, and when unbound it names the CONSEQUENCE
     // rather than a reconcile that has not happened yet.
-    else processes.push(processRow(component.name, state, component.name === "delivery" ? deliveryDetail(state.liveness === "alive", responder) : null));
+    else processes.push(processRow(component.name, state, component.name === "delivery" ? deliveryDetail(state.liveness === "alive", folderResponder, checkSpace) : null));
   }
   // A legacy store can persist after its broker stops. A controller broker has no legacy pidfile.
   // Only its instance record or verified recovery pin can establish that broker's state.
@@ -915,7 +937,7 @@ async function managerProcess(target: MeshTarget | undefined, state: PidfileStat
     gaps.add("MARKER_UNREADABLE", `the manager's delivery-aware marker could not be read: ${(e as Error).message}`, { space, process: "manager" });
   }
   const running = (extra?: string): ProcessRow => ({ name: "manager", state: "running", pid: state.pid ?? null, detail: [...details, ...(extra ? [extra] : [])].join(" · ") });
-  if (!target) return running();
+  if (!target) return running("service unchecked");
   const localId = target.mode === "user" ? localManagerInstanceId(target.root, space) : undefined;
   // A live pid whose instance is not on this root must not take an unpinned answer.
   if (target.mode === "user" && localId === undefined) return running("service unchecked");
@@ -953,8 +975,10 @@ async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise
 async function readStackManager(target: MeshTarget, services: OwnedServiceStatus): Promise<StatusResult["stackManager"]> {
   const row = services.instances?.find((item) => item.definition === STACK_DEFINITION.manager && item.observedProcess === "running");
   if (!row?.pid) return undefined;
+  const unchecked = { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" } as const;
+  if (!usesRecordedBroker(target)) return unchecked;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
-  if (target.mode === "user" && pin === undefined) return { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" };
+  if (target.mode === "user" && pin === undefined) return unchecked;
   const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
   return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };
@@ -964,6 +988,7 @@ async function readStackManager(target: MeshTarget, services: OwnedServiceStatus
  *  component: while it holds, the mesh cannot spawn, retire or accept a join, and the whole reported
  *  incident is that this read as ordinary. `unknown` names `--components`, because an unchecked axis
  *  must not look like a diagnosis in either direction. */
-function deliveryDetail(live: boolean, responder: DeliveryResponderState): string | null {
-  return deliveryRowSuffix(live, responder, `${displayCmd()} status --components`).replace(/^ · /, "") || null;
+function deliveryDetail(live: boolean, responder: DeliveryResponderState, space?: string): string | null {
+  const scope = space === undefined ? "" : ` --space ${shellWord(space)}`;
+  return deliveryRowSuffix(live, responder, `${displayCmd()} status --components${scope}`).replace(/^ · /, "") || null;
 }

@@ -103,10 +103,17 @@ export {
   assertExternalCredentialExport, decodeLocalJson, ProtectedRecordStore,
   type LocalRecordAccess, type SavedLocalRecord, type LocalRecordSnapshot, type AccountDatabase, type ProtectedPathPolicy,
 } from "./protected-records.js";
+export { windowsWriterGap, type WindowsAce, type WindowsSecurity } from "./windows-writer-gap.js";
+export { localWriterGapWin32 } from "./windows-writer-check.js";
 export * from "./agent-grants.js";
 export * from "./signer-export.js";
 export * from "./credential-actions.js";
 export * from "./endpoint-actions.js";
 export * from "./endpoint-caller.js";
+export * from "./endpoint-evict.js";
+export * from "./holder-liveness.js";
+export * from "./daemon-endpoint-registration.js";
+export * from "./daemon-endpoint-material.js";
+export * from "./daemon-endpoint-bootstrap.js";
 export * from "./system-signing-seed.js";
 export * from "./terminal-seat.js";

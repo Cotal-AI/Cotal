@@ -71,7 +71,7 @@ import { preparedRootWriteProblem } from "../lib/paths.js";
 import { legacyRestartAddressProblem } from "../lib/broker-service.js";
 import { retainedOpenSpace } from "../lib/legacy-start.js";
 import { rootStoreProblem } from "../lib/store-dir.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
 import { preparedCatalogDiagnostics } from "./sync.js";
 import { askManager, scatterManager, managerFailure, readFailure, refuseUnregisteredManager, startStackManagerRemedy, unansweredDescribeRefusal, type ScatterInstanceLiveness, type ScatterInstanceReply, type ScatterReply, type ManagerPin, managersByInstance, type ManagerCandidate, askYourManagers, locateSeat, managerReadFailure, refusedManagers, seatMissRefusal } from "@cotal-ai/workspace/control";
 
@@ -218,7 +218,12 @@ export async function stop(args: ParsedArgs): Promise<void> {
   recordOperationSpace(t.space);
   const reply = await askManager(cliControl, t.space, t.server, v.self ? "stopSelf" : "stop", { ...(name ? { name } : {}), graceful: v.force !== true }, t.auth, t.auth.bearer ? "owner" : "any", undefined, { ...pin, instanceId: on });
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, selection: v.self ? "verified-self" : "named", ...(name ? { agent: name } : {}) };
-  if (!reply.ok) throw unansweredDescribeRefusal(reply, "agent stop", target) ?? managerFailure(reply, "agent stop", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
+  if (!reply.ok) {
+    // The lookup diagnostic can repeat the supplied name and native store details.
+    if (reply.preSubmitRefusal) recordTelemetryError("the stop target could not be resolved before submission");
+    throw unansweredDescribeRefusal(reply, "agent stop", target, unansweredActionRemedy(v, target))
+      ?? managerFailure(reply, "agent stop", target, rosterCommand({ ...v, space: t.space }, v.on !== undefined && on ? ["--on", on] : []));
+  }
   const data = reply.data as { name?: unknown; stopped?: unknown; graceful?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.stopped !== "boolean" || typeof data.graceful !== "boolean")
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the manager answered, but the stop receipt could not be read; the request was not repeated", { target, ...(reply.request ? { native: { detail: { request: reply.request } } } : {}) });
@@ -358,7 +363,7 @@ async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest:
   // Refused before anything is sent, as `ps` refuses, rather than after a describe no manager can answer.
   if (loc.kind === "no-manager") {
     recordOperationSpace(loc.space);
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no manager is running for this space to reach agent "${oneLine(String(v.name))}"`, { target: { space: loc.space, managerInstanceId: null, agent: String(v.name) }, native: loc.native, remedy: startStackManagerRemedy(loc.space, loc.server) });
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no live manager is registered for this space, so no agent request was sent. A manager may still be starting or unable to register", { target: { space: loc.space, managerInstanceId: null, agent: String(v.name) }, native: loc.native, remedy: startStackManagerRemedy(loc.space, loc.server) });
   }
   // Refused before anything is sent, as the same miss with `--on` refuses: a whole space that answered
   // proves the name absent; one that did not cannot say where it is. A name held on several managers,
@@ -714,6 +719,15 @@ function psCommand(v: FlagValues<typeof psFlags>, slots = false): string | undef
   return rosterCommand(v, [...(slots ? ["--slots"] : []), ...(v.on === undefined ? [] : ["--on", v.on]), ...(v.wide ? ["--wide"] : [])]);
 }
 
+function unansweredActionRemedy(v: Pick<FlagValues<typeof psFlags>, "server" | "json" | "plain">,
+  target: { space: string; managerInstanceId: string | null }): string {
+  const roster = psCommand({ ...v, space: target.space, on: target.managerInstanceId ?? undefined });
+  const inspect = roster === undefined
+    ? "check the selected manager with a roster read using the original space, broker and Manager options"
+    : `check whether the selected manager answers with ${codeSpan(roster)}`;
+  return `${inspect}, then retry the original command only once the manager answers`;
+}
+
 function psRerun(v: FlagValues<typeof psFlags>, slots = false): string {
   const command = psCommand(v, slots);
   return command ? codeSpan(command) : "the same command";
@@ -853,12 +867,13 @@ export async function ps(args: ParsedArgs): Promise<void> {
     },
     view,
   );
+  if (census.partial) recordTelemetryError("the Manager roster read was incomplete");
 }
 
 /** `ps` on a user-auth mesh where no manager of yours answers: your agents as presence shows them,
  *  read-only. A manager stops, attaches and types into them, so the Next starts one. */
 async function psFromPresence(v: FlagValues<typeof psFlags>, presentation: ReturnType<typeof presentationOf>): Promise<void> {
-  const { ep, space, connection } = await openTransient(v, "ps", { throwOnRefusal: true, report: () => {} });
+  const { ep, space, connection } = await openTransient(v, "ps", { throwOnRefusal: true, presenceOnly: true, report: () => {} });
   let roster: Presence[];
   try { roster = ep.getRoster(); } finally { await ep.stop().catch(() => {}); }
   recordOperationSpace(space);
@@ -1133,6 +1148,11 @@ export function throwScatterFailure(
   command: "ps" | "slots",
   v: FlagValues<typeof psFlags>,
 ): never {
+  if (scatter.preSubmitRefusal) {
+    if (scatter.code === "failed-precondition" && scatter.targetRefusal === "TARGET_UNAVAILABLE")
+      recordTelemetryError("the Manager registry read timed out");
+    throw readFailure(scatter, target);
+  }
   // An empty manager registry on this root's own controller stack, whose manager does not run, is
   // a known boundary with a remedy; the registry's own failure stays the cause. So is a registry
   // that still lists that manager after its process died: no manager answered the read. While an
@@ -1145,6 +1165,7 @@ export function throwScatterFailure(
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is running for this space, so it has no managed agents to list", { target, native, remedy: psManagerStartRemedy(t) });
     const silentPid = scatter.unanswered === true ? runningStackManagerPid(t.root, t.space) : undefined;
     if (silentPid !== undefined) {
+      recordTelemetryError("the stack Manager did not answer the roster read");
       const suspended = processStopped(silentPid);
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `this space's stack manager (pid ${silentPid}) is ${suspended ? "suspended" : "running"} but did not answer, so no agents were listed`, {
         target, native,
@@ -1152,11 +1173,10 @@ export function throwScatterFailure(
       });
     }
   }
-  // Anywhere else, a registry that was read and lists no live manager is the same boundary: no
-  // manager was asked. It is not proof that no manager process runs, since one that is starting or
-  // cannot register is not listed, so the refusal says only what the registry showed.
+  // The registry was read and lists no live manager, so no roster request was sent.
+  // This says nothing about whether a manager process is running but still unregistered.
   if (scatter.noLiveManager)
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is registered for this space, so none was asked and nothing was listed. A manager that is still starting or cannot register has no registration either, so this does not show that no manager process runs", { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: psManagerStartRemedy(t) });
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "no manager is registered for this space, so no roster request was sent. A manager that is still starting or cannot register has no registration either, so this does not show that no manager process runs", { target, native: { code: scatter.code, ...(scatter.error ? { detail: scatter.error } : {}) }, remedy: psManagerStartRemedy(t) });
   throw readFailure(scatter, target);
 }
 
@@ -1395,7 +1415,8 @@ export async function input(args: ParsedArgs): Promise<void> {
   const reach = t.auth.bearer ? "owner" : "any";
   const reply = await askManager(cliControl, t.space, t.server, "input", { name: v.name, text: v.text, enter: v["no-enter"] !== true }, t.auth, reach, undefined, pin);
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, agent: v.name };
-  if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target) ?? managerFailure(reply, "terminal input", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
+  if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target, unansweredActionRemedy(v, target))
+    ?? managerFailure(reply, "terminal input", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
   const data = reply.data as { name?: unknown; bytes?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.bytes !== "number" || !Number.isSafeInteger(data.bytes) || data.bytes < 0)
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the manager answered, but the terminal-input receipt was unreadable; the text was not sent again", { target, ...(reply.request ? { native: { detail: { request: reply.request } } } : {}) });

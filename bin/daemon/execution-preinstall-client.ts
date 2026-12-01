@@ -4,6 +4,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { validUpdateAdmission, type UpdateAdmission } from "@cotal-ai/workspace";
 import type { ExecutionPreinstallRequest } from "./execution-preinstall.js";
+import { SERVICE_LOCK_WAIT_LINE } from "./startup-recovery.js";
 
 export interface ExecutionPreinstallReceipt {
   readonly v: 1;
@@ -28,12 +29,16 @@ export async function targetExecutionPreinstall(root: string, installedEntry: st
   };
   const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [entry, JSON.stringify(request)], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    let stdout = "", stderr = "", failure = "";
+    let stdout = "", stderr = "", failure = "", announced = false;
     let escalation: ReturnType<typeof setTimeout> | undefined;
     const terminate = () => { child.kill("SIGTERM"); escalation ??= setTimeout(() => child.kill("SIGKILL"), 2000); };
     const collect = (chunk: Buffer, stream: "stdout" | "stderr") => {
       if (failure) return;
       if (stream === "stdout") stdout += chunk.toString(); else stderr += chunk.toString();
+      if (!announced && stderr.split(/\r?\n/).includes(SERVICE_LOCK_WAIT_LINE)) {
+        announced = true;
+        console.error(SERVICE_LOCK_WAIT_LINE);
+      }
       if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > 1024 * 1024) { failure = "target pre-install output exceeded its limit"; terminate(); }
     };
     child.stdout.on("data", chunk => collect(chunk, "stdout"));

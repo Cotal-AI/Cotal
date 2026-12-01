@@ -35,6 +35,8 @@ export interface OpenCodeMessageInfo {
   role: string;
   time?: { created?: number; completed?: number };
   error?: unknown;
+  /** An assistant message's user message: the prompt it answers. */
+  parentID?: string;
 }
 
 /** One record: a part, plus the message that owns it. The mapper needs both, because authorship and

@@ -1,4 +1,4 @@
-/** A real replay-enabled join must not turn old mentions into native gateway wakes. */
+/** Replay must not wake the gateway, and a live DM's reply context stays with its peer. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -13,6 +13,7 @@ import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { formatInjection } from "../src/control.js";
 import { registerCotalGatewayTools, type GatewayConnection } from "../src/gateway.js";
+import { cotalToolSpecs } from "../src/tool-specs.js";
 import { pickFreePort } from "./_free-port.js";
 
 const { check, finish } = createSuite();
@@ -93,9 +94,32 @@ try {
     check(`${mode}: a new mention still wakes the gateway`, frames.length === 1, frames);
     await call("cotal_inbox", { connection_id: connection.id });
     frames.length = 0;
-    await pub.unicast(agent.id, `current DM ${mode}`);
+    const questionContext = `question-${mode}`;
+    const question = await pub.unicast(agent.id, `current DM ${mode}`, { contextId: questionContext });
     await until(() => frames.length > 0, `${mode}: current DM did not wake`);
     check(`${mode}: a new DM still wakes the gateway`, frames.length === 1, frames);
+    if (mode === "open") {
+      const other = new MeshAgent({ ...config, id: "other_peer", name: "OtherPeer", lifecycleUid: mintLifecycleUid() });
+      agents.push(other);
+      other.on("error", () => {});
+      await other.start();
+      agent.setContextId("fixture-agent-context");
+      const scope = { replyTo: question.id, contextId: questionContext };
+      const dm = cotalToolSpecs(config, "history-wake-fixture").find((tool) => tool.name === "cotal_dm");
+      assert(dm, "fixture could not find the direct message tool");
+      const text = "separate message to another peer";
+      const result = await agent.withCorrelation(scope, () => dm.run(agent, config, { to: other.id, text }));
+      assert(!result.isError, "fixture's direct message was refused");
+      await until(() => other.peekInbox().some((item) => item.text === text), "the other peer did not receive its direct message");
+      const received = other.peekInbox().find((item) => item.text === text);
+      check("a scoped direct message to another peer carries no borrowed reply link or conversation id",
+        received?.kind === "dm" && received.fromId === agent.id && received.replyTo === undefined && received.contextId === "fixture-agent-context",
+        { received: received?.kind === "dm", borrowedReply: received?.replyTo === question.id, borrowedContext: received?.contextId === questionContext });
+      const reply = await agent.withCorrelation(scope, () => agent.dm(pub.card.id, "answer to the original asker"));
+      check("the original asker can still receive a reply linked to their waiting message",
+        reply.msg.to === pub.card.id && reply.msg.replyTo === question.id && reply.msg.contextId === questionContext);
+      await other.stop();
+    }
     await call("cotal_inbox", { connection_id: connection.id });
     await agent.stop();
     await client.close();

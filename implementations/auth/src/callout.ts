@@ -33,7 +33,7 @@ import {
 } from "@nats-io/jwt";
 import { createAccount, createCurve, fromCurveSeed, fromPublic, fromSeed, NKeysError, NKeysErrorCode } from "@nats-io/nkeys";
 import nacl from "tweetnacl";
-import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, nativeNkeySigner, newIdentity, principalKey, principalTags, token } from "@cotal-ai/core";
+import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, MANAGER_START_PAYLOAD_FLOOR, nativeNkeySigner, newIdentity, principalKey, principalTags, token } from "@cotal-ai/core";
 import type { JWTVerifyGetKey, CryptoKey } from "jose";
 import { expiredBearerPrincipal, validateUserToken, type ValidatedUserToken } from "./token.js";
 import { ConnectLimiter, ConnectRateLimited } from "./connect-limit.js";
@@ -101,18 +101,30 @@ export interface AuthCalloutLimits {
   maxInFlight?: number;
   /** A callout that takes longer than this, in milliseconds, logs its line at warn. Default 500. */
   slowMs?: number;
+  /** The largest sealed authorization response the callout releases, in bytes: the smallest
+   *  `max_payload` asserted for the cluster (SPEC 13.9, 13.12). The callout also never releases more
+   *  than its own connection's live `max_payload`, so on a broker with a smaller limit the bound is
+   *  that limit. A minted response over the bound gets a signed denial instead, since the broker would
+   *  drop it and the client time out. Default {@link CALLOUT_RESPONSE_MAX_BYTES}. */
+  maxResponseBytes?: number;
 }
+
+/** The default bound on a sealed callout response: 263,168 bytes, the smallest `max_payload` a
+ *  managed space asserts (SPEC 13.12, `MANAGER_START_PAYLOAD_FLOOR`). */
+export const CALLOUT_RESPONSE_MAX_BYTES = MANAGER_START_PAYLOAD_FLOOR;
 
 /** Resolve limits against their defaults. Throws on a value out of range. */
 export function calloutLimits(limits: AuthCalloutLimits = {}): Required<AuthCalloutLimits> {
-  const { authTimeoutMs = 2000, maxInFlight = 32, slowMs = 500 } = limits;
+  const { authTimeoutMs = 2000, maxInFlight = 32, slowMs = 500, maxResponseBytes = CALLOUT_RESPONSE_MAX_BYTES } = limits;
   if (!Number.isSafeInteger(authTimeoutMs) || authTimeoutMs < 2 * DEADLINE_MARGIN_MS)
     throw new Error(`auth callout: authTimeoutMs must be a whole number of milliseconds of at least ${2 * DEADLINE_MARGIN_MS}, got ${authTimeoutMs}`);
   if (!Number.isSafeInteger(maxInFlight) || maxInFlight < 1)
     throw new Error(`auth callout: maxInFlight must be a positive whole number, got ${maxInFlight}`);
   if (!Number.isSafeInteger(slowMs) || slowMs < 1)
     throw new Error(`auth callout: slowMs must be a positive whole number of milliseconds, got ${slowMs}`);
-  return { authTimeoutMs, maxInFlight, slowMs };
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1)
+    throw new Error(`auth callout: maxResponseBytes must be a positive whole number, got ${maxResponseBytes}`);
+  return { authTimeoutMs, maxInFlight, slowMs, maxResponseBytes };
 }
 
 // The auth account is a quarantine: no JetStream, unlimited conns (every callout-mode connect
@@ -203,6 +215,9 @@ export async function createCalloutAuth(input: CalloutProvisionInput): Promise<C
  *  `NatsConnection` without this package depending on a transport. */
 export interface CalloutConnection {
   subscribe(subject: string, opts?: { queue?: string }): AsyncIterable<CalloutMsg>;
+  /** The broker's INFO for this connection. Its `max_payload` is the largest message the broker
+   *  carries here, so the callout never releases a response larger than it (SPEC 13.9). */
+  readonly info?: { readonly max_payload?: number };
 }
 export interface CalloutMsg {
   data: Uint8Array;
@@ -350,7 +365,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       ` verify_ms=${ms(c.ms.verify)} ledger_ms=${ms(c.ms.ledger)} policy_ms=${ms(c.ms.policy)} sign_ms=${ms(c.ms.sign)} total_ms=${ms(total)}${extra}`);
   };
 
-  /** Sign and seal a response to one request. */
+  /** Sign and seal a response to one request. A minted response larger than the bound throws, so
+   *  the request gets the signed denial instead of a response the broker would drop. The bound is
+   *  the configured one or this connection's live `max_payload`, whichever is smaller. */
   const seal = async (c: Callout, data: { jwt?: string; error?: string }): Promise<Uint8Array> => {
     const resp = await encodeAuthorizationResponse(
       fromPublic(c.req.user_nkey),
@@ -359,7 +376,11 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       { ...data, issuer_account: opts.authAccount.pub },
       { algorithm: Algorithms.v2 },
     );
-    return sealXkv1(enc(resp), c.sharedKey);
+    const sealed = sealXkv1(enc(resp), c.sharedKey);
+    const bound = responseBound(limits.maxResponseBytes, nc.info?.max_payload);
+    if (data.jwt !== undefined && sealed.byteLength > bound)
+      throw new Error(`the authorization response is ${sealed.byteLength} bytes, over the ${bound} the broker's max_payload carries`);
+    return sealed;
   };
 
   /** Release a sealed response unless the request is already answered. `beforeSend` runs only
@@ -372,7 +393,13 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
     try {
       c.msg.respond(sealed);
     } catch (e) {
-      log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`);
+      const why = e instanceof Error ? e.message : String(e);
+      log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${why}`);
+      if (outcome === "minted") {
+        denyUnsent(c.msg, why, (error) => seal(c, { error }), (m) => log(`auth callout: failed to send deny response to ${c.id}: ${m}`));
+        journal(c, "denied", ` reason=${JSON.stringify(`response not sent: ${why}`)}`);
+        return true;
+      }
     }
     journal(c, outcome, extra);
     return true;
@@ -635,6 +662,20 @@ function signedIat(jwt: string): number {
   const { iat } = JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8")) as { iat?: unknown };
   if (typeof iat !== "number") throw new Error("callout: the minted user JWT carries no iat");
   return iat;
+}
+
+/** The largest sealed response to release: the configured bound, or the connection's live
+ *  `max_payload` when that is smaller (SPEC 13.9). */
+function responseBound(configured: number, live: number | undefined): number {
+  return typeof live === "number" && live > 0 ? Math.min(configured, live) : configured;
+}
+
+/** Answer a request whose minted response the broker would not carry with the signed denial, small
+ *  enough to go, so the client is refused at once instead of waiting out its connect timeout. */
+function denyUnsent(msg: CalloutMsg, why: string, sealDenial: (error: string) => Promise<Uint8Array>, warn: (m: string) => void): void {
+  void sealDenial(asciiFold(`the authorization response could not be sent: ${why}`))
+    .then((denial) => msg.respond(denial))
+    .catch((e) => warn(e instanceof Error ? e.message : String(e)));
 }
 
 /** Fold a string to ASCII so the Latin1-limited auth-response encoder can always send it (a denied
