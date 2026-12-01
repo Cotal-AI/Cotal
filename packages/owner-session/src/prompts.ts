@@ -131,6 +131,8 @@ export interface PromptCursor {
  *  runtime that has gone does not come back, so only the recent ones fence a late reply. */
 export const RUNTIMES_KEPT_MAX = 8;
 
+
+
 /** Keep the last {@link RUNTIMES_KEPT_MAX} runtimes of a `highest` map, by insertion. */
 export function boundRuntimes(highest: Map<string, number>): void {
   while (highest.size > RUNTIMES_KEPT_MAX) highest.delete(highest.keys().next().value!);
@@ -156,10 +158,42 @@ export class PromptList {
    *  bring its prompts back. A read sent after it is taken as usual, since presence may still show
    *  the process and `unavailable` can be passing. */
   private readonly retired = new Map<string, number>();
+  /** Reads of one prompt (`prompt`, `prompt-answer`) still out: its number, and the prompt it is about. */
+  private readonly outstanding = new Map<number, string>();
+  private reads = 0;
+  /** States a list dropped (the prompt left the seat's bounded lists) while a read of that prompt that
+   *  started before was still out: that read may still answer an older snapshot, which must not take
+   *  it back from `closed` (SPEC 13.22). One per prompt such a read is out for, so there is no cap to
+   *  overflow: a tombstone goes only when the last read that needs it ends. */
+  private readonly tombstones = new Map<string, { state: PromptState; after: number }>();
 
-  /** The runtime the prompts on hand belong to: the list's, else the one presence shows. */
+  /** The runtime the prompts on hand belong to: the one presence shows, which is the newest the
+   *  reader has seen, else the list's. */
   private get current(): string | undefined {
-    return this.list?.runtime.id ?? this.shown?.runtime;
+    return this.shown?.runtime ?? this.list?.runtime.id;
+  }
+
+  /** A read of prompt `id` starts: the number it gets is handed back to {@link endRead} and to
+   *  {@link observe}. */
+  beginRead(id: string): number {
+    const n = ++this.reads;
+    this.outstanding.set(n, id);
+    return n;
+  }
+
+  /** The read numbered `n` is over: a tombstone no read still out of that prompt can need is let go. */
+  endRead(n: number): void {
+    const id = this.outstanding.get(n);
+    this.outstanding.delete(n);
+    if (id === undefined) return;
+    const t = this.tombstones.get(id);
+    if (t && ![...this.outstanding].some(([m, other]) => other === id && m <= t.after)) this.tombstones.delete(id);
+  }
+
+  /** Whether a read of `id` that started at or before `after` is still out. */
+  private readOut(id: string, after: number): boolean {
+    for (const [m, other] of this.outstanding) if (other === id && m <= after) return true;
+    return false;
   }
 
   private holdsRead(runtime: string, ticket: number): boolean {
@@ -179,6 +213,9 @@ export class PromptList {
   presence(cursor: PromptCursor | undefined): void {
     this.shown = cursor;
     if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop();
+    // A gap in presence is no proof the process restarted: it may come back at the same runtime and
+    // counter (SPEC 13.22). What was dropped for the gap is read again then, so the cursor goes too.
+    if (!cursor) this.read = undefined;
   }
 
   /** A call to `runtime` answered `unavailable`: that process is gone and takes its prompts with it
@@ -251,7 +288,11 @@ export class PromptList {
     // States are kept for the prompts this list names. A prompt the list does not name has left the
     // seat's lists, and its state is not needed to rank a later snapshot of it.
     const named = new Set([...reply.open, ...reply.closed].map((s) => s.id));
-    for (const id of [...this.states.keys()]) if (!named.has(id)) this.states.delete(id);
+    for (const [id, state] of [...this.states]) if (!named.has(id)) {
+      this.states.delete(id);
+      // A read of it started before now may still bring an older snapshot of it.
+      if (this.readOut(id, this.reads)) this.tombstones.set(id, { state: laterState(this.tombstones.get(id)?.state, state), after: this.reads });
+    }
     for (const s of [...reply.open, ...reply.closed]) this.states.set(s.id, laterState(this.states.get(s.id), s.state));
     this.list = reply;
     return true;
@@ -266,8 +307,17 @@ export class PromptList {
    *  of a `conflict` or `failed-precondition`, from the process at `runtime`. A value that is not a
    *  prompt state, or a state from a runtime other than the one whose prompts are on hand, is dropped.
    *  Returns the state kept for the prompt, the most advanced one seen (SPEC 13.22). */
-  observe(id: string, state: unknown, runtime?: string, ticket?: number): PromptState | undefined {
-    if (promptStateDefect(state) !== undefined || (runtime !== undefined && !this.holds(runtime, ticket))) return this.states.get(id);
+  observe(id: string, state: unknown, runtime?: string, ticket?: number, read?: number): PromptState | undefined {
+    // A declined reply says nothing about the prompts on hand, and nothing is returned for it.
+    if (promptStateDefect(state) !== undefined) return undefined;
+    if (runtime !== undefined && !this.holds(runtime, ticket)) return undefined;
+    const tomb = this.tombstones.get(id);
+    if (!this.states.has(id) && tomb && read !== undefined && read <= tomb.after) {
+      // The prompt left the lists while this read was out: its reply ranks against the state it had
+      // then, the rank is kept for the next read still out, and the prompt is not listed again.
+      tomb.state = laterState(tomb.state, state as PromptState);
+      return tomb.state;
+    }
     const kept = laterState(this.states.get(id), state as PromptState);
     this.states.set(id, kept);
     return kept;

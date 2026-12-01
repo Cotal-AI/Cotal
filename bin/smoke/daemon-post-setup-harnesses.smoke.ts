@@ -433,6 +433,7 @@ for (const item of items) {
   const slowLaunch = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_slow_path_refusal", "--no-events", "--detach", "--json"], fixture.participant);
   const slowReply = slowLaunch.stdout + slowLaunch.stderr;
   check("launch refuses within a bound and explains the failed account PATH read", slowLaunch.code !== 0 && Date.now() - slowLaunchStarted < 12_000 && /PATH.*timed out after 1\.5 seconds/.test(slowReply) && !slowReply.includes("private-path-reader-fixture") && !existsSync(join(root, "ready-seat_slow_path_refusal.json")), slowReply);
+  check("pinned launch after a PATH timeout advises retrying the read, not restoring the app", slowLaunch.code === 2 && slowReply.includes("then try again") && !slowReply.includes("Restore the harness"), slowReply);
 
   for (const probe of [
     { profile: "printf 'private-path-reader-fixture\n' >&2\nexit 42\n", detail: "the login shell exited with status 42" },
@@ -442,6 +443,9 @@ for (const item of items) {
     const observation = await readStatus();
     const row = observation.managers[0]?.connectors?.find(entry => entry.agent === latePathConnector.connector);
     check(`daemon status says ${probe.detail} and does not expose the profile's output`, row?.state === "unavailable" && Boolean(row.reason?.includes(probe.detail)) && !row.reason?.includes("private-path-reader-fixture"), row);
+    const launch = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_failed_path_refusal", "--no-events", "--detach", "--json"], fixture.participant);
+    const reply = launch.stdout + launch.stderr;
+    check(`pinned launch says ${probe.detail} and advises retrying the read`, launch.code === 2 && reply.includes(probe.detail) && reply.includes("then try again") && !reply.includes("Restore the harness") && !reply.includes("private-path-reader-fixture"), reply);
   }
 
   // Now create each per-user installer folder and install its stub executable (plus a shadow of caller-precedence-app in ~/.local/bin)
@@ -539,8 +543,11 @@ for (const item of items) {
   check("daemon status refuses the substitute after deletion of the pinned file", deletedRow?.state === "unavailable" && Boolean(deletedRow.reason?.includes("pinned")) && deleted.pid === daemonPidBefore && deleted.managers[0]?.pid === managerPidBefore && deleted.managers[0]?.instanceId === managerInstance, deletedRow);
   const deletedLaunch = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_deleted_pin_refusal", "--no-events", "--detach", "--json"], fixture.participant);
   check("launch does not run the substitute after deletion of the pinned file", deletedLaunch.code !== 0 && /pinned/.test(deletedLaunch.stdout + deletedLaunch.stderr) && !existsSync(join(root, "ready-seat_deleted_pin_refusal.json")), deletedLaunch.stdout || deletedLaunch.stderr);
-  writeFileSync(pinned, `#!/bin/sh\necho "${latePathConnector.binary}-ready"\n`, { mode: 0o755 });
   setProfile(pathLine);
+  const missingPin = await callCli(["spawn", "--on", managerInstance, "--space", fixture.space, "--harness", latePathConnector.connector, "--name", "seat_missing_pin_refusal", "--no-events", "--detach", "--json"], fixture.participant);
+  const missingReply = missingPin.stdout + missingPin.stderr;
+  check("pinned launch after a successful PATH read advises restoring the deleted app", missingPin.code === 2 && missingReply.includes("Restore the harness on this host") && !missingReply.includes("then try again"), missingReply);
+  writeFileSync(pinned, `#!/bin/sh\necho "${latePathConnector.binary}-ready"\n`, { mode: 0o755 });
   const restored = await readStatus();
   check("restoring the original PATH restores readiness without a restart", restored.pid === daemonPidBefore && restored.managers[0]?.pid === managerPidBefore && restored.managers[0]?.instanceId === managerInstance && restored.managers[0]?.connectors?.some(row => row.agent === latePathConnector.connector && row.state === "available"), restored.managers[0]?.connectors);
 } finally {

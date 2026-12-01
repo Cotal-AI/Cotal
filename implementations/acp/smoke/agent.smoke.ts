@@ -1311,7 +1311,8 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   c.answers.pick = (r) => ({ outcome: { outcome: "selected", optionId: r.options.find((o) => o.kind === "allow_once")!.optionId } });
   const s = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
   space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [] };
-  const first = within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }));
+  // One turn spans every prompt cell below, about 7 s of their waits, so it gets a longer bound.
+  const first = within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }), 15_000);
   await tick(50);
   const seat: SeatRef = { name: "acp-s1", owner: "local", actor: "actor-acp-s1", lifecycleUid: "life-acp-s1" };
   space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
@@ -1332,6 +1333,103 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   space.counters.set(seat.actor, { runtime: "rt", open: 2, seq });
   await tick(600);
   check("a prompt whose content does not match its digest is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p2"), c.asked.length);
+  const twins = { ...content, options: [content.options[0]!, { ...content.options[2]!, id: "yes" }] };
+  prompts.set("p3", { id: "p3", digest: agentPromptDigest(twins), openedAt: at, expiresAt: at, state: { kind: "open" }, content: twins });
+  seq = 4;
+  space.counters.set(seat.actor, { runtime: "rt", open: 3, seq });
+  await tick(600);
+  check("a prompt whose options share an id is not asked, though its digest matches", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p3"), c.asked.length);
+  // The list still shows p4 open, but its full read is already sent: the most advanced state wins.
+  const sentState: AgentPrompt["state"] = { kind: "sent", answer: { by: { id: "local.owner", uid: "u1", authority: "owner" }, option: "yes", effect: "proceed", at }, delivery: "unconfirmed" };
+  prompts.set("p4", { ...promptOf("p4"), state: { kind: "open" } });
+  const full = new Map<string, AgentPrompt>([["p4", { ...promptOf("p4"), state: sentState }], ["p5", promptOf("p1")]]);
+  prompts.set("p5", promptOf("p5"));
+  const listed = space.onAgentCall;
+  space.onAgentCall = (s2, command, args) => command === "prompt" && full.has(args.id as string) ? { prompt: full.get(args.id as string) } : listed!(s2, command, args);
+  const listsBefore = callsOf("prompts").length;
+  seq = 5;
+  space.counters.set(seat.actor, { runtime: "rt", open: 5, seq });
+  await tick(600);
+  check("a listed prompt whose full read is already sent is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p4"), c.asked.map((a) => a.toolCall.toolCallId));
+  check("a full read that answers with another prompt's id is not asked", c.asked.length === 1 && callsOf("prompt").some((x) => x.args.id === "p5"), c.asked.length);
+  check("that mismatched read leaves the list unread, so it is read again", callsOf("prompt").filter((x) => x.args.id === "p5").length >= 2 && callsOf("prompts").length > listsBefore + 1,
+    { p5: callsOf("prompt").filter((x) => x.args.id === "p5").length, lists: callsOf("prompts").length - listsBefore });
+  space.onAgentCall = listed;
+  prompts.delete("p4"); prompts.delete("p5");
+  // Review-4 C2 (ACP_OFFER_AFTER_REPLACEMENT): a valid full read of rt's prompt is out when presence
+  // moves to rt2 with no prompts. The reply then lands, correctly addressed and digest-valid, and is
+  // not asked; nor is one held from rt once presence shows another runtime.
+  let releaseFull!: () => void;
+  const fullGate = new Promise<void>((r) => { releaseFull = r; });
+  prompts.set("p6", promptOf("p6"));
+  space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === "p6" ? fullGate.then(() => ({ prompt: promptOf("p6") })) : listed!(s2, command, args);
+  const askedBefore = c.asked.length;
+  seq = 6;
+  space.counters.set(seat.actor, { runtime: "rt", open: 2, seq });
+  await tick(400);
+  check("ACP_OFFER_AFTER_REPLACEMENT: the full read of rt's prompt is out (control)", callsOf("prompt").some((x) => x.args.id === "p6") && c.asked.length === askedBefore, c.asked.length - askedBefore);
+  space.counters.set(seat.actor, { runtime: "rt2", open: 0, seq: 1 });
+  prompts.delete("p6");
+  releaseFull();
+  await tick(600);
+  check("ACP_OFFER_AFTER_REPLACEMENT: a valid prompt of rt whose read lands after presence moved to rt2 is not asked", c.asked.length === askedBefore, c.asked.slice(askedBefore).map((a) => a.toolCall.toolCallId));
+  space.counters.delete(seat.actor);
+  await tick(400);
+  check("...and presence with no prompt counter asks nothing held", c.asked.length === askedBefore, c.asked.length - askedBefore);
+  // Review-5 R3: the same process reports a newer counter while a full read of its prompt is out.
+  // The reply lands valid, but the snapshot is known dirty: nothing is asked until a list says the
+  // prompt is still open. With open:0 the next list drops it; with the prompt still listed it is asked.
+  for (const stillOpen of [false, true]) {
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((r) => { releaseOld = r; });
+    const pid = stillOpen ? "p8" : "p7";
+    prompts.set(pid, promptOf(pid));
+    let held = true;
+    space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === pid && held ? oldGate.then(() => ({ prompt: promptOf(pid) })) : listed!(s2, command, args);
+    const before = c.asked.length;
+    seq += 10;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq });
+    await tick(400);
+    // The same runtime moves on: its prompt is answered elsewhere (open:0), or another one opens.
+    if (!stillOpen) prompts.delete(pid);
+    seq += 1;
+    space.counters.set(seat.actor, { runtime: "rt", open: stillOpen ? 1 : 0, seq });
+    releaseOld();
+    held = false;
+    await tick(700);
+    const asked = c.asked.slice(before).map((a) => a.toolCall.title);
+    check(stillOpen ? "ACP_SAME_RUNTIME_NEWER_COUNTER control: a prompt the newer list still names open is asked once" : "ACP_SAME_RUNTIME_NEWER_COUNTER: a full read landing after the same process's counter moved to open:0 is not asked", stillOpen ? asked.length === 1 : asked.length === 0, asked);
+    prompts.delete(pid);
+  }
+  // Review-6 X3 (ACP_PRESENCE_GAP_SAME_CURSOR): presence loses the counter for a moment and comes
+  // back at the same runtime and seq. A prompt opened just before the gap, whose full read lands in
+  // it, is dropped then; back at the same cursor the list is read again and the prompt is asked.
+  {
+    const pid = "p9";
+    prompts.set(pid, promptOf(pid));
+    let releaseGap!: () => void;
+    const gapGate = new Promise<void>((r) => { releaseGap = r; });
+    let gated = true;
+    space.onAgentCall = (s2, command, args) => command === "prompt" && args.id === pid && gated ? gapGate.then(() => ({ prompt: promptOf(pid) })) : listed!(s2, command, args);
+    seq += 1;
+    const gapSeq = seq;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: gapSeq });
+    await tick(400);
+    const before = c.asked.length;
+    space.counters.delete(seat.actor);
+    gated = false;
+    releaseGap();
+    await tick(400);
+    const askedInGap = c.asked.length - before;
+    space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: gapSeq });
+    await tick(700);
+    const asked = c.asked.slice(before).map((a) => a.toolCall.title);
+    check("ACP_PRESENCE_GAP_SAME_CURSOR: nothing is asked while presence shows no counter (control)", askedInGap === 0, askedInGap);
+    check("ACP_PRESENCE_GAP_SAME_CURSOR: back at the same runtime and seq, a still-open prompt is read again and asked", asked.length === 1, asked);
+    prompts.delete(pid);
+  }
+  space.onAgentCall = listed;
+  space.counters.set(seat.actor, { runtime: "rt", open: 1, seq: 7 });
   space.present.set(seat.actor, "idle");
   space.emit(seat, [{ type: "RUN_FINISHED", runId: "r1" }]);
   check("the turn still ends on its run", (await first)?.stopReason === "end_turn");

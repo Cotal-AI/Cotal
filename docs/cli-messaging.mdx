@@ -36,8 +36,8 @@ read only through `--stdin` or `--file -`. The suggested stdin command keeps the
 options. Set an empty `--to`, `--channel` or `--role` value in the original command to keep the
 body source, space and output format.
 The CLI checks the recipient before suggesting a body retry, installing a connector, or preparing
-a target. Channel
-and role names use the native subject grammar. A channel name holding `*` or `>` is refused with
+a target. It reports an invalid `--mention` or `--reply-to` before suggesting a replacement body.
+Channel and role names use the native subject grammar. A channel name holding `*` or `>` is refused with
 `name one concrete channel, without wildcards`, and a channel or role name outside the grammar is
 refused with the rule it breaks.
 A direct target resolves by its full identity or an unambiguous name. If you paste a `name/role`
@@ -233,12 +233,11 @@ The mesh is resolved once, and its recorded auth mode picks the admission. No ot
 | static | The space's manager admits the session and mints its own credential ([Static chat sessions](control-surface.mdx#static-chat-sessions)) | 15 minutes, never renewed |
 | user | The auth service admits it under your own `cli` grant; sign in with `cotal login` first | Up to 8 hours, never extended |
 
-On a static mesh, `chat` reads the space's service registry before it asks the manager for a
-session. When the registry lists no live manager, as after `cotal service stop stack-manager`, it
-refuses `TARGET_UNAVAILABLE` (exit 2) at once and names bare `cotal up`, as the run verbs do. A
-manager that stays registered but does not answer, such as one that crashed, is refused
-`TARGET_UNAVAILABLE` too once its answer deadline passes, with `cotal status` as the next step,
-because no session was asked for.
+On a static mesh, `chat` checks for a live manager registration before it asks for a session. If
+there is none, it refuses `TARGET_UNAVAILABLE` (exit 2) at once. A manager may still be starting
+or unable to register. If you stopped the local manager, restart it with bare `cotal up`. If a
+registered manager does not answer, `chat` refuses with the same code after the answer deadline
+and points to `cotal status`. No session was requested.
 
 A static or user session shows its end time in the banner, and says when it ends a minute before.
 After a session ends, `--plain` answers every line with how to leave, and `/quit` or the end of
@@ -356,8 +355,9 @@ and user-auth admissions take no role.
 
 A session that ends by leaving, by end of input or at its lifetime exits 0 when its connection
 close was confirmed and it was retired, or was an open-mesh session with nothing to retire. It exits
-4 when its connection close was confirmed and its retirement was requested but not confirmed. It
-exits 3 when the retirement outcome is unknown and the session did not end itself, when its
+4 when its connection close was confirmed and its retirement was requested but not confirmed.
+Regular telemetry records this outcome without sending the session or Manager details in the local
+report. The session exits 3 when the retirement outcome is unknown and the session did not end itself, when its
 connection close was not confirmed, or when no close was observed. A session that cannot reconnect because its inbox is gone from the broker, as when the
 space restarted and retired it while the connection was down, ends by itself with that reason and
 exits 5 when its close is confirmed. A manager restart does the same while the connection stays
@@ -719,7 +719,9 @@ Reads the newest retained messages in the selected space, newest last. Name a ch
 only that channel. Without a channel, `history` reads every accessible channel, including names
 such as `events.team.standup`. Add `--dms` to also include accessible DMs. Do not combine a channel
 name with `--dms`. If the history reader's broker connection times out, the command refuses
-with `TARGET_UNAVAILABLE` (exit 2) without returning a history result.
+with `TARGET_UNAVAILABLE` (exit 2) without returning a history result. If the history read times
+out after connecting and cannot return a result, it reports `OPERATION_FAILED` (exit 5) and tells
+you to check the broker connection before retrying.
 
 To read a channel named `clear`, use `cotal history '#clear'`.
 Use the same quoted `#` form for `limit`. `channel show` uses this form for every channel in its

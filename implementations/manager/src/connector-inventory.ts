@@ -118,6 +118,8 @@ export class ConnectorInventory {
     return this.applicationPath === undefined ? process.env : { ...process.env, PATH: this.applicationPath };
   }
 
+  get applicationPathReadFailure(): string | undefined { return this.applicationPathFailure; }
+
   private resolveApplication(name: string, requires: readonly string[], pinned: Readonly<Record<string, string>> | undefined, env: NodeJS.ProcessEnv) {
     const result = resolveHarness(name, requires, pinned, env);
     if (!result.reason || !this.applicationPathFailure) return result;

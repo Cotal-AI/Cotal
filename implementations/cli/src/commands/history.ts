@@ -366,6 +366,10 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     const live = v.follow ? openLive(ep, conn, channel, Boolean(v.dms), reader?.channels, target) : undefined;
     const { result, warnings } = await readWindow(ep, conn, { channel, dms: Boolean(v.dms), limit, since, from: v.from, grep: v.grep, target }).catch((e: unknown) => {
       if (e instanceof CommandFailure) throw e;
+      if (e instanceof TimeoutError)
+        throw new CommandFailure("failed", "OPERATION_FAILED", "the history read timed out after connecting to the broker", {
+          target, cause: e, remedy: "Check the broker connection, then retry.",
+        });
       throw new CommandFailure("failed", "OPERATION_FAILED", `history could not be read: ${e instanceof Error ? e.message : String(e)}`, { target });
     });
     // Damage the space's broker on this machine logged since it started is named. A broker whose log
