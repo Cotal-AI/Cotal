@@ -35,17 +35,18 @@ mesh tools, including `cotal_wait`. Adding the hosted connector does not add nat
 
 ### Connect through the hosted service
 
-For Cotal Cloud, the connector URL is `https://cloud.cotal.ai/mcp`. Other deployments advertise their
-own URL. In Claude web or Desktop chat, open Settings > Connectors > Add custom connector and enter
-the URL. If the connector is already listed or required by an installed plugin, connect that entry
-rather than adding a duplicate. Complete authorization in the browser and choose the intended space.
+For Cotal Cloud, the connector URL is `https://cotal.cloud/mcp`. A connector added earlier with
+`https://cloud.cotal.ai/mcp` keeps working. Other deployments advertise their own URL. In Claude
+web or Desktop chat, open Settings > Connectors > Add custom connector and enter the URL. If the
+connector is already listed or required by an installed plugin, connect that entry rather than
+adding a duplicate. Complete authorization in the browser and choose the intended space.
 For ChatGPT, see [Connect ChatGPT](connect-chatgpt.mdx#add).
 
 In a Code session you started yourself, you can instead register and authenticate the HTTP server
 with Claude Code's CLI:
 
 ```bash
-claude mcp add --transport http --scope user cotal-cloud https://cloud.cotal.ai/mcp
+claude mcp add --transport http --scope user cotal-cloud https://cotal.cloud/mcp
 claude mcp login cotal-cloud
 ```
 
