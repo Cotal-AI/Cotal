@@ -88,13 +88,15 @@ pub(crate) fn updater_location(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn transient(app: &AppHandle) -> Result<bool, String> {
+    // Only the bundle's own location decides; the handle is kept for callers on every platform.
+    let _ = app;
     #[cfg(target_os = "macos")]
     {
         if cfg!(debug_assertions) { return Ok(false); }
         return Ok(crate::presence::temporary_bundle(&bundle()?));
     }
     #[cfg(not(target_os = "macos"))]
-    { let _ = app; Ok(false) }
+    { Ok(false) }
 }
 
 #[cfg(windows)]
