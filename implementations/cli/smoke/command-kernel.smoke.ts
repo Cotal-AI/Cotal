@@ -1858,7 +1858,7 @@ for (const code of ["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ECO
       assert.equal(discarded, 1);
       assert.equal(existsSync(stage), false, "unpublished generation is removed after snapshot refusal");
       assert.equal(published, 0);
-      assert.equal(released, 1);
+      assert.equal(released, 0, "the restart fence follows the snapshot, so a refused snapshot never takes it");
       assert.ok(fixture.events.some(event => event.includes("update snapshot refused:")));
       assert.equal(readUpdateRecovery(), undefined);
       assert.equal(readFileSync(blocked, "utf8"), "not a directory");
@@ -2028,6 +2028,50 @@ for (const installed of ["0.13.2", "0.13.3"]) {
     namedTarget.events.some((event) => event.includes("global:reconcile:/alternate/global/node_modules:/node /alternate/global/node_modules/cotal-ai/dist/cotal.js update --space named-space --server nats://example:4222 --creds /tmp/creds.creds")),
     "self-update replacement child carries the selected target flags",
   );
+
+  // Consented agent stops follow every step that can refuse while agents run, the recovery snapshot
+  // included. Only the zero-seat restart fence comes after them.
+  const ordered = updateRuntime({
+    npm: (args) => {
+      if (args[0] === "view") return { status: 0, stdout: '"0.13.2"' };
+      if (args[0] === "root") return { status: 0, stdout: "/alternate/global/node_modules\n" };
+      return { status: 0 };
+    },
+  });
+  ordered.rt.stopConsentedAgents = async () => void ordered.events.push("stop-consented");
+  ordered.rt.prepareReplacement = async () => { ordered.events.push("prepare-replacement"); return async () => {}; };
+  assert.equal(await executeUpdate(true, ordered.rt, { space: "named-space" }), 0);
+  const stopAt = ordered.events.indexOf("stop-consented");
+  assert.ok(stopAt > ordered.events.findIndex(event => event.startsWith("npm:cache add")), "consented stops follow the release archive check");
+  assert.ok(stopAt > ordered.events.indexOf("out:Saving update recovery snapshot"), "consented stops follow the recovery snapshot");
+  assert.equal(ordered.events[stopAt + 1], "prepare-replacement", "only the restart fence follows consented stops");
+  const refusedRelease = updateRuntime({
+    npm: (args) => args[0] === "view" && args[2] === "version" ? { status: 0, stdout: '"0.13.2"' } : args[0] === "view" ? { status: 0, stdout: "{}" } : { status: 0 },
+    releaseNpm: () => ({ status: 0, stdout: "{}" }),
+  });
+  let refusedStops = 0;
+  refusedRelease.rt.stopConsentedAgents = async () => void refusedStops++;
+  assert.equal(await executeUpdate(true, refusedRelease.rt, { space: "named-space" }), 1);
+  assert.equal(refusedStops, 0, "a refused release check stops no consented agent");
+  {
+    const priorXdg = process.env.XDG_CONFIG_HOME;
+    const xdg = mkdtempSync(join(tmpdir(), "cotal-consent-snapshot-refusal-"));
+    process.env.XDG_CONFIG_HOME = xdg;
+    mkdirSync(join(xdg, "cotal", "seed"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(xdg, "cotal", "extensions"), "not a directory");
+    try {
+      const refusedSnapshot = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+      let snapshotStops = 0;
+      refusedSnapshot.rt.stopConsentedAgents = async () => void snapshotStops++;
+      assert.equal(await executeUpdate(true, refusedSnapshot.rt, { space: "named-space" }), 1);
+      assert.ok(refusedSnapshot.events.some(event => event.includes("update snapshot refused:")));
+      assert.equal(snapshotStops, 0, "a refused recovery snapshot stops no consented agent");
+    } finally {
+      rmSync(xdg, { recursive: true, force: true });
+      if (priorXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = priorXdg;
+    }
+  }
 
   // #3239: an owner with several live managers names this machine's with `--on`; the reconcile the
   // new binary runs reads the same manager, or it refuses the selection the parent just passed.

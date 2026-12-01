@@ -4376,6 +4376,76 @@ require('node:module').syncBuiltinESMExports();`);
           }
           return;
         }
+        if (process.argv.includes("--stop-order-repro")) {
+          // Consent to stop agents is not a reason to stop them before the update can fail.
+          const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+          const caller = { versionSkew: (text: string) => text, roster: async () => [] };
+          const pin = { instanceId: manager.instanceId };
+          const startSeat = async () => {
+            const present = await askManager(caller, ON, target.server, "managerStatus", undefined, target.auth, "owner", 10_000, pin);
+            if ((present.data as { agentCount: number }).agentCount === 1) return;
+            const started = await askManager(caller, ON, target.server, "start", { name: "stop_order_seat", agent: "daemon-smoke", events: false, persona: { prompt: "Stop order regression, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, target.auth, "owner", 40_000, pin);
+            assert.equal(started.ok, true, started.error);
+          };
+          await startSeat();
+          // A newer release whose metadata is incomplete fails the release check after the continuity check.
+          const metadata = createHttpServer((req, res) => {
+            if (req.url?.endsWith(".tgz")) { res.writeHead(404).end(); return; }
+            res.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: "99.0.0" }, versions: { "99.0.0": { name: "cotal-ai", version: "99.0.0" } } }));
+          });
+          await new Promise<void>(resolve => metadata.listen(0, "127.0.0.1", resolve));
+          try {
+            const updating = spawn(process.execPath, [cliEntry, "update", "--self", "--stop-agents", "--space", ON], { cwd: root, env: { ...env, npm_config_registry: `http://127.0.0.1:${(metadata.address() as AddressInfo).port}` }, stdio: ["ignore", "pipe", "pipe"] });
+            let text = "";
+            updating.stdout.on("data", chunk => { text += String(chunk); });
+            updating.stderr.on("data", chunk => { text += String(chunk); });
+            const code = await new Promise<number | null>(resolve => updating.once("close", resolve));
+            const status = await askManager(caller, ON, target.server, "managerStatus", undefined, target.auth, "owner", 10_000, pin);
+            console.log("STOP_ORDER refused update", JSON.stringify({ code, text, status: status.data }));
+            check("A consented update that fails its release check leaves the agent running", code !== 0 && /update preflight failed/.test(text) && (status.data as { agentCount: number }).agentCount === 1, { code, text, status: status.data });
+            // A newer release that passes its checks, then a recovery snapshot that runs out of space.
+            await startSeat();
+            const fakeBin = join(root, "stop-order-npm");
+            mkdirSync(join(fakeBin, "lib", "node_modules"), { recursive: true, mode: 0o700 });
+            writeFileSync(join(fakeBin, "npm"), `#!${process.execPath}\nconst a = process.argv.slice(2);\nif (a[0] === "view" && a[1] === "cotal-ai@latest") { console.log('"99.0.0"'); process.exit(0); }\nif (a[0] === "view") { const spec = a[1]; const at = spec.lastIndexOf("@"); console.log(JSON.stringify({ name: spec.slice(0, at), version: spec.slice(at + 1), dist: { tarball: "http://127.0.0.1:1/x.tgz", integrity: "sha512-fixture" } })); process.exit(0); }\nif (a[0] === "cache" || a[0] === "install") process.exit(0);\nif (a[0] === "root") { console.log(${JSON.stringify(join(root, "stop-order-npm", "lib", "node_modules"))}); process.exit(0); }\nprocess.exit(0);\n`, { mode: 0o700 });
+            const fullDisk = join(root, "stop-order-enospc.mjs");
+            writeFileSync(fullDisk, `import fs from "node:fs";\nimport { syncBuiltinESMExports } from "node:module";\nconst copy = fs.cpSync;\nfs.cpSync = (from, to, ...rest) => { if (String(to).includes(".update-snapshot-")) { const error = new Error("ENOSPC: no space left on device, write"); error.code = "ENOSPC"; throw error; } return copy(from, to, ...rest); };\nsyncBuiltinESMExports();\n`);
+            const snapshotRefused = spawn(process.execPath, [cliEntry, "update", "--self", "--stop-agents", "--space", ON], { cwd: root, env: { ...env, PATH: `${fakeBin}:${env.PATH ?? ""}`, NODE_OPTIONS: `${env.NODE_OPTIONS ?? ""} --import=${pathToFileURL(fullDisk).href}` }, stdio: ["ignore", "pipe", "pipe"] });
+            let snapshotText = "";
+            snapshotRefused.stdout.on("data", chunk => { snapshotText += String(chunk); });
+            snapshotRefused.stderr.on("data", chunk => { snapshotText += String(chunk); });
+            const snapshotCode = await new Promise<number | null>(resolve => snapshotRefused.once("close", resolve));
+            const afterSnapshot = await askManager(caller, ON, target.server, "managerStatus", undefined, target.auth, "owner", 10_000, pin);
+            console.log("STOP_ORDER refused snapshot", JSON.stringify({ code: snapshotCode, text: snapshotText, status: afterSnapshot.data }));
+            check("A consented update whose recovery snapshot is refused leaves the agent running", snapshotCode !== 0 && /update snapshot refused: .*ENOSPC/.test(snapshotText) && (afterSnapshot.data as { agentCount: number }).agentCount === 1, { code: snapshotCode, text: snapshotText, status: afterSnapshot.data });
+            // The recorded program is missing while the daemon runs, the release is current and
+            // connector reconciliation is due: a consented update still stops nothing.
+            await startSeat();
+            const missingEntry = join(root, "stop-order-removed", "dist", "cotal.js");
+            seedUnitReceipt(missingEntry, true);
+            const stamp = join(root, "config", "cotal", "seed", "stamp.json");
+            const stampBytes = existsSync(stamp) ? readFileSync(stamp, "utf8") : undefined;
+            writeFileSync(stamp, JSON.stringify({ generation: "0.0.1" }));
+            try {
+              const sameVersion = spawn(process.execPath, [cliEntry, "update", "--self", "--stop-agents", "--space", ON], { cwd: root, env: { ...env, COTAL_ALLOW_CHECKOUT_SEED: "1", npm_config_registry: `http://127.0.0.1:${(metadata.address() as AddressInfo).port}` }, stdio: ["ignore", "pipe", "pipe"] });
+              let sameText = "";
+              sameVersion.stdout.on("data", chunk => { sameText += String(chunk); });
+              sameVersion.stderr.on("data", chunk => { sameText += String(chunk); });
+              const sameCode = await new Promise<number | null>(resolve => sameVersion.once("close", resolve));
+              const afterSame = await askManager(caller, ON, target.server, "managerStatus", undefined, target.auth, "owner", 10_000, pin);
+              const daemonAfter = resultOf(await ask(paths.socket, { op: "status" }));
+              console.log("STOP_ORDER same-version missing program", JSON.stringify({ code: sameCode, text: sameText, status: afterSame.data, pid: daemonAfter.pid }));
+              check("A consented same-version update with a live missing-program daemon stops no agent and leaves the daemon running", sameCode === 2 && sameText.includes("the recorded daemon program is missing while its background service is still running") && (afterSame.data as { agentCount: number }).agentCount === 1 && daemonAfter.pid === child.pid, { code: sameCode, text: sameText, status: afterSame.data });
+            } finally {
+              if (stampBytes === undefined) rmSync(stamp, { force: true }); else writeFileSync(stamp, stampBytes);
+              rmSync(unitReceiptFile(paths), { force: true });
+            }
+          } finally {
+            await askManager(caller, ON, target.server, "stop", { name: "stop_order_seat" }, target.auth, "owner", 20_000, pin);
+            await new Promise<void>(resolve => metadata.close(() => resolve()));
+          }
+          return;
+        }
         if (process.argv.includes("--update-stop-agents-repro")) {
           const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
           const caller = { versionSkew: (text: string) => text, roster: async () => [] };

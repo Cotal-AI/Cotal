@@ -469,7 +469,9 @@ daemon to answer. On all three platforms, if the recorded stopped service belong
 installation, such as the desktop app's bundled runtime, the updater leaves it stopped, does not wait
 for the new CLI version on that socket, and reports that it neither started nor stopped the service
 from the other Cotal installation. On Linux and macOS, an explicit self-update repairs a verified
-service whose recorded program is missing. It does not enable a disabled service. On Linux, the updater starts
+service whose recorded program is missing. While that service's daemon is still running, the update
+refuses before any release check and leaves the daemon running; stop the background service, then run
+the update again to repair it. It does not enable a disabled service. On Linux, the updater starts
 a stopped unit only when `systemctl --user show` reports `UnitFileState=enabled`; any other state is
 left stopped and reported as `service is <state>; not started`. On macOS, the updater reads
 `launchctl print-disabled gui/<uid>`, requiring every entry in the `disabled services = { ... }` block
@@ -585,6 +587,10 @@ Cleanup is silent, and a later self-update can retry a skipped copy if the write
 If a recorded npm install child is still running, `cotal update --self` skips preliminary
 cleanup and can wait for the child to finish. Run the command again only if it stops and asks
 you to retry.
+
+On Linux, an interrupted-update record left by an older updater is recovered only while the
+recorded background service is stopped. While it runs, `cotal update --self` refuses, stops
+nothing and keeps the record.
 
 On Linux and macOS, a successful `cotal update --self` also removes the temporary extension
 dependency check when its records identify this installation and confirm both the updater and

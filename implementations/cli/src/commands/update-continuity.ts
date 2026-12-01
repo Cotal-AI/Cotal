@@ -131,6 +131,8 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
       return false;
     }
+    // A same-version reconcile keeps its existing stop point, right after the census.
+    await rt.stopConsentedAgents?.();
   } catch (e) {
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));

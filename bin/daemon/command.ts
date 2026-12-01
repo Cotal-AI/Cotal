@@ -784,7 +784,9 @@ async function serve(args: ParsedArgs): Promise<void> {
         clearInterval(recoveryTimer);
         process.stderr.write("daemon: observed updater ended; checking guarded interrupted-update recovery\n");
         void running.prepareGenerationRestart().then(() => recoverInterruptedUpdate(recoveryRuntime, true)).then(async restored => {
-          if (restored) {
+          if (restored && restored.version === binVersion()) {
+            process.stderr.write(`daemon: interrupted update restored Cotal ${restored.version}, which this daemon already runs; it keeps running\n`);
+          } else if (restored) {
             process.stderr.write("daemon: interrupted update restored the previous installation; restarting the recorded service\n");
             await updates?.close();
             await running.close();

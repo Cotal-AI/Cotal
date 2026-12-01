@@ -1,18 +1,17 @@
 /** The binary composes machine-daemon custody with the stock package updater. */
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { execFileSync } from "node:child_process";
 import { registry, type Command } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
-import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
 import { withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
 import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon } from "./client.js";
-import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
+import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, recordedProgramMissing, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { cleanupExecutionStore } from "../execution-store.js";
@@ -31,6 +30,8 @@ import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
 import { prepareRestoreFence } from "./update-restore-fence.js";
 import { windowsActivationDeferred } from "./update-windows-result.js";
+import { stopConsentedAgents, type ConsentedStop } from "./update-agent-stop.js";
+import { assertNoOtherAccountProcess } from "./update-legacy-repair.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
  *  from before that marker never waits there, so its child keeps the line. */
@@ -217,6 +218,8 @@ function canDeferConnectorBootstrap(): boolean {
   return updateRuntime.canDeferConnectorBootstrap?.() === true;
 }
 
+/** A live daemon whose recorded program is missing keeps running: the repair replaces the service,
+ *  so this update refuses instead. A stopped daemon is repaired now. */
 async function repairUpdateDaemonProgram(): Promise<void> {
   let paths: DaemonPaths | undefined;
   try { paths = daemonPaths(); }
@@ -224,7 +227,9 @@ async function repairUpdateDaemonProgram(): Promise<void> {
     if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || error.code !== "NO_RUNTIME_DIR") throw error;
     if (linuxMissingProgram({ state: join(homeCotalDir(), "daemon") })) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded daemon program is missing and this session cannot reach the user service", { remedy: "run `cotal daemon install` from a logged-in session using the working Cotal installation" });
   }
-  if (paths && await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
+  if (!paths) return;
+  if (hasUpdateDaemonLifetime(paths) && recordedProgramMissing(paths)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the recorded daemon program is missing while its background service is still running; the update did not stop it", { remedy: "stop the background service with `cotal daemon stop` when its agents can end, then run `cotal update --self` again to repair it" });
+  if (await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
 }
 
 async function preflightUpdateReplacement(): Promise<void> {
@@ -263,9 +268,9 @@ const composed: Command = { ...command, async run(args) {
   let reconcileDaemonObserved = false;
   let recoveryFence = false;
   let repairService: DaemonPaths | undefined;
-  let repairServiceStopped = false;
   let interruptedChildRoot: string | undefined;
   let legacyRepair = false;
+  let pendingStop: readonly ConsentedStop[] | undefined;
   let admission: UpdateAdmission | undefined;
   const staged = Boolean(logicalExecutionEntry() && !updateRuntime.checkout() && (process.platform === "linux" || process.platform === "darwin"));
   const standaloneReconcile = args.values.self !== true && !process.env.COTAL_UPDATE_PARENT;
@@ -279,7 +284,7 @@ const composed: Command = { ...command, async run(args) {
   const deferActivation = (reason: string, occupied: number | null = null) => {
     admission = { disposition: "deferred", occupied, hostedSpaces: admission?.hostedSpaces ?? [], reason: reason.slice(0, 2000) };
   };
-  const consumeAdmission = async (flags: Record<string, unknown>): Promise<boolean> => {
+  const consumeAdmission = async (flags: Record<string, unknown>, now = false): Promise<boolean> => {
     if (admission?.disposition !== "consent-stop") return false;
     const plan = admission;
     let consent = flags["stop-agents"] === true && process.env.COTAL_AUTO_UPDATE !== "1";
@@ -291,17 +296,9 @@ const composed: Command = { ...command, async run(args) {
       finally { input.close(); }
     }
     if (!consent) { deferActivation(declinedAgentStop, plan.occupied); return false; }
-    for (const manager of plan.inventory) await withIdpSessionDir(homeCotalDir(), async () => {
-      const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
-      const client = { versionSkew: (text: string) => text, roster: async () => [] };
-      const fresh = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
-      const rows = fresh.data as { name: string; id: string; lifecycleUid: string }[];
-      if (!fresh.ok || !Array.isArray(rows) || rows.length !== manager.agents.length || manager.agents.some(agent => !rows.some(row => row.name === agent.name && row.id === agent.id && row.lifecycleUid === agent.lifecycleUid))) throw new Error("target-issued agent inventory changed after consent; no further stops authorized");
-      for (const agent of manager.agents) {
-        const result = await askManager(client, manager.space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId: manager.instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
-        if (!result.ok) throw new Error(result.error ?? `could not stop ${agent.name}`);
-      }
-    });
+    // An update stops consented agents only once nothing before the replacement can still refuse.
+    if (now) await stopConsentedAgents(plan.inventory);
+    else pendingStop = plan.inventory;
     admission = { disposition: "restart-empty", occupied: 0, hostedSpaces: plan.hostedSpaces };
     return true;
   };
@@ -344,22 +341,15 @@ const composed: Command = { ...command, async run(args) {
         const paths = daemonPaths();
         if (existsSync(unitReceiptFile(paths))) {
           if (!installedDaemonIdentity(paths).same) throw new Error("ambiguous update repair cannot stop another installation's daemon");
-          try {
-            const reply = await queryDaemon({ paths });
-            if (!reply.ok) throw new Error("daemon status unavailable for ambiguous update repair");
-            await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
-            repairService = paths;
-          } catch (error) {
-            if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") throw error;
-            repairService = paths;
-          }
+          // A running daemon blocks this repair. The marker stays until the service has stopped.
+          if (hasUpdateDaemonLifetime(paths)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the interrupted update can be recovered only while the background service is stopped; no service was stopped and the interrupted update record was kept", { remedy: "stop the background service with `cotal daemon stop` when its agents can end, then run `cotal update --self` again" });
+          repairService = paths;
         }
       }
     }
   }
   const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
-      const ancestors = new Set<number>();
       const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
         native: { outcome: "not-executed" },
       });
@@ -375,33 +365,9 @@ const composed: Command = { ...command, async run(args) {
       if (repairService) {
         const plan = planUninstall(repairService, undefined);
         if (!installedDaemonIdentity(repairService).same || plan.mechanism !== "systemd-user") throw new Error("daemon installation changed before repair");
-        submitSystemdUnitControl("stop", plan.unit, daemonUserServiceEnv());
-        repairServiceStopped = true;
+        if (hasUpdateDaemonLifetime(repairService)) throw new Error("the background service started during repair; no service was stopped and the interrupted update record was kept");
       }
-      for (let pid = process.pid; pid > 1 && !ancestors.has(pid);) {
-        ancestors.add(pid);
-        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-        pid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-      }
-      for (const entry of readdirSync("/proc")) {
-        if (!/^\d+$/.test(entry) || ancestors.has(Number(entry))) continue;
-        const pid = Number(entry);
-        try {
-          if (statSync(`/proc/${pid}`).uid !== process.getuid!()) continue;
-          if (pid === managerPid && processBirth(pid) === managerStart) continue;
-          if (readFileSync(`/proc/${pid}/comm`, "utf8").trim() === "(sd-pam)") {
-            const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-            const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-            if (parent === managerPid && processBirth(parent) === managerStart) continue;
-          }
-          const executable = readlinkSync(`/proc/${pid}/exe`);
-          if (executable !== "/usr/bin/dbus-daemon")
-            throw new Error(`ambiguous update repair is waiting for process ${pid} to exit; no marker was cleared`);
-        } catch (error) {
-          if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "") && !existsSync(`/proc/${pid}`)) continue;
-          throw error;
-        }
-      }
+      assertNoOtherAccountProcess(managerPid, managerStart);
       console.log("Retaining the interrupted update marker after confirming this account has no other application process.");
     } } : {}) }),
     ...(staged ? {
@@ -493,7 +459,11 @@ const composed: Command = { ...command, async run(args) {
   }, async preflightReplacement() {
     if (staged && args.values.self === true || admission) return;
     await preflightUpdateReplacement();
-  }, adoptUpdateChild: adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
+  }, adoptUpdateChild: adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async stopConsentedAgents() {
+    const stops = pendingStop;
+    pendingStop = undefined;
+    if (stops) await stopConsentedAgents(stops);
+  }, async prepareReplacement() {
     const recovery = readUpdateRecovery(), restoring = recovery?.phase === "restoring";
     if (restoring) { preparedRestart = false; if (admission?.disposition !== "deferred") admission = undefined; }
     if (isWaitingRestore(recovery)) daemonObserved = await observeUpdateDaemon() !== undefined;
@@ -632,7 +602,7 @@ const composed: Command = { ...command, async run(args) {
     const active = managers.filter((manager) => manager.pid !== undefined);
     hostedSpaces = active.map((manager) => manager.space);
     if (!active.length) return reportsRetainedExecution() ? retainedReport(flags) : updateRuntime.reportRunningManager(flags);
-    const blockedAgents: { space: string; describe: string; stop(): Promise<void> }[] = [];
+    const blockedAgents: (ConsentedStop & { describe: string })[] = [];
     if (standaloneReconcile && process.env.COTAL_INSTALL_RECONCILE !== "1" &&
         active.every(manager => manager.state === "answering" && manager.instanceId)) {
       releaseCurrentReconciliation = claimCurrentReconciliation(daemon.version);
@@ -658,22 +628,7 @@ const composed: Command = { ...command, async run(args) {
         if (inventory.some(agent => !agent || typeof agent.name !== "string" || !agent.name || typeof agent.id !== "string" || !agent.id || typeof agent.lifecycleUid !== "string" || !agent.lifecycleUid)) throw new Error("hosted Manager returned an unfenced agent inventory; no stop authorized");
         if (inventory.length !== status.agentCount) throw new Error("hosted Manager agent inventory changed during update preflight; retry the update");
         const describe = inventory.map(agent => `${agent.name} (idle ${typeof agent.activeAt === "number" ? `${Math.max(0, Math.floor((Date.now() - agent.activeAt) / 60_000))} min` : "time unavailable"})`).join(", ");
-        blockedAgents.push({ space: manager.space, describe, async stop() {
-          await withIdpSessionDir(homeCotalDir(), async () => {
-            const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", instanceId, { onRefusal: "throw", readOnly: true });
-            const client = { versionSkew: (text: string) => text, roster: async () => [] };
-            const fresh = await askManager(client, manager.space, target.server, "ps", undefined, target.auth, "owner", 3000, { instanceId });
-            if (!fresh.ok || !Array.isArray(fresh.data)) throw new Error(fresh.error ?? "agent inventory did not answer before stop");
-            const current = fresh.data as typeof inventory;
-            if (current.length !== inventory.length || inventory.some(agent => !current.some(row => row.id === agent.id && row.lifecycleUid === agent.lifecycleUid && row.name === agent.name))) throw new Error("agent inventory changed after consent; no further stops authorized; retry the update");
-            for (const agent of inventory) {
-              const stopped = await askManager(client, manager.space, target.server, "stop", { name: agent.name }, target.auth, "owner", 20_000, { instanceId, expectedTarget: { id: agent.id, lifecycleUid: agent.lifecycleUid } });
-              if (!stopped.ok) throw new Error(stopped.error ?? `could not stop ${agent.name}`);
-            }
-            const empty = await askManager(client, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId });
-            if (!empty.ok || (empty.data as { agentCount?: number })?.agentCount !== 0) throw new Error("hosted Manager still has running agents; update deferred");
-          });
-        } });
+        blockedAgents.push({ space: manager.space, instanceId, agents: inventory.map(({ name, id, lifecycleUid }) => ({ name, id, lifecycleUid })), describe });
       }
       console.log(`hosted Manager ${manager.space}: instance ${manager.instanceId} answered; ${status.agentCount ?? "unknown"} seat(s)`);
     }
@@ -713,7 +668,7 @@ const composed: Command = { ...command, async run(args) {
         finally { input.close(); }
       }
       if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
-      for (const row of blockedAgents) await row.stop();
+      pendingStop = blockedAgents;
     }
     return localVerdict;
   }) };
@@ -746,7 +701,7 @@ const composed: Command = { ...command, async run(args) {
   // Only an explicitly deferred activation needs a Manager census. Keep the guarded service start.
   if (packageCheck === "current") {
     const entry = logicalExecutionEntry();
-    if (staged && entry && args.values.self === true && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values); })) return;
+    if (staged && entry && args.values.self === true && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values, true); })) return;
     const state = join(homeCotalDir(), "daemon");
     if (daemonObserved || !existsSync(unitReceiptFile({ state })) || await observeUpdateDaemon()) return;
   }
@@ -803,11 +758,6 @@ const composed: Command = { ...command, async run(args) {
   } finally {
     releaseCurrentReconciliation?.();
     closeWindowsGeneration();
-    if (repairService) {
-      if (repairServiceStopped) await startEnabledInstalled(repairService, undefined);
-      try { await managerViaDaemon({ paths: repairService }, { op: "managers-abort-restart" }); }
-      catch (error) { if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") throw error; }
-    }
     if (recoveryFence) await managerViaDaemon({ paths: daemonPaths() }, { op: "managers-abort-restart" });
   }
 } };

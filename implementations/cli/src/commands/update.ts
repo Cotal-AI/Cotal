@@ -178,6 +178,8 @@ export interface UpdateRuntime {
   verifyExtension(entry: InstalledExtension, generation: string): string | undefined;
   claimUpdatePass(): () => void;
   preparedRestart?(): boolean;
+  /** Stop the agents the person agreed to stop, after the recovery snapshot and before the restart fence. */
+  stopConsentedAgents?(): Promise<void>;
   /** Reserve empty hosted Manager admission after continuity checks, before replacement. */
   prepareReplacement?(): Promise<() => Promise<void>>;
   /** Validate recorded local service ownership before replacing packages or reconciling connectors. */
@@ -1029,16 +1031,6 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     }
   }
   if (hangup) { execution?.discard?.(); return 129; }
-  try {
-    releaseAdmission = await rt.prepareReplacement?.();
-  } catch (error) {
-    try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
-    if (hangup) return 129;
-    recordUpdateDeferral(targetVersion, "waiting for agents to stop");
-    rt.err(`update admission refused: ${message(error)}`);
-    return 1;
-  }
-  if (hangup) { execution?.discard?.(); return 129; }
   const snapshotStarted = Date.now();
   try {
     releaseClosure = claimUpdateClosureAccess();
@@ -1051,6 +1043,19 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     const detail = preflightDetail(error);
     recordUpdateDeferral(targetVersion, `update snapshot refused: ${detail}`);
     rt.err(`update snapshot refused: ${message(error)}`);
+    return 1;
+  }
+  if (hangup) { snapshot.discard(); execution?.discard?.(); return 129; }
+  // Consented stops follow every step that can refuse while agents run; only the zero-seat fence follows them.
+  try {
+    await rt.stopConsentedAgents?.();
+    releaseAdmission = await rt.prepareReplacement?.();
+  } catch (error) {
+    snapshot.discard();
+    try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
+    if (hangup) return 129;
+    recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+    rt.err(`update admission refused: ${message(error)}`);
     return 1;
   }
   if (hangup) { snapshot.discard(); execution?.discard?.(); return 129; }

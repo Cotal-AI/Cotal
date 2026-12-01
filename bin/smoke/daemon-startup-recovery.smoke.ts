@@ -123,6 +123,8 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const cli = join(repo, "bin/dist/cotal.js");
 const version = (JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")) as { version: string }).version;
 const root = realpathSync(mkdtempSync(join(tmpdir(), "dsr-")));
+// Runs only the live-owner rollback cell, for a quick red or green check of that one case.
+const liveOwnerOnly = process.argv.includes("--live-owner-only");
 
 function cleanBaseEnv(directory: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -238,6 +240,44 @@ async function verifyRestoredStartup(entry: string, dir: string, env: NodeJS.Pro
   }
 }
 
+/** A daemon that started on the previous release while an updater owned the closure keeps running
+ *  after that updater dies and the guarded rollback restores the same release. */
+async function liveOwnerRestore(label: string, dir: string, env: NodeJS.ProcessEnv, entry: string, ownerScript: string, paths: ReturnType<typeof daemonPaths>): Promise<void> {
+  const wait = async (ready: () => boolean, what: string) => {
+    const deadline = Date.now() + 45_000;
+    while (!ready() && Date.now() < deadline) await delay(25);
+    if (!ready()) throw new Error(`${label}: ${what} did not happen`);
+  };
+  const owner = spawn(process.execPath, [ownerScript], { cwd: dir, env, stdio: "ignore", detached: true });
+  const ownerEnded = new Promise(resolve => owner.once("exit", resolve));
+  let daemon: ReturnType<typeof spawn> | undefined;
+  let output = "";
+  try {
+    await wait(() => existsSync(join(dir, "owner-ready")), "the live updater journal");
+    daemon = spawn(process.execPath, [entry, "daemon", "serve"], { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    daemon.stdout!.on("data", chunk => { output = (output + String(chunk)).slice(-12_000); });
+    daemon.stderr!.on("data", chunk => { output = (output + String(chunk)).slice(-12_000); });
+    await wait(() => output.includes("daemon ready at"), "daemon startup under the live updater");
+    const before = await queryDaemon({ paths, timeoutMs: 2000 });
+    writeFileSync(join(dir, "owner-publish"), "1");
+    await wait(() => existsSync(join(dir, "owner-published")), "publication by the live updater");
+    owner.kill("SIGKILL");
+    await ownerEnded;
+    await wait(() => /Restored cotal-ai@|recovery refused|remains paused/.test(output), "guarded recovery after the updater died");
+    await delay(3000);
+    const after = await queryDaemon({ paths, timeoutMs: 2000 }).catch(error => ({ ok: false as const, error: String(error) }));
+    check(`${label}: a daemon already on the restored release keeps running after guarded rollback`,
+      before.ok && after.ok && after.result.pid === daemon.pid && after.result.version === before.result.version &&
+      output.includes(`Restored cotal-ai@${before.result.version}`) && !output.includes("restarting the recorded service") && daemon.exitCode === null,
+      { before, after, exit: daemon.exitCode, output });
+  } finally {
+    if (owner.exitCode === null && owner.signalCode === null) owner.kill("SIGKILL");
+    await ownerEnded;
+    if (daemon && daemon.exitCode === null && daemon.signalCode === null) await killAndAwaitExit(daemon);
+    killRecoveryGroups(daemon?.pid, env.TMPDIR!);
+  }
+}
+
 async function proveNonStagedPreflightWait(dir: string): Promise<void> {
   const env = cleanBaseEnv(dir);
   const paths = daemonPaths(env, env.COTAL_HOME!);
@@ -315,7 +355,7 @@ function killRecoveryGroups(servePid: number | undefined, tmp: string): void {
 
 try {
   // ---- Cell 1: Shared TimeoutStartSec=60 and derived 65_000 / 60_000 ms constants ----
-  {
+  if (!liveOwnerOnly) {
     check("TimeoutStartSec constant is 60s", DAEMON_SYSTEMD_START_TIMEOUT_SEC === 60);
     check("start call margin is 5s", DAEMON_SYSTEMD_START_CALL_MARGIN_SEC === 5);
     check("derived systemctl start call timeout is 65_000 ms", DAEMON_SYSTEMD_START_TIMEOUT_MS === 65_000);
@@ -345,7 +385,7 @@ try {
   }
 
   // ---- Cell 2: withNativeStartupRecoveryReconcile and restoreParkedStartupReceipt matrix ----
-  {
+  if (!liveOwnerOnly) {
     const dir2 = join(root, "cell2-park-receipt");
     mkdirSync(dir2, { recursive: true, mode: 0o700 });
     const env2 = cleanBaseEnv(dir2);
@@ -649,7 +689,7 @@ process.exit(code ?? 1);
   }
 
   // ---- Cell 3: Built-CLI reconcile child under native `daemon serve` startup recovery succeeds for BOTH preparedRestart: true and false ----
-  {
+  if (!liveOwnerOnly) {
     const resPrepared = await runBoundReconcileUnderParent({
       label: "cell3a-native-prepared",
       useStartupWrapper: true,
@@ -681,7 +721,7 @@ process.exit(code ?? 1);
   }
 
   // ---- Cell 4: Built-CLI reconcile child under foreground `daemon serve` parent keeps wait ----
-  {
+  if (!liveOwnerOnly) {
     const res = await runBoundReconcileUnderParent({
       label: "cell4-foreground-serve",
       useStartupWrapper: true,
@@ -699,7 +739,7 @@ process.exit(code ?? 1);
   }
 
   // ---- Cell 5: Built-CLI reconcile child under `cotal update` parent (even with native marker) keeps wait ----
-  {
+  if (!liveOwnerOnly) {
     const res = await runBoundReconcileUnderParent({
       label: "cell5-update-parent",
       useStartupWrapper: false,
@@ -716,7 +756,7 @@ process.exit(code ?? 1);
   }
 
   // ---- Cell 6: startSystemdDaemonUnit derived 65_000ms timeout, lock suspension across start + wait, and previous-version pin ----
-  {
+  if (!liveOwnerOnly) {
     const dir = join(root, "cell6-start-recovery");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const env = cleanBaseEnv(dir);
@@ -833,7 +873,7 @@ process.exit(code ?? 1);
   }
 
   // ---- Cell 7: Refusal surface preservation across unit-control and daemon-restart styles + wrong-version rejection ----
-  {
+  if (!liveOwnerOnly) {
     const dir = join(root, "cell7-refusals");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const env = cleanBaseEnv(dir);
@@ -1092,7 +1132,7 @@ process.exit(code ?? 1);
   }
 
   // ---- Cell 8: Race-free bounded, announced lock re-acquisition and failure handling ----
-  {
+  if (!liveOwnerOnly) {
     // (a) Closure re-acquire acquires directly with waitMs: 0 (no 300s claim(true) race), and converts failure into clean CommandFailure refusal
     let acquireCallsA = 0;
     const closureScopeA = claimSuspendableDaemonClosure({
@@ -1398,7 +1438,7 @@ process.exit(code ?? 1);
   }
 
   // ---- Cell 9: Built-CLI `cotal daemon start --json` recovery + exact refusal JSON shape ----
-  {
+  if (!liveOwnerOnly) {
     const dir = join(root, "cell9-cli-start");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const env = cleanBaseEnv(dir);
@@ -1681,7 +1721,7 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
   }
 
   // ---- Cell 10: Built-CLI `cotal daemon setup --json` PATH-refresh (>30s start + recovery to previous), version-mismatch restart truthful report, and refreshServiceForApplication ----
-  {
+  if (!liveOwnerOnly) {
     const idpServer = createServer((_req, res) => {
       res.writeHead(404).end("{}");
     });
@@ -2137,6 +2177,13 @@ console.log(JSON.stringify({ result, lines }));
               }
             }
             writeFileSync(mf, `${JSON.stringify(m, null, 2)}\n`);
+            // The retained workflow worker names its package version in a checked header.
+            const worker = join(pkgRoot, "dist/engine/worker-entry.retained.js");
+            if (existsSync(worker)) {
+              const bytes = readFileSync(worker);
+              const code = bytes.subarray(bytes.indexOf(0x0a) + 1);
+              writeFileSync(worker, Buffer.concat([Buffer.from(`// retained worker ${JSON.stringify(ver)} ${createHash("sha256").update(code).digest("hex")}\n`), code]));
+            }
           }
           if (existsSync(join(pkgRoot, "node_modules"))) walkFirstParty(join(pkgRoot, "node_modules"));
         }
@@ -2151,7 +2198,7 @@ console.log(JSON.stringify({ result, lines }));
     const headTree = join(fixtureRoot, "hoisted-fix2-0.151.3");
     reversionTree(headTree, headVersion);
 
-    async function runInterruptedUpgradeCell(preparedRestart: boolean, resume?: "startup" | "update" | "stock"): Promise<void> {
+    async function runInterruptedUpgradeCell(preparedRestart: boolean, resume?: "startup" | "update" | "stock" | "live-owner"): Promise<void> {
       const label = resume ? `c11-killed-${resume}` : preparedRestart ? "c11a-prepared" : "c11b-deferred";
       const previousVersion = resume === "stock" ? "0.185.4" : baselineVersion;
       const previousTree = resume === "stock" ? process.env.DAEMON_RECOVERY_STOCK_FIXTURE! : baseTree;
@@ -2267,12 +2314,18 @@ writeUpdateRecovery({
   execution: journal,
   snapshot: snapshot.path,
 });
-publishExecutionTransaction(${JSON.stringify(installedRoot)}, journal);
-release();
+${resume === "live-owner" ? `const { existsSync, writeFileSync } = await import("node:fs");
+writeFileSync(${JSON.stringify(join(dir, "owner-ready"))}, "1");
+while (!existsSync(${JSON.stringify(join(dir, "owner-publish"))})) await new Promise(resolve => setTimeout(resolve, 20));
+` : ""}publishExecutionTransaction(${JSON.stringify(installedRoot)}, journal);
+${resume === "live-owner" ? `writeFileSync(${JSON.stringify(join(dir, "owner-published"))}, "1");
+setInterval(() => {}, 1000);
+` : `release();
 process.exit(0);
-`,
+`}`,
         { mode: 0o600 },
       );
+      if (resume === "live-owner") return liveOwnerRestore(label, dir, env, installedEntry, interruptStageScript, paths);
       const stageRun = spawnSync(process.execPath, [interruptStageScript], {
         cwd: dir,
         env,
@@ -2388,12 +2441,15 @@ process.exit(0);
       );
     }
 
+    await runInterruptedUpgradeCell(true, "live-owner");
+    if (!liveOwnerOnly) {
     await runInterruptedUpgradeCell(true);
     await runInterruptedUpgradeCell(false);
     await runInterruptedUpgradeCell(true, "startup");
     await runInterruptedUpgradeCell(true, "update");
     if (process.env.DAEMON_RECOVERY_STOCK_FIXTURE) await runInterruptedUpgradeCell(true, "stock");
     await proveNonStagedPreflightWait(join(root, "non-staged-preflight"));
+    }
   }
 } finally {
   rmSync(root, { recursive: true, force: true });
