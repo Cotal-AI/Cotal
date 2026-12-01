@@ -776,6 +776,7 @@ try {
   const dirs = [
     "bin",
     "packages/core",
+    "packages/owner-session",
     "packages/seat",
     "packages/workspace",
     "implementations/cli",
