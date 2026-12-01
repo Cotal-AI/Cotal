@@ -421,8 +421,10 @@ fingerprint before loading provider code. The launch hook receives the definitio
 names, never their values, and returns executable, argv and working directory separately. It must not launch children, mint credentials or start dependencies while
 planning. A changed adapter is not adopted by a retained instance. Native stop declarations add
 closed impact and terminal hooks; a missing hook refuses instead of using generic signals. The
-manager's adapter supplies its own native policy and receipts. A preset is not installed under an
-OS supervisor.
+manager's adapter supplies its own native policy and receipts. If a Manager stop was interrupted
+before its request was published and its process is gone, `start` reports the unconfirmed stop
+and names the instance to inspect. It does not launch a replacement on that boot. A preset is not
+installed under an OS supervisor.
 
 Readiness hooks receive the pinned process and a bounded cancellation signal. Ready observations
 must match that process and carry a current observation time. An endpoint-serving declaration
@@ -665,7 +667,7 @@ cotal daemon service-disconnect --space <s> [--daemon-home <dir>] [--json|--plai
 cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 ```
 
-`service-connect`, `service-disconnect` and `service-status` reject malformed space names with
+`connect-check`, `register`, `service-connect`, `service-disconnect` and `service-status` reject malformed space names with
 `USAGE_INVALID` before contacting the daemon. Use 1 to 64 ASCII letters, digits, underscores or hyphens.
 
 `cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
@@ -719,6 +721,12 @@ cannot contain whitespace or double quotes. If a wrapper supplies options the se
 need, run the original command and Cotal options using the installed `cotal` executable directly.
 
 On Linux, repeating `cotal daemon install` verifies an unchanged recorded service from this installation. It leaves the unit, receipt and running daemon unchanged. It reports `Already installed` when the unit is enabled and linger is on. Otherwise, it reports why autostart is unavailable or could not be verified. `cotal daemon status` reports confirmed autostart problems even when the daemon is running. A modified source or another installation still refuses installation.
+
+If the Linux service record is missing and the existing unit can be verified, `cotal daemon install`
+restores the record without starting or stopping the service or changing automatic start.
+On Linux and Windows, choose **Repair** in the app if the record is damaged. Repair restores the
+record when it can verify the existing unit or task. It leaves the running service and its agents alone.
+From a terminal, run `cotal daemon repair` to check a damaged record.
 
 When the running service's own cached report says an application is missing, and this shell can run that application, `cotal status` and `cotal setup` say the background service cannot see it and name `cotal daemon setup` as the step to run when no agent is running on this computer. They name that command only while one sign-in is unexpired, the recorded unit pins this installation, this shell's PATH holds only absolute entries, and no unfinished service repair is recorded. The report is the service's first status-watch frame, which does not probe. They stay quiet with no report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a unit another installation recorded, a relative PATH entry, an unfinished service repair, or a local setup destination. The report itself changes nothing. macOS and Windows take the same path and are untested.
 
@@ -789,8 +797,15 @@ needs consent `takeover` and lists the agents that stop. When the service's stat
 cannot be read, the plan says any agents it runs stop. A move never replaces a newer installation, or
 one whose version Repair cannot read or compare: the step is then `cannot` and names updating this
 app. The exception is a recorded program that can't run where it is: one that no longer exists (an
-ejected disk image, say) or one under `/Volumes`, App Translocation or `~/Downloads`. Repair moves that
-service to this installation whatever its version. A move stops the recorded service through the
+ejected disk image, say), one under App Translocation, or one on a volume mounted read-only, such as a
+disk image. Repair moves that service to this installation whatever its version. A copy in
+`~/Downloads` or on a writable external disk is an ordinary copy and keeps the version check. When
+this app itself runs from one of those two temporary places, the step is `cannot` with action `move`:
+Repair stops nothing and sets up nothing, and moving Cotal to Applications is the fix. A new
+registration from such an app copy (`daemon install`, setup) is refused with `TRANSIENT_LOCATION`
+before anything is written. A terminal install is never refused for where it is, and updating or
+repairing a service that is already registered completes wherever this copy is.
+A move stops the recorded service through the
 same verified path as `uninstall`, but keeps every
 record in the daemon home: sign-in, this computer's account identity and each space's service records.
 It then installs this installation's service and waits for it to answer. If that service does not

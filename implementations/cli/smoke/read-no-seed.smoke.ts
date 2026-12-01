@@ -51,6 +51,25 @@ function sandbox() {
   return { home, xdg, run };
 }
 
+{
+  const { home, run } = sandbox();
+  const receipt = join(home, ".cotal", "update-recovery.json");
+  const json = () => { const r = run(["version", "--json"]); return { ...r, doc: JSON.parse(r.stdout) }; };
+  check("version without a recovery receipt is complete", json().doc.completeness === "complete");
+  writeFileSync(receipt, "{}");
+  const partial = json();
+  check("unreadable update recovery makes the version envelope partial", partial.status === 4 && partial.stderr === "" && partial.doc.outcome === "partial"
+    && partial.doc.completeness === "partial" && partial.doc.error?.code === "OPERATION_PARTIAL" && partial.doc.warnings.some((w: { code: string }) => w.code === "RECONCILIATION_UNREADABLE"));
+  check("version retains the readable inventory and the recovery instruction", partial.doc.result.version === VERSION && Array.isArray(partial.doc.result.extensions)
+    && partial.doc.result.reconciliation.source === "receipt" && partial.doc.error?.remedy === partial.doc.result.reconciliation.instruction);
+  const probe = run(["--version"]);
+  check("a receipt read failure does not invalidate the updater's binary version probe", probe.status === 0 && probe.stdout.split("\n")[0] === `cotal-ai ${VERSION}`);
+  check("reporting leaves the damaged receipt untouched", readFileSync(receipt, "utf8") === "{}");
+  writeFileSync(receipt, "null");
+  const cleared = json();
+  check("a cleared recovery receipt is a complete read", cleared.status === 0 && cleared.doc.outcome === "ok" && cleared.doc.result.reconciliation.kind === "none");
+}
+
 if (process.platform === "win32") {
   const { home, xdg } = sandbox();
   const system = process.env.SystemRoot ?? "C:\\Windows";
@@ -200,6 +219,37 @@ channels:
   check("topology view reports corrupt inventory without rewriting it",
     corrupt.status === 1 && corrupt.stdout === "" && /corrupt extensions manifest/.test(corrupt.stderr) &&
     corrupt.stderr.includes("cotal ext seed --repair") && readFileSync(inventory, "utf8") === "invalid manifest\n", shown(corrupt));
+}
+
+if (process.platform !== "win32") {
+  const { home, xdg, run } = sandbox();
+  const dir = join(xdg, "cotal", "extensions"), stored = join(home, "retained-inventory");
+  const version = () => { const r = run(["version", "--json"]); return { status: r.status, doc: JSON.parse(r.stdout) }; };
+  mkdirSync(dirname(dir), { recursive: true });
+  symlinkSync(stored, dir);
+  const ino = lstatSync(dir).ino;
+  for (const kind of ["absent destination", "file destination", "link loop"]) {
+    if (kind === "file destination") writeFileSync(stored, "fixture");
+    if (kind === "link loop") { rmSync(stored); symlinkSync(dir, stored); }
+    const v = version(), list = run(["ext", "list", "--json"]), refusal = JSON.parse(list.stdout);
+    check(`version is partial for a linked inventory with ${kind}`, v.status === 4 && v.doc.completeness === "partial" &&
+      v.doc.result.version === VERSION && v.doc.warnings.some((w: { code: string }) => w.code === "EXTENSIONS_UNREADABLE") &&
+      v.doc.error.remedy.includes(dir) && !v.doc.error.remedy.includes("ext seed --repair"));
+    check(`ext list names the blocked link with ${kind}`, list.status === 2 && refusal.error?.code === "CONFLICT" &&
+      refusal.error.remedy.includes(dir) && lstatSync(dir).ino === ino);
+  }
+  rmSync(stored);
+  mkdirSync(stored);
+  const empty = version();
+  check("a linked directory without a manifest still has an empty readable inventory", empty.status === 0 && empty.doc.result.extensions.length === 0);
+  const manifest = join(stored, "extensions.json");
+  symlinkSync(manifest, manifest);
+  const manifestLoop = version();
+  check("a loop in the manifest alone keeps the manifest repair remedy", manifestLoop.status === 4 && manifestLoop.doc.error.remedy.includes("ext seed --repair") && lstatSync(manifest).isSymbolicLink());
+  rmSync(manifest);
+  writeFileSync(manifest, JSON.stringify({ extensions: [{ pkg: "fixture-version", version: "1.0.0", commands: [] }] }));
+  const restored = version();
+  check("restoring the linked directory restores its extension rows", restored.status === 0 && restored.doc.result.extensions[0]?.package === "fixture-version" && lstatSync(dir).ino === ino);
 }
 
 {

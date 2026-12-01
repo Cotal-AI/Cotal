@@ -10,6 +10,8 @@ import { daemonStartedByOwnedService } from "./install.js";
 import { daemonPaths } from "./endpoint.js";
 import { xmlText } from "./install-xml.js";
 import { windowsArgument } from "./install-win32.js";
+import { readWindowsActivation, saveWindowsActivation } from "./update-windows-result.js";
+import { installedGenerationVersion } from "./generation.js";
 
 interface WindowsUpdateReceipt {
   v: 1; nonce: string; name: string; source: string; sha256: string; argv: string[]; bootId: number; failures: number;
@@ -108,6 +110,11 @@ export function cleanWindowsUpdate(): "absent" | "pending" | "paused" | "failed"
     if (observed.present && (observed.instances !== 0 || ![1, 3].includes(observed.state!))) return "pending";
     if (observed.present) task(r, "delete");
     if (task(r).present) throw new Error("Windows update task removal not confirmed");
+    const activation = readWindowsActivation();
+    if (activation?.nonce === r.nonce && activation.activation === "pending") {
+      const target = cleared ? activation.source : installedGenerationVersion();
+      saveWindowsActivation({ ...activation, target, activation: cleared ? "not-needed" : "interrupted", observedAt: Date.now() });
+    }
     if (!r.done && !cleared) {
       const path = join(homeCotalDir(), "update-attempt.json");
       const raw = readLocalRecordSource(path, 64 * 1024, true);

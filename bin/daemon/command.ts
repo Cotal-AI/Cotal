@@ -352,12 +352,18 @@ async function login(args: ParsedArgs): Promise<void> {
   ] }));
 }
 
+function requiredSpace(args: ParsedArgs, op: string): string {
+  const space = args.values.space;
+  if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", `cotal daemon ${op} needs --space <s>`);
+  if (!isDaemonSpaceName(space)) throw new CommandFailure("refused", "USAGE_INVALID", "space must be 1-64 characters of [A-Za-z0-9_-]", { native: { code: "BAD_FIELD" } });
+  return space;
+}
+
 /** Ask the running daemon whether it could register with a space. The daemon reads the space's
  *  public account identity and nothing else; no registration, credential or authority results. */
 async function connectCheckCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
-  const space = (args.values as { space?: string }).space;
-  if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon connect-check needs --space <s>");
+  const space = requiredSpace(args, "connect-check");
   const { paths, home } = resolveTarget(args);
   let reply;
   try {
@@ -387,8 +393,7 @@ async function connectCheckCommand(args: ParsedArgs): Promise<void> {
  *  approval and the operator's name binding happen elsewhere; this never activates or serves. */
 async function registerCommand(args: ParsedArgs): Promise<void> {
   const presentation = presentationOf(args.values);
-  const space = (args.values as { space?: string }).space;
-  if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon register needs --space <s>");
+  const space = requiredSpace(args, "register");
   const { paths, home } = resolveTarget(args);
   let reply;
   try {
@@ -421,9 +426,7 @@ async function registerCommand(args: ParsedArgs): Promise<void> {
  *  `disconnected` for a disconnect) exits 0; every other state is a refusal naming why. */
 async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service-disconnect" | "service-status"): Promise<void> {
   const presentation = presentationOf(args.values);
-  const space = (args.values as { space?: string }).space;
-  if (typeof space !== "string" || !space) throw new CommandFailure("refused", "USAGE_INVALID", `cotal daemon ${op} needs --space <s>`);
-  if (!isDaemonSpaceName(space)) throw new CommandFailure("refused", "USAGE_INVALID", "space must be 1-64 characters of [A-Za-z0-9_-]", { native: { code: "BAD_FIELD" } });
+  const space = requiredSpace(args, op);
   const { paths, home } = resolveTarget(args);
   let reply;
   try {
@@ -492,10 +495,11 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
     const linger = warning === null ? "could not be verified" : r.lingerAlready ? "already enabled" : dry ? "would be enabled" : ("lingerEnabled" in r && r.lingerEnabled) ? "enabled by this install" : "not enabled";
     const target = { unit: r.unit };
     writeResult(presentation, { command: "daemon install", target, result: r, ...(autostart && presentation === "json" ? { warnings: [{ code: "TARGET_UNAVAILABLE", target, message: autostart }] } : {}) }, () => ({ sections: [
-      { title: autostart ? "Service recorded" : r.alreadyInstalled ? "Already installed" : dry ? "Would install" : "Installed", blocks: [
+      { title: !dry && r.recovered ? "Service record restored" : autostart ? "Service recorded" : r.alreadyInstalled ? "Already installed" : dry ? "Would install" : "Installed", blocks: [
         { kind: "fields", rows: [["Unit", r.unit], ["Path", r.unitPath], ["Digest", r.sha256], ["User", r.user], ...(r.mechanism === "systemd-user" ? [["Linger", linger] as [string, string]] : []), ["Restart", r.restart], [autostart ? "Configured target" : "Started by", r.wantedBy], ...(r.daemonHome ? [["Daemon home", r.daemonHome] as [string, string]] : [])] },
         { kind: "lines", lines: [{ text: dry
           ? "Nothing was written, enabled or started."
+          : r.recovered ? `No service was started or stopped.${autostart ? ` ${autostart}` : ""}`
           : autostart ?? `${r.mechanism === "systemd-user" ? "It starts at login, restarts on its own, and keeps running after you log out." : "It starts at login and recovers after an exit while you are signed in."} Read it with ${codeSpan(daemonCommandCopy("status", home))}, and remove it with ${codeSpan(daemonCommandCopy("uninstall", home))}.`, tone: "hint" }] },
       ] },
     ] }));

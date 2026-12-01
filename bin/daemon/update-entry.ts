@@ -30,6 +30,7 @@ import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartu
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
 import { prepareRestoreFence } from "./update-restore-fence.js";
+import { windowsActivationDeferred } from "./update-windows-result.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
  *  from before that marker never waits there, so its child keeps the line. */
@@ -117,15 +118,17 @@ async function reconcileDaemonStatus(paths: DaemonPaths, expected = false): Retu
 }
 
 async function collectConnectorSets(): Promise<void> {
+  let collected = false;
   try {
     const entry = logicalExecutionEntry();
     if (!entry || updateRuntime.checkout()) return;
     const release = claimUpdateClosureAccess();
     try {
       const holders: (string | undefined)[] = [];
-      const managers = localUpdateManagers({}, entry);
+      const managers = localUpdateManagers({}, entry, () => holders.push(undefined));
       for (const manager of managers) {
-        if (manager.ownership === "foreign" || !manager.instanceId) return;
+        if (manager.ownership === "foreign") { holders.push(undefined); continue; }
+        if (!manager.instanceId) return;
         if (!manager.process || assertRecordIdentity(manager.process).kind !== "match") return;
         const target = await resolveControlTarget({ space: manager.space, server: manager.server }, "control-caller-admin", manager.instanceId, { onRefusal: "throw", readOnly: true });
         const reply = await askManager({ versionSkew: text => text, roster: async () => [] }, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
@@ -145,9 +148,11 @@ async function collectConnectorSets(): Promise<void> {
         holders.push(reply.result.version);
       }
       if (managers.some(manager => !manager.process || assertRecordIdentity(manager.process).kind !== "match")) return;
-      pruneRetainedConnectorConfig(holders);
+      pruneRetainedConnectorConfig(holders, true);
+      collected = true;
     } finally { release(); }
-  } catch { /* An incomplete inventory or failed collection never fails the update. */ }
+  } catch { /* An incomplete inventory never fails the update. */ }
+  finally { if (!collected) pruneRetainedConnectorConfig(undefined, true); }
 }
 
 /** Keep the same-generation package proof stable through the integration refresh. */
@@ -234,6 +239,18 @@ async function preflightUpdateReplacement(): Promise<void> {
   const paths = { state: join(homeCotalDir(), "daemon") };
   await withStartupReceiptForUpdate(paths, () => preflightInstalledDaemon(paths));
 }
+
+const spawnWithWindowsDeferral: typeof updateRuntime.spawnGlobal = (...args) => {
+  if (process.platform === "win32" && process.env.COTAL_AUTO_UPDATE === "1" && args[1] === "reconcile" && readUpdateRecovery()) {
+    const entry = logicalExecutionEntry();
+    const target = args[4].COTAL_UPDATE_TARGET_VERSION;
+    if (!entry || !target) throw new Error("the Windows automatic update has no verified CLI entry and version");
+    // The recovery journal blocks old watchers during replacement. Publish their durable
+    // deferral before that journal can clear, including after rollback or reconcile retry.
+    recordUpdateActivation(entry, target, windowsActivationDeferred);
+  }
+  return updateRuntime.spawnGlobal(...args);
+};
 
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
@@ -347,7 +364,7 @@ const composed: Command = { ...command, async run(args) {
       }
     }
   }
-  const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux",
+  const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
       const ancestors = new Set<number>();
       const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
@@ -718,7 +735,10 @@ const composed: Command = { ...command, async run(args) {
   if (finishRollback && finishNativeStartupRollback()) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
   reconcileInstalledLinuxPolicy();
-  if (packageCheck !== "current" && !hasUnreadMappedUpdateManager(args.values)) await collectConnectorSets();
+  if (packageCheck !== "current") {
+    if (hasUnreadMappedUpdateManager(args.values)) pruneRetainedConnectorConfig(undefined, true);
+    else await collectConnectorSets();
+  }
   if (admission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)) refreshPinnedLauncher();
   // The daemon started this update and restarts itself once this process has exited. A restart
   // asked for from here would stop this process with the rest of the service.

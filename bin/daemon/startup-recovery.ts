@@ -260,7 +260,7 @@ function announceServiceLockWait(): void { console.error(SERVICE_LOCK_WAIT_LINE)
  */
 export async function claimSuspendableServiceRepairLock(
   lockPath: string,
-  enabled = process.platform === "darwin" || process.platform === "linux",
+  enabled = ["darwin", "linux", "win32"].includes(process.platform),
   deps: SuspendServiceLockDeps = {},
 ): Promise<{ suspend<T>(fn: () => Promise<T>, remainingBudgetMs?: () => number): Promise<T>; release(): void }> {
   const acquire = deps.acquire ?? acquireLockAsync;

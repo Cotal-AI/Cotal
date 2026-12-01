@@ -222,6 +222,19 @@ check("empty inventory outside a project names the required root and which folde
 recordMesh({ space: "keep", server: DEAD, root, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
 setCurrent("keep");
 
+// An option-shaped legacy name goes after the separator even when the option would exit successfully.
+for (const origin of ["manual", "up"] as const) {
+  const space = "--help", folder = origin === "up" ? join(home, "no-longer-here") : root;
+  recordMesh({ space, server: DEAD, root: folder, mode: "open", origin, ts: new Date(0).toISOString() });
+  const offline = await json(["ps", `--space=${space}`]);
+  const command = /`(?:pnpm )?cotal (space forget [^`]+)`/.exec(offline.env?.error?.remedy ?? "")?.[1];
+  const kept = findMesh(space)?.root === folder;
+  const followed = command && kept && await run(command.split(" "));
+  check(`${origin} broker refusal keeps the registration until its forget command removes only that space`,
+    refused(offline, 2, "TARGET_UNAVAILABLE") && !!followed && followed.status === 0 && !findMesh(space) &&
+    findMesh("keep")?.server === DEAD && getCurrent() === "keep", shown(offline));
+}
+
 // ── Usage refusals, before anything is read or dialed ─────────────────────────────────────────────────
 {
   const before = registryFiles();
