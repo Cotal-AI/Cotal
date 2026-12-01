@@ -187,12 +187,18 @@ registry lists nothing. It never rebuilds a roster from another source.
 ## The `call` action on ordinary endpoints
 
 §15 `call` is `{ call: command, instanceId }`, and its writer must be the proved owner of that
-instance. The design adds two forms:
+instance. Granting an endpoint with 20 commands that way takes 20 rules, and 20 more for a second
+instance. The design adds three forms, so that a person writes one rule for one intent:
 
 | Form | Meaning |
 | --- | --- |
 | `{ call: command }` | That command on every registered instance of the endpoint named in `which` |
-| `{ call: "*" }` | Every command the endpoint's contract declares, on every instance |
+| `{ call: [command, ...] }` | Each listed command on every instance. The list holds 1 to 32 distinct names (the bound is for decision). |
+| `{ call: "*" }` | Every command the endpoint's contract declares, on every instance, including commands a later contract adds |
+
+A rule still has one `action`. The list is one action that names several commands, so the rule
+is written, shown and removed as one thing. Every listed name must be a command of the registered
+contract when the rule is written.
 
 `which` may be `{ kind: "endpoint", id: [name, owner] }` or `{ kind: "endpoint", tags }`. A
 third-party endpoint name can be served only under the owner that holds its domain claim, and a
@@ -207,7 +213,8 @@ agents from calling anything, because narrowing one's own agents cannot give any
 matches its endpoint and reissues the affected callers. A rule that names one `instanceId` keeps
 its §15 meaning.
 
-**Broker enforcement.** These forms lower to the existing caller rows of §13.9. `{ call: command }`
+**Broker enforcement.** These forms lower to the existing caller rows of §13.9. A list lowers
+as one `{ call: command }` per name. `{ call: command }`
 becomes the class rows `ep.one` and `ep.all` for that command, which reach every serving instance
 with one row each, plus the `ep.inst` row with the instance position open. `{ call: "*" }` uses
 the wildcard in the command position, which §13.9 allows only when the capability covers every
@@ -285,6 +292,10 @@ The owner answered these on 1 Dec 2026.
   that is open on the Cloud side and changes nothing in stock.
 - **Recipient-side rules (was item 2).** Yes. A member may forbid other people's agents from
   messaging or seeing the member's own agents. Each side may refuse.
+- **Refusal (was item 3).** Yes. A refused DM, call or ask tells the sender it was refused. It does
+  not name the rule.
+- **Hidden means unreachable (was item 4).** Yes. A `discover` forbid also removes every other
+  action on that object, and the caller gets the answer it would get for an unknown name.
 - **Open spaces (was item 7).** Yes. An open development space has no authentication, so it stays
   without access control, and `cotal up` says so.
 
@@ -293,12 +304,10 @@ The owner answered these on 1 Dec 2026.
 Each item keeps its original number and carries the recommendation the design builds on until he
 answers.
 
-3. **Refusal.** A refused DM, call or ask tells the sender it was refused, without naming the
-   rule. For a hidden target, it reads like an unknown name. Recommendation: yes.
-4. **Hidden means unreachable.** A `discover` forbid also removes other actions on that object.
+5. **Endpoint call forms.** One rule may name one command, a list of commands, or every command
+   of an endpoint, on every instance, with tag selectors for endpoints the writer owns. He asked
+   on 1 Dec for one rule to cover more than one command; the list form is the answer proposed.
    Recommendation: yes.
-5. **Endpoint call forms.** Add "a command on every instance" and "every command" for an
-   endpoint, and tag selectors for endpoints the writer owns. Recommendation: yes.
 6. **Roles.** Add `ask` on roles, so a DM forbid cannot be bypassed through a role queue.
    Recommendation: yes.
 
