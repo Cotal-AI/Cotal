@@ -184,7 +184,7 @@ interface FileRefusal { target(file: string): { space?: string; file: string }; 
 function fileRefusal(input: SendInput, values: Values): FileRefusal {
   const output = values.json ? "--json " : values.plain ? "--plain " : "";
   return {
-    target: (file) => { const space = connectSpace(values); return { ...(space === undefined ? {} : { space }), file }; },
+    target: (file) => { const space = values.space || connectSpace(values); return { ...(space === undefined ? {} : { space }), file }; },
     instead: `or ${sendAgain(input, values, `${output}"<message>"`)}`,
   };
 }
