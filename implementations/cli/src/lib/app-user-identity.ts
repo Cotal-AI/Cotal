@@ -8,7 +8,7 @@ import {
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection,
 } from "@cotal-ai/core";
-import { checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { authDir, checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, spaceSegment, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
 import {
   agentCapRefusal, checkConversationMaterial, conversationRetirementPhase, discoverConversationAuthority, legacyAgentCapRefusal, legacyNameTakenRefusal, nameTakenRefusal, selectionRefusal, signedInSpace,
@@ -802,32 +802,37 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
           const checked = await checkDiscoveryDocument(response);
           if (checked.ok) {
             const { space, server, tlsRequired, userAuth } = checked.value;
-            const sentinelCandidates: (string | undefined)[] = [];
-            if (target.userAuth?.sentinelCredsPath) {
-              const leaf = basename(target.userAuth.sentinelCredsPath);
-              try { sentinelCandidates.push(join(userAuthStateDir(record.root, space, { readOnly: true }), leaf)); } catch {}
-              try { sentinelCandidates.push(join(userAuthStateDir(record.root, space, { readOnly: true }), "sentinel.creds")); } catch {}
-              if (target.root) {
-                try { sentinelCandidates.push(resolve(record.root, relative(target.root, target.userAuth.sentinelCredsPath))); } catch {}
-              }
-              const custody = (target as { catalogRoot?: string }).catalogRoot;
-              if (custody) {
-                try { sentinelCandidates.push(resolve(record.root, relative(custody, target.userAuth.sentinelCredsPath))); } catch {}
-              }
-              sentinelCandidates.push(target.userAuth.sentinelCredsPath);
+            const mergedUserAuth = { ...target.userAuth, ...userAuth };
+            const mergedOriginal = { ...target, root: record.root, space, server, tlsRequired, userAuth: mergedUserAuth };
+            if (trust(mergedOriginal) === record.trust) {
+              target = mergedOriginal;
             } else {
-              try { sentinelCandidates.push(join(userAuthStateDir(record.root, space, { readOnly: true }), "sentinel.creds")); } catch {}
-            }
-            sentinelCandidates.push(undefined);
+              let canonicalStateDir: string | undefined;
+              try { canonicalStateDir = join(authDir(record.root), spaceSegment(space)); } catch {}
+              const sentinelCandidates: (string | undefined)[] = [];
+              if (target.userAuth?.sentinelCredsPath) {
+                const leaf = basename(target.userAuth.sentinelCredsPath);
+                if (canonicalStateDir) {
+                  sentinelCandidates.push(join(canonicalStateDir, leaf), join(canonicalStateDir, "sentinel.creds"));
+                }
+                if (target.root) {
+                  try { sentinelCandidates.push(resolve(record.root, relative(target.root, target.userAuth.sentinelCredsPath))); } catch {}
+                }
+                sentinelCandidates.push(target.userAuth.sentinelCredsPath);
+              } else if (canonicalStateDir) {
+                sentinelCandidates.push(join(canonicalStateDir, "sentinel.creds"));
+              }
+              sentinelCandidates.push(undefined);
 
-            for (const sentinelPath of new Set(sentinelCandidates)) {
-              const candidateUserAuth = { ...target.userAuth, ...userAuth };
-              if (sentinelPath !== undefined) candidateUserAuth.sentinelCredsPath = sentinelPath;
-              else delete candidateUserAuth.sentinelCredsPath;
-              const original = { ...target, root: record.root, space, server, tlsRequired, userAuth: candidateUserAuth };
-              if (trust(original) === record.trust) {
-                target = original;
-                break;
+              for (const sentinelPath of new Set(sentinelCandidates)) {
+                const candidateUserAuth = { ...mergedUserAuth };
+                if (sentinelPath !== undefined) candidateUserAuth.sentinelCredsPath = sentinelPath;
+                else delete candidateUserAuth.sentinelCredsPath;
+                const original = { ...target, root: record.root, space, server, tlsRequired, userAuth: candidateUserAuth };
+                if (trust(original) === record.trust) {
+                  target = original;
+                  break;
+                }
               }
             }
           }

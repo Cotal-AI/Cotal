@@ -743,6 +743,38 @@ try {
     recordMesh({ space: SPACE, server: target.server, root: target.root, mode: "user", origin: "manual", ts: new Date().toISOString(),
       userAuth: target.userAuth, policy: target.policy });
   });
+  await check("a legacy retiring identity retires on sign-out when the old root has a legacy marker and custody moved to catalog", async () => {
+    recordMesh(remoteUserEntry(SPACE, target.server, target.root, bundle(), false, false));
+    const registeredTarget = await resolveTargetOrThrow({ space: SPACE });
+    assert.equal(registeredTarget.userAuth?.remote, true);
+    assert(registeredTarget.userAuth?.sentinelCredsPath);
+    const session = "session-moved-catalog-signout";
+    const p = await pendingOf(provisionUserApp(registeredTarget, "moved-catalog", session, true));
+    decide(p.requestId, { approve: EMPTY });
+    const c = await connected(provisionUserApp(registeredTarget, "moved-catalog", session, true));
+    const file = join(c.retire.dir, "identity.json");
+    const record = JSON.parse(readFileSync(file, "utf8"));
+    delete record.retirementTarget;
+    record.state = "retiring";
+    writeFileSync(file, JSON.stringify(record), { mode: 0o600 });
+    const oldLegacyDir = join(target.root, ".cotal", "auth", encodeURIComponent(SPACE));
+    mkdirSync(oldLegacyDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(oldLegacyDir, "idp.json"), "{}", { mode: 0o600 });
+    try {
+      const catalogRoot = mkdtempSync(join(home, "catalog-custody-"));
+      const projectRoot = mkdtempSync(join(home, "catalog-project-"));
+      const catalogEntry = remoteUserEntry(SPACE, target.server, catalogRoot, bundle(), false, false);
+      recordMesh({ ...catalogEntry, root: projectRoot, catalogRoot, origin: "catalog" });
+      const before = deletes;
+      await retireUserApp(c.retire.dir);
+      assert.equal(deletes, before + 1);
+      assert(!existsSync(c.retire.dir));
+    } finally {
+      rmSync(oldLegacyDir, { recursive: true, force: true });
+      recordMesh({ space: SPACE, server: target.server, root: target.root, mode: "user", origin: "manual", ts: new Date().toISOString(),
+        userAuth: target.userAuth, policy: target.policy });
+    }
+  });
   for (const changedPin of ["addresses", "issuer", "audience", "no-material"] as const) {
     await check(`a legacy retiring record with changed ${changedPin} is preserved without authenticated retirement`, async () => {
       const session = `session-legacy-${changedPin}`;
@@ -819,7 +851,7 @@ try {
     assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), record);
     enforceNames = false;
   });
-  assert.equal(assertions, 51);
+  assert.equal(assertions, 53);
   console.log(`conversation-approval-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

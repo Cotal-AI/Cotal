@@ -2,4 +2,4 @@
 "@cotal-ai/cli": patch
 ---
 
-Retire older conversation identities at their original trust-checked registration when the space's local folder moved, deriving local sentinel credential paths under the recorded root.
+Older conversation identities are now retired after their space's local registration moves, so the same name can be used again.
