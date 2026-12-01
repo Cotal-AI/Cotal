@@ -162,6 +162,50 @@ async function startBroker(tag: string, conf: string): Promise<{ log: string; ki
 }
 
 requireOpenssl();
+// Test dial options without opening a socket. A successful preflight alone does not
+// establish the options used for the operation that follows it.
+{
+  const optionCheck = `
+    import assert from "node:assert/strict";
+    import { mock } from "node:test";
+    const url = ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
+    const transport = await import(url);
+    const stopped = new Error("fixture stops before opening a socket");
+    let options;
+    mock.module(url, { namedExports: { ...transport,
+      connect: async (opts) => { options = opts; throw stopped; },
+    } });
+    const core = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
+    const calls = [
+      ["space history", core.clearSpaceHistory, {}],
+      ["channel history", core.clearChannel, { channel: "general" }],
+      ["registry seed", core.seedChannelRegistry, { file: { channels: { general: {} } } }],
+      ["registry read", core.readChannelRegistry, {}],
+      ["registry delete", core.deleteChannels, { channels: ["general"] }],
+      ["space picker list", core.listSpaces, {}],
+      ["space picker delete", core.deleteSpace, {}],
+    ];
+    const failures = [];
+    for (const [label, operation, extra] of calls) {
+      for (const tls of [true, false]) {
+        options = undefined;
+        try {
+          await assert.rejects(() => operation({ servers: "nats://127.0.0.1:4222", space: "scope", tls, ...extra }), (error) => error === stopped);
+          assert.equal(options?.tls !== undefined, tls);
+        } catch (error) { failures.push(label + " tls=" + tls + ": " + error.message); }
+      }
+    }
+    assert.deepEqual(failures, []);
+    const addresses = ["nats://127.0.0.1:4222", "nats://127.0.0.1:4223"];
+    await assert.rejects(() => core.clearSpaceHistory({ servers: addresses.join(", "), space: "scope", tls: true }), (error) => error === stopped);
+    assert.deepEqual(options.servers, addresses);
+    assert.deepEqual(options.tls, {});
+  `;
+  const r = spawnSync(process.execPath, ["--experimental-test-module-mocks", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", optionCheck], {
+    encoding: "utf8", timeout: 15_000,
+  });
+  assert.equal(r.status, 0, `the operation's final dial carries TLS intent:\n${r.stdout}${r.stderr}`);
+}
 const auth = await createSpaceAuth(space);
 const creds = await mintCreds(auth, newIdentity(), "provisioner");
 const valid = mintCert("valid", "127.0.0.1", "IP:127.0.0.1,DNS:localhost");

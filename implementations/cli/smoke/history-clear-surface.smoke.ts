@@ -15,12 +15,12 @@
  *
  * Run: pnpm smoke:history-clear-surface
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chatStream, dmStream } from "@cotal-ai/core";
-import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { chatStream, dmStream, isReachable, openServerConfig, probeServedCert } from "@cotal-ai/core";
+import { assertSmokeSandboxDown, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { recordMesh, spaceKey } from "@cotal-ai/workspace";
 import { readDocument } from "@cotal-ai/docs-content";
 import { execWords } from "../src/lib/exec-words.js";
@@ -52,13 +52,59 @@ process.env.COTAL_HOME = join(home, ".cotal");
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_RUNTIME_DIR: join(home, "runtime"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
-const run = (args: string[], cwd = root) => {
-  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
+const run = (args: string[], cwd = root, extraEnv: NodeJS.ProcessEnv = {}) => {
+  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 120_000 });
   let envelope: Envelope | undefined;
   try { envelope = JSON.parse(r.stdout ?? "") as Envelope; } catch { envelope = undefined; }
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", envelope };
 };
 const shown = (r: ReturnType<typeof run>) => ({ status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 600) });
+
+const tlsOperations = [
+  ["history", "clear", "--yes"],
+  ["clean", "history", "--force"],
+  ["channel", "set", "tls-policy", "--desc", "Compatibility fixture"],
+  ["channel", "defaults", "--no-replay"],
+  ["channel", "remove", "tls-policy", "--purge", "--yes"],
+];
+
+async function checkRecordedTls(): Promise<void> {
+  for (const transport of ["plaintext", "tls-required"] as const) {
+    const dir = mkdtempSync(join(home, SMOKE_BROKER_TOKEN));
+    const port = await freePort();
+    const space = transport === "plaintext" ? "hcplain" : "hctls";
+    const server = `${transport === "plaintext" ? "nats" : "tls"}://127.0.0.1:${port}`;
+    const certFile = join(dir, "cert.pem"), keyFile = join(dir, "key.pem");
+    if (transport === "tls-required") {
+      const cert = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyFile, "-out", certFile], { encoding: "utf8" });
+      if (cert.status !== 0) throw new Error(`openssl could not mint a temporary certificate: ${cert.stderr}`);
+    }
+    const config = join(dir, "nats.conf");
+    writeFileSync(config, openServerConfig({ port, storeDir: join(dir, "store"), transport: transport === "plaintext" ? { kind: transport } : { kind: transport, certFile, keyFile } }));
+    const broker = spawn("nats-server", ["-c", config], { stdio: "ignore" });
+    const releaseBroker = teardownOnSignal(broker, dir);
+    const ca = transport === "tls-required" ? { NODE_EXTRA_CA_CERTS: certFile } : {};
+    try {
+      await awaitBrokerReady(() => transport === "plaintext" ? isReachable(server, { timeoutMs: 100 })
+        : probeServedCert({ host: "127.0.0.1", port, timeoutMs: 100 }).then(() => true, () => false),
+      { servers: server, attempts: 50, delayMs: 100 });
+      recordMesh({ space, server, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), ...(transport === "tls-required" ? { tlsRequired: true } : {}) });
+      for (const args of tlsOperations) {
+        const reply = run([...args, "--space", space], dir, ca);
+        check(`${args.slice(0, 2).join(" ")} works with the ${transport} record`, reply.status === 0, shown(reply));
+      }
+      if (transport !== "plaintext") continue;
+      recordMesh({ space, server, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), tlsRequired: true });
+      for (const args of tlsOperations) {
+        const reply = run([...args, "--space", space], dir);
+        check(`${args.slice(0, 2).join(" ")} refuses a listener without required TLS`, reply.status !== null && reply.status !== 0 && /does not offer the required TLS/i.test(reply.stderr), shown(reply));
+      }
+    } finally {
+      await killAndAwaitExit(broker);
+      releaseBroker();
+    }
+  }
+}
 
 function checkJsonClearRemedy(server: string): void {
   const target = ["--space", "hcdry", "--server", server];
@@ -308,5 +354,6 @@ for (const dir of ["examples", "scripts", "bin/smoke", ...readdirSync(join(REPO,
 const stale = scanned.filter((path) => REMOVED.some((pattern) => pattern.test(readFileSync(path, "utf8")))).map((path) => path.slice(REPO.length + 1));
 check("no script, example or smoke passes the removed history clear --force", scanned.length > 0 && stale.length === 0, stale);
 
+await checkRecordedTls();
 finish();
 process.exit(process.exitCode ?? 0);
