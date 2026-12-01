@@ -65,7 +65,8 @@ export function durableCovers(durable: readonly string[], channel: string, famil
 
 export interface MembershipFeedOpts {
   servers: string;
-  tls?: boolean;
+  /** Whether the feed and its credential renewal probes must require TLS. */
+  tls: boolean;
   space: string;
   /** DATA account public key — the CONNZ request + CONNECT/DISCONNECT event subjects pin this account. */
   accountId: string;
@@ -208,7 +209,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
   const maxWaitMs = opts.maxWaitMs ?? 1_500;
   const pageLimit = opts.pageLimit ?? 1024;
   const { space, accountId } = opts;
-  const transport = standaloneConnectOpts({ tls: opts.tls ?? false });
+  const transport = standaloneConnectOpts({ tls: opts.tls });
 
   // ---- conn A (observer) credential: the last BROKER-PROVEN cache, renewed like conn B's ----
   const obsIsSource = typeof opts.observerCreds === "function";

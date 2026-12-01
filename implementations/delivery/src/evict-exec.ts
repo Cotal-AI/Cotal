@@ -50,7 +50,8 @@ import { loadSysPair, observerTenancyProblem, repairAdvice, tornRotationProblem,
 export interface ScanTarget {
   /** The mesh root resolved ONCE at daemon start — never re-resolved per request. */
   root: string;
-  tls?: boolean;
+  /** Whether each connection opened for the scan or kick must require TLS. */
+  tls: boolean;
   /** The operator named {@link root} with `--root`, so no cwd walk chose it and there is no walk to
    *  re-check it against per request. */
   named?: boolean;

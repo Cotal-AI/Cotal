@@ -125,20 +125,20 @@ const startDaemon = async (): Promise<CotalEndpoint> => {
     const principal = String((req.args as { principal?: unknown })?.principal ?? "");
     if (req.op === "evictPrincipal") {
       const result = await evictDeniedPrincipalWithCreds({
-        servers: SERVERS, observerCreds, evictorCreds, accountId: auth.account.pub, principal,
+        servers: SERVERS, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principal,
       });
       return { ok: true, data: result };
     }
     if (req.op === "evictPrincipals") {
       const principals = (req.args as { principals?: string[] })?.principals ?? [];
       const result = await evictDeniedPrincipalsWithCreds({
-        servers: SERVERS, observerCreds, evictorCreds, accountId: auth.account.pub, principals,
+        servers: SERVERS, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principals,
       });
       return { ok: true, data: result };
     }
     if (req.op === "principalLiveness") {
       const result = await observePrincipalLivenessWithCreds({
-        servers: SERVERS, observerCreds, accountId: auth.account.pub, principal,
+        servers: SERVERS, tls: false, observerCreds, accountId: auth.account.pub, principal,
       });
       return { ok: true, data: result };
     }

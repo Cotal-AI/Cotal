@@ -29,7 +29,7 @@ export interface KickRequest {
   /** The lane's own `$SYS` observer. The authority checks its scope and issuer, then scans with it. */
   observerCreds: string;
   /** Whether the requesting lane requires TLS for this broker. */
-  tls?: boolean;
+  tls: boolean;
   target: KickTarget;
 }
 
@@ -60,7 +60,7 @@ export function hostKickAuthority(opts: { root: string; server: string }): KickA
       if (issuer !== seed.sysPub)
         throw new Error(`kick authority: the lane's observer was signed by system account ${issuer?.slice(0, 12) ?? "(none)"}…, not the retained ${seed.sysPub.slice(0, 12)}…; a system-account rotation did not finish, and a census of the retired account proves nothing; refusing`);
       const evictorCreds = await mintConnectionEvictorCreds(seed.auth, newIdentity(), { expiresInSeconds: KICK_USER_TTL_SEC });
-      const transport = standaloneConnectOpts({ tls: tls ?? false });
+      const transport = standaloneConnectOpts({ tls });
       const observer = await dial({ servers: opts.server, ...transport, authenticator: credsAuthenticator(enc(observerCreds)), inboxPrefix: MEMBERSHIP_INBOX_PREFIX, maxReconnectAttempts: 0 });
       try {
         const sight = await accountHoldsConnection(observer, accountId, target);

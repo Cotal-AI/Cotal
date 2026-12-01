@@ -778,7 +778,7 @@ export async function observeAccountCensusWithCreds(opts: {
  *  {@link observePlaneLiveness}, drain. Read-only: no evictor cred enters this path. */
 export async function observePlaneLivenessWithCreds(opts: {
   servers: string;
-  tls?: boolean;
+  tls: boolean;
   observerCreds: string;
   accountId: string;
   query: PlaneLivenessQuery;
@@ -786,7 +786,7 @@ export async function observePlaneLivenessWithCreds(opts: {
 }): Promise<PlaneLivenessResult> {
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
-    ...standaloneConnectOpts({ tls: opts.tls ?? false }),
+    ...standaloneConnectOpts({ tls: opts.tls }),
     authenticator: credsAuthenticator(enc(opts.observerCreds)),
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX,
     maxReconnectAttempts: 0,
@@ -883,7 +883,7 @@ export async function observePrincipalLiveness(
  *  {@link observePrincipalLiveness}, drain. Read-only: no evictor cred enters this path. */
 export async function observePrincipalLivenessWithCreds(opts: {
   servers: string;
-  tls?: boolean;
+  tls: boolean;
   observerCreds: string;
   accountId: string;
   principal: string;
@@ -891,7 +891,7 @@ export async function observePrincipalLivenessWithCreds(opts: {
 }): Promise<PrincipalLivenessResult> {
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
-    ...standaloneConnectOpts({ tls: opts.tls ?? false }),
+    ...standaloneConnectOpts({ tls: opts.tls }),
     authenticator: credsAuthenticator(enc(opts.observerCreds)),
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX,
     maxReconnectAttempts: 0,
@@ -912,7 +912,7 @@ export async function observePrincipalLivenessWithCreds(opts: {
  *  (the same placement rule as the membership feed), so edge packages never import the transport. */
 export async function evictDeniedPrincipalWithCreds(opts: {
   servers: string;
-  tls?: boolean;
+  tls: boolean;
   observerCreds: string;
   evictorCreds?: string;
   /** Loaded only after a complete scan finds a live match. Wins over `evictorCreds` when both are set. */
@@ -929,7 +929,7 @@ export async function evictDeniedPrincipalWithCreds(opts: {
  *  connection and at most one evictor connection for the whole set. */
 export async function evictDeniedPrincipalsWithCreds(opts: {
   servers: string;
-  tls?: boolean;
+  tls: boolean;
   observerCreds: string;
   evictorCreds?: string;
   /** Loaded only after a complete scan finds a live match. Wins over `evictorCreds` when both are set. */
@@ -943,7 +943,7 @@ export async function evictDeniedPrincipalsWithCreds(opts: {
   options?: EvictOptions;
 }): Promise<EvictionResult[]> {
   const enc = (s: string) => new TextEncoder().encode(s);
-  const transport = standaloneConnectOpts({ tls: opts.tls ?? false });
+  const transport = standaloneConnectOpts({ tls: opts.tls });
   const observer = await dialerFor(opts.servers)({
     servers: opts.servers,
     ...transport,
