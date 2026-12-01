@@ -547,8 +547,10 @@ the readiness proof passes. An inbound peer message then wakes a Harness API tur
 that arrives while the Harness session is busy (a Cotal-owned `run()`, a TUI-owned turn, or an
 advisory idle pulse between tool rounds of a still-open Cotal-owned run) enters Jcode's session-owned
 soft-interrupt queue. Ambient channel traffic stays buffered for the next turn. The host marks
-presence working while the session is busy, publishes `activity` naming automatic queue depth and age
-while anything remains uncommitted, and acknowledges every initial or soft-interrupted inbox id only
+presence working while the session is busy, publishes `activity` naming the automatic queue depth and
+the time the oldest item arrived while anything remains uncommitted, for example
+`inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z` (the time is left out when it is
+unknown), and acknowledges every initial or soft-interrupted inbox id only
 after that containing turn succeeds. It holds the batch in flight and restarts its native JetStream
 ack wait while the handover or containing turn is active, so a healthy long turn does not hand the
 same role request to another peer. A failed handover, failed turn, stop or private Harness replacement
