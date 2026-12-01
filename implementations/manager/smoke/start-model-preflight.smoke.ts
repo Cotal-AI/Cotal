@@ -253,6 +253,19 @@ registry.register(recNoResumeCon);
   }
   const legacyArgs = cArgs({ ...base, resume: localId, launchOptions: { "permission-mode": "default" } });
   check("claude: a plain native id can still use raw launch options", legacyArgs.includes("--permission-mode") && legacyArgs.includes("--fork-session"));
+  for (const key of ["CLAUDE_CODE_PROJECT_DIR_NAME", "CLAUDE_ENV_FILE"]) {
+    const previous = process.env[key];
+    process.env[key] = "unqualified";
+    try {
+      let refusal = "";
+      try { cArgs({ ...handleLaunch, envAllow: [key], validateOnly: true }); } catch (error) { refusal = String(error); }
+      check(`claude: a resolved handle refuses the effective ${key} override`, /default local project store/.test(refusal), refusal);
+      check(`claude: a plain native id retains the ${key} launch option`, cArgs({ ...base, resume: localId, envAllow: [key], validateOnly: true }).length === 0);
+    } finally {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+  }
 
   // claude, resume SET → BOTH --resume <id> and --fork-session, id is the token right after --resume.
   {

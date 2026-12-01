@@ -15,6 +15,12 @@ export function isClaudeSessionId(id: unknown): id is string {
   return typeof id === "string" && SESSION_ID.test(id);
 }
 
+/** The initial adapter only qualifies the ordinary local project layout. Check the actual
+ * child environment, since an MCP declaration can forward additional environment names. */
+export function hasClaudeProjectOverride(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(env.CLAUDE_CODE_PROJECT_DIR_NAME || env.CLAUDE_ENV_FILE);
+}
+
 export interface ClaudeLocalStore {
   readonly identity: string;
   readonly project: string;
@@ -24,7 +30,7 @@ export interface ClaudeLocalStore {
  * project key may resolve more than one directory. Do not guess which file Claude would open. */
 export async function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): Promise<ClaudeLocalStore | undefined> {
   if (process.platform !== "linux" || !isAbsolute(cwd)) return undefined;
-  if (env.CLAUDE_CODE_PROJECT_DIR_NAME) return undefined;
+  if (hasClaudeProjectOverride(env)) return undefined;
   const projectKey = cwd.replace(/[^a-zA-Z0-9]/g, "-");
   if (projectKey.length > MAX_PLAIN_PROJECT_KEY) return undefined;
 

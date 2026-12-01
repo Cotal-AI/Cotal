@@ -4,7 +4,7 @@ import { promisify } from "node:util";
 import type { SavedSessionListOpts } from "@cotal-ai/core";
 import { launchEnv } from "@cotal-ai/connector-core";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
-import { claudeLocalStore } from "./saved-session-record.js";
+import { claudeLocalStore, hasClaudeProjectOverride } from "./saved-session-record.js";
 import { listClaudeSavedSessions } from "./saved-sessions.js";
 
 const exec = promisify(execFile);
@@ -18,7 +18,6 @@ function readerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {
     HOME: env.HOME,
     CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR,
-    CLAUDE_CODE_PROJECT_DIR_NAME: env.CLAUDE_CODE_PROJECT_DIR_NAME,
     DO_NOT_TRACK: "1",
   };
 }
@@ -30,6 +29,8 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
   const bin = opts.resolvedBinaries?.claude;
   if (process.platform !== "linux" || !bin || !isAbsolute(bin) || !isAbsolute(reader))
     return { supported: false as const, reason: "Saved sessions need a resolved Claude Code binary and reader on Linux" };
+  if (hasClaudeProjectOverride(env))
+    return { supported: false as const, reason: "Saved sessions require the default local Claude Code project store" };
   const storeEnv = readerEnv(env);
   const store = await claudeLocalStore(opts.cwd, storeEnv);
   if (!store) return { supported: false as const, reason: "Claude Code does not have a qualified local saved-session store here" };

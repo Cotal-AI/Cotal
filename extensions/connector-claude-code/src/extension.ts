@@ -14,6 +14,7 @@ import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
 import { assertClaudeSavedSessionFork } from "./saved-session-fork.js";
+import { hasClaudeProjectOverride } from "./saved-session-record.js";
 import { buildStructuredLaunch, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
 
 export { CLAUDE_PROVIDER_KEYS };
@@ -198,7 +199,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       // `claude/channel` capability back over MCP, so auto-detection would see it "off".
       COTAL_CHANNEL: "1",
     };
-    if (opts.resumeFromHandle && env.CLAUDE_CODE_PROJECT_DIR_NAME)
+    if (opts.resumeFromHandle && hasClaudeProjectOverride(env))
       throw new Error("A Claude saved-session handle requires the default local project store.");
     // The AG-UI event plane. Supporting connectors arm by default; `events: false` is the explicit
     // opt-out. `COTAL_EVENTS` is what makes the matching grant meaningful:
