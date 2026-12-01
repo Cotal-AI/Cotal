@@ -1,0 +1,2 @@
+# The prepare-dir job bucket, its store and its per-instance grants, on a real broker.
+smoke:manager-prepare-dir-store
