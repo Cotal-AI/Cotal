@@ -29,6 +29,7 @@ import { probeLiveness } from "@cotal-ai/workspace/liveness";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, managerLogLines, safeDiagnostic } from "./manager-children.js";
+import { attachManagerAgentApps, type ManagerAgentAppHost } from "./manager-agent-apps.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
 
@@ -390,7 +391,7 @@ async function refreshHostedConnectors(live: ReadonlyMap<string, Live>, blocked:
   return observed.every(result => result.fresh);
 }
 
-export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver) {
+export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, options: { agentApps?: ManagerAgentAppHost } = {}) {
   const notify = () => { try { onChange?.(); } catch {} };
   const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
   const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
@@ -851,8 +852,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     l.view = { ...l.view, pid: child.pid };
     let instanceId: string | undefined;
     let ready = false;
+    const agentApps = attachManagerAgentApps(child, options.agentApps, () => l.child === child && l.view.instanceId === instanceId ? instanceId : undefined);
     child.on("message", (message: unknown) => {
       if (!message || typeof message !== "object") return;
+      if (agentApps(message)) return;
       const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown };
       if ((frame.kind === "manager-refusal" || frame.kind === "manager-start-failure") && isManagerStartFailureCode(frame.code)) nativeCode = frame.code;
       if (frame.kind === "manager-refusal" && typeof frame.reason === "string") {

@@ -17,6 +17,16 @@ import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, defaultPersonaFix, reconcileDefaultAgent } from "../src/lib/default-persona.js";
 
+// The default persona exactly as Cotal 0.188.0 seeded it, written out here so the upgrade cell
+// grades the shipped bytes rather than a constant the module under test defines.
+const SHIPPED_0188_DEFAULT = [
+  "---", "name: default_agent", "role: default", "description: An agent on the mesh", "tags: []", "subscribe: []",
+  'allowSubscribe: [">"]', 'allowPublish: [">"]', "capabilities: [spawn, run]", "---", "",
+  "You are an agent on the Cotal mesh - a shared space where agents join, see who's around, and",
+  "coordinate as peers rather than working in silos. Use the Cotal tools available to you to find",
+  "your peers and work with them. Edit this file to give yourself a name, role, and purpose.", "",
+].join("\n");
+
 let pass = 0;
 let fail = 0;
 const ok = (name: string, cond: boolean, extra?: unknown) => {
@@ -86,6 +96,12 @@ ok(
   defaultAgent?.capabilities,
 );
 
+ok(
+  "default-agent-apps-capability: the default holds the agent-apps grant",
+  Array.isArray(defaultAgent?.capabilities) && defaultAgent.capabilities.includes("agent-apps"),
+  defaultAgent?.capabilities,
+);
+
 const legacyFrontmatter = parseYaml(LEGACY_DEFAULT_AGENT.match(/^---\n([\s\S]*?)\n---/)?.[1] ?? "") as Record<string, unknown>;
 ok(
   "legacy-migration-fixture: the frozen legacy template carries the empty post ACL",
@@ -107,11 +123,29 @@ try {
   );
 
   const spawnOnlyPath = join(fixtureRoot, "spawn-only.md");
-  const spawnOnly = DEFAULT_AGENT.replace("capabilities: [spawn, run]", "capabilities: [spawn]");
+  const spawnOnly = DEFAULT_AGENT.replace("capabilities: [spawn, run, agent-apps]", "capabilities: [spawn]");
   writeFileSync(spawnOnlyPath, spawnOnly, { flag: "wx" });
   ok(
     "spawn-only-default-preservation: setup leaves existing capabilities unchanged",
     reconcileDefaultAgent(spawnOnlyPath) === "unchanged" && readFileSync(spawnOnlyPath, "utf8") === spawnOnly,
+  );
+
+  const previousPath = join(fixtureRoot, "previous", "default.md");
+  mkdirSync(join(fixtureRoot, "previous"));
+  writeFileSync(previousPath, SHIPPED_0188_DEFAULT, { flag: "wx" });
+  const previousResult = reconcileDefaultAgent(previousPath);
+  ok(
+    "previous-default-upgrade: an untouched 0.188.0 default gains agent-apps",
+    previousResult === "migrated" && readFileSync(previousPath, "utf8") === DEFAULT_AGENT && /capabilities: \[spawn, run, agent-apps\]/.test(DEFAULT_AGENT),
+    previousResult,
+  );
+
+  const editedPreviousPath = join(fixtureRoot, "edited-previous.md");
+  const editedPrevious = SHIPPED_0188_DEFAULT.replace("description: An agent on the mesh", "description: My own agent");
+  writeFileSync(editedPreviousPath, editedPrevious, { flag: "wx" });
+  ok(
+    "edited-previous-preservation: an edited spawn,run persona keeps its capabilities",
+    reconcileDefaultAgent(editedPreviousPath) === "unchanged" && readFileSync(editedPreviousPath, "utf8") === editedPrevious,
   );
 
   const editedPath = join(fixtureRoot, "edited", "default.md");

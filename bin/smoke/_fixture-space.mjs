@@ -95,7 +95,10 @@ export async function createFixtureSpace({ root, machineHome, runtime, node, env
     writeFileSync(join(seed, 'stamp.json'), JSON.stringify({ generation: version }));
     const cli = join(runtime, 'dist', 'cotal.js');
     const call = args => new Promise((resolve, reject) => execFile(node, [cli, ...args], { env, cwd: participant, timeout: 120_000, windowsHide: true }, (error, stdout, stderr) => error ? reject(new Error(stderr || stdout || error.message)) : resolve(JSON.parse(stdout))));
-    return { space, participant, close, async startManager() {
+    return { space, participant, close, servers, publicUrl: service.publicUrl.replace(/\/$/, ''), sentinelCreds: discovery.sentinelCreds, owner,
+      async idpToken() { return (await (await fetch(`${idpUrl}/token`, { headers: { authorization: `Bearer ${session}` } })).json()).token; },
+      grant(actor, scope) { grantActor(authState, { owner, actor, scope: [...scope], allowSubscribe: [], allowPublish: [] }); },
+      async startManager() {
       const { pathToFileURL } = await import('node:url');
       const { openVerified, readLine } = await import(pathToFileURL(join(runtime, 'dist', 'daemon', 'client.js')).href);
       const { daemonPaths } = await import(pathToFileURL(join(runtime, 'dist', 'daemon', 'endpoint.js')).href);

@@ -25,6 +25,7 @@
  *
  * Capability labels (describe/grant vocabulary, one per tier class):
  *   manager.vitals read host CPU, memory and filesystem capacity on this exact Manager
+ *   manager.agent-apps list the agent apps on this exact Manager's computer (the `agent-apps` scope)
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
  *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
@@ -37,6 +38,7 @@
  */
 import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
 import type { ManagerVitals } from "./vitals.js";
+import { AGENT_APPS_INPUT_SCHEMA, AGENT_APPS_OUTPUT_SCHEMA } from "./agent-apps-contract.js";
 import {
   AGENT_COMMAND_ENTRY_SCHEMA,
   AGENT_COMMAND_LIST_MAX,
@@ -1094,6 +1096,9 @@ interface CommandRow {
 
 const ROWS: CommandRow[] = [
   { name: "vitals", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
+  // Untargeted, and minted only into an exact-instance manager-caller view by the `agent-apps`
+  // scope. The handler serves only a Manager its machine parent hosts, on the inst rail.
+  { name: "agent-apps", capability: "manager.agent-apps", input: AGENT_APPS_INPUT_SCHEMA, output: AGENT_APPS_OUTPUT_SCHEMA, targeted: false, handler: "agentApps" },
   { name: "status", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
   { name: "ps", capability: "manager.read", input: VOID_SCHEMA, output: PS_OUTPUT_SCHEMA, targeted: false, handler: "ps" },
   { name: "inspect", capability: "manager.read", input: INSPECT_INPUT_SCHEMA, output: AGENT_ROW_SCHEMA, targeted: false, handler: "inspect" },
@@ -1369,9 +1374,14 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  58 = `spawn` takes `modes`, the launch's mode choices, which the Manager checks with its variant
  *  against the connector's model catalog. The input schema is closed, so a revision-57 contract
- *  rejects the field. */
+ *  rejects the field.
+ *
+ *  59 = `agent-apps`: in this release, an inventory of the agent apps on this Manager's computer.
+ *  `list` is the only operation that runs. install, update, remove, sign-in, sign-out and switch,
+ *  and the operation, cancel and answer follow-ups, are reserved wire vocabulary that the computer
+ *  refuses before anything runs. A new served command cannot fold into 58. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 58, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 59, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1424,6 +1434,7 @@ export function managerBrowserContractSource(): BrowserContractSource {
  *  Kept as a narrow interface so the contract module stays broker-free. */
 interface ManagerServiceHandlers {
   vitals(ctx: EpServeContext): ManagerVitals | Promise<ManagerVitals>;
+  agentApps(ctx: EpServeContext): unknown | Promise<unknown>;
   status(ctx: EpServeContext): ManagerStatus | Promise<ManagerStatus>;
   ps(ctx: EpServeContext): unknown | Promise<unknown>;
   inspect(ctx: EpServeContext): unknown | Promise<unknown>;

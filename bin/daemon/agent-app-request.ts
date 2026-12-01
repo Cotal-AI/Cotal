@@ -21,7 +21,8 @@ export type AgentAppReply =
   | { readonly kind: "refusal"; readonly reason: Reason; readonly app?: AgentAppRow };
 
 interface Host {
-  list(refresh?: true): Promise<List>;
+  /** `signal` is the caller's lifetime: a host that probes checks it before probing. */
+  list(refresh?: true, signal?: AbortSignal): Promise<List>;
   install(app: string, stage: TypedAppInstall["stage"], signal: AbortSignal, confirmation?: string): Promise<Install>;
 }
 
@@ -62,7 +63,7 @@ export function createAgentAppRequest(host: Host) {
     }
     if (req.op !== "list" && caller.kind !== "native") return refusal("unsupported");
     if (req.op === "list" && caller.kind === "native") latest = undefined;
-    const listing = req.op === "list" ? await host.list(caller.kind === "native" ? req.refresh : undefined)
+    const listing = req.op === "list" ? await host.list(caller.kind === "native" ? req.refresh : undefined, signal)
       : caller.kind === "native" && latest?.session === caller.session ? latest.list : undefined;
     if (!listing || signal?.aborted) return refusal("conflict");
     if (req.op === "list" && caller.kind === "native") latest = { session: caller.session, list: listing };

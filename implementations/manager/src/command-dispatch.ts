@@ -9,6 +9,7 @@ import type { TerminalInput } from "./terminal-input.js";
 import { listStaticSlotObservations, observeStaticSlot, renderStaticSlotObservation, STATIC_SLOT_READ_FAILED_DETAIL, StaticSlotReadError } from "./static-lifecycle.js";
 import type { TranscriptReceiveInput } from "./transcript-receive.js";
 import { measureManagerVitals } from "./vitals.js";
+import { serveAgentApps } from "./machine-agent-apps.js";
 import { listHarnessCommands } from "./harness-commands.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -320,6 +321,7 @@ export class CommandDispatch {
     };
     return managerCommandDefs({
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
+      agentApps: (ctx) => this.serveObservation(ctx, () => serveAgentApps(ctx, this.config.machineParent)), // the hosting daemon runs it
       // A remote Manager files every seat under its own owner, so only a user mesh's shared local
       // Manager narrows the count, and status never waits on a remote admin check.
       status: (ctx) => this.serveObservation(ctx, async () => {

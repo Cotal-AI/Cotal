@@ -24,13 +24,33 @@ tags: []
 subscribe: []
 allowSubscribe: [">"]
 allowPublish: [">"]
-capabilities: [spawn, run]
+capabilities: [spawn, run, agent-apps]
 ---
 
 You are an agent on the Cotal mesh - a shared space where agents join, see who's around, and
 coordinate as peers rather than working in silos. Use the Cotal tools available to you to find
 your peers and work with them. Edit this file to give yourself a name, role, and purpose.
 `;
+
+/** The byte-exact default template shipped from wildcard post permission until the agent-apps grant.
+ *  Frozen for the same reason as {@link LEGACY_DEFAULT_AGENT}: an untouched copy of it upgrades. */
+export const PREVIOUS_DEFAULT_AGENT = [
+  "---",
+  "name: default_agent",
+  "role: default",
+  "description: An agent on the mesh",
+  "tags: []",
+  "subscribe: []",
+  "allowSubscribe: [\">\"]",
+  "allowPublish: [\">\"]",
+  "capabilities: [spawn, run]",
+  "---",
+  "",
+  "You are an agent on the Cotal mesh - a shared space where agents join, see who's around, and",
+  "coordinate as peers rather than working in silos. Use the Cotal tools available to you to find",
+  "your peers and work with them. Edit this file to give yourself a name, role, and purpose.",
+  "",
+].join("\n");
 
 /** The byte-exact default template shipped before wildcard post permission. Keep this frozen: a
  *  future edit to the current template must not make an older untouched file ineligible for repair. */
@@ -52,11 +72,11 @@ export const LEGACY_DEFAULT_AGENT = [
   "",
 ].join("\n");
 
-/** Return the shipped replacement only for the byte-exact legacy default. Any user edit, including
+/** Return the shipped replacement only for a byte-exact earlier shipped default. Any user edit, including
  *  whitespace or frontmatter changes, keeps the persona under user ownership. Exported so the
  *  static template smoke can grade the upgrade decision without touching real setup state. */
 export function migrateLegacyDefaultAgent(current: string): string | undefined {
-  return current === LEGACY_DEFAULT_AGENT ? DEFAULT_AGENT : undefined;
+  return current === LEGACY_DEFAULT_AGENT || current === PREVIOUS_DEFAULT_AGENT ? DEFAULT_AGENT : undefined;
 }
 
 export function reconcileDefaultAgent(path: string): "seeded" | "migrated" | "unchanged" {

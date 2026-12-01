@@ -18,7 +18,7 @@ import { capabilityRole, permissionsFor } from "./provision.js";
 import { issuedPermitsPattern, mintAcceptedToken, type IssuedEvidence, type IssuedSubjectAllow, type IssuedSubjectPermissions } from "./issued-authority.js";
 import { presenceKeySubject, resolveReadAcl } from "./subjects.js";
 import { isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
-import type { EpCapability } from "./endpoint-grants.js";
+import { MANAGER_AGENT_APPS_SCOPE, type EpCapability } from "./endpoint-grants.js";
 import { personaEndpointPartName } from "./persona-endpoints.js";
 
 /** What a spawner hands a helper. `subscribe` is the helper's read set after `join`; it is folded
@@ -66,6 +66,9 @@ function partsOf(grant: DelegatedGrant, pluginChannelsEnabled = false): { part: 
   for (const ch of grant.allowPublish ?? []) out.push({ part: { field: "allowPublish", value: ch }, project: { allowPublish: [ch] } });
   if (grant.role !== undefined) out.push({ part: { field: "role", value: grant.role }, project: { role: grant.role } });
   for (const token of grant.capabilities ?? []) {
+    // `agent-apps` mints rows only into an exact-instance manager-caller view, never on the agent
+    // rail, so it adds nothing a static spawner could be shown to hold or to overreach.
+    if (token === MANAGER_AGENT_APPS_SCOPE) continue;
     const project = isDelegableCapability(token) ? { capabilities: [token] } : undefined;
     out.push({ part: { field: "capabilities", value: token }, ...(project ? { project } : {}) });
   }

@@ -40,7 +40,13 @@ const command: Command = {
     provider.managerServiceAuthority = async (request) => {
       bindManagerCleanup(home, request.request.space, request.request.instanceId);
       report({ kind: "manager-instance", instanceId: request.request.instanceId });
-      try { return await authority.call(provider, request); }
+      try {
+        const material = await authority.call(provider, request);
+        // The owner the host issued this instance's authority to. The daemon pins it to the
+        // instance it recorded, and forwards agent-apps requests only from that owner.
+        if (material.instanceId === request.request.instanceId) report({ kind: "manager-owner", instanceId: material.instanceId, owner: material.owner });
+        return material;
+      }
       catch (error) {
         const status = (error as { status?: unknown }).status;
         const message = error instanceof Error ? error.message : "Manager authority preparation failed";
