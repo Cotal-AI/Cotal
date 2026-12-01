@@ -397,7 +397,19 @@ async function verifyManagedRevoke(owner: string, victim: BrokerSeat, control: B
   // Restore parent grant and spawn a fresh direct child to test narrowing while delivery is stopped:
   grantActor(dir, parent);
   const directChild = await spawn("narrowed_renew");
-  assert((await read(false)).some(({ cid }) => cid === control.cid), "the unrevoked control seat must retain its original connection");
+  // The four revocations and seat starts can span the healthy control's own half-life renewal.
+  const liveControl = await untilObserved(10_000, async () =>
+    (await read(false)).find(({ authorized_user }) => authorized_user === control.authorized_user));
+  assert(liveControl, "the unrevoked control seat must remain connected");
+  const controlClosures = (await read(true)).filter(({ authorized_user }) => authorized_user === control.authorized_user);
+  assert(!controlClosures.some(({ reason }) => reason === "Kicked"), "the sweep must never kick the unrevoked control seat");
+  if (liveControl.cid !== control.cid) {
+    const replaced = controlClosures.find(({ cid }) => cid === control.cid);
+    const age = Date.parse(replaced?.stop ?? "") - Date.parse(control.start);
+    assert(replaced?.reason === "Client Closed" && age >= connectionSec * 500 - 2000 && age < connectionSec * 1000,
+      `the control's original connection must only close for its own renewal, got ${replaced?.reason} at ${age}ms`);
+    console.log(`unrevoked control renewed: seat ${control.cid} closed at age ${age} ms: ${replaced.reason}`);
+  }
   await verifyRefusalWithoutEviction(owner, directChild, parent, read);
 }
 
