@@ -650,7 +650,8 @@ export async function runJcodeHost(): Promise<void> {
       if (at === undefined) continue;
       if (oldest === undefined || at < oldest) oldest = at;
     }
-    void agent.setStatus(sessionBusy() ? "working" : "waiting", inboundQueueActivity(queued, oldest)).catch(() => {});
+    const activity = inboundQueueActivity(queued, oldest, hostState.consecutiveFailures > 0);
+    void agent.setStatus(sessionBusy() ? "working" : "waiting", activity).catch(() => {});
   };
 
   /** Commit ids the live session already accepted when the host does not own `run()`. A Cotal-owned

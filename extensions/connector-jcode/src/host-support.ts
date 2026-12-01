@@ -105,9 +105,9 @@ export function jcodeTurnCondition(error: unknown, since = Date.now()): Presence
 /** The activity line for a non-empty automatic queue. It names when the oldest item arrived, a fixed
  *  instant, so the line does not age on screen while nothing changes. An unknown arrival time is left
  *  out rather than shown as zero. */
-export function inboundQueueActivity(queued: number, oldestReceivedAt: number | undefined): string {
+export function inboundQueueActivity(queued: number, oldestReceivedAt: number | undefined, previousTurnFailed = false): string {
   const since = oldestReceivedAt === undefined ? "" : `, oldest since ${new Date(oldestReceivedAt).toISOString()}`;
-  return `inbound: ${queued} automatic queued${since}`;
+  return `inbound: ${queued} automatic queued${since}${previousTurnFailed ? ", previous Cotal turn failed" : ""}`;
 }
 
 /** Jcode acknowledges a plain send with `message_accepted` before it checks whether this connection
