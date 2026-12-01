@@ -51,6 +51,25 @@ function sandbox() {
   return { home, xdg, run };
 }
 
+{
+  const { home, run } = sandbox();
+  const receipt = join(home, ".cotal", "update-recovery.json");
+  const json = () => { const r = run(["version", "--json"]); return { ...r, doc: JSON.parse(r.stdout) }; };
+  check("version without a recovery receipt is complete", json().doc.completeness === "complete");
+  writeFileSync(receipt, "{}");
+  const partial = json();
+  check("unreadable update recovery makes the version envelope partial", partial.status === 4 && partial.stderr === "" && partial.doc.outcome === "partial"
+    && partial.doc.completeness === "partial" && partial.doc.error?.code === "OPERATION_PARTIAL" && partial.doc.warnings.some((w: { code: string }) => w.code === "RECONCILIATION_UNREADABLE"));
+  check("version retains the readable inventory and the recovery instruction", partial.doc.result.version === VERSION && Array.isArray(partial.doc.result.extensions)
+    && partial.doc.result.reconciliation.source === "receipt" && partial.doc.error?.remedy === partial.doc.result.reconciliation.instruction);
+  const probe = run(["--version"]);
+  check("a receipt read failure does not invalidate the updater's binary version probe", probe.status === 0 && probe.stdout.split("\n")[0] === `cotal-ai ${VERSION}`);
+  check("reporting leaves the damaged receipt untouched", readFileSync(receipt, "utf8") === "{}");
+  writeFileSync(receipt, "null");
+  const cleared = json();
+  check("a cleared recovery receipt is a complete read", cleared.status === 0 && cleared.doc.outcome === "ok" && cleared.doc.result.reconciliation.kind === "none");
+}
+
 if (process.platform === "win32") {
   const { home, xdg } = sandbox();
   const system = process.env.SystemRoot ?? "C:\\Windows";
