@@ -258,15 +258,17 @@ side and the writer's scope on it. A rule is never both.
     join by the selector's meaning. So `all` on the object side is the space owner's, and for
     endpoints nobody's.
   - A tag selector is checked over the objects that match at the write. An object joins later through a
-    tag write, which is checked as an edit to this rule, below. One other event adds one: a channel
-    keeps its tags by name while it is absent (§15.1), so creating it again can bring it under a rule
-    written in the meantime. That creation is a policy change. It is evaluated and fenced like a tag
-    write, and refused under the size rule if a credential it changes would not fit. Nothing else adds
-    an object: not a later gain of `access`, and not a new object under the same controller. An object
-    never changes controller under one ID. An endpoint's owner is part of its ID, an agent's permanent
-    ID belongs to one owner, and channels, roles and templates are the space owner's. A feature that
-    moved an agent between owners would have to say what happens to its rules before it ships, under the
-    rule for later kinds. An object that leaves the controller leaves the rule.
+    tag write, which is checked as an edit to this rule, below. That check runs on the rule as it would
+    stand after the edit, so the editor must hold `access` on the object being tagged too. One other
+    event adds one: a channel keeps its tags by name while it is absent (§15.1), so creating it again
+    can bring it under a rule written in the meantime. That creation is a policy change. It is evaluated
+    and fenced like a tag write, and refused under the size rule if a credential it changes would not
+    fit. Nothing else adds an object: not a later gain of `access`, and not a new object under the same
+    controller. An object never changes controller under one ID. An endpoint's owner is part of its ID,
+    an agent's permanent ID belongs to one owner, and channels, roles and templates are the space
+    owner's. A feature that moved an agent between owners would have to say what happens to its rules
+    before it ships, under the rule for later kinds. An object that leaves the controller leaves the
+    rule.
 
   A member whose `access` on Blue was withdrawn cannot write a rule on Blue because they still hold
   it on Green. A refused write says why in its preview. Base §15.2 tests reach on `who` only, so
@@ -324,14 +326,14 @@ tagged first. The confirmed changes are:
    retired, which changes the sentence of §15.1 that keeps the first writer. The audit trail keeps
    both events.
 
-Reading and editing are therefore two checks. Whose assignment a rule reads is the identity test
-above. Whether an edit may happen is the editor's authority: whoever adds or removes an assignment
-that a stored rule reads must be able to write that rule in full, on its recorded side and scope.
-Owning the record or controlling the tagged object does not replace that. Ana tags Bo's agent Red
-`banned`, and her rule keeps agents she tagged `banned` away from Blue. Bo controls Red and still
-cannot remove Ana's record, because he cannot write a rule on Blue. So Ana can pin a tag on Bo's
-agent. It narrows only access to Ana's own things, Bo can see it, and the space owner can remove it
-wherever the space owner could have written the rule.
+Reading and editing are therefore two checks. Whose assignment a rule reads is the identity test above.
+Whether an edit may happen is the editor's authority: whoever adds or removes an assignment that a
+stored rule reads must be able to write that rule in full, on its recorded side and scope, over what it
+selects before the edit and after it. Owning the record or controlling the tagged object does not
+replace that. Ana tags Bo's agent Red `banned`, and her rule keeps agents she tagged `banned` away from
+Blue. Bo controls Red and still cannot remove Ana's record, because he cannot write a rule on Blue. So
+Ana can pin a tag on Bo's agent. It narrows only access to Ana's own things, Bo can see it, and the
+space owner can remove it wherever the space owner could have written the rule.
 
 A refusal still tells the editor that some rule reads the assignment. That cannot be hidden without
 letting the edit through. Whether a write is accepted can depend on a rule or a row its writer may not
@@ -380,7 +382,9 @@ space owner repairs it under step 1 of the decision.
 
 A rule an agent wrote follows confirmed base change 5 above: it survives the agent's restarts, and
 after the agent is retired its forbids stay until removed. A forbid left by a retired agent
-therefore needs deliberate cleanup, and the audit trail marks it. The end of a rule, by removal or
+therefore needs deliberate cleanup, and the audit trail marks it. Whoever may remove such rules can
+list a retired author's rules and remove them in one write, so agents that run once do not leave a
+growing set behind. The end of a rule, by removal or
 because its author's grant lapsed, is a policy change like any other: it is evaluated, fenced and
 audited, and it reissues the principals whose compiled rows it changes.
 
@@ -688,8 +692,8 @@ The cost is that the daemon, not the broker, hands out role work in a mediated s
 
 **Scoped discovery is one setting of the space.** Hiding an entity from a viewer works only when that
 viewer's credential has no bulk read that shows it. A live credential cannot be narrowed in place, so
-a member's first hide would have to reissue every other member's agents. One member must not be able
-to do that to a space. So:
+a member's first hide would have to reissue every other member's agents. One member's write must never
+stop another member's session. Whether it may make every principal reconnect once is decision 7. So:
 
 - The setting is one switch for the space, not one per kind. Revision 4 had one per kind, on the
   claim that hiding agents could leave the channel join read alone. That claim was false. The chat
@@ -703,16 +707,17 @@ to do that to a space. So:
   scoped discovery and would be stopped, and the principals whose support is unknown because they
   are offline. These are administrative counts for the space owner, who reads every policy record in
   the audit trail anyway, and they are the one stated exception to "Projection".
-- A `discover` forbid, and a baseline that withholds `discover`, are storable only when the setting
-  is on. Before that the write is refused with the reason. So in a space where it is off, a member
-  can block messages and cannot hide anything. The owner decided that a member may hide their own
-  agents, so a space whose owner never turns it on withholds a decided right. Whether new spaces
-  start with it on, and what an existing space does, is decision 7. If the owner chooses that a
-  member's first hide turns the setting on, that hide is one composite change: the authority checks
-  that the switch would stop no session, then commits the switch and the hide together or neither.
-  When a session would be stopped the hide is refused. The member is told that hiding is not yet
-  available in this space and that the space owner has been asked, and sees none of the space
-  owner's counts. The request appears in the space owner's access state.
+- A `discover` forbid, and a baseline that withholds `discover`, are storable only when the setting is
+  on. Before that the write is refused with the reason. So in a space where it is off, a member can
+  block messages and cannot hide anything. The owner decided that a member may hide their own agents, so
+  a space whose owner never turns it on withholds a decided right. Whether new spaces start with it on,
+  and what an existing space does, is decision 7. If the owner chooses that a member's first hide turns
+  the setting on, that hide is one composite change: the authority checks that the switch would stop no
+  session, then commits the switch and the hide together or neither. The sweep is then the space's own
+  change, run under the authority's budget, and is not charged to the member under rule 7. When a
+  session would be stopped the hide is refused. The member is told that hiding is not yet available in
+  this space and that the space owner has been asked, and sees none of the space owner's counts. The
+  request appears in the space owner's access state.
 - Turning it on reissues every principal in batches, under the authority's own budget. It is reported
   as applied only after every credential that still carried a bulk read is revoked and its connection
   evicted (§15.5). Main evicts at most 256 principals per call under an admin credential that lives
@@ -731,10 +736,20 @@ says what changed. This read says what holds now.
 **What a hide costs after that.** The registry answers from the new revision, and a hide that touches
 only discovery reissues nobody. That is the case for a person, a channel the viewer holds no row on, an
 endpoint the viewer holds no `call` row on, and an agent of another owner. An agent hidden from a viewer
-that holds a compiled row on its event channel or payloads is different. That is a viewer under the
-agent's own owner, which holds the owner's event rows (`provision-permissions.ts:748-768`), and any
-viewer with a concrete grant on that event channel (`packages/core/src/event-payloads.ts:9-18`). Hiding
-the agent takes its event channel out of those rows and reissues those viewers. A hide that also removes
+that holds a compiled row on its event channel or payloads is different. A viewer with a concrete
+grant on that event channel (`packages/core/src/event-payloads.ts:9-18`) loses the rows that name it and
+is reissued. A viewer under the agent's own owner holds no row that names it. Every agent credential on
+main carries a live read of `evp.<owner>.*` and eight history reader slots, each of which may create a
+consumer with that filter on the payload stream (`provision-permissions.ts:748-758`, `:783`). A person's
+session carries the same pattern on the chat rail (`:765-769`). One name cannot be taken out of a
+pattern. So that viewer is reissued with a deny row on the live read, under the exception in "Hidden and
+absent at the broker", and without the pattern's create rows, because §15.4 does not let a deny on one
+create subject make a broader filter safe. It then reads retained payloads through the trusted history
+reader, which decides `read` for each event channel. A `read` forbid on an event channel inside the
+pattern is lowered the same way. Main has no trusted reader for the payload stream. It is part of step 4
+of the build order, and a write that needs it is refused until it ships. Whether a scoped space moves
+every retained payload read to that reader at the switch, which would take the eight slots off every
+credential, is for measurement 4. A hide that also removes
 compiled access does reissue: hiding a channel from one of its readers removes that reader's subscribe
 row, and hiding an endpoint from one of its callers removes that caller's `call` and `describe` rows,
 under §15.4 and §15.5.
@@ -774,7 +789,10 @@ under §15.4 and §15.5.
   `grant` row names one target and its lifecycle, and a narrowing keeps that pin. An `owner` row
   spans every agent of the caller's owner. Where the caller may not reach one of them, the row is
   replaced by rows that name the reachable targets, each with its actor and lifecycle UID, issued
-  under the alias fence of §15.5 so that a released alias carries nothing to its next holder. A
+  under the alias fence of §15.5 so that a released alias carries nothing to its next holder. That
+  costs one row per reachable target for each command narrowed, and a row that names a lifecycle is
+  issued again when that target restarts. A caller with many agents may not fit, and the write is
+  then refused under the size rule. A
   change to any of these rows reissues its caller, under the size rule.
 
 **Hidden and absent at the broker.** The broker answers too. A publish with no row is refused, and a
@@ -783,7 +801,8 @@ hide is lowered by leaving the target out of a list of allowed targets, never as
 wildcard. A hidden target and an unused name are then both refused the same way. That is possible
 wherever the allowed set can be listed: principal-route targets, endpoints and channels granted by
 name. A read granted by a channel pattern cannot be listed, because it covers channels that do not
-exist yet. A channel hidden from a principal inside a pattern it holds is lowered as a deny row, and
+exist yet, and the own-owner event pattern covers agents not launched yet. A channel or an event
+channel hidden from a principal inside a pattern it holds is lowered as a deny row, and
 that principal can tell the hidden name from an unused one by the broker's refusal. Its content and
 its listing stay hidden. The preview of such a hide says so, and decision 2 lists it as not hidden.
 
@@ -808,7 +827,7 @@ The second column is what makes one switch necessary:
 | Presence and registry `STREAM.INFO` with a subject filter (`:562`) | Agents, channels | Withdrawn |
 | Chat `STREAM.INFO` (`:562`) | Channels and sender IDs | Withdrawn. Counts and the join watermark come with the `channels` answer |
 | Event payload `STREAM.INFO` (`:752`) | Every publishing agent | Withdrawn |
-| Event channels and payload reads, of agents under the reader's own owner (`:748-768`) or by a concrete grant | Agents | Decided as `read` on that event channel. A hidden agent's event channel is hidden with it, by a compiled row |
+| Event channels and payload reads, of agents under the reader's own owner (`:748-768`) or by a concrete grant | Agents | Decided as `read` on that event channel. A hidden agent's event channel is hidden with it. A row that names it is left out. Inside the own-owner pattern the live read gets a deny row and retained payloads move to the trusted history reader |
 | Channel membership feed read by the observer and admin profiles (SPEC §8) | Channels, agents | Projected for a governed person, or the profile is not issued |
 | Task `STREAM.INFO` for role holders (`:639`) | Who asked | Withdrawn |
 | Mention notice, wake and copy for a target that may not read the channel | Agents | A hidden target is treated as an unresolved name |
@@ -1014,12 +1033,13 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
    One more case runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a
    credential budget or stops halfway. Pass: either nothing is stored, or it is stored, fenced and
    reported as not confirmed, with one audit record and a safe recovery (§15.5, §15.6).
-   The size of a credential was measured under Cotal issue 11670. Memory per credential on the
+   The size of a credential was measured under Cotal issue 11670 for a managed agent. A person's
+   session, which also carries the principal route's `owner` rows, memory per credential on the
    broker and the acceptance of a rule write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry
-   questions with projection.
+   questions with projection, and the trusted history reader's cover of the payload stream.
 5. Client readers: outcomes, release for role holders, scoped discovery by declaration.
 6. Any hosted backend that serves a governed read is upgraded or fenced.
 7. Writers, behind the census, with atomic audit for the baseline and the mode switches, the guard
@@ -1062,11 +1082,11 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
    (issue 11670). Recommendation: allow it, with the preview naming what it covers now.
 2. **A rule inside a space as a security boundary.** The promise would cover content and the records the
    server writes. It would not cover anonymity, the sender ID on a post in a channel both sides read,
-   positions in the streams the space shares, the fact that a name is taken for a channel hidden inside
-   a pattern its viewer holds, a mention's wake at a target on an old client, or contention for the
-   resources one broker account shares. It would not match a separate space. It holds only for the read
-   paths in the closed list. Recommendation: yes, once every row of that list applies it, with the
-   product saying what is not yet hidden.
+   positions in the streams the space shares, the fact that a name is taken for a channel or an event
+   channel hidden inside a pattern its viewer holds, a mention's wake at a target on an old client, or
+   contention for the resources one broker account shares. It would not match a separate space. It holds
+   only for the read paths in the closed list. Recommendation: yes, once every row of that list applies
+   it, with the product saying what is not yet hidden.
 3. **Refusal by outcome.** A refused direct message is accepted by the broker and answered a moment
    later. One alternative is an immediate broker refusal, which fits few recipient rows per
    credential (issue 11647) and lets a sender tell a hidden name from an unused one. Another is a
@@ -1086,7 +1106,8 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
      space starts with scoped discovery on, and in an existing space a member's first hide turns it
      on as soon as no session would be stopped by it. The costs are that a client too old to
      declare it cannot join a new space at all, and that in an existing space every principal
-     reconnects once because of one member's write. Recommendation: every space, on those terms.
+     reconnects once because of one member's write, while one session on an old client keeps every
+     member's hide refused until the space owner acts. Recommendation: every space, on those terms.
    - In an existing space where old clients are still in use, turning it on stops their sessions,
      counted in the preview, and reissues every credential once. How long that takes in a large
      space is not measured. The alternative is to refuse turning it on while any old client is in
