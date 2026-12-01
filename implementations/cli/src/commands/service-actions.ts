@@ -33,6 +33,12 @@ import { adapterInstallRefusal, serviceListStep, stopPreviewStep, type PresetSer
 import { definitionListeners, exposedPlaintext, listenerRow } from "../lib/stack-listeners.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, serviceInstanceStore, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { assertNoServiceUnitAttempts, assertRestartAdmitted, PROCESS_STOP_GRACE_MS, prepareKernelServiceStop, prepareNativeServiceStop, prepareProcessService, readinessAddressSurvivors, readServiceLog, retainedStopRequest, selectServiceInstance, startProcessService, stopProcessService } from "../lib/service-process.js";
+import { recordTelemetryError } from "../telemetry.js";
+
+function foregroundServiceSignalExit(signal: "SIGINT" | "SIGTERM"): number {
+  recordTelemetryError(`foreground service received ${signal}`);
+  return signal === "SIGINT" ? 130 : 143;
+}
 
 /** The file a running instance's process executes, as the kernel reports it, or null when the
  *  process is not running here or this platform has no `/proc`. */
@@ -523,7 +529,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     try {
       await Promise.race([started.exit.done, shutdownDone]);
       if (shutdown) await shutdown;
-      if (signal && !started.exit.observed()) { process.exitCode = signal === "SIGINT" ? 130 : 143; return; }
+      if (signal && !started.exit.observed()) { process.exitCode = foregroundServiceSignalExit(signal); return; }
       const exit = started.exit.result();
       // Wait for a concurrent stop to record its receipt before adding the child's exit status.
       const hold = store.pin(definition);
@@ -533,7 +539,7 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
         // A stop still unsettled after releasing the hold keeps its record.
         if (current && value && value.launchRequestId === startedValue.launchRequestId && value.process?.pid === startedValue.process?.pid && value.process?.token === startedValue.process?.token && value.state !== "stopping" && !retainedStopRequest(value)) instances.commit(current.name, current, { ...value, state: "stopped", readiness: "not-checked", adapterReadiness: undefined, exit, updatedAt: new Date().toISOString() });
       } finally { hold.release(); }
-      process.exitCode = signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : exit.code === 0 ? 0 : 5;
+      process.exitCode = signal ? foregroundServiceSignalExit(signal) : exit.code === 0 ? 0 : 5;
     } catch (error) {
       if (isCommandFailure(error)) process.stderr.write(`${renderReport(commandFailureReport(error), presentation === "plain" ? "plain" : "rich", process.stderr)}\n`);
       throw error;

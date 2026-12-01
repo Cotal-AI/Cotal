@@ -736,6 +736,9 @@ importers:
       '@nats-io/jetstream':
         specifier: 3.4.0
         version: 3.4.0
+      '@nats-io/kv':
+        specifier: 3.4.0
+        version: 3.4.0
       '@nats-io/transport-node':
         specifier: 3.4.0
         version: 3.4.0
@@ -743,9 +746,6 @@ importers:
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
         version: link:../../packages/smoke-kit
-      '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
 
   implementations/linear:
     dependencies:
@@ -1110,6 +1110,22 @@ importers:
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
         version: link:../smoke-kit
+      esbuild:
+        specifier: ^0.28.1
+        version: 0.28.1
+
+  packages/owner-session:
+    dependencies:
+      '@cotal-ai/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@cotal-ai/smoke-kit':
+        specifier: workspace:*
+        version: link:../smoke-kit
+      esbuild:
+        specifier: ^0.28.1
+        version: 0.28.1
 
   packages/seat:
     dependencies:

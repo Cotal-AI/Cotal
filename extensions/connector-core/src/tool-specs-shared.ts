@@ -1,6 +1,7 @@
 /** The types every Cotal tool spec is written against, and the two result constructors the spec
  *  modules share. It imports nothing from the spec modules. */
 import type { z } from "zod";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 
@@ -31,6 +32,7 @@ export interface CotalToolSpec {
   name: string;
   title: string;
   description: string;
+  annotations?: ToolAnnotations;
   /** The CLOSED input object — see {@link CotalToolInput}. **Always present**, empty for a
    *  no-argument tool: a tool that takes nothing still takes nothing *closed*, or `{owner, actor}`
    *  on `cotal_roster` is swallowed by the very hole this type exists to shut. Adapters render from

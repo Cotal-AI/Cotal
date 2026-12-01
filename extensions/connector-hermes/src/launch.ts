@@ -355,7 +355,7 @@ async function runWindowsLaunch(host: WindowsHost, env: NodeJS.ProcessEnv, root:
   env.TEMP = env.TMP = gatewayTmp;
   await runWindowsGateway(PKG_DIR, env, root, host.startProcess,
     (onShutdown) => {
-      const sidecar = startSidecar({ onShutdown, listenPipe: host.listenOwnerPipe });
+      const sidecar = startSidecar({ onShutdown, listenPipe: host.listenOwnerPipe }, { managedProfile: true });
       // After this handoff only the verified drain may remove the profile.
       localArtifacts.splice(localArtifacts.indexOf(root), 1);
       return sidecar;
@@ -458,7 +458,7 @@ async function main(): Promise<void> {
   process.env.COTAL_TOOLS_FILE = toolsFile;
   const journal = eventPlaneArmed(config) ? createTurnJournal(home) : undefined;
   if (journal) process.env.COTAL_HERMES_EVENTS = journal;
-  const unixSidecar = process.platform === "win32" ? undefined : startSidecar();
+  const unixSidecar = process.platform === "win32" ? undefined : startSidecar(undefined, { managedProfile: !adopt });
 
   // A managed gateway's temp files land inside the root a stop removes, not in the shared temp dir.
   const gatewayTmp = managed && join(managed.root, "tmp");

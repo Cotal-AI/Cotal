@@ -22,13 +22,13 @@ import { createServer, type Server, type Socket } from "node:net";
 import { localPeerCredentials, listenPipe, windowsUserSid, type PipeListener, type PipePeer, type PipeRefused } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSocketPathFits, assertSupportedPlatform, checkDir, checkSocket, defaultPeerUid, ensureDir, ensureStateDir, type DaemonPaths, type PeerUid } from "./endpoint.js";
 import { claimSocketPath, generationOf, holdLifetime, processBirth, type DaemonPeerLifetime, type HeldLifetime } from "./lifetime.js";
-import { encode, parseRequest, type ConnectCheckResult, type DaemonResponse, type DaemonStatus, type HostedManager, type LogoutChange, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
+import { encode, parseRequest, type ConnectCheckResult, type DaemonResponse, type DaemonStatus, type HostedManager, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
 import { createLoginCoordinator, type LoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import { createServiceConnections } from "./service.js";
-import { CommandFailure, homeCotalDir, isCommandFailure, isConnectRefusal, isDiskFull, spaceSegment } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isCommandFailure, isConnectRefusal, isDiskFull, isMeshRegistryError, meshesDir, oneLine, shellPath, spaceSegment } from "@cotal-ai/workspace";
 import { desktopSpaces } from "./desktop-state.js";
-import { idpTimeoutMs, signOutIdpSession, withIdpSessionDir } from "@cotal-ai/auth";
+import { idpTimeoutMs, withIdpSessionDir } from "@cotal-ai/auth";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
 import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
@@ -36,6 +36,7 @@ import { serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
+import { runDaemonLogout } from "./logout-computer.js";
 import { agentAppRequest, type AgentAppRequest } from "./desktop-agent-apps.js";
 import { withAppMutation } from "./agent-app-admission.js";
 
@@ -45,6 +46,20 @@ function managerResultError(op: string, error: unknown, log: (message: string) =
   const clean = (value: string) => value.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>").slice(0, 1000);
   const cause = clean(String(error instanceof Error ? error.message : error));
   log(`daemon: ${op} refused: ${cause}`);
+  if (op === "status" && isMeshRegistryError(error)) {
+    const file = oneLine(error.file);
+    const folder = error.file === meshesDir();
+    const notDirectory = (error.cause as NodeJS.ErrnoException | undefined)?.code === "ENOTDIR";
+    const path = shellPath(error.file);
+    return {
+      code: "DEPENDENCY_UNAVAILABLE" as const,
+      file: error.file,
+      message: error.summary ? `${oneLine(error.summary)}.` : folder
+        ? `The space registrations folder ${file} could not be read.` : `The space registration file ${file} could not be read.`,
+      remedy: error.remedy ?? (folder && notDirectory
+        ? `Restore the space registrations folder at ${path}, then try again.` : `Restore read access to ${path}, then try again.`),
+    };
+  }
   if (error instanceof HostedManagerRefusal) return { code: error.code, message: error.message.slice(0, 1500), remedy: error.remedy.slice(0, 1500) };
   if (op !== "agent-stop" && op !== "agent-terminal") return managerUnavailable(op, cause);
   const failure = isConnectRefusal(error) ? error.failure() : error;
@@ -256,8 +271,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
     });
   };
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
-    if (!cachedAgents) await Promise.all(managers.all().map((manager) => managers.refresh(manager.space)));
-    const result = { ...status(), agents: await managers.agents(cachedAgents) };
+    const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);
+    const result = { ...status(), agents };
     if (!result.update) return result;
     // A hosted Manager that is starting or stopping cannot give restart evidence. Status still
     // answers, and an updater that needs the evidence refuses without it.
@@ -488,37 +503,19 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return;
       }
       if (req.op === "logout") {
-        if (loginActive || logoutActive) {
-          void refuse(req.id, "LOGIN_IN_PROGRESS", "an account operation is already in progress on this daemon; wait for its result");
-          return;
-        }
+        if (loginActive || logoutActive) { void refuse(req.id, "LOGIN_IN_PROGRESS", "an account operation is already in progress on this daemon; wait for its result"); return; }
         logoutActive = true;
-        replyTask(signOutIdpSession({ dir: machineHome, idp: req.idp, local: false }).then(async (result) => {
-          account.signedIn();
-          await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
-        }, async (error: unknown) => {
+        replyTask(runDaemonLogout({ home: machineHome, idp: req.idp, local: req.local, stopAgents: req.stopAgents, fixPermissions: req.fixPermissions, localOnly: req.localOnly, managers, services, reconciler, account, notifyStatusWatchers }).then(async (outcome) => {
+          if (outcome.ok) { await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: outcome.result }); return; }
           counters.requestsRefused++;
-          if (isCommandFailure(error) && (error.code === "SCHEMA_INVALID" || error.code === "OPERATION_UNKNOWN" || error.code === "OPERATION_PARTIAL" || error.code === "DEPENDENCY_UNAVAILABLE")) {
-            const changed: LogoutChange[] = [];
-            for (const change of error.changed ?? []) {
-              if (!change || typeof change !== "object" || !("idp" in change) || change.idp !== req.idp || !("kind" in change)) continue;
-              if (change.kind === "local-login" && "cleared" in change && change.cleared === true)
-                changed.push({ kind: "local-login", idp: req.idp, cleared: true });
-              else if (change.kind === "idp-session" && "revoked" in change && change.revoked === true)
-                changed.push({ kind: "idp-session", idp: req.idp, revoked: true });
-            }
-            if (changed.some(change => change.kind === "local-login")) account.signedIn();
-            await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: error.code, message: error.message, remedy: error.remedy, outcome: error.outcome, ...(error.changed ? { changed } : {}) } });
-            return;
-          }
+          await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: outcome.error });
+        }, async () => {
+          counters.requestsRefused++;
           await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "the sign-out outcome could not be confirmed; no success is assumed" } });
         }).finally(() => { logoutActive = false; }));
         return;
       }
-      if (logoutActive) {
-        void refuse(req.id, "LOGIN_IN_PROGRESS", "a sign-out is already in progress on this daemon; wait for its result");
-        return;
-      }
+      if (logoutActive) { void refuse(req.id, "LOGIN_IN_PROGRESS", "a sign-out is already in progress on this daemon; wait for its result"); return; }
       const started = login.start({
         idp: req.idp,
         discoveryPins: req.discoveryPins,

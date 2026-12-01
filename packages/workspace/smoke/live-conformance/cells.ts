@@ -1,0 +1,414 @@
+/**
+ * The checklist of the live conformance suite (plan 8.2), run against one seat. Each cell is graded
+ * pass, fail, not-served (with the seat's own refusal), or no-evidence (the route cannot show it).
+ * The driver (live-conformance.live.ts) owns the mesh and the seats; this module owns the cells.
+ */
+import { randomBytes } from "node:crypto";
+import { deflateSync } from "node:zlib";
+import type { SentItem, SentOutput } from "@cotal-ai/core";
+import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
+import type { Harness } from "./harnesses.js";
+
+export type Verdict = "pass" | "fail" | "not-served" | "no-evidence";
+/** The fields of an `options` entry the suite reads. */
+interface SessionOption { id: string; value: unknown; locked?: boolean }
+export interface CellResult {
+  readonly n: number;
+  readonly cell: string;
+  readonly verdict: Verdict;
+  readonly detail: string;
+}
+
+/** The suite's own view of one seat: its frames, and what the provider saw. */
+export interface SeatProbe {
+  readonly mesh: Mesh;
+  readonly seat: SeatRef;
+  readonly harness: Harness;
+  /** Every frame the follower saw for this seat, events and payloads, in arrival order. */
+  frames(): readonly SeatFrame[];
+  /** The text the provider saw, when the suite runs its own provider. Undefined on a real route. */
+  providerSaw?(since: number): string[];
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const token = (tag: string) => `${tag}-${randomBytes(4).toString("hex")}`;
+/** A steer key: 16 to 64 of [A-Za-z0-9_-], as the steer row's schema takes. */
+const steerKey = () => `steer-${randomBytes(12).toString("hex")}`;
+async function until<T>(read: () => T | undefined | false, ms: number): Promise<T | undefined> {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) {
+    const v = read();
+    if (v) return v;
+  }
+  return read() || undefined;
+}
+
+/** A 4x4 solid red PNG, built here so the suite carries no binary fixture. */
+export function redPng(): string {
+  const crc = (buf: Buffer): number => {
+    let c = ~0;
+    for (const b of buf) {
+      c ^= b;
+      for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
+    }
+    return ~c >>> 0;
+  };
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const sum = Buffer.alloc(4);
+    sum.writeUInt32BE(crc(body));
+    return Buffer.concat([len, body, sum]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(4, 0);
+  ihdr.writeUInt32BE(4, 4);
+  ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const row = Buffer.concat([Buffer.from([0]), Buffer.from([255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0])]);
+  const raw = Buffer.concat([row, row, row, row]);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]).toString("base64");
+}
+
+const failCode = (e: unknown): string | undefined => (e instanceof AgentCallFailed ? e.code : undefined);
+const message = (e: unknown): string => (e instanceof Error ? e.message : String(e)).slice(0, 300);
+/** Call an agent command; undefined plus the refusal when the seat refused. */
+async function call<T>(p: SeatProbe, command: string, args: Record<string, unknown> = {}): Promise<{ ok: true; data: T } | { ok: false; code?: string; error: string }> {
+  try {
+    return { ok: true, data: (await p.mesh.agentCall(p.seat, command, args)) as T };
+  } catch (e) {
+    return { ok: false, code: failCode(e), error: message(e) };
+  }
+}
+
+/** Text the seat's runs published since `since` (index into frames), by run. */
+function runTexts(p: SeatProbe, since = 0): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const f of p.frames().slice(since)) {
+    if (f.plane !== "events") continue;
+    for (const e of f.events) if (e.type === "TEXT_MESSAGE_CONTENT" && typeof e.delta === "string") out.set(f.runId, (out.get(f.runId) ?? "") + e.delta);
+  }
+  return out;
+}
+const anyRunHas = (p: SeatProbe, since: number, needle: string) => [...runTexts(p, since).values()].some((t) => t.includes(needle));
+const runStarts = (p: SeatProbe, since: number) => p.frames().slice(since).filter((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_STARTED")).map((f) => f.runId);
+const runFinished = (p: SeatProbe, since: number) => p.frames().slice(since).some((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_FINISHED" || e.type === "RUN_ERROR"));
+const idle = (p: SeatProbe) => p.mesh.presence(p.seat)?.status === "idle";
+
+/** Send an owner turn and wait for a reply carrying `needle`. */
+async function turnFor(p: SeatProbe, text: string, needle: string, ms: number, images?: { mimeType: "image/png"; data: string }[]) {
+  const at = p.frames().length;
+  const sent = await call<{ id: string }>(p, "turn", { text, ...(images ? { images } : {}) });
+  if (!sent.ok) return { sent, replied: false, at };
+  const replied = Boolean(await until(() => anyRunHas(p, at, needle), ms));
+  return { sent, replied, at };
+}
+
+const cell = (n: number, name: string, verdict: Verdict, detail: string): CellResult => ({ n, cell: name, verdict, detail: detail.replace(/\s+/g, " ").slice(0, 400) });
+const notServed = (n: number, name: string, why: string) => cell(n, name, "not-served", why);
+
+type Cell = (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>;
+export interface RunCtx {
+  readonly turnMs: number;
+  /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
+  readonly otherModel?: string;
+  /** The first turn's token and reply text, for history replay (cell 9). */
+  first?: { token: string; at: number };
+  /** The turn cell 6 queued behind a running one, which cell 7 expects to run after the interrupt. */
+  queued?: { id: string; token: string };
+  /** Spawn another seat of this harness with extra launch fields, for cells 10 and 11. */
+  respawn(extra: { askPermissions?: true; reasoningEvents?: true; variant?: string; name: string; launchOptions?: Record<string, string> }): Promise<SeatProbe>;
+  /** Put a file under the seat's working folder; cell 10/12/15 check a tool wrote it. */
+  readonly cwd: string;
+  fileExists(path: string): boolean;
+}
+
+export const CELLS: [number, string, Cell][] = [
+  [1, "joins; presence shows what it serves", async (p) => {
+    const served = await until(() => p.mesh.served(p.seat), 30_000);
+    if (!served) return cell(1, "presence", "fail", "no agentEndpoint in presence");
+    const on = Object.entries(served).filter(([, v]) => v === true).map(([k]) => k).sort();
+    return cell(1, "presence", "pass", `serves ${on.join(", ")}`);
+  }],
+
+  [2, "commands list; one reaches the harness", async (p, ctx) => {
+    const listed = await call<{ supported: boolean; commands?: { name: string; target: string }[] }>(p, "commands");
+    if (!listed.ok) return notServed(2, "commands", `${listed.code}: ${listed.error}`);
+    if (!listed.data.supported) return notServed(2, "commands", "commands answers supported: false");
+    const all = listed.data.commands ?? [];
+    const pick = p.harness.command(all);
+    if (!pick) return cell(2, "commands", "fail", `lists ${all.length}; none the suite can run (${all.slice(0, 8).map((c) => c.name).join(", ")})`);
+    const at = p.frames().length;
+    const t = token("CMD");
+    const sent = await call<{ id: string }>(p, "command", { target: pick.target, name: pick.name, ...(pick.args ? { args: pick.args(t) } : {}) });
+    if (!sent.ok) return cell(2, "commands", "fail", `command ${pick.name} refused: ${sent.code}: ${sent.error}`);
+    const settled = await until(() => (pick.expectToken ? anyRunHas(p, at, t) : runStarts(p, at).length > 0 || undefined), pick.expectToken ? ctx.turnMs : 5_000);
+    // A command the harness answers without a turn (Jcode's rename) settles in command-state only.
+    let kind = "unread";
+    for (const end = Date.now() + 20_000; Date.now() < end; await sleep(300)) {
+      const st = await call<{ state: { kind: string; message?: string } }>(p, "command-state", { id: sent.data.id });
+      kind = st.ok ? `${st.data.state.kind}${st.data.state.message ? ` (${st.data.state.message.slice(0, 120)})` : ""}` : `unread (${st.error})`;
+      if (!st.ok || !["queued", "taken"].includes(st.data.state.kind)) break;
+    }
+    return cell(2, "commands", settled || kind.startsWith("started") ? "pass" : "fail", `lists ${all.length}; ran ${pick.target} ${pick.name} -> ${kind}${pick.expectToken ? `, reply ${settled ? "carries" : "lacks"} the token` : ""}`);
+  }],
+
+  [3, "turn reply carries a token; an image is named", async (p, ctx) => {
+    const t = token("TURN");
+    const text = p.harness.prompt(`Reply with exactly this token and nothing else: ${t}`, `ECHO:${t}`);
+    const r = await turnFor(p, text, t, ctx.turnMs);
+    if (!r.sent.ok) return r.sent.code === "unimplemented" ? notServed(3, "turn", `${r.sent.code}: ${r.sent.error}`) : cell(3, "turn", "fail", `turn refused: ${r.sent.code}: ${r.sent.error}`);
+    ctx.first = { token: t, at: r.at };
+    const saw = p.providerSaw?.(0).some((s) => s.includes(t));
+    if (!r.replied) return cell(3, "turn", "fail", `no reply with the token in ${ctx.turnMs} ms${saw === false ? "; the provider never saw it" : ""}`);
+    await until(() => idle(p), 30_000);
+    const served = p.mesh.served(p.seat);
+    if (!served?.images) return cell(3, "turn", "pass", `token in the reply${saw ? " and at the provider" : ""}; images not served`);
+    const img = await turnFor(p, p.harness.prompt("What colour is this image? Answer with one word.", "describe"), p.providerSaw ? "IMAGE-SEEN red" : "red", ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
+    await until(() => idle(p), 30_000);
+    const named = img.replied || (!p.providerSaw && anyRunHas(p, img.at, "Red"));
+    return cell(3, "turn", named ? "pass" : "fail", `token in the reply${saw ? " and at the provider" : ""}; image ${img.sent.ok ? (named ? "named red" : "not named red") : `refused ${img.sent.ok ? "" : img.sent.error}`}`);
+  }],
+
+  [4, "a long reply streams", async (p, ctx) => {
+    const at = p.frames().length;
+    const t = token("SLOW");
+    const r = await turnFor(p, p.harness.prompt(`Count from 1 to 60, one number per line, then write ${t}.`, `SLOW:8 ECHO:${t}`), t, ctx.turnMs);
+    if (!r.sent.ok) return cell(4, "streaming", "fail", `turn refused: ${r.sent.error}`);
+    // The run whose text carries the token is this turn's; read only its frames, after it finished.
+    const run = [...runTexts(p, at)].find(([, text]) => text.includes(t))?.[0];
+    const ended = (f: SeatFrame) => f.plane === "events" && f.runId === run && f.events.some((e) => e.type === "RUN_FINISHED" || e.type === "RUN_ERROR");
+    await until(() => p.frames().slice(at).some(ended) || undefined, ctx.turnMs);
+    const content = p.frames().slice(at).filter((f) => f.plane === "events" && f.runId === run && f.events.some((e) => e.type === "TEXT_MESSAGE_CONTENT"));
+    const span = content.length ? content.at(-1)!.ts - content[0]!.ts : 0;
+    const deltas = content.flatMap((f) => f.events.filter((e) => e.type === "TEXT_MESSAGE_CONTENT")).length;
+    const ok = content.length > 3 && span >= 500;
+    await until(() => idle(p), 30_000);
+    const seen = `${content.length} content frames (${deltas} deltas) over ${span} ms`;
+    if (!ok && p.harness.burstsNatively) return cell(4, "streaming", "no-evidence", `${seen}; ${p.harness.burstsNatively}`);
+    return cell(4, "streaming", ok ? "pass" : "fail", seen);
+  }],
+
+  [5, "usage reports numbers", async (p) => {
+    const u = await call<{ supported: boolean; context?: { used: number; size: number }; cost?: { amount: number } }>(p, "usage");
+    if (!u.ok) return u.code === "unimplemented" ? notServed(5, "usage", `${u.code}: ${u.error}`) : cell(5, "usage", "fail", `${u.code}: ${u.error}`);
+    if (!u.data.supported) return notServed(5, "usage", "supported: false");
+    const has = u.data.context !== undefined || u.data.cost !== undefined;
+    return cell(5, "usage", has ? "pass" : "fail", JSON.stringify({ context: u.data.context, cost: u.data.cost }));
+  }],
+
+  [6, "a second turn while one runs reads queued", async (p, ctx) => {
+    const at = p.frames().length;
+    const first = await call<{ id: string }>(p, "turn", { text: p.harness.prompt("Count slowly to 200 with a short pause between numbers.", "SLOW:40 HOLD") });
+    if (!first.ok) return cell(6, "queued", "fail", `first turn refused: ${first.error}`);
+    // The first turn is running once its run has started on the event plane, not only once presence
+    // says working: a harness can show working before the turn reaches it.
+    await until(() => (runStarts(p, at).length > 0 && p.mesh.presence(p.seat)?.status === "working") || undefined, ctx.turnMs);
+    const t = token("QUEUED");
+    const second = await call<{ id: string }>(p, "turn", { text: p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`) });
+    if (!second.ok) return cell(6, "queued", "fail", `second turn refused: ${second.error}`);
+    const st = await call<{ state: { kind: string } }>(p, "command-state", { id: second.data.id });
+    ctx.queued = { id: second.data.id, token: t };
+    const kind = st.ok ? st.data.state.kind : "unread";
+    return cell(6, "queued", kind === "queued" ? "pass" : "fail", `second turn reads ${kind}`);
+  }],
+
+  [7, "interrupt stops the running turn, then the queued turn runs", async (p, ctx) => {
+    const at = p.frames().length;
+    const r = await call<{ state: string }>(p, "interrupt");
+    if (!r.ok) return r.code === "unimplemented" ? notServed(7, "interrupt", `${r.code}: ${r.error}`) : cell(7, "interrupt", "fail", `${r.code}: ${r.error}`);
+    const queued = ctx.queued;
+    if (!queued) return cell(7, "interrupt", r.data.state === "interrupted" ? "pass" : "fail", `answered ${r.data.state}; no queued turn from cell 6`);
+    const ran = await until(() => anyRunHas(p, at, queued.token), ctx.turnMs);
+    await until(() => idle(p), 30_000);
+    return cell(7, "interrupt", r.data.state === "interrupted" && ran ? "pass" : "fail", `answered ${r.data.state}; queued turn ${ran ? "then replied" : "did not reply"}`);
+  }],
+
+  [8, "set-model answers the new model; the next turn replies", async (p, ctx) => {
+    const target = ctx.otherModel;
+    if (!target) return cell(8, "set-model", "no-evidence", p.providerSaw ? "the harness lists only its own catalog, so the mock route offers it no second model; COTAL_LIVE_MODEL_<HARNESS>_2 names one" : "no second model: set COTAL_LIVE_MODEL_<HARNESS>_2");
+    const r = await call<{ model: string; variant?: string }>(p, "set-model", { model: target });
+    if (!r.ok) return r.code === "unimplemented" ? notServed(8, "set-model", `${r.code}: ${r.error}`) : cell(8, "set-model", "fail", `${r.code}: ${r.error}`);
+    const t = token("MODEL");
+    const since = Date.now();
+    const next = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
+    await until(() => idle(p), 30_000);
+    const atProvider = p.providerSaw ? p.harness.modelAtProvider?.(since) : undefined;
+    const ok = r.data.model.includes(target.split("/").at(-1)!) && next.replied && (atProvider === undefined || atProvider.includes(target.split("/").at(-1)!));
+    return cell(8, "set-model", ok ? "pass" : "fail", `answered ${r.data.model}; next turn ${next.replied ? "replied" : "did not reply"}${atProvider !== undefined ? `; provider saw ${atProvider}` : ""}`);
+  }],
+
+  [9, "history replay returns the first turn's reply", async (p, ctx) => {
+    if (!ctx.first) return cell(9, "history", "fail", "no first turn (cell 3 failed)");
+    const h = await p.mesh.frameHistory(p.seat);
+    const text = h.frames.filter((f) => f.plane === "events").flatMap((f) => f.events).filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => String(e.delta ?? "")).join("");
+    return cell(9, "history", text.includes(ctx.first.token) ? "pass" : "fail", `${h.frames.length} retained frames; first reply ${text.includes(ctx.first.token) ? "found" : "missing"}${h.payloadsUnread ? `; payloads unread: ${h.payloadsUnread}` : ""}`);
+  }],
+
+  [10, "askPermissions: a tool call asks; approve runs it, deny does not", async (p, ctx) => {
+    if (!p.harness.supports.askPermissions) return notServed(10, "approvals", "the connector declares no askPermissions");
+    const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}-ask` });
+    const run = async (verdict: "allow" | "deny"): Promise<string> => {
+      const file = `cotal-live-${verdict}-${randomBytes(3).toString("hex")}.txt`;
+      const at = asking.frames().length;
+      const sent = await call<{ id: string }>(asking, "turn", { text: asking.harness.writeFilePrompt(file) });
+      if (!sent.ok) return `turn refused: ${sent.error}`;
+      let prompt: { id: string } | undefined;
+      for (const end = Date.now() + ctx.turnMs; Date.now() < end && !prompt; await sleep(300)) {
+        const l = await call<{ open: { id: string; state: { kind: string } }[] }>(asking, "prompts");
+        prompt = l.ok ? l.data.open.find((s) => s.state.kind === "open") : undefined;
+      }
+      if (!prompt) {
+        const said = [...runTexts(asking, at).values()].join(" ").slice(0, 160);
+        const saw = asking.providerSaw?.(0).length;
+        return `no prompt opened (file written: ${ctx.fileExists(file)}; reply: ${JSON.stringify(said)}${saw !== undefined ? `; provider requests so far: ${saw}` : ""})`;
+      }
+      const read = await call<{ prompt: { digest: string; content: { options: { id: string; effect: string }[] } } }>(asking, "prompt", { id: prompt.id });
+      if (!read.ok) return `prompt unreadable: ${read.error}`;
+      const option = read.data.prompt.content.options.find((o) => (verdict === "allow" ? o.effect === "proceed" : o.effect === "refuse" || o.effect === "cancel"));
+      if (!option) return `no ${verdict} option (${read.data.prompt.content.options.map((o) => o.id).join(",")})`;
+      const answered = await call(asking, "prompt-answer", { id: prompt.id, digest: read.data.prompt.digest, option: option.id });
+      if (!answered.ok) return `answer refused: ${answered.error}`;
+      await until(() => runFinished(asking, at) || undefined, ctx.turnMs);
+      await until(() => idle(asking), 30_000);
+      const wrote = ctx.fileExists(file);
+      if (verdict === "allow" && !wrote) {
+        // What the harness handed back to the model as the tool's result, when the suite runs the provider.
+        const after = asking.providerSaw?.(0).filter((t) => t.includes(file)).at(-1) ?? "";
+        const tail = after.slice(after.lastIndexOf(file)).slice(0, 200);
+        return `approved but the file is missing${tail ? ` (tool result as the model saw it: ${JSON.stringify(tail)})` : ""}`;
+      }
+      return verdict === "allow" ? "ok" : (wrote ? "denied but the file was written" : "ok");
+    };
+    const allow = await run("allow");
+    const deny = await run("deny");
+    await asking.mesh.despawn(asking.seat).catch(() => {});
+    return cell(10, "approvals", allow === "ok" && deny === "ok" ? "pass" : "fail", `approve: ${allow}; deny: ${deny}`);
+  }],
+
+  [11, "reasoningEvents: reasoning is published", async (p, ctx) => {
+    if (!p.harness.supports.reasoningEvents) return notServed(11, "reasoning", "the connector declares no reasoningEvents");
+    if (!p.harness.reasoningRoute) return cell(11, "reasoning", "no-evidence", "no model and route known to return reasoning on this run");
+    const seat = await ctx.respawn({ reasoningEvents: true, ...(p.harness.reasoningVariant ? { variant: p.harness.reasoningVariant } : {}), name: `${p.seat.name}-think` });
+    // A fresh seat may serve turn before its harness is idle and ready for one.
+    await until(() => idle(seat), 60_000);
+    const at = seat.frames().length;
+    const t = token("THINK");
+    const sent = await call(seat, "turn", { text: seat.harness.prompt(`Think about whether 391 is prime, then reply with ${t}.`, `THINK ECHO:${t}`) });
+    const replied = Boolean(await until(() => anyRunHas(seat, at, t), ctx.turnMs));
+    // A harness that publishes from its saved transcript (Claude Code) can publish the reasoning after
+    // the reply's text, so the cell reads once the run has finished.
+    await until(() => runFinished(seat, at) || undefined, 30_000);
+    await until(() => seat.frames().slice(at).some((f) => f.events.some((e) => String(e.type).startsWith("REASONING"))) || undefined, 10_000);
+    const reasoning = seat.frames().slice(at).some((f) => f.events.some((e) => String(e.type).startsWith("REASONING")));
+    const ran = runStarts(seat, at).length > 0;
+    const atProvider = seat.providerSaw?.(0).some((x) => x.includes(t));
+    await seat.mesh.despawn(seat.seat).catch(() => {});
+    const how = `${p.harness.reasoningVariant ? `variant ${p.harness.reasoningVariant}, ` : ""}turn ${sent.ok ? "accepted" : `refused (${sent.error})`}, run ${ran ? "started" : "never started"}, reply ${replied ? "carries" : "lacks"} the token${atProvider === undefined ? "" : `, provider ${atProvider ? "saw" : "never saw"} it`}`;
+    return cell(11, "reasoning", reasoning ? "pass" : "fail", reasoning ? `REASONING_* events published; ${how}` : `no REASONING_* event; ${how}`);
+  }],
+
+  [12, "tool arguments and results on the payload rail", async (p, ctx) => {
+    const file = `cotal-live-payload-${randomBytes(3).toString("hex")}.txt`;
+    const at = p.frames().length;
+    const sent = await call(p, "turn", { text: p.harness.writeFilePrompt(file) });
+    if (!sent.ok) return cell(12, "payloads", "fail", `turn refused: ${sent.error}`);
+    await until(() => runFinished(p, at) || undefined, ctx.turnMs);
+    await until(() => idle(p), 30_000);
+    const payload = await until(() => p.frames().slice(at).find((f) => f.plane === "payloads" && JSON.stringify(f.events).includes(file)), 10_000);
+    const types = payload ? [...new Set(payload.events.map((e) => e.type))].join(",") : "";
+    return cell(12, "payloads", payload ? "pass" : "fail", payload ? `payload frame ${types} names the file` : `no payload frame names ${file}; tool ran: ${ctx.fileExists(file)}`);
+  }],
+
+  [13, "sent: the turn and a command read back from a second connection", async (p, ctx) => {
+    const s = await call<SentOutput>(p, "sent");
+    if (!s.ok) return s.code === "unimplemented" ? notServed(13, "sent", `${s.code}: ${s.error}`) : cell(13, "sent", "fail", `${s.code}: ${s.error}`);
+    const items = s.data.items;
+    const wholes = items.length + s.data.dropped === s.data.accepted;
+    const turn = items.find((i): i is Extract<SentItem, { kind: "turn" }> => i.kind === "turn" && (i.preview ?? "").includes(ctx.first?.token ?? "\u0000"));
+    const command = items.find((i) => i.kind === "command");
+    if (!turn) return cell(13, "sent", "fail", `${items.length} items; the first turn is not among them`);
+    const detail = await call<{ state: { kind: string }; text?: string }>(p, "sent-item", { id: turn.id });
+    const placed = turn.run ? `placed at run ${turn.run.runId}` : "unplaced";
+    const ok = wholes && detail.ok && (detail.data.text ?? "").includes(ctx.first!.token) && turn.status === "started";
+    return cell(13, "sent", ok ? "pass" : "fail", `${items.length} items (whole: ${wholes}); turn ${turn.status}, ${placed}; ${command ? `command ${command.name} ${command.status}${"output" in command && command.output ? " with output" : ", no output"}` : "no command item"}`);
+  }],
+
+  [14, "steer joins the running turn; stale and idle steers are refused", async (p, ctx) => {
+    const served = p.mesh.served(p.seat);
+    if (!served?.steer) {
+      const probe = await call(p, "steer", { text: "x", run: { threadId: "t", runId: "r" }, key: steerKey() });
+      return notServed(14, "steer", probe.ok ? "presence says not served, yet steer answered" : `${probe.code}: ${probe.error}`);
+    }
+    const idleRefusal = await call(p, "steer", { text: "nothing runs", run: { threadId: "t", runId: "none" }, key: steerKey() });
+    const atIdle = p.frames().length;
+    await sleep(1500);
+    const noRunFromIdle = runStarts(p, atIdle).length === 0;
+    const at = p.frames().length;
+    await call(p, "turn", { text: p.harness.prompt("Count slowly to 100, then stop.", "SLOW:30 HOLD") });
+    const runFrame = await until(() => p.frames().slice(at).find((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_STARTED")), ctx.turnMs);
+    if (!runFrame) return cell(14, "steer", "fail", "the long turn never started a run");
+    const t = token("STEER");
+    const key = steerKey();
+    const steered = await call<{ delivered: string }>(p, "steer", { text: p.harness.prompt(`Also include ${t} in your reply.`, `ECHO:${t}`), run: { threadId: runFrame.threadId, runId: runFrame.runId }, key });
+    const landed = steered.ok && (p.providerSaw ? Boolean(await until(() => p.providerSaw!(0).some((x) => x.includes(t)) || undefined, ctx.turnMs)) : Boolean(await until(() => anyRunHas(p, at, t), ctx.turnMs)));
+    const runsAfterSteer = new Set(runStarts(p, at)).size;
+    await call(p, "interrupt");
+    await until(() => idle(p), 30_000);
+    const stale = await call(p, "steer", { text: "late", run: { threadId: runFrame.threadId, runId: runFrame.runId }, key: steerKey() });
+    // Revision 8 reserves a `steer` kind in `sent` and revision 9 does not require an agent to list
+    // one, so a listing is reported, not required.
+    const s = await call<SentOutput>(p, "sent");
+    const found = s.ok && s.data.items.some((i) => i.kind === "steer" && i.key === key);
+    const ok = !idleRefusal.ok && noRunFromIdle && landed && runsAfterSteer === 1 && !stale.ok;
+    return cell(14, "steer", ok ? "pass" : "fail", `idle: ${idleRefusal.ok ? "accepted" : idleRefusal.code}, no run started: ${noRunFromIdle}; steer: ${steered.ok ? steered.data.delivered : steered.error}, landed: ${landed}, runs: ${runsAfterSteer}; stale: ${stale.ok ? "accepted" : stale.code}; listed in sent: ${found}`);
+  }],
+
+  [15, "options list; set-option changes a setting with its effect", async (p, ctx) => {
+    const o = await call<{ supported: boolean; options?: SessionOption[] }>(p, "options");
+    if (!o.ok) return o.code === "unimplemented" ? notServed(15, "options", `${o.code}: ${o.error}`) : cell(15, "options", "fail", `${o.code}: ${o.error}`);
+    if (!o.data.supported) return notServed(15, "options", "supported: false");
+    const list = o.data.options ?? [];
+    const settable = list.filter((x) => !x.locked);
+    const shown = list.map((x) => `${x.id}=${String(x.value)}${x.locked ? " (locked)" : ""}`).join(", ");
+    if (!settable.length) return cell(15, "options", "pass", `lists only locked options: ${shown}`);
+    const effects: string[] = [];
+    let ok = true;
+    for (const opt of settable) {
+      const effect = p.harness.optionEffect?.[opt.id];
+      if (!effect) {
+        effects.push(`${opt.id}: no effect check in this suite`);
+        ok = false;
+        continue;
+      }
+      const r = await effect(p, ctx, (value) => call(p, "set-option", { id: opt.id, value }));
+      effects.push(`${opt.id}: ${r}`);
+      if (!r.startsWith("ok")) ok = false;
+    }
+    return cell(15, "options", ok ? "pass" : "fail", `${shown}; ${effects.join("; ")}`);
+  }],
+];
+
+/** Run every cell in order, one at a time; a cell that throws is a fail naming the error. Between
+ *  cells the seat is brought back to idle, by an interrupt if a cell left a turn running, so one
+ *  cell's leftover turn is not charged to the next. */
+export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<number>): Promise<CellResult[]> {
+  const out: CellResult[] = [];
+  for (const [n, name, run] of CELLS) {
+    if (only && !only.has(n)) continue;
+    try {
+      out.push(await run(p, ctx));
+    } catch (e) {
+      out.push(cell(n, name, "fail", `threw: ${message(e)}`));
+    }
+    console.log(`  ${out.at(-1)!.verdict.padEnd(11)} ${n}. ${name}: ${out.at(-1)!.detail}`);
+    // Cell 6 leaves its queued turn for cell 7 on purpose.
+    if (n !== 6) await settle(p);
+  }
+  return out;
+}
+
+async function settle(p: SeatProbe): Promise<void> {
+  if (await until(() => idle(p), 20_000)) return;
+  await call(p, "interrupt");
+  await until(() => idle(p), 30_000);
+}

@@ -46,7 +46,7 @@ import {
   type ResolvedService,
   type SpaceAuth,
 } from "@cotal-ai/core";
-import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
+import { PermissionViolationError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { readBrokerPolicy } from "../broker-policy.js";
 import { c } from "../colors.js";
@@ -351,11 +351,11 @@ export function managerFailure(reply: ManagerReply, operation: string, target: u
 
 /** A describe that drew no answer means the command after it was never sent, so it is refused, as
  *  `chat` and the run verbs refuse it, and not an unknown outcome. Undefined for any other failure. */
-export function unansweredDescribeRefusal(reply: ManagerReply, operation: string, target: unknown): CommandFailure | undefined {
+export function unansweredDescribeRefusal(reply: ManagerReply, operation: string, target: unknown, remedy = "check whether the selected manager answers before retrying the original command"): CommandFailure | undefined {
   if (!describeUnanswered(reply)) return undefined;
   const agent = (target as { agent?: unknown } | null)?.agent;
   const what = typeof agent === "string" ? `${operation} for agent "${oneLine(agent)}"` : operation;
-  return new CommandFailure("refused", "TARGET_UNAVAILABLE", `the manager registered for this space did not answer, so ${what} was not sent: ${oneLine(reply.error ?? "no reply")}`, { target, native: { code: reply.code }, remedy: "cotal status shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it" });
+  return new CommandFailure("refused", "TARGET_UNAVAILABLE", `the manager registered for this space did not answer, so ${what} was not sent: ${oneLine(reply.error ?? "no reply")}`, { target, native: { code: reply.code }, remedy });
 }
 
 /** Whether the describe before a command drew no answer, so the command itself was never sent. */
@@ -516,7 +516,9 @@ export interface ScatterInstanceReply {
   reportedHost?: string;
 }
 /** A failed scatter's `noLiveManager` says the registry was read and lists no live manager. */
-export type ScatterReply = { ok: true; instances: ScatterInstanceReply[] } | { ok: false; error: string; code?: string; unanswered?: boolean; noLiveManager?: true };
+export type ScatterReply =
+  | { ok: true; instances: ScatterInstanceReply[] }
+  | ({ ok: false; error: string; code?: string; unanswered?: boolean; noLiveManager?: true } & Pick<ManagerReply, "preSubmitRefusal" | "targetRefusal">);
 
 /** The instance a REFUSED SUBJECT names, or `undefined` when that subject is not one of this
  *  probe's requests at all.
@@ -798,8 +800,7 @@ async function askManagerScatterEp(
     if (!Array.isArray(frozen)) return frozen;
     pinnedIds = frozen;
   } catch (e) {
-    const { error, code, unanswered } = epRailFailure(client, e);
-    return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(freezing && noLiveInstances(e) ? { noLiveManager: true as const } : {}) };
+    return managerScatterFailure(client, e, roster, freezing);
   }
 
   // ---- the LOCAL pinned re-mint, decided by {@link scatterProbeMaterial} rather than inline.
@@ -831,9 +832,19 @@ async function askManagerScatterEp(
   try {
     return await connect(server, probeAuth, (nc) => gatherManagerRead(nc, space, mapped.command, caller, probed, timeoutMs, reportHosts));
   } catch (e) {
-    const { error, code, unanswered } = epRailFailure(client, e);
-    return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}) };
+    return managerScatterFailure(client, e, roster);
   }
+}
+
+function managerScatterFailure(client: ControlClient, e: unknown, roster: boolean, freezing = false): Extract<ScatterReply, { ok: false }> {
+  const { error, code, unanswered } = epRailFailure(client, e);
+  // Both pre-submit registry reads keep the transport timeout as their cause. The post-gather
+  // reconcile uses a separate marked error and does not carry this cause.
+  if (roster && e instanceof EpEnvelopeError && e.code === "failed-precondition" && e.cause instanceof TimeoutError)
+    return { ok: false, error: error ?? e.message, code: e.code, preSubmitRefusal: true, targetRefusal: "TARGET_UNAVAILABLE" };
+  // The roster's second freeze can also establish that the live registration set is empty.
+  const noLiveManager = (freezing || roster) && noLiveInstances(e);
+  return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(noLiveManager ? { noLiveManager: true as const } : {}) };
 }
 
 /** Resolve and read the class using the connection that holds this caller's permissions. */
@@ -905,14 +916,14 @@ export function startStackManagerRemedy(space: string, server: string): string {
  *  manager, rather than after the read's describe has waited out its whole deadline. Only the
  *  operator instrument holds the registry rows, so a caller passes a user's manager view or a pinned
  *  call straight to the read. Any other registry outcome, an unreadable registry included, leaves
- *  the read to decide. `purpose` completes "no manager is running for this space to …". Returns the
- *  live instance ids the registry listed, or undefined when it could not be read. */
+ *  the read to decide. `purpose` completes "no live manager is registered for this space to …".
+ *  Returns the live instance ids the registry listed, or undefined when it could not be read. */
 export async function refuseWithoutLiveManager(space: string, server: string, auth: ControlAuth, target: unknown, purpose: string): Promise<string[] | undefined> {
   try {
     return await liveManagerIds(space, server, auth);
   } catch (e) {
     if (!(e instanceof EpEnvelopeError) || !noLiveInstances(e)) return undefined;
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no manager is running for this space to ${purpose}`, { target, native: { code: e.code, detail: `${e.code}: ${e.message}` }, remedy: startStackManagerRemedy(space, server) });
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no live manager is registered for this space to ${purpose}. A manager may still be starting or unable to register`, { target, native: { code: e.code, detail: `${e.code}: ${e.message}` }, remedy: startStackManagerRemedy(space, server) });
   }
 }
 

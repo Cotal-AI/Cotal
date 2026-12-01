@@ -1,7 +1,8 @@
 /** @module index */
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
-export { retainManagerAuthorityRoute } from "./provider.js";
-export { signOutIdpSession, type SignOutIdpSessionResult } from "./logout.js";
+export { foldManagerAuthorityRoute, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
+export { retireConversations, signOutIdpSession, type ConversationCleanupResult, type SignOutIdpSessionResult } from "./logout.js";
+export { clearSharedServiceSessions } from "./service-sessions.js";
 export { mintServiceCallerPayloadObserverCreds, type ServiceCallerPayloadBootstrap } from "./service-caller-payload-bootstrap.js";
 export { deriveOwnerToken, deriveOwnerForIdpSubject, platformControlOwner } from "./derive.js";
 export { parsePlatformControlAuthorityRequest, type ManagerAuthorityHolder } from "./platform-control.js";
@@ -9,7 +10,9 @@ export { parsePlatformSupervisorAuthorityRequest, type PlatformSupervisorAssignm
 export type { PlatformControlAssignment } from "@cotal-ai/core";
 export {
   AUTH_CALLOUT_SUBJECT,
+  CALLOUT_RESPONSE_MAX_BYTES,
   CALLOUT_TIMEOUT_REASON,
+  calloutLimits,
   createCalloutAuth,
   startAuthCallout,
   type AuthCalloutLimits,
@@ -207,7 +210,7 @@ export {
 export type { EndpointDeregisterGranter } from "./endpoint-deregister.js";
 export { cotalAuthProvider } from "./provider.js"; // self-registers the "auth-provider" extension
 import "./service-adapter.js"; // self-registers the native auth service preset and child
-export { chooseAccount, chooseAccountChoice } from "./commands.js";
+export { chooseAccount, chooseAccountChoice, type DaemonLogoutCoordinator } from "./commands.js";
 import "./commands.js"; // self-registers `login` / `logout` / `actor` / `auth-service` into the core Registry
 // NB: writeEndpointGate (the D14 endpoint-registration stand-in) is deliberately NOT
 // re-exported here (import it directly from the module in smokes/provisioning). The public

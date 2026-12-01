@@ -8,16 +8,12 @@
  * inherited COTAL_* is stripped. COTAL_SKIP_CONNECTOR_SEED is a reconcile skip, not a store fence;
  * the seed store follows XDG_CONFIG_HOME (via globalConfigDir()), not COTAL_HOME.
  *
- * Leak check (#4091): each one-shot send reads presence and the channel registry once, with no watch
- * consumer, and a channel send reads that channel's policy with a Direct Get, so the consumer count
- * on both buckets is the same before and after the sends. The old watch, and the policy read's scan,
- * left one consumer per send on the bucket they read for five minutes. `cotal channel` on the same
- * operator credential reads the registry with a Direct Get and leaves no consumer either. An operator
- * credential passed with `--creds` reads the same way. An agent credential, which holds no Direct
- * Get row, watches instead, and one that may not read presence is refused.
- * operator credential reads the registry with a Direct Get and leaves no consumer either. A post to
- * an unregistered channel reads that channel's retained count once with STREAM.INFO, which opens no
- * consumer.
+ * Leak check (#4091): the one-shot sends read presence, and only a channel send reads the channel
+ * registry and policy. The fixture credentials allow Direct Get, so the consumer count on both
+ * buckets is the same before and after the sends. A credential that may not read presence is refused.
+ * `cotal channel` on the operator credential reads the registry with a Direct Get and leaves no
+ * consumer either. A post to an unregistered channel reads its retained count with STREAM.INFO,
+ * which opens no consumer.
  *
  * Run: pnpm smoke:send
  */
@@ -62,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 122 : 124;
+const EXPECTED = process.platform === "win32" ? 124 : 126;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -556,6 +552,14 @@ try {
       && blanks[1]!.stdout.includes('"message":"--to/-t is empty;')
       && blanks[2]!.stdout.includes('"message":"--role/-r is empty; name one role"') && blanks[2]!.stdout.includes('"remedy":"set --role/-r ')
       && blanks[3]!.stdout.includes('"message":"--channel/-c is empty; name one channel"') && blanks[3]!.stdout.includes('"remedy":"set --channel/-c '), blanks);
+  const rosterLabel = "bob/reviewer";
+  for (const body of [[], ["fixture message"]]) {
+    const r = await run(["send", "-t", rosterLabel, ...body, "--json"]);
+    const error = JSON.parse(r.stdout).error;
+    check("a pasted roster label is refused before giving body advice and keeps the roster scope", r.code === 1 && error.code === "USAGE_INVALID" &&
+      error.message === "use an agent name or full instance id, not a roster label" && error.remedy.includes("original space, server, and credential options") &&
+      !error.remedy.includes(rosterLabel) && !error.remedy.includes("fixture message"));
+  }
   // A channel or role name the subject rules refuse gets their reason; only a wildcard gets the wildcard one.
   const unsafe = await run(["send", "-c", "kanäle", "x", "--json"]);
   check("`cotal send -c` with a name that is not NATS-safe is USAGE_INVALID, exit 1, naming the segment",

@@ -104,6 +104,10 @@ import {
   reasoningMessageEnd,
 } from "@cotal-ai/connector-core";
 import { hiddenText, mapStreamLine, savedText, type ClaudeStreamState } from "./claude-stream.js";
+import { claudeToolView } from "./tool-views.js";
+
+/** `cotal` carrying a tool call's view, or nothing when it has none. */
+const viewMeta = (view: ReturnType<typeof claudeToolView>) => (view ? { cotal: { view } } : {});
 
 /**
  * One JSONL entry, typed to what the mapping actually reads and no further.
@@ -596,7 +600,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
             parentMessageId: messageId,
             ...cotal,
           }),
-          toolCallArgs({ toolCallId: b.id, delta: JSON.stringify(b.input ?? null), timestamp: ts }),
+          toolCallArgs({ toolCallId: b.id, delta: JSON.stringify(b.input ?? null), timestamp: ts, ...viewMeta(claudeToolView(b.name, b.input)) }),
           toolCallEnd({ toolCallId: b.id, timestamp: ts }),
         );
       }
