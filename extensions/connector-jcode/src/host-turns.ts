@@ -373,12 +373,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.surfacedIds = [];
       if (committed.length) agent.drainInboxDeliveries(committed);
       agent.releaseInFlight(committed);
-      publishInboundHealth();
       // A turn that SUCCEEDS clears the backoff: the next failure starts from the short delay again
       // rather than inheriting a penalty the seat has already recovered from.
       hostState.errorRetryMs = ERROR_RETRY_INITIAL_MS;
       hostState.consecutiveFailures = 0;
       hostState.lastTurnError = undefined;
+      publishInboundHealth();
       if (mentionWake && hostState.pendingMentionWake === mentionWake) hostState.pendingMentionWake = undefined;
     } catch (error) {
       prompt.accepted?.(error);
