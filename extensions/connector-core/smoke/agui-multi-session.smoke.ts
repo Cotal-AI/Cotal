@@ -236,6 +236,16 @@ try {
     const second = await admission(actor, workspaceRoot, true);
     c("fresh-root:required-events-refuse-before-ready",
       !second.ready && second.errorName === "EventStateConflictError", second);
+    const background = new MeshAgent({
+      id: actor, name: "multi-agent", space: SPACE, servers: url, lifecycleUid: mintLifecycleUid(),
+      kind: "agent", subscribe: [], allowSubscribe: [], allowPublish: [], tls: false, eventsRequired: true,
+    }, { COTAL_EVENTS: "1", COTAL_WORKSPACE_ROOT: workspaceRoot });
+    try {
+      void background.start();
+      const failure = await background.waitUntilConnected(5000).then(() => undefined, (error: Error) => error);
+      c("fresh-root:background-start-surfaces-the-original-refusal-through-readiness",
+        failure?.name === "EventStateConflictError" && /no acknowledged transcript frontier/.test(failure.message), failure);
+    } finally { await background.stop(); }
     const sameRoot = await admission(actor, root);
     c("fresh-root:CONTROL-the-original-root-is-admitted", sameRoot.ready && sameRoot.errorName === undefined, sameRoot);
     const unusedActor = `A${randomUUID().replace(/-/g, "").toUpperCase().slice(0, 40)}`;

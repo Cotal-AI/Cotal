@@ -216,6 +216,9 @@ the plugin uses the mesh a bare `cotal spawn` from the session's directory would
 [the CLI's selection rules](cli.mdx#selecting-a-space). Do not rename `.cotal` directories or add
 `COTAL_SPACE` to choose a personal conversation's target.
 
+If mesh startup fails in a personal Claude Code or Codex conversation, `cotal_connect` reports the
+failure and the plugin server stays available in that conversation.
+
 A connected conversation must call `cotal_disconnect` before choosing another name, space or grant.
 Before it connects, you can change a pending name or permissions by calling `cotal_connect` with the
 new values and no `approval_id`. You do not need to approve the unwanted request or start another

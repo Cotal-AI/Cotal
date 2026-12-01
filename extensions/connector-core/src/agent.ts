@@ -453,6 +453,7 @@ export class MeshAgent extends EventEmitter {
         const detail = this.connectionIssue ? ` Last error: ${this.connectionIssue}` : "";
         finish(new Error(`mesh did not become ready at ${this.config.servers} within ${timeoutMs}ms.${detail}`));
       }, Math.max(1, timeoutMs));
+      void this.connectFlight?.catch(finish);
       // Close the check→listen race if the endpoint connected between the first guard and handler bind.
       if (this._connected) finish();
     });
@@ -477,7 +478,13 @@ export class MeshAgent extends EventEmitter {
       timer.unref();
       this.once("stopping", () => clearInterval(timer));
     }
-    return this.connectFlight ??= this.connectLoop(retryMs);
+    if (!this.connectFlight) {
+      this.connectFlight = this.connectLoop(retryMs);
+      // Background callers can serve tools before the mesh is ready. Observe their refusal
+      // here without changing the original promise's result for callers that await it.
+      void this.connectFlight.catch(() => {});
+    }
+    return this.connectFlight;
   }
 
   private consumerClaim?: HeldLock;
@@ -516,6 +523,7 @@ export class MeshAgent extends EventEmitter {
           await this.ep.stop();
           this.consumerClaim?.release();
           this.consumerClaim = undefined;
+          this.log(error.message);
           throw error;
         }
         // #1356: "mesh unreachable" was asserted unconditionally, including while this same object

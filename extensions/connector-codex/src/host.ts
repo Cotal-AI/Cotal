@@ -769,7 +769,7 @@ export async function runCodexHost(): Promise<void> {
       void bindEvents(threadId, ROLLOUT_ATTEMPTS);
     }
     if (!agentStart) {
-      agent.start();
+      void agent.start();
       agentStart = agent.waitUntilConnected(MESH_READY_TIMEOUT_MS);
     }
     await agentStart;
