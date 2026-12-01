@@ -1047,70 +1047,44 @@ export async function requestInstalledDaemon(socket: Awaited<ReturnType<typeof o
   return reply.result;
 }
 
-/** An automatic helper's captured authority, retained until its single activation deadline. */
-interface WindowsAutomaticRestart {
-  readonly deadline: number;
-  readonly receipt: string;
-  readonly pid: number;
-  readonly start: string;
-  readonly exited: () => boolean;
-}
-
 /** Restart the recorded Windows task only after the pinned daemon lifetime exits. A person's start
  *  that was not proven ends disabled, and the marker stays because nothing started. */
-export function disableFailedPersonStart(paths: Pick<DaemonPaths, "state">, task: { prepareStop(receipt: UnitReceipt): unknown }, receipt: UnitReceipt, startOnly: boolean): boolean {
-  if (!startOnly || !personStopped(paths)) return false;
+export function disableFailedPersonStart(task: { prepareStop(receipt: UnitReceipt): unknown }, receipt: UnitReceipt): boolean {
   try { task.prepareStop(receipt); return true; }
   catch { return false; }
 }
 
-export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, automatic?: WindowsAutomaticRestart, resume = false): Promise<UninstallPlan> {
-  const remaining = (limit: number): number => {
-    if (!automatic) return limit;
-    const left = automatic.deadline - Date.now();
-    if (left <= 0) throw new Error("Windows automatic activation deadline expired; release remains installed; use Start service");
-    return Math.min(limit, left);
-  };
-  const run: NativeRun = automatic ? (file, args, env) => nativeRun(file, args, env, remaining(30_000)) : nativeRun;
-  const recorded = () => recordedUnit(paths, daemonHome, run, false, false, startOnly ? () => new CommandFailure("refused", "TARGET_NOT_FOUND", "no scheduled task installation is recorded for this daemon", { remedy: windowsDaemonFirstStart(daemonHome) }) : undefined);
+/** Run only while the caller holds the service lock. */
+export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, resume = false): Promise<UninstallPlan> {
+  const recorded = () => recordedUnit(paths, daemonHome, nativeRun, false, false, startOnly ? () => new CommandFailure("refused", "TARGET_NOT_FOUND", "no scheduled task installation is recorded for this daemon", { remedy: windowsDaemonFirstStart(daemonHome) }) : undefined);
   const { receipt, plan } = recorded();
   if (process.platform !== "win32" || plan.mechanism !== "scheduled-task") throw new CommandFailure("refused", "UNSUPPORTED", "Windows daemon restart requires the recorded scheduled task");
-  if (automatic && JSON.stringify(receipt) !== automatic.receipt) throw new Error("the captured Windows installation changed before activation");
-  const task = scheduledTaskService(run);
-  if (automatic) {
-    const observed = task.inspect(receipt);
-    if (!observed.present || observed.enabled !== true) throw new Error("the captured Windows task is absent or disabled; activation refused");
-  }
+  if (!resume && personStopped(paths)) throw new CommandFailure("refused", "CONFLICT", "You stopped the background service. It stays installed.", { native: { code: "RESTART_STOPPED" } });
+  const task = scheduledTaskService(nativeRun);
   const before = readLifetimeRecord(paths.lock);
   let socket: Awaited<ReturnType<typeof openVerified>> | undefined;
-  try { socket = await openVerified({ paths, timeoutMs: remaining(5000) }); }
+  try { socket = await openVerified({ paths, timeoutMs: 5000 }); }
   catch (error) {
-    if (!(error instanceof EndpointRefusal && (error.code === "NOT_RUNNING" || ((startOnly || automatic) && error.code === "PEER_NOT_LOCK_OWNER")))) throw error;
+    if (!(error instanceof EndpointRefusal && (error.code === "NOT_RUNNING" || (startOnly && error.code === "PEER_NOT_LOCK_OWNER")))) throw error;
   }
   socket?.on("error", () => {});
   const owner = readLifetimeRecord(paths.lock);
-  const priorOwner = automatic ? { pid: automatic.pid, start: automatic.start } : startOnly ? undefined : owner;
+  const priorOwner = startOnly ? undefined : owner;
   let phase = "prepare";
   let pauseAttempted = false;
   let stopCommitted = false;
+  let startAttempted = false;
   const progress = (detail: string) => { phase = detail; report?.(detail); };
   const startedAt = Date.now();
   const heartbeat = setInterval(() => report?.(`${phase} (${Math.floor((Date.now() - startedAt) / 1000)}s elapsed)`), 5000);
   let exclusion: ReturnType<typeof excludeLifetime> | undefined;
   let startGate: number | undefined;
-  const request = (op: "daemon-stop" | "status", commit = false) => requestInstalledDaemon(socket, op, commit, remaining(commit ? 5000 : 70_000));
+  const request = (op: "daemon-stop" | "status", commit = false) => requestInstalledDaemon(socket, op, commit);
   try {
     let version = expectedVersion;
     if (socket && (!startOnly || (owner?.start && before?.pid === owner.pid && before.start === owner.start && processBirth(owner.pid) === owner.start))) {
     if (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start || processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed while opening its endpoint");
     const initial = await request("status");
-    if (automatic && (owner!.pid !== automatic.pid || owner!.start !== automatic.start)) {
-      if (!automatic.exited() || initial.version !== expectedVersion) throw new Error("another daemon lifetime replaced the captured generation");
-      if (JSON.stringify(recorded().receipt) !== automatic.receipt) throw new Error("the installation changed while observing the replacement");
-      const currentTask = task.inspect(receipt);
-      if (!currentTask.present || currentTask.enabled !== true || currentTask.instances !== 1) throw new Error("the replacement does not have one enabled native task instance");
-      return plan;
-    }
     if (startOnly) {
       if (expectedVersion !== undefined && initial.version !== expectedVersion) throw new Error("replacement version or protocol did not match");
       const currentTask = task.inspect(receipt);
@@ -1133,33 +1107,26 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       }
     }
     progress("waiting for the old daemon lifetime to exit (up to 130s)");
-    const deadline = Date.now() + remaining(130_000);
+    const deadline = Date.now() + 130_000;
     for (;;) {
       let absent = false;
-      try { const probe = await openVerified({ paths, timeoutMs: remaining(1000) }); probe.destroy(); }
+      try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); }
       catch (error) {
         if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") absent = true;
-        else if ((error as NodeJS.ErrnoException).code !== "ECONNRESET" && !(stopCommitted && isStoppingLifetime(error, owner)) && !(automatic && automatic.exited() && error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER")) throw error;
+        else if ((error as NodeJS.ErrnoException).code !== "ECONNRESET" && !(stopCommitted && isStoppingLifetime(error, owner))) throw error;
       }
-      if (processBirth(owner!.pid) !== owner!.start) {
-        if (absent) break;
-        if (automatic && automatic.exited()) {
-          const currentLock = readLifetimeRecord(paths.lock);
-          if (currentLock?.start && (currentLock.pid !== owner!.pid || currentLock.start !== owner!.start)) break;
-        }
-      }
+      if (absent && processBirth(owner!.pid) !== owner!.start) break;
       if (Date.now() >= deadline) throw new Error("old daemon death and endpoint absence were not confirmed within 130s");
       await delay(100);
     }
-    } else if (!startOnly && !(automatic && automatic.exited()) && owner?.start && processBirth(owner.pid) === owner.start) {
+    } else if (!startOnly && owner?.start && processBirth(owner.pid) === owner.start) {
       throw new Error("the recorded live daemon has no verified listener");
     }
-    if (automatic && !automatic.exited()) throw new Error("the captured Windows daemon kernel lifetime has not ended");
     startGate = openSync(unitReceiptFile(paths), constants.O_RDWR);
     const startOwner = lockExclusiveNb(startGate);
     if (!startOwner) {
       closeSync(startGate); startGate = undefined;
-      if (!startOnly && !automatic) throw new Error("another Windows daemon start is already in progress");
+      if (!startOnly) throw new Error("another Windows daemon start is already in progress");
     } else {
       progress("verifying the recorded installation and owned task before startup");
       const current = recorded().receipt;
@@ -1168,31 +1135,30 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       if (!native.present) throw new Error("the owned task is absent or still has native instances");
       if (native.instances === 0) {
         exclusion = excludeLifetime(paths.lock);
-        try { const probe = await openVerified({ paths, timeoutMs: remaining(1000) }); probe.destroy(); throw new Error("a daemon endpoint still answers under lifetime exclusion"); }
+        try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw new Error("a daemon endpoint still answers under lifetime exclusion"); }
         catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
         // The replacement must acquire the lock itself. Never Run while holding exclusion.
         exclusion.release(); exclusion = undefined;
         progress(startOnly ? "starting the verified owned scheduled task" : "enabling and starting the verified owned scheduled task");
-        if (automatic && !pauseAttempted) task.startEnabled(receipt);
         // A pause this restart made itself is not the person's stop. resume refuses anything but the disabled idle task that pause left.
-        else if (pauseAttempted) task.resume(receipt);
-        else task.start(receipt, resume);
-      } else if (!(startOnly || automatic) || native.instances !== 1 || native.enabled !== true) {
+        if (pauseAttempted) task.resume(receipt);
+        else task.start(receipt, resume, () => { startAttempted = true; });
+      } else if (!startOnly || native.instances !== 1 || native.enabled !== true) {
         throw new Error("the owned task is absent or still has native instances");
       }
     }
     progress("waiting for a fresh daemon to answer (up to 60s)");
-    const readyUntil = Date.now() + remaining(60_000);
+    const readyUntil = Date.now() + 60_000;
     for (;;) {
       try {
         const prior = readLifetimeRecord(paths.lock);
-        const fresh = await openVerified({ paths, timeoutMs: remaining(1000) });
+        const fresh = await openVerified({ paths, timeoutMs: 1000 });
         try {
           const lifetime = readLifetimeRecord(paths.lock);
           if (!lifetime?.start || prior?.pid !== lifetime.pid || prior.start !== lifetime.start || (lifetime.pid === priorOwner?.pid && lifetime.start === priorOwner.start) || processBirth(lifetime.pid) !== lifetime.start) throw new Error("no fresh stable kernel lifetime");
           const id = randomUUID().replaceAll("-", "");
           fresh.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status" }));
-          const reply = JSON.parse(await readLine(fresh, remaining(20_000))) as DaemonResponse;
+          const reply = JSON.parse(await readLine(fresh, 20_000)) as DaemonResponse;
           if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || "event" in reply || !("version" in reply.result) || (version !== undefined && reply.result.version !== version) || !("protocol" in reply.result) || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) throw new Error("replacement version or protocol did not match");
           if (processBirth(lifetime.pid) !== lifetime.start) throw new Error("replacement exited during proof");
           if (JSON.stringify(recorded().receipt) !== JSON.stringify(receipt)) throw new Error("the installation changed during replacement startup");
@@ -1206,7 +1172,8 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       }
     }
   } catch (error) {
-    const stoppedAgain = disableFailedPersonStart(paths, task, receipt, startOnly);
+    if (startOnly && !startAttempted) throw error;
+    const stoppedAgain = startOnly && disableFailedPersonStart(task, receipt);
     let recovery = startOnly ? "the start was not proven" : "ownership is ambiguous; the task was not enabled";
     try {
       if (!pauseAttempted) throw new Error(startOnly ? "a start does not pause the task" : "no task pause was attempted");
@@ -1224,7 +1191,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
         },
         async absent() {
           exclusion ??= excludeLifetime(paths.lock);
-          try { const probe = await openVerified({ paths, timeoutMs: remaining(1000) }); probe.destroy(); throw new Error("a daemon still answers"); }
+          try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw new Error("a daemon still answers"); }
           catch (probeError) { if (!(probeError instanceof EndpointRefusal && probeError.code === "NOT_RUNNING")) throw probeError; }
           const native = task.inspect(receipt);
           if (!native.present || native.instances !== 0) throw new Error("native instances are not absent");
@@ -1238,10 +1205,10 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
 }
 
 /** Restart only the source and native job recorded for this daemon. */
-export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void, automatic?: WindowsAutomaticRestart): Promise<DaemonStartPlan> {
+export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void): Promise<DaemonStartPlan> {
   const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
   try {
-  if (process.platform === "win32") return restartWindowsInstalled(paths, daemonHome, expectedVersion, report, false, automatic);
+  if (process.platform === "win32") return await restartWindowsInstalled(paths, daemonHome, expectedVersion, report);
   const { receipt, plan, service } = recordedUnit(paths, daemonHome);
   if (service) {
     service.restart(receipt, reload);
@@ -1274,7 +1241,7 @@ export interface MoveResult {
  *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration). */
 export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
   if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
-  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
+  const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try { return await applyUninstallUnlocked(paths, daemonHome); }
   finally { lock?.release(); }
 }
@@ -1418,7 +1385,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
  * set up and offers to set it up.
  */
 export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string }, report?: (detail: string) => void): Promise<MoveResult> {
-  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
+  const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
     const before = recordedUnit(paths, daemonHome, nativeRun, false);
     const changed = (detail: string) => new CommandFailure("refused", "CONFLICT", `${detail}; nothing was changed`, { native: { code: "PLAN_CHANGED" } });

@@ -6,6 +6,7 @@ import { connectorConfigDir, deferredUpdateActivation, loadExtensionsManifest, l
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { fileURLToPath } from "node:url";
 import { ManagerStartupError } from "./manager-start-failure.js";
+import { windowsActivationDeferral } from "./update-windows-result.js";
 
 export function installedGenerationVersion(): string {
   const selected = selectExecutionProgram(dirname(packageFile()));
@@ -101,6 +102,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     delay = Math.min(300_000, delay * 2);
     busy = false;
   };
+  const deferral = (next: string) => (process.platform === "win32" ? windowsActivationDeferral(next) : undefined) ?? deferredUpdateActivation(entry, next);
   const timer = setInterval(() => {
     if (busy || closed) return;
     try { if (updateActivationBlocked()) return; } catch { return; }
@@ -110,7 +112,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
     } catch { return; }
     if (next === version) { candidate = undefined; retryAt = 0; delay = 5000; probeMs = initialProbeMs; pending(undefined); return; }
     try {
-      const deferred = deferredUpdateActivation(entry, next);
+      const deferred = deferral(next);
       if (deferred) { pending(next, deferred); announce(`daemon: installed CLI ${next} activation deferred: ${deferred}; current generation remains loaded`); return; }
     } catch { pending(next, "activation authority is unreadable; current generation remains loaded"); return; }
     if (candidate !== next) {
@@ -141,7 +143,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
       }
       if (code !== 0 || output.split(/\r?\n/, 1)[0] !== `cotal-ai ${next}`) { failed(next, `entry verification did not confirm its version (exit ${code})`); return; }
       try { if (updateActivationBlocked()) { busy = false; return; } } catch { busy = false; return; }
-      try { if (deferredUpdateActivation(entry, next)) { busy = false; return; } } catch { busy = false; return; }
+      try { if (deferral(next)) { busy = false; return; } } catch { busy = false; return; }
       void changed(next).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : "the replacement could not be activated"); });
     });
   }, 1000);

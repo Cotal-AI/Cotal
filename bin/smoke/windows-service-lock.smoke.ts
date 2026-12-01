@@ -11,10 +11,13 @@ import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { win32ProcessBinding } from "@cotal-ai/workspace";
 import { queryDaemon } from "../daemon/client.js";
 import { adoptPipe, daemonPaths, daemonPathsFor, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "../daemon/endpoint.js";
+import { watchDaemonGeneration } from "../daemon/generation.js";
 import { applyMove, applyUninstall, daemonServeArgv, restartInstalled } from "../daemon/install.js";
 import { renderScheduledTask, scheduledTaskName } from "../daemon/install-win32.js";
 import { holdLifetime } from "../daemon/lifetime.js";
+import { restartDesktopService } from "../daemon/service-manage.js";
 import { startInstalled, stopInstalled } from "../daemon/service-stop.js";
+import { windowsGenerationLifecycle } from "../daemon/update-generation-win32.js";
 import { cleanWindowsUpdate, renderWindowsUpdateTask } from "../daemon/update-windows.js";
 import { captureWindowsAutomaticActivation } from "../daemon/update-windows-activation.js";
 import { withTaskScheduler } from "./fixtures/windows-service-scheduler.js";
@@ -145,17 +148,43 @@ async function automaticActivation(home: string) {
   try {
     return await withTaskScheduler(task, async scheduler => {
       const activation = await captureWindowsAutomaticActivation(randomBytes(16).toString("hex"));
-      try {
-        const error: unknown = await activation.activate().catch(error => error);
-        const current = await queryDaemon({ paths });
-        assert.ok(current.ok && current.result.pid === process.pid, "the fixture old daemon must still answer");
-        const record = readActivation(home);
-        assert.equal(record.target, targetVersion, "activation must observe the newly installed release");
-        return { failed: error instanceof Error, activation: record.activation, stopRequests: requests.filter(op => op === "daemon-stop").length,
-          enabled: scheduler.enabled, instances: scheduler.instances, mutations: [...scheduler.mutations] };
-      } finally { activation.close(); }
+      const error: unknown = await activation.activate().catch(error => error);
+      const current = await queryDaemon({ paths });
+      assert.ok(current.ok && current.result.pid === process.pid, "the fixture old daemon must still answer");
+      const record = readActivation(home);
+      assert.equal(record.target, targetVersion, "activation must observe the newly installed release");
+      return { failed: error instanceof Error, activation: record.activation, stopRequests: requests.filter(op => op === "daemon-stop").length,
+        enabled: scheduler.enabled, instances: scheduler.instances, mutations: [...scheduler.mutations] };
     });
   } finally { await close(); }
+}
+
+async function stoppedServiceStaysStopped() {
+  const home = join(root, "stopped");
+  const paths = daemonPathsFor(home);
+  return withTaskScheduler(serviceFixture(paths, home), async scheduler => {
+    scheduler.instances = 0;
+    await stopInstalled(paths, home);
+    assert.ok(existsSync(join(paths.state, "service-stopped-by-you")));
+    scheduler.mutations.length = 0;
+    await assert.rejects(restartInstalled(paths, home), { native: { code: "RESTART_STOPPED" } });
+    await assert.rejects(restartDesktopService({}, paths, home, {}), { native: { code: "RESTART_STOPPED" } });
+    const lifecycle = await windowsGenerationLifecycle(paths, Date.now() + 5000);
+    try { assert.equal(await lifecycle.poll(5000), false, "update startup must preserve Stop"); }
+    finally { lifecycle.close(); }
+    return { enabled: scheduler.enabled, mutations: [...scheduler.mutations] };
+  });
+}
+
+async function watcherLeavesOldServiceRunning() {
+  const events: string[] = [];
+  let restarts = 0;
+  const stop = watchDaemonGeneration(sourceVersion, async () => { restarts++; }, () => {},
+    (version, reason) => { if (version === targetVersion && reason) events.push(reason); });
+  try {
+    await delay(2500);
+    return { waiting: events.some(reason => reason.includes("next time the background service starts")), restarts };
+  } finally { stop(); }
 }
 
 async function interruptedActivation(home: string) {
@@ -215,8 +244,12 @@ try {
   await cell("s5-4: automatic activation does not ask a live daemon to stop or change its task", () => automaticActivation(home),
     result => !result.failed && result.activation !== "pending" && result.activation !== "ready" && result.stopRequests === 0
       && result.enabled && result.instances === 1 && result.mutations.length === 0);
+  await cell("the Windows generation watcher honors the deferred activation", watcherLeavesOldServiceRunning,
+    result => result.waiting && result.restarts === 0);
   await cell("s5-9: cleanup resolves a dead helper's activation without enabling an ambiguous disabled task", () => interruptedActivation(home),
-    result => result.custody === "completed" && result.activation !== "pending" && result.mutations.length === 0);
+    result => result.custody === "completed" && result.activation === "interrupted" && result.mutations.length === 0);
+  await cell("a completed Stop refuses CLI and desktop Restart without changing the disabled task", stoppedServiceStaysStopped,
+    result => !result.enabled && result.mutations.length === 0);
 } finally {
   Reflect.deleteProperty(globalThis, Symbol.for("cotal.execution.identity"));
   if (oldHome === undefined) delete process.env.COTAL_HOME;

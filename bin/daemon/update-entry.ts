@@ -30,6 +30,7 @@ import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartu
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
 import { prepareRestoreFence } from "./update-restore-fence.js";
+import { windowsActivationDeferred } from "./update-windows-result.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
  *  from before that marker never waits there, so its child keeps the line. */
@@ -341,6 +342,20 @@ const composed: Command = { ...command, async run(args) {
     }
   }
   const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux",
+    ...(process.platform === "win32" && process.env.COTAL_AUTO_UPDATE === "1" ? {
+      spawnGlobal: (...args: Parameters<typeof updateRuntime.spawnGlobal>) => {
+        const recovery = readUpdateRecovery();
+        if (args[1] === "reconcile" && recovery) {
+          const entry = logicalExecutionEntry();
+          const target = args[4].COTAL_UPDATE_TARGET_VERSION;
+          if (!entry || !target) throw new Error("the Windows automatic update has no verified CLI entry and version");
+          // The recovery journal blocks old watchers during replacement. Publish their durable
+          // deferral before that journal can clear, including after rollback or reconcile retry.
+          recordUpdateActivation(entry, target, windowsActivationDeferred);
+        }
+        return updateRuntime.spawnGlobal(...args);
+      },
+    } : {}),
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
       const ancestors = new Set<number>();
       const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {

@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { acquireLockAsync } from "@cotal-ai/core";
 import { CommandFailure, win32ProcessBinding, type Win32ProcessPin } from "@cotal-ai/workspace";
 import { queryDaemon } from "./client.js";
 import { EndpointRefusal, type DaemonPaths } from "./endpoint.js";
@@ -11,6 +13,7 @@ import { recordedSourceIdentity } from "./install-identity.js";
 import { daemonArgv } from "@cotal-ai/cli";
 import type { NativeRun } from "./install.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
+import { personStopped } from "./service-stop.js";
 
 let captured: { paths: DaemonPaths; pin?: Win32ProcessPin; receipt: string } | undefined;
 
@@ -79,8 +82,11 @@ export async function windowsGenerationLifecycle(paths: DaemonPaths, deadline: n
   };
   const task = scheduledTaskService(run);
   return {
-    async poll() {
+    async poll(remainingMs: number) {
       if (started || (retained.pin && !retained.pin.exited())) return;
+      const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: remainingMs });
+      try {
+      if (personStopped(paths)) return false;
       const receipt = readReceipt(paths);
       if (!receipt || JSON.stringify(receipt) !== retained.receipt) throw new Error("the Windows daemon installation changed during update");
       checkWindowsRecordedUnit(paths, receipt, task);
@@ -107,6 +113,7 @@ export async function windowsGenerationLifecycle(paths: DaemonPaths, deadline: n
       // startEnabled performs its own fresh source/principal/action/enabled/instance check.
       task.startEnabled(receipt);
       started = true;
+      } finally { lock.release(); }
     },
     close: closeWindowsGeneration,
   };
