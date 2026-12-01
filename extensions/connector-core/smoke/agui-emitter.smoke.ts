@@ -796,7 +796,8 @@ try {
     {
       const { wal, source, src, walPath } = await fresh("bracket-restart");
       const ep = new FakeEndpoint();
-      const warm = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: openRunOnly });
+      const subjectFrontier = memorySubjectFrontier();
+      const warm = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier, source, map: openRunOnly });
       await warm.pump(); // adopt
       append(src, { run: "r1", msg: "m1", text: "opens a run and leaves it open" });
       ep.answers = [{ seq: 4, duplicate: false }];
@@ -810,7 +811,7 @@ try {
       );
       // A NEW emitter over the SAME WAL is the restart: same durable state, and now the same
       // bracket state too.
-      const restarted = await AguiEmitter.start({ endpoint: ep, wal: reopened, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: closeRunOnly });
+      const restarted = await AguiEmitter.start({ endpoint: ep, wal: reopened, subjectFrontier, source: new JsonlFileSource<Rec>(src), map: closeRunOnly });
       append(src, { run: "r1", msg: "m1", text: "mid-run" });
       ep.answers = [{ seq: 5, duplicate: false }];
       const p = await attempt(() => restarted.pump());
@@ -1411,7 +1412,8 @@ try {
       }
       return { runId: r.run, events: [textMessageStart({ messageId: r.msg, timestamp: 2, role: "assistant" }), textMessageContent({ messageId: r.msg, delta: r.text, timestamp: 3 }), textMessageEnd({ messageId: r.msg, timestamp: 4 })] };
     };
-    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: turns });
+    const subjectFrontier = memorySubjectFrontier();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier, source, map: turns });
     await em.pump(); // adopt
     const atAdopt = wal.frontier.sourceCursor as string;
     ep.answers.push({ seq: 1, duplicate: false });
@@ -1475,7 +1477,7 @@ try {
     c("queued:unsettled-hands-back-the-owed-and-the-waiting-terminals-and-the-last-turn", left.terminals.map((t) => t.terminal.timestamp).join(",") === "13,14" && left.lastTurn === "r4", { terminals: left.terminals.map((t) => t.terminal), lastTurn: left.lastTurn });
     // A fresh emitter on the same log, seeded with the last turn the one it replaces had begun: a
     // turn that opened no run. The seed is taken before anything is pumped, and refused after.
-    const em2 = await AguiEmitter.start({ endpoint: ep, wal: await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: true }), subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: turns });
+    const em2 = await AguiEmitter.start({ endpoint: ep, wal: await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: true }), subjectFrontier, source: new JsonlFileSource<Rec>(src), map: turns });
     em2.seedLastTurn(null);
     // A position that cannot be read drops its terminal and fails the pump ONCE: the next pump
     // goes on without it.

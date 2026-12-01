@@ -195,6 +195,107 @@ try {
   const s3 = await session("ses_three");
   c("session-3:...and-a-THIRD-one-does-too", s3.published === 1 && s3.err === undefined, s3);
 
+  async function retryAfterTimeout(actor: string, threadId: string, tip: number, priorSeq: number, priorAck: number) {
+    const loc = locFor(threadId, actor);
+    const principal = principalKey(OWNER, actor).key;
+    const sourcePath = join(loc.threadDir, "session.jsonl");
+    const openWal = () => EventWal.open(loc.walPath, { space: SPACE, principal, threadId, subjectMayExist: false });
+    const openSubject = () => FileSubjectFrontier.open(loc.subjectPath, { space: SPACE, principal });
+    const source = new JsonlFileSource(sourcePath);
+    mkdirSync(loc.threadDir, { recursive: true });
+    if (priorSeq === 0) writeFileSync(sourcePath, "");
+
+    const ep = endpoint(actor);
+    await ep.start();
+    const publish = ep.multicastExpecting.bind(ep);
+    const attempts: Parameters<typeof publish>[0][] = [];
+    const errors: string[] = [];
+    let reopened: { E?: number; seq?: number; lastAck: number } | undefined;
+    let reopenError: string | undefined;
+    let starts = 0;
+    const outage = mock.method(ep, "multicastExpecting", async (args: Parameters<typeof publish>[0]) => {
+      attempts.push(args);
+      if (attempts.length === 1) {
+        try {
+          const frozen = await openWal();
+          reopened = { E: frozen.pending?.E, seq: frozen.pending?.seq, lastAck: frozen.frontier.lastSubjectSeq };
+        } catch (e) { reopenError = (e as Error).message; }
+        throw new Error("timeout");
+      }
+      return publish(args);
+    });
+    const holder = new AguiEmitterHolder(async () => {
+      starts++;
+      return AguiEmitter.start({
+        endpoint: ep, wal: await openWal(), subjectFrontier: await openSubject(), source,
+        map: () => ({ runId: "retry-run", events: [
+          runStarted({ threadId, runId: "retry-run", timestamp: 3 }),
+          runFinished({ threadId, runId: "retry-run", timestamp: 4 }),
+        ] }),
+      });
+    }, { sourceEnd: () => source.end(), onError: (e) => errors.push(e.message), retryMs: 30 });
+    try {
+      holder.flush(sourcePath);
+      await holder.settled();
+      if (!holder.running) throw new Error(`holder failed to start: ${errors.join("; ")}`);
+      appendFileSync(sourcePath, "{}\n");
+      holder.flush(sourcePath);
+      await holder.settled();
+      const deadline = Date.now() + 5_000;
+      while (!holder.running && errors.length < 3 && Date.now() < deadline) await wait(10);
+      await holder.settled();
+      c(`${threadId}: a frozen frame opens at the shared tip and preserves this thread's frontier`,
+        reopened?.E === tip && reopened.seq === priorSeq + 1 && reopened.lastAck === priorAck,
+        { tip, priorAck, reopened, reopenError });
+      c(`${threadId}: the holder retries the same frozen publication after one timeout`,
+        holder.running && starts === 2 && errors.join() === "timeout" && attempts.length === 2 &&
+          attempts[0]?.expectedLastSubjectSeq === tip && JSON.stringify(attempts[0]) === JSON.stringify(attempts[1]),
+        { starts, errors, attempts: attempts.length });
+      if (holder.running) {
+        const wal = await openWal();
+        const subject = await openSubject();
+        c(`${threadId}: the retry folds the new frame and advances the shared tip`,
+          wal.pending === null && wal.frontier.seq === priorSeq + 1 && wal.frontier.lastSubjectSeq > tip &&
+            wal.frontier.lastSubjectSeq === subject.tip, { frontier: wal.frontier, tip: subject.tip });
+      }
+    } finally {
+      await holder.close();
+      outage.mock.restore();
+      await ep.stop();
+    }
+  }
+
+  {
+    const actor = `A${randomUUID().replace(/-/g, "").toUpperCase().slice(0, 40)}`;
+    const first = await session("retry_first", { actor });
+    if (first.published !== 1 || first.tip <= 0) throw new Error(`first thread did not publish: ${JSON.stringify(first)}`);
+    await retryAfterTimeout(actor, "retry_virgin", first.tip, 0, 0);
+    const subject = await FileSubjectFrontier.open(locFor("retry_virgin", actor).subjectPath, { space: SPACE, principal: principalKey(OWNER, actor).key });
+    await retryAfterTimeout(actor, "retry_first", subject.tip, 1, first.tip);
+  }
+
+  {
+    const actor = `A${randomUUID().replace(/-/g, "").toUpperCase().slice(0, 40)}`;
+    const first = await session("bad_sibling_seed", { actor });
+    if (first.published !== 1 || first.tip <= 0) throw new Error(`seed thread did not publish: ${JSON.stringify(first)}`);
+    const malformed = locFor("malformed_sibling", actor);
+    const invalid = locFor("bad_pending_sibling", actor);
+    mkdirSync(malformed.threadDir, { recursive: true });
+    mkdirSync(invalid.threadDir, { recursive: true });
+    writeFileSync(malformed.walPath, "{");
+    const invalidPending = JSON.stringify({
+      ...JSON.parse(readFileSync(locFor("bad_sibling_seed", actor).walPath, "utf8")),
+      threadId: "bad_pending_sibling", pending: { state: "sent_unacked" },
+    });
+    writeFileSync(invalid.walPath, invalidPending);
+    const next = await session("retry_after_bad_sibling", { actor });
+    c("unreadable and invalid sibling WALs do not prevent another thread from publishing",
+      next.published === 1 && next.tip > first.tip, next);
+    c("unusable sibling WALs remain unchanged and still refuse their own thread",
+      readFileSync(malformed.walPath, "utf8") === "{" && readFileSync(invalid.walPath, "utf8") === invalidPending &&
+        (await session("bad_pending_sibling", { actor })).err?.includes("pending.id") === true);
+  }
+
   // A different state root has no local record of this principal's earlier acknowledgements.
   {
     const actor = `A${randomUUID().replace(/-/g, "").toUpperCase().slice(0, 40)}`;
