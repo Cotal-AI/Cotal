@@ -119,6 +119,7 @@ if (process.argv[2] === "child-renewal") {
   let openBroker: Child | undefined;
   let releaseOpenBroker: (() => void) | undefined;
   let authService: Child | undefined;
+  let resumeUnavailableAudits = 0;
   let renewalManager: Awaited<ReturnType<typeof import("./_native-child-renewal.js").startRenewalManager>> | undefined;
   let releaseBroker: (() => void) | undefined;
   const gateways: Child[] = [];
@@ -310,16 +311,19 @@ if (process.argv[2] === "child-renewal") {
         readFileSync(identityFile, "utf8") === saved && counts.retirementAttempts === retirements && counts.posts === posts &&
         footprint(actor) === "live", result.text);
     };
+    const parentFile = join(stateDir, "actors", `${owner}.cli.json`);
+    const parentRow = readFileSync(parentFile, "utf8");
+    const audits = resumeUnavailableAudits;
+    writeFileSync(parentFile, "{");
+    try { await checkUnavailable("an unreadable spawner row after secret verification"); }
+    finally { writeFileSync(parentFile, parentRow); }
+    await until(() => resumeUnavailableAudits > audits, "missing verified resume outage audit");
+    check("the auth service audits the verified resume outage once", resumeUnavailableAudits === audits + 1);
     if (process.platform === "linux") {
       assert(broker!.kill("SIGSTOP"));
       try { await checkUnavailable("a stalled broker routing read"); }
       finally { broker!.kill("SIGCONT"); }
     }
-    const parentFile = join(stateDir, "actors", `${owner}.cli.json`);
-    const parentRow = readFileSync(parentFile, "utf8");
-    writeFileSync(parentFile, "{");
-    try { await checkUnavailable("an unreadable spawner row after secret verification"); }
-    finally { writeFileSync(parentFile, parentRow); }
     const { tokenHash, custody, ...grant } = findManagedActor(stateDir, owner, actor)!;
     const probes = counts.resumeProbes;
     const replies: number[] = [];
@@ -344,6 +348,7 @@ if (process.argv[2] === "child-renewal") {
       writeFileSync(rowFile, row);
       await stopped(reopened.child, "SIGKILL");
     }
+    await checkSignOutDuringResumeRetry(session, args, rowFile, row);
     const retry = await gateway([session]);
     grantManagedActor(stateDir, { ...grant, tokenHash: tokenHash!, custody: custody!, allowSubscribe: [...grant.allowSubscribe].reverse() });
     const resumed = await retry.call("cotal_connect", args);
@@ -387,6 +392,37 @@ if (process.argv[2] === "child-renewal") {
     child.once("close", (code) => code === 0 ? resolve(out) : reject(new Error(`logout failed (${code}): ${out} ${err}`)));
   });
 
+  const checkSignOutDuringResumeRetry = async (session: string, args: Record<string, unknown>, rowFile: string, row: string) => {
+    const login = loadIdpSession(home, idpUrl)!;
+    const identityFile = join(recordDir(session), "identity.json");
+    const saved = readFileSync(identityFile, "utf8");
+    const probes = counts.resumeProbes, posts = counts.posts, signOuts = idpSignOuts;
+    const reopened = await gateway([session]);
+    let firstStatus: number | undefined;
+    authority.resumeObservation.onReply = (status) => {
+      if (firstStatus === undefined) { firstStatus = status; writeFileSync(rowFile, row); }
+    };
+    writeFileSync(rowFile, "{");
+    const connecting = reopened.call("cotal_connect", args);
+    try {
+      await until(() => firstStatus !== undefined, "resume did not receive its first refusal");
+      assert.equal(firstStatus, 401);
+      const signedOut = await signOut(true);
+      const result = await connecting;
+      check("local sign-out after the first refusal stops the second probe even after the actor row recovers",
+        signedOut.includes("unconfirmedConversations") && result.error && result.text.includes("Sign in again") &&
+        !loadIdpSession(home, idpUrl) && idpSignOuts === signOuts &&
+        counts.resumeProbes === probes + 1 && counts.posts === posts && readFileSync(identityFile, "utf8") === saved &&
+        await granted(actorOf(session)!), result.text);
+    } finally {
+      await connecting.catch(() => {});
+      delete authority.resumeObservation.onReply;
+      writeFileSync(rowFile, row);
+      saveIdpSession(home, idpUrl, login);
+      await stopped(reopened.child, "SIGKILL");
+    }
+  };
+
   try {
     const auth = await createSpaceAuth(space);
     saveSpaceAuth(authDir(root), auth);
@@ -411,7 +447,11 @@ if (process.argv[2] === "child-renewal") {
     await provisioner.start();
     const stockAuth = process.env.NATIVE_RESTART_STOCK_AUTH;
     authService = spawn(stockAuth ?? process.execPath, [...(stockAuth ? [] : [...process.execArgv, import.meta.filename]), "auth-service", "--space", space, "--server", servers,
-      "--exchange-public-port", String(publicPort)], { cwd: root, env: childEnv, stdio: "ignore" });
+      "--exchange-public-port", String(publicPort)], { cwd: root, env: childEnv, stdio: ["ignore", "ignore", "pipe"] });
+    const { createInterface } = await import("node:readline");
+    createInterface({ input: authService.stderr! }).on("line", (line) => {
+      if (line === "auth-service: could not complete a verified conversation resume check") resumeUnavailableAudits++;
+    });
     await until(async () => { try { return (await fetch(`http://127.0.0.1:${publicPort}/health`)).ok; } catch { return false; } }, "auth service public exchange did not become ready");
     const sentinelCreds = (await loadCalloutAuth(store, space))!.sentinelCreds;
     const userAuth = assertUserAuthInfo(prepared.publicAuth);

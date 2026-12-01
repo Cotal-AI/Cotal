@@ -35,9 +35,10 @@ recreate a retired lifecycle, or extend an approval. It returns HTTP 200 with
 The refusal is HTTP 401 with `{ "v": 1, "lifecycleUid": "<uid>", "status": "refused" }`.
 Before it verifies the secret, the authority uses the same refusal and refusal budget for a missing
 row, a wrong secret, or a failed row read. After it verifies the secret, it returns HTTP 503 for a
-check it cannot complete and HTTP 401 for a definitive denial, subject to the refusal budget.
-The stock client retries an exact refusal once after 10 seconds. Only a second exact refusal counts
-as a refusal of the saved approval. If the check succeeds on the retry, the client resumes normally.
+check it cannot complete, without charging the refusal budget. It returns HTTP 401 for a definitive
+denial, subject to that budget. The stock client retries an exact refusal once after 10 seconds if
+the approving account is still signed in. Only a second exact refusal counts as a refusal of the
+saved approval. If the check succeeds on the retry, the client resumes normally.
 An unknown or malformed answer proves neither outcome. The authority sends `Retry-After` on
 HTTP 429. The client retains the approval on 429 or 5xx and reports that it can be retried
 later, including the wait when provided: only whole seconds (one to eight digits, above zero)
