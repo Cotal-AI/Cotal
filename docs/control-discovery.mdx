@@ -225,6 +225,10 @@ settings have project scope, and launch flags have session scope. These reads om
 matchers and handlers. They do not infer whether a hook is enabled. An unrecognized source makes the
 view unavailable. Reading does not change permissions or run hooks.
 
+The `settings` view can also show auto memory, turn duration, spinner tips and the update channel.
+It shows only values the running seat reports. They describe the session's effective settings;
+no source files, other configuration or edit controls are returned. This read does not start a turn.
+
 `spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
 provisioned. It also refuses any value but the default on a runtime that does not run the seat as
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved

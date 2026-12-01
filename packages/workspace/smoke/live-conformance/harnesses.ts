@@ -434,6 +434,8 @@ function claudePluginFixture(home: string): void {
   writeJson(join(plugins, "known_marketplaces.json"), { "fixture-market": { source: { source: "directory", path: market }, installLocation: market, lastUpdated: "2026-01-01T00:00:00.000Z" } });
   writeJson(join(config, "settings.json"), {
     skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false },
+    autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
+    env: { NATIVE_SETTINGS_FIXTURE: "private-claude-settings-fixture" },
     permissions: { deny: ["Read(./private-claude-policy-fixture)"] },
     hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
   });

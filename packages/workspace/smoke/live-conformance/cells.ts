@@ -649,7 +649,12 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const beforeExtensions = await read("extensions");
   const unobserved = !items.some((entry) => entry.kind === "extensions") && !beforeExtensions.ok && beforeExtensions.code === "unimplemented";
   const limitsRefused = !limits.ok && limits.code === "unimplemented";
-  const mode = settings.ok && settings.data.kind === "settings" && settings.data.items.some((row) => row.setting === "permission-mode" && row.value === "default" && !row.editable);
+  const settingsView = settings.ok && settings.data.kind === "settings" ? settings.data : undefined;
+  const mode = settingsView?.items.some((row) => row.setting === "permission-mode" && row.value === "default" && !row.editable);
+  const preferences = !p.providerSaw || Boolean(settingsView &&
+    [["auto-memory", false], ["show-turn-duration", true], ["spinner-tips", false], ["update-channel", "stable"]].every(([id, value]) =>
+      settingsView.items.some((row) => row.setting === id && row.value === value && !row.editable && !row.actions.length && row.scope === "session")) &&
+    !JSON.stringify([settingsView, p.mesh.presence(p.seat), p.frames()]).includes("private-claude-settings-fixture"));
   const write = server && mcpView && await call(p, "native-action", { runtimeId, revision: mcpView.revision, key: steerKey(), action: "mcp-disable", resourceId: server.id, args: {} });
   const readOnly = Boolean(write && !write.ok && write.code === "unimplemented" && items.every((entry) => !entry.writable));
   const second = await ctx.connectOwner();
@@ -665,8 +670,8 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const quiet = p.providerSaw?.(started).length === 0 || p.providerSaw === undefined;
   const saved = p.providerSaw ? await structuredSavedReadProof(p, ctx, runtimeId, items.map(({ kind }) => kind)) : { ok: true, detail: "not observed outside fixture" };
   const extensions = p.providerSaw ? await structuredExtensionsProof(p, ctx, runtimeId) : true;
-  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && policy && saved.ok && unobserved && extensions;
-  return cell(16, "native discovery", ok ? "pass" : "fail", `owner policy reads ${p.providerSaw ? policy : "not observed"}; catalog ${available}, pinned ${pinnedCatalog}, MCP ${Boolean(server)}, context ${context}, limits refused ${limitsRefused}, mode ${mode}, write refused ${readOnly}, second owner ${sameServer}, stale refused ${staleRefused}, quiet ${p.providerSaw ? quiet : "not observed"}; saved: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
+  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && preferences && readOnly && sameServer && staleRefused && quiet && policy && saved.ok && unobserved && extensions;
+  return cell(16, "native discovery", ok ? "pass" : "fail", `owner settings ${p.providerSaw ? preferences : "not observed"}; owner policy reads ${p.providerSaw ? policy : "not observed"}; catalog ${available}, pinned ${pinnedCatalog}, MCP ${Boolean(server)}, context ${context}, limits refused ${limitsRefused}, mode ${mode}, write refused ${readOnly}, second owner ${sameServer}, stale refused ${staleRefused}, quiet ${p.providerSaw ? quiet : "not observed"}; saved: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
 }
 
 async function structuredPolicyProof(p: SeatProbe, runtimeId: string): Promise<boolean> {

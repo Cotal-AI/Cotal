@@ -49,6 +49,12 @@ function mcpRows(reply: Record<string, unknown>, salt: Buffer): NativeRow[] {
   }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
+const EFFECTIVE_BOOLS = [
+  ["autoMemoryEnabled", "auto-memory", "Auto memory"],
+  ["showTurnDuration", "show-turn-duration", "Show turn duration"],
+  ["spinnerTipsEnabled", "spinner-tips", "Spinner tips"],
+] as const;
+
 function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, salt: Buffer): NativeRow[] {
   const applied = record(reply.applied);
   if (!applied) throw new Error("Claude Code did not report its applied settings.");
@@ -60,6 +66,15 @@ function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, s
   if (typeof effort === "string" && CLAUDE_EFFORT_LEVELS.includes(effort)) {
     items.push({ id: rowId(salt, "settings", "effort"), title: "Effort", scope: "session", actions: [], setting: "effort", value: effort, editable: false });
   }
+  // The merged values describe this session. They do not identify a writable source file.
+  const effective = record(reply.effective);
+  for (const [field, setting, title] of EFFECTIVE_BOOLS) {
+    const value = effective?.[field];
+    if (typeof value === "boolean") items.push({ id: rowId(salt, "settings", setting), title, scope: "session", actions: [], setting, value, editable: false });
+  }
+  const channel = effective?.autoUpdatesChannel;
+  if (channel === "stable" || channel === "latest") items.push({ id: rowId(salt, "settings", "update-channel"), title: "Update channel",
+    scope: "session", actions: [], setting: "update-channel", value: channel, editable: false });
   return items;
 }
 
