@@ -58,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 124 : 126;
+const EXPECTED = process.platform === "win32" ? 128 : 130;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -571,6 +571,24 @@ try {
   const mentionDm = await run(["send", "-t", "bob", "--mention", "carol", "x", "--json"]);
   check("`cotal send -t` with --mention is USAGE_INVALID, exit 1, naming the channel-only rule",
     mentionDm.code === 1 && mentionDm.stdout.includes('"code":"USAGE_INVALID"') && mentionDm.stdout.includes("native mention hints belong to channel publications") && mentionDm.stdout.includes("drop --mention, or send to a channel with -c <channel>"), mentionDm);
+  for (const [label, opts, message] of [
+    ["mention on a direct send", ["-t", "bob", "--mention", "carol"], "native mention hints belong to channel publications"],
+    ["invalid channel mention", ["-c", "general", "--mention", "bob/reviewer"], "each --mention names one agent"],
+    ["overlong mention", ["-c", "general", "--mention", "@" + "n".repeat(129)], "each --mention names one agent"],
+    ["empty reply reference", ["-c", "general", "--reply-to="], "--reply-to takes a message identifier"],
+  ] as const) {
+    const r = await run(["send", ...opts, "--json"]);
+    const error = JSON.parse(r.stdout).error;
+    check(`a missing body does not offer a retry with ${label}`, r.code === 1 && error?.code === "USAGE_INVALID"
+      && error.message.includes(message) && !error.remedy?.includes("cotal send"));
+  }
+  const invalidMention = await run(["send", "-c", "general", "--mention", "bad\\name", "hello", "--json"]);
+  check("a reserved backslash in a mention is a local usage error even with a body", invalidMention.code === 1
+    && JSON.parse(invalidMention.stdout).error?.message.includes("each --mention names one agent"));
+  const validMention = await run(["send", "-c", "general", "--mention", "carol", "--json"]);
+  const mentionError = JSON.parse(validMention.stdout).error;
+  check("body recovery still keeps a valid channel mention", validMention.code === 1 && mentionError?.code === "USAGE_INVALID"
+    && mentionError.message.includes("choose exactly one body") && mentionError.remedy?.includes("--mention carol"));
   const badRole = await run(["send", "-r", "bad role!", "x", "--json"]);
   check("`cotal send -r` with a role that is not one NATS-safe token is USAGE_INVALID, exit 1, with the role rule",
     badRole.code === 1 && badRole.stdout.includes('"code":"USAGE_INVALID"') && badRole.stdout.includes('invalid role \\"bad role!\\": must be a single NATS-safe token'), badRole);
@@ -593,6 +611,10 @@ try {
   const notUtf8 = join(storeDir, "not-utf8.txt");
   writeFileSync(notUtf8, Buffer.from([0x6f, 0x6b, 0xff, 0xfe]));
   const [noFile, dirBody, badBody] = await Promise.all([absentFile, dirFile, notUtf8].map((file) => run(["send", "-c", "general", "--file", file])));
+  const unknownFile = await run(["send", "-c", "general", "--space", "not-registered", "--file", absentFile, "--json"]);
+  const fileError = JSON.parse(unknownFile.stdout);
+  check("a local file refusal keeps the explicitly requested unregistered space", unknownFile.code === 2
+    && fileError.error?.code === "TARGET_NOT_FOUND" && fileError.target?.space === "not-registered" && fileError.target.file === absentFile);
   // Each block begins with the mesh and ends with a Next that keeps the destination, as a refusal after connecting does.
   check("a missing, directory or non-UTF-8 --file is each refused in one classified block naming the path and the mesh, with a Next and without the usage block",
     noFile.code === 2 && /Code: +TARGET_NOT_FOUND/.test(noFile.stderr) && noFile.stderr.includes(`"${absentFile}" does not exist`) && noFile.stderr.includes('check the path, or run `cotal send -c general "<message>"`')

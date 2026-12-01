@@ -9,7 +9,7 @@
  *    inputs, and refuses what the synchronous one refuses.
  * 4. `agentBrowserContractSource()` generates the agent cluster's validators with
  *    `generateBrowserContracts`, the generated module bundles for a browser, and its validators run
- *    with string code generation disabled. The cluster's digests are the ones revision 10 shipped.
+ *    with string code generation disabled. The cluster's digests are the ones revision 11 shipped.
  *
  * Run: pnpm smoke:agent-contract-browser   (no broker)
  */
@@ -26,8 +26,8 @@ const { check, finish } = createSuite();
 const src = (file: string) => fileURLToPath(new URL(`../src/${file}`, import.meta.url));
 /** The packages a browser bundle of the subpath may hold. json-canonicalize is RFC 8785 in plain JS. */
 const ALLOWED_PACKAGES = new Set(["json-canonicalize"]);
-/** Revision 10's closure digest: the node-free schema module and the compiled one must agree on it. */
-const REVISION_10_CLOSURE = "sha256:ef362e8db73092ac362731eed6ea9bfec3ab9eb907df3f84ae671955e1492fac";
+/** Revision 11's closure digest: the node-free schema module and the compiled one must agree on it. */
+const REVISION_11_CLOSURE = "sha256:d926c6f8364acc96d8d3bee4c91babdabf538e0f0ed09b515d8ddab941ef0f08";
 
 function packagesIn(meta: Metafile): string[] {
   const names = new Set<string>();
@@ -62,7 +62,7 @@ const digestInPage = runInContext("(json) => agentContract.agentPromptDigestAsyn
 check("the bundle loads with no process, require or Buffer", runInContext("typeof process + typeof require + typeof Buffer", page) === "undefinedundefinedundefined");
 check("loading the bundle computed no digest", digests === 0, digests);
 check("the bundle carries the command names, the cluster revision and the closed schemas as data",
-  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CLUSTER_REVISION === 10 && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
+  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CLUSTER_REVISION === 11 && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
   && JSON.stringify(browser.AGENT_COMMANDS) === JSON.stringify(AGENT_COMMANDS) && Object.isFrozen(browser.AGENT_TURN_INPUT_SCHEMA));
 check("the bundle carries the AG-UI frame kind", browser.AGUI_FRAME_KIND === "ag-ui.frame" && browser.isAguiFramePart({ kind: "ag-ui.frame", data: {} }) === true);
 check("the bundle forms and recognises an event channel from the principal grammar",
@@ -135,9 +135,9 @@ check("both refuse a lone surrogate, with the same reason", syncRefuses && async
 
 // ── 4. the browser contract source for the agent cluster ──
 const source = agentBrowserContractSource();
-check("the source names the cluster's closure digest, the one revision 10 shipped",
-  source.clusterDigest === agentClusterArtifacts().closureDigest && source.clusterDigest === REVISION_10_CLOSURE, source.clusterDigest);
-check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@10");
+check("the source names the cluster's closure digest, the one revision 11 shipped",
+  source.clusterDigest === agentClusterArtifacts().closureDigest && source.clusterDigest === REVISION_11_CLOSURE, source.clusterDigest);
+check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@11");
 const generated = generateBrowserContracts([source]);
 const pinned = new Set(source.document.commands.flatMap((c) => [c.inputDigest, c.outputDigest]));
 check("the generator accepts the source: one cluster, one validator per distinct schema", generated.clusters === 1 && generated.closures === pinned.size, { clusters: generated.clusters, closures: generated.closures, distinct: pinned.size });

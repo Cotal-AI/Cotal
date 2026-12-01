@@ -3,7 +3,7 @@ import { c, codeSpan, CommandFailure, recordOperationSpace, staleStoreHint, stde
 import type { ControlClient } from "@cotal-ai/workspace/control";
 import { compareSemver } from "../seed/reconcile.js";
 import { cliVersion } from "./version.js";
-import { shellWord } from "./endpoint-errors.js";
+import { grantOption, shellWord } from "./endpoint-errors.js";
 
 /** What this CLI hands every manager control call: its own release, for a refusal of an argument the
  *  manager's contract does not declare, and the roster read that names your managers. */
@@ -62,7 +62,7 @@ export function onInstance(on: string | undefined, verb: ManagerRetry, roster = 
 export function onRerun(verb: string, values: { space?: unknown; server?: unknown }, words: readonly string[] = []): string {
   return [
     verb, ...words.map(shellWord),
-    ...(typeof values.space === "string" ? ["--space", shellWord(values.space)] : []),
+    ...(typeof values.space === "string" ? [grantOption("--space", values.space)] : []),
     ...(typeof values.server === "string" ? ["--server", shellWord(values.server)] : []),
   ].join(" ");
 }

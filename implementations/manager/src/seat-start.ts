@@ -52,6 +52,7 @@ function hostOnlyChoice(opts: StartAgentOpts, delegatedBy: string): string | und
 
 /** The {@link SeatLaunch} methods {@link SeatStart.startActive} calls. Each is read at call time. */
 export interface SeatStartLaunch {
+  sessionChoice: (...args: Parameters<SeatLaunch["sessionChoice"]>) => ReturnType<SeatLaunch["sessionChoice"]>;
   checkSpawnCwd: (...args: Parameters<SeatLaunch["checkSpawnCwd"]>) => ReturnType<SeatLaunch["checkSpawnCwd"]>;
   harnessUnavailableError: (...args: Parameters<SeatLaunch["harnessUnavailableError"]>) => ReturnType<SeatLaunch["harnessUnavailableError"]>;
   onceRefusal: (...args: Parameters<SeatLaunch["onceRefusal"]>) => ReturnType<SeatLaunch["onceRefusal"]>;
@@ -528,7 +529,8 @@ export class SeatStart {
     const exact = opts.resolved?.continuity === "exact";
     const unsupported = this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, events })
       ?? (opts.firstCommand && this.firstCommandRefusal(runtime, { prompt, once: opts.once !== undefined }))
-      ?? await this.choiceRefusal(connector, runtime, hostFields, { model, variant, modes: opts.modes });
+      ?? await this.choiceRefusal(connector, runtime, hostFields, { model, variant, modes: opts.modes })
+      ?? await this.launch.sessionChoice(connector, runtime, opts, launchOptions, resolvedCwd ?? this.config.workspaceRoot, hostFields, authenticatedCaller);
     if (unsupported) return { ok: false, error: unsupported };
     const onceRefused = opts.once && this.onceRefusal(connector, runtime, { ...opts, launchOptions, prompt }, spawner, hooks);
     if (onceRefused) return { ok: false, error: onceRefused };

@@ -150,6 +150,7 @@ header. A populated single-manager report suggests `cotal attach <name>` and `co
 for the mesh just listed. The hints keep explicit broker addresses that are safe to print and
 include the manager instance when the read was pinned to it. With no agents, `ps` suggests
 `cotal spawn` for the mesh just listed, keeping any explicit broker address it can safely print.
+Roster and component status retries use `--space=-old` for a legacy space named `-old`.
 If `status` reports that no agent application is set up here, it suggests `cotal setup` instead.
 
 When `ps` asks every manager, it then asks each manager that answered for the host name in its own
