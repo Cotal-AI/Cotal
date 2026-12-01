@@ -485,6 +485,33 @@ async function checkFolderProcessScope(): Promise<void> {
     delivery.detail.includes(`status --components --space ${SPACE}`), delivery);
 }
 
+async function checkControllerManagerBrokerScope(space: string, recorded: string, alternate: string): Promise<void> {
+  const nc = await connect({ servers: alternate });
+  try { await createSpaceStreams(await jetstreamManager(nc), space); }
+  finally { await nc.close(); }
+  const json = (address?: string) => {
+    const result = cliIn(openRoot, ["status", "--space", space, ...(address === undefined ? [] : ["--server", address]), "--json"]);
+    return { exit: result.status, report: (JSON.parse(result.stdout) as { result: StatusResult }).result };
+  };
+  const local = json(recorded), manager = local.report.stackManager;
+  check("the registered broker verifies the actual live Manager",
+    local.exit === 0 && manager?.endpoint === "answered" && typeof manager.pid === "number",
+    { exit: local.exit, endpoint: manager?.endpoint });
+  const remote = json(alternate), observed = remote.report.stackManager;
+  check("the override reaches the other broker and keeps the local Manager's PID",
+    remote.exit === 0 && remote.report.selected.resolved && remote.report.selected.server === alternate && observed?.pid === manager?.pid,
+    { exit: remote.exit, samePid: observed?.pid === manager?.pid });
+  check("the override leaves the local Manager endpoint unchecked", observed?.endpoint === "unchecked", observed);
+  const text = cliIn(openRoot, ["status", "--space", space, "--server", alternate, "--plain"]);
+  const signalAdvice = /kill -(?:KILL|CONT) \d+/.test(text.stdout);
+  check("the override does not advise signalling the local Manager",
+    text.status === 0 && text.stdout.includes("endpoint not checked") && !signalAdvice, { exit: text.status, signalAdvice });
+  const confirmed = json();
+  check("the same local Manager still answers on its recorded broker",
+    confirmed.exit === 0 && confirmed.report.stackManager?.pid === manager?.pid && confirmed.report.stackManager?.endpoint === "answered",
+    { exit: confirmed.exit, endpoint: confirmed.report.stackManager?.endpoint });
+}
+
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
 let broker: ChildProcess | undefined;
@@ -790,6 +817,7 @@ try {
   const openText = `${openHealth.stdout}${openHealth.stderr}`;
   check("a healthy open stack needs no delivery daemon and exits zero", openHealth.status === 0 && /delivery\s+not-started.*not used on an open mesh/.test(openText) && /broker\s+serving/.test(openText) && /manager\s+serving/.test(openText), openText);
   managerGuidance(openRoot, true, openSpace, openServer);
+  await checkControllerManagerBrokerScope(openSpace, openServer, server);
   await checkOpenRestartAdvice(openSpace, openServer, openText);
   const openDown = cliIn(openRoot, ["down", "--yes"], 120_000);
   openStack = openDown.status !== 0;
