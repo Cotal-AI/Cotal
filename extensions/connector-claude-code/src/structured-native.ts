@@ -48,7 +48,7 @@ function mcpRows(reply: Record<string, unknown>, salt: Buffer): NativeRow[] {
 
 function contextRows(reply: Record<string, unknown>, salt: Buffer): NativeRow[] {
   const { totalTokens: used, maxTokens: limit } = reply;
-  if (!count(used) || !count(limit) || limit === 0) throw new Error("Claude Code did not report its context token counts.");
+  if (!count(used) || !count(limit) || limit === 0 || used > limit) throw new Error("Claude Code did not report valid context token counts.");
   return [{ id: rowId(salt, "limits", "context"), title: "Context window", scope: "session", actions: [], unit: "tokens", used, limit }];
 }
 

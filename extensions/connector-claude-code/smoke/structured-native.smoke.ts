@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { nativeRowDefect } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
 import { structuredNative } from "../src/structured-native.js";
 
 const hidden = "fixture-secret-value";
@@ -26,6 +26,12 @@ assert.deepEqual([...native.kinds], ["mcp", "limits", "settings"]);
 assert.equal(native.act, undefined);
 assert.equal(native.actions, undefined);
 
+function checkRows(kind: NativeKind, items: readonly NativeRow[]): void {
+  const reply = { runtime: { id: "test-runtime", startedAt: 1 }, kind, revision: "test-revision-1234", items };
+  assert.equal(AGENT_CONTRACTS["native-controls"].output.validate(reply), true);
+  for (const row of items) assert.equal(nativeRowDefect(kind, row), undefined);
+}
+
 const first = await native.read({ kind: "mcp", limit: 1 });
 assert.ok(first.next);
 const second = await native.read({ kind: "mcp", limit: 1, position: first.next });
@@ -37,7 +43,7 @@ assert.equal(third.next, undefined);
 const inventory = [...first.items, ...second.items, ...third.items];
 assert.equal(new Set(inventory.map((row) => row.id)).size, 3);
 assert.equal(new Set(inventory.map((row) => row.title)).size, 3);
-for (const row of inventory) assert.equal(nativeRowDefect("mcp", row), undefined);
+checkRows("mcp", inventory);
 assert.ok(inventory.some((row) => "connection" in row && row.connection === "needs-auth"));
 assert.ok(inventory.some((row) => "connection" in row && row.connection === "failed"));
 assert.ok(inventory.some((row) => "tools" in row && row.tools === 1));
@@ -51,12 +57,14 @@ assert.ok(changed.items.some((row) => "connection" in row && row.connection === 
 
 const limits = await native.read({ kind: "limits", limit: 20 });
 assert.equal(limits.items.length, 1);
-assert.equal(nativeRowDefect("limits", limits.items[0]), undefined);
+checkRows("limits", limits.items);
 assert.match(JSON.stringify(limits.items[0]), /"used":14,"limit":100/);
+replies.get_context_usage = { totalTokens: 101, maxTokens: 100 };
+await assert.rejects(native.read({ kind: "limits", limit: 20 }), /valid context token counts/);
 
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);
-for (const row of settings.items) assert.equal(nativeRowDefect("settings", row), undefined);
+checkRows("settings", settings.items);
 assert.doesNotMatch(JSON.stringify(settings.items), new RegExp(hidden));
 assert.ok(settings.items.every((row) => "editable" in row && row.editable === false));
 
