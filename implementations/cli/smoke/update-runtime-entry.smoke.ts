@@ -1,6 +1,6 @@
 // After building, run with pnpm exec tsx implementations/cli/smoke/update-runtime-entry.smoke.ts.
 import strictAssert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -8,12 +8,14 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import type { ExtensionsManifest } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
 
 const currentClosure = /installed package closure is current/;
 const integrityOf = (archive: Buffer): string => `sha512-${createHash("sha512").update(archive).digest("base64")}`;
+const exec = promisify(execFile);
 
 function run(args: string[], cwd: string, env: NodeJS.ProcessEnv, onSpawn?: (child: ReturnType<typeof spawn>) => void): Promise<{ status: number | null; output: string; stdout: string }> {
   return new Promise((resolveRun, reject) => {
@@ -83,10 +85,9 @@ export async function repairRuntimeEntry(assert: typeof strictAssert): Promise<v
     `, cliEntry], home, env);
     const added = await cli("ext", "add", `${pkg}@${version}`);
     assert.equal(added.status, 0, added.output);
-    const metadata = spawnSync("npm", ["view", `${pkg}@${version}`, "dist.integrity", "--json"], {
-      cwd: home, env, encoding: "utf8", shell: process.platform === "win32", timeout: 30_000,
+    const metadata = await exec("npm", ["view", `${pkg}@${version}`, "dist.integrity", "--json"], {
+      cwd: home, env, shell: process.platform === "win32", timeout: 30_000,
     });
-    assert.equal(metadata.status, 0, metadata.stdout + metadata.stderr);
     assert.equal(JSON.parse(metadata.stdout), integrityOf(archive));
     const root = await cli("ext", "root");
     assert.equal(root.status, 0, root.output);
@@ -253,8 +254,8 @@ async function repairPackedOffline(assert: typeof strictAssert, repo: string, ve
     origin = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
     env.npm_config_registry = origin;
     await success("ext", "add", `${pkg}@latest`);
-    const metadata = spawnSync(npm.stdout.trim(), ["view", `${pkg}@${version}`, "--json"], { env, encoding: "utf8", timeout: 30_000 });
-    assert.equal(metadata.status, 0, metadata.stdout + metadata.stderr);
+    const metadata = await exec(npm.stdout.trim(), ["view", `${pkg}@${version}`, "dist.integrity", "--json"], { env, timeout: 30_000 });
+    assert.equal(JSON.parse(metadata.stdout), integrityOf(archive));
     await new Promise<void>(close => registry.close(() => close()));
     env.npm_config_offline = "true";
     const root = (await success("ext", "root")).stdout.trim();
