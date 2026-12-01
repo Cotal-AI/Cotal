@@ -476,7 +476,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `agentEndpoint` | `PresenceAgentEndpoint` | MAY | `{ interrupt, turn, images, usage, setModel?, sent?, steer?, options?, setOption?, nativeControls?, nativeActions? }`, four required booleans and optional ones: which `agent` endpoint commands this process serves now (§13.22). `interrupt` and `turn` are true only while the connector would accept that call, `images` only with `turn` and when the harness takes images, `usage` only while the connector reports the harness's usage, `setModel` only while the connector can switch the harness's model, `sent` only while the process keeps a read-back copy of what its owner sent it, `steer` only while the connector resolves displayed runs to native turns and hands words over with the harness's own expected-turn guard, `options` only while the connector reads the harness's settings, `setOption` only while it also writes them, `nativeControls` only while the connector reads at least one native control kind on a mesh that authenticates the owner, and `nativeActions` only while it also carries out at least one native action. A false flag means that call answers `unimplemented`, or `{ supported: false }` for `usage`. A process that predates a flag omits it, and a reader reads its absence as false. It follows what the connector runs at the moment, so it can change within a lifecycle, and the process writes presence when it does. Present under the same gate as `prompts`, with all four flags false when the process serves the endpoint and runs none of them. An offline record omits it. Absent means the process serves none of them. It carries no authority: a caller still gets the endpoint's own answer |
 | `sent` | `PresenceSent` | MAY | `{ waiting, seq }`, what this process's read-back store holds (§13.22): `waiting` counts the items it holds `queued`, the launch's first command included, and `seq` is the store's, which moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. It restarts with the store, so it means something only together with `runtime.id`. It carries no item and no authority. An offline record omits it. A reader learns from it that it should read `sent` |
 | `options` | `PresenceOptions` | MAY | `{ seq }`, the agent's settings counter (§13.22): it moves on every change `options` would show, including when a write is left unsettled and when one settles. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.options` is true: the process removes it when it stops serving `options` and shows it again when it serves `options` again. An offline record omits it. It carries no setting and no authority |
-| `nativeControls` | `PresenceNativeControls` | MAY | `{ seq }`, the agent's native controls counter (§13.22): it moves on every native change the connector detects and every change of an action's state. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.nativeControls` is true. An offline record omits it. It carries no row, no state, no URL and no authority. A harness whose changes the connector cannot detect still moves it on its own actions only, so a reader also reads again when it opens a panel, after a write settles, on an explicit refresh and after it reconnects |
+| `nativeControls` | `PresenceNativeControls` | MAY | `{ seq }`, the agent's native controls counter (§13.22): it moves on every native change the connector detects and every change of an action's state. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.nativeControls` is true: the process writes the flag and the counter in one record. An offline record omits it. It carries `seq` and nothing else: no row, no state, no URL and no authority. A reader keeps only `seq`, and drops the counter from a record whose `agentEndpoint.nativeControls` is not true. A harness whose changes the connector cannot detect still moves it on its own actions only, so a reader also reads again when it opens a panel, after a write settles, on an explicit refresh and after it reconnects |
 | `ts` | number | MUST | epoch ms of last heartbeat |
 
 `AgentCard`:
@@ -6807,7 +6807,7 @@ validators of §13.2, so `<pUid>` is a lifecycle UID and no row can name the sen
 | Mint | Serve rows | Caller rows |
 | --- | --- | --- |
 | User-auth, ledger row of kind `managed-agent` | yes | none |
-| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe`, `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and `set-option`, and the reply read |
+| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 11 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action` and `native-action-state`, and the reply read |
 | Static `agent` mint | yes, unless the issuance it renews was made without them (§13.15) | none |
 | Static `agent-caller` mint | no | the same `owner` rows and the reply read |
 | Open mesh | no rows exist | |
@@ -7627,7 +7627,14 @@ renders: each action at most once in a row and of the row's kind; a `catalog` MC
 `limit`; each row id at most once in a page.
 
 `revision` names one kind's view in this runtime. A detectable native change makes every earlier
-revision stale and forgets every cursor. `native-action` names the revision it was offered under,
+revision stale and forgets every cursor, and so does a serve that stops or starts: a read still in
+flight then answers `failed-precondition`, `not-executed`, and leaves no cursor and no view behind. A
+revision is never reissued after a change, even when the connector names the same view again. A
+`history` page belongs to the `sessions` view its `resourceId` came from, and a changed `sessions`
+view ends its paging. Of two first pages of one kind, the one requested later holds admission; the
+other answers `failed-precondition`. The agent validates a whole page and measures the reply before it
+keeps any cursor or view of it, and keeps its own copy of each row's offers and choices, so a row
+the connector changes afterwards changes nothing it admits. `native-action` names the revision it was offered under,
 and is refused before the harness is asked, `not-executed`, and without binding its key:
 
 | Case | Result |
@@ -7637,8 +7644,8 @@ and is refused before the harness is asked, `not-executed`, and without binding 
 | The mesh does not authenticate the owner, or the connector serves no native controls now | `unimplemented` |
 | The agent is stopping | `unavailable` |
 | `key` names an earlier action with another action, resource, revision or args | `bad-request` |
-| `key` names an earlier action, from another envelope | `failed-precondition`; its state stays readable |
-| `key` names an earlier action, from the same envelope | that action's current state, `ok` |
+| `key` names an earlier action, from another envelope or another caller | `failed-precondition`; its state stays readable |
+| `key` names an earlier action, from the same caller triple and the same envelope `id` | that action's current state, `ok` |
 | The connector does not carry out this action | `unimplemented` |
 | The runtime holds 256 action records | `resource-exhausted` |
 | `revision` is not the latest view of the action's kind | `failed-precondition` |
@@ -7668,13 +7675,21 @@ type NativeActionState =
 
 `code` is one of `bad-request`, `not-found`, `failed-precondition`, `permission-denied`,
 `unavailable`, `unimplemented` and `resource-exhausted`; `reason` is one line of 1 to 240 code
-points. The agent waits at most 10 s for the harness: an action it has not answered by then reads
-`unknown`, and a later native outcome moves it to `applied` or `refused`. `applying` and
-`authorizing` move the same way. `url` is an `https` URL of at most 2048 bytes, with no user info
-and no fragment, that the owner opens once to sign in on the agent's host; it appears only in a
-`native-action` or `native-action-state` reply, never in presence, a log, an event or a message, and
-once `expiresAt` passes, at most 300 s after it was issued, the state reads `unknown` and the URL is
-gone. A `preview` changes nothing and expires within 120 s; `checkpoint-restore` takes its key.
+points, the agent's own, never the harness's words. The agent waits at most 10 s for the harness:
+an action it has not answered by then reads `unknown`, a later answer to the hand-over changes
+nothing, and only a later native outcome moves it to `applied` or `refused`. `applying` and
+`authorizing` move the same way. A hand-over answer the agent cannot check (an expiry that is not a
+time, a preview without a boolean `restorable`, a link that breaks the rule below) reads `unknown`.
+No reply, refusal message or log line carries connector text: an error, a refusal reason or a
+reason the connector serves nothing now stays with the connector.
+
+`url` matches `^https://[A-Za-z0-9\[-][!$-?A-~]*$` and is at most 2048 bytes: lowercase `https`,
+then printable ASCII with no `"`, no `#` (no fragment) and no `@` (no user info). The agent
+and every reader check this same rule. The owner opens it once to sign in on the agent's host. It
+appears only in a `native-action` or `native-action-state` reply, never in presence, a log, an event
+or a message. Once `expiresAt` passes, at most 300 s after it was issued, the state becomes
+`unknown`, the URL is gone and the presence counter moves, whether or not anyone read it. A
+`preview` changes nothing and expires within 120 s; `checkpoint-restore` takes its key.
 `native-action-state` answers the current state of a key this runtime holds, and `not-found` for one
 it does not. A caller whose `native-action` reply was lost reads it there on the same runtime, and
 never sends the action again under a new key. Records last as long as the runtime, settled ones
