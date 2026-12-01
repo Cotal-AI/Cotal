@@ -8496,9 +8496,10 @@ For this section, a **member** is a person with active membership recorded by th
 space authority, not a participant who has joined a channel. A **space owner** is a member that
 authority recognizes as authorized to administer access across the space. The **member defaults**
 are the baseline permissions for a member acting as a person. They include `tags` and `access`.
-An agent's **Manager persona** (§13.6) is its launch configuration, not the member defaults.
-The default persona holds `tags` and `access`. An agent whose persona does not list a permission
-does not hold that permission. The permissions are scoped like other access: rules can narrow or
+An agent's **Manager persona** (§13.7) is its launch configuration, not the member defaults.
+The **default persona** is the agent persona used when no other persona is selected. It holds
+`tags` and `access`. An agent whose persona does not grant a permission does not hold it. The
+later interface MUST define how a persona grants these permissions. Rules can narrow or
 forbid either management action, and a person can withdraw either permission from an agent under
 their authority. An agent's management actions MUST stay within its own reach and never reach
 past the person it acts for.
@@ -8517,9 +8518,12 @@ one acting for the space owner, can write rules only for agents under its own ow
 does not expand that reach: this test is on `who`, not `which`. The authority MUST reject an
 out-of-reach exact subject at write time and MUST restrict tag matches to the writer's reach at
 evaluation time. `which` can name a person without widening who the writer can govern. Removal
-requires the remover's reach to cover the rule and MUST NOT let a member remove an owner-wide
-rule. These checks apply to grants and forbids alike. A writer does not need to hold an action
-to forbid it.
+requires the remover's reach to cover the rule. An **owner-wide rule** is one written by the
+space owner acting as a person, with a `who` selector that can reach any person or any agent
+that the writer does not own. Only a space owner acting as a person may remove an owner-wide rule.
+A rule is not owner-wide just because the space owner wrote it. These checks apply to grants and
+forbids alike.
+A writer does not need to hold an action to forbid it.
 For both grants and forbids of `call`, the writer MUST also act as the proved owner of the
 targeted service instance under §13.1 and §13.15. Ownership of the calling agent, membership,
 space ownership, and possession of a callable command do not supply service owner authority. A `call` grant
@@ -8535,15 +8539,17 @@ recorded reach, including eligible subjects that could match later, not a copy w
 narrowed to the editor's. For example, an ordinary member cannot edit a tag referenced by an
 owner-wide rule. The check applies to both effects even when other required tags do not match or
 no principal's effective access would change. On a committed policy snapshot, an
-edit checks each distinct referencing rule once. The worst case is every rule in the space. The
-authority MUST refuse an edit if it cannot enumerate all referencing rules or verify the editor's
-authority for them. The check and the write MUST use the same policy revision. If a concurrent
-write changes the candidate set or the editor's authority, the authority MUST recheck before commit.
+edit checks each distinct referencing rule once. The authority MUST exclude an agent-authored
+rule from this check if it verifies that the rule's recorded lifecycle has ended. The worst case
+is every rule in the space. The authority MUST refuse an edit if it cannot enumerate all
+referencing rules or verify the editor's authority for each rule not excluded. The check and the
+write MUST use the same policy revision. If a concurrent write changes the candidate set or the
+editor's authority, the authority MUST recheck before commit.
 
 If any check fails for lack of authority, the authority MUST refuse before changing the tag. The
 later write interface MUST return an `EndpointReply` (§13.3) with `ok: false`, `error.code` set to
 `permission-denied`, an `error.message` naming the blocking rule ID, and `error.outcome` set to
-`not-executed`. Its `error.details` MUST include
+`not-executed`. An entry of `error.details` MUST be
 `{ kind: "ai.cotal.access.tag-edit-rule", ruleId }`, naming one blocking rule by its stored ID.
 The detail MUST NOT include the rule's selectors, action, effect, or author. This reply does not
 grant access to the rule record.
@@ -8621,9 +8627,12 @@ return a forbidden message. Consumer fetch names a stream and a reader, not a ch
 authority MUST ensure that a client cannot bind or fetch from a
 consumer whose filter or buffered content includes forbidden messages. The trusted reader MUST
 check the effective broker credential and committed policy as specified in §9 item 6, including
-for previously enqueued copies. Elevated observer or admin profiles MUST NOT retain unfiltered
-channel body reads for a governed person when those reads would bypass a forbid. Section 9's
-separate stream metadata surface does not grant access to message bodies or stored tag records.
+for previously enqueued copies. For a governed person, this section narrows the Observer and
+Admin channel rows in Appendix B. The issuer MUST enforce forbids on `P.chat.>` live reads and
+on CHAT consumer creation and fetch grants. It MUST omit the wide CHAT history rows if a
+forbid cannot be enforced through disjoint grants, and MAY serve those reads through a trusted
+history reader instead. Section 9's separate stream metadata surface does not grant access to
+message bodies or stored tag records.
 A `read` forbid does not hide channel names, sender IDs, or counts exposed by that surface.
 
 The §13.9 JWT policy gate (16 KiB in the reference deployment) applies to rule-derived JWTs.
@@ -8632,6 +8641,9 @@ applicable §13.9 transport bounds. For a callout, the full sealed response MUST
 of the cluster-asserted and connection `max_payload` bounds. The signed denial requirements of
 §13.9 still apply. The issuer MUST NOT truncate a list, drop a deny, or issue a broader credential.
 Equivalent compression is permitted only if it preserves all access bounds.
+The reference callout records the issuance before it checks the sealed response size, a known
+gap against this section's pre-record check. Recording an issuance does not prove that the
+broker received or accepted the response.
 
 ### 15.5 Policy changes and credential replacement
 
@@ -8690,7 +8702,7 @@ fresh owner approval. This does not authorize a revoked principal to wake or rec
 ### 15.6 Audit trail
 
 The authority MUST append an audit record in the same store for every committed tag or rule
-write, including creation, replacement, and removal. The mutation and its audit record MUST
+creation or removal. The mutation and its audit record MUST
 commit atomically. A refusal that stores nothing creates no mutation record. A committed write
 whose enforcement is not confirmed still creates one.
 
@@ -8699,9 +8711,10 @@ The authority assigns `seq` as a positive safe integer that increases within the
 never reused. `op` is `write` or `remove`. `writer` uses the verified person or agent identity
 shape of §15.1 and identifies who performed the mutation, not who authored the stored record.
 `at` is the authority's commit time in Unix milliseconds as a positive safe integer. `before`
-and `after` are full snapshots of the tag assignment or access rule. `before` is `null` on
-creation. `after` is `null` on removal. On replacement both snapshots are present and have the
-same record key. The snapshots identify the record even after it is gone.
+and `after` describe the tag assignment or access rule before and after the mutation. On creation,
+`op` is `write`, `before` is `null`, and `after` is the full created record. On removal, `op` is
+`remove`, `before` is the full removed record, and `after` is `null`. The snapshots identify the
+record even after it is gone. This section does not define an in-place replacement.
 
 Only a current space owner acting as an authenticated person may read the audit trail. Holding
 `tags` or `access`, or visibility into the object, does not grant audit access. No policy writer
@@ -9180,7 +9193,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| At merge | **Tags and access rule contract (§9, §15).** Define tag assignments, rule reach and evaluation, authorized tag edits, the audit trail, reader-first rollout, and verified credential replacement. This revision defines no management endpoint and enables no writes. |
+| 2026-12-01 | **Tags and access rule contract (§9, §15, Appendix B), additive.** Define tag assignments, rule reach and evaluation, authorized tag edits, the audit trail, reader-first rollout, and verified credential replacement. This revision defines no management endpoint and enables no writes. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
 | 2026-11-30 | **`options` and `set-option` on the `agent` endpoint (§6, §13.21, §13.22), additive.** The `agent` cluster advances to revision 10 with the owner-only `options` (`agent.options.read`) and `set-option` (`agent.options.write`): the harness's session settings, read fresh from the connector, and one write at a time in turn with `set-model`. A write the harness has not answered shows as `unsettled` until its own late answer. Presence `agentEndpoint` gains optional `options` and `setOption` flags, and a new `options: { seq }` field moves on every change a read would show. The earlier commands and their digests are unchanged. |
 | 2026-11-30 | **`steer` on the `agent` endpoint (§6, §13.9, §13.21, §13.22), additive.** The `agent` cluster advances to revision 9 with the owner-only `steer`, capability `agent.turn.steer`: the owner's words for the turn the agent is running, for a named run, with a key that binds when the words are handed over and then keeps its first answer. One steer is with the harness until the harness answers it; a second delivery of one envelope answers what the first answered; the agent holds at most 256 steer records; nothing is handed over once the agent starts to stop; `text` is 1 to 16,384 code points. Presence `agentEndpoint` gains an optional `steer` flag, read as false when absent. §13.9 counts one `owner` row for `describe` and each owner command, and binds `MAX_MINTED_JWT_BYTES` to CONNECT credentials only. The earlier commands and their digests are unchanged. |
