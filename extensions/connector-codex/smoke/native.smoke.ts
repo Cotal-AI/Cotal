@@ -64,7 +64,7 @@ function laneFor(host: FakeHost): NativeLane {
   lane.attach(codexNative(() => host), true);
   return lane;
 }
-const caller = { self: false, envelopeId: "env", runtimeId: "rt-codex" };
+const caller = { self: false, caller: "owner.web.uid", envelopeId: "env", runtimeId: "rt-codex" };
 const budget = () => ({ deadlineMs: 30_000, receivedAt: performance.now() });
 async function read(lane: NativeLane, kind: string, extra: Record<string, unknown> = {}) {
   return lane.read({ runtimeId: "rt-codex", kind, ...extra } as never, budget(), caller);
@@ -214,7 +214,7 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
 
   const host2 = new FakeHost(base());
   const lim = await read(laneFor(host2), "limits");
-  check("limits: without a login the read is unavailable with Codex's reason, not an empty page", !lim.ok && lim.code === "unavailable" && /authentication required/.test(lim.message), lim);
+  check("limits: without a login the read is unavailable, not an empty page, and Codex's own words stay out of the reply", !lim.ok && lim.code === "unavailable" && !/authentication required/.test(lim.message), lim);
   const withLimits = await page(laneFor(new FakeHost({ ...base(), "account/rateLimits/read": () => ({ ordinaryUsageAllowed: true, rateLimits: {}, accountId: "acct-9", rateLimitsByLimitId: { codex: { limitId: "codex", limitName: null, primary: { usedPercent: 42.5, windowDurationMins: 300, resetsAt: 1796120000 }, secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: null } } } }) })), "limits");
   check("limits: each window is a percent of 100 with its reset, no account id",
     valid(withLimits) && withLimits.items.length === 2 && withLimits.items[0]?.used === 42.5 && withLimits.items[0].limit === 100 && withLimits.items[0].title === "codex, 5 h window" && typeof withLimits.items[0].resetAt === "string" && withLimits.items[1]?.title === "codex, 7 d window" && !JSON.stringify(withLimits).includes("acct-9"), withLimits.items);
