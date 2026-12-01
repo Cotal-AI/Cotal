@@ -11,7 +11,6 @@ const mcpServers = [
 ];
 const replies: Record<string, Record<string, unknown>> = {
   mcp_status: { mcpServers },
-  get_context_usage: { totalTokens: 14, maxTokens: 100 },
   get_settings: { applied: { effort: "high", model: hidden, secrets: accountKey } },
 };
 const called: string[] = [];
@@ -22,7 +21,7 @@ const native = structuredNative(async ({ subtype }) => {
   return reply;
 }, () => "default");
 
-assert.deepEqual([...native.kinds], ["mcp", "limits", "settings"]);
+assert.deepEqual([...native.kinds], ["mcp", "settings"]);
 assert.equal(native.act, undefined);
 assert.equal(native.actions, undefined);
 
@@ -55,13 +54,6 @@ assert.notEqual(changed.snapshot, first.snapshot);
 assert.deepEqual(changed.items.map((row) => row.id), inventory.map((row) => row.id));
 assert.ok(changed.items.some((row) => "connection" in row && row.connection === "connecting"));
 
-const limits = await native.read({ kind: "limits", limit: 20 });
-assert.equal(limits.items.length, 1);
-checkRows("limits", limits.items);
-assert.match(JSON.stringify(limits.items[0]), /"used":14,"limit":100/);
-replies.get_context_usage = { totalTokens: 101, maxTokens: 100 };
-await assert.rejects(native.read({ kind: "limits", limit: 20 }), /valid context token counts/);
-
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);
 checkRows("settings", settings.items);
@@ -75,6 +67,7 @@ await assert.rejects(native.read({ kind: "mcp", limit: 20 }), /bounded MCP inven
 delete replies.get_settings;
 await assert.rejects(native.read({ kind: "settings", limit: 20 }), /Native read refused/);
 await assert.rejects(native.read({ kind: "history", resourceId: "foreign-private-session", limit: 20 }), /does not serve/);
-assert.ok(called.every((name) => ["get_settings", "get_context_usage", "mcp_status"].includes(name)));
+await assert.rejects(native.read({ kind: "limits", limit: 20 }), /does not serve/);
+assert.ok(called.every((name) => ["get_settings", "mcp_status"].includes(name)));
 
-console.log("structured-native.smoke: 5 groups passed (catalog, paging and privacy, usage, settings, refusal)");
+console.log("structured-native.smoke: 4 groups passed (catalog, paging and privacy, settings, refusal)");

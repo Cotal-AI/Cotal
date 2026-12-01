@@ -6,7 +6,7 @@ import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { readMode } from "./structured-commands.js";
 import { record } from "./structured-transport.js";
 
-const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "limits", "settings"]);
+const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "settings"]);
 const MAX_ROWS = 4096;
 const DISPLAY_NAME = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,119}$/u;
 
@@ -46,12 +46,6 @@ function mcpRows(reply: Record<string, unknown>, salt: Buffer): NativeRow[] {
   }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
-function contextRows(reply: Record<string, unknown>, salt: Buffer): NativeRow[] {
-  const { totalTokens: used, maxTokens: limit } = reply;
-  if (!count(used) || !count(limit) || limit === 0 || used > limit) throw new Error("Claude Code did not report valid context token counts.");
-  return [{ id: rowId(salt, "limits", "context"), title: "Context window", scope: "session", actions: [], unit: "tokens", used, limit }];
-}
-
 function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, salt: Buffer): NativeRow[] {
   const applied = record(reply.applied);
   if (!applied) throw new Error("Claude Code did not report its applied settings.");
@@ -85,7 +79,6 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown):
     let items: NativeRow[];
     switch (query.kind) {
       case "mcp": items = mcpRows(await ask({ subtype: "mcp_status" }), salt); break;
-      case "limits": items = contextRows(await ask({ subtype: "get_context_usage" }), salt); break;
       case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
       default: throw new Error("Claude Code does not serve that native read.");
     }
