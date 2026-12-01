@@ -1,13 +1,18 @@
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import dns from "node:dns";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { killAndAwaitExit } from "@cotal-ai/smoke-kit";
-import { claimUpdateClosureAccess, clearUpdateRecovery, readUpdateRecovery, SEEDED_EXTENSIONS, updateClosureOwner, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { claimUpdateClosureAccess, clearUpdateRecovery, readUpdateRecovery, recordMesh, removeMesh, SEEDED_EXTENSIONS, updateClosureOwner, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
+import { brokerUnavailable } from "../daemon/broker-reachability.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
 import { daemonPaths, EndpointRefusal } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
@@ -53,6 +58,8 @@ function scripted(steps: (Reply | Error)[]) {
 
 // A confirmed broker outage settles only the affected space, not another Manager that is starting.
 {
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  recordMesh({ space: "alpha", server, root, ts: new Date().toISOString(), origin: "manual", mode: "open" });
   const withManagers = (state: "restarting" | "answering"): Reply => ({
     ok: true, v: 1, id: null,
     result: { state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
@@ -64,6 +71,47 @@ function scripted(steps: (Reply | Error)[]) {
   const run = scripted([withManagers("restarting"), withManagers("answering")]);
   await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 5_000 });
   assert.equal(run.calls(), 2, "the unrelated startup must still settle");
+  removeMesh("alpha");
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 4000 }), /hosted Manager alpha: restarting/, "missing registration cannot confirm an outage");
+}
+
+// Probe only a registered endpoint. HTTP refusals and redirects, TLS errors, and a connected
+// socket that never answers are all evidence against calling the broker offline.
+{
+  const requests: { url?: string; auth?: string }[] = [];
+  const edge = createServer((req, res) => {
+    requests.push({ url: req.url, auth: req.headers.authorization });
+    if (req.url === "/hang") return;
+    if (req.url === "/redirect") res.writeHead(302, { location: "/never-follow" }).end();
+    else res.writeHead(403).end();
+  });
+  await new Promise<void>(resolve => edge.listen(0, "127.0.0.1", resolve));
+  const port = (edge.address() as AddressInfo).port;
+  const refused = `ws://127.0.0.1:${await freePort()}`;
+  const probe = (server: string) => brokerUnavailable(server, false);
+  try {
+    const [closed, unsupported, forbidden, redirect, tls, stalled, list] = await Promise.all([
+      probe(refused), probe(`ftp://127.0.0.1:${port}`),
+      probe(`ws://fake:secret@127.0.0.1:${port}/refuse?token=secret#fragment`),
+      probe(`ws://127.0.0.1:${port}/redirect`), probe(`wss://127.0.0.1:${port}`),
+      probe(`ws://127.0.0.1:${port}/hang`), probe(`${refused},ws://127.0.0.1:${port}/list`),
+    ]);
+    assert.deepEqual([closed, unsupported, forbidden, redirect, tls, stalled, list], [true, false, false, false, false, false, false]);
+    assert.ok(requests.some(request => request.url === "/refuse" && request.auth === undefined));
+    assert.ok(!requests.some(request => request.url === "/never-follow"));
+    const originalLookup = dns.lookup;
+    dns.lookup = ((host: string, options: unknown, callback: (...args: unknown[]) => void) => {
+      if (host === "missing.invalid") queueMicrotask(() => callback(Object.assign(new Error("fixture lookup failed"), { code: "ENOTFOUND" })));
+    }) as typeof dns.lookup;
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(await Promise.all([probe("nats://missing.invalid"), probe("nats://stall.invalid")]), [true, true]);
+    } finally { dns.lookup = originalLookup; syncBuiltinESMExports(); }
+    const proxy = process.env.https_proxy;
+    process.env.https_proxy = `http://fake:secret@127.0.0.1:${port}`;
+    try { assert.equal(await probe(refused), false, "a configured proxy makes a direct refusal indeterminate"); }
+    finally { if (proxy === undefined) delete process.env.https_proxy; else process.env.https_proxy = proxy; }
+  } finally { edge.closeAllConnections(); await new Promise<void>(resolve => edge.close(() => resolve())); }
 }
 
 // An old daemon's outage and a new Manager that starts and then crashes do not settle continuity.

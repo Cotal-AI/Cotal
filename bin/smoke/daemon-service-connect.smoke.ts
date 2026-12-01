@@ -144,7 +144,11 @@ const brokerUpdateRepro = process.argv.includes("--broker-update-repro");
 const invalidManagerRepro = process.argv.includes("--invalid-manager-update-repro");
 const wholeHostUpdateRepro = process.argv.includes("--whole-host-update-repro");
 const liveBrokerUpdateRepro = process.argv.includes("--live-broker-update-repro");
-const managerUpdateRepro = brokerUpdateRepro || invalidManagerRepro || wholeHostUpdateRepro || liveBrokerUpdateRepro;
+const liveWssUpdateRepro = process.argv.includes("--live-wss-update-repro");
+const serviceDnsUpdateRepro = process.argv.includes("--service-dns-update-repro");
+const proxyUpdateRepro = process.argv.includes("--proxy-update-repro");
+const tlsUpdateRepro = wholeHostUpdateRepro || proxyUpdateRepro || serviceDnsUpdateRepro || liveWssUpdateRepro;
+const managerUpdateRepro = tlsUpdateRepro || brokerUpdateRepro || invalidManagerRepro || liveBrokerUpdateRepro;
 const deferredActivationEmpty = process.argv.includes("--deferred-activation-empty");
 if (manualAdmissionRace && (!process.argv.includes("--hosting-only") || !process.argv.includes("--update-repro"))) throw new Error("manual admission repro requires --hosting-only --update-repro");
 const setupHintsOnly = process.argv.includes("--setup-hints-only");
@@ -407,16 +411,17 @@ let custodyStatus = 503;
 const custodySubject = (host?: string) => process.argv.includes("--account-recovery-repro") && host !== new URL(idpOrigin).host
   ? { sub: "replacement-owner" }
   : {};
-const privateTls = wholeHostUpdateRepro ? await (async () => {
+const privateTls = tlsUpdateRepro ? await (async () => {
   const { getCACertificates, setDefaultCACertificates } = await import("node:tls");
   const keyFile = join(root, "edge.key"), certFile = join(root, "edge.crt");
-  const result = spawnSync("openssl", ["req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyFile, "-out", certFile]);
+  const result = spawnSync("openssl", ["req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-keyout", keyFile, "-out", certFile]);
   assert.equal(result.status, 0, String(result.stderr));
   const cert = readFileSync(certFile, "utf8");
   setDefaultCACertificates([...getCACertificates("default"), cert]);
   return { key: readFileSync(keyFile), cert, certFile };
 })() : undefined;
 let hostedEdgeUp = true;
+let refuseWebSocketUpgrade = false;
 const hostedSockets = new Set<Socket>();
 const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
   res.setHeader("content-type", "application/json");
@@ -640,11 +645,12 @@ try {
     return { space, auth, store, stateDir, callout };
   }));
   const port = await freePort();
-  const wsPort = wholeHostUpdateRepro ? await freePort() : undefined;
+  const wsPort = tlsUpdateRepro ? await freePort() : undefined;
   const servers = `nats://127.0.0.1:${port}`;
   writeFileSync(join(jsDir, "server.conf"), serverConfig(broker, accounts, { transport: { kind: "plaintext" }, port, wsPort, storeDir: jsDir, maxPayload: SERVICE_AUTHORITY_MAX_BYTES + 1024, extraAccounts: ctx.map((c) => ({ pub: c.callout.account.pub, jwt: c.callout.account.jwt })) }));
   if (wsPort !== undefined) idp.on("upgrade", (request, socket, head) => {
     if (!hostedEdgeUp || request.url !== "/mesh-ws") { socket.destroy(); return; }
+    if (refuseWebSocketUpgrade) { socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return; }
     const upstream = netConnect(wsPort, "127.0.0.1");
     const close = () => { upstream.destroy(); socket.destroy(); };
     socket.on("error", close); upstream.on("error", close); socket.on("close", close); upstream.on("close", close);
@@ -723,7 +729,7 @@ try {
   });
   await new Promise<void>((r) => brokerPath.listen(0, "127.0.0.1", () => r()));
   const brokerPathPort = (brokerPath.address() as AddressInfo).port;
-  const brokerPathUrl = wholeHostUpdateRepro ? `${idpOrigin.replace(/^https:/, "wss:")}/mesh-ws` : `nats://127.0.0.1:${brokerPathPort}`;
+  const brokerPathUrl = tlsUpdateRepro ? `wss://${serviceDnsUpdateRepro ? "localhost" : "127.0.0.1"}:${new URL(idpOrigin).port}/mesh-ws` : `nats://127.0.0.1:${brokerPathPort}`;
   const cutBrokerPath = () => { brokerPathUp = false; for (const s of pathSockets) s.destroy(); pathSockets.clear(); };
   for (const [i, c] of ctx.entries()) {
     const face = await relay(c.space, svc[i]!.publicUrl!.replace(/\/$/, ""));
@@ -2206,8 +2212,8 @@ try {
       let secondDelivery: Awaited<ReturnType<typeof startDeliveryService>> | undefined;
       // Like remote-manager-goal-reader: this owned loopback stack is plaintext, while the public
       // face advertises production TLS. Pin the fixture transport explicitly, with a warm policy.
-      recordMesh({ ...original, server: published.server, tlsRequired: wholeHostUpdateRepro, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString(), userAuth: { ...published.userAuth, remote: true, sentinelCredsPath: original.userAuth!.sentinelCredsPath } });
-      const discovery = { ...published, space: ON, tlsRequired: wholeHostUpdateRepro, userAuth: { ...published.userAuth, endpoints: { url: `${idpOrigin}/space/${ON}` } } };
+      recordMesh({ ...original, server: published.server, tlsRequired: tlsUpdateRepro, policyCheckedAt: new Date(Date.now() + 3600_000).toISOString(), userAuth: { ...published.userAuth, remote: true, sentinelCredsPath: original.userAuth!.sentinelCredsPath } });
+      const discovery = { ...published, space: ON, tlsRequired: tlsUpdateRepro, userAuth: { ...published.userAuth, endpoints: { url: `${idpOrigin}/space/${ON}` } } };
       catalogSpace = ON; catalogTarget = svc[0]!.publicUrl!.replace(/\/$/, "");
       catalog = { v: 1, account: { idpUrl, issuer: idpOrigin, sub: "machine-owner" }, spaces: [{ id: ON, slug: ON, name: "Daemon smoke", kind: "team", role: "owner", registration: discovery }] };
       removeMesh(ON);
@@ -2240,6 +2246,7 @@ const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.CO
       const env: NodeJS.ProcessEnv = { USER: "smoke", LOGNAME: "smoke", PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rtDir, TMPDIR: scratchParent, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", NO_COLOR: "1" };
       env.PATH = env.PATH!.split(":").filter(entry => entry.startsWith("/")).join(":");
       if (privateTls) env.NODE_EXTRA_CA_CERTS = privateTls.certFile;
+      if (serviceDnsUpdateRepro) env.NODE_OPTIONS = "--dns-result-order=ipv4first";
       const seedBin = join(root, "seed-bin");
       const seedPi = join(seedBin, "pi");
       if (daemonSeedRepro || hostedSeedRepro) {
@@ -2574,13 +2581,15 @@ process.stdin.once('data', () => {
         console.log("  H1 plain stderr", JSON.stringify(err));
         return { code, out, err };
       };
+      let serviceDnsCut = false;
+      let serviceProxy = false;
       const startDaemon = async (managedHome = explicitHome) => {
         const socket = managedHome ? daemonPathsFor(managedHome, env).socket : paths.socket;
         // A mode that pins PATH in the unit runs the daemon with that PATH, as the native service does,
         // so an application installed into a directory only the terminal has stays unseen until setup refreshes it.
         const servicePath = process.argv.includes("--setup-path-repro") || process.argv.includes("--account-setup-journey") || process.argv.includes("--setup-no-connectors-repro") ? JSON.parse(/^Environment=PATH=(.+)$/m.exec(readFileSync(join(root, "config/systemd/user/cotal-daemon.service"), "utf8"))![1]!) as string : env.PATH;
         let recoveryRestarts = 0;
-        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] as const });
+        const launch = () => spawn(cliNode, [cliEntry, "daemon", "serve", ...(managedHome ? ["--daemon-home", managedHome] : [])], { cwd: root, env: { ...env, ...(serviceDnsCut ? { NODE_OPTIONS: "--dns-result-order=ipv6first --no-network-family-autoselection" } : {}), ...(serviceProxy ? { NODE_USE_ENV_PROXY: "1", HTTPS_PROXY: "http://127.0.0.1:1" } : {}), PATH: servicePath, COTAL_SKIP_CONNECTOR_SEED: "1", ...(!startupFailureRepro && (!upgrading || !process.argv.includes("--generation-process-skew-repro") || process.argv.includes("--generation-marked-repro")) ? { COTAL_DAEMON_NATIVE_SERVICE: "1" } : {}) }, stdio: ["ignore", "pipe", "pipe"] as const });
         let child = launch();
         let errors = "";
         const attach = () => {
@@ -2649,10 +2658,20 @@ process.stdin.once('data', () => {
         if (interferenceAt !== undefined) {
           if (capRecord) rmSync(capRecord, { force: true });
           stallBrokerHandshake = false;
+          refuseWebSocketUpgrade = false;
+          serviceDnsCut = false;
+          serviceProxy = false;
+          if (proxyUpdateRepro && !hostedEdgeUp) {
+            hostedEdgeUp = true;
+            idp.listen(Number(new URL(idpOrigin).port), "127.0.0.1");
+          }
           return;
         }
         interferenceAt = Date.now();
-        if (wholeHostUpdateRepro) {
+        if (serviceDnsUpdateRepro) serviceDnsCut = true;
+        else if (liveWssUpdateRepro) refuseWebSocketUpgrade = true;
+        else if (tlsUpdateRepro) {
+          serviceProxy = proxyUpdateRepro;
           hostedEdgeUp = false;
           cutListener = new Promise<void>(resolve => idp.close(() => resolve()));
           for (const socket of hostedSockets) socket.destroy();
@@ -4157,12 +4176,24 @@ process.stdin.once('data', () => {
           let output = "";
           updater.stdout.on("data", chunk => { output += String(chunk); });
           updater.stderr.on("data", chunk => { output += String(chunk); });
+          let finished = false;
+          const replacementStates = new Set<string>();
+          const observeReplacement = serviceDnsUpdateRepro || proxyUpdateRepro || liveWssUpdateRepro ? (async () => {
+            while (!finished) {
+              const status = await cachedDaemonStatus({ paths });
+              const row = status?.managers?.find(manager => manager.space === ON);
+              if (status?.version === "0.151.3" && row) replacementStates.add(`${row.state}:${row.connection?.state ?? "unconfirmed"}`);
+              await sleep(250);
+            }
+          })() : undefined;
           try {
             const code = await new Promise<number | null>((resolve, reject) => { updater.once("error", reject); updater.once("close", resolve); });
+            finished = true;
+            await observeReplacement;
             const afterRestartMs = interferenceAt === undefined ? undefined : Date.now() - interferenceAt;
             const after = await cachedDaemonStatus({ paths });
             const brokerReachable = await isReachable(brokerPathUrl);
-            console.log("Manager update result", { code, afterRestartMs, version: after?.version, automatic: after?.update?.automatic, brokerReachable, output });
+            console.log("Manager update result", { code, afterRestartMs, version: after?.version, automatic: after?.update?.automatic, brokerReachable, replacementStates: [...replacementStates], output });
             assert.notEqual(after?.pid, before?.pid);
             assert.notEqual(afterRestartMs, undefined, "the test must change conditions at replacement");
             if (wholeHostUpdateRepro) {
@@ -4171,7 +4202,14 @@ process.stdin.once('data', () => {
               }
               assert.equal(await isReachable(servers), true, "the backing broker still answers outside the cut edge");
             }
-            if (brokerUpdateRepro || wholeHostUpdateRepro) {
+            if (serviceDnsUpdateRepro || proxyUpdateRepro || liveWssUpdateRepro) {
+              assert.equal(brokerReachable, true, "the restored Manager has a reachable broker");
+              if (serviceDnsUpdateRepro) assert.ok(replacementStates.has("restarting:unreachable"), "the replacement reported an outage that the updater did not confirm");
+              else assert.deepEqual([...replacementStates].filter(state => state.startsWith("restarting:")), ["restarting:unconfirmed"], "the candidate must not report proxy ambiguity or a WSS response as an outage");
+              check("unconfirmed outage blocks publication and restores the answering predecessor", code === 1 && after?.version === "0.151.2" && after.update?.automatic === true && after.managers?.find(row => row.space === ON)?.state === "answering", output);
+              assert.match(output, /Restoring verified cotal-ai@0\.151\.2/);
+              assert.doesNotMatch(output, /hosted Manager for .* is not connected/);
+            } else if (brokerUpdateRepro || wholeHostUpdateRepro) {
               check("a failed broker dial does not delay activation or pause automatic updates", code === 0 && after?.version === "0.151.3" && after.update?.automatic === true && !brokerReachable && afterRestartMs! < 90_000, output);
               assert.equal(output.split(`hosted Manager for ${ON} is not connected: 127.0.0.1 is not answering`).length, 2, output);
               brokerPathUp = true;
@@ -4192,9 +4230,12 @@ process.stdin.once('data', () => {
               assert.match(output, /Restoring verified cotal-ai@0\.151\.2/);
             }
           } finally {
+            finished = true;
+            await observeReplacement;
             brokerPathUp = true;
             hostedEdgeUp = true;
             stallBrokerHandshake = false;
+            refuseWebSocketUpgrade = false;
             if (capRecord) rmSync(capRecord, { force: true });
           }
           return;

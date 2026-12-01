@@ -546,6 +546,7 @@ const composed: Command = { ...command, async run(args) {
     // so this child keeps the line. The wait itself runs either way.
     const recovery = readUpdateRecovery();
     const currentParent = currentParentWaits(process.env, process.ppid, recovery !== undefined);
+    const parentConfirmsBroker = currentParent || (process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && recovery !== undefined);
     const restartPrepared = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE !== "1" &&
       process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_TARGET_VERSION === version &&
       recovery?.phase === "verified-ready" && recovery.installed === version && recovery.preparedRestart === true &&
@@ -555,7 +556,8 @@ const composed: Command = { ...command, async run(args) {
     await waitForInstalledDaemonGeneration(version, {
       lifecycle: (paths: DaemonPaths, deadline: number) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
       quiet: currentParent,
-      reportConnection: !currentParent && !(process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)),
+      reportConnection: !parentConfirmsBroker,
+      parentConfirmsBroker,
       restartPrepared,
     });
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {
@@ -771,10 +773,11 @@ const composed: Command = { ...command, async run(args) {
     }
   }
   const deadline = Date.now() + 120_000;
+  const parentConfirmsBroker = runtime.generationWaited === true || currentParentWaits(process.env, process.ppid, readUpdateRecovery() !== undefined);
   for (;;) {
     try {
       const reply = await queryDaemon({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
-      if (reply.ok && reply.result.version === expectedVersion && hostedContinuitySettled(reply.result.managers, hostedSpaces, standaloneReconcile && !runtime.generationWaited)) return;
+      if (reply.ok && reply.result.version === expectedVersion && await hostedContinuitySettled(reply.result.managers, hostedSpaces, standaloneReconcile && !runtime.generationWaited, deadline, parentConfirmsBroker)) return;
     } catch (error) {
       if (!isDaemonStatusInterrupted(error) && !(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code))) throw error;
     }
