@@ -311,14 +311,13 @@ side and the writer's scope on it. A rule is never both.
     and in every tag selector its retained tags satisfy, while the channel is absent, for the write
     check and for compiled rows. Its return changes no decision and reissues nobody. An absent channel
     is still listed nowhere. The tags plan's author confirmed this on 1 Dec in place of the sentence of
-    §15.1 under which an absent object matches nothing: tags belong to the channel's name, and what a
-    returning name allows is changed by changing its tags, which is an ordinary fenced tag write.
-    Nothing else adds an object: not a later gain of `access`, and not a new object under the same
-    controller. An object never changes controller under one ID. An endpoint's owner is part of its ID,
-    an agent's permanent ID belongs to one owner, and channels, roles and templates are the space
-    owner's. A feature that moved an agent between owners would have to say what happens to its rules
-    before it ships, under the rule for later kinds. An object that leaves the controller leaves the
-    rule.
+    §15.1 under which an absent object matches nothing: rules and tags belong to the channel's name, and
+    what a returning name allows is changed by changing them, which is an ordinary fenced write. Nothing
+    else adds an object: not a later gain of `access`, and not a new object under the same controller.
+    An object never changes controller under one ID. An endpoint's owner is part of its ID, an agent's
+    permanent ID belongs to one owner, and channels, roles and templates are the space owner's. A
+    feature that moved an agent between owners would have to say what happens to its rules before it
+    ships, under the rule for later kinds. An object that leaves the controller leaves the rule.
 
   A member whose `access` on Blue was withdrawn cannot write a rule on Blue because they still hold
   it on Green. A refused write says why in its preview. Base §15.2 tests reach on `who` only, so
