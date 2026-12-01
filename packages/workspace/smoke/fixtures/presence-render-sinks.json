@@ -3921,7 +3921,7 @@
     {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "derived-output",
-      "anchor": "this.ep.setStatus(status, activity)",
+      "anchor": "this.ep.setStatus(status, activity ===",
       "class": "non-render/control",
       "rationale": "Connector lifecycle: hands the status to the embedded endpoint, which owns the wire protocol; no rendering."
     },
