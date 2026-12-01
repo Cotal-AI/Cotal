@@ -14,6 +14,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const versions = ['0.151.2', '0.151.3'];
@@ -117,6 +118,17 @@ function copyTree(src, dst, skip = new Set()) {
 function writeJson(path, value) {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx' });
 }
+function retagRetainedWorker(dst, sourceVersion, version) {
+  const path = join(dst, 'dist/engine/worker-entry.retained.js');
+  const bytes = readFileSync(path);
+  const newline = bytes.indexOf(0x0a);
+  const code = bytes.subarray(newline + 1);
+  const digest = createHash('sha256').update(code).digest('hex');
+  if (newline < 0 || !code.length || bytes.subarray(0, newline).toString('utf8') !== `// retained worker ${JSON.stringify(sourceVersion)} ${digest}`)
+    throw new Error('The workspace retained workflow worker does not match its language package or build checksum');
+  // The fixture package manifest is relabeled below. Keep the verified worker code and checksum.
+  writeFileSync(path, Buffer.concat([Buffer.from(`// retained worker ${JSON.stringify(version)} ${digest}\n`), code]));
+}
 function copyPackage(src, dst, version, isRoot = false, nested = []) {
   const meta = json(join(src, 'package.json'));
   const local = workspace.get(meta.name);
@@ -128,6 +140,7 @@ function copyPackage(src, dst, version, isRoot = false, nested = []) {
     copyTree(join(local, 'dist'), join(dst, 'dist'));
     const current = json(join(local, 'package.json'));
     if (current.exports !== undefined) meta.exports = current.exports;
+    if (meta.name === '@cotal-ai/lang') retagRetainedWorker(dst, current.version, version);
   }
   delete meta.devDependencies;
   delete meta.scripts;
