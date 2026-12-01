@@ -119,6 +119,21 @@ async function settings(p: SeatProbe): Promise<CellResult> {
   return result(22, "native settings and permissions", ok ? "pass" : "fail", `account rows ${accounts.items.length}; session rules ${rules.items.length}; settings ${settings.items.length}; readonly fixture ${ok}`);
 }
 
+async function observeGoal(p: SeatProbe, ms: number, waitForGoal: boolean): Promise<Extract<NativeControlsOutput, { kind: "tasks" }> | undefined> {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) {
+    try {
+      const page = await read(p, "tasks");
+      if (page.kind !== "tasks") throw new Error("OpenCode did not return the task view");
+      if (!waitForGoal || page.items.length > 0) return page;
+    } catch (error) {
+      // A real goal transition can move the native generation between the two harness reads.
+      if (!(error instanceof AgentCallFailed) || error.code !== "failed-precondition" ||
+          error.message !== "the view changed while it was read; read from the first page") throw error;
+    }
+  }
+  return undefined;
+}
+
 async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "native OpenCode goal";
   if (!ctx.openCodeGoalExpected) {
@@ -126,20 +141,17 @@ async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     return result(23, name, answer === absent ? "not-served" : "fail", `tasks ${answer}`);
   }
   if (route() !== "mock") return result(23, name, "no-evidence", "the operator route has no disposable goal fixture");
-  const before = await read(p, "tasks");
-  if (before.kind !== "tasks" || before.items.length !== 0) return result(23, name, "fail", "a fresh session did not report an empty goal");
+  const before = await observeGoal(p, ctx.turnMs, false);
+  if (!before || before.items.length !== 0) return result(23, name, "fail", "a fresh session did not report an empty goal");
   const marker = token("PRIVATE-OPENCODE-GOAL");
   ctx.delayNextMockReply?.(10_000);
   await p.mesh.agentCall(p.seat, "command", { target: "command", name: "goal", args: `Report ${marker} without using tools.` });
-  for (const end = Date.now() + ctx.turnMs; Date.now() < end; await sleep(250)) {
-    const page = await read(p, "tasks");
-    if (page.kind !== "tasks" || page.items.length === 0) continue;
-    const row = page.items[0];
-    const ok = page.items.length === 1 && row?.taskType === "goal" && row.state === "running" && row.scope === "session" &&
-      row.title === "Goal" && !row.actions.length && !row.description && !JSON.stringify(page).includes(marker) && page.revision !== before.revision;
-    return result(23, name, ok ? "pass" : "fail", `empty then running goal ${ok}; no objective, reason or action offered`);
-  }
-  return result(23, name, "fail", "the fixture command did not produce a readable goal");
+  const page = await observeGoal(p, ctx.turnMs, true);
+  if (!page) return result(23, name, "fail", "the fixture command did not produce a readable goal");
+  const row = page.items[0];
+  const ok = page.items.length === 1 && row?.taskType === "goal" && row.state === "running" && row.scope === "session" &&
+    row.title === "Goal" && !row.actions.length && !row.description && !JSON.stringify(page).includes(marker) && page.revision !== before.revision;
+  return result(23, name, ok ? "pass" : "fail", `empty then running goal ${ok}; no objective, reason or action offered`);
 }
 
 function missingKind(n: number, name: string, kind: "checkpoints"): NativeCell {
