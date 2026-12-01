@@ -63,6 +63,7 @@ const root = join(fx.dir, "participant"), controlRoot = join(fx.dir, "control"),
 const project = join(fx.dir, "project"), elsewhere = join(fx.dir, "elsewhere"), store = join(fx.dir, "native-store");
 for (const dir of [join(root, ".cotal", "agents"), controlRoot, join(otherRoot, ".cotal", "agents"), project, elsewhere, store]) mkdirSync(dir, { recursive: true });
 const cwd = realpathSync(project);
+const claudeFork = "claude_fork", claudeFresh = "claude_fresh";
 writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\nagent: sessions-probe\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
@@ -149,7 +150,7 @@ try {
   if (claudeBin) {
     await import("@cotal-ai/connector-claude-code");
     nativeClaude = await claudeSavedSessionFixture(claudeBin, fx.dir, cwd);
-    writeFileSync(join(root, ".cotal", "agents", "claude-fork.md"), "---\nname: claude-fork\nagent: claude\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+    writeFileSync(join(root, ".cotal", "agents", `${claudeFork}.md`), `---\nname: ${claudeFork}\nagent: claude\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
   }
   await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space: a.space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
@@ -429,7 +430,7 @@ try {
       && wrongFolder.data.sessions.supported && wrongFolder.data.sessions.items.length === 0 && fixture.requestCount() === requests);
     const handle = rows[0]?.handle;
     assert.equal(typeof handle, "string", "Claude did not issue a saved-session handle");
-    const launch = { name: "claude-fork", cwd, model: fixture.model, events: false, resume: handle };
+    const launch = { name: claudeFork, cwd, model: fixture.model, events: false, resume: handle };
     await refusedSpawn("Claude owner: a different caller cannot use the handle", second, launch, /issued to another caller/);
     await refusedSpawn("Claude owner: a different folder cannot use the handle", launcher, { ...launch, cwd: elsewhere }, /listed for another directory/);
     await refusedSpawn("Claude owner: an unknown handle cannot start a seat", launcher,
@@ -458,11 +459,11 @@ try {
     cell("Claude owner: refused spawns made no provider requests", fixture.requestCount() === requests);
     cell("Claude owner: refused spawns created no fork and left both originals unchanged", await fixture.onlyOriginals());
     const fork = await call(launcher, "spawn", { ...launch, resume: await relist(), prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
-    cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === "claude-fork", fork.kind);
+    cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === claudeFork, fork.kind);
     cell("Claude owner: the distinct fork has both assistant replies in order", fork.kind === "answered" && await until(() => fixture.hasFork(), 450));
     cell("Claude owner: the fork's model request carries the saved prefix", fixture.providerSawPrefix(fixture.forkToken, true));
     cell("Claude owner: the source transcript is byte-for-byte unchanged", await fixture.sourceUnchanged());
-    const fresh = await call(launcher, "spawn", { name: "claude-fork", identity: "claude-fresh", cwd, model: fixture.model, events: false,
+    const fresh = await call(launcher, "spawn", { name: claudeFork, identity: claudeFresh, cwd, model: fixture.model, events: false,
       prompt: `Reply with ${fixture.freshToken}. ECHO:${fixture.freshToken}` }, 90_000);
     cell("Claude owner: a fresh launch answers without inheriting the saved prefix", fresh.kind === "answered"
       && await until(() => fixture.hasFreshSession(), 450) && fixture.providerSawPrefix(fixture.freshToken, false) && await fixture.sourceUnchanged());
