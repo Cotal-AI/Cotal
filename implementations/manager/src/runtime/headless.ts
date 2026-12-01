@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { signals } from "node:os";
+import { constants } from "node:os";
 import { SpawnRefused, type AgentHandle, type LaunchSpec } from "@cotal-ai/core";
 import { ConnectorDiagnosticReader, GRACE_MS, preferSeatForOomKill } from "@cotal-ai/seat";
 
@@ -15,7 +15,7 @@ export function spawnHeadless(name: string, spec: LaunchSpec, cwd: string): Agen
   const exited = new Promise<void>((resolve) => {
     child.once("close", (code, signal) => {
       clearTimeout(force);
-      exit ??= { code: code ?? undefined, signal: signal ? signals[signal] : undefined, diagnostic: diagnostic.read() };
+      exit ??= { code: code ?? undefined, signal: signal ? constants.signals[signal] : undefined, diagnostic: diagnostic.read() };
       resolve();
     });
   });
