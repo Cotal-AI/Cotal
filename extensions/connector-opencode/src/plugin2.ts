@@ -186,9 +186,11 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // The session's mode, served when the launch installed the cotal agents (options2.ts).
   const modes = process.env.COTAL_OPENCODE_MODES === "1" ? opencodeOptions({ api: opencodeApi, ensureSession, session: () => sessionID }) : undefined;
   const commands = opencode2Commands({
-    api: <T>(path: string, init?: RequestInit, timeoutMs?: number) => opencodeApi<T>(path, init, timeoutMs),
+    api: opencodeApi,
     ensureSession: () => ensureSession(),
     session: () => sessionID,
+    compactSession: () => sessionID === createdSession ? createdSession : undefined,
+    version: process.env.COTAL_OPENCODE_VERSION,
     firstTurnSystem: () => firstTurnSystem(),
     primed: () => { primed = true; },
     signal: controller.signal,

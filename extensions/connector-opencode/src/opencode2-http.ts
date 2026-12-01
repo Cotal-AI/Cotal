@@ -36,7 +36,7 @@ export function privateOpenCodeApi(serverUrl: string, serverAuth: string): OpenC
     if (!res.ok) {
       if (maxJsonBytes === undefined) throw await OpenCodeHttpError.from(res, path);
       await res.body?.cancel().catch(() => undefined);
-      throw new Error(`OpenCode HTTP ${res.status}`);
+      throw new OpenCodeHttpError(res.status, undefined, undefined, `OpenCode HTTP ${res.status}`);
     }
     if (res.status === 204) return undefined as T;
     return (await (maxJsonBytes === undefined ? res.json() : boundedOpenCodeJson(res, maxJsonBytes))) as T;

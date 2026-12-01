@@ -115,7 +115,7 @@ export type Cell = (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>;
 export interface RunCtx {
   readonly turnMs: number;
   readonly nativeExpected: boolean | undefined;
-  readonly openCodeGoalExpected?: boolean;
+  readonly openCode243?: boolean;
   readonly piSettingsExpected?: boolean;
   /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
   readonly otherModel?: string;
@@ -475,7 +475,7 @@ export function nativeRead<K extends PiReadKind>(p: SeatProbe, kind: K, args: Re
 
 const nativeSeq = (p: SeatProbe): number => p.mesh.nativeCounter?.(p.seat)?.seq ?? -1;
 
-async function settledItem(p: SeatProbe, id: string): Promise<SentItemOutput | undefined> {
+export async function settledItem(p: SeatProbe, id: string): Promise<SentItemOutput | undefined> {
   for (const end = Date.now() + 25_000; Date.now() < end; await sleep(350)) {
     const result = await call<SentItemOutput>(p, "sent-item", { id });
     if (!result.ok) return undefined;

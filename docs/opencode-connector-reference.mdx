@@ -62,6 +62,14 @@ execution ran. A stopped execution ends as `session.execution.interrupted`, whic
 as a Stop at the terminal: the messages the turn carried count as delivered, and the next queued
 command runs.
 
+On 2.4.3 the command list includes Compact. It takes no arguments and queues native compaction of
+only this seat's session, without interrupting an active turn. If OpenCode already has a Compact
+request pending, the command refuses rather than count it as a new request. An accepted request stays
+pending until OpenCode records the outcome for its ID. Read the result through `sent-item`; the
+connector returns neither the summary nor the native error. An empty session may report that no
+compaction was applied. If OpenCode does not confirm the outcome within 90 seconds, the result is
+unknown. Other versions do not add this control.
+
 The 1.x plugin runs agent commands too. `GET /command` lists commands and skills in one list, a
 skill with `source: "skill"` and an MCP prompt as a command, and only each entry's name and
 description leave the plugin. Both run through `/session/:id/command` by name, only while no other
