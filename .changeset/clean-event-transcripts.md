@@ -1,5 +1,5 @@
 ---
-"@cotal-ai/connector-core": patch
+"@cotal-ai/cli": patch
 ---
 
-Remove terminal control characters from AG-UI event transcripts while keeping line breaks and tabs.
+Strip terminal controls from incoming `join` messages and human-readable `history` rows without changing JSON output.

@@ -771,10 +771,10 @@ sender id otherwise. `--json` keeps `from.name` as it was sent. A DM row shows i
 name when the roster carries that principal or a message in the window came from it, and that
 name is not only whitespace, and the principal otherwise. `--dms` reads the roster for those
 names, waiting up to two seconds for it. `result.items[].to` is the principal.
-A line break or other control character in a message's text shows as its `\uXXXX` escape in the
-text and `--plain` reports, so a message cannot clear the screen or start a row of its own.
+Text and `--plain` rows omit terminal control characters. Tabs and line breaks appear as
+`\uXXXX` escapes, so a message cannot start a row of its own.
 A row shows the first 500 code units of a longer message and marks the cut with the code units not
-shown. `--json` carries the text as it was sent, in `result.items[].text`. The count is code units,
+shown. `--json` carries the full message text before display filtering, in `result.items[].text`. The count is code units,
 the same measure a cut `watch` line uses.
 
 Retained history is not every message sent. The chat stream keeps a post until its sender has posted
