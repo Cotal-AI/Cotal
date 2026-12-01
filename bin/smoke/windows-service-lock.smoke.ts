@@ -133,7 +133,7 @@ function fixtureDaemon(paths: DaemonPaths, requests: string[]) {
     for (const socket of peers) socket.destroy();
     holder.release();
     const result = await running;
-    if ("error" in result) throw result.error;
+    if (result && "error" in result) throw result.error;
   };
 }
 

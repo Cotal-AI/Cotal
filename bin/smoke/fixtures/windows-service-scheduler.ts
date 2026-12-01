@@ -45,7 +45,7 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: {
       }
       default: assert.fail("unexpected native service tool");
     }
-  }) as typeof childProcess.spawnSync;
+  }) as unknown as typeof childProcess.spawnSync;
   childProcess.execFileSync = ((file: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
     if (basename(file).toLowerCase() !== "powershell.exe" || !options?.env?.COTAL_UPDATE_TASK)
       return Reflect.apply(originalExec, childProcess, [file, args, options]);
