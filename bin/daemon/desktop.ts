@@ -14,7 +14,7 @@ import { InvalidServiceReceipt } from "./install-receipt.js";
 import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
-import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
+import { nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent } from "./repair.js";
@@ -183,7 +183,7 @@ function intentionalStop(target: ReturnType<DesktopBridgeOptions["resolveTarget"
 /** Read only a startup refusal line written during this install attempt, never an earlier launch's log. */
 function attemptStartupRefusal(state: string, attemptStartedAt: number): string | undefined {
   let bytes: Buffer | undefined;
-  try { bytes = readLocalRecordSource(nativeDaemonLog(state), 64 * 1024 + 128, true); }
+  try { bytes = readLocalRecordSource(nativeDaemonLog(state), nativeDaemonLogBytes, true); }
   catch { return undefined; }
   if (!bytes) return undefined;
   const lines = bytes.toString("utf8")
@@ -843,6 +843,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
     const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal}` : ""}`
       : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
+      : e instanceof CommandFailure && (req.op === "update-settings" || req.op === "update-check") && e.native?.code === "OPERATION_FAILED" ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
         ? "You stopped the background service. Start it to run agents on this computer again."
         : stoppedService
