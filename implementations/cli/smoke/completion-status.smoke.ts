@@ -13,7 +13,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { platform, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { assertSmokeSandboxDown, createSuite } from "@cotal-ai/smoke-kit";
 import { privateGroupGap } from "@cotal-ai/workspace";
@@ -114,6 +114,33 @@ function pathWithoutAclReaders(): string | undefined {
   return bin;
 }
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+if (platform() === "win32") {
+  const s = sandbox();
+  const fresh = s.run(["completion", "-j"]);
+  const report = fresh.stdout ? JSON.parse(fresh.stdout) : undefined;
+  check("Windows completion -j succeeds without warnings in a fresh home", fresh.status === 0 && report?.outcome === "ok" && report.warnings.length === 0 && fresh.stderr === "", shown(fresh));
+  for (const shell of ["bash", "zsh", "fish"]) {
+    const row = s.shellOf(report, shell);
+    check(`Windows reports missing ${shell} files without claiming ownership`, row?.state === "missing" && row.ownership === "unrecorded" && row.wiredIn === null, row);
+  }
+  const human = s.run(["completion"]);
+  check("Windows completion succeeds and offers the script instead of managed changes", human.status === 0 && human.stderr === "" && human.stdout.includes("completion script") && !/completion (?:install|uninstall)/.test(human.stdout) && !existsSync(s.xdg), shown(human));
+
+  const folder = join(s.xdg, "cotal");
+  const stub = join(folder, "completion.bash");
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(stub, "# custom stub\n");
+  const existing = s.run(["completion", "-j"]);
+  const partial = existing.stdout ? JSON.parse(existing.stdout) : undefined;
+  check("An existing Windows completion file stays unreadable, with exit 4", existing.status === 4 && partial?.outcome === "partial" && s.shellOf(partial, "bash")?.state === "unreadable", shown(existing));
+  for (const operation of ["install", "uninstall"]) {
+    const r = s.run(["completion", operation, "bash", "-j"]);
+    check(`Windows completion ${operation} still refuses without changing the stub`, r.status === 2 && codeOf(r.stdout) === "UNSUPPORTED" && readFileSync(stub, "utf8") === "# custom stub\n", shown(r));
+  }
+  finish();
+  process.exit(process.exitCode ?? 0);
+}
 
 // ── Status on a fresh machine ─────────────────────────────────────────────────────────────────────
 {
@@ -819,7 +846,7 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   for (const name of ["plain.yaml", "my team.yaml"]) writeFileSync(join(work, name), "");
   const env = { ...HOST_ENV, HOME: s.home, XDG_CONFIG_HOME: s.xdg, COTAL_HOME: join(s.home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", PATH: `${bin}:${process.env.PATH ?? ""}` };
   const drive = (shell: string, script: string) => spawnSync(shell, shell === "bash" ? ["--norc", "--noprofile", "-c", script] : ["-f", "-c", script], { cwd: work, env, encoding: "utf8", timeout: 60_000 });
-  const bash = (words: string) => drive("bash", `source <(cotal completion script bash); COMP_WORDS=(${words}); COMP_CWORD=$(( \${#COMP_WORDS[@]} - 1 )); _cotal_complete; printf '%s\\n' "\${COMPREPLY[@]}"`);
+  const bash = (words: string, fnArgs = "") => drive("bash", `source <(cotal completion script bash); COMP_WORDS=(${words}); COMP_CWORD=$(( \${#COMP_WORDS[@]} - 1 )); _cotal_complete ${fnArgs}; printf '%s\\n' "\${COMPREPLY[@]}"`);
   const files = bash(`cotal team check ""`);
   check("bash completes file names where the value takes a path, one per file", files.status === 0 && files.stdout.split("\n").filter(Boolean).sort().join("|") === "my team.yaml|plain.yaml", { status: files.status, stdout: files.stdout, stderr: files.stderr.slice(0, 300) });
   const prefix = bash("cotal team check pl");
@@ -832,6 +859,18 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("bash completes an absolute daemon-home directory containing spaces", homes.status === 0 && homes.stdout === `${daemonHome}\n`, { status: homes.status, stdout: homes.stdout });
   const idp = bash(`cotal daemon login --idp ""`);
   check("bash does not offer paths for the daemon's provider URL", idp.status === 0 && idp.stdout.trim() === "", { status: idp.status, stdout: idp.stdout });
+  const prepared = s.run(["space", "create", "completion-check", "--root", work]);
+  check("fixture: prepare a space for bash persona completion", prepared.status === 0, shown(prepared));
+  writeFileSync(join(work, ".cotal", "agents", "two words.md"), "---\nname: release-check\n---\nReview the release.\n");
+  const persona = bash("cotal persona show --space completion-check tw");
+  check("bash completes a persona selector with spaces as one candidate", persona.status === 0 && persona.stdout === "two words\n", shown(persona));
+  const escaped = bash(`cotal persona show --space completion-check 'two\\ w'`, `cotal 'two\\ w'`);
+  check("bash matches a persona selector after a backslash-escaped space", escaped.status === 0 && escaped.stdout === "two words\n", shown(escaped));
+  mkdirSync(join(work, ".cotal", "agents", "directory.md"));
+  const directory = bash("cotal persona show --space completion-check dir");
+  check("bash does not offer a directory as a persona to show", directory.status === 0 && directory.stdout.trim() === "", shown(directory));
+  const listed = s.run(["persona", "--space", "completion-check", "--plain"]);
+  check("the catalog still reports the directory as unreadable", listed.status === 4 && /directory\s+not set\s+user default\s+unreadable/.test(listed.stdout), shown(listed));
   const zshStub = s.run(["completion", "script", "zsh"]).stdout;
   check("the zsh stub calls _files for a path value", /\[\[ "\$directive" == default \]\] && _files/.test(zshStub), zshStub);
   if (spawnSync("zsh", ["-fc", "true"]).status === 0) {
@@ -924,15 +963,19 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     chmodSync(agents, 0o700);
   }
   // A persona file that does not parse leaves the declared set incomplete, so those completions fail
-  // and name it rather than offer part of it. A persona name needs no parse, so it is still offered.
+  // and name it rather than offer part of it.
   writeFileSync(join(agents, "broken.md"), "no frontmatter\n", { mode: 0o600 });
   for (const words of declared) {
     const r = s.run(["__complete", ...words, ""], { COTAL_COMPLETE_DEBUG: "1" });
     check(`${words.join(" ")} fails its completion on a persona file that does not parse and names it`,
       r.status === 1 && r.stdout === "" && r.stderr.includes(`persona "broken" is unparseable`), shown(r));
   }
+  if (process.platform !== "win32") symlinkSync("default.md", join(agents, "linked.md"));
   const names = offered(["persona", "show", "--space", "cc"]);
-  check("persona show still offers the name of a persona file that does not parse", names.status === 0 && names.values.includes("broken") && names.values.includes("default"), shown(names));
+  check("persona show offers readable regular personas, not malformed files or links", exactly(names, ["default"]), shown(names));
+  const remove = offered(["persona", "remove", "--space", "cc"]);
+  check("persona remove can still complete a malformed file by name", remove.status === 0 && remove.values.includes("broken"), shown(remove));
+  if (process.platform !== "win32") rmSync(join(agents, "linked.md"));
   rmSync(join(agents, "broken.md"));
   // A catalog folder that does not exist is an empty catalog.
   renameSync(agents, `${agents}.away`);

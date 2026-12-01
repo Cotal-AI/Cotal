@@ -24,6 +24,7 @@ import net from "node:net";
 import { join, resolve as resolvePath } from "node:path";
 import { makeScratch, assertScratchHeld } from "../../../bin/smoke/_scratch.js";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const scratch = makeScratch("cotal-down-refused-restart-");
 const home = mkdtempSync(join(scratch, "home-"));
@@ -56,8 +57,8 @@ const sandboxEnv = (() => {
 })();
 
 const kids: ChildProcess[] = [];
-async function run(args: string[], cwd = root): Promise<{ status: number | null; out: string; stdout: string }> {
-  const options = { cwd, env: sandboxEnv, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
+async function run(args: string[], cwd = root, extra: NodeJS.ProcessEnv = {}): Promise<{ status: number | null; out: string; stdout: string }> {
+  const options = { cwd, env: { ...sandboxEnv, ...extra }, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
   assertSmokeSandboxDown(sandbox, args, options);
   const cp = spawn(process.execPath, ["--import", TSX_IMPORT, CLI, ...args], options);
   kids.push(cp);
@@ -157,6 +158,16 @@ async function checkContractShortcut(space: string, server: string): Promise<voi
   const contract = await run(shortcut!.replace("<endpoint>", "manager").split(" ").slice(1), caller);
   ok("following the shortcut reads the original space's verified contract",
     contract.status === 0 && contract.stdout.startsWith(`Mesh: ${space}\n`) && contract.stdout.includes("Verified endpoint contract"), contract.out);
+  const inventory = await run(["endpoint", "list", "--live", "--space", space, "--server", server, "--plain"], caller);
+  const add = /^  (cotal ep add .*?) {2,}Save a validated local reference/m.exec(inventory.stdout)?.[1];
+  const show = /^  (cotal ep show .*?) {2,}Read its pinned space/m.exec(inventory.stdout)?.[1];
+  ok("live inventory pins both local commands to the listed space without live options",
+    inventory.status === 0 && add === `cotal ep add <name> --file <reference.json> --space ${space} --plain` &&
+    show === `cotal ep show <name> --space ${space} --plain`);
+  const addedRef = await run(add!.split(" ").slice(1).map(word => word === "<name>" ? "retained" : word === "<reference.json>" ? join(root, "manager-reference.json") : word), caller);
+  const shownRef = await run(show!.split(" ").slice(1).map(word => word === "<name>" ? "retained" : word), caller);
+  ok("following the inventory's add and show commands saves and reads the reference in that space",
+    addedRef.status === 0 && shownRef.status === 0 && shownRef.stdout.startsWith(`Mesh: ${space}\n`) && shownRef.stdout.includes("manager"));
   const restored = await run(["use", space, "--plain"], caller);
   ok("the lifecycle checks keep the original space selected", restored.status === 0, restored.out);
 }
@@ -173,10 +184,8 @@ try {
 
   const referenceFile = join(root, "manager-reference.json");
   writeFileSync(referenceFile, JSON.stringify({ schemaVersion: 1, space, endpoint: "manager" }));
-  for (const name of ["report-a", "retained"]) {
-    const added = await run(["endpoint", "add", name, "--space", space, "--file", referenceFile, "--json"]);
-    ok(`saved ${name} without a running broker`, added.status === 0, added.out);
-  }
+  const added = await run(["endpoint", "add", "report-a", "--space", space, "--file", referenceFile, "--json"]);
+  ok("saved report-a without a running broker", added.status === 0, added.out);
   const unconfirmed = await run(["endpoint", "remove", "report-a", "--space", space, "-j"]);
   const retry: string | undefined = /`([^`]+)`/.exec(JSON.parse(unconfirmed.stdout).error?.remedy ?? "")?.[1];
   ok("the removal confirmation keeps the space and JSON presentation",
@@ -206,7 +215,7 @@ try {
     staleDoc.error?.code === "TARGET_UNAVAILABLE" && staleDoc.error?.message.includes(`pinned instance ${absent} of manager did not answer`) &&
     staleDoc.error.message.includes("500ms --timeout") && staleDoc.error.message.includes("no invocation was sent"), stale.out);
   ok("an unanswered pin advises checking the same space or giving that pin more time",
-    staleDoc.error?.remedy.includes(`cotal endpoint list --live --space ${space}`) && staleDoc.error.remedy.includes("--timeout 10000") &&
+    staleDoc.error?.remedy.includes(`\`cotal endpoint list --live --space ${space} --json\``) && staleDoc.error.remedy.includes("--timeout 10000") &&
     staleDoc.error.remedy.includes("if you expect that instance to answer") && !staleDoc.error.remedy.includes("start the service"), stale.out);
 
   const stopped = await run(["down", "--yes"]);
@@ -218,8 +227,17 @@ try {
   await checkLegacyBrokerPidfile(port);
 
   const inventory = ["endpoint", "list", "--live", "--space", space];
-  const partial = await run([...inventory, "--json"], caller);
+  const inventoryIntake = await openTelemetryIntake();
+  const partial = await run([...inventory, "--json"], caller, { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: inventoryIntake.url })
+    .finally(() => new Promise<void>((resolve) => inventoryIntake.server.close(() => resolve())));
   const partialDoc = JSON.parse(partial.stdout);
+  const inventoryEvents = inventoryIntake.received.filter(row => row.event === "command");
+  const inventoryEvent = inventoryEvents[0];
+  const payload = JSON.stringify(inventoryIntake.received);
+  ok("partial live inventory telemetry names the failed read without its target or saved references",
+    inventoryEvents.length === 1 && inventoryEvent?.errorCode === "OPERATION_PARTIAL" && inventoryEvent?.errorMessage === "the live endpoint inventory could not be read" &&
+    inventoryEvent?.errorStack === null && ![space, "retained", realpathSync(root)].some(value => payload.includes(value)),
+    { exit: partial.status, code: inventoryEvent?.errorCode, diagnosticPresent: Boolean(inventoryEvent?.errorMessage) });
   const stoppedMessage = `"${space}" is stopped; its last operation, \`cotal down\`, completed`;
   const restart = `start it again with \`cotal up\` in ${realpathSync(root)}`;
   ok("stopped live inventory keeps saved references and the classified restart guidance in JSON",

@@ -6,6 +6,7 @@ import { aclEnv, nameEnv, connectorLaunchOptions, eventChannel, firstCommandEnv,
 import { listOpenCode2Models } from "./catalog2.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
 import { opencodeLine } from "./opencode-line.js";
+import { MODE_AGENTS, planAgentConfig } from "./options2.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { OPENCODE_READINESS_TIMEOUT_MS } from "./startup.js";
 
@@ -158,6 +159,15 @@ export const opencodeConnector: Connector = {
   name: "opencode",
   supportsFreshStart: true,
   requires: ["opencode"],
+  // OpenCode publishes no Windows installer, only zips and an npm package.
+  install: {
+    title: "OpenCode",
+    maker: "Anomaly",
+    installers: {
+      darwin: { script: "https://opencode.ai/v2/install", shell: "bash", binDir: "~/.opencode/bin" },
+      linux: { script: "https://opencode.ai/v2/install", shell: "bash", binDir: "~/.opencode/bin" },
+    },
+  },
   supportsModelVariant: true,
   supportsPrompt: true, // OpenCode serves a first turn from an initial message — see buildLaunch
   // OpenCode can spend longer than the generic 30s window bootstrapping a cold server before
@@ -307,9 +317,15 @@ export const opencodeConnector: Connector = {
       cotalAgent[k] = v;
       hasLaunchOptions = true;
     }
+    // The session's mode on OpenCode 2.x (options2.ts): `cotal` for default, and `cotal-plan`, a copy
+    // of it with a plan instruction and edit and bash denied. Installed with the cotal agent, so a
+    // switch never lands on an agent the launch did not make, and the plugin serves the mode only when
+    // they are (COTAL_OPENCODE_MODES). A launch that pins nothing keeps the operator's own default
+    // agent and serves no mode. OpenCode 1.x accepts and ignores the second agent.
     if (model || variant || hasLaunchOptions) {
-      config.agent = { cotal: cotalAgent };
+      config.agent = { cotal: cotalAgent, [MODE_AGENTS.plan]: planAgentConfig(cotalAgent) };
       config.default_agent = "cotal";
+      env.COTAL_OPENCODE_MODES = "1";
     }
 
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);

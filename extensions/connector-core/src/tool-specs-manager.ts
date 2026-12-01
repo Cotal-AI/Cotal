@@ -135,7 +135,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
             subscribe: z.array(z.string()).optional().describe("Channels the helper reads at start. Omit every channel field to take your own read and post grants; pass [] for none."),
             allowSubscribe: z.array(z.string()).optional().describe("Channels the helper may read. Each must be one you may read."),
             allowPublish: z.array(z.string()).optional().describe("Channels the helper may post to. Each must be one you may post to."),
-            capabilities: z.array(z.string()).optional().describe("Capabilities to hand on, such as spawn or run. Each must be one you hold."),
+            capabilities: z.array(z.string()).optional().describe("Capabilities to hand on, such as spawn, run or artifacts. Each must be one you hold."),
             endpoints: z.array(z.object({ endpoint: z.string(), commands: z.array(z.string()).min(1), instanceId: z.string().optional() }).strict()).optional().describe("Endpoint commands to hand on, as { endpoint, commands } entries such as { endpoint: \"com.example.orders\", commands: [\"list\"] }. Each must be one you hold. Add instanceId to hand on a command you hold on one instance of the endpoint."),
             save: z.boolean().optional().describe("Also save this persona to the catalog under `name`, for a broad persona worth reusing. A name already in the catalog is refused before anything starts."),
           })
@@ -263,11 +263,12 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           // The seat launched and only its pin read failed: a partial outcome naming the seat, so the
           // caller knows it is running instead of spawning a second seat.
           if (d?.pinAudit) {
-            const { requested, error, unreported } = d.pinAudit;
+            const { requested, error: auditError, unreported } = d.pinAudit;
             const id = d.id ?? d.actor;
             const manager = d.executor?.lifecycleUid ?? reply.instanceId;
             const state = pending ? "it has not joined the mesh within its readiness window and may still be booting" : "it joined the mesh";
             const audit = unreported ? "was not reported by this manager" : "could not be audited";
+            const error = pinAuditResultError(auditError);
             const message = `${lead} (id ${id}, manager ${manager}${mode ? `, runtime ${mode}` : ""})${d.goalId ? `, accepted goal "${d.goalId}"` : ""}: ${state}, but its model pin ${JSON.stringify(requested)} ${audit} (${error}). ` +
               (pending ? "An identical retry in this session while it is starting returns the same goal. To check on it, inspect it with cotal_invoke on the manager endpoint rather than spawning with different options." : "It is running, so spawning it again would start a second agent. To check which model it runs, inspect it with cotal_invoke on the manager endpoint.");
             return {
@@ -510,7 +511,7 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
         subscribe: z.array(z.string()).optional().describe("Optional active read set written into the persona file. Wins over subscribe: in the prompt's frontmatter."),
         allowSubscribe: z.array(z.string()).optional().describe("Optional read ACL written into the persona file. Wins over allowSubscribe: in the prompt's frontmatter."),
         allowPublish: z.array(z.string()).optional().describe("Optional post ACL written into the persona file. Wins over allowPublish: in the prompt's frontmatter."),
-        capabilities: z.array(z.string()).optional().describe("Optional capabilities written into the persona file, such as spawn or run. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass [] to clear it. Capabilities in the prompt's frontmatter are dropped."),
+        capabilities: z.array(z.string()).optional().describe("Optional capabilities written into the persona file, such as spawn, run or artifacts. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass [] to clear it. Capabilities in the prompt's frontmatter are dropped."),
         endpoints: z.array(z.object({ endpoint: z.string(), commands: z.array(z.string()).min(1), instanceId: z.string().optional() }).strict()).optional().describe("Optional endpoint commands written into the persona file, as { endpoint, commands } entries, with instanceId for a command held on one instance. Each must be one you hold; the manager refuses anything more and writes nothing. A redefine that omits it keeps the saved list, which is checked the same way; pass [] to clear it. Endpoints in the prompt's frontmatter are dropped."),
         announce: z
           .string()
@@ -539,15 +540,16 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       ) {
         try {
           const reply = await agent.definePersona({ name, prompt, instance, model, role, agent: agentType, subscribe, allowSubscribe, allowPublish, capabilities, endpoints, announce });
+          const target = `\`name\` set to \`${name}\`${instance === undefined ? "" : ` and \`instance\` set to \`${instance}\``}`;
           if (reply.definitionOutcome === "unknown") {
-            const readback = `cotal_personas(name="${name}"${instance === undefined ? "" : `, instance="${instance}"`})`;
+            const readback = `Read back with \`cotal_personas\` on the same manager before acting. Pass ${target}.`;
             const message = `The definition outcome for persona \`${name}\` is unknown: ${reply.error ?? "the manager reply was not observed"}. ` +
               `The file may already have been written or may still be written. Do not re-run this definition or spawn it on this result. ` +
-              `Read back with ${readback} on the same manager before acting. A missing readback alone does not prove the write will not land.`;
+              `${readback} A missing readback alone does not prove the write will not land.`;
             return { text: message, structured: { status: "unknown", name, ...(instance === undefined ? {} : { instance }), next: readback, message } };
           }
           if (!reply.ok) return err(`Couldn't define ${name}: ${reply.error ?? "manager refused"}`);
-          const spawnHint = `spawn it with cotal_spawn(name="${name}"${instance === undefined ? "" : `, instance="${instance}"`}) to bring it online`;
+          const spawnHint = `You can bring it online with \`cotal_spawn\`. Pass ${target}.`;
           // The persona is SAVED whenever we get here, so a failed announcement is a partial success,
           // not a failure. Saying "couldn't define" would name the wrong remediation (the caller
           // would fix its spawn capability, which was never the problem) and invite a retry — and a
@@ -562,16 +564,16 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
           if (reply.announceError && reply.announceOutcome === "denied")
             return ok(
               `Persona \`${name}\` saved — but the announcement to #${announce} was REFUSED and did not go out: ${reply.announceError}. ` +
-                `The persona is on disk; do not re-run this call. Check your \`allowPublish\` for #${announce}, then post it yourself if you still want to. You can ${spawnHint}.`,
+                `The persona is on disk; do not re-run this call. Check your \`allowPublish\` for #${announce}, then post it yourself if you still want to. ${spawnHint}`,
             );
           if (reply.announceError)
             return ok(
               `Persona \`${name}\` saved — but I could NOT CONFIRM the announcement to #${announce}: ${reply.announceError}. ` +
-                `It may or may not have been delivered. The persona is on disk; do not re-run this call, and READ #${announce} before posting anything yourself — posting blind is how the channel gets it twice. You can ${spawnHint}.`,
+                `It may or may not have been delivered. The persona is on disk; do not re-run this call, and READ #${announce} before posting anything yourself — posting blind is how the channel gets it twice. ${spawnHint}`,
             );
           // Report the destination when there was one, so the caller can tell a silent define from an
           // announced one without having to go read the channel.
-          return ok(`Persona \`${name}\` saved${announce ? ` and announced on #${announce}` : ""} — ${spawnHint}.`);
+          return ok(`Persona \`${name}\` saved${announce ? ` and announced on #${announce}` : ""}. ${spawnHint}`);
         } catch (e) {
           // A rejected `announce` throws before the manager write, so nothing was saved and the
           // remediation is the argument, not a capability. controlFailure's spawn-capability advice
@@ -647,4 +649,11 @@ export function managerToolSpecs(config: AgentConfig, source: string, env?: Node
       },
     },
   ];
+}
+
+/** A broker denial names the caller's principal and the subject it cannot publish to. Neither is actionable. */
+function pinAuditResultError(error: string): string {
+  return /^permission-denied\b/.test(error)
+    ? "permission-denied: this caller may not read the helper's model pin"
+    : error;
 }

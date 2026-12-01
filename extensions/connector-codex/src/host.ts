@@ -76,9 +76,11 @@ import { codexEventBindings, type CodexEventBinding } from "./codex-events.js";
 import { waitForRollout } from "./agui-rollout.js";
 import { startCotalMcp, MCP_SERVER_NAME, MCP_TOKEN_ENV, type CotalMcpEndpoint } from "./mcp.js";
 import { ASKING_THREAD, configOverrides, mcpOverrides, reasoningTurn } from "./codex-config.js";
+import { guardWidening, startRefusal } from "./fixed-options.js";
 import { launchTui } from "./tui.js";
 import { codexNaming } from "./naming.js";
 import { hostPresence } from "./host-presence.js";
+import { CodexSentRuns } from "./sent-runs.js";
 
 const ERROR_RETRY_INITIAL_MS = 1_000;
 const ERROR_RETRY_MAX_MS = 30_000;
@@ -104,10 +106,13 @@ const ROLLOUT_ATTEMPTS = 40;
  *  launch that fails before the UI is up still says why, on the terminal. */
 let logSink: WriteStream | undefined;
 
-function log(msg: string): void {
-  const line = `[cotal-codex] ${msg}\n`;
+function writeLogLine(line: string): void {
   if (logSink) logSink.write(line);
   else process.stderr.write(line);
+}
+
+function log(msg: string): void {
+  writeLogLine(`[cotal-codex] ${msg}\n`);
 }
 
 /** Say something on the TERMINAL even after the log has moved into the agent's home — for the
@@ -265,6 +270,10 @@ function createDriver(
     bin: codexBin,
     log,
   });
+  // Held to what the launch allows, against a client of the app-server this seat did not check.
+  const policy = { fixed: config.fixedOptions, policed: config.modelPolicy };
+  driver.startGuard = (settings) => startRefusal(policy, settings);
+  guardWidening(driver, policy, log);
   return { driver, prompts };
 }
 
@@ -284,9 +293,12 @@ export async function runCodexHost(): Promise<void> {
   const codexBin = process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || undefined;
   // Validate the operator's launch config BEFORE anything is listening, so a bad launch throws
   // with nothing left behind to reap.
-  const baseOverrides = configOverrides(model, variant, config.askPermissions === true);
+  const baseOverrides = configOverrides(model, variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
+  // Ties each owner turn to the run its event plane shows it in, for the owner's read-back copy.
+  const sentRuns = new CodexSentRuns((id, run) => agent.reportSentRun(id, run));
   const agent = new MeshAgent(config, undefined, {
-    commands: codexCommands(() => driver),
+    writeDiagnostic: writeLogLine,
+    commands: codexCommands(() => driver, { armed: eventPlaneArmed(config), openRun: () => events?.openRun() }, (id, turnId) => sentRuns.turnStarted(id, turnId), { fixed: config.fixedOptions, policed: config.modelPolicy }),
     naming: codexNaming({ bin: codexBin ?? "codex", codexHome, overrides: baseOverrides, model: () => driver.model, launchPrompt: process.env.COTAL_CODEX_PROMPT }),
   });
   // The cotal_* tools must be LISTENING before the child spawns: the child's config names this
@@ -302,7 +314,7 @@ export async function runCodexHost(): Promise<void> {
    *  exists, and because `start()` reaches the broker, work that must not run for a thread that
    *  never publishes. */
   const eventsArmed = eventPlaneArmed(config);
-  const newEventBinding = codexEventBindings(agent, config, { log, meshReadyTimeoutMs: MESH_READY_TIMEOUT_MS });
+  const newEventBinding = codexEventBindings(agent, config, { log, meshReadyTimeoutMs: MESH_READY_TIMEOUT_MS, onRunOpened: (turnId, run) => sentRuns.runOpened(turnId, run) });
   let events: CodexEventBinding | undefined;
   /** The adopted rollout path. A holder binds to ONE path and dies on a second, so every flush
    *  names the file the emitter is already reading rather than re-deriving it, and a NEW thread
@@ -857,9 +869,15 @@ export async function runCodexHost(): Promise<void> {
         await die(`app-server restarted without the cotal tools: ${(e as Error).message}`);
         return;
       }
-      // A crash DURING the initial launch lands here with the mesh side never brought up at all
-      // (the launch tail died before `agent.start()`), so this is also the completion path for it.
-      await comeOnline(tid);
+      // A replacement may own the initial mesh join. If it fails, reap the replacement instead of
+      // letting a rejected readiness wait terminate the host without teardown.
+      try {
+        await comeOnline(tid);
+      } catch (e) {
+        if (superseded(gen)) return;
+        await die(`app-server restarted but ${(e as Error).message}`);
+        return;
+      }
       if (superseded(gen)) return;
       // A restarted thread is a NEW Codex context: it never saw the channel briefing.
       briefed = false;

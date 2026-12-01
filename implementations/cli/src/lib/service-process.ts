@@ -3,8 +3,9 @@ import { spawnBroker } from "./broker-spawn.js";
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, renameSync, rmSync, rmdirSync, unlinkSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { CommandFailure, assertRecordIdentity, shellPath, canonicalRoot, commandIsCotalSupervisor, homeCotalDir, isCommandFailure, maintenanceAdmitsStackWork, readMaintenanceJournal, readProcessCommand, readServiceStopRequest, resolveNativeServiceTarget, loopbackListeners, processGroupMembers, processGroupOf, serviceAdapterReadiness, serviceMetadataDigest, spaceKey, serviceAdapterKernelStopPlan, serviceAdapterKernelStopResult, serviceAdapterStopPlan, serviceAdapterStopAbandonment, serviceAdapterStopRefusal, serviceAdapterStopResult, type ServiceAdapterStopAbandonment, type ServiceAdapterAttempt, type ServiceAdapterKernelStopPlan, type ServiceAdapterPreservedStop, type ServiceAdapterStopPlan, type ServiceAdapterContext, type ServiceDefinitionInput, type ControllerStackView, type OutputWarning, isWorkspaceTargetError, oneLine, targetErrorCode, workspaceErrorParts, type MeshTargetError, type ProcessIdentityRecord } from "@cotal-ai/workspace";
-import { loadCotalConfig, openPrivateAppend, spawnEnvAllow } from "@cotal-ai/core";
+import { CommandFailure, assertRecordIdentity, codeSpan, shellPath, canonicalRoot, commandIsCotalSupervisor, homeCotalDir, isCommandFailure, maintenanceAdmitsStackWork, readMaintenanceJournal, readProcessCommand, readServiceStopRequest, resolveNativeServiceTarget, loopbackListeners, processGroupMembers, processGroupOf, serviceAdapterReadiness, serviceMetadataDigest, spaceKey, serviceAdapterKernelStopPlan, serviceAdapterKernelStopResult, serviceAdapterStopPlan, serviceAdapterStopAbandonment, serviceAdapterStopRefusal, serviceAdapterStopResult, type ServiceAdapterStopAbandonment, type ServiceAdapterAttempt, type ServiceAdapterKernelStopPlan, type ServiceAdapterPreservedStop, type ServiceAdapterStopPlan, type ServiceAdapterContext, type ServiceDefinitionInput, type ControllerStackView, type OutputWarning, isWorkspaceTargetError, oneLine, targetErrorCode, workspaceErrorParts, type MeshTargetError, type ProcessIdentityRecord } from "@cotal-ai/workspace";
+import { loadCotalConfig, openPrivateAppend, ProjectConfigTrustError, spawnEnvAllow } from "@cotal-ai/core";
+import { isTrustedProject, migrateProjectTrust } from "@cotal-ai/workspace";
 import type { SeatCap } from "@cotal-ai/workspace";
 import { refuseRecordedSupervisor } from "./service-supervision.js";
 import { serviceInstallIntents } from "./service-install-intent.js";
@@ -17,9 +18,10 @@ import { instanceProjection, observeServiceProcess, processServiceHost, requireP
 import { maintenanceStackView, STACK_ADAPTER, STACK_DEFINITION, stackMemberRecord } from "./stack-journal.js";
 import { askCustodian, custodiedPlatform, custodyLog, removeCustodyCapability, startCustodiedService } from "./service-custody-win32.js";
 import { seedBeforeLaunch } from "../seed/launch.js";
-import { lastLoggedLine, privateLog } from "./private-log.js";
+import { lastLoggedLine, privateLog, SERVICE_LOG_QUOTE } from "./private-log.js";
 import { inOwnScope } from "./service-scope.js";
 import { targetWords } from "./confirmation-required.js";
+import { retirePreviousBootManagerStop } from "./service-manager-reboot.js";
 
 export const PROCESS_SERVICE_CAPABILITIES = Object.freeze({ multiInstance: true, foreground: true, logs: true, install: false });
 const delay = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
@@ -234,7 +236,7 @@ export function selectServiceInstance(rows: ServiceInstanceSnapshot[], target: {
     const clear = rows.filter(ended).map((row) => `cotal service remove ${definition} --instance ${row.name} --space ${space} --yes`);
     throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `this definition has several instance records; choose --instance with one full ID: ${rows.map((row) => row.name).join(", ")}`, {
       target: { candidates: rows.map((row) => row.name) },
-      remedy: `pass --instance with one of ${rows.map((row) => `${row.name} (${state(row)})`).join(", ")}${clear.length ? `; clear a stopped record you no longer need with ${clear.join("; ")}` : ""}`,
+      remedy: `pass --instance with one of ${rows.map((row) => `${row.name} (${state(row)})`).join(", ")}${clear.length ? `; clear a stopped record you no longer need with ${clear.map(command => codeSpan(command)).join(" or ")}` : ""}`,
     });
   }
   return rows[0];
@@ -264,7 +266,10 @@ function environment(definition: ServiceDefinitionInput): NodeJS.ProcessEnv {
   // The usage telemetry variables and CI reach the service as they reach a seat (docs/telemetry.mdx).
   // NODE_EXTRA_CA_CERTS is the operator's trust in a local CA, which a service dialing the space needs as this command does.
   for (const key of ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR", "COTAL_HOME", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DO_NOT_TRACK", "CI", "COTAL_TELEMETRY", "COTAL_TELEMETRY_DISABLED", "COTAL_TELEMETRY_URL", "NODE_EXTRA_CA_CERTS"]) if (process.env[key] !== undefined) env[key] = process.env[key];
-  if (definition.launch.type === "adapter" && definition.launch.adapter === STACK_ADAPTER.manager) Object.assign(env, spawnEnvironment(String(definition.launch.options.root)));
+  if (definition.launch.type === "adapter" && definition.launch.adapter === STACK_ADAPTER.manager) {
+    if (process.env.COTAL_CODEX_TUI !== undefined) env.COTAL_CODEX_TUI = process.env.COTAL_CODEX_TUI;
+    Object.assign(env, spawnEnvironment(String(definition.launch.options.root)));
+  }
   // Variable names are not secrets, so a missing one is named with the child variable it feeds.
   const missing = Object.entries(definition.envRefs ?? {}).filter(([, source]) => process.env[source] === undefined);
   if (missing.length) {
@@ -284,9 +289,13 @@ function environment(definition: ServiceDefinitionInput): NodeJS.ProcessEnv {
  *  here; a name `spawn.env` gains later reaches a seat once the manager starts again. Only a variable
  *  the environment holds is read, never a member every object inherits, such as `constructor`. */
 function spawnEnvironment(root: string): NodeJS.ProcessEnv {
+  migrateProjectTrust();
   let names: readonly string[];
-  try { names = spawnEnvAllow(loadCotalConfig(root)) ?? []; }
-  catch (error) { throw new CommandFailure("refused", "SCHEMA_INVALID", `${(error as Error).message}; the manager reads spawn.env from it, so no process was launched`, { remedy: "fix the config file, then run the command again" }); }
+  try { names = spawnEnvAllow(loadCotalConfig(root, isTrustedProject)) ?? []; }
+  catch (error) {
+    if (error instanceof ProjectConfigTrustError) throw new CommandFailure("refused", "PERMISSION_DENIED", error.message, { target: { root }, remedy: error.remedy });
+    throw new CommandFailure("refused", "SCHEMA_INVALID", `${(error as Error).message}; the manager reads spawn.env from it, so no process was launched`, { remedy: "fix the config file, then run the command again" });
+  }
   return Object.fromEntries(names.filter((name) => Object.hasOwn(process.env, name)).map((name) => [name, process.env[name]]));
 }
 
@@ -568,6 +577,7 @@ export function assertRestartAdmitted(definition: ServiceDefinitionSnapshot): vo
   const value = definition.record.value;
   if (value.launch.type !== "adapter" || !["nats-broker", "manager-service"].includes(value.launch.adapter)) return;
   const options = value.launch.options, root = canonicalRoot(String(options.root));
+  if (value.launch.adapter === STACK_ADAPTER.manager) spawnEnvironment(root);
   if (!readMaintenanceJournal(root)) return;
   const server = value.launch.adapter === "nats-broker" ? String(options.server) : resolveNativeServiceTarget(root, value.space, options.server as string | undefined).server;
   if (!maintenanceAdmitsStackWork(root, value.space, server, maintenanceStackView(root, value.space)))
@@ -614,12 +624,13 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
     }
     if (options.replacement && rows.length) throw new CommandFailure("refused", "CONFLICT", "the definition already has an instance record; the journaled replacement was not launched beside it", { target: { space: value.space, definition: definition.name, candidates: rows.map((row) => row.name) } });
     const chosen = options.newInstance || options.brokerInstance || options.replacement ? undefined : selectServiceInstance(rows, { space: value.space, name: definition.name }, options.instance, true);
-    // A retained native stop is decided only by its own receipt, so no start probes, reuses or
-    // replaces it, and its record is not written.
     const retained = chosen && retainedStopRequest(chosen.record.value);
-    if (chosen && retained) throw retainedNativeStop(definition, chosen, retained);
+    const rebootedManager = chosen && !options.attempt && declaredAdapter?.pin.name === STACK_ADAPTER.manager && definition.name !== STACK_DEFINITION.manager
+      && chosen.record.value.nativeStopRequired && chosen.record.value.process && observeServiceProcess(chosen.record.value) === "previous-boot"
+      && (retained?.publication === "published" || (!retained && (chosen.record.value.state === "stopping" || chosen.record.value.state === "stopped" && !chosen.record.value.nativeStop)));
+    if (chosen && retained && !rebootedManager) throw retainedNativeStop(definition, chosen, retained);
     // A crash or failed start is settled from its own evidence before the relaunch checks below.
-    const selected = chosen && settleExitedInstance(chosen);
+    const selected = chosen && (rebootedManager ? chosen : settleExitedInstance(chosen));
     if (selected && selected.record.value.definitionRevision !== definition.record.revision) throw staleRevisionInstance(definition, selected);
     if (selected && !controlsRecordedAdapter(selected.record.value, declaredAdapter)) throw new CommandFailure("refused", "CONFLICT", "the recorded instance pins a different adapter declaration or package version; stop and explicitly remove its retained records before choosing a different provider", { target: instanceProjection(selected) });
     if (selected) {
@@ -635,7 +646,9 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       // A settled exit (`failed` with its gone process) is relaunched; a retained `stopping`
       // request is still decided by its own stop evidence.
       const settledExit = exitedWithoutStop(selected.record.value);
-      if (declaredAdapter?.declaration.stop === "native" && selected.record.value.process && !settledExit && !(selected.record.value.state === "stopped" && selected.record.value.nativeStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original native service disappeared during its retained stop request, without its recorded terminal stop; no replacement was launched", { target: instanceProjection(selected), remedy: `inspect the original request with \`cotal service status ${definition.name} --instance ${selected.name} --space ${value.space}\`` });
+      const retired = rebootedManager && value.launch.type === "adapter" && retirePreviousBootManagerStop(value.launch.options, selected.record.value, serviceInstanceStore(value.space).directory()!, retained?.requestId);
+      if (retained && !retired) throw retainedNativeStop(definition, selected, retained);
+      if (declaredAdapter?.declaration.stop === "native" && selected.record.value.process && !settledExit && !retired && !(selected.record.value.state === "stopped" && selected.record.value.nativeStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original native service disappeared during its retained stop request, without its recorded terminal stop; no replacement was launched", { target: instanceProjection(selected), remedy: `inspect the original request with \`cotal service status ${definition.name} --instance ${selected.name} --space ${value.space}\`` });
       if (declaredAdapter?.declaration.stop === "kernel-exit" && selected.record.value.process && !settledExit && !(selected.record.value.state === "stopped" && selected.record.value.kernelStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original broker process disappeared during its retained stop request, without this controller's recorded exact-exit stop; no replacement listener was launched over its store", { target: instanceProjection(selected), remedy: `inspect the original request with \`cotal service status ${definition.name} --instance ${selected.name} --space ${value.space}\`` });
     }
     // HTTP readiness proves only that something answers, so an address that answers before the
@@ -801,7 +814,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       const failed = transition(row, { state: "failed", readiness: "not-checked", ...(exited ? { exit: { code: exitCode, signal: exitSignal } } : {}) });
       const last = logFrom === undefined ? undefined : lastLoggedLine(path, logFrom);
       // A foreground child wrote to this terminal, so its log holds nothing from this launch.
-      const where = options.foreground ? "its output went to this terminal and was not captured in its log" : last ? `the last line it logged is: ${last}` : "no log line was available from this start";
+      const where = options.foreground ? "its output went to this terminal and was not captured in its log" : last ? `${SERVICE_LOG_QUOTE}${last}` : "no log line was available from this start";
       throw new CommandFailure("failed", "OPERATION_FAILED", `the owned service process exited before readiness was established${exited ? ` (exit code ${exitCode ?? "none"}, signal ${exitSignal ?? "none"})` : ""}; ${where}`, { target: instanceProjection(failed), ...(options.foreground ? {} : { remedy: `read its log with \`cotal service logs ${definition.name} --instance ${id} --space ${value.space}\`` }) });
     }
     return { instance: running, noOp: false, child, exit: { done: exit, observed: () => exited, result: () => ({ code: exitCode, signal: exitSignal }) } };

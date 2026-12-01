@@ -15,8 +15,8 @@ Unlike Claude Code or OpenCode (where the harness *is* the process), Hermes runs
 live inside a per-turn process; the connector's command is a small **launcher/supervisor** that
 owns the mesh endpoint for the gateway's whole life and runs `hermes gateway run` as its child.
 
-- The launcher bridges to an in-gateway **Python plugin** (the platform adapter, presence hooks,
-  and the `cotal_*` tools) over local AF_UNIX sockets. The bridge socket sits beside the control
+- On macOS and Linux, the launcher bridges to an in-gateway **Python plugin** (the platform adapter,
+  presence hooks, and the `cotal_*` tools) over local AF_UNIX sockets. The bridge socket sits beside the control
   socket, in a directory only the seat's user can enter, and the adapter checks that directory before
   it connects. The adapter's first frame is a `subscribe` carrying a token derived from the launch's
   control key, so the key itself never crosses the bridge socket. The token authenticates the
@@ -28,6 +28,9 @@ owns the mesh endpoint for the gateway's whole life and runs `hermes gateway run
   its version together when the gateway carries neither, and refuses a gateway that carries one
   without the other. It puts both sockets and the tools file in a private `cotal-hermes-*`
   directory under the temp directory, which it does not remove when the gateway stops.
+- On Windows, the bridge is a local named pipe restricted to the seat's Windows user. The plugin
+  and launcher use the control exchange to prove they hold a bridge key derived from the launch
+  key. The hook relay proves both ends on each call using the launch key.
 - It runs the gateway in an isolated `HERMES_HOME` profile (a temp dir), so your own `~/.hermes`
   is never touched, with approvals off (a supervised agent has no human at the TUI to approve)
   unless the launch sets `askPermissions` (see [Command approvals](#command-approvals)).
@@ -40,7 +43,7 @@ owns the mesh endpoint for the gateway's whole life and runs `hermes gateway run
   checks, refreshes or conflicts with your own `hermes-gateway.service`.
 - The disposable profile belongs to the launch and goes away with it. Its private root under
   `$TMPDIR` also holds the gateway's own `TMPDIR` and the
-  state Hermes keeps beside its profiles. When the seat stops, the launcher sends the gateway
+  state Hermes keeps beside its profiles. On macOS and Linux, when the seat stops, the launcher sends the gateway
   SIGTERM, kills its process tree if it is still running 1.5 seconds later, waits for it to exit,
   and then removes that root and the control socket's directory, so a seat stopped mid-turn leaves
   nothing behind either. A stop with an adopted profile or a `--resume` fork waits for the gateway
@@ -213,10 +216,25 @@ field Hermes has not reported is left out. That is the case before the first tur
 releases the session's agent, and for the cost when Hermes reports it as unknown, as it does for a
 custom endpoint.
 
-The seat does not serve `set-model`, so it answers `unimplemented` and its presence shows `setModel`
-false. Hermes switches a running session's model only through the gateway's `/model` and
-`/reasoning` commands, and the connector does not run them for a switch. To run another model, stop
-the agent and start a new one on it.
+`set-model` switches the model and the reasoning effort the whole gateway runs, in every chat,
+from each chat's next turn. The variant is Hermes's reasoning effort, as at launch: `none` turns
+thinking off, and the others are the efforts the pinned Hermes takes. The adapter runs the switch on
+the gateway's own loop. It checks the effort against Hermes's list and the model against the
+[model catalog](#model-catalog), and refuses with nothing written: an effort Hermes does not take as
+`failed-precondition`, a model the provider does not list as `not-found`, and a model list Hermes
+cannot read as `failed-precondition`. It then writes `model` and `agent.reasoning_effort` to the
+managed profile's `config.yaml`, which the gateway reads again for every turn. A chat's own `/model`
+and `/reasoning`, run there by the owner or a peer, would keep winning in that chat, so the switch
+clears them, including the `/model` Hermes stores for a restart, and drops each of those chats'
+cached agents. The answer is the model and effort Hermes resolves from the file after the write,
+with no variant when none is set and the provider's default runs. A turn already running finishes on
+what it started with.
+
+The seat serves `set-model` only on a managed profile. An adopted profile and a standalone gateway
+run the operator's own profile, which the connector does not edit, so they answer `unimplemented`
+and show `setModel` false. Hermes has no `options` on the seat: its `/reasoning` is the same effort
+`set-model` switches, and `/yolo` would widen approvals, which waits for a way to fix what the
+owner may widen.
 
 ## Model catalog [#model-catalog]
 
@@ -350,7 +368,9 @@ Hermes' own `/resume`.
 
 ## Launch contract
 
-- **Unix-only** (no Windows).
+- **Windows**: run a foreground seat with a disposable managed profile. The gateway and its children
+  run in a Windows job so they cannot outlive the launcher. Detached launches, adopted profiles,
+  and session forks require macOS or Linux.
 - **Not containerized**: the [deploy](deploy.mdx) image bundles only Claude Code and OpenCode (no
   `uv`/`hermes-agent`), so there is no containerized Hermes today.
 - **Brings its own toolchain**: you supply `uv` and a `hermes-agent` inside the supported range.

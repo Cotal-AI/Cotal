@@ -5,6 +5,7 @@ import {
   assertValidChannel,
   parseJoinLink,
   resolvePeer,
+  sleepingDmNotice,
   AmbiguousPeerError,
   mintLifecycleUid,
   assertLifecycleToken,
@@ -112,7 +113,7 @@ function checkCredentialJoin(creds: string, space: string, uid: string, channel:
   const history = `$JS.API.CONSUMER.CREATE.${chatStream(space)}.${chatHistDurable(DEV_OWNER, actor, uid)}.${chatSubject(space, "*", "*", channel)}`;
   if (!issuedPermitsPattern(permission, history))
     throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential does not grant read access to #${channel} in ${space}`, {
-      remedy: `ask the space's owner to mint it with \`cotal auth mint <name> --provision ${grantOption("--allow-subscribe", channel)}\`, then join with the lifecycle UID that mint reports; add ${grantOption("--allow-publish", channel)} if you also need to post`,
+      remedy: `ask the space's owner to mint it with \`cotal auth mint <name> --provision ${grantOption("--allow-subscribe", channel)} --space ${shellWord(space)} --no-persona --out <file>\`, then join with the lifecycle UID that mint reports; add ${grantOption("--allow-publish", channel)} if you also need to post`,
     });
 }
 
@@ -483,6 +484,8 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       print(c.green(`→ ${who(ev.presence.card)} joined `) + statusBadge(ev.presence.status) + presenceDetail(ev.presence));
     else if (ev.type === "offline")
       print(c.dim(`← ${who(ev.presence.card)} went offline`));
+    else if (ev.presence.status === "asleep")
+      print(`${c.dim("•")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status)})`);
     else
       print(
         `${c.dim("•")} ${who(ev.presence.card)} ${statusBadge(ev.presence.status)}${presenceDetail(ev.presence)}${activityDetail(ev.presence)}`,
@@ -670,7 +673,8 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
               await ep.unicast(peer.card.id, text);
               const label = joinPeerLabel({ name: peer.card.name, id: peer.card.id });
               print(`${c.magenta("(DM)")} ${c.dim("you →")} ${c.bold(label)}: ${text}`);
-              if (peer.status === "offline") print(c.yellow(offlineRecipientNotice(label)));
+              const notice = sleepingDmNotice(peer.status) ?? (peer.status === "offline" ? offlineRecipientNotice(label) : undefined);
+              if (notice) print(c.yellow(notice));
             }
           } catch (e) {
             if (!(e instanceof AmbiguousPeerError)) throw e;

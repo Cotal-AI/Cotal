@@ -18,9 +18,9 @@
  *
  * Run: pnpm smoke:history-read
  */
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { connect as connectTcp, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -130,6 +130,105 @@ const run = (args: string[], cwd = shell, extra: NodeJS.ProcessEnv = {}, timeout
   });
 const shown = (r: { status: number; stdout: string; stderr: string }) => ({ status: r.status, stdout: r.stdout.slice(0, 1500), stderr: r.stderr.slice(0, 600) });
 const texts = (r: { envelope?: Envelope }) => (r.envelope?.result?.items ?? []).map((i) => i.text);
+const quotedChannel = (name: string) => process.platform === "win32" ? `"#${name}"` : `'#${name}'`;
+
+async function checkHistoryReaderDial(): Promise<void> {
+  let connections = 0;
+  let forwarded = Infinity;
+  let holdRead = false;
+  let heldRead = 0;
+  const readSubject = `$JS.API.CONSUMER.CREATE.${chatStream(openSpace)}`;
+  const peers = new Set<Socket>();
+  const relay = createServer(socket => {
+    connections++;
+    peers.add(socket);
+    socket.on("error", () => {});
+    socket.once("close", () => peers.delete(socket));
+    if (forwarded-- <= 0) { socket.resume(); return; }
+    const upstream = connectTcp(openPort, "127.0.0.1");
+    upstream.on("error", () => socket.destroy());
+    upstream.once("close", () => socket.destroy());
+    socket.once("close", () => upstream.destroy());
+    upstream.pipe(socket);
+    if (!holdRead) { socket.pipe(upstream); return; }
+    let tail = "";
+    let held = false;
+    socket.on("data", (chunk: Buffer) => {
+      if (held) return;
+      const pending = tail + chunk.toString("latin1");
+      if (pending.includes(readSubject)) { heldRead++; held = true; return; }
+      // The ASCII subject can straddle TCP chunks. Keep only the possible prefix.
+      tail = pending.slice(1 - readSubject.length);
+      upstream.write(chunk);
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    relay.once("error", reject);
+    relay.listen(0, "127.0.0.1", resolve);
+  });
+  try {
+    const address = relay.address();
+    if (!address || typeof address === "string") throw new Error("the history fixture relay did not bind a TCP port");
+    const target = ["--space", openSpace, "--server", `nats://127.0.0.1:${address.port}`];
+    const args = ["history", "general", "--json", ...target];
+    const healthy = await run(args);
+    check("history reads through a healthy relay after both preflights", healthy.status === 0 && healthy.envelope?.result?.kind === "history" && connections === 3, shown(healthy));
+    connections = 0;
+    holdRead = true;
+    const timedOut = await run(args, shell, {}, 45_000);
+    holdRead = false;
+    check("a post-connect history request timeout is a failed read with a retry, not a dial refusal or an empty result",
+      connections === 3 && heldRead === 1 && timedOut.status === 5 && timedOut.envelope?.outcome === "failed" && timedOut.envelope.result === null &&
+      timedOut.envelope.error?.code === "OPERATION_FAILED" && timedOut.envelope.error.message === "the history read timed out after connecting to the broker" &&
+      timedOut.envelope.error.remedy === "Check the broker connection, then retry.", { connections, heldRead, ...shown(timedOut) });
+    connections = 0;
+    // The command's target preparation and connectOrThrow each preflight; only its reader sees silence.
+    forwarded = 2;
+    const stalled = await run(args, shell, {}, 45_000);
+    check("a timed-out history reader connection returns unavailable without a read result",
+      connections === 3 && stalled.status === 2 && stalled.envelope?.outcome === "refused" && stalled.envelope.result === null &&
+      (stalled.envelope.target as { space?: string } | null)?.space === openSpace && stalled.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+      stalled.envelope.error.message === "the history reader's broker connection timed out", { connections, ...shown(stalled) });
+    connections = 0;
+    forwarded = 2;
+    const members = await run(["channel", "members", "general", "--json", ...target], shell, {}, 45_000);
+    const memberTarget = members.envelope?.target as { space?: string; channel?: string } | null | undefined;
+    check("a timed-out membership reader connection returns unavailable without a census",
+      connections === 3 && members.status === 2 && members.envelope?.outcome === "refused" && members.envelope.result === null &&
+      memberTarget?.space === openSpace && memberTarget.channel === "general" && members.envelope.error?.code === "TARGET_UNAVAILABLE" &&
+      members.envelope.error.message === "the membership reader's broker connection timed out", { connections, ...shown(members) });
+    for (const fixture of [
+      { label: "history follow", words: ["history", "general", "--follow"], stream: "history", status: 2,
+        code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: stalled.envelope?.error?.message },
+      { label: "watch", words: ["watch"], stream: "watch", status: 2, code: "TARGET_UNAVAILABLE", reason: "observer-failed",
+        message: "the observer's broker connection timed out" },
+      { label: "membership follow", words: ["channel", "members", "general", "--follow"], stream: "membership", status: 2,
+        code: "TARGET_UNAVAILABLE", reason: "setup-failed", message: members.envelope?.error?.message },
+    ]) {
+      connections = 0;
+      forwarded = 2;
+      const followed = await run([...fixture.words, "--json", ...target], shell, {}, 45_000);
+      const records = followed.stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as {
+        type: string; stream: string; target: { space?: string }; data: { code?: string; message?: string; reason?: string };
+      });
+      check(`${fixture.label} exits after its setup failure without waiting for the silent socket to close`,
+        connections === 3 && followed.status === fixture.status && followed.stderr === "" && records.map(record => record.type).join() === "error,end" &&
+        records.every(record => record.stream === fixture.stream && record.target.space === openSpace) && records[0]?.data.code === fixture.code &&
+        (fixture.message === undefined || records[0]?.data.message === fixture.message) && records[1]?.data.reason === fixture.reason,
+        { connections, ...shown(followed) });
+    }
+    connections = 0;
+    forwarded = 2;
+    const plain = await run(["watch", "--plain", ...target], shell, {}, 45_000);
+    check("plain watch prints its setup failure and exits while the reader socket is still held",
+      connections === 3 && plain.status === 2 && plain.stdout.includes(openSpace) &&
+      plain.stderr.includes("Observer error: the observer's broker connection timed out") &&
+      plain.stderr.includes("Observer ended. No agent stop request was sent."), { connections, ...shown(plain) });
+  } finally {
+    for (const socket of peers) socket.destroy();
+    await new Promise<void>(resolve => relay.close(() => resolve()));
+  }
+}
 
 async function checkDottedHistory(): Promise<void> {
   const dotted = "a.".repeat(2047) + "bc";
@@ -343,6 +442,21 @@ async function checkEventShapedChannelHistory(): Promise<void> {
   }
 }
 
+async function checkGreekSigmaHistory(): Promise<void> {
+  const target = ["--space", openSpace, "--server", openServers, "--json"];
+  const saved = await run(["channel", "set", "greek", "--desc", "Filter demo", ...target]);
+  const sent = await run(["send", "-c", "greek", "ΟΣ", ...target]);
+  check("fixture: the Greek channel accepts a post", saved.status === 0 && sent.status === 0,
+    { saved: shown(saved), sent: shown(sent) });
+  for (const sigma of ["Σ", "σ", "ς"]) {
+    const history = await run(["history", "greek", "--grep", sigma, ...target]);
+    check(`history --grep ${sigma} matches the retained word-final sigma`,
+      history.status === 0 && history.stderr === "" && history.envelope?.result?.window.read === 1
+        && texts(history).length === 1 && texts(history)[0] === "ΟΣ",
+      shown(history));
+  }
+}
+
 /** A follow child: its stdout lines as they arrive, and a way to wait for one. */
 function follow(args: string[]) {
   const child = spawn(process.execPath, [BIN, ...args], { cwd: shell, env: isolatedEnv, stdio: ["ignore", "pipe", "pipe"] });
@@ -465,6 +579,7 @@ try {
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
   await seedChannelRegistry({ servers, space, creds: provisionerCreds, file: { channels: { general: { replay: true, replayWindow: "24h" }, ops: { replay: false } } } });
   await setupSpaceStreams({ servers: openServers, space: openSpace });
+  await checkHistoryReaderDial();
   await setupSpaceStreams({ servers: openServers, space: dottedSpace });
   const watchedSpace = `histwatch-${randomUUID().slice(0, 8)}`;
   await setupSpaceStreams({ servers: openServers, space: watchedSpace });
@@ -722,9 +837,13 @@ try {
   // An agent's credential reads one channel at a time through its own history consumer, and a
   // channel its grant leaves out is refused with the grant it holds.
   const agentCreds = join(home, "agent.creds");
-  writeFileSync(agentCreds, await provisionAgent(provisioner, auth, newIdentity(), { lifecycleUid: mintLifecycleUid(), subscribe: [], allowSubscribe: ["general"], allowPublish: ["general"] }), { mode: 0o600 });
+  const historyAgent = newIdentity(), agentUid = mintLifecycleUid();
+  const agentCredential = await provisionAgent(provisioner, auth, historyAgent, { lifecycleUid: agentUid, subscribe: [], allowSubscribe: ["general"], allowPublish: ["general"] });
+  writeFileSync(agentCreds, agentCredential, { mode: 0o600 });
+  const historyGrant = `$JS.API.CONSUMER.CREATE.CHAT_${space}.chathist_local-${historyAgent.id}-${agentUid}.cotal.${space}.chat.*.*.general`;
   const byAgent = await run(["history", "general", "--json", "--creds", agentCreds]);
-  check("an agent credential whose grant names #general reads it", byAgent.status === 0 && JSON.stringify(texts(byAgent)) === JSON.stringify(["deploy started", "looks good", "deploy finished"]), shown(byAgent));
+  check("an agent credential reads #general through its exact stored history grant",
+    credsClaims(agentCredential).nats?.pub?.allow?.includes(historyGrant) === true && byAgent.status === 0 && JSON.stringify(texts(byAgent)) === JSON.stringify(["deploy started", "looks good", "deploy finished"]), shown(byAgent));
   const outside = await run(["history", "ops", "--json", "--creds", agentCreds]);
   check("a channel its grant leaves out is PERMISSION_DENIED, quoting the grant it holds",
     outside.status === 2 && outside.envelope?.error?.code === "PERMISSION_DENIED" && outside.envelope.error.message === `this credential may not read #ops in ${space}: its history grant is #general`, shown(outside));
@@ -862,9 +981,10 @@ try {
   const refusedFollow = follow(["history", "--follow", "--json", "--creds", restricted]);
   try {
     const ended = await refusedFollow.until((line) => line.includes('"type":"end"'));
-    const records = refusedFollow.lines.map((line) => JSON.parse(line) as { type: string; data: { code?: string; remedy?: string; reason?: string } });
-    check("a broker denial of the live wildcard ends the follow and says to name a channel",
-      ended && await refusedFollow.exited === 2 && records.map((r) => r.type).join() === "error,end" && records[0]?.data.code === "PERMISSION_DENIED" && records[0]?.data.remedy?.includes("name a channel") === true && records[1]?.data.reason === "setup-failed", refusedFollow.lines);
+    const records = refusedFollow.lines.map((line) => JSON.parse(line) as { type: string; data: { code?: string; message?: string; remedy?: string; reason?: string } });
+    check("a broker denial names the exact live wildcard, ends the follow and says to name a channel",
+      ended && await refusedFollow.exited === 2 && records.map((r) => r.type).join() === "error,end" && records[0]?.data.code === "PERMISSION_DENIED" &&
+      records[0]?.data.message?.includes(`"cotal.${space}.chat.>"`) === true && records[0]?.data.remedy?.includes("name a channel") === true && records[1]?.data.reason === "setup-failed", refusedFollow.lines);
   } finally { await killAndAwaitExit(refusedFollow.child, "SIGTERM"); }
 
   // A follow whose credential expires ends on its own, with the refusal a one-shot read of that file gets.
@@ -1035,7 +1155,7 @@ try {
 
   // Channel receipts and reads recommend scoped commands even when the channel name is a history verb.
   {
-    const channels = ["clear", "limit", "ordinary"];
+    const channels = ["clear", "limit", "baseline"];
     const scope = ["--space", openSpace, "--server", openServers];
     const printedLines = (stdout: string) => stdout.split("\n").map((line) => line.trim().replace(/^pnpm cotal /, "cotal "));
     for (const channel of channels) {
@@ -1049,7 +1169,7 @@ try {
       const history = suggestion("history");
       const target = scope.join(" ");
       const listed = inventory === `cotal ch ${target}` ? await run([...execWords(inventory).slice(1), "--plain"]) : undefined;
-      const read = history === `cotal history '#clear' ${target}` ? await run([...execWords(history).slice(1), "--json"]) : undefined;
+      const read = history === `cotal history ${quotedChannel("clear")} ${target}` ? await run([...execWords(history).slice(1), "--json"]) : undefined;
       check("channel set receipt inventory keeps the explicit target when another space is selected",
         listed?.status === 0 && listed.stdout.includes(`Mesh: ${openSpace}`) && listed.stdout.includes("#clear"), { receipt: shown(saved), listed });
       check("channel set receipt history reads the quoted channel instead of the history verb",
@@ -1057,14 +1177,16 @@ try {
     }
     for (const channel of channels) {
       const card = await run(["channel", "show", channel, "--space", openSpace, "--plain"]);
-      const [, word, targetSpace] = card.stdout.match(/^\s+(?:pnpm )?cotal history '(#[\w.-]+)' --space (\S+)\s+Read retained messages within your grant$/m) ?? [];
+      const [, command] = card.stdout.match(/^\s+((?:pnpm )?cotal history .+?) {2,}Read retained messages within your grant\r?$/m) ?? [];
       // Only execute the quoted channel form. An unexpected administrative command is a test failure.
-      const read = word === `#${channel}` && targetSpace === openSpace ? await run(["history", word, "--space", targetSpace, "--json"]) : undefined;
-      const messages = read?.envelope?.result?.items;
-      check(`channel show #${channel} recommends a history read for that channel only`,
+      const read = command && ["cotal", "pnpm cotal"].some((cli) => command === `${cli} history ${quotedChannel(channel)} --space ${openSpace}`)
+        ? spawnSync(`${command.replace(/^(?:pnpm )?cotal /, () => `"${process.execPath}" "${BIN}" `)} --json`,
+          { shell: true, cwd: shell, env: isolatedEnv, encoding: "utf8", timeout: 120_000 }) : undefined;
+      const messages = read?.status === 0 ? (JSON.parse(read.stdout) as Envelope).result?.items : undefined;
+      check(`pasting the channel show #${channel} history command reads that channel only`,
         card.status === 0 && read?.status === 0 && messages?.length === 1
           && messages[0]?.channel === channel && messages[0].text === `retained in ${channel}`,
-        { card: shown(card), read: read && shown(read) });
+        { card: shown(card), read: read && { status: read.status, stdout: read.stdout, stderr: read.stderr, error: read.error } });
     }
     const writer = join(home, "channel writer.creds");
     writeFileSync(writer, await mintCreds(auth, newIdentity(), "channel-writer"), { mode: 0o600 });
@@ -1413,7 +1535,7 @@ try {
     const openCard = await run(["channel", "show", "general", "--space", openSpace, "--plain"]);
     check("channel show explains unavailable membership on an open mesh and still suggests history",
       openCard.status === 0 && openCard.stdout.includes("Broker-observed channel membership is unavailable on open meshes.")
-      && !openCard.stdout.includes("cotal ch members") && openCard.stdout.includes("cotal history '#general'"), shown(openCard));
+      && !openCard.stdout.includes("cotal ch members") && openCard.stdout.includes(`cotal history ${quotedChannel("general")}`), shown(openCard));
     const authCard = await run(["channel", "show", "general", "--space", space, "--plain"]);
     check("channel show still suggests membership on the auth mesh",
       authCard.status === 0 && authCard.stdout.includes("cotal ch members general"), shown(authCard));
@@ -1677,6 +1799,7 @@ try {
     { read: shown(stoppedRead), follow: shown(stoppedFollow) });
   await checkMembershipSetupRefusal(space, "updates", "TARGET_UNAVAILABLE", "--server", servers);
   await checkEventShapedChannelHistory();
+  await checkGreekSigmaHistory();
 } finally {
   for (const ep of endpoints) await ep.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});

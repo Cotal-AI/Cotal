@@ -68,6 +68,7 @@ import { principalKey } from "@cotal-ai/core";
 import { randomUUID } from "node:crypto";
 import { OpenCodeSessionSource, type OpenCodeMessageWithParts, type OpenCodeRecord } from "./agui-source.js";
 import { createOpenCodeMapper, type OpenCodeMapper } from "./agui-map.js";
+import { OwnerMessages, withAnswerRunOpened } from "./sent-runs.js";
 import { OpenCode1DeltaStream } from "./stream1.js";
 import type { Plugin, Hooks, ToolDefinition } from "@opencode-ai/plugin";
 import { buildCotalTools } from "./tools.js";
@@ -140,6 +141,7 @@ export const cotal: Plugin = async () => {
     primed: () => { primed = true; },
     launch: { model: config.model, variant: config.variant },
     warn: log,
+    owned: new OwnerMessages((id, run) => agent.reportSentRun(id, run)),
   });
   const agent = new MeshAgent(config, undefined, { commands: commands.dispatcher });
   const { reapRetiredWal, opencodeApi, isMessageAbortedError, runErrorOf } = pluginIo({ agent, config, serverUrl, serverAuth });
@@ -298,7 +300,7 @@ export const cotal: Plugin = async () => {
           wal,
           subjectFrontier,
           source,
-          map: mapper.mapMerged,
+          map: withAnswerRunOpened(mapper.mapMerged, (messageId, runId) => commands.owned?.opened(threadId, messageId, runId)),
           onUnreadable: (gap) =>
             log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
         });
@@ -1198,6 +1200,7 @@ export const cotal: Plugin = async () => {
     event: async ({ event }) => {
       asks.event(event.type, event.properties as Record<string, unknown>);
       if (events) deltaStreams.get(events)?.event(event.type, event.properties);
+      if (event.type === "message.updated" && event.properties.info.role === "assistant" && ours(event.properties.info.sessionID)) eventsFor(sessionID)?.flush(sessionID);
       // The server emits `permission.asked` (the SDK's `permission.updated` type ships but never
       // fires — #11616), so match the real runtime name out of band. With permission:"allow" this
       // rarely triggers, but it keeps presence correct if the posture tightens.

@@ -17,9 +17,9 @@ import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { registry, type Connector, type ConnectorSetupProvider } from "@cotal-ai/core";
+import { registry, type ClientSetupProvider, type Connector, type ConnectorSetupProvider } from "@cotal-ai/core";
 import { setInstalledExtensionsEnabled } from "../src/ext-loader.js";
-import { connectorSetupProvider, refreshConnectorInstalls, setupConnectorSurface } from "../src/commands/setup.js";
+import { connectorSetupProvider, refreshClientInstalls, refreshConnectorInstalls, setupConnectorSurface } from "../src/commands/setup.js";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
@@ -88,6 +88,24 @@ try {
     message: "rejected-refresh: ownership refused\nUse the owning home.",
   });
   assert.deepEqual(reported, ["Refresh working-refresh: repaired"], "a later provider still refreshes and reports its result");
+
+  const calls: string[] = [], problems: string[] = [];
+  const invalid = new Error("invalid settings");
+  for (const name of ["client-a", "client-b", "client-c"]) {
+    const provider: ClientSetupProvider = { kind: "client-setup", name, refresh: {
+      name: "refresh", title: name, explain: "Refresh client settings", run: () => {
+        calls.push(name);
+        if (name !== "client-b") throw invalid;
+        return "refreshed";
+      },
+    } };
+    registry.register(provider);
+  }
+  await assert.rejects(refreshClientInstalls(), { message: "invalid settings" });
+  assert.deepEqual(calls.splice(0), ["client-a"], "a caller without a failure handler stops at the first failure");
+  assert.deepEqual(await refreshClientInstalls((problem, error) => { assert.equal(error, invalid); problems.push(problem); }), ["client-b: refreshed"]);
+  assert.deepEqual(calls, ["client-a", "client-b", "client-c"], "each client refresh runs once");
+  assert.deepEqual(problems, ["client-a: invalid settings", "client-c: invalid settings"]);
 
   console.log("setup-failloud.smoke: all assertions passed");
 } finally {

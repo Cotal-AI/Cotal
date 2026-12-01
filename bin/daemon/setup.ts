@@ -15,19 +15,21 @@ import { ensureHostedManager, hostingPrerequisite } from "./hosting.js";
  * stay separate commands; this one does not absorb them.
  */
 import { lstatSync } from "node:fs";
-import { claimUpdateClosureAccess, codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
-import { normalizeIdpUrl } from "@cotal-ai/auth";
+import { codeSpan, CommandFailure, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, keptCatalogCredentials, resolveOnPath } from "@cotal-ai/workspace";
+import { listIdpAccounts, normalizeIdpUrl } from "@cotal-ai/auth";
 import type { DaemonPaths } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
-import { loginFromCli } from "./cli-login.js";
+import { loginBeforeInstall, loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, managerViaDaemon, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { exchangeDesktopRequest } from "./desktop.js";
 import type { PeerPid, PeerUid } from "./endpoint.js";
 import type { HostedManager, LoginPrompt, LoginResult, RegisterResult, ServiceConnectionState } from "./protocol.js";
-import { applyInstall, installedDaemonIdentity, planUninstall, planInstalledPathRefresh, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
+import { applyInstall, installationOwner, installedDaemonIdentity, planInstall, planUninstall, planInstalledPathRefresh, startInstalled, restartInstalled, unitReceiptFile } from "./install.js";
+import { withAppMutation } from "./agent-app-admission.js";
+import { claimSuspendableDaemonClosure } from "./startup-recovery.js";
 import { fromRegister } from "./service.js";
 import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
-import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
+import { daemonCommandCopy, missingSpaceRemedy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 
 /** How each step ended, in the order they ran. A reader sees what this did and what it skipped. */
 export interface SetupStep {
@@ -48,7 +50,19 @@ export interface SetupResult {
   readonly registration?: RegisterResult;
 }
 
-interface InstallOptions {
+interface AccountSetupResult {
+  account: string;
+  label?: string;
+  computer: string;
+  machineId: string;
+  spaces: string[];
+  spacesPending: boolean;
+  steps: SetupStep[];
+  unit?: string;
+}
+
+export interface InstallOptions {
+  readonly resumeAccountInstall?: boolean;
   readonly noManager?: boolean;
   readonly space?: string;
   readonly version?: string;
@@ -112,10 +126,10 @@ function restartProgress(opts: InstallOptions): (detail: string) => void {
 }
 
 /** Install the user service unless it is already installed, then wait for the daemon to answer. */
-async function ensureInstalled(opts: InstallOptions, steps: SetupStep[]): Promise<string | undefined> {
-  const release = claimUpdateClosureAccess();
-  try { return await ensureInstalledUnderClosure(opts, steps); }
-  finally { release(); }
+async function ensureInstalled(opts: InstallOptions, steps: SetupStep[]) {
+  const closure = claimSuspendableDaemonClosure();
+  try { return await withAppMutation(opts.paths, () => ensureInstalledUnderClosure(opts, steps)); }
+  finally { closure.release(); }
 }
 
 /** A verified unit, including a recovered one. A failed inspection of a recorded unit still refuses setup. */
@@ -127,52 +141,60 @@ export function installedUnitForSetup(paths: DaemonPaths, home?: string): string
   }
 }
 
-async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupStep[]): Promise<string | undefined> {
+async function refuseUnsupervisedDaemon(opts: InstallOptions): Promise<void> {
+  if (!await daemonAnswers(opts)) return;
+  throw new CommandFailure("refused", "CONFLICT", `a daemon already answers ${opts.paths.socket} and no installed unit is recorded for it, so this would install a second one that its lifetime lock refuses; nothing was installed`, {
+    remedy: opts.space ? `stop that daemon and run this again, or keep it and run ${codeSpan(daemonCommandCopy("register", opts.daemonHome, [["--space", opts.space]]))} and ${codeSpan(daemonCommandCopy("service-connect", opts.daemonHome, [["--space", opts.space]]))} by hand` : "stop that daemon and run this again to install its persistent service",
+    native: { code: "RUNNING_WITHOUT_UNIT" },
+  });
+}
+
+async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupStep[]) {
   let unit = installedUnitForSetup(opts.paths, opts.daemonHome);
+  let restartedForVersion = false;
   let outcome: string, detail: string;
   if (unit !== undefined) {
     outcome = "already-installed";
-    detail = `${unit} is already installed; it was left as it is`;
+    detail = `${unit} is already installed`;
   } else {
     // Nothing is recorded, so this would install. A daemon that is already answering was started
     // some other way, by hand or by a container entrypoint, and installing now would start a
     // second one that the lifetime lock refuses. Say so instead of leaving a unit that cannot run,
     // and do not quietly use the running daemon either, because it is not a persistent service.
-    if (await daemonAnswers(opts)) {
-      throw new CommandFailure("refused", "CONFLICT", `a daemon already answers ${opts.paths.socket} and no installed unit is recorded for it, so this would install a second one that its lifetime lock refuses; nothing was installed`, {
-        remedy: opts.space ? `stop that daemon and run this again, or keep it and run ${codeSpan(daemonCommandCopy("register", opts.daemonHome, [["--space", opts.space]]))} and ${codeSpan(daemonCommandCopy("service-connect", opts.daemonHome, [["--space", opts.space]]))} by hand` : "stop that daemon and run this again to install its persistent service",
-        native: { code: "RUNNING_WITHOUT_UNIT" },
-      });
-    }
+    await refuseUnsupervisedDaemon(opts);
     const installed = applyInstall(opts.paths, opts.daemonHome, opts.omittedRelativePathEntries);
     unit = installed.unit;
     outcome = "installed";
     detail = `${installed.unit} installed${installed.mechanism === "systemd-user" ? `, ${installed.lingerAlready ? "linger was already enabled" : "linger enabled"}` : ""}, restart ${installed.restart}, started by ${installed.wantedBy}`;
   }
+  let waitVersion = opts.version;
   if (outcome === "already-installed" && !(await daemonAnswers(opts))) {
     // A start failure is not evidence that no installation was recorded.
-    await startInstalled(opts.paths, opts.daemonHome, opts.version, restartProgress(opts));
+    const started = await startInstalled(opts.paths, opts.daemonHome, opts.version, restartProgress(opts), true, undefined, opts.resumeAccountInstall);
+    if (started.recoveredVersion) waitVersion = started.recoveredVersion;
     detail = `${unit} is already installed; its owned service received a start request`;
   } else if (outcome === "already-installed" && opts.version) {
     const reply = await queryDaemon(opts);
     if (reply.ok) {
       const installation = installedDaemonIdentity(opts.paths, opts.daemonHome);
       if (!installation.same) {
-        const remedy = `run setup from ${installation.installed}, or run ${codeSpan(daemonCommandCopy("uninstall", opts.daemonHome))} then setup from ${installation.current}`;
-        if (reply.result.protocol !== DAEMON_PROTOCOL_VERSION) throw new CommandFailure("refused", "CONFLICT", `the daemon at ${installation.installed} runs Cotal ${reply.result.version}, while this CLI is ${installation.current}; its protocol is incompatible and it was not restarted`, { remedy });
+        const remedy = `run setup from ${installation.installed}, or move the service to this installation with ${codeSpan(daemonCommandCopy("repair", opts.daemonHome))}`;
+        const native = { code: "ANOTHER_INSTALLATION", detail: { owner: installationOwner(installation.installedEntry) } };
+        if (reply.result.protocol !== DAEMON_PROTOCOL_VERSION) throw new CommandFailure("refused", "CONFLICT", `the daemon at ${installation.installed} runs Cotal ${reply.result.version}, while this CLI is ${installation.current}; its protocol is incompatible and it was not restarted`, { remedy, native });
         if (!opts.noManager && opts.space) {
           try { await managerViaDaemon(opts, { op: "manager-status", space: opts.space }); }
-          catch { throw new CommandFailure("refused", "CONFLICT", `the daemon at ${installation.installed} runs Cotal ${reply.result.version}, while this CLI is ${installation.current}; it does not answer the hosting operations and was not restarted`, { remedy }); }
+          catch { throw new CommandFailure("refused", "CONFLICT", `the daemon at ${installation.installed} runs Cotal ${reply.result.version}, while this CLI is ${installation.current}; it does not answer the hosting operations and was not restarted`, { remedy, native }); }
         }
         detail = `${unit} at ${installation.installed} runs compatible Cotal ${reply.result.version}; it was left running`;
         steps.push({ step: "install", outcome, detail });
         opts.report(`service: ${detail}`, steps.at(-1));
-        return unit;
+        return { unit, activeVersion: reply.result.version, restartedForVersion };
       }
       if (reply.result.version !== opts.version || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) {
         const hosted = (reply.result.managers ?? []).some((manager) => manager.state !== "stopped");
         if (hosted) await managerViaDaemon(opts, { op: "managers-prepare-restart" });
-        try { await restartInstalled(opts.paths, opts.daemonHome, false, opts.version, restartProgress(opts)); }
+        let restarted;
+        try { restarted = await restartInstalled(opts.paths, opts.daemonHome, false, opts.version, restartProgress(opts)); }
         catch (error) {
           if (hosted && process.platform !== "win32") {
             try { await managerViaDaemon(opts, { op: "managers-abort-restart" }); }
@@ -180,15 +202,17 @@ async function ensureInstalledUnderClosure(opts: InstallOptions, steps: SetupSte
           }
           throw error;
         }
-        detail = `${unit} restarted through its recorded service to load Cotal ${opts.version}`;
+        if (restarted.recoveredVersion) waitVersion = restarted.recoveredVersion;
+        detail = `${unit} restarted through its recorded service to load Cotal ${waitVersion}`;
+        restartedForVersion = true;
       }
     }
   }
   steps.push({ step: "install", outcome, detail });
   opts.report(`service: ${detail}`, steps.at(-1));
-  await waitForDaemon(opts, 60);
+  await waitForDaemon(waitVersion === opts.version ? opts : { ...opts, version: waitVersion }, 60);
   opts.report(`service: the daemon answers at ${opts.paths.socket}`, { step: "install", outcome: "ready", detail: `the daemon answers at ${opts.paths.socket}` });
-  return unit;
+  return { unit, activeVersion: waitVersion, restartedForVersion };
 }
 
 function hasNewApplications(manager: HostedManager): boolean {
@@ -197,37 +221,70 @@ function hasNewApplications(manager: HostedManager): boolean {
       .some(binary => resolveOnPath(binary) !== undefined)) ?? false;
 }
 
-async function refreshApplications(opts: InstallOptions, steps: SetupStep[]): Promise<boolean> {
-  // Hosted Managers claim the same closure when they load connectors. Only native service
-  // mutations run under the CLI's claim, not the later wait for a Manager to answer.
-  const release = claimUpdateClosureAccess();
-  try { return await refreshApplicationsUnderClosure(opts, steps); }
-  finally { release(); }
+interface ApplicationRefresh {
+  readonly path: string;
+  assertOwner(): void;
 }
 
-async function refreshApplicationsUnderClosure(opts: InstallOptions, steps: SetupStep[]): Promise<boolean> {
+async function refreshApplications(opts: InstallOptions, steps: SetupStep[], application?: ApplicationRefresh): Promise<boolean> {
+  // Hosted Managers claim the same closure when they load connectors. Only native service
+  // mutations run under the CLI's claim, not the later wait for a Manager to answer.
+  const closure = claimSuspendableDaemonClosure();
+  try { return await refreshApplicationsUnderClosure(opts, steps, application); }
+  finally { closure.release(); }
+}
+
+/** The owned daemon reported an executable present on the account PATH that its process cannot find. */
+export async function refreshServiceForApplication(opts: InstallOptions, dirs: readonly string[], application: ApplicationRefresh): Promise<boolean> {
+  // Windows compares folders without regard to case; macOS and Linux paths keep theirs.
+  const key = (dir: string) => { const trimmed = dir.replace(/[\\/]+$/, ""); return process.platform === "win32" ? trimmed.toLowerCase() : trimmed; };
+  const entries = new Set(application.path.split(process.platform === "win32" ? ";" : ":").map(key));
+  if (!dirs.length || !dirs.every(dir => entries.has(key(dir)))) return false;
+  return refreshApplications(opts, [], application);
+}
+
+async function refreshApplicationsUnderClosure(opts: InstallOptions, steps: SetupStep[], application?: ApplicationRefresh): Promise<boolean> {
+  application?.assertOwner();
   const installation = installedDaemonIdentity(opts.paths, opts.daemonHome);
-  if (!installation.same) throw new CommandFailure("refused", "CONFLICT", `the daemon at ${installation.installed} cannot refresh applications from this installation`, { remedy: `run setup from ${installation.installed}` });
-  const refresh = planInstalledPathRefresh(opts.paths, opts.daemonHome);
+  // A Windows task pins no PATH: restarted unchanged, its daemon reads the current user PATH, whichever
+  // installation registered it, and keeps the version it runs. A unit or LaunchAgent is rewritten, which
+  // only its own installation does. Neither the message nor its remedy names a command line.
+  if (!installation.same && (application || process.platform !== "win32")) throw new CommandFailure("refused", "CONFLICT", "the background service was set up by another Cotal installation, so this one cannot refresh it", {
+    remedy: "use the Cotal installation that set up the background service",
+    native: { code: "ANOTHER_INSTALLATION", detail: { owner: installationOwner(installation.installedEntry) } },
+  });
+  const { version: _version, ...unversioned } = opts;
+  const expected: InstallOptions = installation.same ? opts : unversioned;
+  const unit = process.platform === "win32" ? "" : planUninstall(opts.paths, opts.daemonHome).unit;
+  const refresh = planInstalledPathRefresh(opts.paths, opts.daemonHome, application?.path);
   if (!refresh && process.platform !== "win32") return false;
   opts.report("service: waiting for hosted Managers to confirm readiness and an idle restart fence; readiness observation waits up to 15s", { step: "manager", outcome: "running", detail: "waiting for hosted Managers to confirm readiness and an idle restart fence" });
   try { await managerViaDaemon(opts, { op: "managers-prepare-restart" }); }
   catch (error) {
-    if (error instanceof CommandFailure && error.native?.code === "SEATS_ACTIVE") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${error.message}. The new application will become available after the seats stop and setup runs again. No service was changed or restarted`, { native: error.native, remedy: error.remedy });
+    if (!application && error instanceof CommandFailure && error.native?.code === "SEATS_ACTIVE") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${error.message}. The new application will become available after the seats stop and setup runs again. No service was changed or restarted`, { native: error.native, remedy: error.remedy });
     throw error;
   }
+  let restarted;
   try {
-    refresh?.();
-    await restartInstalled(opts.paths, opts.daemonHome, true, opts.version, restartProgress(opts));
+    application?.assertOwner();
+    if (refresh) {
+      const updating = `updating ${unit} pinned PATH`;
+      opts.report(`service: ${updating}`, { step: "install", outcome: "running", detail: updating });
+      refresh(application?.assertOwner);
+    }
+    restarted = await restartInstalled(opts.paths, opts.daemonHome, true, expected.version, restartProgress(opts));
   } catch (error) {
     try { if (process.platform !== "win32") await managerViaDaemon(opts, { op: "managers-abort-restart" }); }
     catch { /* Preserve the installation or native service failure. */ }
     throw error;
   }
-  const detail = process.platform === "win32" ? "restarted the service to read the current user PATH" : "refreshed the pinned PATH from this invocation, keeping existing directories";
+  const detail = process.platform === "win32" ? "restarted the service to read the current user PATH" : `restarted ${unit} with the updated PATH`;
   steps.push({ step: "install", outcome: "path-refreshed", detail });
   opts.report(`service: ${detail}`, steps.at(-1));
-  await waitForDaemon(opts, 60);
+  const waitExpected: InstallOptions = restarted.recoveredVersion && expected.version
+    ? { ...expected, version: restarted.recoveredVersion }
+    : expected;
+  await waitForDaemon(waitExpected, 60);
   return true;
 }
 
@@ -239,37 +296,79 @@ function credentialsRemoved(r: LoginResult): void {
   throw new CommandFailure("partial", "OPERATION_PARTIAL", message, { remedy: `${remedy}, then run this setup again` });
 }
 
+export function listSavedSetupAccounts(dir: string) {
+  const now = Math.floor(Date.now() / 1000);
+  try { return listIdpAccounts(dir).filter(account => account.expiresAt > now); }
+  catch {
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the local sign-in cache (idp-sessions.json) could not be read; no approval was requested", {
+      native: { code: "LOCAL-STATE-ERROR" }, remedy: "inspect and restore the sign-in cache before retrying; its contents were not printed or replaced",
+    });
+  }
+}
+
 /** Connect this computer to an account without changing any space intent. */
-export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string; existingSignInOnly?: boolean }) {
+export async function runAccountSetup(opts: Omit<SetupOptions, "space" | "waitSeconds"> & { idp: string; existingSignInOnly?: boolean }): Promise<AccountSetupResult> {
   const steps: SetupStep[] = [];
-  const unit = await ensureInstalled(opts, steps);
-  const beforeRefresh = await queryDaemon(opts);
+  const reportSignIn = (outcome: string, detail: string) => {
+    const step: SetupStep = { step: "sign-in", outcome, detail };
+    steps.push(step);
+    opts.report(`sign-in: ${detail}`, step);
+  };
+  let signedHere = false;
+  if (!opts.existingSignInOnly && installedUnitForSetup(opts.paths, opts.daemonHome) === undefined) {
+    await refuseUnsupervisedDaemon(opts);
+    planInstall(opts.paths, opts.daemonHome);
+    const sessionDir = opts.daemonHome ?? homeCotalDir();
+    if (opts.discoveryPins || !listSavedSetupAccounts(sessionDir).some(account => account.idp === opts.idp)) {
+      const signed = await loginBeforeInstall(opts, sessionDir);
+      if (signed.outcome === "failed") throw loginFailure(signed);
+      credentialsRemoved(signed);
+      reportSignIn("signed-in", `signed in as ${signed.label || signed.sub}`);
+      signedHere = true;
+    }
+  }
+  const { unit, activeVersion, restartedForVersion } = await ensureInstalled(opts, steps);
+  const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
+  const beforeRefresh = await queryDaemon(effectiveOpts);
   if (!beforeRefresh.ok) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", beforeRefresh.error.message);
-  if (beforeRefresh.result.managers?.some(hasNewApplications)) await refreshApplications(opts, steps);
+  const refreshed = beforeRefresh.result.managers?.some(hasNewApplications) && await refreshApplications(effectiveOpts, steps);
+  const restarted = restartedForVersion || refreshed;
   const discovery = await exchangeDesktopRequest(opts, { op: "spaces", refresh: true });
   const signedIn = discovery.ok && !("event" in discovery) && "signedInProviders" in discovery.result
     && discovery.result.signedInProviders?.includes(opts.idp);
-  if (!signedIn || opts.discoveryPins) {
+  if (!signedHere && (!signedIn || opts.discoveryPins)) {
     if (opts.existingSignInOnly) throw new CommandFailure("refused", "AUTH_REQUIRED", "The daemon is not signed in; pass --idp <url> to connect an account");
     const signed = await loginFromCli(opts);
     if (!signed.ok) throw new CommandFailure("refused", "AUTH_REQUIRED", signed.message, { native: { code: signed.code } });
-    if (signed.result.outcome === "failed") throw new CommandFailure("refused", "AUTH_REQUIRED", signed.result.message);
+    if (signed.result.outcome === "failed") throw loginFailure(signed.result);
     credentialsRemoved(signed.result);
-    steps.push({ step: "sign-in", outcome: "signed-in", detail: `signed in as ${signed.result.label || signed.result.sub}` });
-  } else steps.push({ step: "sign-in", outcome: "already-signed-in", detail: "already signed in; no approval was needed" });
-  opts.report(`sign-in: ${steps.at(-1)!.detail}`, steps.at(-1));
+    reportSignIn("signed-in", `signed in as ${signed.result.label || signed.result.sub}`);
+  } else if (!signedHere) reportSignIn("already-signed-in", "already signed in; no approval was needed");
   const deadline = Date.now() + 60_000;
+  let pending: AccountSetupResult | undefined;
   for (;;) {
-    const status = await queryDaemon(opts);
-    const registration = status.ok ? (status.result.account?.accounts ?? [status.result.account]).find(item => item?.idpUrl === opts.idp) : undefined;
+    const status = await queryDaemon(pending ? { ...opts, timeoutMs: Math.max(1, Math.min(20_000, deadline - Date.now())) } : opts).catch(error => { if (!pending) throw error; });
+    const registration = status?.ok ? (status.result.account?.accounts ?? [status.result.account]).find(item => item?.idpUrl === opts.idp) : undefined;
+    if (pending && (!status?.ok || registration?.hostSupport === "unsupported" || registration?.mode === "sign-in-required")) return pending;
     if (registration?.hostSupport === "unsupported") throw new CommandFailure("refused", "UNSUPPORTED", "this provider does not support account computers; use setup --space <s>");
     if (registration?.mode === "sign-in-required") throw new CommandFailure("refused", "AUTH_REQUIRED", "sign in again to register this computer");
     if (registration?.lastRegistration && registration.hostSupport === "supported") {
-      steps.push({ step: "register", outcome: "registered", detail: "this computer is registered with the account" });
-      if (!registration.machineId || !registration.sub || !registration.computer) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not return this computer's account identity");
-      return { account: registration.sub, label: registration.label, computer: registration.computer, machineId: registration.machineId, spaces: registration.spaces.filter(space => space.desired).map(space => space.space).sort(), steps, ...(unit ? { unit } : {}) };
+      if (!registration.machineId || !registration.sub || !registration.computer) {
+        if (pending) return pending;
+        throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the daemon did not return this computer's account identity");
+      }
+      const spaces = registration.spaces.filter(space => space.desired).map(space => space.space).sort();
+      const spacesPending = restarted === true && spaces.length === 0 && registration.desiredRevision === undefined;
+      const result = { account: registration.sub, label: registration.label, computer: registration.computer, machineId: registration.machineId, spaces, spacesPending, steps, ...(unit ? { unit } : {}) };
+      if (!pending) steps.push({ step: "register", outcome: "registered", detail: "this computer is registered with the account" });
+      if (!spacesPending) return result;
+      if (!pending) opts.report("account: waiting for the account to confirm which spaces use this computer");
+      pending = result;
     }
-    if (Date.now() >= deadline) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account did not confirm this computer's registration within 60 seconds; run setup again");
+    if (Date.now() >= deadline) {
+      if (pending) return pending;
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the account did not confirm this computer's registration within 60 seconds; run setup again");
+    }
     await sleep(250);
   }
 }
@@ -407,7 +506,8 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   }
   const steps: SetupStep[] = [];
   let discoveredSignIn = false;
-  const unit = await ensureInstalled(opts, steps);
+  const { unit, activeVersion } = await ensureInstalled(opts, steps);
+  const effectiveOpts = activeVersion === opts.version ? opts : { ...opts, version: activeVersion };
   if (opts.discoveryPins) {
     const listed = await exchangeDesktopRequest(opts, { op: "spaces" });
     const provider = listed.ok && !("event" in listed) && "spaces" in listed.result
@@ -444,7 +544,11 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     }
     if (!hasSpace()) {
       const refreshFailed = !discovered.ok || ("result" in discovered && "refresh" in discovered.result && ["failed", "partial"].includes(discovered.result.refresh));
-      throw new CommandFailure("refused", refreshFailed ? "DEPENDENCY_UNAVAILABLE" : "TARGET_NOT_FOUND", refreshFailed ? "the daemon could not refresh its signed-in space catalogs" : "this space was not found in the daemon's signed-in catalogs", { remedy: `run ${codeSpan(daemonCommandCopy("setup", opts.daemonHome, [["--space", opts.space], ...(opts.idp ? [["--idp", opts.idp] as const] : [])]))}${opts.idp ? "" : " with --idp <auth base URL>"}; ask the space owner to grant this account access` });
+      const remedy = refreshFailed
+        ? `Run ${codeSpan(daemonCommandCopy("spaces", opts.daemonHome, ["--refresh"]))} to check catalog refresh before retrying setup.`
+        : `${missingSpaceRemedy(opts.daemonHome)} If the space is still missing, confirm the signed-in provider and account or ask the space owner for access before retrying setup.`;
+      throw new CommandFailure("refused", refreshFailed ? "DEPENDENCY_UNAVAILABLE" : "TARGET_NOT_FOUND",
+        refreshFailed ? "the daemon could not refresh its signed-in space catalogs" : "this space was not found in the daemon's signed-in catalogs", { remedy });
     }
     steps.push({ step: "discover", outcome: "registered", detail: "the daemon discovered the requested space" });
     opts.report("discover: the requested space is registered on this machine", steps.at(-1));
@@ -475,7 +579,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
     const inspectedExisting = manager.state === "answering";
     let refreshed = false;
     const newlyResolvable = hasNewApplications(manager);
-    if (newlyResolvable) refreshed = await refreshApplications(opts, steps);
+    if (newlyResolvable) refreshed = await refreshApplications(effectiveOpts, steps);
     if (inspectedExisting || refreshed) manager = await managerViaDaemon(opts, { op: "manager-start", space: opts.space }) as HostedManager;
     steps.push({ step: "manager", outcome: manager.state, detail: manager.reason ?? manager.instanceId ?? manager.state });
     opts.report(`manager: ${manager.state}${manager.instanceId ? `, instance ${manager.instanceId}` : ""}`, steps.at(-1));

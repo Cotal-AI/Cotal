@@ -30,7 +30,7 @@
  * Run: pnpm smoke:target-resolution
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -40,7 +40,7 @@ import { clean, cotalPty, repoRoot, wait, type Pty } from "./_console-pty.js";
 const home = mkdtempSync(join(tmpdir(), "cotal-target-resolution-"));
 // Set before the workspace is imported: it reads COTAL_HOME on each call.
 process.env.COTAL_HOME = join(home, ".cotal");
-const { findMesh, getCurrent, recordMesh, removeMesh, recordPreparedSpace, removePreparedSpace, resolveOnPath, setCurrent, setAdoptedCurrent, clearCurrent } = await import("@cotal-ai/workspace");
+const { findMesh, getCurrent, meshFile, readCurrentSelection, recordMesh, removeMesh, recordPreparedSpace, removePreparedSpace, resolveOnPath, setCurrent, setAdoptedCurrent, clearCurrent } = await import("@cotal-ai/workspace");
 const { execWords } = await import("../src/lib/exec-words.js");
 const { observeServiceProcess, serviceInstances } = await import("../src/lib/service-instances.js");
 
@@ -230,8 +230,8 @@ const QUESTION = "Which one?";
     }
     const typo = run(["endpoint", "describe", "manager", "--space", "space-typo", "--json"], root);
     const typoError = envelope(typo)?.error;
-    check("endpoint describe names an unknown explicit space and points to the space list",
-      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.includes("`cotal space`"), shown(typo));
+    check("endpoint describe names an unknown explicit space and keeps JSON on the space-list retry",
+      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.endsWith(" space --json`"), shown(typo));
     for (const space of ["beta", "gamma"]) {
       const picked = run(["who", "--plain", "--space", space], root);
       check(`the exact roster read for ${space} succeeds without choosing a default`, picked.status === 0 && picked.stdout.startsWith(`Mesh: ${space}\n`) && getCurrent() === undefined, shown(picked));
@@ -329,10 +329,12 @@ const QUESTION = "Which one?";
     [["history", "--server", A, "--json", "--grep", "two words", "--", "fleet-test"], `history --server ${A} --json --grep 'two words'`, " -- fleet-test"],
     [["history", "fleet-test", "--server", A, "--follow", "--json"], `history fleet-test --server ${A} --follow --json`, ""],
     [["ps", "--server", A, "--plain", "--wide"], `ps --server ${A} --plain --wide`, ""],
+    [["channel", "--server", A, "--plain"], `channel --server ${A} --plain`, ""],
+    [["ch", `--server=${A}/`, "-j"], `channel '--server=${A}/' -j`, ""],
   ] as const) {
     const refused = run([...args]);
     const follow = args.some((arg) => arg === "--follow");
-    const json = args.some((arg) => arg === "--json");
+    const json = args.some((arg) => arg === "--json" || arg === "-j");
     const records = follow ? refused.stdout.trim().split("\n").map((line) => JSON.parse(line)) : [];
     const error = follow ? records[0]?.data : envelope(refused)?.error;
     const next = error?.remedy ?? refused.stderr.split("\nNext\n")[1] ?? "";
@@ -347,8 +349,11 @@ const QUESTION = "Which one?";
       const retry = retries[index];
       if (!retry?.endsWith(` ${beforeSpace} --space ${space}${afterSpace}`)) continue;
       const picked = run(execWords(retry).slice(-args.length - 2));
+      const channel = args[0] === "channel" || args[0] === "ch";
       check(`the printed ${args[0]} retry reaches ${space} without selecting a default`, getCurrent() === undefined &&
         (args[0] === "ps" ? picked.stderr.startsWith(`Mesh: ${space}\n`) && !picked.stderr.includes("TARGET_AMBIGUOUS")
+          : channel ? picked.status === 0 && (json ? envelope(picked)?.target?.space === space && envelope(picked)?.result?.action === "list"
+            : picked.stdout.includes(`Channels - ${space}\n`))
           : picked.status === 0 && (json ? envelope(picked)?.target?.space === space && envelope(picked)?.target?.channel === "fleet-test"
             : picked.stdout.startsWith(`Mesh: ${space}\n`) && picked.stdout.includes(`#fleet-test of ${space}`))), shown(picked));
     }
@@ -367,6 +372,8 @@ const QUESTION = "Which one?";
     const streams = (await jetstreamManager(nc)).streams;
     await streams.add({ name: chatStream("alpha"), subjects: ["inventory.alpha"] });
     removeMesh("beta");
+    const prepared = run(["space", "create", "planned-upcoming", "--plain"], root);
+    check("prepare the project that holds the unchecked registration", prepared.status === 0, shown(prepared));
     const add = ["space", "add", "upcoming", "--server", A, "--root", root];
     const checked = run([...add, "--yes", "--json"]);
     check("checked registration refuses a space absent from the broker inventory", checked.status === 2 && envelope(checked)?.error?.code === "TARGET_NOT_FOUND", shown(checked));
@@ -385,7 +392,30 @@ const QUESTION = "Which one?";
     check("an explicit selection still targets the unchecked record", selected.status === 0 && envelope(selected)?.target?.space === "upcoming", shown(selected));
     clearCurrent();
 
+    setAdoptedCurrent("alpha");
+    const saved = readFileSync(meshFile("upcoming"), "utf8");
+    const inProject = run(["who", "--plain"], root);
+    check("an unserved project registration does not override the adopted selection",
+      inProject.status === 0 && /^Mesh: alpha$/m.test(inProject.stdout) && /Who's here - alpha/.test(inProject.stdout) &&
+      inProject.stdout.includes('this folder holds the prepared space "planned-upcoming"'), shown(inProject));
+    const named = run(["who", "--space", "upcoming", "--json"], root);
+    check("explicitly naming the unchecked space still reaches it", named.status === 0 && envelope(named)?.target?.space === "upcoming", shown(named));
+    check("project targeting leaves both the unchecked record and the adopted selection unchanged",
+      readFileSync(meshFile("upcoming"), "utf8") === saved && readCurrentSelection()?.space === "alpha" && readCurrentSelection()?.source === "adopted");
+
     await streams.add({ name: chatStream("upcoming"), subjects: ["inventory.upcoming"] });
+    const serving = run(["who", "--json"], root);
+    check("the unchecked project space takes precedence when its broker serves it",
+      serving.status === 0 && envelope(serving)?.target?.space === "upcoming", shown(serving));
+    recordMesh({ ...findMesh("upcoming")!, space: "unserved-alias" });
+    try {
+      const sharedRoot = run(["who", "--json"], root);
+      check("an unserved alias does not block the only served registration in the project",
+        sharedRoot.status === 0 && envelope(sharedRoot)?.target?.space === "upcoming", shown(sharedRoot));
+    } finally {
+      removeMesh("unserved-alias");
+    }
+    clearCurrent();
     const two = run(["who", "--json"]);
     check("an unchecked registration with a live stream stays a candidate", two.status === 2 && /multiple meshes running/.test(envelope(two)?.error?.message ?? "") && /upcoming/.test(envelope(two)?.error?.message ?? ""), shown(two));
 
@@ -399,6 +429,7 @@ const QUESTION = "Which one?";
   } finally {
     clearCurrent();
     removeMesh("upcoming");
+    removePreparedSpace("planned-upcoming");
     recordMesh({ space: "beta", server: B, root: join(home, "beta"), mode: "open", origin: "manual", ts: new Date(0).toISOString() });
     await nc.close();
   }
@@ -418,11 +449,28 @@ const QUESTION = "Which one?";
     check("an intact selection names the prepared space and refuses instead of reading the running one",
       selected.status === 0 && stopped.status === 2 && envelope(stopped)?.error?.code === "TARGET_UNAVAILABLE" && envelope(stopped)?.target?.space === "planned", shown(stopped));
 
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      const adopted = `${pointer}.adopted`;
+      for (const file of [pointer, adopted]) {
+        if (file === adopted) writeFileSync(adopted, "planned", { mode: 0o600, flag: "wx" });
+        chmodSync(file, 0);
+        try {
+          const denied = run(["who", "--json"]), error = envelope(denied)?.error;
+          check(`permission denial on the ${file === pointer ? "selection" : "adoption marker"} preserves the target instead of offering to clear it`, denied.status === 2 && error?.code === "PERMISSION_DENIED" && error.remedy?.includes("read access") && error.remedy.includes(file) && !error.remedy.includes("--clear") && envelope(denied)?.target?.file === file, shown(denied));
+          const pinned = run(["models", "--on", "fixture-host", "--harness", "pi", "--json"]), pinError = envelope(pinned)?.error;
+          check("a named Manager reports the unreadable selection before judging the pin", pinned.status === 2 && pinError?.code === "PERMISSION_DENIED" && pinError.remedy === error?.remedy && envelope(pinned)?.target?.file === file, shown(pinned));
+        } finally { chmodSync(file, 0o600); }
+        check("restoring selection access recovers the intended space", readFileSync(file, "utf8").trim() === "planned" && getCurrent() === "planned");
+      }
+      rmSync(adopted);
+    }
     writeFileSync(pointer, "");
     const use = run(["use", "--plain"]), who = run(["who", "--plain"]);
     check("bare who and use give the same refusal for an empty selection, without a roster",
       use.status === 1 && who.status === 1 && who.stdout === "" && who.stderr === use.stderr &&
       who.stderr.includes(`${pointer} is empty`) && who.stderr.includes("SCHEMA_INVALID") && who.stderr.includes("`cotal use --clear`"), shown(who));
+    const pinnedEmpty = run(["models", "--on", "fixture-host", "--json"]);
+    check("a named Manager lookup reports an empty selection as damaged", pinnedEmpty.status === 1 && envelope(pinnedEmpty)?.error?.code === "SCHEMA_INVALID" && envelope(pinnedEmpty)?.target?.file === pointer, shown(pinnedEmpty));
     const show = run(["space", "show", "--plain"]);
     check("bare space show outside a project gives the same refusal as use for an empty selection",
       show.status === 1 && show.stdout === "" && show.stderr === use.stderr, shown(show));

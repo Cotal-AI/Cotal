@@ -7,6 +7,9 @@ import {
   codeSpan,
   getCurrent,
   homeCotalDir,
+  cloudAliasOwnerKeys,
+  cloudAliasRegistration,
+  cloudSuccessorOwnerKey,
   jsonFlag,
   plainFlag,
   presentationOf,
@@ -20,7 +23,9 @@ import {
   readMeshRegistry,
   recordMeshes,
   removeMeshes,
+  resolveMeshTarget,
   userAuthStateDir,
+  withProjectTrustMigration,
   type MeshEntry,
   type RefusalCode,
 } from "@cotal-ai/workspace";
@@ -190,11 +195,12 @@ function entryFor(account: AuthSpaceCatalogAccount, row: CatalogSpace, prior?: M
 export function importAccountComputerSpace(account: AuthSpaceCatalogAccount, row: CatalogSpace): void {
   validateCatalogSnapshot({ v: 1, account, spaces: [row] }, account);
   const prior = readMesh(row.slug);
-  if (prior && (prior.origin !== "catalog" || prior.catalogOwner !== account.ownerKey))
+  const sameOwner = prior && sameCloudOwner(prior, account, row, cloudAliasOwnerKeys(account));
+  if (prior && !sameOwner && (prior.origin !== "catalog" || prior.catalogOwner !== account.ownerKey))
     throw new Error("a different local registration owns this space name");
   const next = entryFor(account, row, prior, new Date().toISOString());
   writeCatalogCredential(next, row);
-  recordMeshes([next]);
+  withProjectTrustMigration(true, false, () => recordMeshes([next]));
 }
 
 function writeCatalogCredential(entry: MeshEntry, row: CatalogSpace): void {
@@ -288,6 +294,12 @@ function consume(result: AuthSpaceCatalogResult, force: boolean): CatalogDiff {
   return result.state === "updated" || result.state === "failed" || force ? applyResult(result) : emptyDiff();
 }
 
+/** The same person's registration from an earlier Cotal Cloud address: its owner key is one of this
+ *  account's Cloud alias keys, with the same issuer and stable space id. */
+function sameCloudOwner(existing: MeshEntry, account: AuthSpaceCatalogAccount, row: { id: string }, aliases: ReadonlySet<string>): boolean {
+  return cloudAliasRegistration(existing, account, row, aliases);
+}
+
 function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   // A usable legacy entry can coexist with a damaged canonical record. Keep that pair out of
   // failure-metadata writes and removals. Catalog rows still refuse it at their keyed read below.
@@ -315,6 +327,8 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   for (const old of before) if (!nextSlugs.has(old.space)) diff.removed.push(old.space);
   removeMeshes(diff.removed);
   const loadedByName = new Map(loaded.map((m) => [m.space, m]));
+  const aliases = cloudAliasOwnerKeys(result.account);
+  const successor = cloudSuccessorOwnerKey(result.account);
   // Each row is checked just before its own write, because writers outside the catalog lock
   // (`meshes add`, `up`) can record a space while this runs and their record must still win. They
   // write the canonical file, which answers in one read; a pre-hex record only an older build writes,
@@ -322,11 +336,20 @@ function applyResult(result: AuthSpaceCatalogResult): CatalogDiff {
   function* entries(): Generator<MeshEntry> {
     for (const row of snapshot.spaces) {
       const existing = readMesh(row.slug) ?? loadedByName.get(row.slug);
-      if (existing && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)) {
+      // The same person through an earlier Cloud address keeps the space: it is re-keyed to this
+      // owner below with its custody root and credential, never counted as a collision.
+      const folded = existing && sameCloudOwner(existing, result.account, row, aliases) ? existing : undefined;
+      // The old Cloud address's own refresh: this space already moved to the same person's current
+      // address. It is theirs and up to date there, so it is left alone, never a collision.
+      if (existing && successor !== undefined && sameCloudOwner(existing, result.account, row, new Set([successor]))) {
+        diff.unchanged.push(row.slug);
+        continue;
+      }
+      if (existing && !folded && (existing.origin !== "catalog" || existing.catalogOwner !== result.account.ownerKey)) {
         diff.collisions.push(row.slug);
         continue;
       }
-      const prior = priorByName.get(row.slug);
+      const prior = priorByName.get(row.slug) ?? folded;
       // Still listed, so never removed or deselected, but not served now: the registration this
       // machine holds stays exactly as it is, and none is recorded for a space it does not hold.
       if ("unavailable" in row) {
@@ -385,7 +408,7 @@ export async function prepareCatalogTargets(opts: { idpUrl?: string; force?: boo
 
 let catalogDiagnostics: AuthSpaceCatalogResult[] = [];
 
-/** The account results prepared by the dispatcher immediately before `status` renders. */
+/** The current command's account results from dispatcher catalog preparation. */
 export function preparedCatalogDiagnostics(): readonly AuthSpaceCatalogResult[] {
   return catalogDiagnostics;
 }
@@ -394,9 +417,34 @@ export function preparedCatalogDiagnostics(): readonly AuthSpaceCatalogResult[] 
  *  reports it under: the selected space left its catalog, or the catalog for the target's account
  *  could not be refreshed. */
 export class CatalogPreparationError extends Error {
-  constructor(message: string, readonly code: RefusalCode) {
+  constructor(message: string, readonly code: RefusalCode, readonly remedy?: string) {
     super(message);
     this.name = "CatalogPreparationError";
+  }
+}
+
+function syncCommand(idp: string | undefined): string {
+  return idp === undefined ? "cotal sync" : `cotal sync --idp ${shellWord(idp)}`;
+}
+
+function targetCatalogRefreshFailure(failures: readonly AuthSpaceCatalogResult[]): CatalogPreparationError {
+  const message = failures.map((r) => `space catalog for ${r.account.idpUrl} failed: ${r.error}`).join("; ");
+  if (failures.every((r) => r.sessionRejected))
+    return new CatalogPreparationError(message, "AUTH_REQUIRED", "sign in again to the affected account, then retry the original command");
+  const idp = failures.length === 1 ? failures[0]?.account.idpUrl : undefined;
+  const refresh = idp !== undefined && checkIdpUrl(idp).ok ? syncCommand(idp) : "cotal sync --idp <url>";
+  return new CatalogPreparationError(message, "DEPENDENCY_UNAVAILABLE",
+    `refresh the affected account with ${codeSpan(refresh)}, then retry the original command once the catalog refresh succeeds`);
+}
+
+/** A broker-only target follows the same registration and ambiguity rules as the command itself. */
+function catalogEntryAtBroker(server: string, meshes: readonly MeshEntry[]): MeshEntry | undefined {
+  try {
+    const target = resolveMeshTarget(process.cwd(), { server, readOnly: true });
+    return target.origin === "catalog" ? meshes.find((entry) => entry.space === target.space) : undefined;
+  } catch {
+    // The command reports why this target cannot be resolved; do not substitute the saved default.
+    return undefined;
   }
 }
 
@@ -407,9 +455,10 @@ export class CatalogPreparationError extends Error {
  * force a refresh even inside the freshness window. */
 export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = false, command?: "meshes" | "use"): Promise<void> {
   catalogDiagnostics = [];
-  const values = args.values as { space?: string };
+  const values = args.values as { space?: string; server?: string; creds?: string };
   const requested = values.space ?? (command === "use" ? args.positionals[0] : undefined);
-  const current = !requested && command !== "meshes" ? getCurrent() : undefined;
+  const brokerOnly = !requested && values.creds === undefined ? values.server : undefined;
+  const current = !requested && brokerOnly === undefined && command !== "meshes" ? getCurrent() : undefined;
   let meshes: MeshEntry[];
   try {
     meshes = loadMeshes();
@@ -420,7 +469,8 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   }
   const named = requested ? meshes.find((m) => m.space === requested) : undefined;
   const selected = current ? meshes.find((m) => m.space === current) : undefined;
-  const target = named ?? selected;
+  const brokerTarget = !diagnostics && brokerOnly !== undefined ? catalogEntryAtBroker(brokerOnly, meshes) : undefined;
+  const target = named ?? brokerTarget ?? selected;
   const targetCatalog = !diagnostics && target?.origin === "catalog" ? target : undefined;
   const force = Boolean(requested && !named);
   if (registry.all<AuthProvider>("auth-provider").length === 0) return;
@@ -439,13 +489,14 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
   const vanished = diffs.map((d) => d.selectionInvalidated).filter((s): s is string => Boolean(s));
   if (vanished.length) {
     const message = `selected space "${vanished.join("\", \"")}" vanished from its account catalog; no default mesh is selected`;
-    if (diagnostics) console.error(c.yellow(message));
+    const independentSpace = named !== undefined && values.space !== undefined &&
+      values.server === undefined && values.creds === undefined && !diffs.some((diff) => diff.removed.includes(named.space));
+    if (diagnostics || independentSpace) console.error(c.yellow(message));
     else throw new CatalogPreparationError(message, "TARGET_NOT_FOUND");
   }
   const failures = results.filter((r) => r.state === "failed");
   if (diagnostics) return;
-  if (targetCatalog && failures.length)
-    throw new CatalogPreparationError(failures.map((r) => `space catalog for ${r.account.idpUrl} failed: ${r.error}`).join("; "), "DEPENDENCY_UNAVAILABLE");
+  if (targetCatalog && failures.length) throw targetCatalogRefreshFailure(failures);
   // A target its catalog lists as unavailable refuses alone, after its siblings were applied above.
   // That includes a name this machine never held a registration for.
   const slug = targetCatalog?.space ?? (requested && !named ? requested : undefined);
@@ -510,9 +561,13 @@ export async function sync(args: ParsedArgs): Promise<void> {
   });
   const failed = accounts.filter((a) => a.error !== null);
   const failure = failed.map((a) => `space catalog for ${a.idp} failed: ${a.error}`).join("; ");
-  const retry = values.idp === undefined ? "cotal sync" : `cotal sync --idp ${shellWord(values.idp)}`;
-  if (failed.length > 0 && failed.length === accounts.length)
-    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", failure, { remedy: `check the IdP is reachable and you are signed in (\`cotal whoami\`), then run ${codeSpan(retry)} again` });
+  const retry = syncCommand(values.idp);
+  const rejected = results.filter(r => r.state === "failed" && r.sessionRejected).length;
+  const signIn = "sign in again to each account whose session was rejected" + (rejected < failed.length ? " and resolve the other catalog errors" : "");
+  if (failed.length > 0 && failed.length === accounts.length) {
+    const action = rejected ? signIn : "check the IdP is reachable and you are signed in (`cotal whoami`)";
+    throw new CommandFailure("refused", rejected === failed.length ? "AUTH_REQUIRED" : "DEPENDENCY_UNAVAILABLE", failure, { remedy: `${action}, then run ${codeSpan(retry)} again` });
+  }
   const warnings: OutputWarning[] = failed.map((a) => ({ code: "CATALOG_UNAVAILABLE", target: { idp: a.idp }, message: `space catalog for ${a.idp} failed: ${a.error}; its last snapshot stays applied` }));
   const result: SyncResult = { kind: "sync", accounts };
   writeResult(
@@ -522,7 +577,7 @@ export async function sync(args: ParsedArgs): Promise<void> {
       target: values.idp === undefined ? null : { idp: values.idp },
       result,
       warnings,
-      ...(failed.length > 0 ? { partial: { message: `${failed.length} of ${accounts.length} space catalogs could not be refreshed; the warnings name them`, remedy: "run `cotal sync --idp <url>` again for each once its IdP answers" } } : {}),
+      ...(failed.length > 0 ? { partial: { message: `${failed.length} of ${accounts.length} space catalogs could not be refreshed; the warnings name them`, remedy: rejected ? `${signIn}, then run \`cotal sync --idp <url>\` for each failed account` : "run `cotal sync --idp <url>` again for each once its IdP answers" } } : {}),
     },
     syncView,
   );

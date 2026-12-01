@@ -1,5 +1,5 @@
-import { CotalEndpoint, formatChatAge, parseSubject, partsToText, spacePrefix, chatSubject, type CompletionResult, type CotalMessage, type FlagSpec, type FlagValues, type ParsedArgs, type Subcommand, DEV_OWNER, chatHistDurable, chatStream, credsClaims, idFromCreds, subjectMatches } from "@cotal-ai/core";
-import { PermissionViolationError } from "@nats-io/transport-node";
+import { CotalEndpoint, formatChatAge, parseSubject, partsToText, spacePrefix, chatSubject, chatSubjectPrefix, chatWildcard, type CompletionResult, type CotalMessage, type FlagSpec, type FlagValues, type ParsedArgs, type Subcommand, DEV_OWNER, chatHistDurable, chatStream, credsClaims, idFromCreds, subjectMatches } from "@cotal-ai/core";
+import { PermissionViolationError, TimeoutError } from "@nats-io/transport-node";
 import {
   brokerAddressForDisplay,
   CommandFailure,
@@ -32,7 +32,7 @@ import { credentialEnded } from "../lib/connect.js";
 import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { c } from "../ui.js";
 import { historyClear } from "./history-clear.js";
-import { historySetupFailureRecords } from "../lib/stream-setup-failure.js";
+import { exitAfterStreamSetupFailure, historySetupFailureRecords } from "../lib/stream-setup-failure.js";
 import { HISTORY_LIMIT_FLAGS, historyLimit, historyLimitRequest } from "./history-limit.js";
 import { declaredFrom } from "./send.js";
 import { completingFlagValue, positionalsForCompletion } from "../lib/completion.js";
@@ -205,13 +205,18 @@ function itemOf(msg: CotalMessage, where: { seq?: number; channel?: string }): H
   };
 }
 
+function historyGrepText(text: string): string {
+  // Greek capital sigma lowercases to final sigma at the end of a word.
+  return text.toLowerCase().replaceAll("ς", "σ");
+}
+
 /** The window filters: `--since` against the sequence or time, `--from` against the sender's name or
  *  id, `--grep` against the text. */
 function keep(item: HistoryItem, since: Since | undefined, from: string | undefined, grep: string | undefined): boolean {
   if (since?.kind === "seq" && (item.seq === null || item.seq <= since.seq)) return false;
   if (since?.kind === "time" && Date.parse(item.ts) <= since.ms) return false;
   if (from !== undefined && item.from.name !== from && item.from.id !== from) return false;
-  if (grep !== undefined && !item.text.toLowerCase().includes(grep.toLowerCase())) return false;
+  if (grep !== undefined && !historyGrepText(item.text).includes(historyGrepText(grep))) return false;
   return true;
 }
 
@@ -229,7 +234,7 @@ function credentialReader(conn: Connection): { lifecycleUid: string | undefined;
   const allow = credsClaims(conn.creds).nats?.pub?.allow ?? [];
   const create = `$JS.API.CONSUMER.CREATE.${chatStream(conn.space)}`;
   if (allow.some((row) => subjectMatches(row, create))) return undefined;
-  const actor = idFromCreds(conn.creds), filter = `${spacePrefix(conn.space)}.chat.*.*.`;
+  const actor = idFromCreds(conn.creds), filter = chatSubjectPrefix(conn.space, { owner: "*", actor: "*" });
   let lifecycleUid: string | undefined;
   const channels: string[] = [];
   for (const row of allow) {
@@ -318,8 +323,7 @@ export async function history(args: ParsedArgs): Promise<void> {
       : isMeshRegistryError(error) ? registryFailure(error)
       : new CommandFailure("unknown", "OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error));
     recordTelemetryFailure(failure.outcome, failure.code, error);
-    for (const record of historySetupFailureRecords(args, failure)) writeStreamRecord(record);
-    process.exitCode = exitCode(failure.outcome, failure.code);
+    exitAfterStreamSetupFailure(historySetupFailureRecords(args, failure), exitCode(failure.outcome, failure.code));
   }
 }
 
@@ -329,6 +333,7 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
   recordOperationSpace(conn.space);
   const errors: string[] = [];
   const reader = credentialReader(conn);
+  let connected = false;
   const ep = new CotalEndpoint({
     space: conn.space,
     servers: conn.server,
@@ -338,6 +343,7 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     consume: false,
     registerPresence: false,
     omitFromLiveMembership: true,
+    onConnection: () => { connected = true; },
     // A DM carries only its recipient's principal, so the roster names a recipient that sent nothing.
     watchPresence: Boolean(v.dms),
     card: { name: "history", kind: "endpoint" },
@@ -347,6 +353,10 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     await ep.start();
   } catch (e) {
     await ep.stop().catch(() => {});
+    if (!connected && e instanceof TimeoutError)
+      throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the history reader's broker connection timed out", {
+        target, cause: e, remedy: "Check the broker connection, then retry.",
+      });
     throw e;
   }
   let stopping = false;
@@ -356,6 +366,10 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     const live = v.follow ? openLive(ep, conn, channel, Boolean(v.dms), reader?.channels, target) : undefined;
     const { result, warnings } = await readWindow(ep, conn, { channel, dms: Boolean(v.dms), limit, since, from: v.from, grep: v.grep, target }).catch((e: unknown) => {
       if (e instanceof CommandFailure) throw e;
+      if (e instanceof TimeoutError)
+        throw new CommandFailure("failed", "OPERATION_FAILED", "the history read timed out after connecting to the broker", {
+          target, cause: e, remedy: "Check the broker connection, then retry.",
+        });
       throw new CommandFailure("failed", "OPERATION_FAILED", `history could not be read: ${e instanceof Error ? e.message : String(e)}`, { target });
     });
     // Damage the space's broker on this machine logged since it started is named. A broker whose log
@@ -593,7 +607,7 @@ function openLive(ep: CotalEndpoint, conn: Connection, channel: string | undefin
   };
   const prefix = spacePrefix(conn.space);
   const chatSubjects = new Set(channel !== undefined ? [chatSubject(conn.space, "*", "*", channel)]
-    : granted === undefined ? [`${prefix}.chat.>`] : granted.map((ch) => chatSubject(conn.space, "*", "*", ch)));
+    : granted === undefined ? [chatWildcard(conn.space)] : granted.map((ch) => chatSubject(conn.space, "*", "*", ch)));
   if (chatSubjects.size === 0)
     throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not follow channel history in ${conn.space}: its history grant is no channel`, { target, remedy: "use a credential that grants read access to the channel you want to follow" });
   let down = false;

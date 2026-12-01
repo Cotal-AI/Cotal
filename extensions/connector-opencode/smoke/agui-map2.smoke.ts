@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { AguiBrackets, AGUI_EVENT_TYPE as T, TOOL_RESULT_EVENT, applyAguiEgressPolicy, type AguiEvent } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { OpenCode2SessionSource, type OpenCode2Message } from "../src/agui-source2.js";
+import { OpenCode2SessionSource, type OpenCode2Element, type OpenCode2Message } from "../src/agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2MapperOptions } from "../src/agui-map2.js";
 
 const { check, finish, passed, failed } = createSuite();
@@ -166,12 +166,39 @@ for (const s of all) {
   const prompt = { id: "msg_1", type: "user", time: { created: 31 }, text: "[user 1]" } as OpenCode2Message;
   const refused: OpenCode2Message = { id: "msg_2", type: "assistant", time: { created: 32, completed: 33 }, content: [] };
   const idle: OpenCode2Message = { id: "msg_3", type: "idle", time: { created: 34 }, outcome: "succeeded" };
-  const none = [map({ message: prompt, index: -1 }), map({ message: refused, index: -1 })];
+  const started = map({ message: prompt, index: -1 });
+  const none = map({ message: refused, index: -1 });
   const closed = map({ message: idle, index: -1 });
   const again = map({ message: { ...idle, id: "msg_4", time: { created: 35 } }, index: -1 });
-  const types = closed && "events" in closed ? closed.events.map((e) => [e.type, (e as { timestamp?: number }).timestamp]) : [];
-  check("empty-turn:a turn with no element publishes a run at its idle, started at its prompt, and a second idle closes nothing",
-    none.every((u) => u === null) && JSON.stringify(types) === JSON.stringify([[T.RUN_STARTED, 31], [T.RUN_FINISHED, 34]]) && again === null, { none, closed, again });
+  const types = (u: typeof started) => u && "events" in u ? u.events.map((e) => [e.type, e.timestamp]) : [];
+  check("empty-turn:the prompt starts a run without assistant elements, and only the first idle closes it",
+    JSON.stringify(types(started)) === JSON.stringify([[T.RUN_STARTED, 31]]) && none === null &&
+      JSON.stringify(types(closed)) === JSON.stringify([[T.RUN_FINISHED, 34]]) && again === null, { started, none, closed, again });
+}
+
+{
+  let n = 0;
+  const { map } = createOpenCode2Mapper({ threadId: THREAD, mintRunId: () => `steered-${++n}` });
+  const first: OpenCode2Message = { id: "msg_2", type: "assistant", time: { created: 42 }, content: [{ type: "text", text: "first reply" }] };
+  const refused: OpenCode2Message = { id: "msg_4", type: "assistant", time: { created: 44, completed: 45 }, content: [] };
+  const units = [
+    map({ message: { id: "msg_1", type: "user", time: { created: 41 } }, index: -1 }),
+    map({ message: first, index: 0, element: first.content![0] }),
+    map({ message: { id: "msg_3", type: "user", time: { created: 43 } }, index: -1 }),
+    map({ message: refused, index: -2 }),
+    map({ message: refused, index: -1 }),
+    map({ message: { id: "msg_5", type: "idle", time: { created: 46 }, outcome: "failed" }, index: -1 }),
+  ];
+  const shape = units.map((u) => u && "events" in u ? [u.runId, u.events.map((e) => [e.type, e.timestamp])] : u);
+  check("steered-refusal:with no output, the failed idle opens and closes a distinct run stamped at the steered prompt",
+    JSON.stringify(shape) === JSON.stringify([
+      ["steered-1", [[T.RUN_STARTED, 41]]],
+      ["steered-1", TEXT.map((type) => [type, 42])],
+      ["steered-1", [[T.RUN_FINISHED, 43]]],
+      null,
+      null,
+      ["steered-2", [[T.RUN_STARTED, 43], [T.RUN_ERROR, 46]]],
+    ]), shape);
 }
 
 {
@@ -237,6 +264,27 @@ for (const s of all) {
     { types: done.types, violation });
 }
 
-const EXPECTED = 25;
+{
+  const { map } = createOpenCode2Mapper({ threadId: THREAD, mintRunId: () => "run-view" });
+  map({ message: { id: "msg_v1", type: "user", time: { created: 60 }, text: "[user]" } as OpenCode2Message, index: -1 });
+  const tool = (id: string, name: string, input: Record<string, unknown>) => ({ type: "tool" as const, id, name, state: { status: "running" as const, input }, time: { created: 61, ran: 62 } });
+  const content = [
+    tool("v_patch", "apply_patch", { patchText: "*** Begin Patch\n*** Add File: n.ts\n+one\n*** End Patch" }),
+    tool("v_read", "read", { path: "/w/b.ts", offset: 10 }),
+    tool("v_todo", "todowrite", { todos: [] }),
+  ];
+  const step = { id: "msg_v2", type: "assistant", time: { created: 61, streamed: 62 }, content } as unknown as OpenCode2Message;
+  const events = content.flatMap((element, index) => {
+    const u = map({ message: step, index, element: element as unknown as OpenCode2Element, call: true });
+    return (u && "events" in u ? u.events : []) as unknown as { type: string; toolCallId?: string; cotal?: { view?: unknown } }[];
+  });
+  const viewOf = (id: string) => events.find((e) => e.type === T.TOOL_CALL_ARGS && e.toolCallId === id)?.cotal?.view;
+  check("view:apply_patch's ARGS carries one diff per file of its envelope", JSON.stringify(viewOf("v_patch")) === JSON.stringify({
+    kind: "edit", title: "Edit n.ts", locations: [{ path: "n.ts" }], diffs: [{ path: "n.ts", oldText: null, newText: "one" }] }), viewOf("v_patch"));
+  check("view:read takes 2.x's path and the line its offset names", JSON.stringify(viewOf("v_read")) === JSON.stringify({ kind: "read", title: "Read /w/b.ts", locations: [{ path: "/w/b.ts", line: 10 }] }), viewOf("v_read"));
+  check("view:todowrite carries none, and no event but ARGS carries one", viewOf("v_todo") === undefined && events.every((e) => e.type === T.TOOL_CALL_ARGS || e.cotal?.view === undefined), events);
+}
+
+const EXPECTED = 29;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();

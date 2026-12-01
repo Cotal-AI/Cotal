@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedBinding, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
 import { retainConnectorSeat } from "@cotal-ai/workspace";
 import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, manifestExtensionNames, materializeFromManifest, runtimeInstallHint, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
-import type { PersonaEndpoint, RunAdmission, Connector, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
+import type { PersonaEndpoint, RunAdmission, Connector, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import {
   createRuntime,
   isCustodialRuntime,
@@ -39,7 +39,7 @@ import { ReadinessWait, readinessWaitDeps } from "./readiness-wait.js";
 import { BrokerTransport, brokerTransportDeps } from "./broker-transport.js";
 import { StartDoors, startDoorsDeps } from "./start-doors.js";
 import { HarnessResolution, harnessResolutionDeps } from "./harness-resolution.js";
-import { ConnectorInventory } from "./connector-inventory.js";
+import { ConnectorInventory, type ApplicationPathRead } from "./connector-inventory.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { Preservation, preservationDeps } from "./preservation.js";
@@ -150,6 +150,8 @@ export interface ManagerOptions {
   installedExtensions?: boolean;
   /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
   machineSetupCommand?: string;
+  /** Optional, same-user application PATH reader supplied by the hosted composition root. */
+  readApplicationPath?: () => Promise<ApplicationPathRead>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
    *  (`remintDaemonCreds`) AND the per-agent standing-secret kinds (static creds / actor tokens /
    *  sentinel creds). ONE store, so a hosted composition (KMS/Vault) can never end up with the manager
@@ -399,6 +401,7 @@ export interface ManagerResumeAgent {
       | { kind: "manifest"; runId?: string; requested: string; hash: string; configPath: string; configSha256: string; manifestSha256?: string };
     model?: string;
     variant?: string;
+    modes?: LaunchModes;
     /** Kickoff prompt from the persona/manifest launch form; a stale-restart re-submits it. */
     prompt?: string;
     subscribe?: string[];
@@ -410,6 +413,7 @@ export interface ManagerResumeAgent {
     eventPayloads?: boolean;
     askPermissions?: true;
     reasoningEvents?: true;
+    fixedOptions?: FixedOptions;
     shareTools?: readonly string[];
     /** Original connector fork source, not a captured id for the currently running host session. */
     forkSource?: string;
@@ -877,7 +881,7 @@ export class Manager {
       opts.attachHost ?? "127.0.0.1",
     );
     this.connectorInventory = new ConnectorInventory(
-      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration },
+      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );
@@ -981,8 +985,7 @@ export class Manager {
     if (!state) return undefined;
     const identity = this.serviceIdentityObservation();
     if (state.grant.endpoint !== identity.endpoint || state.grant.instanceId !== identity.instanceId || state.grant.owner !== identity.principal.owner) throw new Error("the manager's local service observation does not match its owned serve incarnation");
-    const stopImpact = this.managerStatusData(undefined).stopImpact;
-    if (!stopImpact) throw new Error("the manager did not expose its own native stop policy");
+    const stopImpact = this.statusAndModelsComponent.stopImpactData(undefined);
     // The local receipt keeps its revision-32 shape: an older controller's closed reader refuses an
     // extra key. The preserved-exit check reads the binding through `localPreservation` instead.
     const { preservation: _preservation, ...ordinary } = stopImpact;
@@ -992,7 +995,7 @@ export class Manager {
   /** The attempt and inventory digest this embedding holds while maintenance is not `active`, for
    *  its own native child only. Absent when active or before an inventory exists. */
   localPreservation(): { attemptId: string; inventorySha256: string } | undefined {
-    return this.managerStatusData(undefined).stopImpact?.preservation;
+    return this.statusAndModelsComponent.stopImpactData(undefined).preservation;
   }
 
   protected serviceIdentityObservation(): ManagerServiceIdentity {
@@ -1497,7 +1500,7 @@ export class Manager {
   private liveParticipantPresence(caller: EpCaller): Presence {
     const principal = principalKey(caller.owner, caller.actor).key;
     const rows = this.ep.getRoster().filter((p) =>
-      p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline");
+      p.card.id === principal && p.lifecycleUid === caller.uid && p.status !== "offline" && p.status !== "asleep");
     if (rows.length !== 1)
       throw new EpEnvelopeError("expired", rows.length === 0
         ? `personal participant ${principal} (lifecycle ${caller.uid}) has no exact live presence`
@@ -1872,11 +1875,17 @@ export class Manager {
   /** {@link BrokerTransport.withOpenServeConnection}. */
   protected withOpenServeConnection<T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>): Promise<T> { return this.brokerTransportComponent.withOpenServeConnection(fn); }
 
+  /** {@link ManagerBoot.serveBound}. */
+  serveBound(): boolean { return this.bootComponent.serveBound(); }
+
   /** {@link StatusAndModels.hostedSeatCount}. */
   hostedSeatCount(...args: Parameters<StatusAndModels["hostedSeatCount"]>): ReturnType<StatusAndModels["hostedSeatCount"]> { return this.statusAndModelsComponent.hostedSeatCount(...args); }
 
   /** {@link StatusAndModels.hostedAgents}. */
   hostedAgents(...args: Parameters<StatusAndModels["hostedAgents"]>): ReturnType<StatusAndModels["hostedAgents"]> { return this.statusAndModelsComponent.hostedAgents(...args); }
+
+  /** {@link StatusAndModels.hostedConnectors}. */
+  hostedConnectors(...args: Parameters<StatusAndModels["hostedConnectors"]>): ReturnType<StatusAndModels["hostedConnectors"]> { return this.statusAndModelsComponent.hostedConnectors(...args); }
 
   /** {@link StatusAndModels.managerStatusData}. */
   protected managerStatusData(...args: Parameters<StatusAndModels["managerStatusData"]>): ReturnType<StatusAndModels["managerStatusData"]> { return this.statusAndModelsComponent.managerStatusData(...args); }
@@ -2147,8 +2156,8 @@ export class Manager {
     }
   }
 
-  protected seatRecordFor(row: StaticManagedSlotRow): SeatRecord | undefined {
-    return this.seatCustody.seatRecordFor(row);
+  protected seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
+    return this.seatCustody.seatRecordFor(row, recoverLive);
   }
 
   protected adoptSeat(row: StaticManagedSlotRow, record: SeatRecord): Promise<string | undefined> {

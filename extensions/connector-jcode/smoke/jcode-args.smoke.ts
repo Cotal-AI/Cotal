@@ -239,6 +239,23 @@ try {
     JSON.stringify(messageIds(restartedMapped)) === JSON.stringify(messageIds(mapped)),
     { first: messageIds(mapped), restarted: messageIds(restartedMapped) },
   );
+  type Viewed = { type: string; toolCallId?: string; cotal?: { view?: unknown } };
+  const argsView = (events: readonly unknown[] | undefined, id: string) => (events as Viewed[] | undefined)?.find((e) => e.type === "TOOL_CALL_ARGS" && e.toolCallId === id)?.cotal?.view;
+  check("a bash call's ARGS carries its command as a view",
+    JSON.stringify(argsView(mapped?.events, "call-1")) === JSON.stringify({ kind: "execute", title: "printf ok" }), argsView(mapped?.events, "call-1"));
+  const viewed = unitOf(createJcodeMapper({ threadId: "session-v", mintRunId: () => "run-v", now: () => 9 }).map({ harness: { cursor: "journal:cursor:v", record: { append_messages: [{
+    role: "assistant",
+    content: [
+      { type: "tool_use", id: "v-edit", name: "edit", input: { file_path: "/w/a.ts", old_string: "one", new_string: "two" } },
+      { type: "tool_use", id: "v-todo", name: "todo", input: { todos: [] } },
+      { type: "tool_use", id: "v-own", name: "cotal_send", input: { text: "hi" } },
+    ],
+  }] } } }));
+  check("an edit carries its diff, and todo and a Cotal tool carry no view",
+    JSON.stringify(argsView(viewed?.events, "v-edit")) === JSON.stringify({ kind: "edit", title: "Edit /w/a.ts", locations: [{ path: "/w/a.ts" }], diffs: [{ path: "/w/a.ts", oldText: "one", newText: "two" }] }) &&
+      argsView(viewed?.events, "v-todo") === undefined && argsView(viewed?.events, "v-own") === undefined &&
+      (viewed?.events as Viewed[] | undefined)?.every((e) => e.type === "TOOL_CALL_ARGS" || e.cotal?.view === undefined) === true,
+    viewed?.events);
 
   const journal = join(dir, "restart.journal.jsonl"), walPath = join(dir, "restart.wal.json");
   writeFileSync(journal, `${JSON.stringify({ append_messages: [

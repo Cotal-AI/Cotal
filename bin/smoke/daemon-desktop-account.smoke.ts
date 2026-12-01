@@ -119,8 +119,10 @@ try {
   assert.equal(signOuts, 2);
   assert.deepEqual(loadIdpSession(machineHome, idp), selected, "unconfirmed revocation retains login for retry");
 
-  for (const field of ["local", "token", "dir"]) {
-    const invalid = { ...request, [field]: field === "local" ? true : "renderer-controlled" };
+  assert.deepEqual(parseDesktopRequest({ ...request, stopAgents: true }), { ...request, stopAgents: true });
+  assert.throws(() => parseDesktopRequest({ ...request, local: true }), /unknown operation or field/);
+  for (const field of ["token", "dir"]) {
+    const invalid = { ...request, [field]: "renderer-controlled" };
     assert.throws(() => parseDesktopRequest(invalid), /unknown operation or field/);
     assert.equal(parseRequest(JSON.stringify({ v: 1, id: "bad", ...invalid })).ok, false);
     // Deliberately bypass the desktop parser to prove the actual daemon also refuses the field.
@@ -128,6 +130,13 @@ try {
     secretFree(refused);
     assert.ok(!refused.ok);
     assert.equal(refused.error.code, "UNKNOWN_FIELD");
+  }
+  for (const invalid of [{ ...request, local: "yes" }, { ...request, stopAgents: 1 }] as unknown as (typeof request)[]) {
+    assert.equal(parseRequest(JSON.stringify({ v: 1, id: "bad-type", ...invalid })).ok, false);
+    const refused = await exchangeDesktopRequest({ paths }, invalid);
+    secretFree(refused);
+    assert.ok(!refused.ok);
+    assert.equal(refused.error.code, "BAD_FIELD");
   }
   assert.equal(signOuts, 2, "refused requests do not contact sign-out");
   assert.deepEqual(loadIdpSession(machineHome, idp), selected);
@@ -192,6 +201,25 @@ try {
     const catalog = join(machineHome, "space-catalogs.json");
     if (existsSync(catalog)) unlinkSync(catalog);
   }
+
+  saveIdpSession(machineHome, idp, selected);
+  const requestId = "A".repeat(32);
+  const recoveryRoot = join(machineHome, "app-identities");
+  const recordDir = join(recoveryRoot, `unconfirmed-${requestId}`);
+  mkdirSync(recoveryRoot, { mode: 0o700 });
+  mkdirSync(recordDir, { mode: 0o700 });
+  writeFileSync(join(recordDir, "identity.json"), JSON.stringify({
+    v: 1, requestId, state: "retiring", label: "saved_conversation", space: "isolated-absent-space",
+    root: machineHome, session: "fixture-conversation", token: "A".repeat(43), trust: "",
+    consumer: { pid: process.pid }, remote: { idpUrl: idp, url: `${origin}/unused` },
+  }), { mode: 0o600 });
+  const unconfirmed = await exchangeDesktopRequest({ paths }, request);
+  secretFree(unconfirmed);
+  assert.ok(unconfirmed.ok && "result" in unconfirmed);
+  assert.deepEqual(unconfirmed.result, { kind: "logout", serverRevoked: true, localLoginCleared: true, removedRegistrations: [], skippedServices: [],
+    unconfirmedConversations: [{ label: "saved_conversation", space: "isolated-absent-space" }] });
+  assert.equal(signOuts, 5);
+  assert.ok(existsSync(join(recordDir, "identity.json")), "unreachable retirement stays available for recovery");
 } finally {
   try { await daemon?.close(); }
   finally {

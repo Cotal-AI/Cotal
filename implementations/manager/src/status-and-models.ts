@@ -1,10 +1,11 @@
 import { EpEnvelopeError, loadCotalConfig, rejectionText, resolveAuthProvider, spawnEnvAllow } from "@cotal-ai/core";
 import type { Connector, ConnectorModelCatalog, ControlReply, EpCaller } from "@cotal-ai/core";
-import { agentAuthState, agentLifecycleSecretFilePaths, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
+import { agentAuthState, agentLifecycleSecretFilePaths, ExtensionLoadError, isTrustedProject, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { servedConnectorStatuses } from "./connector-inventory.js";
+import { ConnectorNotInstalled } from "./harness-resolution.js";
 import type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -119,20 +120,20 @@ export class StatusAndModels {
     // that cannot be read fails the read, as it refuses a spawn.
     let envAllow: readonly string[] | undefined;
     try {
-      envAllow = spawnEnvAllow(loadCotalConfig(this.config.workspaceRoot));
+      envAllow = spawnEnvAllow(loadCotalConfig(this.config.workspaceRoot, isTrustedProject));
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
-    const one = async (connector: Connector): Promise<ConnectorModelCatalog> => {
-      await this.parts.connectorInventory.refreshUnavailableConnectors(connector.name, true);
+    const one = async (connector: Connector): Promise<ConnectorModelCatalog | { readError: string }> => {
+      await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
       if ("refusal" in harness) return { agent: connector.name, supported: true, models: [], error: harness.refusal };
       try {
-        const catalog = await connector.listModels({ refresh, resolvedBinaries: harness.binaries, ...(envAllow ? { envAllow } : {}) });
+        const catalog = await this.parts.harnessResolution.readCatalog(connector, harness.binaries, envAllow, refresh);
         return { agent: connector.name, supported: catalog.unavailable === undefined, ...catalog };
       } catch (e) {
-        return { agent: connector.name, supported: true, models: [], error: rejectionText(e) };
+        return { readError: rejectionText(e) };
       }
     };
 
@@ -141,9 +142,13 @@ export class StatusAndModels {
       try {
         connector = await this.resolveConnector(requested);
       } catch (e) {
+        if (e instanceof ConnectorNotInstalled)
+          return { ok: false, code: "not-found", error: `On the machine running Manager ${this.managerInstanceId}: ${rejectionText(e)}` };
+        if (e instanceof ExtensionLoadError) return { ok: false, code: "internal", error: e.message };
         return { ok: false, error: rejectionText(e) };
       }
       const result = await one(connector);
+      if ("readError" in result) return { ok: false, code: "internal", error: result.readError };
       return result.error ? { ok: false, error: result.error } : { ok: true, data: result };
     }
 
@@ -158,7 +163,8 @@ export class StatusAndModels {
         } catch (e) {
           return { agent: name, supported: false, models: [], error: rejectionText(e) };
         }
-        return one(connector);
+        const result = await one(connector);
+        return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError } : result;
       }),
     );
     return { ok: true, data: catalogs };
@@ -191,19 +197,27 @@ export class StatusAndModels {
   hostedSeatCount(): number { return this.agents.size; }
 
   /** Public local-seat facts for the owning machine daemon. No mesh or secret reads. */
-  hostedAgents(): { name: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited" }[] {
+  hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited" }[] {
     if (this.agents.size > 50) throw new Error("local agent inventory exceeds its bound");
     return [...this.agents.values()].map(a => ({
-      name: a.name, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
+      name: a.name, id: a.id, lifecycleUid: a.lifecycleUid, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
       cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(),
     }));
+  }
+
+  /** Return current connector observations and let admitted Claude wake setup continue in the background. */
+  async hostedConnectors(): Promise<ManagerStatus["connectors"]> {
+    const { connectorInventory } = this.parts;
+    await connectorInventory.refreshConnectors(undefined, false, true);
+    if (!this.resumeRequired) void connectorInventory.refreshConnectors("claude", true, false);
+    return servedConnectorStatuses(connectorInventory.connectorStatuses);
   }
 
   /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
    *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not
    *  learn how many seats other owners hold on it. */
   managerStatusData(ownerFilter: string | undefined, setupClaude = false): ManagerStatus {
-    this.parts.connectorInventory.refreshUnavailableConnectors(undefined, setupClaude);
+    this.parts.connectorInventory.refreshConnectors(undefined, setupClaude, false);
     const machine = hostMachine();
     return {
       instanceId: this.managerInstanceId,
@@ -221,30 +235,35 @@ export class StatusAndModels {
       connectors: servedConnectorStatuses(this.parts.connectorInventory.connectorStatuses),
       classSpawn: this.classSpawnEnabled(),
       staticReconciliation: this.staticReconciliationStatus(),
-      stopImpact: {
-        agentScope: ownerFilter === undefined ? "manager" : "owner-filtered",
-        observedAt: new Date().toISOString(),
-        maintenance: this.maintenanceState,
-        resumeRequired: this.resumeRequired,
-        stopping: this.leaseStopping,
-        ...this.deps.pendingWork(),
-        agents: [...this.agents.values()]
-          .filter((a) => ownerFilter === undefined || a.userOwner === ownerFilter)
-          .map((a): ManagerStopImpact["agents"][number] => ({
-            name: a.name,
-            id: a.id,
-            lifecycleUid: a.lifecycleUid,
-            mode: a.handle.kind,
-            defaultAction: this.maintenanceState !== "active" || this.resumeRequired
-              ? "stop-retaining-state" : this.isProcessBoundSeat(a) ? "stop" : "release-custody",
-            withAgentsAction: this.maintenanceState !== "active" || this.resumeRequired ? "stop-retaining-state" : "stop",
-          })),
-        // The same digest form `opResumePreserved` binds, so a preserved-exit stop and the later
-        // resume name one inventory.
-        ...(this.maintenanceState !== "active" && this.preservationAttemptId && this.preservationInventory
-          ? { preservation: { attemptId: this.preservationAttemptId, inventorySha256: createHash("sha256").update(JSON.stringify(this.preservationInventory)).digest("hex") } }
-          : {}),
-      },
+      stopImpact: this.stopImpactData(ownerFilter),
+    };
+  }
+
+  /** Native stop policy and pending-work snapshot without refreshing connector binaries. */
+  stopImpactData(ownerFilter: string | undefined): ManagerStopImpact {
+    return {
+      agentScope: ownerFilter === undefined ? "manager" : "owner-filtered",
+      observedAt: new Date().toISOString(),
+      maintenance: this.maintenanceState,
+      resumeRequired: this.resumeRequired,
+      stopping: this.leaseStopping,
+      ...this.deps.pendingWork(),
+      agents: [...this.agents.values()]
+        .filter((a) => ownerFilter === undefined || a.userOwner === ownerFilter)
+        .map((a): ManagerStopImpact["agents"][number] => ({
+          name: a.name,
+          id: a.id,
+          lifecycleUid: a.lifecycleUid,
+          mode: a.handle.kind,
+          defaultAction: this.maintenanceState !== "active" || this.resumeRequired
+            ? "stop-retaining-state" : this.isProcessBoundSeat(a) ? "stop" : "release-custody",
+          withAgentsAction: this.maintenanceState !== "active" || this.resumeRequired ? "stop-retaining-state" : "stop",
+        })),
+      // The same digest form `opResumePreserved` binds, so a preserved-exit stop and the later
+      // resume name one inventory.
+      ...(this.maintenanceState !== "active" && this.preservationAttemptId && this.preservationInventory
+        ? { preservation: { attemptId: this.preservationAttemptId, inventorySha256: createHash("sha256").update(JSON.stringify(this.preservationInventory)).digest("hex") } }
+        : {}),
     };
   }
 

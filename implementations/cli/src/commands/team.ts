@@ -2,6 +2,7 @@ import { basename, join, resolve } from "node:path";
 import { CotalEndpoint, DEFAULT_SERVER, isReachable, realDirNoSymlink, subjectMatches, durableCovers, type ChannelDefaults, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { assertSingleSpaceBroker, recordOperationSpace, authDir, CommandFailure, oneLine, credentialRefusalMessage, brokerAddressForDisplay, canonicalRoot, codeSpan, connectOrThrow, findCotalRoot, findMesh, findPreparedSpace, preparedSpaceAt, jsonFlag, loadMeshes, localMeshesForRoot, nearbyMeshManifest, plainFlag, presentationOf, readMaintenanceJournal, shellPath, spaceFlag, userViewAuth, writeResult, type Report } from "@cotal-ai/workspace";
 import { shellWord } from "../lib/endpoint-errors.js";
+import { targetWords } from "../lib/confirmation-required.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { personaCatalog, type PersonaCatalog } from "../lib/persona-files.js";
 import { formatIssue, loadManifest, manifestPathFailure, ManifestError, type PreparedManifest } from "../lib/manifest/index.js";
@@ -88,7 +89,7 @@ function recorded(root: string, ledger: MeshLedger) {
 /** The refusal for a deployment ID that no record at the root names, or undefined when a record
  *  names it or a store cannot be read, so the caller's own refusal stands. A deployment ID is 16 hex
  *  characters, and a value of another shape says so. */
-function unknownDeployment(root: string, space: string, id: string): CommandFailure | undefined {
+function unknownDeployment({ root, space }: PersonaCatalog, id: string, values: TeamValues): CommandFailure | undefined {
   const full = /^[a-f0-9]{16}$/.test(id);
   if (full) {
     try {
@@ -97,7 +98,9 @@ function unknownDeployment(root: string, space: string, id: string): CommandFail
       if (ledgers.valid.some(({ ledger }) => ledger.runId === id) || ledgers.refused.some(({ path }) => basename(path) === `${id}.json`)) return undefined;
     } catch { return undefined; }
   }
-  return new CommandFailure("refused", "TARGET_NOT_FOUND", `no team deployment "${oneLine(id)}" is recorded in this root${full ? "" : "; a deployment ID is 16 hex characters"}`, { target: { space, root, deploymentId: id }, remedy: "list the deployments recorded here with `cotal team`" });
+  const output = presentationOf(values);
+  const list = `cotal team${targetWords({ space: values.space })}${output === "rich" ? "" : ` --${output}`}`;
+  return new CommandFailure("refused", "TARGET_NOT_FOUND", `no team deployment "${oneLine(id)}" is recorded in this root${full ? "" : "; a deployment ID is 16 hex characters"}`, { target: { space, root, deploymentId: id }, remedy: `list the deployments recorded here with ${codeSpan(list)}` });
 }
 
 /** The manifest's `defaults:` block for a report row, or that it declares none. */
@@ -256,7 +259,7 @@ export async function team(args: ParsedArgs): Promise<void> {
     }
     let found: ReturnType<typeof findLedgerByRun>;
     try { found = findLedgerByRun(catalog.root, subject!); }
-    catch { throw unknownDeployment(catalog.root, catalog.space, subject!) ?? new CommandFailure("refused", "TARGET_UNAVAILABLE", "the selected root has no readable additive ownership ledger for this full ID; no resources were touched", { target: { space: catalog.space, deploymentId: subject }, remedy: "inspect team in the checkout and space that created this deployment" }); }
+    catch { throw unknownDeployment(catalog, subject!, values) ?? new CommandFailure("refused", "TARGET_UNAVAILABLE", "the selected root has no readable additive ownership ledger for this full ID; no resources were touched", { target: { space: catalog.space, deploymentId: subject }, remedy: "inspect team in the checkout and space that created this deployment" }); }
     if (found.ledger.space !== catalog.space) throw new CommandFailure("refused", "CONFLICT", "this deployment's recorded space differs from the selected space; it was not rebound", { target: { recordedSpace: found.ledger.space, selectedSpace: catalog.space, deploymentId: subject } });
     const result = recorded(catalog.root, found.ledger);
     writeResult(presentationOf(values), { command: "team", target: { space: result.space, root: result.root, deploymentId: result.deploymentId }, result }, (row): Report => ({ sections: [
@@ -316,7 +319,7 @@ export async function team(args: ParsedArgs): Promise<void> {
 async function previewDeploy(file: string, values: TeamValues): Promise<void> {
   const dryRun = values["dry-run"] === true;
   // Apply handlers perform their own exact target checks and report the selected space.
-  const { path, prepared } = readTeamFile(file, dryRun ? values.space : undefined);
+  const { path, prepared } = readTeamFile(file, dryRun ? values.space : undefined, dryRun ? "preview" : true);
   if (!dryRun) {
     if (prepared.agents.length) {
       const { applyAgentTeam } = await import("./team-agent-apply.js");
@@ -464,7 +467,7 @@ async function previewRemove(deploymentId: string, values: TeamValues): Promise<
     let routed: ReturnType<typeof findAdditiveTeamAttempt>;
     try { routed = findAdditiveTeamAttempt(catalog.root, deploymentId); }
     catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the additive attempt for this ID is unreadable; no removal route was inferred", { target: { deploymentId } }); }
-    if (!routed) { const missing = unknownDeployment(catalog.root, catalog.space, deploymentId); if (missing) throw missing; }
+    if (!routed) { const missing = unknownDeployment(catalog, deploymentId, values); if (missing) throw missing; }
     const shape = routed ? removalShape(catalog.root, routed) : { agents: 0, channels: 0 };
     if (routed && !shape.agents && shape.channels) {
       const { removeChannelTeam } = await import("./team-channel-remove.js");
@@ -506,7 +509,7 @@ async function previewRemove(deploymentId: string, values: TeamValues): Promise<
   }
   let found: ReturnType<typeof findLedgerByRun>;
   try { found = findLedgerByRun(catalog.root, deploymentId); }
-  catch { throw unknownDeployment(catalog.root, catalog.space, deploymentId) ?? new CommandFailure("refused", "TARGET_UNAVAILABLE", "no readable additive ownership ledger matches this full ID in the selected root; no resources were touched", { target: { space: catalog.space, root: catalog.root, deploymentId }, remedy: "inspect the checkout and space that recorded the additive deployment" }); }
+  catch { throw unknownDeployment(catalog, deploymentId, values) ?? new CommandFailure("refused", "TARGET_UNAVAILABLE", "no readable additive ownership ledger matches this full ID in the selected root; no resources were touched", { target: { space: catalog.space, root: catalog.root, deploymentId }, remedy: "inspect the checkout and space that recorded the additive deployment" }); }
   if (found.ledger.space !== catalog.space) throw new CommandFailure("refused", "CONFLICT", "this additive ledger belongs to another space; it was not rebound", { target: { recordedSpace: found.ledger.space, selectedSpace: catalog.space, deploymentId } });
   let otherAttempts: ReturnType<typeof listAdditiveTeamAttempts>;
   try { otherAttempts = listAdditiveTeamAttempts(catalog.root); }
@@ -540,10 +543,10 @@ function accessGraph(prepared: PreparedManifest) {
   }));
 }
 
-function readTeamFile(file: string, space?: string): { path: string; prepared: PreparedManifest } {
+function readTeamFile(file: string, space: string | undefined, forLaunch: true | "preview"): { path: string; prepared: PreparedManifest } {
   const path = resolve(file);
   let prepared: PreparedManifest;
-  try { prepared = loadManifest(path); }
+  try { prepared = loadManifest(path, undefined, forLaunch); }
   catch (e) {
     if (e instanceof ManifestError) throw manifestRefusal(e, path);
     throw manifestPathFailure(e, { path }) ?? new CommandFailure("refused", "SCHEMA_INVALID", "the team manifest or referenced persona could not be read and resolved; no broker was contacted", { target: { path }, remedy: "check the manifest schema, persona paths and permission declarations" });
@@ -563,7 +566,7 @@ function manifestRefusal(e: ManifestError, path: string): CommandFailure {
 }
 
 async function bootTeam(file: string, values: TeamValues): Promise<void> {
-  const { path, prepared } = readTeamFile(file, values.space), space = prepared.manifest.space;
+  const { path, prepared } = readTeamFile(file, values.space, true), space = prepared.manifest.space;
   let local: ReturnType<typeof findMesh>, waiting: ReturnType<typeof findPreparedSpace>;
   try { local = findMesh(space); waiting = findPreparedSpace(space); }
   catch { throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the selected local registration or prepared-space record could not be read; no boot root was chosen", { target: { space } }); }
@@ -587,7 +590,7 @@ async function bootTeam(file: string, values: TeamValues): Promise<void> {
 
 async function previewBoot(file: string, values: TeamValues): Promise<void> {
   if (values["dry-run"] !== true) return bootTeam(file, values);
-  const { path, prepared } = readTeamFile(file, values.space);
+  const { path, prepared } = readTeamFile(file, values.space, "preview");
   const space = prepared.manifest.space;
   let local: ReturnType<typeof findMesh>, waiting: ReturnType<typeof findPreparedSpace>;
   try { local = findMesh(space); waiting = findPreparedSpace(space); }
@@ -683,7 +686,7 @@ async function previewBoot(file: string, values: TeamValues): Promise<void> {
 }
 
 async function checkTeam(file: string, values: TeamValues): Promise<void> {
-  const { path, prepared } = readTeamFile(file, values.space);
+  const { path, prepared } = readTeamFile(file, values.space, "preview");
   const openDurable = prepared.manifest.broker?.auth === false && (prepared.manifest.defaults?.deliveryClass === "durable" || prepared.manifest.channels.some((channel) => channel.deliveryClass === "durable"));
   const result = { kind: "team-check", file: path, space: prepared.manifest.space, runtime: prepared.manifest.runtime ?? "pty",
     agents: prepared.agents.map((agent) => ({ name: agent.name, harness: agent.agentType, role: agent.role ?? null, model: agent.model ?? null, policy: agent.policy, inherited: agent.inherited, capabilities: agent.capabilities, capabilitySource: agent.capabilitySource })),

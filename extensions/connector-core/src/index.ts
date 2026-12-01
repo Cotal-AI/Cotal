@@ -18,6 +18,7 @@ export * from "./subject-frontier.js";
 export * from "./agui-holder.js";
 export * from "./agui-render.js";
 export * from "./agui-wal-path.js";
+export * from "./tool-view-build.js";
 export * from "./framing.js";
 export * from "./inline-delivery.js";
 export * from "./feedback.js";
@@ -38,10 +39,13 @@ export {
   type AgentCommand, type AgentTurn, type AgentUsage, type CommandDispatch, type CommandDispatcher, type CommandQueue,
 } from "./agent-commands.js";
 export { firstCommandEnv } from "./first-command.js";
+export { SENT_ITEM_REPLY_CEILING, SENT_SEQ_RESERVE, type SentReports } from "./sent-store.js";
+export { STEER_HANDOVER_MS, STEER_MIN_BUDGET_MS, SteerRefused, type DisplayedRun, type SteerDispatcher } from "./steer-lane.js";
+export { OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_WRITE_MS, OptionLane, OptionRefused, OptionView, optionFlags, type OptionDispatcher, type OptionRead, type OptionValue, type SessionOption } from "./option-lane.js";
 export {
   PromptRefused, PROMPT_ANSWER_REPLY_MS, PROMPT_DESK_MIN_MAX_PAYLOAD, PROMPT_OPEN_MS, PROMPT_SETTLE_MS,
   PROMPT_SUMMARY_MAX_BYTES,
   type Delivery, type Evidence, type PromptDesk, type PromptHold, type PromptHooks, type PromptSpec, type PromptVerdict,
 } from "./prompt-desk.js";
 export { registerOnceExit } from "./once.js";
-export { isConfigPermissionError, isConfigProtected } from "./setup-permissions.js";
+export { isConfigPermissionError, isConfigProtected, isDirectoryProtected } from "./setup-permissions.js";

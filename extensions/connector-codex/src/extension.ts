@@ -13,11 +13,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
-import { registry, type CommandCatalog, type CommandListOpts, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
+import { registry, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
 import type { CodexSkill } from "./app-server.js";
 import { codexSkillEntries } from "./skills.js";
+import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -42,9 +43,24 @@ interface CodexModelEntry {
   id?: string;
   model?: string;
   displayName?: string;
+  description?: string;
   hidden?: boolean;
+  isDefault?: boolean;
   supportedReasoningEfforts?: { reasoningEffort?: string; description?: string }[];
+  defaultReasoningEffort?: string;
+  serviceTiers?: { id: string; name: string }[];
+  defaultServiceTier?: string | null;
 }
+
+/** Codex's service tier ids: the fast tier the `fast` mode turns on, and the standard tier it runs
+ *  when the mode is off. */
+const SERVICE_TIER = { fast: "priority", standard: "default" } as const;
+
+/** The refusal when the fast mode and an operator `service_tier` both pick the tier. */
+const TIER_CONFLICT =
+  'codex connector: mode "fast" and launch option "service_tier" both set Codex\'s service tier, so ' +
+  "one would silently override the other. Use --mode fast=true or fast=false for the Fast or " +
+  "standard tier, or --opt service_tier=... alone for another tier, not both.";
 
 /** The file a launch runs: the operator pin, then the path boot resolved, then the bare name. The
  *  pin is read here because discoveryEnv strips every COTAL_* key, which is what keeps a catalog
@@ -58,21 +74,50 @@ function codexBin(resolved: Readonly<Record<string, string>> | undefined): strin
 async function listCodexModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
   const bin = codexBin(opts.resolvedBinaries);
   const result = ((await askAppServer({ bin, env: discoveryEnv(), method: "model/list", params: {}, boundMs: 10_000 })) ?? {}) as { data?: CodexModelEntry[] };
-  const models: ModelInfo[] = (result.data ?? [])
-    .filter((m) => !m.hidden && (m.model || m.id))
-    .map((m) => ({
-      id: m.model ?? m.id!,
-      provider: "openai",
-      ...(m.displayName ? { name: m.displayName } : {}),
-      ...(m.supportedReasoningEfforts?.length
-        ? {
-            variants: m.supportedReasoningEfforts
-              .filter((e) => typeof e.reasoningEffort === "string")
-              .map((e) => ({ name: e.reasoningEffort!, ...(e.description ? { options: { description: e.description } } : {}) })),
-          }
-        : {}),
-    }));
+  const models = (result.data ?? []).filter((m) => !m.hidden && (m.model || m.id)).map(codexModelInfo);
   return { source: "codex app-server model/list", models };
+}
+
+/** Codex reports a model that lists no reasoning levels and has no default of its own with the default
+ *  effort "none", filling in the absent value (`default_reasoning_level.unwrap_or(None)`). That row has
+ *  no variants, so it names no default variant. A row that lists levels, or that names any other default
+ *  beside an empty list, keeps its default so the catalog check still refuses a contradiction. */
+function namesNoDefault(m: CodexModelEntry): boolean {
+  return !m.supportedReasoningEfforts?.length && m.defaultReasoningEffort === "none";
+}
+
+/** One catalog row from a `model/list` entry, with the defaults Codex names. A model that offers the
+ *  fast tier gets the `fast` toggle, labeled as Codex names that tier. */
+function codexModelInfo(m: CodexModelEntry): ModelInfo {
+  const fast = m.serviceTiers?.find((t) => t.id === SERVICE_TIER.fast);
+  const modes: ModeInfo[] | undefined = fast && [{ id: "fast", label: fast.name, kind: "toggle", default: m.defaultServiceTier === SERVICE_TIER.fast }];
+  return {
+    id: m.model ?? m.id!,
+    provider: "openai",
+    ...(m.displayName ? { name: m.displayName } : {}),
+    ...(m.description ? { description: m.description } : {}),
+    ...(m.isDefault === true ? { isDefault: true } : {}),
+    ...(m.supportedReasoningEfforts?.length
+      ? {
+          variants: m.supportedReasoningEfforts
+            .filter((e) => typeof e.reasoningEffort === "string")
+            .map((e) => ({ name: e.reasoningEffort!, ...(e.description ? { options: { description: e.description } } : {}) })),
+        }
+      : {}),
+    ...(typeof m.defaultReasoningEffort === "string" && !namesNoDefault(m) ? { defaultVariant: m.defaultReasoningEffort } : {}),
+    ...(modes ? { modes } : {}),
+  };
+}
+
+/** The service tier a launch's modes select, or undefined when they leave it to Codex. Codex lists
+ *  only the `fast` toggle, so any other mode, or a value that is not true or false, is refused. */
+function serviceTier(modes: LaunchModes | undefined): string | undefined {
+  for (const [id, value] of Object.entries(modes ?? {})) {
+    if (id !== "fast") throw new Error(`codex connector: mode ${JSON.stringify(id)} is not one Codex offers; its only mode is "fast"`);
+    if (typeof value !== "boolean") throw new Error(`codex connector: mode "fast" is a toggle, so it takes true or false, not ${JSON.stringify(value)}`);
+  }
+  if (modes?.fast === undefined) return undefined;
+  return modes.fast === true ? SERVICE_TIER.fast : SERVICE_TIER.standard;
 }
 
 /** The skills a seat started in `cwd` would run, from `skills/list` on a short-lived app-server
@@ -92,14 +137,48 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
   }
 }
 
+/** Refuse a launch this connector cannot honour, before anything is written. */
+function refuseUnsupported(opts: LaunchOpts): void {
+  if (opts.continueSession) throw new Error("codex connector does not support exact-session continuation");
+  // Resuming isn't wired: a thread brought up with `thread/resume` does not carry the cotal_*
+  // MCP surface. Verified against codex-cli 0.145.0 — the resume succeeds and the turn runs,
+  // but the model answers "mesh_ping tool unavailable" — so a resumed agent would come up mute
+  // on the mesh (silent degradation). Throw until a resumed thread gets its configured MCP
+  // servers. (`codex exec resume` is a same-thread HIJACK and is never an option.)
+  if (opts.resume)
+    throw new Error(
+      "codex connector: resuming an existing session (resume) is not supported — a resumed codex " +
+        "thread comes up without the cotal_* MCP tools, so the agent would be mute on the mesh",
+    );
+  // Tool-sharing isn't wired: rendering operator MCP servers into the per-agent codex config
+  // means resolving `${VAR}` secret refs into a child config surface; that expansion story is a
+  // separate feature. Throw rather than silently ignore (no fallbacks).
+  if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0)
+    throw new Error("codex connector: tool-sharing (connectors.codex.mcpServers) is not implemented");
+  // A launch named a set its own start values lie outside: refused, not narrowed by a guess.
+  const outsideSet = launchRefusal(opts.fixedOptions, launchedWidening(opts.launchOptions, opts.askPermissions === true));
+  if (outsideSet) throw new Error(outsideSet);
+}
+
 export const codexConnector: Connector = {
   kind: "connector",
   name: "codex",
   setup: { kind: "connector-setup", name: "codex" },
   supportsFreshStart: true,
   requires: ["codex"],
+  install: {
+    title: "Codex",
+    maker: "OpenAI",
+    installers: {
+      darwin: { script: "https://chatgpt.com/codex/install.sh", shell: "sh", env: { CODEX_NON_INTERACTIVE: "1" }, binDir: "~/.local/bin" },
+      linux: { script: "https://chatgpt.com/codex/install.sh", shell: "sh", env: { CODEX_NON_INTERACTIVE: "1" }, binDir: "~/.local/bin" },
+      win32: { script: "https://chatgpt.com/codex/install.ps1", env: { CODEX_NON_INTERACTIVE: "1" }, binDir: "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin" },
+    },
+    signIn: { status: ["codex", "login", "status"], login: ["codex", "login"] },
+  },
   readinessTimeoutMs: 35_000, // leave room for the app-server's 30s listen timeout and teardown
-  supportsModelVariant: true, // variant = Codex reasoning effort (minimal|low|medium|high|xhigh)
+  supportsModelVariant: true, // variant = Codex reasoning effort, as model/list names it for each model
+  supportsModes: true, // the fast toggle, rendered as Codex's service_tier
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // Codex serves a first turn from an initial message — see buildLaunch
   // There is no first-run gate to press through here: the host joins the mesh FIRST (app-server,
@@ -124,25 +203,12 @@ export const codexConnector: Connector = {
   supportsAskPermissions: true,
   // reasoningEvents asks Codex for reasoning summaries on every turn (codex-config.ts).
   supportsReasoningEvents: true,
+  // A launch may name the approval policies and sandboxes its owner may choose (fixed-options.ts).
+  fixedOptions: CODEX_FIXED_OPTIONS,
 
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
-    if (opts.continueSession) throw new Error("codex connector does not support exact-session continuation");
-    // Resuming isn't wired: a thread brought up with `thread/resume` does not carry the cotal_*
-    // MCP surface. Verified against codex-cli 0.145.0 — the resume succeeds and the turn runs,
-    // but the model answers "mesh_ping tool unavailable" — so a resumed agent would come up mute
-    // on the mesh (silent degradation). Throw until a resumed thread gets its configured MCP
-    // servers. (`codex exec resume` is a same-thread HIJACK and is never an option.)
-    if (opts.resume)
-      throw new Error(
-        "codex connector: resuming an existing session (resume) is not supported — a resumed codex " +
-          "thread comes up without the cotal_* MCP tools, so the agent would be mute on the mesh",
-      );
-    // Tool-sharing isn't wired: rendering operator MCP servers into the per-agent codex config
-    // means resolving `${VAR}` secret refs into a child config surface; that expansion story is a
-    // separate feature. Throw rather than silently ignore (no fallbacks).
-    if (opts.mcpServers && Object.keys(opts.mcpServers).length > 0)
-      throw new Error("codex connector: tool-sharing (connectors.codex.mcpServers) is not implemented");
+    refuseUnsupported(opts);
 
     // The launch's artifact list (core launch-artifacts): the launcher removes every entry once the
     // child has exited.
@@ -218,12 +284,16 @@ export const codexConnector: Connector = {
     // host injects it as thread developerInstructions).
     if (opts.configPath) env.COTAL_AGENT_FILE = resolve(opts.configPath);
     if (opts.model) env.COTAL_MODEL = opts.model;
-    if (opts.variant) env.COTAL_VARIANT = opts.variant; // reasoning effort; unvalidated here, like the CLI itself
+    if (opts.variant) env.COTAL_VARIANT = opts.variant; // reasoning effort, checked by the launcher against the catalog
+    const tier = serviceTier(opts.modes);
+    if (tier) env.COTAL_CODEX_SERVICE_TIER = tier;
     // Opaque connector options → codex `-c key=value` config overrides on the app-server child,
     // RAW passthrough (the spawn capability is the trust boundary, not the key set — see
     // connectorLaunchOptions). The key-shape guard admits top-level config keys only (no dotted
     // paths). The host appends its autonomy defaults (approval_policy, sandbox_mode) and the
-    // model/effort selectors ONLY for keys the operator didn't set, so an explicit --opt wins.
+    // model and effort selectors ONLY for keys the operator didn't set, so an explicit --opt wins.
+    // The service tier is the exception: the fast mode and an operator service_tier both choose
+    // it, and either winning would run a tier the other asked against, so the mix is refused.
     const overrides: Record<string, unknown> = {};
     let hasOverrides = false;
     for (const [k, v] of connectorLaunchOptions("codex", opts.launchOptions)) {
@@ -251,6 +321,7 @@ export const codexConnector: Connector = {
       overrides[k] = v;
       hasOverrides = true;
     }
+    if (tier && "service_tier" in overrides) throw new Error(TIER_CONFLICT);
     if (hasOverrides) env.COTAL_CODEX_CONFIG = JSON.stringify(overrides);
 
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a
@@ -264,7 +335,7 @@ export const codexConnector: Connector = {
     // host drops even that once it has read it, so a shell this seat runs inherits neither. Written
     // after every refusal above, and its directory is a launch artifact the launcher removes once the
     // child has exited (core launch-artifacts).
-    Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
+    Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
 
     return { command: HOST_COMMAND, args: [HOST_ENTRY], env, control, ...(artifacts.length > 0 ? { artifacts } : {}) };

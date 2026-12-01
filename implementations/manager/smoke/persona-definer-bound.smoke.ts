@@ -41,7 +41,7 @@ import {
   type IssuedCaller,
   type LaunchOpts,
 } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths, authDir, mintControlInstrument, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, authDir, mintControlInstrument, recordMesh, saveSpaceAuth, trustProject, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { Manager } from "../src/manager.js";
 import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
@@ -58,6 +58,7 @@ const { servers: SERVERS, stop: stopBroker } = await bootBroker(auth);
 const dir = mkdtempSync(join(tmpdir(), "cotal-definer-bound-"));
 chmodSync(dir, 0o700);
 process.env.COTAL_HOME = join(dir, "home");
+process.env.XDG_CONFIG_HOME = join(dir, "config");
 mkdirSync(process.env.COTAL_HOME, { recursive: true, mode: 0o700 });
 const root = join(dir, "ws");
 const agents = join(root, ".cotal", "agents");
@@ -184,7 +185,8 @@ try {
   check("control: the spawner's own launch options still reach the connector", insideSpawn.ok && optsOf("inside")?.["add-dir"] === "/spawner", { insideSpawn, opts: optsOf("inside") });
   check("control: and the child holds the persona's channels and not the spawner's others", reads(aclOf(insideSeat), "review") && !reads(aclOf(insideSeat), "secret") && !posts(aclOf(insideSeat), "secret"), aclOf(insideSeat));
 
-  console.log("static mesh: operator files keep both");
+  console.log("static mesh: operator files in a trusted project keep both");
+  trustProject(root);
   const opSpawn = await spawner.spawn("operator_opts");
   const opSeat = await seat("operator_opts");
   check("an operator file's launch options reach the connector", opSpawn.ok && optsOf("operator_opts")?.["add-dir"] === "/operator", { opSpawn, opts: optsOf("operator_opts") });
@@ -205,19 +207,21 @@ try {
 
 console.log("user-auth mesh");
 try {
-  const { cotalAuthProvider, ensureCalloutAuth, grantActor } = await import("@cotal-ai/auth");
+  const { cotalAuthProvider, ensureCalloutAuth, grantActor, saveServiceKeys } = await import("@cotal-ai/auth");
   const userRoot = join(dir, "user");
   const userAgents = join(userRoot, ".cotal", "agents");
   mkdirSync(userAgents, { recursive: true });
   const U = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot: userRoot });
   const M = U as unknown as {
     userMode: boolean;
+    auth: typeof auth;
     config: { remoteAuthority?: unknown };
     managerInstanceId: string;
     agents: Map<string, { name: string }>;
     opDefinePersona: (args: Record<string, unknown>, caller: string, admin: boolean) => Promise<ControlReply>;
   };
   M.userMode = true;
+  M.auth = auth;
   M.managerInstanceId = mintLifecycleUid();
   (U as unknown as { runtime: unknown }).runtime = {
     kind: "pty",
@@ -228,7 +232,9 @@ try {
     ref: () => ({ id: "smoke-mgr" }), on: () => {}, off: () => {}, waitForPresenceSnapshot: async () => {}, chatFrontier: async () => 0,
     requestDeliveryAdmin: requestDeliveryAdminZeroMemberships, getRoster: () => [],
   };
-  await ensureCalloutAuth(workspaceSecretStore(userRoot), { space, operatorSeed: auth.operator.seed, accountPub: auth.account.pub });
+  const secrets = workspaceSecretStore(userRoot);
+  await ensureCalloutAuth(secrets, { space, operatorSeed: auth.operator.seed, accountPub: auth.account.pub });
+  await saveServiceKeys(secrets, space, { dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed } });
   const owner = "u_smokeownersmokeownersmokeo";
   const ledger = userAuthStateDir(userRoot, space);
   grantActor(ledger, { owner, actor: "definer", scope: ["spawn"], allowSubscribe: ["review"], allowPublish: ["review"], label: "smoke definer" });

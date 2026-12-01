@@ -1,5 +1,75 @@
 # @cotal-ai/tmux
 
+## 0.191.0
+
+No changes in this release.
+
+## 0.190.0
+
+No changes in this release.
+
+## 0.189.0
+
+No changes in this release.
+
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+No changes in this release.
+
+## 0.186.0
+
+No changes in this release.
+
+## 0.185.4
+
+No changes in this release.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+No changes in this release.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+No changes in this release.
+
+## 0.184.0
+
+No changes in this release.
+
+## 0.183.1
+
+No changes in this release.
+
+## 0.183.0
+
+No changes in this release.
+
+## 0.182.1
+
+No changes in this release.
+
+## 0.182.0
+
+### Minor Changes
+
+- d0d5bf5: Legacy persona creation, persona renames, team manifest validation and direct terminal launches now reject names that start with `-`, so choose a name that starts with a letter, digit or underscore instead.
+
 ## 0.181.0
 
 No changes in this release.

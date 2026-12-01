@@ -1,26 +1,27 @@
-import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, loadAgentFile, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
+import { copyPersonaEndpoints, DEV_OWNER, discardLaunchArtifacts, EpEnvelopeError, identityFromCreds, idFromCreds, isDelegableCapability, loadCotalConfig, modelPolicyEnv, parsePrincipalKey, principalKey, rejectionText, resolveAuthProvider } from "@cotal-ai/core";
 import type { Connector, ControlReply, LaunchOpts, LaunchSpec, MeshLaunchAgent, Presence, RuntimeReference, UserAuthLaunch } from "@cotal-ai/core";
-import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, userAuthStateDir } from "@cotal-ai/workspace";
+import { agentCredsDir, agentLifecycleSecretFilePaths, agentSecretFilePaths, agentSecretKeyForFile, isTrustedProject, loadTrustCheckedPersona, manifestPersonaLaunchOptionsRefusal, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { sameStrings } from "./credential-renewal.js";
 import { launchSpecForRun } from "./launch.js";
 import type { Manager, FreeSlotCause, ManagerResumeAgent, ManagerResumeIdentity, ManagerResumeInventory, ManagerResumeResult, SupervisedRestart } from "./manager.js";
-import { MAX_AGENTS, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs } from "./resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, MAX_AGENTS, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord } from "./resume.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
-import { optInLaunchFields } from "./harness-resolution.js";
+import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { foreignEventChannels } from "./seat-launch.js";
 import type { ManagedAgent } from "./seat-types.js";
 import { ownedBySibling } from "./static-lifecycle.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
-/** Scope written by local user-mode provisioning from the persona capabilities. */
+/** Scope written by local user-mode provisioning from the persona capabilities: the tokens a spawner
+ *  may hand on ({@link isDelegableCapability}), so a token the mint understands is never dropped here. */
 export function localUserAgentScope(capabilities: readonly string[] = []): string[] {
-  return capabilities.filter((c) => c === "spawn" || c === "run" || c === "admin" || /^role:[A-Za-z0-9_-]+$/.test(c));
+  return capabilities.filter(isDelegableCapability);
 }
 
 /** How often a resumed seat whose readiness was uncertain is checked for a join its predecessor's
@@ -284,6 +285,7 @@ export class PreservedResume {
         source: a.launch.source,
         model: a.launch.model,
         variant: a.launch.variant,
+        ...(a.launch.modes ? { modes: a.launch.modes } : {}),
         subscribe: a.launch.subscribe,
         allowSubscribe: a.launch.allowSubscribe,
         allowPublish: a.launch.allowPublish,
@@ -408,6 +410,10 @@ export class PreservedResume {
         if (!this.resumeTask && !this.resumeResult) {
           this.resumeTask = this.resumePreserved(args.inventory).then((result) => {
             if (result.ok || this.resumedAgentNames.size > 0) this.resumeResult = result;
+            if (result.ok) {
+              const resumed = new Set(result.agents.filter(({ reply }) => reply.ok).map(({ name }) => name));
+              this.resumeInventory = { ...args.inventory, agents: args.inventory.agents.filter((entry) => resumed.has(entry.name)) };
+            }
             return result;
           }).finally(() => {
             this.resumeTask = undefined;
@@ -527,7 +533,7 @@ export class PreservedResume {
       // The principal and lifecycle name the incarnation. `card.name` is display data that `set-name`
       // changes, so it proves nothing here.
       if (!roster.some((presence) =>
-        presence.card.id === expectedPrincipal && presence.status !== "offline" &&
+        presence.card.id === expectedPrincipal && presence.status !== "offline" && presence.status !== "asleep" &&
         presence.lifecycleUid === entry.identity.lifecycleUid))
         inactive.push(`${entry.name} incarnation ${entry.identity.lifecycleUid} (principal ${expectedPrincipal}) is not exactly present`);
     }
@@ -553,19 +559,22 @@ export class PreservedResume {
         return { ok: false, agents: [], error: `resume inventory belongs to space "${inventory.space}", not "${this.config.space}"` };
       // The caller keeps its inventory, so it is copied before the first await: a later write to it
       // cannot change what a resumed seat launches with or what the next preservation retains.
-      const entries = structuredClone(inventory.agents);
-      const seen = new Set<string>();
+      const original = structuredClone(inventory.agents);
+      const { entries, heldReplies } = this.resumeSeatRecords(original);
+      const duplicates = new Set<string>();
       const principals = new Set<string>();
       const orphans: Array<{ principal: string; reference: RuntimeReference }> = [];
       await this.ep.waitForPresenceSnapshot();
-      const liveRoster = this.ep.getRoster().filter((presence) => presence.status !== "offline");
+      const roster = this.ep.getRoster();
+      const liveRoster = roster.filter((presence) => presence.status !== "offline" && presence.status !== "asleep");
       const occupancy = this.occupancy();
       if (occupancy.used + entries.length > MAX_AGENTS)
         return { ok: false, agents: [], error: `resume inventory of ${entries.length} would exceed manager capacity (${this.parts.namesCapacity.occupancyText(occupancy)})` };
+      for (const { name } of original) {
+        if (duplicates.has(name)) return { ok: false, agents: [], error: `resume inventory contains duplicate agent name "${name}"` };
+        duplicates.add(name);
+      }
       for (const entry of entries) {
-        if (seen.has(entry.name))
-          return { ok: false, agents: [], error: `resume inventory contains duplicate agent name "${entry.name}"` };
-        seen.add(entry.name);
         // A manager-local retirement hold is stronger and more precise than presence. The stopped
         // predecessor can remain roster-live until its TTL/offline update lands, but that stale row
         // must not hide the durable teardown state the manager already owns. Refuse and re-drive the
@@ -591,6 +600,8 @@ export class PreservedResume {
         if (principals.has(principal))
           return { ok: false, agents: [], error: `resume inventory contains duplicate principal "${principal}"` };
         principals.add(principal);
+        if (roster.some((p) => p.status === "asleep" && p.card.id === principal))
+          return { ok: false, agents: [], error: `retained agent "${entry.name}" is already managed or reserved` };
         const confirmedPredecessor = this.retirement.predecessor(entry.name);
         const principalIsLive = liveRoster.some((presence) => {
           if (presence.card.id !== principal) return false;
@@ -622,7 +633,7 @@ export class PreservedResume {
         return {
           ok: false,
           agents: preflight,
-          error: `${preflightFailures.length} retained agent${preflightFailures.length === 1 ? "" : "s"} failed preflight`,
+          error: `${preflightFailures.length} retained agent${preflightFailures.length === 1 ? "" : "s"} failed preflight: ${preflightFailures.map(({ name, reply }) => `${name}: ${reply.error ?? "preflight failed"}`).join("; ")}`,
         };
       // Only now, with the whole inventory through preflight, is an orphan reaped: a refused batch
       // leaves every seat as it found it.
@@ -630,7 +641,7 @@ export class PreservedResume {
         const refusal = await this.reapOrphanedResumeSeat(principal, reference);
         if (refusal) return { ok: false, agents: [], error: refusal };
       }
-      const agents: Array<{ name: string; reply: ControlReply }> = [];
+      const agents: ManagerResumeResult["agents"] = [...heldReplies];
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         const reply = await this.resumePreservedAgent(entry, false, true, prepared);
@@ -642,7 +653,8 @@ export class PreservedResume {
         }
       }
       if (this.config.resumeAttemptId) this.resumeAwaitingCommit = true;
-      return { ok: true, agents };
+      const byName = new Map(agents.map((row) => [row.name, row]));
+      return { ok: true, agents: original.map(({ name }) => byName.get(name)!) };
     } finally {
       for (const name of batchReservations) {
         this.namesCapacity.release(name);
@@ -659,6 +671,22 @@ export class PreservedResume {
       }
       release();
     }
+  }
+
+  private resumeSeatRecords(inventory: ManagerResumeAgent[]): { entries: ManagerResumeAgent[]; heldReplies: ManagerResumeResult["agents"] } {
+    const entries: ManagerResumeAgent[] = [];
+    const heldReplies: ManagerResumeResult["agents"] = [];
+    for (const entry of inventory) {
+      try {
+        checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, entry.name, entry.identity.lifecycleUid);
+        entries.push(entry);
+      } catch (error) {
+        if (!(error instanceof HeldSeatRecordError)) throw error;
+        reportHeldSeatRecord(this.state, error);
+        heldReplies.push({ name: entry.name, reply: { ok: false, error: error.message } });
+      }
+    }
+    return { entries, heldReplies };
   }
 
   /** Re-read every retained identity input and its current authority without provisioning. This runs
@@ -862,12 +890,27 @@ export class PreservedResume {
       return `retained principal "${principal}" is already live and its recorded seat ${reference.kind}:${reference.id} could not be reaped: ${rejectionText(e)}`;
     }
     const deadline = Date.now() + ORPHAN_PRESENCE_CLEAR_MS;
-    while (this.ep.getRoster().some((p) => p.card.id === principal && p.status !== "offline")) {
+    while (this.ep.getRoster().some((p) => p.card.id === principal && p.status !== "offline" && p.status !== "asleep")) {
       if (Date.now() >= deadline)
         return `retained principal "${principal}" is still live after its recorded seat ${reference.kind}:${reference.id} was reaped, so another process holds it and this runtime cannot authoritatively adopt it`;
       await new Promise((resolveWait) => setTimeout(resolveWait, 250));
     }
     return undefined;
+  }
+
+  /** Re-verify retained authority and connector executable availability before launching a prepared
+   *  batch entry across earlier seats' sequential readiness waits. */
+  private async recheckPreparedResume(entry: ManagerResumeAgent): Promise<string | undefined> {
+    let connector: Connector;
+    try {
+      await this.validateRetainedAuthority(entry);
+      connector = await this.resolveConnector(entry.launch.connector);
+    } catch (e) {
+      return rejectionText(e);
+    }
+    await this.parts.connectorInventory.refreshConnectors(connector.name, true);
+    const harness = this.parts.harnessResolution.launchHarness(connector);
+    return "refusal" in harness ? harness.refusal : undefined;
   }
 
   /** Validate/relaunch one retained inventory entry. Called through resumePreserved so all records
@@ -902,12 +945,8 @@ export class PreservedResume {
         return { ok: false, error: `${this.parts.namesCapacity.capacityRefusal(occupancy)}; same-principal resume refused` };
       const cached = prepared?.get(entry.name);
       if (!preflightOnly && cached) {
-        try {
-          // Do not trust the earlier batch preflight across another agent's sequential readiness wait.
-          await this.validateRetainedAuthority(entry);
-        } catch (e) {
-          return { ok: false, error: rejectionText(e) };
-        }
+        const refusal = await this.recheckPreparedResume(entry);
+        if (refusal !== undefined) return { ok: false, error: refusal };
         return this.launchPreparedResume(entry, cached, batchReserved, supervised);
       }
       try {
@@ -931,7 +970,9 @@ export class PreservedResume {
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
       }
-      await this.parts.connectorInventory.refreshUnavailableConnectors(connector.name, true);
+      const unavailable = connector.launchUnavailable?.({ cwd: entry.launch.cwd, resume: entry.launch.forkSource });
+      if (unavailable !== undefined) return { ok: false, error: unavailable };
+      await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if ("refusal" in harness) return { ok: false, error: harness.refusal };
       let retainedSession: string | undefined;
@@ -962,11 +1003,15 @@ export class PreservedResume {
         }
         if (!spec || spec.hash !== launchSource.hash)
           return { ok: false, error: `retained manifest agent ${launchSource.requested} is missing or its hash changed; refusing same-principal resume` };
+        const refusal = manifestPersonaLaunchOptionsRefusal(spec.personaPath, spec.launchOptions);
+        if (refusal) return { ok: false, error: refusal };
         launchOptions = spec.launchOptions;
         exact = spec.continuity === "exact";
       } else {
         try {
-          launchOptions = loadAgentFile(entry.launch.source.configPath).launchOptions;
+          const checked = loadTrustCheckedPersona(entry.launch.source.configPath, "agent");
+          if (checked.refusal) return { ok: false, error: checked.refusal };
+          launchOptions = checked.def.launchOptions;
         } catch (e) {
           return { ok: false, error: rejectionText(e) };
         }
@@ -986,8 +1031,9 @@ export class PreservedResume {
       }
 
       try {
+        const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
         const launchOpts: LaunchOpts = {
-          ...this.hostLaunchFields(loadCotalConfig(this.config.workspaceRoot), entry.launch.connector, entry.launch.shareTools, harness),
+          ...this.hostLaunchFields(config, entry.launch.connector, entry.launch.shareTools, harness),
           name: entry.name,
           displayName: entry.displayName,
           role: entry.role,
@@ -1005,6 +1051,7 @@ export class PreservedResume {
           configPath: entry.launch.source.configPath,
           model: entry.launch.model,
           variant: entry.launch.variant,
+          modes: entry.launch.modes,
           launchOptions,
           resume: retainedSession ? undefined : entry.launch.forkSource,
           continueSession: exact ? undefined : retainedSession,
@@ -1017,10 +1064,11 @@ export class PreservedResume {
           events: entry.launch.events,
           eventPayloads: this.config.eventPayloadsWithheld ? false : entry.launch.eventPayloads,
           ...optInLaunchFields(entry.launch),
+          ...launchFixedOptions(entry.launch),
           cwd: entry.launch.cwd,
         };
         const spec = connector.buildLaunch(launchOpts);
-        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(loadCotalConfig(this.config.workspaceRoot), entry.role) };
+        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, entry.role) };
         const value = { spec, launchOpts, ...authority, exact } satisfies PreparedResume;
         prepared?.set(entry.name, value);
         if (preflightOnly) return { ok: true, data: { name: entry.name, preflight: true } };
@@ -1097,6 +1145,7 @@ export class PreservedResume {
           cwd: entry.launch.cwd,
           model: entry.launch.model,
           variant: connector.name === "claude" ? prepared.spec.env?.COTAL_VARIANT : entry.launch.variant,
+          modes: entry.launch.modes,
           subscribe: entry.launch.subscribe,
           allowSubscribe: entry.launch.allowSubscribe,
           allowPublish: entry.launch.allowPublish,
@@ -1236,7 +1285,7 @@ export class PreservedResume {
         done();
         return;
       }
-      if (!this.ep.getRoster().some((p) => p.card.id === wanted && p.status !== "offline" && p.lifecycleUid === a.lifecycleUid && (joinedAfter === undefined || p.ts >= joinedAfter))) return;
+      if (!this.ep.getRoster().some((p) => p.card.id === wanted && p.status !== "offline" && p.status !== "asleep" && p.lifecycleUid === a.lifecycleUid && (joinedAfter === undefined || p.ts >= joinedAfter))) return;
       if (!this.resumeRequired) a.suppressCleanup = false;
       done();
       adopted().catch((error) => console.error(`! ${a.name}: joined after its readiness window, but ${rejectionText(error)}`));

@@ -1,11 +1,16 @@
 import { once } from "node:events";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:http";
 import strictAssert from "node:assert/strict";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
-import { ConnectRefusal, identityRecord } from "@cotal-ai/workspace";
+import { isReachable } from "@cotal-ai/core";
+import { awaitBrokerReady, countedAssert, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { ConnectRefusal, identityRecord, processGroupMembers } from "@cotal-ai/workspace";
 import { readUpdateManagerContinuity, reportRunningManagers } from "../src/commands/update.js";
 
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
+const bindAliasCount = { passed: 0, skipped: 0 };
+const recoveryNotice = (instance: string) => `Check the connection to Manager ${instance} because update could not read its custody and is keeping its loaded connectors.`;
 const seen: Record<string, unknown>[] = [];
 const ownProcess = identityRecord(process.pid);
 assert.ok("token" in ownProcess);
@@ -40,6 +45,9 @@ try {
   await assert.rejects(readUpdateManagerContinuity(manager, { creds: "/explicit.creds" }, async () => { throw missing; }, retained), actual => actual === missing);
   await assert.rejects(readUpdateManagerContinuity(manager, {}, async () => { throw missing; }), actual => actual === missing, "nonretained reads still refuse");
   await assert.rejects(readUpdateManagerContinuity({ ...manager, process: undefined }, {}, async () => { throw missing; }, retained), actual => actual === missing, "missing native pin still refuses");
+  const unavailable = new Error("fixture Manager did not answer");
+  const refuseRead = async () => { throw unavailable; };
+  await assert.rejects(readUpdateManagerContinuity(manager, {}, refuseRead, retained), actual => actual === unavailable, "an ordinary Manager's read still refuses");
   await assert.rejects(reportRunningManagers({}, async () => { throw missing; }, () => [manager]), actual => actual === missing, "generic report cannot absorb missing credentials");
   assert.equal(await reportRunningManagers({}, async () => { throw missing; }, () => [manager], retained), "none", "retained report uses known local Manager boundary");
   const foreign = { ownership: "foreign" as const, pid: process.pid, root: "/foreign", space: "foreign", process: ownProcess };
@@ -176,6 +184,10 @@ if (process.platform === "linux") {
   const relativeChild = spawn(process.execPath, ["entry.mjs", "supervise", "--space", "relative-proof", "--server", "nats://127.0.0.1:9", otherEntry], { cwd: relativeRoot, stdio: "ignore" });
   try {
     await once(relativeChild, "spawn");
+    const commandReady = () => { try { return readFileSync(`/proc/${relativeChild.pid}/cmdline`).length > 0; } catch { return false; } };
+    const commandDeadline = Date.now() + 5_000;
+    while (relativeChild.exitCode === null && Date.now() < commandDeadline && !commandReady()) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(commandReady(), true, "the relative fixture command is readable before the census");
     const { localUpdateManagers } = await import("../src/lib/update-managers.js");
     assert.throws(() => localUpdateManagers({ space: "relative-proof" }, relativeEntry), /missing identity/, "relative same-install entry is resolved before another absolute CLI argument can exclude it");
   } finally {
@@ -204,6 +216,421 @@ if (process.platform === "linux") {
     rmSync(relativeRoot, { recursive: true, force: true });
   }
   await checkCoordinatesRace();
+  await checkUpdateGroupTimeout();
+  await checkRenamedManagerInstall();
+}
+
+async function checkRenamedManagerInstall(): Promise<void> {
+  const { spawn, spawnSync } = await import("node:child_process");
+  const { copyFileSync, cpSync, existsSync, readdirSync, realpathSync, renameSync, rmdirSync, statSync, symlinkSync } = await import("node:fs");
+  const { createRequire } = await import("node:module");
+  const { dirname, relative } = await import("node:path");
+  const { localUpdateManagers } = await import("../src/lib/update-managers.js");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  const { recordMesh } = await import("@cotal-ai/workspace");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-update-mapped-install-")));
+  const repo = join(import.meta.dirname, "../../..");
+  const archPackage = `@lydell/node-pty-linux-${process.arch}`;
+  const ptyFile = `prebuilds/linux-${process.arch}/pty.node`;
+  const pty = createRequire(join(repo, "implementations/manager/package.json")).resolve("@lydell/node-pty");
+  const nativePkg = dirname(dirname(createRequire(pty).resolve(archPackage)));
+  const stage = (name: string) => {
+    const prefix = join(root, name), installed = join(prefix, "lib/node_modules/cotal-ai");
+    cpSync(join(repo, "bin/dist"), join(installed, "dist"), { recursive: true });
+    copyFileSync(join(repo, "bin/package.json"), join(installed, "package.json"));
+    const modules = join(installed, "node_modules");
+    for (const scope of ["@cotal-ai", "@lydell"]) mkdirSync(join(modules, scope), { recursive: true });
+    for (const name of readdirSync(join(repo, "bin/node_modules/@cotal-ai"))) {
+      if (name !== "manager") symlinkSync(realpathSync(join(repo, "bin/node_modules/@cotal-ai", name)), join(modules, "@cotal-ai", name));
+    }
+    symlinkSync(realpathSync(join(repo, "bin/node_modules/jose")), join(modules, "jose"));
+    const manager = join(modules, "@cotal-ai/manager");
+    cpSync(join(repo, "implementations/manager/dist"), join(manager, "dist"), { recursive: true });
+    copyFileSync(join(repo, "implementations/manager/package.json"), join(manager, "package.json"));
+    mkdirSync(join(manager, "node_modules"));
+    const managerModules = join(repo, "implementations/manager/node_modules");
+    for (const name of readdirSync(managerModules)) {
+      if (name !== "@lydell" && !name.startsWith(".")) symlinkSync(join(managerModules, name), join(manager, "node_modules", name));
+    }
+    cpSync(dirname(pty), join(modules, "@lydell/node-pty"), { recursive: true, dereference: true });
+    cpSync(nativePkg, join(modules, archPackage), { recursive: true, dereference: true });
+    return { prefix, entry: join(installed, "dist/cotal.js"), mapping: join(modules, archPackage, ptyFile) };
+  };
+  const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "NODE_OPTIONS" && key !== "NODE_PATH"));
+  for (const path of ["home", "updater", "state", "config", "runtime", "tmp", "project"]) mkdirSync(join(root, path), { mode: 0o700 });
+  Object.assign(env, { HOME: join(root, "home"), COTAL_HOME: join(root, "state"), XDG_CONFIG_HOME: join(root, "config"), XDG_RUNTIME_DIR: join(root, "runtime"), TMPDIR: join(root, "tmp"), DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1" });
+  const priorHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = join(root, "updater");
+  try {
+    const own = stage("own"), foreign = stage("foreign"), generated = stage("bind-source/generated"), nodeOptions = stage("node-options");
+    const generationId = "0123456789abcdef0123456789abcdef";
+    const logicalPkg = join(generated.prefix, "lib/node_modules/cotal-ai");
+    const retained = join(generated.prefix, "lib/.cotal-generations", generationId, "cotal-ai");
+    mkdirSync(dirname(retained), { recursive: true });
+    renameSync(logicalPkg, retained);
+    symlinkSync(join("..", ".cotal-generations", generationId, "cotal-ai"), logicalPkg);
+    const current = join(dirname(dirname(retained)), "fedcba9876543210fedcba9876543210", "cotal-ai");
+    mkdirSync(dirname(current), { recursive: true });
+    cpSync(retained, current, { recursive: true, verbatimSymlinks: true });
+    const generatedMapping = join(retained, "node_modules", archPackage, ptyFile);
+    mkdirSync(join(root, "links"), { mode: 0o700 });
+    const alias = join(root, "links", "alias"), aliasEntry = join(alias, "lib/node_modules/cotal-ai/dist/cotal.js");
+    symlinkSync(own.prefix, alias);
+    const sibling = join(root, "sibling"), siblingEntry = join(sibling, "lib/node_modules/cotal-ai/dist/cotal.js");
+    symlinkSync(own.prefix, sibling);
+    const space = `mapped-manager-install-${process.pid}`, port = await freePort(), server = `nats://127.0.0.1:${port}`;
+    const project = join(root, "project");
+    mkdirSync(join(project, ".cotal"), { mode: 0o700 });
+    process.env.COTAL_HOME = env.COTAL_HOME;
+    try { recordMesh({ space, server, root: project, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+    finally { process.env.COTAL_HOME = join(root, "updater"); }
+    const store = mkdtempSync(join(root, SMOKE_BROKER_TOKEN));
+    const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", store], { env, stdio: "ignore" });
+    const releaseBroker = teardownOnSignal(broker, store);
+    try {
+      await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
+      const probe = spawnSync("unshare", ["-Ur", "-m", "true"], { encoding: "utf8", timeout: 5000 });
+      if (probe.status === 0) {
+        const source = dirname(generated.prefix), target = join(root, "bind-alias");
+        mkdirSync(target, { mode: 0o700 });
+        await checkBindMountedManager({ source, target, env, project, space, server, prefix: generated.prefix,
+          manifestEntry: generated.entry, currentEntry: join(current, "dist/cotal.js"), mapping: generatedMapping });
+        bindAliasCount.passed++;
+      } else {
+        bindAliasCount.skipped++;
+        console.log(`update custody: bind alias cell skipped because rootless user and mount namespaces are unavailable (${probe.error?.message ?? (probe.stderr.trim() || probe.status)})`);
+      }
+      for (const [entry, mapping, mode] of [
+        [generated.entry, generatedMapping, "generation"], [aliasEntry, own.mapping, "alias"],
+        [siblingEntry, own.mapping, "sibling"], [nodeOptions.entry, nodeOptions.mapping, "node-options"], [foreign.entry, foreign.mapping, "plain"],
+      ] as const) {
+        const childEnv = mode === "node-options" ? { ...env, NODE_OPTIONS: "--no-warnings" } : env;
+        const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: project, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
+        const releaseChild = teardownOnSignal(child);
+        let output = "";
+        child.stdout.on("data", chunk => { output += chunk; });
+        child.stderr.on("data", chunk => { output += chunk; });
+        try {
+          await once(child, "spawn");
+          let deadline = Date.now() + 15_000;
+          const maps = `/proc/${child.pid}/maps`;
+          const mapped = (path = mapping) => existsSync(maps) && readFileSync(maps, "utf8").includes(path);
+          const exeReady = () => { try { statSync(`/proc/${child.pid}/exe`); return true; } catch { return false; } };
+          // The first map line and a readable exe can both vanish again while the process is still starting.
+          const settled = async (path = mapping) => {
+            let stable = false;
+            while (child.exitCode === null && Date.now() < deadline && !stable) {
+              stable = output.includes("manager up") && mapped(path) && exeReady();
+              await new Promise(resolve => setTimeout(resolve, 25));
+              stable &&= mapped(path) && exeReady();
+            }
+            return stable;
+          };
+          assert.ok(await settled(), `real Manager mapped its own PTY dependency: ${output}`);
+          if (mode === "plain" || mode === "generation") {
+            if (mode === "generation") {
+              assert.deepEqual(localUpdateManagers({ space }, own.entry), [], "a self-updated foreign Manager does not block while its launch entry resolves");
+              assert.equal(supervisorMayServe(space, generated.entry), true, "the logical entry establishes custody before the move");
+              assert.equal(supervisorMayServe(space, own.entry), false, "a resolvable separate install is excluded before the move");
+              const badId = join(generated.prefix, "lib/.cotal-generations/not-a-generation-id/cotal-ai");
+              mkdirSync(dirname(badId), { recursive: true });
+              renameSync(retained, badId);
+              assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`local Manager continuity cannot be established: Manager pid ${child.pid}`), "a retained package whose generation id is not 32 hex digits stays unproven");
+              const elsewhere = join(root, "elsewhere/.cotal-generations", generationId, "cotal-ai");
+              mkdirSync(dirname(elsewhere), { recursive: true });
+              renameSync(badId, elsewhere);
+              const movedMapping = join(elsewhere, "node_modules", archPackage, ptyFile);
+              deadline = Date.now() + 15_000;
+              assert.ok(await settled(movedMapping), "maps show the retained package under its different parent");
+              assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`local Manager continuity cannot be established: Manager pid ${child.pid}`), "a retained package under a different parent stays unproven");
+              renameSync(elsewhere, retained);
+              rmdirSync(dirname(badId));
+              rmdirSync(dirname(elsewhere));
+              rmdirSync(dirname(dirname(elsewhere)));
+            }
+            const prefix = mode === "plain" ? foreign.prefix : generated.prefix;
+            renameSync(prefix, `${prefix}.moved`);
+            if (mode === "plain") {
+              const movedPrefix = `${prefix}.moved`;
+              const installed = join(movedPrefix, "lib/node_modules/cotal-ai");
+              const updater = join(movedPrefix, "lib/.cotal-generations", generationId, "cotal-ai");
+              mkdirSync(dirname(updater), { recursive: true });
+              cpSync(installed, updater, { recursive: true, verbatimSymlinks: true });
+              const retainedEntry = join(updater, "dist/cotal.js");
+              const update = { entry: retainedEntry, space, project, env, pid: child.pid! };
+              await checkRenamedPlainUpdate(update);
+              const plainUpdate = { ...update, entry: join(installed, "dist/cotal.js") };
+              await checkRenamedPlainUpdate(plainUpdate);
+              mkdirSync(join(movedPrefix, "bin"));
+              symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(movedPrefix, "bin/cotal"));
+              const selfConfig = join(root, "self-config");
+              mkdirSync(selfConfig, { mode: 0o700 });
+              const selfUpdate = { ...plainUpdate, env: { ...env, XDG_CONFIG_HOME: selfConfig } };
+              const fresh = join(dirname(dirname(updater)), "fedcba9876543210fedcba9876543210", "cotal-ai");
+              mkdirSync(dirname(fresh), { recursive: true });
+              cpSync(installed, fresh, { recursive: true, verbatimSymlinks: true });
+              await checkUnansweredMappedUpdate(update, selfUpdate, { ...update, entry: join(fresh, "dist/cotal.js") }, port, server, root, child, broker);
+            } else {
+              mkdirSync(prefix);
+              assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`local Manager continuity cannot be established: Manager pid ${child.pid}`), "a directory at the old prefix is not inferred as a rename");
+              assert.throws(() => supervisorMayServe(space, own.entry), new RegExp(`supervise pid ${child.pid}`), "the target check also leaves an unproved move unresolved");
+              rmdirSync(prefix);
+            }
+            assert.deepEqual(localUpdateManagers({ space }, own.entry), [], "a foreign Manager with a missing launch entry does not block");
+            if (mode === "generation") {
+              const moved = (path: string) => join(`${prefix}.moved`, relative(prefix, path));
+              assert.ok(!existsSync(entry) && mapped(moved(mapping)), "the old launch path is gone and the native mapping points to the renamed prefix");
+              await checkRenamedGeneration({ space, pid: child.pid!, otherEntry: own.entry,
+                entries: [moved(entry), moved(join(retained, "dist/cotal.js")), moved(join(current, "dist/cotal.js"))] });
+            }
+          } else if (mode === "alias") {
+            assert.ok(localUpdateManagers({ space }, own.entry).some(manager => manager.pid === child.pid), "a resolvable symlink into the installation retains Manager custody");
+            renameSync(alias, `${alias}.moved`);
+            assert.throws(() => localUpdateManagers({ space }, own.entry), new RegExp(`Manager pid ${child.pid}.*has no proven CLI entry`));
+          } else if (mode === "sibling") {
+            renameSync(sibling, `${sibling}.moved`);
+            await checkRenamedPlainUpdate({ entry: own.entry, space, project, env, pid: child.pid! });
+          } else {
+            renameSync(nodeOptions.prefix, `${nodeOptions.prefix}.moved`);
+            assert.throws(() => supervisorMayServe(space, own.entry), new RegExp(`supervise pid ${child.pid}.*has no proven CLI entry`), "NODE_OPTIONS leaves the mapped supervisor unproven");
+          }
+          assert.equal(process.kill(child.pid!, 0), true, "the census never stops a Manager");
+          if (mode === "generation") await checkMappedManagerLifetime(child.pid!, space, own.entry);
+        } finally { await killAndAwaitExit(child); releaseChild(); }
+      }
+    } finally { await killAndAwaitExit(broker); releaseBroker(); }
+  } finally {
+    if (priorHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = priorHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function checkBindMountedManager({ source, target, env, project, space, server, prefix, manifestEntry, currentEntry, mapping }: {
+  source: string; target: string; env: NodeJS.ProcessEnv; project: string; space: string; server: string;
+  prefix: string; manifestEntry: string; currentEntry: string; mapping: string;
+}): Promise<void> {
+  const { spawn } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const file = fileURLToPath(new URL("./fixtures/update-bind-mount.ts", import.meta.url));
+  const child = spawn("unshare", ["-Ur", "-m", "--fork", "--kill-child=TERM", "sh", "-c",
+    'mount --bind "$1" "$2" && shift 2 && exec "$@"', "bind-fixture", source, target,
+    process.execPath, "--import", "tsx", file, source, target, project, space, server, prefix, manifestEntry, currentEntry, mapping],
+  { env, stdio: ["ignore", "pipe", "pipe"] });
+  const release = teardownOnSignal(child);
+  const timeout = setTimeout(() => child.kill(), 45_000);
+  let output = "";
+  for (const pipe of [child.stdout, child.stderr]) pipe.on("data", chunk => { output += chunk; });
+  try {
+    const [code] = await once(child, "close");
+    assert.equal(code, 0, output);
+    assert.match(output, /bind alias retains Manager custody/);
+  } finally { clearTimeout(timeout); await killAndAwaitExit(child); release(); }
+}
+
+async function checkRenamedGeneration({ space, pid, otherEntry, entries }: {
+  space: string; pid: number; otherEntry: string; entries: readonly [string, ...string[]];
+}): Promise<void> {
+  const { localUpdateManagers } = await import("../src/lib/update-managers.js");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  assert.equal(supervisorMayServe(space, otherEntry), false, "the renamed foreign installation adds no custody for this space");
+  assert.equal(supervisorMayServe(`${space}-other`, entries[0]), false, "the renamed supervisor does not count for another space");
+  for (const entry of entries) {
+    assert.equal(supervisorMayServe(space, entry), true, "the renamed installation retains custody through either entry and across generations");
+    assert.ok(localUpdateManagers({ space }, entry).some(manager => manager.pid === pid), "install-wide discovery retains the same running Manager");
+  }
+}
+
+interface MappedUpdateFixture { entry: string; space: string; project: string; env: NodeJS.ProcessEnv; pid: number }
+
+/** Let the updater forward SIGTERM to the detached seed npm group before forcing it to stop. */
+function ownUpdateGroup(child: ChildProcess, timeoutMs: number): () => Promise<void> {
+  const signalGroup = (signal: NodeJS.Signals): boolean => {
+    if (!child.pid) return false;
+    try { process.kill(-child.pid, signal); return true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      return false;
+    }
+  };
+  let stopping = false;
+  const stopGroup = () => {
+    if (stopping) return;
+    stopping = true;
+    if (!signalGroup("SIGTERM")) return;
+    // The exit hook cannot await a timer. The updater can forward the signal while we wait.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+    signalGroup("SIGKILL");
+  };
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  for (const signal of signals) process.prependListener(signal, stopGroup);
+  process.prependListener("exit", stopGroup);
+  const timer = setTimeout(stopGroup, timeoutMs);
+  return async () => {
+    clearTimeout(timer);
+    try { stopGroup(); await killAndAwaitExit(child, "SIGKILL"); }
+    finally {
+      process.off("exit", stopGroup);
+      for (const signal of signals) process.off(signal, stopGroup);
+    }
+  };
+}
+
+async function checkUpdateGroupTimeout(): Promise<void> {
+  const child = spawn(process.execPath, ["-e", `const {spawn} = require('node:child_process');
+    const npm = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {detached: true, stdio: 'ignore'});
+    process.on('SIGTERM', () => process.kill(-npm.pid, 'SIGTERM'));
+    npm.on('spawn', () => console.log(npm.pid)); setInterval(() => {}, 1000);`],
+    { detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const close = once(child, "close");
+  const cleanup = ownUpdateGroup(child, 5000);
+  try {
+    const descendant = await Promise.race([
+      once(child.stdout!, "data").then(([data]) => Number(String(data).trim())),
+      close.then(() => 0),
+    ]);
+    assert.ok(descendant > 0 && descendant !== child.pid, "the updater started a disposable npm-like descendant");
+    assert.ok(processGroupMembers(descendant).includes(descendant), "the npm-like descendant leads its own process group");
+    assert.deepEqual(await close, [null, "SIGKILL"], "the timeout escalated to SIGKILL for the updater");
+    assert.deepEqual(processGroupMembers(child.pid!), [], "the updater group stopped");
+    assert.deepEqual(processGroupMembers(descendant), [], "the forwarded SIGTERM stopped the detached npm group");
+    console.log("update custody timeout: updater and detached npm-like group stopped");
+  } finally { await cleanup(); }
+}
+
+async function checkUnansweredMappedUpdate(update: MappedUpdateFixture, selfUpdate: MappedUpdateFixture, installedChild: MappedUpdateFixture, port: number, server: string, root: string,
+  manager: import("node:child_process").ChildProcess, broker: import("node:child_process").ChildProcess): Promise<void> {
+  const { spawn } = await import("node:child_process");
+  manager.kill("SIGSTOP");
+  try {
+    const deadline = Date.now() + 5000;
+    while (!/\) T /.test(readFileSync(`/proc/${update.pid}/stat`, "utf8"))) {
+      assert.ok(Date.now() < deadline, "the supervisor is paused before replacing its broker");
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    await killAndAwaitExit(broker);
+    const store = mkdtempSync(join(root, SMOKE_BROKER_TOKEN));
+    const fresh = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", store], { env: update.env, stdio: "ignore" });
+    const release = teardownOnSignal(fresh, store);
+    try {
+      await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
+      await checkRenamedPlainUpdate(update, true);
+      await checkUnansweredSelfAndChild(selfUpdate, installedChild, root);
+    } finally { await killAndAwaitExit(fresh); release(); }
+  } finally { manager.kill("SIGCONT"); }
+}
+
+async function checkUnansweredSelfAndChild(fixture: MappedUpdateFixture, installedChild: MappedUpdateFixture, root: string): Promise<void> {
+  const version = JSON.parse(readFileSync(join(fixture.entry, "../../package.json"), "utf8")).version as string;
+  let reads = 0;
+  const registry = createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/cotal-ai") {
+      reads++;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } }));
+    } else {
+      res.statusCode = 302;
+      res.setHeader("Location", `https://registry.npmjs.org${req.url ?? "/"}`);
+      res.end();
+    }
+  }).listen(0, "127.0.0.1");
+  await once(registry, "listening");
+  try {
+    const address = registry.address() as { port: number };
+    const env = { ...fixture.env, npm_config_registry: `http://127.0.0.1:${address.port}`, npm_config_cache: join(root, "self-npm-cache") };
+    const output = await checkRenamedPlainUpdate({ ...fixture, env }, true, ["--self"]);
+    assert.ok(reads > 0, "real npm read the same-version tag");
+    assert.match(output, /no newer latest tag/);
+    assert.match(output, /Built-in connectors/, "the same-version update did not take the current-package fast path");
+    console.log("update custody current --self: exit=0 notice=1 Manager unchanged");
+  } finally { registry.closeAllConnections(); await new Promise<void>(resolve => registry.close(() => resolve())); }
+  const output = await checkRenamedPlainUpdate({ ...installedChild, env: { ...installedChild.env,
+    COTAL_UPDATE_PARENT: String(process.pid), COTAL_UPDATE_TARGET_VERSION: version } }, true);
+  assert.match(output, /Built-in connectors/, "parent-bound installed child reached reconciliation");
+  assert.doesNotMatch(output, /Registry latest/, "the installed child did not take ordinary update dispatch");
+  console.log("update custody installed child: exit=0 notice=1 Manager unchanged");
+}
+
+async function checkRenamedPlainUpdate({ entry, space, project, env, pid }: MappedUpdateFixture, unanswered = false, extra: string[] = []): Promise<string> {
+  const { localUpdateManagers } = await import("../src/lib/update-managers.js");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  const pin = identityRecord(pid);
+  assert.equal(supervisorMayServe(space, entry), true, "the built updater and the plain supervisor share the npm prefix");
+  const priorHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = env.COTAL_HOME;
+  try {
+    const manager = localUpdateManagers({ space }, entry).find(manager => manager.pid === pid);
+    assert.ok(manager && manager.ownership !== "foreign" && manager.instanceId, "install-wide discovery keeps the Manager in custody");
+    if (unanswered && !extra.length && !env.COTAL_UPDATE_PARENT) {
+      const flags = { space };
+      const unavailable = new Error("fixture Manager unavailable");
+      let reads = 0;
+      const read = async () => { reads++; throw unavailable; };
+      await assert.rejects(readUpdateManagerContinuity(manager, { ...flags, on: manager.instanceId }, read), error => error === unavailable);
+      assert.equal(await readUpdateManagerContinuity(manager, flags, async () => "legacy"), "none", "mapped-only legacy is not an update refusal");
+      assert.equal(await readUpdateManagerContinuity(manager, flags, read), "none");
+      assert.equal(await reportRunningManagers(flags, read, () => [manager]), "none");
+      assert.equal(reads, 2, "the same unpinned command does not repeat an incomplete read");
+    }
+    const child = spawn(process.execPath, [entry, "update", "--space", space, ...extra], {
+      cwd: project, env: { npm_config_fetch_retries: "0", npm_config_fetch_timeout: "15000", ...env }, stdio: ["ignore", "pipe", "pipe"], detached: true,
+    });
+    const cleanup = ownUpdateGroup(child, 180_000);
+    let output = "";
+    for (const pipe of [child.stdout, child.stderr]) pipe.on("data", chunk => { output += chunk; });
+    try {
+      const [code] = await once(child, "close");
+      assert.equal(code, 0, output);
+      if (unanswered) {
+        assert.equal(output.split(recoveryNotice(manager.instanceId)).length, 2, output);
+      } else assert.ok(output.includes(`Manager ${manager.instanceId} keeps its agents on the previous version`), output);
+      assert.equal(localUpdateManagers({ space }, entry).find(manager => manager.pid === pid)?.instanceId, manager.instanceId, "update leaves the same Manager in custody");
+      assert.deepEqual(identityRecord(pid), pin, "update leaves the same process running");
+      return output;
+    } finally { await cleanup(); }
+  } finally {
+    if (priorHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = priorHome;
+  }
+}
+
+async function checkMappedManagerLifetime(pid: number, space: string, entry: string): Promise<void> {
+  const { default: fs } = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  const read = fs.readFileSync;
+  const proc = `/proc/${pid}`;
+  const stat = `${proc}/stat`;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (const change of ["reused", "exited"] as const) {
+    let mapped = false, checked = false;
+    try {
+      fs.readFileSync = ((path: Parameters<typeof read>[0], ...args: unknown[]) => {
+        const result = Reflect.apply(read, fs, [path, ...args]);
+        if (path === `${proc}/maps`) mapped = true;
+        if (!mapped || path !== stat || checked) return result;
+        checked = true;
+        if (change === "reused") {
+          // Replace only the second kernel start-time observation, after reading the real mapping.
+          const text = String(result), comm = text.lastIndexOf(")");
+          const fields = text.slice(comm + 2).trim().split(/\s+/);
+          fields[19] = String(BigInt(fields[19]!) + 1n);
+          return `${text.slice(0, comm + 2)}${fields.join(" ")}\n`;
+        }
+        process.kill(pid, "SIGKILL");
+        const deadline = Date.now() + 5000;
+        for (;;) {
+          const latest = read(stat, "utf8");
+          if (latest.slice(latest.lastIndexOf(")") + 2).startsWith("Z ")) return latest;
+          if (Date.now() >= deadline) throw new Error("fixture did not exit during the final identity read");
+          Atomics.wait(pause, 0, 0, 1);
+        }
+      }) as typeof read;
+      syncBuiltinESMExports();
+      assert.throws(() => supervisorMayServe(space, entry), new RegExp(`supervise pid ${pid}.*has no proven CLI entry`), `a ${change} pid cannot supply stale mapped custody`);
+      assert.ok(checked, `the ${change} case reached the identity check after the mapping read`);
+    } finally { fs.readFileSync = read; syncBuiltinESMExports(); }
+  }
 }
 
 async function checkCoordinatesRace(): Promise<void> {
@@ -237,10 +664,12 @@ async function checkCoordinatesRace(): Promise<void> {
     for (const [mode, pinned] of [["gone", false], ["gone", true], ["zombie", false], ["zombie", true], ["unreadable", true]] as const) {
       // The reaper is separate from this synchronous scan and can be stopped to hold a real zombie.
       const parent = spawn("/bin/sh", ["-c", '"$NODE" "$ENTRY" "$VERB" --space coordinates-race >/dev/null & child=$!; echo "$child"; wait "$child"'], {
-        cwd: root, stdio: ["ignore", "pipe", "inherit"],
+        cwd: root, stdio: ["ignore", "pipe", "pipe"],
         env: { ...foreignEnv, COTAL_HOME: join(root, "foreign-home"), NODE: process.execPath, ENTRY: entry, VERB: "supervise" },
       });
-      const exit = once(parent, "exit");
+      const exit = once(parent, "close");
+      let reapOutput = "";
+      parent.stderr!.on("data", chunk => { reapOutput += chunk; });
       let pid: number | undefined;
       let signaled = false;
       let reached = false;
@@ -291,9 +720,12 @@ async function checkCoordinatesRace(): Promise<void> {
         syncBuiltinESMExports();
         if (pid && !signaled) process.kill(pid, "SIGKILL");
         if (mode === "zombie") parent.kill("SIGCONT");
-        await exit;
+        const [status] = await exit;
+        assert.equal(status, 137, `intentional ${mode} fixture SIGKILL was reaped: ${reapOutput}`);
+        assert.match(reapOutput, /\bKilled\b/, `shell reported the intentional ${mode} SIGKILL`);
       }
     }
+    console.log("update custody process controls: five disposable supervisors intentionally stopped with SIGKILL");
   } finally {
     if (priorHome === undefined) delete process.env.COTAL_HOME;
     else process.env.COTAL_HOME = priorHome;
@@ -301,4 +733,5 @@ async function checkCoordinatesRace(): Promise<void> {
   }
 }
 
+console.log(`update custody bind alias: passed=${bindAliasCount.passed} skipped=${bindAliasCount.skipped}`);
 emitSentinel({ passed: counted.cells(), failed: 0 });

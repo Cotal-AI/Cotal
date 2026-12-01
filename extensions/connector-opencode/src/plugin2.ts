@@ -42,12 +42,14 @@ import { modelRefusalSentence, SurfacedBatch, settleWithin } from "./plugin.js";
 import type { OpenCode2Context, OpenCode2Event } from "./opencode2-types.js";
 import { OpenCode2SessionSource, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
+import { OwnerMessages, withUserRunOpened } from "./sent-runs.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
 import { buildCotalTools2 } from "./tools.js";
 import { ReplyCheck } from "./reply-check.js";
 import { opencode2FailureCondition } from "./failure-condition.js";
 import { opencode2Asks, type Send } from "./prompt-asks.js";
 import { opencode2Commands } from "./commands2.js";
+import { opencodeOptions } from "./options2.js";
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
@@ -172,6 +174,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   })();
 
   const controller = new AbortController(); // aborted when teardown begins
+  // The session's mode, served when the launch installed the cotal agents (options2.ts).
+  const modes = process.env.COTAL_OPENCODE_MODES === "1" ? opencodeOptions({ api: opencodeApi, ensureSession, session: () => sessionID }) : undefined;
   const commands = opencode2Commands({
     api: <T>(path: string, init?: RequestInit, timeoutMs?: number) => opencodeApi<T>(path, init, timeoutMs),
     ensureSession: () => ensureSession(),
@@ -180,9 +184,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     primed: () => { primed = true; },
     signal: controller.signal,
     launchModel: config.model,
+    owned: new OwnerMessages((id, run) => agent.reportSentRun(id, run)),
   });
   const agent = new MeshAgent(config, undefined, {
-    commands: commands.dispatcher,
+    commands: modes ? { ...commands.dispatcher, options: modes.dispatcher } : commands.dispatcher,
     naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt: process.env.COTAL_OPENCODE_PROMPT }),
   });
 
@@ -242,7 +247,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
         const subjectFrontier = await FileSubjectFrontier.open(subjectPath, { space: config.space, principal });
         const wal = await EventWal.open(walPath, { space: config.space, threadId: id, principal, subjectMayExist: false });
         if (!bound) {
-          stream.open(id, session, {
+          stream.open(id, {
             path: deltaJournalPath,
             onWrite: () => holder.flush(id),
             onError: (e) => log(`AG-UI: streamed text could not be journaled, the saved element carries it: ${e.message}`),
@@ -260,7 +265,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
           wal,
           subjectFrontier,
           source: bound,
-          map: mapper.mapMerged,
+          map: withUserRunOpened(mapper.mapMerged, (messageId, runId) => commands.owned?.opened(id, messageId, runId)),
           onUnreadable: (gap) =>
             log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
         });
@@ -650,6 +655,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
         // the change when the event arrives (measured), so each one is the wake to read it again.
         if (events?.path !== undefined && ev.durable?.aggregateID === events.path) events.flush(events.path);
         commands.event(ev.type);
+        modes?.event(ev.type, data);
         plane?.stream.event(ev);
         asks.event(ev.type, data);
         switch (ev.type) {

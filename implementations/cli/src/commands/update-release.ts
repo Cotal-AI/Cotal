@@ -3,15 +3,36 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
-import { oneLine, processStartToken, recordUpdateDeferral } from "@cotal-ai/workspace";
+import { isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
-import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message } from "./update-process.js";
+import { updateCacheInstallKey } from "./update-caches.js";
+import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
 export const MISSING_NPM_REMEDY = "Install npm or add it to this command's PATH, then retry.";
+export const OFFLINE_CHECK_REMEDY = "Disable npm offline mode for this invocation and repeat update --check if you want a live registry check.";
+export const REGISTRY_CHECK_REMEDY = "Check registry access and repeat update --check.";
 
 type LatestVersionFailure = { ok: false; error: string; missingNpm?: true; offline?: true; npmResult?: CommandResult };
+
+export function latestVersionCheckWarning(latest: LatestVersionFailure): OutputWarning {
+  if (latest.missingNpm) return { code: "NPM_UNAVAILABLE", target: null, message: "npm is not on PATH. Update availability is unknown." };
+  if (latest.offline) return { code: "LATEST_VERSION_UNAVAILABLE", target: null, message: "npm is in offline mode. Update availability is unknown." };
+  return { code: "LATEST_VERSION_UNAVAILABLE", target: null, message: "The registry did not return a valid latest version. Update availability is unknown." };
+}
+
+export function latestVersionCheckRemedy(latest: { ok: true; version: string } | LatestVersionFailure, inventoryReadable: boolean): string {
+  if (!latest.ok && latest.missingNpm) return MISSING_NPM_REMEDY;
+  if (!latest.ok && latest.offline) {
+    return inventoryReadable
+      ? OFFLINE_CHECK_REMEDY
+      : "Disable npm offline mode for this invocation, check the unreadable inventory, and repeat update --check.";
+  }
+  if (inventoryReadable) return REGISTRY_CHECK_REMEDY;
+  return latest.ok ? "Check the unreadable inventory and repeat update --check." : "Check registry access or the unreadable inventory and repeat update --check.";
+}
 
 /** The registry's latest tag, read through a throwaway npm cache with npm's log files and update
  *  notifier off, so the read leaves nothing in npm's own cache, log directory or notifier stamp. */
@@ -40,9 +61,14 @@ function npmOfflineCacheMiss(result: CommandResult): boolean {
   catch { return false; }
 }
 
+export function reportConnectorAccessRestored(rt: UpdateRuntime, permissionsRestored: boolean, offline = false): void {
+  if (permissionsRestored) rt.out(`Restored owner access to the Cotal connector configuration${offline ? "; no installed packages were replaced." : "."}`);
+}
+
 export async function handleLatestVersionFailure(latest: LatestVersionFailure, current: string, rt: UpdateRuntime, unavailable: string, promotionRecovered: boolean, permissionsRestored = false): Promise<number> {
   if (latest.missingNpm) {
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm availability", true);
+    reportConnectorAccessRestored(rt, permissionsRestored);
     rt.err(c.red(`✗ cotal-ai version check failed: ${latest.error}. ${MISSING_NPM_REMEDY}`));
     return 1;
   }
@@ -50,11 +76,15 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm offline mode to be disabled", true);
     rt.onOfflineVersionCheckSkipped?.();
     if (promotionRecovered) rt.out("Completed an interrupted extension promotion.");
-    if (permissionsRestored) rt.out("Restored owner write permission on the Cotal connector configuration; no installed packages were replaced.");
+    reportConnectorAccessRestored(rt, permissionsRestored, true);
     rt.out(`${latest.error}. The latest-version check was skipped.`);
     return 0;
   }
+  reportConnectorAccessRestored(rt, permissionsRestored);
   if (!latest.npmResult || !(releaseReadError(latest.npmResult, "cotal-ai version check failed") instanceof RegistryUnavailable)) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", latest.npmResult
+      ? "npm could not read the latest release version"
+      : "npm returned an invalid latest release version");
     rt.err(c.red(`✗ cotal-ai version check failed: ${oneLine(latest.error.split(/\r?\n/, 1)[0]!)}`));
     return 1;
   }
@@ -118,9 +148,10 @@ async function npmProxyRefusal(result: CommandResult, rt: UpdateRuntime): Promis
   }
 }
 
-/** Resolve installed first-party surfaces in a disposable prefix, including their npm dependencies. */
-function checkInstalledClosure(version: string, releasePackages: ReadonlySet<string>, rt: UpdateRuntime): void {
-  const names = [...new Set(rt.extensions().filter(entry => entry.pkg.startsWith("@cotal-ai/")).map(entry => entry.pkg))];
+/** Resolve installed first-party surfaces in a disposable prefix, including their npm dependencies.
+ *  Await npm asynchronously so an interrupt can remove the private configuration while npm runs. */
+async function checkInstalledClosure(version: string, releasePackages: ReadonlySet<string>, rt: UpdateRuntime): Promise<void> {
+  const names = [...new Set(rt.extensions().filter(isReleaseExtension).map(entry => entry.pkg))];
   if (!names.length) return;
   const staging = mkdtempSync(join(tmpdir(), "cotal-closure-check-"));
   try {
@@ -130,7 +161,17 @@ function checkInstalledClosure(version: string, releasePackages: ReadonlySet<str
       overrides: Object.fromEntries([...releasePackages, ...names].map(name => [name, version])),
     }));
     const specs = names.map(name => `${name}@${version}`);
-    const result = rt.npm(["install", "--prefix", staging, "--cache", join(staging, ".npm-cache"), "--json", "--logs-max=0", "--update-notifier=false", "--ignore-scripts", "--package-lock=false", "--no-audit", "--no-fund", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--prefer-online", ...specs]);
+    const args = ["install", "--prefix", staging, "--cache", join(staging, ".npm-cache"), "--json", "--logs-max=0", "--update-notifier=false", "--ignore-scripts", "--package-lock=false", "--no-audit", "--no-fund", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--prefer-online", ...specs];
+    const install = updateCacheInstallKey();
+    let recorded = false;
+    try {
+      const start = install && processStartToken(process.pid);
+      if (start) {
+        writeFileSync(join(staging, ".owner"), `${process.pid}\n${start}\n${install}\n`, { mode: 0o600, flag: "wx" });
+        recorded = true;
+      }
+    } catch { /* Without a readable owner record, a retry must leave this project alone. */ }
+    const result = await rt.npmAsync(args, recorded ? staging : undefined, recorded);
     if (result.signal) throw new DependencyCheckInterrupted(`npm dependency check was terminated by ${result.signal}`);
     if (result.status !== 0) {
       const detail = `installed extension dependency closure is unavailable: ${failure(result.stderr.trim() ? { ...result, stdout: "" } : result)}`;
@@ -214,11 +255,16 @@ export class DependencyCheckNoSpace extends Error {}
 
 const NETWORK_ERROR_CODE = /^(?:ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EIDLETIMEOUT|ESOCKETTIMEDOUT|EAI_AGAIN|ENOTFOUND)$/;
 
+/** npm's HTTP layer reports a response that never arrives as FETCH_ERROR, not a socket code. */
+function registryFetchTimeout(code: unknown, text: unknown): boolean {
+  return code === "FETCH_ERROR" && typeof text === "string" && /(?:^|\n)(?:npm (?:error|ERR!) )?network timeout at: \S/.test(text);
+}
+
 export function registryNetworkFailure(error: unknown): boolean {
   if (error instanceof RegistryUnavailable) return true;
-  const detail = error instanceof StagingTimeout ? error.npmOutput : message(error);
+  const detail = rawStagingDiagnostic(error);
   const code = /(?:^|\n|^target staging failed: )npm (?:error|ERR!) code ([A-Z_]+)(?:\s|$)/.exec(detail)?.[1];
-  return code !== undefined && NETWORK_ERROR_CODE.test(code);
+  return code !== undefined && (NETWORK_ERROR_CODE.test(code) || !detail.startsWith("target staging failed: ") && registryFetchTimeout(code, detail));
 }
 
 export function offlineUpdateMessage(repaired: boolean): string {
@@ -226,9 +272,9 @@ export function offlineUpdateMessage(repaired: boolean): string {
 }
 
 export function deferStagingFailure(error: unknown, version: string, rt: UpdateRuntime, repaired: boolean): boolean {
-  const detail = message(error);
+  const detail = rawStagingDiagnostic(error);
   const fetchTimedOut = /^target staging failed: npm (?:error|ERR!) code FETCH_ERROR\r?\n/.test(detail) &&
-    /^npm (?:error|ERR!) network timeout at: \S/m.test(detail);
+    registryFetchTimeout("FETCH_ERROR", detail);
   if (fetchTimedOut || (error instanceof RegistryUnavailable || error instanceof StagingTimeout || detail.startsWith("target staging failed: ")) && registryNetworkFailure(error)) {
     recordUpdateDeferral(version, "waiting for registry access", true);
     rt.out(fetchTimedOut
@@ -247,8 +293,11 @@ export function releaseReadError(result: CommandResult, detail: string, { instal
       const error = (JSON.parse(result.stdout) as { error?: { code?: unknown; summary?: unknown; detail?: unknown } }).error;
       if (error?.code === "ETARGET" && [error.summary, error.detail].some(text => typeof text === "string" && /with a date before\b/i.test(text)))
         return new ReleaseDateExcluded(`${detail}: npm's min-release-age or before setting excludes this release. Adjust that date filter and run \`cotal update --self\` again`);
-      // A first-party scoped read can fail while the public registry still answers.
-      if (!detail.includes("@cotal-ai/") && typeof error?.code === "string" && NETWORK_ERROR_CODE.test(error.code)) return new RegistryUnavailable(detail);
+      // A timeout means the registry accepted the connection and never answered, including a
+      // first-party scoped read. A refusal, a 4xx, or a TLS or authentication error on a scoped
+      // read can still happen while the public registry answers, so those keep the scoped remedy.
+      const registryDetail = installedSpecs ? failure(result.stderr.trim() ? { ...result, stdout: "" } : result, true) : detail;
+      if (registryFetchTimeout(error?.code, error?.summary) || (!registryDetail.includes("@cotal-ai/") && typeof error?.code === "string" && NETWORK_ERROR_CODE.test(error.code))) return new RegistryUnavailable(detail);
       if (error?.code === "E404" || error?.code === "ETARGET") {
         if (error.code === "E404" && metadataSpec?.startsWith("@cotal-ai/")) {
           const request = typeof error.summary === "string" ? /\bGET (https?:\/\/\S+) - /.exec(error.summary)?.[1] : undefined;
@@ -268,7 +317,13 @@ export function releaseReadError(result: CommandResult, detail: string, { instal
       }
     } catch { /* An unstructured failure is not evidence of registry propagation. */ }
   }
-  return registryNetworkFailure(new Error(failure(result))) ? new RegistryUnavailable(detail) : new Error(detail);
+  if (result.error?.startsWith("missing POSIX update gate helper ")) return new Error(`${detail}: ${result.scrub?.(result.error) ?? result.error}`);
+  const gateError = result.stderr.trim();
+  if (/^[^\r\n]+: gate environment unreadable$/.test(gateError)) {
+    const shown = result.scrub?.(gateError) ?? gateError;
+    if (!detail.endsWith(shown)) return new Error(`${detail}: ${shown}`);
+  }
+  return registryNetworkFailure(new Error(failure(result, true))) ? new RegistryUnavailable(detail) : new Error(detail);
 }
 
 export async function waitForReleasePreflight(version: string, current: string, rt: UpdateRuntime, prepareExtensions: () => boolean): Promise<"ready" | "deferred" | "refused"> {
@@ -283,7 +338,7 @@ export async function waitForReleasePreflight(version: string, current: string, 
         if (!prepareExtensions()) return "refused";
         rt.out(`Checking installed extension dependencies for ${version}`);
       }
-      checkInstalledClosure(version, releasePackages, rt);
+      await checkInstalledClosure(version, releasePackages, rt);
       return "ready";
     } catch (error) {
       if (!(error instanceof ReleaseNotAvailable)) throw error;

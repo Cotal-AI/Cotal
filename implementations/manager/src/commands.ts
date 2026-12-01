@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { ApplicationPathRead } from "./connector-inventory.js";
 import { drainAndClose } from "@cotal-ai/core";
 import { existsSync, readFileSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -34,9 +35,10 @@ import {
   brokerAddressForDisplay, brokerUrlCredentialRefusal, brokerUrlHasUserinfo, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, jsonFlag, plainFlag, presentationOf, renderReport, resolveNativeServiceTarget, writeResult, type Report,
   refreshRegistrationPolicy, publishServiceIdleExit, publishServiceStartup, serviceStartupPath, publishServiceStopReceipt, publishServedContract, protectedCredentialReference, readLocalRecordSource, type NativeServiceStopRequest,
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
-  deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster,
+  deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
+import { answerConnectorQuestion } from "./hosted-connector-observation.js";
 import { acceptManagerServiceStop, armManagerServiceObserver, bindManagerServiceIdentity, managerServiceChild, managerServiceStopRequested, type ManagerServiceChild } from "./service-child.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
@@ -337,7 +339,19 @@ function recordIdleExit(service: ManagerServiceChild): void {
   catch (e) { console.error(c.yellow(`! the idle-exit receipt was not written, so status shows this exit with no recorded stop: ${rejectionText(e)}`)); }
 }
 
-async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild): Promise<void> {
+/** The machine daemon's parent-channel question: is this Manager's serve connection up? */
+function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }, mgr: { serveBound(): boolean }): boolean {
+  if (frame.kind !== "machine-connection" || typeof frame.attemptId !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(frame.attemptId)) return false;
+  process.send?.({ kind: "machine-connection-result", attemptId: frame.attemptId, ok: true, bound: mgr.serveBound() });
+  return true;
+}
+
+/** The machine daemon's private composition path can supply its same-user PATH reader. */
+export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<ApplicationPathRead>): Promise<void> {
+  return runManager(args, "auto", undefined, readApplicationPath);
+}
+
+async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<ApplicationPathRead>): Promise<void> {
   stampConsole();
   const { values: v, root: managerRoot } = service ? { values: args.values as Values, root: service.root } : superviseSelection(args.values as Values);
   const execution = superviseExecution(v);
@@ -360,6 +374,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   const { space, server } = target;
   const foreign = service || target.remoteUser ? undefined : foreignHostRefusal(space, managerRoot, server);
   if (foreign) throw foreign;
+  if (execution !== "none") migrateProjectTrust();
   // Claim before hosted registration/issuance or local endpoint initialization. Starting
   // custody proves only this process; no startup/serving phase exists and no contender is adopted.
   const releaseStartingCustody = service ? claimServicePid({ root: managerRoot, space }, MANAGER_PIDFILE) : undefined;
@@ -719,6 +734,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
+      ...(readApplicationPath ? { readApplicationPath } : {}),
       ...(args.values["machine-parent"] === true && process.connected === true ? { machineSetupCommand: v["machine-setup-command"] } : {}),
       ...(typeof v["expected-connector-generation"] === "string" ? { expectedConnectorGeneration: v["expected-connector-generation"] } : {}),
       resumeAttemptId: v["resume-attempt"],
@@ -746,6 +762,8 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
         catch { process.send?.({ kind: "machine-agents-result", attemptId: frame.attemptId, ok: false }); }
         return;
       }
+      if (answerConnectionQuestion(frame, mgr)) return;
+      if (answerConnectorQuestion(frame, mgr)) return;
       if (frame.kind !== "machine-generation" || typeof frame.attemptId !== "string" || !["inspect", "prepare", "abort"].includes(String(frame.op))) return;
       const attemptId = frame.attemptId;
       pending = pending.then(async () => {

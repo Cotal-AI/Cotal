@@ -8,16 +8,12 @@
  * inherited COTAL_* is stripped. COTAL_SKIP_CONNECTOR_SEED is a reconcile skip, not a store fence;
  * the seed store follows XDG_CONFIG_HOME (via globalConfigDir()), not COTAL_HOME.
  *
- * Leak check (#4091): each one-shot send reads presence and the channel registry once, with no watch
- * consumer, and a channel send reads that channel's policy with a Direct Get, so the consumer count
- * on both buckets is the same before and after the sends. The old watch, and the policy read's scan,
- * left one consumer per send on the bucket they read for five minutes. `cotal channel` on the same
- * operator credential reads the registry with a Direct Get and leaves no consumer either. An operator
- * credential passed with `--creds` reads the same way. An agent credential, which holds no Direct
- * Get row, watches instead, and one that may not read presence is refused.
- * operator credential reads the registry with a Direct Get and leaves no consumer either. A post to
- * an unregistered channel reads that channel's retained count once with STREAM.INFO, which opens no
- * consumer.
+ * Leak check (#4091): the one-shot sends read presence, and only a channel send reads the channel
+ * registry and policy. The fixture credentials allow Direct Get, so the consumer count on both
+ * buckets is the same before and after the sends. A credential that may not read presence is refused.
+ * `cotal channel` on the operator credential reads the registry with a Direct Get and leaves no
+ * consumer either. A post to an unregistered channel reads its retained count with STREAM.INFO,
+ * which opens no consumer.
  *
  * Run: pnpm smoke:send
  */
@@ -62,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = 123;
+const EXPECTED = process.platform === "win32" ? 128 : 130;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -88,7 +84,7 @@ const broker = spawn("nats-server", ["-c", join(storeDir, "server.conf")], { std
 const releaseBroker = teardownOnSignal(broker, storeDir);
 
 const cli = fileURLToPath(new URL("../../../bin/cotal.ts", import.meta.url));
-const tsx = fileURLToPath(import.meta.resolve("tsx"));
+const tsx = import.meta.resolve("tsx");
 
 const home = mkdtempSync(join(tmpdir(), "cotal-send-home-"));
 const releaseHome = teardownPathOnSignal(home);
@@ -111,6 +107,7 @@ const isolatedEnv: NodeJS.ProcessEnv = {
   HOME: home,
   USERPROFILE: home,
   TMPDIR: tmp,
+  ...(process.platform === "win32" ? { APPDATA: home, LOCALAPPDATA: home, TEMP: tmp, TMP: tmp } : {}),
   COTAL_HOME: join(home, ".cotal"),
   XDG_CONFIG_HOME: xdg,
   COTAL_SKIP_CONNECTOR_SEED: "1",
@@ -555,6 +552,14 @@ try {
       && blanks[1]!.stdout.includes('"message":"--to/-t is empty;')
       && blanks[2]!.stdout.includes('"message":"--role/-r is empty; name one role"') && blanks[2]!.stdout.includes('"remedy":"set --role/-r ')
       && blanks[3]!.stdout.includes('"message":"--channel/-c is empty; name one channel"') && blanks[3]!.stdout.includes('"remedy":"set --channel/-c '), blanks);
+  const rosterLabel = "bob/reviewer";
+  for (const body of [[], ["fixture message"]]) {
+    const r = await run(["send", "-t", rosterLabel, ...body, "--json"]);
+    const error = JSON.parse(r.stdout).error;
+    check("a pasted roster label is refused before giving body advice and keeps the roster scope", r.code === 1 && error.code === "USAGE_INVALID" &&
+      error.message === "use an agent name or full instance id, not a roster label" && error.remedy.includes("original space, server, and credential options") &&
+      !error.remedy.includes(rosterLabel) && !error.remedy.includes("fixture message"));
+  }
   // A channel or role name the subject rules refuse gets their reason; only a wildcard gets the wildcard one.
   const unsafe = await run(["send", "-c", "kanäle", "x", "--json"]);
   check("`cotal send -c` with a name that is not NATS-safe is USAGE_INVALID, exit 1, naming the segment",
@@ -566,6 +571,20 @@ try {
   const mentionDm = await run(["send", "-t", "bob", "--mention", "carol", "x", "--json"]);
   check("`cotal send -t` with --mention is USAGE_INVALID, exit 1, naming the channel-only rule",
     mentionDm.code === 1 && mentionDm.stdout.includes('"code":"USAGE_INVALID"') && mentionDm.stdout.includes("native mention hints belong to channel publications") && mentionDm.stdout.includes("drop --mention, or send to a channel with -c <channel>"), mentionDm);
+  for (const [label, opts, message] of [
+    ["mention on a direct send", ["-t", "bob", "--mention", "carol"], "native mention hints belong to channel publications"],
+    ["invalid channel mention", ["-c", "general", "--mention", "bob/reviewer"], "each --mention names one agent"],
+    ["empty reply reference", ["-c", "general", "--reply-to="], "--reply-to takes a message identifier"],
+  ] as const) {
+    const r = await run(["send", ...opts, "--json"]);
+    const error = JSON.parse(r.stdout).error;
+    check(`a missing body does not offer a retry with ${label}`, r.code === 1 && error?.code === "USAGE_INVALID"
+      && error.message.includes(message) && !error.remedy?.includes("cotal send"));
+  }
+  const validMention = await run(["send", "-c", "general", "--mention", "carol", "--json"]);
+  const mentionError = JSON.parse(validMention.stdout).error;
+  check("body recovery still keeps a valid channel mention", validMention.code === 1 && mentionError?.code === "USAGE_INVALID"
+    && mentionError.message.includes("choose exactly one body") && mentionError.remedy?.includes("--mention carol"));
   const badRole = await run(["send", "-r", "bad role!", "x", "--json"]);
   check("`cotal send -r` with a role that is not one NATS-safe token is USAGE_INVALID, exit 1, with the role rule",
     badRole.code === 1 && badRole.stdout.includes('"code":"USAGE_INVALID"') && badRole.stdout.includes('invalid role \\"bad role!\\": must be a single NATS-safe token'), badRole);
@@ -643,6 +662,29 @@ try {
   });
   check("`cotal send --stdin` waits for a writer that pauses, then stores the message",
     late.code === 0 && late.stdout.includes('"outcome":"ok"') && late.stdout.includes('"bodySource":"stdin"'), late);
+  const guide = readFileSync(new URL("../../../docs/cli-messaging.mdx", import.meta.url), "utf8");
+  const example = guide.match(/^```powershell\r?\n([^`]*?\$text \| cotal send -c updates --stdin)\r?\n```/m)?.[1];
+  const unicode = "café ✓ → ┌ 🙂\r\n";
+  const sendUtf8 = async (): ReturnType<typeof run> => {
+    if (process.platform !== "win32") return piped(["send", "-c", "updates", "--stdin", "--json"], (stdin) => stdin.end(unicode));
+    writeFileSync(join(operatorShell, "cotal.cmd"), `@"${process.execPath}" --import "${tsx}" "${cli}" %*\r\n`);
+    const script = `$env:Path = "$PWD;$env:Path"
+$root = cotal ext root
+if ($LASTEXITCODE -ne 0 -or -not "$root".StartsWith($env:XDG_CONFIG_HOME + '\\')) { exit 1 }
+$text = 'caf' + [char]0x00E9 + ' ' + [char]0x2713 + ' ' + [char]0x2192 + ' ' + [char]0x250C + ' ' + [char]::ConvertFromUtf32(0x1F642)
+${example}
+exit $LASTEXITCODE`;
+    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    return new Promise((resolve) => execFile(powershell,
+      ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+      { cwd: operatorShell, env: isolatedEnv, windowsHide: true, timeout: 30_000 },
+      (err, stdout, stderr) => resolve({ code: err && typeof err.code === "number" ? err.code : err ? 1 : 0, stdout, stderr })));
+  };
+  const utf8Send = example ? await sendUtf8() : undefined;
+  const utf8History = await run(["history", "updates", "--json"]);
+  check("the documented UTF-8 stdin send preserves Unicode and CRLF in retained history",
+    utf8Send?.code === 0 && utf8History.code === 0 && JSON.parse(utf8History.stdout).result.items[0]?.text === unicode,
+    { utf8Send, utf8History });
   const endless = await piped(["send", "-c", "general", "--stdin", "--json"], (stdin) => {
     const chunk = "z".repeat(64 * 1024);
     const more = () => { while (!stdin.destroyed && stdin.write(chunk)); };

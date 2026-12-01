@@ -182,7 +182,7 @@ export class AgentTurns {
   private yieldedSincePull = new Set<string>();
   /** The last pull failure this seat reported, so one that keeps failing is said once. */
   private pullTrouble?: string;
-  /** A notice or reconnect arrived while a pull was in flight, so one more pull follows it. */
+  /** A requested pull still needs to run after an in-flight pull or an offline binding. */
   private turnPullAgain = false;
 
   private turnRelayAuthorized(): boolean {
@@ -240,15 +240,28 @@ export class AgentTurns {
     return this.activeTurns.size;
   }
 
+  /** A live relay can select the seat's manager for this pause. The manager still authorizes it. */
+  hasPendingPause(runId: unknown, stepKey: unknown): boolean {
+    if (typeof runId !== "string" || typeof stepKey !== "string") return false;
+    const now = Date.now();
+    for (const turn of this.activeTurns.values()) {
+      if (turn.deadlineAt !== undefined && turn.deadlineAt <= now) continue;
+      try {
+        const p = JSON.parse(turn.payload) as { run?: unknown; step?: unknown; ask?: { token?: unknown }; checkpoint?: { token?: unknown } } | null;
+        if (p?.run === runId && p.step === stepKey &&
+            (typeof p.ask?.token === "string" || typeof p.checkpoint?.token === "string")) return true;
+      } catch { /* Opaque turn payloads do not describe a pause. */ }
+    }
+    return false;
+  }
+
   nativeTurnLeaseValid(): boolean {
     return this.nativeTurnLease !== undefined && this.nativeTurnLease.expiresAt > Date.now();
   }
 
-  /** Subscribe to the launching manager's turn notices (SPEC 14.3) and pull once. The manager
-   *  publishes a notice whenever this seat's `turn-pending` answer changes, and repeats it until
-   *  the seat pulls a new turn, so an idle seat sends nothing, across reconnects too. The pull on a
-   *  notice, here at the first bind, and on a reconnect while the seat holds a turn is the only
-   *  intake; the subscription exists before the first pull, so a turn accepted in between is not missed. */
+  /** Subscribe to the launching manager's turn notices (SPEC 14.3) before the first pull.
+   *  The manager repeats a new turn's notice until the seat pulls it, so a turn accepted between
+   *  subscribing and pulling is not missed. */
   armTurnRelay(): void {
     if (!this.hasTurnRelay()) return;
     // A once task whose dispatch outlived its bound is sealed and reported by this seat's newest
@@ -266,10 +279,16 @@ export class AgentTurns {
     this.requestTurnPull();
   }
 
-  /** Pull now, or once more after the pull in flight, so notices that arrive together cost one pull. */
-  requestTurnPull(): void {
+  /** Catch up on a held turn or a deferred pull. A lost reply can leave no turn held locally
+   *  even though the manager has stopped repeating its notice. */
+  onReconnect(): void {
+    if (this.turnNoticeArmed && (this.activeTurns.size > 0 || this.turnPullAgain)) this.requestTurnPull();
+  }
+
+  /** Pull now, or coalesce requests until the active pull ends or the connection returns. */
+  private requestTurnPull(): void {
     if (!this.turnRelayAuthorized() || this._stopping) return;
-    if (this.turnPollBusy) { this.turnPullAgain = true; return; }
+    if (this.turnPollBusy || !this._connected) { this.turnPullAgain = true; return; }
     void this.pollTurns().catch((e: unknown) => this.turnPullFailed((e as Error).message, undefined));
   }
 

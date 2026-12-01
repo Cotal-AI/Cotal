@@ -28,7 +28,7 @@
  * the `ext` help.
  *
  * The `persona create` example runs as written against a fresh Cotal home; it lacked the
- * `--subscribe ""` a persona body needs. A usage refusal shows the help `--help` prints for the same
+ * `--subscribe=` a persona body needs. A usage refusal shows the help `--help` prints for the same
  * words, so a refused `persona create` shows its own help; it showed the `persona` help.
  *
  * A usage that declares several forms, one per line, as `linear` does, shows each form on its own
@@ -126,6 +126,29 @@ check("linear serve --json is refused naming the flag, that serve has no --json 
 // after a space, and an option typed with a typographic dash is named with hyphens.
 const dashWord = run(["send", "-c", "general", "-n is a flag here"]);
 check("an unknown option names -- for a word that starts with -", usageShape(dashWord, /Unknown option '-n'/) && /put -- before it/.test(dashWord.stderr), shown(dashWord));
+{
+  const scope = ["--space", "fixture-send", "--server", "nats://127.0.0.1:4222", "--creds", "fixture-private.creds", "--json"];
+  const text = "--fixture-private-body";
+  for (const [tag, selector, next] of [
+    ["missing", [], "add one destination option and its value to the original command before any `--` separator"],
+    ["conflicting", ["--to", "fixture-peer", "--channel", "general"], "keep only the intended destination option and its value"],
+  ] as const) {
+    const refusal = run(["send", ...scope, ...selector, "--", text]);
+    const error = parsed(refusal)?.error;
+    check(`send ${tag} destination advice leaves the original body and scope in place`, refusal.status === 1
+      && error?.code === "USAGE_INVALID" && error.message === "choose one destination: --to/-t, --channel/-c, or --role/-r"
+      && error.remedy?.includes(next) === true && error.remedy.includes("the body and other options")
+      && ![text, "fixture-private.creds", "nats://127.0.0.1:4222"].some(word => error.remedy!.includes(word)), shown(refusal));
+  }
+  for (const [option, recipient] of [["--channel", "invalid channel"], ["--role", "invalid role"], ["--to", "invalid\\peer"]] as const) {
+    const noBody = run(["send", ...scope, option, recipient]);
+    const hasBody = run(["send", ...scope, option, recipient, "fixture body"]);
+    const error = parsed(noBody)?.error;
+    check(`send ${option} refuses an invalid address before offering a body retry`, noBody.status === 1 && hasBody.status === 1
+      && error?.code === "USAGE_INVALID" && typeof error.message === "string" && error.message === parsed(hasBody)?.error?.message
+      && !error.message.includes("choose exactly one body") && !error.remedy?.includes(recipient), shown(noBody));
+  }
+}
 const spaceTypo = run(["space", "--json", "--unlisted-option"]);
 check("an unknown option cannot become the space subcommand", spaceTypo.status === 1 && spaceTypo.stderr === ""
   && JSON.parse(spaceTypo.stdout).error.remedy === "run `cotal help space`", shown(spaceTypo));
@@ -138,6 +161,48 @@ for (const args of [
   check(`space add with a name and ${args.includes("--file") ? "--file" : "--server"} tells the caller to drop an unknown option`,
     refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID"
     && error.message === "Unknown option '--no-such-option'" && error.remedy === "drop the unknown option", shown(refusal));
+}
+for (const words of [["sample", "--dry-run"], ["--self", "--force", "--dry-run"], ["--unlisted-stop-option"]]) {
+  const refusal = run(["stop", ...words, "--json"]);
+  const error = parsed(refusal)?.error;
+  check(`stop ${words.join(" ")}: an unrecognized option points to help without suggesting a stop`,
+    refusal.status === 1 && error?.code === "USAGE_INVALID" && error.remedy ===
+      `${words.includes("--dry-run") ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options`, shown(refusal));
+}
+{
+  const file = "preview.cotal.js";
+  writeFileSync(join(neutral, file), 'log("fixture");');
+  for (const source of [[file], ["--file", file]]) {
+    const refusal = run(["run", "start", ...source, "--dry-run", "--json"]);
+    const error = parsed(refusal)?.error;
+    check(`unknown workflow start option with ${source.length === 1 ? "a positional file" : "--file"} points to an offline plan`,
+      refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID" && error.message === "Unknown option '--dry-run'" &&
+      error.remedy === "no workflow was started; use `cotal run start --help` to see its options or `cotal run plan <file>` to inspect the program offline", shown(refusal));
+  }
+  for (const [verb, ...operands] of [
+    ["resume", "demo-run"],
+    ["answer", "demo-run", "checkpoint", "--value", "42"],
+    ["amend", "demo-run", "checkpoint", "--value", "42"],
+    ["yield", "demo-turn", "--status", "done"],
+  ] as const) {
+    const refusal = run(["run", verb, ...operands, "--dry-run", "--json"]);
+    const error = parsed(refusal)?.error;
+    check(`unknown workflow ${verb} option points to help without suggesting a write`,
+      refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID" && error.message === "Unknown option '--dry-run'" &&
+      error.remedy === `no workflow change was submitted; use \`cotal run ${verb} --help\` to see its options`, shown(refusal));
+  }
+  const revoke = run(["run", "revoke", "demo-run", "--local", "--by", "fixture", "--reason", "fixture", "--dry-run"]);
+  check("unknown workflow revoke option points to help without suggesting a write",
+    usageShape(revoke, /Unknown option '--dry-run'/) && revoke.stderr.includes("no workflow change was submitted; use `cotal run revoke --help` to see its options") &&
+    !revoke.stderr.includes("drop the unknown option"), shown(revoke));
+  const dashed = run(["run", "start", "--dash-prefixed-file.cotal.js", "--json"]);
+  check("workflow start can still suggest the separator for a dash-prefixed source file",
+    dashed.status === 1 && parsed(dashed)?.error?.remedy === 'to pass a word that starts with "-", put -- before it', shown(dashed));
+  const preview = run(["run", "plan", file, "--json"]);
+  check("the offline workflow plan succeeds for the same source", preview.status === 0 && parsed(preview)?.outcome === "ok", shown(preview));
+  const read = run(["run", "plan", file, "--no-such-option", "--json"]);
+  check("an unknown option on the offline plan still has the read-only remedy", read.status === 1 &&
+    parsed(read)?.error?.remedy === "drop the unknown option", shown(read));
 }
 const dashValue = run(["history", "--from", "-bob"]);
 check("an option value that starts with - is given its --name=value form", usageShape(dashValue, /the value of --from starts with "-"/) && /write it as --from=-bob/.test(dashValue.stderr), shown(dashValue));
@@ -308,6 +373,26 @@ check("typographic help used as an option value stays literal", helpValue.status
 const historyTypo = run(["history", "\u2013\u2013limit=10", "--json"]);
 check("the typographic history option correction retains the attached limit", historyTypo.status === 1 && historyTypo.stderr === ""
   && JSON.parse(historyTypo.stdout).error.remedy === "type the option with hyphens: --limit=10", shown(historyTypo));
+for (const [cmd, sub, args] of [
+  ["history", "limit", ["limit", "–server=nats://localhost:4222"]],
+  ["history", "limit", ["–creds=fixture", "limit"]],
+  ["history", "clear", ["clear", "--dry-run", "–limit=5"]],
+  ["service", "status", ["status", "broker", "–exec=fixture"]],
+  ["endpoint", "", ["–file=fixture"]],
+  ["endpoint", "", ["list", "–file=fixture"]],
+  ["endpoint", "init", ["init", "com.example.fixture", "–file=fixture"]],
+  ["endpoint", "show", ["–file=fixture", "show", "fixture"]],
+  ["endpoint", "describe", ["describe", "com.example.fixture", "–timeout=50"]],
+  ["endpoint", "work lease", ["work", "–result={}", "lease", "fixture", "pool"]],
+] as const) {
+  const refused = run([cmd, ...args, "--json"]);
+  const error = JSON.parse(refused.stdout).error;
+  const help = /`cotal (help [\w -]+)`/.exec(error.remedy)?.[1];
+  const retry = help && run(help.split(" "));
+  const scope = [cmd, sub].filter(Boolean).join(" ");
+  check(`a pasted option outside ${scope} points to working scoped help`, refused.status === 1 && refused.stderr === ""
+    && error.code === "USAGE_INVALID" && help === `help ${scope}` && !!retry && retry.status === 0 && retry.stdout.includes(`cotal ${scope}`), shown(refused));
+}
 if (process.platform !== "win32") {
   const query = "reviewer's $HOME = usage";
   const refused = run(["docs", `\u2013\u2013search=${query}`]);
@@ -375,13 +460,15 @@ if (process.platform !== "win32") {
   const plainConflict = run([...conflictArgs, "--plain"], {}, cwd);
   const rejected = JSON.parse(conflict.stdout);
   const copyDir = `${parent}/reviews-copy`;
-  const copy = run(["endpoint", "init", "different", "--dir", copyDir, "--json"], {}, cwd);
+  const retry = /cotal (endpoint init different --dir <new-directory>(?: --json)?)/.exec(rejected.error?.remedy ?? "");
+  if (!retry) throw new Error("endpoint init conflict omitted the alternate-directory command");
+  const copy = run(retry[1]!.split(" ").map((word) => word === "<new-directory>" ? copyDir : word), {}, cwd);
   const checked = run(["endpoint", "check", join(copyDir, "contract.json"), "--plain"], {}, cwd);
   check("endpoint init preserves scaffold files and names the alternate destination remedy in JSON and plain output",
     conflict.status === 2 && conflict.stderr === "" && rejected.command === "endpoint init" && rejected.outcome === "refused"
     && rejected.error?.code === "CONFLICT" && rejected.target?.path === files[0]
-    && rejected.error?.remedy?.includes("cotal endpoint init different --dir <new-directory>")
-    && plainConflict.status === 2 && plainConflict.stderr.includes(rejected.error.remedy)
+    && retry?.[1]?.endsWith(" --json") && plainConflict.status === 2
+    && plainConflict.stderr.includes("cotal endpoint init different --dir <new-directory> --plain")
     && files.every((path, index) => readFileSync(path).equals(original[index]!))
     && copy.status === 0 && JSON.parse(copy.stdout).result?.endpoint === "com.example.different" && checked.status === 0,
     [conflict, plainConflict, copy, checked].map(shown));
@@ -405,8 +492,16 @@ if (process.platform !== "win32") {
   const partial = run(["endpoint", "init", "scratch", "--dir", `partial-parent/${"x".repeat(256)}/scratch`, "--json"], {}, cwd);
   const partialReceipt = JSON.parse(partial.stdout);
   check("endpoint init reports directories created before a component exceeds the filename limit", partial.status === 4
-    && partialReceipt.error?.code === "OPERATION_PARTIAL" && JSON.stringify(partialReceipt.changed) === JSON.stringify([{ path: join(cwd, "partial-parent"), kind: "directory", complete: true }])
+    && partialReceipt.error?.code === "OPERATION_PARTIAL" && partialReceipt.error.cause?.code === "ENAMETOOLONG"
+    && JSON.stringify(partialReceipt.changed) === JSON.stringify([{ path: join(cwd, "partial-parent"), kind: "directory", complete: true }])
     && (statSync(join(cwd, "partial-parent")).mode & 0o777) === 0o700, shown(partial));
+  const noChanges = run(["endpoint", "init", "scratch", "--dir", `partial-parent/${"x".repeat(256)}/scratch`, "--json"], {}, cwd);
+  const rejectedPath = JSON.parse(noChanges.stdout);
+  check("an overlong path under an existing parent is a usage refusal without changes", noChanges.status === 1 && rejectedPath.outcome === "refused" &&
+    rejectedPath.error?.code === "USAGE_INVALID" && rejectedPath.error.cause?.code === "ENAMETOOLONG" && !rejectedPath.changed, shown(noChanges));
+  const partialText = run(["endpoint", "init", "scratch", "--dir", `partial-text/${"x".repeat(256)}`, "--plain"], {}, cwd);
+  check("a partial scaffold names its retained directory and the shorter-path remedy in text", partialText.status === 4 && partialText.stderr.includes("ENAMETOOLONG") &&
+    partialText.stderr.includes(join(cwd, "partial-text")) && partialText.stderr.includes("shorter path"), shown(partialText));
 
   const directoryArgs = ["endpoint", "check", dir];
   const directoryText = [run(directoryArgs, {}, cwd), run([...directoryArgs, "--plain"], {}, cwd)];
@@ -424,8 +519,9 @@ if (process.platform !== "win32") {
     && refusal.error.message === message
     && directoryText.every((r, index) => {
       const next = index === 0 ? remedy : `${remedy} --plain`;
-      return r.status === 1 && r.stdout === "" && r.stderr.includes(message)
-        && [next, `pnpm ${next}`].some((command) => r.stderr.includes(`Next\n  ${command}\n`));
+      const command = /^Next\n  (.+)$/m.exec(r.stderr)?.[1];
+      const checked = command?.endsWith(next.slice("cotal".length)) && spawnSync("sh", ["-c", command], { cwd, env, encoding: "utf8", timeout: 120_000 });
+      return r.status === 1 && r.stdout === "" && r.stderr.includes(message) && checked && checked.status === 0 && checked.stdout.includes("com.example.reviews");
     })
     && retried?.status === 0 && retried.stderr === "" && retryReceipt?.schemaVersion === 1
     && retryReceipt.command === "endpoint check" && retryReceipt.outcome === "ok" && retryReceipt.result?.endpoint === "com.example.reviews"
@@ -439,13 +535,13 @@ if (process.platform !== "win32") {
   const escapedText = [run(escapedArgs, {}, cwd), run([...escapedArgs, "--plain"], {}, cwd)];
   const escapedJson = run([...escapedArgs, "--json"], {}, cwd);
   const escapedRefusal = parsed(escapedJson);
-  const recovery = /^  Use shell completion to enter the scaffold directory, then run `(?:pnpm )?cotal (endpoint check contract\.json(?: --plain)?)`\.$/m;
+  const recovery = /^  Use shell completion to enter the scaffold directory, then run `[^`\n]+ (endpoint check contract\.json(?: --plain)?)`\.$/m;
   const exact = `cotal endpoint check '${escapedPath.replace(/'/g, `'\\''`)}/contract.json' --json`;
   const exactRetry = escapedRefusal?.error?.remedy === exact ? runShell(escapedRefusal.error.remedy.slice("cotal ".length), {}, cwd) : undefined;
   const exactReceipt = exactRetry && parsed(exactRetry);
   const localRetry = run(["endpoint", "check", "contract.json"], {}, escapedPath);
   check("endpoint authoring does not print a broken terminal command for a path that is escaped in display",
-    escapedInit.status === 0 && recovery.exec(escapedInit.stdout)?.[1] === "endpoint check contract.json" && !escapedInit.stdout.includes("\ufe0f")
+    escapedInit.status === 0 && recovery.exec(escapedInit.stdout)?.[1] === "endpoint check contract.json --plain" && !escapedInit.stdout.includes("\ufe0f")
     && escapedText.every((r, index) => r.status === 1 && r.stdout === "" && r.stderr.includes("\\ufe0f") && !r.stderr.includes("\ufe0f")
       && recovery.exec(r.stderr)?.[1] === (index === 0 ? "endpoint check contract.json" : "endpoint check contract.json --plain") && !r.stderr.includes("/contract.json'"))
     && localRetry.status === 0 && localRetry.stdout.includes("Endpoint contract valid locally"),
@@ -539,8 +635,8 @@ if (process.platform !== "win32") {
     json.status === 1 && json.stderr === "" && refusal?.error?.code === "SCHEMA_INVALID" && refusal.error.remedy === remedy(" --json")
     && (refusal.target as { path?: string } | undefined)?.path === dir
     && text.every((r, index) => {
-      const next = remedy(index === 0 ? "" : " --plain");
-      return r.status === 1 && r.stdout === "" && [next, next.replace("`cotal ", "`pnpm cotal ")].some((msg) => r.stderr.includes(`Next\n  ${msg}\n`));
+      const next = /Next\n  Use shell completion to enter the scaffold directory, then run `[^`\n]+ (endpoint check contract\.json(?: --plain)?)`\./.exec(r.stderr);
+      return r.status === 1 && r.stdout === "" && next?.[1] === (index === 0 ? "endpoint check contract.json" : "endpoint check contract.json --plain");
     })
     && retry?.status === 0 && retry.stderr === "" && JSON.parse(retry.stdout).result?.file === join(dir, "contract.json"),
     { text: text.map(shown), json: shown(json), retry: retry && shown(retry) });
@@ -594,6 +690,9 @@ check("following that printed command removes the store that was named and leave
   followed.status === 0 && !existsSync(join(twoStores, "custom", "jetstream")) && existsSync(join(twoStores, ".cotal", "nats", "jetstream")),
   { printed, followed: shown(followed) });
 
+const unknownHelpOption = run(["help", "--no-such-option"]);
+const bareHelp = run(["help"]);
+check("a stray option on bare help points back to the command list", unknownHelpOption.status === 1 && unknownHelpOption.stderr.includes("drop the unknown option to list the commands") && bareHelp.status === 0 && bareHelp.stdout.includes("Help does not check services."), shown(unknownHelpOption));
 const helpPath = run(["help", "service", "nosuch"]);
 check("help with an unknown subcommand names it and lists the command's subcommands", usageShape(helpPath, /cotal service has no subcommand "nosuch"/) && /\bstart\b/.test(helpPath.stderr) && /\bstop\b/.test(helpPath.stderr), shown(helpPath));
 
@@ -877,7 +976,10 @@ for (const [args, usage, foreign] of [
       };
       bind(tree);
       const visit = (node: ts.Node): void => {
-        const text = ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text
+        // The argument of codeSpan() is printed inside backticks, so a shell line there, such as
+        // `cd <dir> && cotal down`, already has its command in a code span.
+        const spanned = node.parent !== undefined && ts.isCallExpression(node.parent) && node.parent.expression.getText(tree) === "codeSpan" && node.parent.arguments[0] === node;
+        const text = spanned ? undefined : ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text
           : ts.isTemplateExpression(node) ? node.head.text + node.templateSpans.map((span) => (display.has(span.expression.getText(tree)) ? "cotal" : "${}") + span.literal.text).join("") : undefined;
         if (text !== undefined && !exempt.some(([path, literal]) => path === file && literal.test(text)))
           for (const at of bare(text)) offenders.push(`${file}:${tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1}: ${JSON.stringify(text.slice(Math.max(0, at - 40), at + 40))}`);
@@ -989,7 +1091,7 @@ for (const [args, usage, foreign] of [
   check(`${written} runs as written and saves a persona that reads no channels`, prepared.status === 0 && created.status === 0 && saved.status === 0 && JSON.stringify(JSON.parse(saved.stdout).result.definition.subscribe) === "[]", { prepared: shown(prepared), created: shown(created), saved: shown(saved) });
   const noReadSet = run(["persona", "create", "other", "--prompt", "review the diff"], fresh, project);
   check("persona create without --subscribe is refused with the persona create help, not the persona help",
-    usageShape(noReadSet, /provide --subscribe <a,b> or --subscribe "" for none/) && noReadSet.stderr.includes("\nUsage\n  cotal persona create <name> ") && !/^Commands$/m.test(noReadSet.stderr), shown(noReadSet));
+    usageShape(noReadSet, /provide --subscribe <a,b> or --subscribe= for none/) && noReadSet.stderr.includes("\nUsage\n  cotal persona create <name> ") && !/^Commands$/m.test(noReadSet.stderr), shown(noReadSet));
   if (process.platform !== "win32") {
     for (const [name, prompt, option] of [["short", "Review only", 0], ["long", "Review only", 1], ["dash", "-Review only", 0]] as const) {
       const refused = run(["persona", "create", name, `-p=${prompt}`, "--subscribe", ""], fresh, project);

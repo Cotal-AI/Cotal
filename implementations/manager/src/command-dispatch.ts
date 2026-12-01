@@ -324,6 +324,7 @@ export class CommandDispatch {
       // Manager narrows the count, and status never waits on a remote admin check.
       status: (ctx) => this.serveObservation(ctx, async () => {
         const ownerFilter = this.remoteAuthority ? undefined : await this.psOwnerFilter(ctx.subject.caller, false);
+        await this.parts.connectorInventory.refreshConnectors(undefined, false, true);
         // The daemon's status deadline is shorter than an install. Report the current inventory
         // without waiting for the install, which has its own lifecycle admission below.
         return this.managerStatusData(ownerFilter, !this.resumeRequired);

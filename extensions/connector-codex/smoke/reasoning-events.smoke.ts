@@ -35,7 +35,7 @@ check("a launch without it hands none", material({}).reasoningEvents === undefin
 const summary = (launchOptions?: Record<string, string>): unknown => {
   if (launchOptions) process.env.COTAL_CODEX_CONFIG = JSON.stringify(launchOptions);
   try {
-    return codexConfig.reasoningTurn?.(codexConfig.configOverrides("gpt", undefined, false));
+    return codexConfig.reasoningTurn?.(codexConfig.configOverrides("gpt", undefined, false, undefined));
   } finally {
     delete process.env.COTAL_CODEX_CONFIG;
   }
@@ -51,7 +51,7 @@ const LOG = join(dir, "fake.log.jsonl");
 process.env.FAKE_CODEX_LOG = LOG;
 
 /** The `turn/start` params a driver with `turnSettings` sends for one turn `run` starts. */
-async function turnStart(turnSettings: Record<string, unknown> | undefined, run: (d: AppServerDriver) => Promise<void>): Promise<Record<string, unknown> | undefined> {
+async function turnStart(turnSettings: Record<string, unknown> | undefined, run: (d: AppServerDriver) => Promise<unknown>): Promise<Record<string, unknown> | undefined> {
   rmSync(LOG, { force: true });
   const opts: ConstructorParameters<typeof AppServerDriver>[0] = { cwd: dir, codexHome: dir, configOverrides: [], bin: BIN, turnSettings, log: () => {} };
   const driver = new AppServerDriver(opts);

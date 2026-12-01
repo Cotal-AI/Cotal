@@ -124,6 +124,11 @@ export function normalizeIdpUrl(idpUrl: string): string {
   return checked.url.origin + checked.url.pathname.replace(/\/+$/, "");
 }
 
+/** Stable within an IdP, without saving the provider's raw subject in conversation records. */
+export function conversationAccountKey(idp: string, subject: string | undefined): string | undefined {
+  return subject ? createHash("sha256").update(JSON.stringify([normalizeIdpUrl(idp), subject])).digest("hex") : undefined;
+}
+
 interface OAuthError {
   error?: string;
   error_description?: string;
@@ -161,13 +166,30 @@ export function idpTimeoutMs(): number {
 }
 
 /** An IdP request that got no answer: the transport failed or the per-request timeout fired. */
-export class IdpUnreachableError extends Error {}
+export class IdpUnreachableError extends Error {
+  readonly code = "unavailable";
+  readonly remedy = "check that this computer can reach the identity provider, then retry the original command";
+}
+
+/** The HTTP request deadline elapsed before the provider sent response headers. */
+class IdpRequestTimeoutError extends IdpUnreachableError {}
+
+/** The IdP answered a token request with a server error. */
+export class IdpTokenServerError extends Error {}
 
 /** The provider refused the initial device-code request, before approval or persistence. */
 export class IdpDeviceAuthorizationRefusedError extends Error {}
 
+/** The provider explicitly denied this device approval. */
+export class IdpDeviceApprovalDeniedError extends Error {}
+
+/** The device approval grant expired without a session. An unanswered provider is a separate failure. */
+export class IdpDeviceCodeExpiredError extends Error {}
+
 /** The IdP answered 401 to a cached session: it expired or was revoked there. */
-export class IdpSessionRejectedError extends Error {}
+export class IdpSessionRejectedError extends Error {
+  readonly code = "session-rejected";
+}
 
 /** A token read still answered 429. The provider's minimum delay is in seconds, without the
  *  client's retry floor, or undefined when neither retry header is usable. */
@@ -226,7 +248,7 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
   } catch (e) {
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
-      throw new IdpUnreachableError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
+      throw new IdpRequestTimeoutError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
     throw new IdpUnreachableError(`idp request to ${url} failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
@@ -323,8 +345,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     (grant.interval !== undefined && !sane(grant.interval, 300))
   )
     throw new Error(`idp login: ${base} returned a malformed device grant - refusing to poll on it`);
-  const retry = opts.migrationFrom === undefined ? "cotal login" : `cotal login --migrate-from ${normalizeIdpUrl(opts.migrationFrom)}`;
-  const expired = `idp login: the device code expired after ${grant.expires_in}s without approval - run \`${retry}\` again`;
+  const retry = opts.migrationFrom === undefined ? "repeat your original login command with the same provider and options" : `run \`cotal login --migrate-from ${normalizeIdpUrl(opts.migrationFrom)}\` again`;
+  const expired = `idp login: the device code expired after ${grant.expires_in}s without approval - ${retry}`;
   // The code's lifetime runs from the grant, so a prompt that never settles fails the login at
   // expiry instead of holding it open.
   const deadline = Date.now() + grant.expires_in * 1000;
@@ -338,7 +360,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
         userCode: grant.user_code,
         expiresInSec: grant.expires_in,
       }),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(expired)), deadline - Date.now()); }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new IdpDeviceCodeExpiredError(expired)), deadline - Date.now()); }),
       stop.promise,
     ]);
   } finally {
@@ -353,8 +375,11 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   let intervalSec = Math.max(1, grant.interval || 5);
   let unanswered: IdpUnreachableError | undefined;
   for (;;) {
-    await sleepUnlessCancelled(intervalSec * 1000, opts.signal);
-    if (Date.now() > deadline) throw unanswered ?? new Error(expired);
+    const remaining = Math.max(0, deadline - Date.now());
+    const interval = intervalSec * 1000;
+    await sleepUnlessCancelled(Math.min(interval, remaining), opts.signal);
+    const remainingForPoll = deadline - Date.now();
+    if (remaining <= interval || remainingForPoll <= 0) throw unanswered ?? new IdpDeviceCodeExpiredError(expired);
     let poll: Response;
     try {
       poll = await idpFetch(`${base}/device/token`, {
@@ -365,16 +390,18 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
           device_code: grant.device_code,
           client_id: opts.clientId,
         }),
-      }, opts.signal);
+      }, opts.signal, Math.min(idpTimeoutMs(), Math.ceil(remainingForPoll)));
     } catch (e) {
       if (!(e instanceof IdpUnreachableError)) throw e;
+      // RFC 8628 §3.5 requires slower polling after a connection timeout.
+      if (e instanceof IdpRequestTimeoutError) intervalSec *= 2;
       unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);
       continue;
     }
     if (poll.status >= 500) {
       await poll.body?.cancel().catch(() => {});
       throwIfCancelled(opts.signal);
-      unanswered = new IdpUnreachableError(`idp login: ${base} answered HTTP ${poll.status} while waiting for approval, and the device code expired - run \`${retry}\` again once it answers`);
+      unanswered = new IdpUnreachableError(`idp login: ${base} answered HTTP ${poll.status} while waiting for approval, and the device code expired - ${retry} once it answers`);
       continue;
     }
     unanswered = undefined;
@@ -405,9 +432,10 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       intervalSec += 5;
       continue;
     }
-    if (e.error === "access_denied") throw new Error("idp login: the sign-in was denied at the verification page");
+    if (e.error === "access_denied")
+      throw new IdpDeviceApprovalDeniedError("idp login: the sign-in was denied at the verification page");
     if (e.error === "expired_token")
-      throw new Error(`idp login: the device code expired before the sign-in was approved - run \`${retry}\` again`);
+      throw new IdpDeviceCodeExpiredError(`idp login: the device code expired before the sign-in was approved - ${retry}`);
     throw new Error(
       `idp login: ${base} rejected the poll (${e.error ?? `HTTP ${poll.status}`}: ${e.error_description ?? "no detail"})`,
     );
@@ -443,12 +471,13 @@ function jwtCacheUntil(jwt: string, now: number): number {
  *  The JWT is held in memory within the bounds above and never written anywhere; a failure is
  *  never held, so a rate-limited or unreachable IdP is retried on the next call. Concurrent
  *  callers without a cancel signal share one proof fetch; a cancellable call makes its own fetch,
- *  so one caller's abort rejects nobody else. */
-async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?: AbortSignal): Promise<IdpJwtResult> {
+ *  so one caller's abort rejects nobody else. `fresh` skips both the held JWT and a fetch another
+ *  caller already started, for a check that must see a revocation at once. */
+async function fetchIdpJwtResponse(idpUrl: string, sessionToken: string, cancel?: AbortSignal, fresh = false): Promise<IdpJwtResult> {
   const base = normalizeIdpUrl(idpUrl);
   const key = `${base}\0${sessionToken}`;
   const now = Date.now();
-  const hit = jwtCache.get(key);
+  const hit = fresh ? undefined : jwtCache.get(key);
   if (hit) {
     if ("inflight" in hit) {
       if (!cancel) return hit.inflight;
@@ -503,15 +532,18 @@ async function fetchIdpJwtUncached(base: string, sessionToken: string, cancel?: 
       throw new IdpSessionRejectedError(
         `idp session: ${base} rejected the cached session (expired or revoked) - ${serviceLoginRecovery(base, idpSessionDir())}`,
       );
-    if (!res.ok) throw new Error(`idp session: ${base}/token failed (HTTP ${res.status})`);
+    if (!res.ok) {
+      const message = `idp session: ${base}/token failed (HTTP ${res.status})`;
+      throw res.status >= 500 ? new IdpTokenServerError(message) : Object.assign(new Error(message), { httpStatus: res.status });
+    }
     const body = await idpJson<{ token?: string }>(`${base}/token`, res, cancel);
     if (typeof body.token !== "string" || !body.token) throw new Error(`idp session: ${base}/token returned no token`);
     return { jwt: body.token, response: res };
   }
 }
 
-export async function fetchIdpJwt(idpUrl: string, sessionToken: string, signal?: AbortSignal): Promise<string> {
-  return (await fetchIdpJwtResponse(idpUrl, sessionToken, signal)).jwt;
+export async function fetchIdpJwt(idpUrl: string, sessionToken: string, signal?: AbortSignal, fresh = false): Promise<string> {
+  return (await fetchIdpJwtResponse(idpUrl, sessionToken, signal, fresh)).jwt;
 }
 
 /** Optional expected identity claims checked before a staged login can be committed.
@@ -756,10 +788,10 @@ export function signedInMachineAccounts(dir: string): AuthSpaceCatalogAccount[] 
 /** Call only the account-computer routes on the signed-in provider's origin. */
 export async function requestAccountMachine(opts: {
   dir: string; idpUrl: string; machineId: string; method: "PUT" | "GET";
-  metadata?: { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number } };
+  metadata?: { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object };
   etag?: string; signal?: AbortSignal;
   intent?: { spaceId: string; enabled: boolean; expectedRevision: number };
-}): Promise<{ status: number; etag?: string; body?: unknown }> {
+}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number }> {
   const idp = normalizeIdpUrl(opts.idpUrl);
   if (!/^[0-9a-f-]{36}$/.test(opts.machineId)) throw new Error("invalid computer identity");
   const session = requireIdpSession(opts.dir, idp);
@@ -770,11 +802,44 @@ export async function requestAccountMachine(opts: {
   const headers: Record<string, string> = { authorization: `Bearer ${session.token}` };
   if (opts.etag) headers["if-none-match"] = opts.etag;
   if (opts.method === "PUT") headers["content-type"] = "application/json";
-  const body = opts.method === "PUT" ? JSON.stringify(opts.intent ? { enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision } : opts.metadata) : undefined;
+  let body = opts.method === "PUT" ? JSON.stringify(opts.intent ? { enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision } : opts.metadata) : undefined;
+  if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384 && !opts.intent && opts.metadata?.managerStartFailures) {
+    const managerStartFailures = opts.metadata.managerStartFailures.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
+    body = JSON.stringify({ ...opts.metadata, managerStartFailures });
+    if (Buffer.byteLength(body, "utf8") > 16384) {
+      const { managerStartFailures: _, ...original } = opts.metadata;
+      body = JSON.stringify(original);
+    }
+  }
   if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384) throw new Error("invalid computer registration exceeds 16384 bytes");
   const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
   const etag = response.headers.get("etag");
-  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}) };
+  // A refusal can name a removed computer. Other error bodies stay unread.
+  const errorBody = !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)
+    ? await readAccountRefusal(response) : undefined;
+  const retryAfterMs = response.status === 429 ? accountRetryAfterHeader(response.headers.get("retry-after")) : undefined;
+  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+}
+
+/** A delay in seconds, or an HTTP date, as milliseconds from now. Absent when the header is not usable. */
+function accountRetryAfterHeader(header: string | null): number | undefined {
+  const value = header?.trim();
+  if (!value) return undefined;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : undefined;
+}
+
+/** A small JSON refusal, or nothing. A body that is not JSON, or is too large, is discarded. */
+async function readAccountRefusal(response: Response): Promise<unknown> {
+  const text = await response.text().catch(() => "");
+  if (!text || text.length > 4096) return undefined;
+  try {
+    const body: unknown = JSON.parse(text);
+    return body && typeof body === "object" && !Array.isArray(body) ? body : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 interface PrepareCatalogOpts {
@@ -952,6 +1017,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
           ...(state.snapshot !== undefined ? { snapshot: state.snapshot } : {}),
           ...(state.fetchedAt ? { fetchedAt: state.fetchedAt } : {}),
           error: e instanceof Error ? e.message : String(e),
+          ...(e instanceof IdpSessionRejectedError ? { sessionRejected: true } : {}),
           ...(ongoing ? { ongoing: true } : {}),
         };
         opts.apply(result);

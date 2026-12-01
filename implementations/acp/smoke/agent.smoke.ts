@@ -89,12 +89,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, type McpServerStdio, type NewSessionResponse, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification } from "@agentclientprotocol/sdk";
-import { agentPromptDigest, assertValidOwnerToken, type AgentPrompt, type PromptContent, type PromptSummary } from "@cotal-ai/core";
+import { agentPromptDigest, assertValidOwnerToken, type AgentPrompt, type Presence, type PromptContent, type PromptSummary } from "@cotal-ai/core";
 import { cotalAgent, defaultName, type HiddenSessions, type ThreadLink, type ThreadLinks } from "../src/agent.js";
 import { MAX_CHOICES } from "../src/options.js";
 import { promptParts } from "../src/turns.js";
 import { recordedInstance, startFailure, startLine } from "../src/manager-start.js";
-import { AgentCallFailed, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type AgentEndpointServes, type AguiEventLike, type ManagerChoice, type Mesh, type PromptCounter, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "../src/mesh.js";
+import { AgentCallFailed, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type AguiEventLike, type ManagerChoice, type Mesh, type PromptCounter, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "@cotal-ai/workspace/owner-session";
+import type { PresenceAgentEndpoint } from "@cotal-ai/core";
 
 let pass = 0, fail = 0;
 const check = (n: string, c: boolean, x?: unknown): void => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { fail++; console.log(`  ✗ FAIL: ${n}`, x ?? ""); } };
@@ -124,8 +125,11 @@ class FakeMesh implements Mesh {
   despawned: string[] = [];
   rows: SeatRow[] = [];
   history = new Map<string, SeatFrame[]>();
+  /** Why each seat's payload history could not be read, by name. */
+  payloadsUnread = new Map<string, string>();
   /** Presence status by actor. */
-  present = new Map<string, string>();
+  present = new Map<string, Presence["status"]>();
+  sleeps = new Map<string, NonNullable<Presence["sleep"]>>();
   typed: { seat: string; text: string }[] = [];
   /** The manager each typed prompt was sent to, as the seat reference names it. */
   typedTo: (string | undefined)[] = [];
@@ -151,8 +155,8 @@ class FakeMesh implements Mesh {
   counters = new Map<string, PromptCounter>();
   /** What a seat's presence says its agent endpoint serves, shown with its prompt counter as presence
    *  shows both under one gate: by actor, else `serving`. */
-  serves = new Map<string, AgentEndpointServes>();
-  serving: AgentEndpointServes | undefined;
+  serves = new Map<string, PresenceAgentEndpoint>();
+  serving: PresenceAgentEndpoint | undefined;
   /** Frames a spawned seat publishes: `before` ahead of the spawn reply, `after` once it answered. */
   script: { before: AguiEventLike[][]; after: AguiEventLike[][] } = { before: [], after: [] };
   /** The condition each seat's presence carries, by actor, with when this process saw it arrive. */
@@ -256,8 +260,15 @@ class FakeMesh implements Mesh {
     this.typedTo.push(seat.managerInstanceId);
   }
   followFrames(on: (f: SeatFrame) => void) { this.listeners.push(on); return () => (this.listeners = this.listeners.filter((l) => l !== on)); }
-  async frameHistory(seat: SeatRef) { return this.history.get(seat.name) ?? []; }
-  presence(seat: SeatRef) { return this.present.get(seat.actor); }
+  async frameHistory(seat: SeatRef) {
+    const unread = this.payloadsUnread.get(seat.name);
+    return { frames: this.history.get(seat.name) ?? [], ...(unread ? { payloadsUnread: unread } : {}) };
+  }
+  presence(seat: SeatRef): ReturnType<Mesh["presence"]> {
+    const status = this.present.get(seat.actor);
+    const sleep = this.sleeps.get(seat.actor);
+    return status === undefined || status === "offline" ? undefined : { status, ...(sleep ? { sleep } : {}) };
+  }
   /** The name each seat's presence shows, by actor. */
   shown = new Map<string, string>();
   private rosterListeners: (() => void)[] = [];
@@ -444,14 +455,14 @@ const errorOf = async (p: Promise<unknown>): Promise<{ code?: number; message?: 
   const offered = (o: Opts) => {
     const model = o?.find((x) => x.id === "model") as { currentValue?: string; options?: { group: string; options: { value: string }[] }[] } | undefined;
     const agent = o?.find((x) => x.id === "agent") as { options?: { value: string }[] } | undefined;
-    const variant = o?.find((x) => x.id === "variant") as { currentValue?: string } | undefined;
+    const variant = o?.find((x) => x.id === "reasoning") as { currentValue?: string } | undefined;
     return { model: model?.currentValue, variant: variant?.currentValue, groups: (model?.options ?? []).map((g) => g.group), harnesses: (agent?.options ?? []).map((x) => x.value) };
   };
   const s = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
   const set = (configId: string, value: string) => c.agent.request(methods.agent.session.setConfigOption, { sessionId: s.sessionId, configId, value });
   check("on a machine that runs OpenCode, the selects offer it", offered(s.configOptions).groups.includes("opencode") && offered(s.configOptions).harnesses.includes("opencode"), offered(s.configOptions));
   await set("model", "opencode/gpt");
-  await set("variant", "high");
+  await set("reasoning", "high");
   const moved = await set("machine", "m2");
   check("choosing a machine whose manager says OpenCode is unavailable offers it in neither select", !offered(moved.configOptions).groups.includes("opencode") && !offered(moved.configOptions).harnesses.includes("opencode"), offered(moved.configOptions));
   check("and the selection moves to that machine's default", offered(moved.configOptions).model === "claude/default" && offered(moved.configOptions).variant === "default", offered(moved.configOptions));
@@ -676,7 +687,7 @@ check("deleting a session that never spawned hides nothing", hidden.ids.size ===
   check("a model without variants, an application's default included, says it takes no reasoning effort",
     ["claude/haiku", "claude/default", "pi/default"].every((id) => meta(id)?.supportsReasoningEffort === false && meta(id)?.reasoningEfforts === undefined),
     ["claude/haiku", "claude/default", "pi/default"].map((id) => meta(id)));
-  const reasoning = wire.configOptions?.find((o) => o.id === "variant");
+  const reasoning = wire.configOptions?.find((o) => o.id === "reasoning");
   check("a fresh session at an application's default offers the reasoning select, holding the model default",
     reasoning?.category === "thought_level" && reasoning.currentValue === "default" && JSON.stringify(reasoning.options.map((c) => ("value" in c ? c.value : ""))) === '["default"]', reasoning);
   await writer.close();
@@ -697,13 +708,13 @@ check("choosing the harness the model already runs keeps the model", modelOf(hop
 const noPlane = await errorOf(set("agent", "hermes"));
 check("a harness without an event plane is refused as invalid params", noPlane?.code === -32602 && noPlane.message?.includes("event plane") === true, noPlane);
 let opts = (await set("model", "claude/opus")).configOptions;
-check("a model with variants offers the variant option", opts.some((o) => o.id === "variant"), opts.map((o) => o.id));
-await set("variant", "high");
+check("a model with variants offers the reasoning option", opts.some((o) => o.id === "reasoning"), opts.map((o) => o.id));
+await set("reasoning", "high");
 opts = (await set("model", "claude/sonnet")).configOptions;
-const variant = opts.find((o) => o.id === "variant") as { currentValue?: string } | undefined;
+const variant = opts.find((o) => o.id === "reasoning") as { currentValue?: string } | undefined;
 check("a variant does not carry to a model that lacks it", variant?.currentValue === "default", variant);
 opts = (await set("model", "claude/haiku")).configOptions;
-const onlyDefault = opts.find((o) => o.id === "variant") as { options?: { value: string }[] } | undefined;
+const onlyDefault = opts.find((o) => o.id === "reasoning") as { options?: { value: string }[] } | undefined;
 check("a model without variants offers the reasoning select with only the model default",
   JSON.stringify(onlyDefault?.options?.map((c) => c.value)) === '["default"]', onlyDefault);
 const bad = await errorOf(set("model", "hermes/default"));
@@ -722,7 +733,7 @@ check("a persona the chosen machine lacks returns to the default", carried?.curr
 await set("machine", "m1");
 await set("model", "claude/opus");
 await set("persona", "reviewer");
-await set("variant", "high");
+await set("reasoning", "high");
 const noChannel = await errorOf(set("channel", "nowhere"));
 check("a channel the space does not hold is refused", noChannel?.code === -32602, noChannel);
 await set("channel", "ops");
@@ -833,6 +844,21 @@ check("loading a seat without an event plane is refused", refused?.code === -326
 const missing = await errorOf(agent.request(methods.agent.session.load, { sessionId: "ghost", cwd: dir, mcpServers: [] }));
 check("loading an unknown seat is resource-not-found", missing?.code === -32002, missing);
 
+// The payload history cannot be read: the transcript still replays, and the thread says what is missing.
+{
+  mesh.payloadsUnread.set("outside", "outside's earlier tool inputs and results cannot be read from its payload history: this sign-in may not read it");
+  updates.length = 0;
+  const reloaded = await agent.request(methods.agent.session.load, { sessionId: "outside", cwd: dir, mcpServers: [] }).then(() => true, (e: unknown) => e);
+  const again = updates.filter((u) => u.sessionId === "outside");
+  check("with the payload history unreadable, session/load still answers and replays the transcript",
+    reloaded === true && again.some((u) => u.update.sessionUpdate === "agent_message_chunk" && JSON.stringify(u.update).includes("earlier") && u._meta?.isReplay === true), { reloaded, again });
+  check("...closes the replayed tool call, which shows by name and status only",
+    again.some((u) => u.update.sessionUpdate === "tool_call_update" && (u.update as { toolCallId: string }).toolCallId === "old"), again);
+  check("...and the thread says why its earlier tool inputs and results are not shown",
+    again.some((u) => u.update.sessionUpdate === "agent_message_chunk" && JSON.stringify(u.update).includes("Its earlier tool calls show by name and status only. Outside's earlier tool inputs and results cannot be read")), again);
+  mesh.payloadsUnread.delete("outside");
+}
+
 // A manager that did not answer may hold the seat, so a miss is not called missing.
 mesh.silent = ["m9"];
 const unsure = await errorOf(agent.request(methods.agent.session.load, { sessionId: "ghost", cwd: dir, mcpServers: [] }));
@@ -899,7 +925,7 @@ mesh.rows = [heldRow, ...rowsBefore];
 const heldLoad = await agent.request(methods.agent.session.load, { sessionId: "held", cwd: dir, mcpServers: [] });
 check("a loaded agent's manager stays its current Machine choice beside the launch list", JSON.stringify(machineOf(heldLoad)) === JSON.stringify({ current: "m3", choices: ["m1", "m2", "m3"] }), machineOf(heldLoad));
 const labels = (r: { configOptions?: unknown[] | null } | undefined) => ((r?.configOptions?.find((x) => (x as { id: string }).id === "machine") as { options?: { name: string }[] } | undefined)?.options ?? []).map((c) => c.name);
-check("and it is described from its presence like the others", JSON.stringify(labels(heldLoad)) === JSON.stringify(["here (this machine)", "there", "host-m3"]), labels(heldLoad));
+check("and it is described from its presence like the others", JSON.stringify(labels(heldLoad)) === JSON.stringify(["This machine", "there", "host-m3"]), labels(heldLoad));
 // While no manager may start a new agent, the agent still loads, read from the manager that holds it,
 // and a new thread still says why it cannot start.
 mesh.noLaunch = "none of your managers is live";
@@ -950,7 +976,7 @@ mesh.gone.add("m3");
 const askedGone = mesh.catalogsAsked.length;
 let goneFailed: unknown;
 const awayFromGone = await agent.request(methods.agent.session.setConfigOption, { sessionId: "held", configId: "machine", value: "m1" }).catch((e: unknown) => { goneFailed = e; return undefined; });
-check("after the held manager stops, choosing the other machine reads its lists and keeps the held one as described at the load", goneFailed === undefined && machineOf(awayFromGone).current === "m1" && JSON.stringify(labels(awayFromGone)) === JSON.stringify(["here (this machine)", "elsewhere"]) && mesh.catalogsAsked.slice(askedGone).every((m) => m === "m1"), goneFailed ?? { machine: machineOf(awayFromGone), labels: labels(awayFromGone) });
+check("after the held manager stops, choosing the other machine reads its lists and keeps the held one as described at the load", goneFailed === undefined && machineOf(awayFromGone).current === "m1" && JSON.stringify(labels(awayFromGone)) === JSON.stringify(["This machine", "elsewhere"]) && mesh.catalogsAsked.slice(askedGone).every((m) => m === "m1"), goneFailed ?? { machine: machineOf(awayFromGone), labels: labels(awayFromGone) });
 mesh.gone.clear();
 mesh.managerList = [{ instanceId: "m1", host: "there", local: false, live: true }, { instanceId: "m2", host: "here", local: true, live: true }];
 const preferLocal = await agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] }).catch(() => undefined);
@@ -1154,7 +1180,7 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   const start = async (model: string, variant?: string): Promise<SpawnRequest | undefined> => {
     const s = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
     await c.agent.request(methods.agent.session.setConfigOption, { sessionId: s.sessionId, configId: "model", value: model });
-    if (variant) await c.agent.request(methods.agent.session.setConfigOption, { sessionId: s.sessionId, configId: "variant", value: variant });
+    if (variant) await c.agent.request(methods.agent.session.setConfigOption, { sessionId: s.sessionId, configId: "reasoning", value: variant });
     const before = space.spawned.length;
     await within(c.agent.request(methods.agent.session.prompt, { sessionId: s.sessionId, prompt: [{ type: "text", text: "go" }] }));
     return space.spawned.length > before ? space.spawned.at(-1) : undefined;
@@ -1166,6 +1192,76 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   check("an application whose catalog lists no default spawns naming no model", own?.agent === "claude" && !("model" in own) && !("variant" in own), own);
   c.conn.close();
 }
+// A prompt to an already-asleep seat is refused before input. A runtime can also pause a seat after it
+// accepted input, in which case fresh asleep presence must not keep the ACP request alive.
+{
+  const space = new FakeMesh();
+  const c = connect(async () => space);
+  await c.init;
+  const { sessionId } = await c.agent.request(methods.agent.session.new, { cwd: dir, mcpServers: [] });
+  const prompt = (text: string) => c.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] });
+  space.script = { before: [[{ type: "RUN_STARTED", runId: "r1" }]], after: [[{ type: "RUN_FINISHED", runId: "r1" }]] };
+  const kickoff = await within(prompt("start"));
+  check("the sleep cells start with a bound ACP seat", kickoff?.stopReason === "end_turn", kickoff);
+
+  const { actor, name } = seatOf(sessionId);
+  space.present.set(actor, "asleep");
+  const callsBefore = space.agentCalls.length;
+  const asleepCode = (data: unknown) => (data as { code?: string } | undefined)?.code;
+  const roster = await within(prompt("/roster"));
+  const nameQuery = await within(prompt("/name"));
+  check("bridge-local roster and name queries still work for a sleeping session without calling its seat",
+    roster?.stopReason === "end_turn" && nameQuery?.stopReason === "end_turn" && space.agentCalls.length === callsBefore && space.typed.length === 0 &&
+    c.updates.some(({ update }) => update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" && update.content.text === "- alice (reviewer): idle"),
+    { roster, nameQuery, calls: space.agentCalls.slice(callsBefore), typed: space.typed });
+  const refused = await within(errorOf(prompt("already asleep")));
+  check("a sleeper without a sleep time refuses an ACP prompt with the wake instruction but no guessed time",
+    refused?.code === -32603 && refused.message === `Internal error: ${name} is asleep. Ask the Manager that holds it to wake it.` && asleepCode(refused.data) === "L4030", refused);
+  const asleepAt = "2026-11-28T19:23:45.000Z";
+  space.sleeps.set(actor, { at: Date.parse(asleepAt) });
+  space.serving = { interrupt: false, turn: true, images: true, usage: false };
+  const timestamped = await within(errorOf(prompt("/review")));
+  check("a sleeper with a sleep time refuses a seat slash prompt before command discovery or dispatch",
+    timestamped?.code === -32603 && timestamped.message === `Internal error: ${name} is asleep since ${asleepAt}. Ask the Manager that holds it to wake it.` && asleepCode(timestamped.data) === "L4030" && space.typed.length === 0 && space.agentCalls.length === callsBefore,
+    { timestamped, typed: space.typed, calls: space.agentCalls.slice(callsBefore) });
+
+  space.serving = undefined;
+  space.sleeps.delete(actor);
+  space.present.set(actor, "working");
+  space.onInput = (seat) => {
+    space.emit(seat, [{ type: "RUN_STARTED", runId: "paused" }, { type: "TOOL_CALL_START", toolCallId: "paused-tool", toolCallName: "Bash" }], "paused");
+  };
+  const outcome = errorOf(prompt("pause during this prompt"));
+  for (let i = 0; i < 200 && !space.typed.length; i++) await tick(10);
+  check("the runtime-pause cell pauses after input is accepted and the run starts", space.typed.at(-1)?.text === "pause during this prompt", space.typed);
+  const pausedAt = Date.now();
+  space.present.set(actor, "asleep");
+  const paused = await within(outcome.then((error) => ({ error, elapsed: Date.now() - pausedAt })), 5_000);
+  check("a pause fails an in-flight ACP prompt without waiting for the 20-second absence grace or interrupting the seat",
+    paused?.error?.code === -32603 && paused.error.message === `${name} went to sleep during its turn. Its answer was not received. It may still complete the work when it wakes.` && asleepCode(paused.error.data) === "L4030" && paused.elapsed < 5_000 && space.interrupted.length === 0, paused);
+  check("the paused turn closes its open tool call as failed", c.updates.some(({ update }) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "paused-tool" && update.status === "failed"), c.updates);
+  if (!paused) {
+    await c.agent.notify(methods.agent.session.cancel, { sessionId });
+    await within(outcome);
+  }
+
+  space.present.set(actor, "working");
+  space.onAgentCall = (seat, command) => {
+    if (command === "commands") return { supported: true, commands: [{ name: "review", target: "command" }] };
+    if (command === "command") return { id: "review" };
+    if (command === "command-state") {
+      space.emit(seat, [{ type: "RUN_STARTED", runId: "review" }], "review");
+      space.present.set(actor, "asleep");
+      return { state: { kind: "started" } };
+    }
+    throw new AgentCallFailed(`unexpected ${command}`, "unimplemented");
+  };
+  const pausedSlash = await within(errorOf(prompt("/review")));
+  check("a seat slash command that goes to sleep returns an ACP failure, not a normal end of turn",
+    pausedSlash?.code === -32603 && asleepCode(pausedSlash.data) === "L4030" && pausedSlash.message === paused?.error?.message, pausedSlash);
+  c.conn.close();
+}
+
 // The seat's agent endpoint: the prompts its harness opens and the commands it runs.
 {
   const space = new FakeMesh();
@@ -1453,9 +1549,9 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   check("choosing another model of the seat's application on a running thread switches the seat through set-model, and the options show it",
     JSON.stringify(calls()) === '[{"model":"sonnet"}]' && current(switched, "model") === "claude/sonnet", failed ?? { calls: calls(), options: switched?.configOptions });
   failed = undefined;
-  const effort = await set("variant", "low").catch((e: unknown) => { failed = e; return undefined; });
+  const effort = await set("reasoning", "low").catch((e: unknown) => { failed = e; return undefined; });
   check("choosing a reasoning variant there switches it with the model it runs, and the options show it",
-    JSON.stringify(calls().at(-1)) === '{"model":"sonnet","variant":"low"}' && current(effort, "variant") === "low", failed ?? { calls: calls(), options: effort?.configOptions });
+    JSON.stringify(calls().at(-1)) === '{"model":"sonnet","variant":"low"}' && current(effort, "reasoning") === "low", failed ?? { calls: calls(), options: effort?.configOptions });
   const before = calls().length;
   const harness = await errorOf(set("model", "pi/default"));
   check("a model of another application is refused there, naming /despawn, and switches nothing", harness?.code === -32602 && String(harness.message).includes("/despawn") && calls().length === before, harness);
@@ -1464,9 +1560,9 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   check("the seat's refusal fails the choice with its reason and keeps the model it runs",
     refusedSwitch?.code === -32602 && String(refusedSwitch.message).includes("has no model gpt-x"), refusedSwitch);
   refusal = undefined;
-  const kept = await set("variant", "default").catch(() => undefined);
+  const kept = await set("reasoning", "default").catch(() => undefined);
   check("...and keeps the model it runs: the model default variant switches that model",
-    JSON.stringify(calls().at(-1)) === '{"model":"sonnet"}' && current(kept, "model") === "claude/sonnet" && current(kept, "variant") === "default", { calls: calls(), options: kept?.configOptions });
+    JSON.stringify(calls().at(-1)) === '{"model":"sonnet"}' && current(kept, "model") === "claude/sonnet" && current(kept, "reasoning") === "default", { calls: calls(), options: kept?.configOptions });
   const persona = await errorOf(set("persona", "reviewer"));
   check("an option that applies only at spawn is still refused on a running thread", persona?.code === -32602 && String(persona.message).includes("/despawn"), persona);
   space.serving = { ...shown, setModel: false };
@@ -1617,6 +1713,12 @@ check("a thread's agent name is a valid user-mode actor token", (() => { try { r
   space.onInput = (seat) => { labelledAtInput = space.relabelled.length; space.present.set(seat.actor, "working"); setTimeout(() => space.present.set(seat.actor, "idle"), 20); };
   const prompt = (text: string, sessionId = s.sessionId) => within(c.agent.request(methods.agent.session.prompt, { sessionId, prompt: [{ type: "text", text }] }));
   setThread({ title: "Login work" });
+  space.present.set("actor-acp-s1", "asleep");
+  const callsBeforeSleep = events(calls).length;
+  const sleep = await errorOf(prompt("next"));
+  check("a refused sleeping prompt does not read the client's title or relabel the seat",
+    sleep?.code === -32603 && events(calls).length === callsBeforeSleep && space.relabelled.length === 0 && space.typed.length === 0, sleep);
+  space.present.set("actor-acp-s1", "working");
   await prompt("next");
   check("a rename in the client labels the agent before the next prompt reaches it, and keeps its name",
     JSON.stringify(space.relabelled) === '[{"seat":"acp-s1","label":"Login work"}]' && space.renamed.length === 0 && labelledAtInput === 1 && space.typed.at(-1)?.text === "next",

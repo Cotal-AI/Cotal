@@ -58,8 +58,9 @@ may end the agent. On `SIGTERM` or `SIGHUP`, a spawn in this terminal forwards t
 child process, waits for it to stop, retires the seat's provisioned credentials and launch files,
 and exits with the signal's status. A manager runs the launch only when you
 ask for one. `--detach` (`-d`) hands it to a manager, waits until the agent joins, and returns
-without attaching. If no manager is running, the launch starts nothing and names the local project
-where `cotal up` starts the manager. For a space that runs elsewhere, start its manager there.
+without attaching. Without a live manager registration, an unpinned launch starts nothing. If
+the local stack's manager is stopped, run `cotal up` from its project folder. For a space that
+runs elsewhere, start its manager there.
 `--on <instance>` hands it to that manager and attaches this terminal to the
 agent (see [Managed launch view](cli-agent-views.mdx#managed-launch-view)), when that manager's runtime streams a
 terminal. The built-in `pty` runtime streams one. The `tmux`, `cmux`, `orca` and `herdr` runtimes
@@ -77,12 +78,13 @@ with `TARGET_NOT_FOUND` and a missing connector with `DEPENDENCY_UNAVAILABLE`, b
 and the connector refusal names the `cotal ext add` that installs it. `--file` (`-f`) names a
 persona file, never a manifest: manifests deploy with `cotal team deploy <file>`, and a manifest
 passed to `--file` is refused with that command. An invalid persona file is refused with `SCHEMA_INVALID` (exit 1), naming the field or YAML position without echoing YAML source excerpts.
+If the requested name is missing from a prepared or registered catalog, `cotal persona --space <space>` lists the names there. A preview keeps the requested output format in that suggestion.
 Foreground spawn and its preview refuse an unreadable persona file with `PERMISSION_DENIED` (exit 2).
 On POSIX, if you own the regular file and it lacks owner read permission, the refusal suggests
 `chmod u+r <path>` and a retry. The CLI does not change the file's permissions.
 If an explicit persona path runs through a file where a directory is needed, foreground spawn and
 its preview name the blocking component. The launch exits 1 and the preview refuses with
-`TARGET_NOT_FOUND` (exit 2). Pass the correct persona file path with `--file`.
+`TARGET_NOT_FOUND` (exit 2). Pass the correct persona file path with `--file`. Regular telemetry records `TARGET_NOT_FOUND` for both refusals and omits their diagnostic text and stack.
 If a named persona is a symbolic link with a missing target, both commands name the link and its target.
 Restore the target, or move the link aside and put a regular persona file in its place.
 A persona path with a symbolic-link loop also refuses with `SCHEMA_INVALID`, naming the path.
@@ -226,27 +228,28 @@ there it runs the enrollment consumer above without redeeming anything. See
 |---|---|---|
 | `--space <s>` | resolved mesh | Target space |
 | `--server <url>` | registry entry | Broker URL override |
-| `--creds <path>` | none | Retained flag for managed launches with `-d` or `--on`. Raw credentials alone cannot provide supported off-registry Manager control authority; an endpoint-caller triple is required. Refused for a spawn in this terminal and from a managed seat's own shell |
+| `--creds <path>` | none | Retained flag for managed launches with `-d` or `--on`. A raw credential file cannot authorize a managed launch. Omit it and name a registered space you can access; switching to detached mode alone does not change the caller. Refused for a spawn in this terminal and from a managed seat's own shell |
 | `--name <n>`, `-n` | persona's `name:` | Presence-name override (does not choose the persona). Uses 1 to 128 letters, digits, `_` and `-`, starting with a letter, digit or `_` (up to 64 without `-` in user mode) |
 | `--file <persona-file>`, `-f` | none | Persona file to launch, on the execution host. A value with no path separator that does not end in `.md` is read as `./<value>`. Refused together with a positional persona, and when the file is a Mesh manifest |
 | `--harness <connector>`, `-H` | persona's `agent:`, else the [`harness` preference](config.mdx#preferences), else `claude` | Connector type (`claude`, `opencode`, `jcode`, `hermes`, and so on). `--agent` is the legacy spelling; giving both is refused |
 | `--role <r>` | persona's `role:` | Role override |
 | `--model <m>`, `-m` | persona's `model:` | Model override |
 | `--variant <v>` | persona's `variant:` | Model variant override (connector-defined; e.g. OpenCode reasoning tiers, Claude effort levels or pi thinking levels) |
-| `--cwd <dir>`, `-C` | this cwd; on a managed launch, the serving manager's workspace root | Working directory to root the agent at. Refuses an empty value with `USAGE_INVALID`. On a spawn in this terminal, a path that does not exist or is not a directory is refused with `TARGET_UNAVAILABLE` before provisioning. On a managed launch, a relative path resolves against the manager's workspace root, not your shell, and a directory that does not exist on the serving manager's host is refused before launch. Without it, a terminal asks for the folder when the manager is not known to run on this host. |
+| `--mode <id=value>` | the application's default | A model mode, repeatable: `true` or `false` for a toggle, or an option id for a choice. Refused on a connector that does not support modes |
+| `--cwd <dir>`, `-C` | this cwd; on a managed launch, the serving manager's workspace root | Working directory to root the agent at. Refuses an empty value with `USAGE_INVALID`. A foreground spawn and its preview refuse a missing path or a file with `TARGET_UNAVAILABLE`. If the account cannot enter the directory, they refuse with `PERMISSION_DENIED` before provisioning. The account does not need permission to list the directory. On a managed launch, a relative path resolves against the manager's workspace root, not your shell, and a directory that does not exist on the serving manager's host is refused before launch. Without it, a terminal asks for the folder when the manager is not known to run on this host. |
 | `--prompt <text>`, `-p` | none | Initial prompt auto-submitted at start |
 | `--opt <k=v>` | none | Connector-specific launch option, repeatable. Wins per key over the persona's `launchOptions:`; a connector with no option surface refuses it |
 | `--resume <id>` | none | Fork an existing session id into the mesh; only connectors that declare resume support accept it (see [the matrix](connectors.mdx)). The manager records the source session id, and `ps --wide` shows it. On a managed launch with `--on <instance>`, a Claude session held on this host is carried to that instance first ([Resume a session](connect-claude.mdx#resume-a-session)); carrying one needs `--on` |
 | `--no-events` | event plane on where supported | Opt out of the session's structured event plane (`--events` only restates the default) |
 | `--no-event-payloads` | payload publication on where mapped | Withhold tool inputs and results while retaining the event plane; the persona equivalent is `eventPayloads: false` |
 | `--share-tools <sel>` | none | Share named operator MCP servers with the agent |
-| `--subscribe <a,b>` | persona's | Channel read-set override; `""` clears it. Each entry is validated with `USAGE_INVALID` before preview or launch, and must be within `--allow-subscribe` when both flags are given |
+| `--subscribe <a,b>` | persona's | Channel read-set override; `""` clears it. Each entry is validated with `USAGE_INVALID` before preview or launch, and must be within `--allow-subscribe` when both flags are given. A foreground launch and its preview also refuse `USAGE_INVALID` if the override conflicts with the persona's read policy |
 | `--allow-subscribe <a,b>` | = subscribe | Read-ACL override; `""` sets it to the read set. Each entry is validated with `USAGE_INVALID` before preview or launch |
 | `--allow-publish <a,b>` | deny | Post-ACL override; `""` clears it. Each entry is validated with `USAGE_INVALID` before preview or launch |
 | `--detach`, `-d` | off | Launch through a manager, wait until the agent joins, and return without attaching (reattach with `cotal attach`) |
 | `--foreground` | on without `-d` or `--on` | Run the application in this terminal, as a spawn without `-d` or `--on` does; kept for scripts. Its exit, or the terminal's, may end the agent. Refuses `--detach`, `--creds`, `--on`, `--restarts`, and `--json` or `--plain` except with `--dry-run` |
 | `--on <instance>` | none | Launch through one manager instance and attach to the agent, or with `-d` return once it joins. Takes the instance id (the whole id, as `ps` prints it), or on a user-auth mesh a manager's name or host, as [`ps`](cli-agent-control.mdx#managed-seats) takes them. Refused with `--foreground` and when empty. On a static or open mesh an id that names no running manager is refused `TARGET_NOT_FOUND` before anything is sent, naming the managers that run, or `TARGET_UNAVAILABLE` as an unpinned launch is when none runs. A pinned manager that does not answer is refused `TARGET_UNAVAILABLE`, exit 2, after the reply deadline, because the launch was never sent |
-| `--runtime <name>` | the serving manager's runtime | The terminal runtime for this one managed seat (`pty`, or an installed extension such as `tmux`). It needs `-d` or `--on`. A spawn in this terminal refuses it, because that spawn has no manager runtime to choose. `auto` is refused `USAGE_INVALID` before anything is sent. Which host checks any other name is described below this table. Other seats on that manager keep the runtime they already have |
+| `--runtime <name>` | the serving manager's runtime | The terminal runtime for this one managed seat (`pty`, or an installed extension such as `tmux`). Use `-d` without an interactive terminal; `--on` alone requests attachment. A spawn in this terminal refuses it, because that spawn has no manager runtime to choose. `auto` is refused `USAGE_INVALID` before anything is sent. Which host checks any other name is described below this table. Other seats on that manager keep the runtime they already have |
 | `--restarts <n>`, `--restart-window <ms>` | none | Managed launches only, with `-d` or `--on`, and given together: the manager restarts the agent at most `<n>` times within `<ms>`. Each must be a positive integer |
 | `--live-only` | off | A spawn in this terminal only: skip the durable backstop |
 | `--expires-in <seconds>`, `--expires-at <unix-seconds>` | no expiry | A spawn in this terminal on a static mesh only, one or the other: when the seat's issued credential ends. Without either it has no expiry. It is never renewed, and it is retired when the seat leaves cleanly. Refused with `-d` or `--on`, whose manager renews its own seats, and on a user-auth or open mesh |
@@ -264,6 +267,19 @@ native options without creating launch files or checking its binary or login. Ot
 reports connector arguments as not checked.
 When the connector does not support variants, a direct preview or launch that refuses the variant
 names what to remove: the `--variant` option, the `variant:` field in the persona file, or both.
+A launch with a variant or a mode is refused with `USAGE_INVALID` before provisioning unless the
+connector's model catalog lists it for the model, or for the catalog's default model when no
+`--model` is given. The refusal names the values the catalog lists. A mode the catalog marks
+unavailable for your account is refused when the launch turns it on, and the refusal gives the
+reason. Turning it off, `false` or the choice's default, launches. A spawn in
+this terminal reads the catalog from the application for that check, and only after the connector's
+own launch check accepts the variant, so a level the connector rejects gets the preview's refusal and
+starts nothing.
+A managed launch is checked by its manager, against the catalog it read last.
+If the manager has no connector for the harness, the refusal names where to install it. For an
+unrecognized name, check the spelling before installing a custom integration.
+The managed preview shows the requested model override without checking whether the manager can use it.
+To launch without an override, omit `--model` and its value. An empty value is refused.
 A managed preview warns about an unknown local harness and reports `not-checked`, since the
 selected manager checks its own connectors at launch. On an open or static space, a managed
 preview refuses a `--on` value that cannot be a manager instance id with `USAGE_INVALID`
@@ -332,7 +348,7 @@ line names `--file <persona.md>` for a persona file elsewhere. A missing `defaul
 names the command that writes one: `cotal up` in the root of a space this machine started, or
 `cotal persona create default --file <persona.md>` for any other space. The file must name the
 persona `default`. Add `--space <name>` if the target space is not selected. If you use `--prompt`
-or `--from` instead of `--file`, pass `--subscribe` explicitly (use `--subscribe ""` for no channels).
+or `--from` instead of `--file`, pass `--subscribe` explicitly (use `--subscribe=` for no channels).
 For an ordinary launch in this terminal, a missing catalog default is written from the shipped
 template when the persona is omitted or named as `default`. The preview uses that template and
 reports the planned write without creating the file. If `default.md` is a symbolic link to a
@@ -491,8 +507,13 @@ cotal models [--json | --plain] [-H | --harness <connector>] [--refresh] [--on <
 | `--json` / `-j` | off | One JSON document: `result.items` holds each catalog as returned; the requested manager ID, answering ID and answering epoch are separate, and `result.notAskedManagerInstanceIds` lists the live managers an unpinned read did not ask, or is `null` when no registry was read |
 | `--plain` | off | The same report without color |
 
-Asks the selected manager for each application's model catalog (model ids plus their variants)
-for connectors that expose one. Authenticated meshes must be registered. Run `cotal models` from
+If the manager ID is malformed, the suggested retry keeps the application filter, refresh request and output format. The launch-defaults command in the report reads preferences for the space whose catalog you viewed. In a plain report, it and the catalog follow-up commands keep `--plain`.
+
+Asks the selected manager for each application's model catalog for connectors that expose one: model
+ids, their variants and modes, each model's default variant, and the model the application runs by
+default, marked `(default)`. A mode reads as `--mode` takes it, such as `fast=true|false (default false)`.
+A mode the account cannot use reads as `fast (unavailable: <reason>)`, with the reason the application gave.
+The manager keeps what it reads and checks later launches against it. Authenticated meshes must be registered. Run `cotal models` from
 the mesh's project folder or name the registered space with `--space`. `models` does not accept
 raw credential files (`--creds`).
 An empty or whitespace-only `--harness` or `-H` refuses with
@@ -500,15 +521,16 @@ An empty or whitespace-only `--harness` or `-H` refuses with
 Claude Code, OpenCode, Codex and pi ask the installed application.
 Hermes asks the connector's pinned Hermes which provider a launch's environment selects, and lists
 that provider's models.
-Claude Code lists the models its login can use, with their effort levels as variants, and pi lists
+Claude Code lists the models its login can use, with their effort levels as variants and its `fast` and
+`ultracode` modes, and pi lists
 the models of providers it holds credentials for, with their thinking levels as variants. Jcode lists
 the models `jcode model list` reports with an available route, without variants.
 A connector without a catalog says so with `supported: false`, and one whose install has no
 catalog it can list gives the reason in `unavailable`; neither is a failed read. A read that lists
 no model a seat could run is a failed read, such as a logged-out Claude Code, a pi without provider
 credentials or an OpenCode 2.x that lists no models. A connector whose catalog could not be
-read, or that the manager could not load, makes an all-catalog read `partial` (exit 4) with one `MODEL_CATALOG_UNREADABLE` warning naming its cause. When `--harness` names that one catalog, the read fails instead (exit 5, `OPERATION_FAILED`) with the connector's reason. The
-screen points to that warning without repeating it inline. The remedy is to correct the stated
+read, or that the manager could not load, makes an all-catalog read `partial` (exit 4) with one `MODEL_CATALOG_UNREADABLE` warning naming its cause. When `--harness` names an application whose connector fails to load or whose catalog read throws, the command exits 5 (`OPERATION_FAILED`) with the cause. An application absent from the Manager's install returns `TARGET_NOT_FOUND` (exit 2).
+For a partial read, the screen points to the warning without repeating it inline. The remedy is to correct the stated
 cause before retrying; a refresh cannot repair missing connector configuration. A manager-level
 refusal is reported separately. When the space's service registry lists no live manager, an
 unpinned operator `models` refuses `TARGET_UNAVAILABLE` (exit 2) at once, as `ps` does, and names
@@ -521,11 +543,12 @@ A manager lists a catalog row for every
 application its install names, so an empty list says the answering manager has no agent
 application installed. A connector whose harness the manager did not find at boot
 reports the reason boot recorded, as a spawn does, so restart the manager after installing it. Pick
-a result with `cotal spawn --model <id> --variant <v>`, where `<id>` is the model id as the catalog
-printed it. Codex ids are bare (`gpt-6.2-sol`, not `openai/gpt-6.2-sol`). Do not prepend the
+a result with `cotal spawn --model <id> --variant <v> --mode <mode>=<value>`, where `<id>` is the
+model id as the catalog printed it. A launch is refused a variant or mode its model's row does not
+list. Codex ids are bare (`gpt-6.2-sol`, not `openai/gpt-6.2-sol`). Do not prepend the
 separately reported provider. OpenCode ids are `provider/model`, and pi ids are `provider/id`.
-Jcode ids are bare (`opus-5`, not `cliproxy/opus-5`), because the provider is selected by the
-operator's Jcode config and a prefixed id is refused at launch with the bare form named.
+For Jcode, keep any slash that is part of the listed ID. Do not prepend a provider name, because
+Jcode's configuration selects the provider.
 
 
 ## persona [#persona]
@@ -600,8 +623,8 @@ such as a missing frontmatter block, the renamed `channels` key or a `subscribe`
 `allowSubscribe`. A YAML error names only its line and column, not the parser's text.
 They cannot be combined with
 `--role`, `--model`, `--harness`, `--subscribe`, `--allow-subscribe` or `--allow-publish`. Body
-input requires an explicit `--subscribe` declaration, including `--subscribe ""` for no channels,
-and accepts `--role`, `--model` and `--harness`. `--allow-subscribe` sets the channels the persona
+input requires an explicit `--subscribe` declaration and accepts `--role`, `--model` and `--harness`.
+Use `--subscribe=` for no channels. `--allow-subscribe` sets the channels the persona
 may read, and an omitted or empty one reads as the `--subscribe` set. `--allow-publish` sets the
 channels it may post to, and without it the persona posts nowhere. Both take a comma list, as the
 [agent file](agent-files.mdx) fields `allowSubscribe` and `allowPublish` do. Both refuse control
@@ -657,8 +680,10 @@ validation is refused with `SCHEMA_INVALID` and the reason, keeping the draft an
 so the edit is not lost. The retry command keeps any explicit `--space` or `--server` flags
 and the requested `--json` or `--plain` output.
 An editor that exits non-zero, as vim's `:cq` does, cancels the edit. This includes statuses 126 and
-127 from an editor run directly by path. The CLI exits 0 with a `USER_CANCELLED` warning, saves
-nothing, and keeps and names a draft the editor changed.
+127 from an editor run directly by path or from a shell command that changed the draft. The CLI
+exits 0 with a `USER_CANCELLED` warning and names the changed draft so you can recover it.
+If the CLI cannot read the draft, it leaves the private folder in place. If the editor moved the
+file, check its save location. In either case the catalog definition stays unchanged.
 An editor ended by a signal fails with `OPERATION_FAILED` and keeps the draft. A SIGINT, SIGTERM or
 SIGHUP that reaches the CLI while the editor is open is passed to the editor, and the CLI waits for
 it to exit. SIGTERM and SIGHUP then stop the edit, as does a Ctrl-C that ends the editor: nothing is
@@ -675,8 +700,10 @@ Create, edit and remove refuse a catalog folder you cannot write, such as one se
 with `PERMISSION_DENIED`, and leave it and its files as they were. An edit whose save fails for
 this or any other reason keeps your edited draft and names it, so the edit is not lost.
 `--no-input` refuses editing before an editor opens. Under `--json`, the editor's output goes to
-stderr so stdout carries only the JSON receipt. That `--no-input` refusal, and a removal
-refused for want of `--yes`, give the fix without the command's help.
+stderr so stdout carries only the JSON receipt. On POSIX, when a plain editor command or one with
+literal arguments is not found, the JSON receipt reports the lookup failure without the shell's
+diagnostic. The `--no-input` refusal, and a removal refused for want of `--yes`, give the fix without
+the command's help.
 
 A catalog file that is not a regular file, such as a FIFO, is not opened: show, edit and remove
 refuse it with `PERMISSION_DENIED`, and the list marks it unreadable and names it in a
@@ -729,7 +756,8 @@ when its output is piped or redirected, so
 `personas show <name> > <file>` copies it. It refuses a missing persona, an invalid definition and a
 name no persona can have with the codes `persona show` uses. Only its explicit `--running` overlay
 connects to the mesh.
-That overlay checks the mesh even if the local catalog is empty and refuses if the mesh cannot be reached.
+That overlay reads authorized presence without opening the channel registry, even if the local
+catalog is empty. It refuses if the mesh cannot be reached or the credential cannot read presence.
 It heads the list with the mesh it read and marks each persona `running` when a live presence entry
 matches the file's `name:` field, or `not running` when none matches. The list shows the catalog
 filename as the selector. The match does not verify which persona a session loaded or track a session
@@ -741,7 +769,7 @@ launched under a different display name.
 `persona --on <full-manager-instance>` lists that manager's authorized catalog.
 `persona show <name> --on <id>` reads a card only when its native ownership policy allows it.
 A name-only row does not grant access to its instructions or permission to redefine it.
-These operations never substitute the local catalog or another manager.
+These operations never substitute the local catalog or another manager. If the manager ID is malformed, the suggested read keeps the original space, broker and output format.
 
 `persona create <name> --on <id>` accepts one of `--file`, `--prompt` or `--from`.
 Use `--file -` to read a complete persona card from standard input, or `--from -` to read
@@ -749,8 +777,9 @@ body input. Leading frontmatter follows the native persona merge:
 the supplied name wins, explicit model/role/application and channel fields override the file,
 and the manager preserves existing ownership and redefinition policy. Inputs are bounded to
 1 MiB and must be valid UTF-8. A malformed leading block refuses before the remote request.
-If the manager instance ID is invalid, find the full ID with `cotal ps` in the same space and replace
-only the `--on` value. Keep the definition options and pipe any standard input again.
+If the manager instance ID is invalid, use the suggested roster lookup. It keeps the selected
+space, broker and output format. If the broker address contains private details, use the original
+broker options yourself. Replace only the `--on` value and pipe any standard input again.
 
 The remote wire accepts name, body, model, role, application, initial read channels and read/post
 ACLs. `--harness`, `--subscribe`, `--allow-subscribe` and `--allow-publish` name those fields.

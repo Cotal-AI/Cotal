@@ -1,5 +1,84 @@
 # @cotal-ai/pi
 
+## 0.191.0
+
+### Minor Changes
+
+- 85528cf: A Pi agent's owner can now read and change whether Pi asks before tool calls, as the `ask-before-tools` setting with `options` and `set-option`. The change applies to the next tool call. Turning asking on is always allowed while the agent serves its prompt desk. Turning it off is allowed only when the launch's `fixedOptions` lists `false` for `ask-before-tools`, or when the agent was launched without asking and the owner turned asking on since. Otherwise the setting is locked. A launch whose `fixedOptions` does not allow its own starting value is refused.
+
+## 0.190.0
+
+No changes in this release.
+
+## 0.189.0
+
+No changes in this release.
+
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+### Patch Changes
+
+- 00761b1: A pi seat now publishes a view with the arguments of its built-in tool calls (`bash`, `read`, `write`, `edit`, `grep`, `find`, `ls`), so a client shows the command, the file and each edit's diff without knowing pi's tools. Tools an extension adds carry no view.
+
+## 0.186.0
+
+### Patch Changes
+
+- 19509ab: Explain that pi returned no models without claiming its provider credentials are missing. The diagnostic points to both model configuration and provider sign-in on the machine serving the catalog.
+- 1b81fa6: A pi seat now starts an owner's turn or command that was queued behind a turn the owner stopped. Before, the stopped turn ended without starting the next one, and the queued turn read `queued` with the seat idle until something else woke it.
+
+## 0.185.4
+
+No changes in this release.
+
+## 0.185.3
+
+No changes in this release.
+
+## 0.185.2
+
+No changes in this release.
+
+## 0.185.1
+
+No changes in this release.
+
+## 0.185.0
+
+No changes in this release.
+
+## 0.184.1
+
+No changes in this release.
+
+## 0.184.0
+
+No changes in this release.
+
+## 0.183.1
+
+No changes in this release.
+
+## 0.183.0
+
+No changes in this release.
+
+## 0.182.1
+
+### Patch Changes
+
+- 8eead0e: The desktop app has an Agent apps screen. It lists the application each connector runs (Claude Code, Codex, OpenCode, pi, Hermes and Jcode) with its logo, version and whether it is signed in, and installs a missing one with its maker's own installer in one click, with no terminal. Before you install, each app says which site it downloads from, and a connector that is not one of Cotal's own also shows its package name. When an installer leaves its folder off PATH, the app adds it, and the background service picks the application up. Claude Code and Codex sign in from the app through their own browser sign-in. A connector declares all this in a new `install` field beside `requires`, which the extensions manifest caches and checks.
+
+## 0.182.0
+
+### Patch Changes
+
+- 9f63fee: Keep Windows consoles from opening during background extension installs, updates, and helper commands.
+
 ## 0.181.0
 
 ### Minor Changes

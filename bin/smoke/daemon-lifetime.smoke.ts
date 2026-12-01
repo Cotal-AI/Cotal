@@ -48,7 +48,7 @@
  *     `status` refuses PEER_NOT_LOCK_OWNER, and with the socket at 0700 SOCKET_WRONG_MODE, each with a
  *     Next naming the portable ownership or protection check, in plain and --json;
  *  L5 a clean stop leaves no generation to recover: after `close()` the record names no socket and
- *     `status` refuses NOT_RUNNING naming `cotal daemon serve`, so a foreign socket placed at the path
+ *     `status` refuses NOT_RUNNING with guidance for the available supervisor, so a foreign socket placed at the path
  *     is refused ALREADY_RUNNING and kept;
  *  L6 `install --dry-run` through the CLI: it names the unit, path and digest, writes nothing, and
  *     the rendered unit carries `Restart=always`, `WantedBy=default.target`, an absolute pinned
@@ -87,6 +87,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { flockExclusiveNb, peerCredentials } from "@cotal-ai/seat";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 
@@ -263,9 +264,18 @@ try {
     const rec = lockRecord();
     check("L1 its record names the live holder", rec?.v === 1 && rec?.pid === first.pid, rec);
     const socketIno = ino(paths.socket);
-    const second = await cli("serve", "--json");
+    const intake = await openTelemetryIntake();
+    const second = await shippedCli({ HOME: root, DO_NOT_TRACK: undefined, CI: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, "serve", "--json")
+      .finally(() => intake.server.close());
     check("L1 a second serve refuses CONFLICT / LOCK_HELD, exit 2", second.status === 2 && second.doc.error?.code === "CONFLICT" && second.doc.error?.cause?.code === "LOCK_HELD", { status: second.status, out: second.out.slice(0, 300) });
     check("L1 the refusal names the live holder's pid", String(second.doc.error?.message ?? "").includes(`pid ${first.pid}`), second.doc.error?.message);
+    const events = intake.received.filter(event => event.event === "command"), [event] = events;
+    const payload = JSON.stringify(event ?? {});
+    const holderFree = !payload.includes(`pid ${first.pid}`) && typeof rec?.startedAt === "string" && !payload.includes(rec.startedAt);
+    check("L1 lock refusal telemetry keeps the holder identity local", events.length === 1 && event?.command === "daemon" && event.subcommand === "serve" &&
+      event.exitCode === 2 && event.outcome === "refused" && event.errorCode === "CONFLICT" &&
+      event.errorMessage === "the selected daemon lifetime lock was held" && event.errorStack === null && holderFree,
+    { events: events.length, code: event?.errorCode, holderFree });
     const secondPlain = await cli("serve", "--plain");
     check("L1 its Next names `cotal daemon status` in backticks, in plain and --json alike", String(second.doc.error?.remedy).endsWith("run `cotal daemon status`") && secondPlain.status === 2 && sameText(second, secondPlain), { remedy: second.doc.error?.remedy, plain: secondPlain.out + secondPlain.err });
     check("L1 the first daemon's socket keeps its inode, so 0 replacements", ino(paths.socket) === socketIno);
@@ -476,9 +486,17 @@ try {
     check("L5 instrument: the record names this daemon's socket while it serves", lockRecord()?.socket?.ino === mine);
     await d.close();
     check("L5 a clean close clears the record, so it names no generation", lockRecord() === undefined, lockRecord());
-    const stopped = await cli("status", "--json"), stoppedPlain = await cli("status", "--plain");
+    const native = join(root, "status-native");
+    mkdirSync(native, { mode: 0o700 });
+    writeFileSync(join(native, "systemctl"), `#!/bin/sh\n[ "$*" = '--user show-environment' ] || exit 89\nprintf 'HOME=%s\\n' "$HOME"\n`, { mode: 0o700 });
+    const env = { PATH: `${native}:${process.env.PATH}` };
+    const stopped = await cliEnv(env, "status", "--json"), stoppedPlain = await cliEnv(env, "status", "--plain");
     check("L5 status then refuses TARGET_UNAVAILABLE / NOT_RUNNING, exit 2", stopped.status === 2 && stopped.doc.error?.cause?.code === "NOT_RUNNING", { status: stopped.status, out: stopped.out.slice(0, 300) });
-    check("L5 its Next names `cotal daemon serve` in backticks, in plain and --json alike", stopped.doc.error?.remedy === "start it with `cotal daemon serve`" && stoppedPlain.status === 2 && sameText(stopped, stoppedPlain), { remedy: stopped.doc.error?.remedy, plain: stoppedPlain.out + stoppedPlain.err });
+    const remedy = existsSync("/run/systemd/system") ? "Set up the background service with `cotal daemon setup`."
+      : "The background service requires a running systemd and systemctl on PATH. To run the daemon in the foreground, use `cotal daemon serve`.";
+    const plainText = stoppedPlain.out + stoppedPlain.err;
+    check("L5 its Next names a usable command in backticks, in plain and --json alike", stopped.doc.error?.remedy === remedy && stoppedPlain.status === 2
+      && plainText.includes(stopped.doc.error.message) && ["cotal", "pnpm cotal"].some(word => plainText.includes(`Next\n  ${remedy.replace("`cotal ", `\`${word} `)}`)), { remedy: stopped.doc.error?.remedy, plain: plainText });
     const other = await impostor(paths.socket);
     const foreign = ino(paths.socket);
     const r = await cli("serve", "--json");

@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isReachable, DEFAULT_SERVER, type BrokerTransport } from "@cotal-ai/core";
-import { CommandFailure, isCommandFailure, brokerAddressForDisplay, canonicalRoot, getCurrent, loadMeshes, oneLine, writeResult, type Report, workspaceSecretStore } from "@cotal-ai/workspace";
+import { CommandFailure, DAEMON_ENDPOINT_BOOTSTRAPS, bootstrapDaemonEndpoint, getSpaceAuth, isCommandFailure, brokerAddressForDisplay, canonicalRoot, getCurrent, loadMeshes, oneLine, writeResult, type Report, workspaceSecretStore } from "@cotal-ai/workspace";
 import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
 import { resolveAuthProvider } from "../lib/auth-proc.js";
 import { c, stderrLine } from "../ui.js";
@@ -63,7 +63,7 @@ export interface FreshTeamBootPlan {
 export async function prepareFreshTeamBoot(file: string, opts: { space: string; transport: BrokerTransport; retry: () => string; server?: string; host?: string; runtime?: string; open?: boolean; userAuth?: boolean; idp?: string; maxSessions?: number }): Promise<FreshTeamBootPlan> {
   const flags: UpManifestFlags = { ...opts, dryRun: false, freshTeamBoot: true };
   let prepared: PreparedManifest;
-  try { prepared = loadManifest(resolve(file)); }
+  try { prepared = loadManifest(resolve(file), undefined, true); }
   catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the fresh boot manifest changed or could not be resolved before startup; no broker was started", { target: { path: resolve(file), space: opts.space } }); }
   if (opts.space !== prepared.manifest.space)
     throw new CommandFailure("refused", "CONFLICT", "the fresh boot manifest no longer names the selected space; no broker was started", { target: { selectedSpace: opts.space, declaredSpace: prepared.manifest.space } });
@@ -116,7 +116,7 @@ const RESUME_MODE = { open: { words: "open", field: "false" }, auth: { words: "s
  *  equal the recorded host. Writes nothing. */
 export async function prepareResumeTeamBoot(file: string, opts: { space: string; transport: BrokerTransport; recorded: { server: string; mode: "open" | "auth" | "user"; host?: string } }): Promise<FreshTeamBootPlan> {
   let prepared: PreparedManifest;
-  try { prepared = loadManifest(resolve(file)); }
+  try { prepared = loadManifest(resolve(file), undefined, true); }
   catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the team manifest changed or could not be resolved before startup; nothing was resumed", { target: { path: resolve(file), space: opts.space } }); }
   if (opts.space !== prepared.manifest.space)
     throw new CommandFailure("refused", "CONFLICT", "the team manifest no longer names the selected space; nothing was resumed", { target: { selectedSpace: opts.space, declaredSpace: prepared.manifest.space } });
@@ -178,6 +178,16 @@ export function controllerStackNative(): StackUpNative {
     recreateDeletedStreams,
     recordMesh: (entry) => recordOurMesh({ ...entry, ts: new Date().toISOString() }, "started", true),
     commitTransport: (root, chosen, limits) => commitTransportPolicy(root, chosen, true, undefined, limits),
+    bootstrapServedEndpoints: async ({ root, space, server, serve, tls }) => {
+      const store = workspaceSecretStore(root);
+      const auth = await getSpaceAuth(store, space);
+      if (!auth) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the static space trust is missing, so ${serve.join(", ")} cannot be registered; nothing was served`, { target: { root, space } });
+      for (const name of serve) {
+        const spec = DAEMON_ENDPOINT_BOOTSTRAPS[name];
+        if (spec === undefined) throw new CommandFailure("refused", "USAGE_INVALID", `--serve ${name}: the delivery daemon serves only ${Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS).join(", ")}`, { target: { root, space } });
+        await bootstrapDaemonEndpoint({ auth, servers: server, space, tls, store, log: (line) => process.stderr.write(`${line}\n`) }, spec());
+      }
+    },
   };
 }
 
@@ -205,7 +215,7 @@ export function manifestFileRefusal(e: unknown, path: string): CommandFailure {
 export async function upManifest(file: string, opts: UpManifestFlags): Promise<void> {
   let prepared: PreparedManifest;
   try {
-    prepared = loadManifest(resolve(file), opts.logFile);
+    prepared = loadManifest(resolve(file), opts.logFile, opts.dryRun ? "preview" : true);
   } catch (e) {
     if (opts.freshTeamBoot) throw new CommandFailure("refused", "SCHEMA_INVALID", "the fresh boot manifest changed or could not be resolved before startup; no broker was started", { target: { path: resolve(file), space: opts.space } });
     failManifest(e);
@@ -323,8 +333,7 @@ export async function upManifest(file: string, opts: UpManifestFlags): Promise<v
     }
     if (opts.transport.kind === "tls-required") announceTransport(opts.transport);
     console.log(renderUpPlan(eff, server));
-    // The omission is part of the plan (#1417): a dry run that lists a manager the real boot
-    // will not start is the exact "green-lit a launch the applying command refuses" failure.
+    // The plan names when the applying command omits the manager.
     if (effectiveNoManager)
       console.log(c.dim("  no manager will start on this host (--no-manager): broker, channels and, in auth mode, the delivery daemon come up, and no agents launch from here"));
     return;

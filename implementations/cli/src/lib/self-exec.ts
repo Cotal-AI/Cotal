@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { cmdSpawnSpec, codeSpan, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath } from "@cotal-ai/workspace";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
+import { cmdSpawnSpec, codeSpan, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { shellWord } from "./endpoint-errors.js";
 import { workingFolderRemoved } from "./paths.js";
@@ -73,18 +73,47 @@ export function selfArgv(): string[] {
  *  passes the same flag. */
 export const DAEMON_NODE_FLAGS: readonly string[] = ["--max-semi-space-size=1"];
 
-/** {@link selfArgv} for a long-lived daemon: the same verified entry, under {@link DAEMON_NODE_FLAGS}.
- *  The flags come before any inherited loader flag, so a node flag the operator passed explicitly
- *  still wins. Keep a same-directory alias of this runtime, so a distribution's stable `node`
- *  symlink can move to its next supported version without pinning a shell's transient directory. */
-export function daemonArgv(): string[] {
-  const [node, ...self] = selfArgv();
+/** Choose an alias that can follow an upgrade without binding persistent launchers to a shell's PATH. */
+function durableNode(node: string, installedAliases: boolean): string {
+  const matches = (path: string): boolean => {
+    try { return resolveOnPath(path) !== undefined && realpathSync(path) === node; }
+    catch { return false; }
+  };
+  const prefix = installedAliases && process.env.COTAL_LAUNCHER === "1" ? process.env.npm_config_prefix : undefined;
+  if (prefix && isAbsolute(prefix)) {
+    const pinned = join(prefix, "nodebin", "node");
+    if (matches(pinned)) return pinned;
+  }
+  // Homebrew keeps the running Node in a versioned keg and its stable entry in the prefix's bin.
+  const keg = dirname(dirname(node));
+  const formula = dirname(keg);
+  const cellar = dirname(formula);
+  if (installedAliases && process.platform !== "win32" && basename(cellar) === "Cellar" && /^node(?:@\d+)?$/.test(basename(formula))) {
+    const linked = join(dirname(cellar), "bin", "node");
+    if (matches(linked)) return linked;
+  }
   const invoked = resolveOnPath(process.argv0);
   // Only preserve a sibling alias, never a directory alias such as fnm's per-shell PATH entry.
   // A custom argv0 or another runtime on PATH is not authority to change the running runtime.
-  const executable = invoked && dirname(invoked) === dirname(node!) && realpathSync(invoked) === node ? invoked : node!;
-  const logical = logicalExecutionEntry();
-  return [executable, ...DAEMON_NODE_FLAGS, ...self.slice(0, -1), logical ?? self.at(-1)!];
+  return invoked && dirname(invoked) === dirname(node) && matches(invoked) ? invoked : node;
+}
+
+function persistentArgv(installedAliases: boolean): string[] {
+  const [node, ...self] = selfArgv();
+  return [durableNode(node!, installedAliases), ...self.slice(0, -1), logicalExecutionEntry() ?? self.at(-1)!];
+}
+
+/** The CLI invocation recorded by connector assets that run with an application's own PATH. */
+export function connectorArgv(): string[] {
+  return persistentArgv(true);
+}
+
+/** {@link selfArgv} for a long-lived daemon: the same verified entry, under {@link DAEMON_NODE_FLAGS}.
+ *  The flags come before any inherited loader flag, so a node flag the operator passed explicitly
+ *  still wins. */
+export function daemonArgv(): string[] {
+  const [node, ...self] = persistentArgv(false);
+  return [node!, ...DAEMON_NODE_FLAGS, ...self];
 }
 
 /** True when launched via `npx` — the package is unpacked under `~/.npm/_npx/<hash>/…`. */
@@ -121,8 +150,8 @@ function inPnpmDlxCache(path: string, env: NodeJS.ProcessEnv): boolean {
 }
 
 /** Is a *durable* `cotal` executable resolvable on PATH? A pure PATH scan (no exec):
- *  {@link displayCmd} calls it for every user-facing hint, so it only resolves files, and the
- *  `--version` exec probe stays in {@link verifiedCotalExecutables} for the recovery path.
+ *  User-facing hints also only resolve files. The `--version` exec probe stays in
+ *  {@link verifiedCotalExecutables} for the recovery path.
  *  Skips npx's transient shim: `npm exec` (npx) prepends the package's own
  *  `<cache>/_npx/<hash>/node_modules/.bin` to PATH, and since `cotal-ai` declares a `cotal` bin,
  *  that dir holds a throwaway `cotal`. Counting it would make a bare `npx cotal-ai setup` conclude
@@ -200,13 +229,16 @@ function durableCotalsOnPath(env: NodeJS.ProcessEnv): string[] {
  *  installed entry under this Node runtime. A dev clone uses pnpm unless the command must run
  *  from another folder. Re-execs use {@link selfArgv}. */
 export function displayCmd({ fromAnyFolder = false } = {}): string {
-  if (cotalOnPath()) return "cotal";
+  const [launcher] = durableCotalsOnPath(process.env);
+  if (launcher) return process.platform === "win32" && launcher.toLowerCase().endsWith(".cmd") ? "cotal.cmd" : "cotal";
   if (isNpx()) return "npx cotal-ai";
   if (isPnpmDlx()) return "pnpm dlx cotal-ai";
   if (runsCliEntry() && (fromAnyFolder || seedWriterKind() === "released")) {
-    if (seedWriterKind() !== "released") return selfArgv().map(shellWord).join(" ");
-    const command = [process.execPath, entryScript()].map(shellWord).join(" ");
-    if (process.platform !== "win32" && process.env.COTAL_LAUNCHER === "1") {
+    const released = seedWriterKind() === "released";
+    const argv = released ? [process.execPath, entryScript()] : selfArgv();
+    if (process.platform === "win32") return windowsDisplayCommand(argv) ?? argv.map(shellWord).join(" ");
+    const command = argv.map(shellWord).join(" ");
+    if (released && process.env.COTAL_LAUNCHER === "1") {
       const prefix = process.env.npm_config_prefix;
       if (!prefix) throw new Error("the installer launcher did not provide its npm prefix");
       // Match install.sh's pinned runtime and install destination without copying the whole PATH.
@@ -217,10 +249,58 @@ export function displayCmd({ fromAnyFolder = false } = {}): string {
   return "pnpm cotal";
 }
 
+/** Format a Windows `[executable, ...args]` prefix so PowerShell and Command Prompt run it directly. */
+function windowsDisplayCommand([file, ...args]: readonly string[]): string | undefined {
+  // A fully quoted executable is a string in PowerShell, `[` or `]` in the executable token is a
+  // PowerShell wildcard, and PowerShell 5.1 splits a bare `-name.ext` parameter token at `.`.
+  const ascii = (value: string) => {
+    const word = /^[\x20-\x7e]+$/.test(value) ? windowsShellWord(value) : undefined;
+    return word === value && value.startsWith("-") && value.includes(".") ? `"${value}"` : word;
+  };
+  const commandToken = (exe: string) => {
+    const split = /^([A-Za-z]:)([^\[\]]+)$/.exec(exe);
+    return split && ascii(exe) !== undefined ? `${split[1]}"${split[2]}"` : undefined;
+  };
+  const exe = commandToken(file!);
+  const words = args.map(ascii);
+  if (exe !== undefined && words.every(word => word !== undefined)) {
+    return [exe, ...words].join(" ");
+  }
+
+  const systemRoot = Object.entries(process.env).find(([key]) => key.toLowerCase() === "systemroot")?.[1];
+  const psFile = systemRoot ? win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : undefined;
+  const ps = psFile ? commandToken(psFile) : undefined;
+  if (ps === undefined) return undefined;
+  try {
+    accessSync(psFile!);
+  } catch {
+    return undefined;
+  }
+
+  // Encode `$`, `"`, `%`, `!`, `^`, backticks, control characters, and non-ASCII code units as `[char]`
+  // values so neither outer shell expands `-Command`, wrap each array element in `(...)` so `+` binds
+  // before `,`, escape wildcards on `&`, and end with `#` so PowerShell reads appended CLI words from
+  // the OS argv instead of re-parsing them as script.
+  const literal = (value: string) => {
+    const parts = value.split(/(["$`%!^\x00-\x1f\x7f-\uffff])/)
+      .flatMap((part, i) => part ? [i % 2 === 0 ? `'${part.replaceAll("'", "''")}'` : `[char]${part.charCodeAt(0)}`] : []);
+    if (parts.length === 0) return "''";
+    return `${parts[0]!.startsWith("[char]") ? "''+" : ""}${parts.join("+")}`;
+  };
+  const prefix = args.length ? `@(${args.map(arg => `(${literal(arg)})`).join(",")}) + ` : "";
+  const body = `Set-Variable ErrorActionPreference Stop; Set-Variable a (${prefix}@([Environment]::GetCommandLineArgs() | Select-Object -Skip 4)); & ([WildcardPattern]::Escape(${literal(file!)})) @a; exit (Get-Variable LASTEXITCODE -ValueOnly) #`;
+  return `${ps} -NoProfile -Command "${body}"`;
+}
+
 /** Give the ticked commands in a workspace remedy the CLI's launcher, keeping each command whole. */
 export function displayRemedy(remedy: string, cmd?: string): string {
   return remedy.replace(/(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g, (span, _fence, command: string) =>
     command.startsWith("cotal ") ? codeSpan(`${cmd ??= displayCmd()}${command.slice("cotal".length)}`) : span);
+}
+
+/** Adapt the project-trust command for human output without changing the machine-readable error. */
+export function displayProjectTrustFailure(message: string): string {
+  return message.replace(/(?<=If you trust this folder, run `)cotal(?= trust )/g, () => displayCmd());
 }
 
 export function hasMovedStackRemedy(error: unknown): boolean {
@@ -234,4 +314,40 @@ export function selfCotal(): string {
   return selfArgv()
     .map((a) => `"${a}"`)
     .join(" ");
+}
+
+/**
+ * The applications sentence for the background service, filled by the composition root from the
+ * service's own cached status. Empty unless that read found names and a command that can refresh
+ * this installation. A command never fills this itself.
+ */
+let serviceHiddenNote: { readonly command: string; readonly names: readonly string[] } | undefined;
+
+/** Record the applications the service's cached report says this shell can see and the service cannot,
+ *  with the command that refreshes this installation. No command means the line stays as it is. */
+export function noteServiceHiddenApplications(command: string | undefined, names: readonly string[]): void {
+  serviceHiddenNote = command && names.length ? { command, names: Object.freeze([...new Set(names)].sort()) } : undefined;
+}
+
+/** The applications recorded by {@link noteServiceHiddenApplications}, or none. */
+export function serviceHiddenApplicationNames(): readonly string[] {
+  return serviceHiddenNote?.names ?? [];
+}
+
+/** The sentence suffix for one application the service cannot see, or empty when this command names none. */
+export function serviceHiddenApplicationSuffix(name: string): string {
+  if (!serviceHiddenNote || !serviceHiddenNote.names.includes(name)) return "";
+  return ` · the background service cannot see ${name}; run \`${displayCmd()} ${serviceHiddenNote.command}\` in this terminal when no agent is running on this computer`;
+}
+
+/** The setup application cell, with the service sentence when this command may name it. */
+export function applyServiceHiddenApplication(
+  show: boolean,
+  name: string,
+  application: string | { readonly text: string },
+): string | { readonly text: string } {
+  const hidden = show ? serviceHiddenApplicationSuffix(name) : "";
+  if (hidden === "") return application;
+  if (typeof application === "string") return `${application}${hidden}`;
+  return { ...application, text: `${application.text}${hidden}` };
 }

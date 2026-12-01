@@ -25,7 +25,6 @@ import {
   orientationCard,
   controlFromEnv,
   GATEWAY_CONNECTING,
-  GATEWAY_INSTRUCTIONS,
   GATEWAY_LISTENING,
   NATIVE_GATEWAY_TOOLS,
   serveGatewayStdio,
@@ -47,8 +46,9 @@ import type { ModDelta } from "./command-frames.js";
 import { claudeCommands, commandTurns } from "./commands.js";
 import { TURN_IMAGES_ENV } from "./turn-images.js";
 import { endHost, recordHost } from "./once-exit.js";
+import { holdAdvice, holdCommand, markNeeded, sdkHosted } from "./sdk-hold.js";
 
-/** What a plain session's local server tells the model ahead of the gateway's own steps. */
+/** Mesh selection and approval details for a plain Claude Code session. */
 const LOCAL =
   "This is the Cotal server on this computer. It can join this computer's registered meshes, including signed-in remote spaces. " +
   "When the person names a mesh, pass it as space to cotal_connect. Omit space only to use the CLI's default target. " +
@@ -56,7 +56,7 @@ const LOCAL =
   "Disconnect an existing connection before choosing another space. Before connecting, replace an unwanted pending name or permissions " +
   "by calling cotal_connect with the new values and no approval_id; never ask the person to approve an unwanted request just to clear it. If a hosted " +
   "Cotal connector is also available, use this one unless the person asks for the hosted one: a " +
-  "conversation uses one Cotal path. ";
+  "conversation uses one Cotal path.";
 
 /** What Desktop chat's local server tells the model instead. Desktop chat supplies no native session,
  *  so this server cannot join a signed-in space. */
@@ -65,7 +65,7 @@ const DESKTOP =
   "signed-in Cotal space, such as one on Cotal Cloud, from this chat. For a signed-in space, if the cotal " +
   "plugin server is present in this session, use that server. Otherwise, or if the person asks for it, " +
   "use the space's hosted Cotal connector, which the person adds under Settings > Connectors > Add custom connector with the URL " +
-  "cotal_connect names. A conversation uses one Cotal path. ";
+  "cotal_connect names. A conversation uses one Cotal path.";
 
 /** How a Claude Code conversation hears messages through its native hooks module. */
 const CODE_LISTENING =
@@ -101,7 +101,24 @@ async function serveLocal(desktop: boolean): Promise<void> {
   });
   feed?.onNative((event) => host.nativeEvent(event));
   let rearm: (connection?: GatewayConnection, fireNow?: boolean) => void = () => {};
-  const served = await serveGatewayStdio(host, {
+  // An Agent SDK host stops an idle session, so each session this server holds a connection for is
+  // marked for the Stop hook until that connection closes (`sdk-hold.ts`).
+  const holds = !desktop && sdkHosted(process.env);
+  const gateway: typeof host = holds ? {
+    ...host,
+    async open(...args) {
+      const connection = await host.open(...args);
+      const session = host.sessionFor(connection.id);
+      if (session) markNeeded(session, true);
+      return connection;
+    },
+    async close(account, id) {
+      const session = host.sessionFor(id);
+      try { return await host.close(account, id); }
+      finally { if (session) markNeeded(session, false); }
+    },
+  } : host;
+  const served = await serveGatewayStdio(gateway, {
     source: "claude-local",
     connectContext: !desktop,
     space: !desktop,
@@ -109,7 +126,7 @@ async function serveLocal(desktop: boolean): Promise<void> {
     ...(desktop ? {} : { tools: NATIVE_GATEWAY_TOOLS, selection: true }),
     ...(feed
       ? {
-          instructions: `${LOCAL}${GATEWAY_CONNECTING} ${CODE_LISTENING}`,
+          instructions: `${GATEWAY_CONNECTING} ${LOCAL} ${CODE_LISTENING}`,
           // The decision notice names the approval_id the conversation finishes with.
           approvalResume: true,
           wake: {
@@ -142,13 +159,14 @@ async function serveLocal(desktop: boolean): Promise<void> {
               const session = host.sessionFor(c.id);
               if (!session || !feed.watched(session))
                 return "Automatic incoming messages are unavailable in this session. Check that the Cotal plugin and its native hooks module are enabled; call cotal_wait to listen.";
-              return feed.supportsInline(session)
+              const reader = feed.supportsInline(session)
                 ? "The Cotal incoming-message reader is connected with complete short-message delivery. New messages can start a turn, subject to Claude's Stop and organization policies."
                 : "The Cotal incoming-message reader is connected in notification-only mode. Read messages with cotal_inbox; reload the Cotal plugin to enable complete short-message delivery.";
+              return holds ? `${reader}\n${holdAdvice(holdCommand(process.execPath, process.argv[1] ?? "", session))}` : reader;
             },
           },
         }
-      : { instructions: `${DESKTOP}${GATEWAY_INSTRUCTIONS}` }),
+      : { instructions: `${GATEWAY_CONNECTING} ${DESKTOP} ${GATEWAY_LISTENING}` }),
   });
   let ending: Promise<void> | undefined;
   const end = () =>
@@ -280,7 +298,7 @@ async function startSession(
   // directory comes from that session's SessionStart hook instead.
   const warn = (msg: string): void => void process.stderr.write(`[cotal-connector] ${msg}\n`);
   // The command mod's socket opens below, once the session's teardown is in place.
-  const commands = sessionCommands(env, claude, () => agent, warn);
+  const commands = sessionCommands(env, claude, () => agent, warn, () => events !== undefined);
   const agent: MeshAgent = new MeshAgent(config, env, {
     withholdProcessCwd: true,
     onceClaimBound: true,
@@ -404,11 +422,11 @@ async function startSession(
 
 /** A session's command mod: the dispatcher its agent serves, and the mod's socket behind it, which
  *  `open` opens for the named Claude Code process. With none named, the dispatcher refuses. */
-function sessionCommands(env: NodeJS.ProcessEnv, claude: Pick<ClaudeHooks, "interrupting">, agent: () => MeshAgent, warn: (msg: string) => void) {
+function sessionCommands(env: NodeJS.ProcessEnv, claude: Pick<ClaudeHooks, "interrupting">, agent: () => MeshAgent, warn: (msg: string) => void, publishes: () => boolean) {
   let feed: CommandFeed | undefined;
   return {
     dispatcher: claudeCommands({
-      feed: () => feed, interrupting: () => claude.interrupting(agent()), warn,
+      feed: () => feed, interrupting: () => claude.interrupting(agent()), warn, publishes,
       imageDir: env[TURN_IMAGES_ENV] || undefined, onStop: (stop) => agent().once("stopping", stop),
       models: {
         catalog: () => listClaudeModels({ resolvedBinaries: { claude: env[CLAUDE_RESOLVED_BIN_ENV]?.trim() || "claude" } }),

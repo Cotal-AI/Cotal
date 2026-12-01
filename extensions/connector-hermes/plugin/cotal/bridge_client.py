@@ -20,7 +20,8 @@ import time
 import uuid
 from typing import Any, Callable, Optional
 
-from .control_exchange import bridge_token, control_key, socket_dir_problem
+from .control_exchange import ClientExchange, ExchangeRefused, bridge_token, control_key, socket_dir_problem
+from .transport import PipeStream, dial
 
 _BACKOFF_S = 2.0
 
@@ -42,7 +43,7 @@ class BridgeClient:
                 "carries one) — the bridge socket cannot be authenticated"
             )
         self._token = bridge_token(key)
-        self._sock: Optional[socket.socket] = None
+        self._sock: Optional[socket.socket | PipeStream] = None
         self._lock = threading.Lock()
         self._pending: dict[str, tuple[threading.Event, dict]] = {}
         self._on_incoming: Optional[Callable[[dict], None]] = None
@@ -75,7 +76,7 @@ class BridgeClient:
     ) -> None:
         """Begin the reader thread. ``on_incoming`` is called (off-loop) for each mesh message,
         ``on_turn`` for each turn in the user's own words (``{t:"turn", id, text, images?}``),
-        ``on_request`` for each ``interrupt``, ``usage`` or ``commands`` request (answered with
+        ``on_request`` for each ``interrupt``, ``usage``, ``commands`` or ``model`` request (answered with
         ``answer``), ``on_approval`` for each owner's answer to an approval (``approval_answer``),
         ``on_clarify`` for each owner's answer to a clarify question (``clarify_answer``), and
         ``on_refused`` (off-loop, once) if the reader stops because the socket's directory is not
@@ -125,8 +126,11 @@ class BridgeClient:
                     return  # the socket's directory is not private: refusal() has reported it
                 if self._sock is None:
                     continue
-                self._send({"t": "subscribe", "token": self._token})  # (re)subscribe after every (re)connect
+                if os.name != "nt":
+                    self._send({"t": "subscribe", "token": self._token})  # (re)subscribe after every (re)connect
                 self._send({"t": "busy", "count": self._busy})
+                if os.name == "nt":
+                    buf = b""
             # Read through a local handle. Re-reading `self._sock` here would race a concurrent
             # reassignment between the guard above and the recv below.
             sock = self._sock
@@ -151,6 +155,8 @@ class BridgeClient:
                     # delivered 0 of 8 with the live socket erased on every rep.
                     if self._sock is sock:
                         self._sock = None
+                if isinstance(sock, PipeStream):
+                    sock.close()
                 continue
             buf += data
             while b"\n" in buf:
@@ -185,8 +191,7 @@ class BridgeClient:
                 time.sleep(_BACKOFF_S)  # the directory is not there yet: the sidecar is not up
                 continue
             try:
-                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.connect(self._path)
+                s = self._dial()
                 with self._lock:
                     if gen is not None and gen != self._gen:
                         # Retired between the dial and the assignment. Close rather than install:
@@ -198,8 +203,22 @@ class BridgeClient:
                         return
                     self._sock = s
                 return
-            except OSError:
+            except (OSError, ExchangeRefused):
                 time.sleep(_BACKOFF_S)
+
+    def _dial(self) -> socket.socket | PipeStream:
+        sock = dial(self._path, 1.0 if os.name == "nt" else None)
+        if isinstance(sock, PipeStream):
+            try:
+                exchange = ClientExchange(sock, self._token)
+                exchange.open({"t": "subscribe"})
+                exchange.reply(1.0)
+                exchange.continue_on_pipe()
+                sock.settimeout(None)
+            except (OSError, ExchangeRefused):
+                sock.close()
+                raise
+        return sock
 
     def refusal(self) -> Optional[str]:
         """Why this bridge will not dial, or ``None``. Checks the socket's directory now: a directory
@@ -231,7 +250,7 @@ class BridgeClient:
             cb = self._on_turn
             if cb:
                 cb(frame)
-        elif t in ("interrupt", "usage", "commands"):
+        elif t in ("interrupt", "usage", "commands", "model") or (os.name == "nt" and t == "shutdown"):
             cb = self._on_request
             if cb:
                 cb(frame)
@@ -257,6 +276,8 @@ class BridgeClient:
             try:
                 self._sock.sendall(data)
             except OSError:
+                if isinstance(self._sock, PipeStream):
+                    self._sock.close()
                 self._sock = None
                 return False
         return True
@@ -284,9 +305,13 @@ class BridgeClient:
         self._busy = count
         self._send({"t": "busy", "count": count})
 
-    def answer(self, request_id: str, data: Optional[dict] = None, error: Optional[str] = None) -> None:
-        """Answer the sidecar's request ``request_id`` with its data, or why it failed."""
-        self._send({"t": "answer", "id": request_id, "ok": True, "data": data or {}} if error is None else {"t": "answer", "id": request_id, "ok": False, "error": error})
+    def answer(self, request_id: str, data: Optional[dict] = None, error: Optional[str] = None, code: Optional[str] = None) -> None:
+        """Answer the sidecar's request ``request_id`` with its data, or why it failed. ``code`` names a
+        refusal that changed nothing (``not-found`` or ``failed-precondition``)."""
+        if error is None:
+            self._send({"t": "answer", "id": request_id, "ok": True, "data": data or {}})
+        else:
+            self._send({"t": "answer", "id": request_id, "ok": False, "error": error, **({"code": code} if code else {})})
 
     def approval(self, frame: dict) -> bool:
         """Ask the sidecar to put one of Hermes's approvals behind the prompt desk (approvals.py).

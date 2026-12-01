@@ -2,7 +2,7 @@ import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } 
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
-import { loadLaunchPersonaFile, manifestExtensionNames, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
+import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
 import { listDirectory } from "./list-dir.js";
@@ -351,14 +351,25 @@ export class SeatLaunch {
     return this.classSpawnEnabled() ? undefined : ["spawn", "launch"];
   }
 
-  /** Named harness-unavailable refusal. On the class rail a partial inventory must not look
-   *  like the space cannot launch: name `--on` so the caller can pin a sibling. The standing
-   *  serve credential cannot enumerate sibling `svc.*.status` inventories, so the residual
-   *  is the flag, not a list of capable instance ids. Instance-pinned calls keep the local
-   *  reason only. */
-  harnessUnavailableError(reason: string, route: "one" | "all" | "inst"): string {
-    if (route !== "one") return reason;
-    return `${reason}. This manager cannot launch that harness. The space may have other managers; pin one with --on <instance> (the whole id, as ps prints it)`;
+  /** Named harness-unavailable refusal. Wire `spawn`/`launch` refusals name `--on` so a caller on
+   *  the class rail or a pinned instance can act on this host or pin another manager in the space;
+   *  the standing serve credential cannot enumerate sibling `svc.*.status` inventories, so the
+   *  residual is the flag, not a list of capable instance ids. Direct in-process `startAgent` calls
+   *  (`route` undefined) keep the local reason only. */
+  harnessUnavailableError(reason: string, route?: "one" | "all" | "inst"): string {
+    if (route === undefined) return reason;
+    const clean = reason.replace(/\.+$/, "");
+    if (route === "inst") {
+      const pathFailure = this.parts.connectorInventory.applicationPathReadFailure;
+      if (pathFailure && reason.endsWith(`; ${pathFailure}`)) return pathFailure;
+      if (clean.startsWith("Claude wake channel setup failed:"))
+        return `${clean}, or pin another manager in this space with --on <instance> (the whole id, as ps prints it)`;
+      if (clean.includes("(restart this Manager to use it)"))
+        return `${clean}. Restart this Manager to use the copy now on PATH, or pin another manager in this space with --on <instance> (the whole id, as ps prints it)`;
+      if (clean.includes(" - not found"))
+        return `${clean}. Restore the harness on this host, or pin another manager in this space with --on <instance> (the whole id, as ps prints it)`;
+    }
+    return `${clean}. This manager cannot launch that harness. The space may have other managers; pin one with --on <instance> (the whole id, as ps prints it)`;
   }
 
   /** The refusal for a `once` spawn this manager cannot run as one task: every check is made before
@@ -493,9 +504,14 @@ export class SeatLaunch {
     // file is NOT its authority, so its def (and its agent pin) is deliberately not consulted here —
     // the manifest's own `agent:` field drove the launch object already.
     let def: AgentDef | undefined;
-    if (!opts.resolved) {
+    if (opts.resolved) {
+      const refusal = manifestPersonaLaunchOptionsRefusal(opts.resolved.personaPath, opts.resolved.launchOptions);
+      if (refusal) return { error: refusal };
+    } else {
       try {
-        def = loadLaunchPersonaFile(configPath);
+        const checked = loadTrustCheckedPersona(configPath, "launch");
+        if (checked.refusal) return { error: checked.refusal };
+        def = checked.def;
       } catch (e) {
         return { error: personaPermissionProblem(configPath, e) ?? rejectionText(e), ...(e instanceof PersonaSourceError ? { code: "bad-request" as const } : {}) };
       }
@@ -674,7 +690,7 @@ export class SeatLaunch {
   async waitForPresence(name: string, timeoutMs = 30_000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (this.deps.ep().getRoster().some((p) => p.card.name === name)) return true;
+      if (this.deps.ep().getRoster().some((p) => p.card.name === name && p.status !== "asleep")) return true;
       await new Promise((r) => setTimeout(r, 1_000));
     }
     return false;

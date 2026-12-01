@@ -1,17 +1,18 @@
 // The plane-3 delivery region of CotalEndpoint, as an internal component. Moved verbatim from
 // endpoint.ts; the endpoint keeps the public methods and forwards to it. Not re-exported by the index.
+import type { JetStreamManager } from "@nats-io/jetstream";
 import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { CredentialState } from "./endpoint-credential-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
+import type { EndpointParts } from "./endpoint-parts.js";
 import { aclRetired, readAcl } from "./acls.js";
 import { ANYCAST_CANCEL_OP, ANYCAST_STATUS_OP, ANYCAST_TAKES_OP } from "./anycast-requests.js";
 import { ARTIFACT_PART_KIND, isArtifactPart } from "./artifact.js";
 import { DELIVERY_LIMIT_HEADER, HISTORY_NO_COUNT } from "./backup-config.js";
 import { isRestoredConsumer } from "./backup.js";
 import { ackWaitOf, authenticatedChannelMessage, durableDelivery, isRecord } from "./endpoint-inbound.js";
-import type { CotalEndpoint } from "./endpoint.js";
 import { isFromSubjectSender } from "./endpoint-messages.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
 import { deliveryLimitOf, fitHistoryPage, type HistoryPage } from "./endpoint-options.js";
@@ -23,8 +24,7 @@ import { parseSecretStoreIdentity, type SecretStoreIdentity } from "./secret-sto
 import { fanoutDurableConfig, inboxReaderConfig } from "./streams.js";
 import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, FANOUT_DURABLE, INBOX_READER_DURABLE, assertLifecycleToken, assertValidChannel, channelInAllow, chatStream, dlvDurable, dlvStream, dlvSubject, familiesCovering, inboxStream, isChannelFamily, isConcreteChannel, membershipInAllow, parseDinboxPrincipal, parsePrincipalKey, parseSubject } from "./subjects.js";
 import type { ControlReply, ControlRequest, CotalMessage, MessageMeta, Plane3Entry } from "./types.js";
-import { JetStreamApiCodes, type ConsumerConfig, type JetStreamManager, type JetStreamPublishOptions, type JsMsg } from "@nats-io/jetstream";
-import type { KV } from "@nats-io/kv";
+import { JetStreamApiCodes, type ConsumerConfig, type JsMsg } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
 
 const PLANE3_FRAME_HEADER = "Cotal-Delivery-Frame";
@@ -105,29 +105,7 @@ function isMessagePart(value: unknown): boolean {
  *  every method is looked up on the endpoint at call time. */
 export interface EndpointDeliveryPlaneDeps {
   maxPayload: () => number;
-  aclForAlias: CotalEndpoint["aclForAlias"];
-  channelHistory: CotalEndpoint["channelHistory"];
-  deliveryClassFresh: CotalEndpoint["deliveryClassFresh"];
-  durableJoinFor: CotalEndpoint["durableJoinFor"];
-  durableLeaveFor: CotalEndpoint["durableLeaveFor"];
-  ownerMemberships: CotalEndpoint["ownerMemberships"];
-  ownsDeliveryLease: CotalEndpoint["ownsDeliveryLease"];
-  readDeliveryLease: CotalEndpoint["readDeliveryLease"];
-  readDeliveryLeaseEntry: CotalEndpoint["readDeliveryLeaseEntry"];
-  reloadCreds: CotalEndpoint["reloadCreds"];
-  serveControl: CotalEndpoint["serveControl"];
-  aclRegistry: () => Promise<KV>;
-  membersRegistry: () => Promise<KV>;
-  armAnycastRequests: () => Promise<void>;
-  deliveryAnycast: (op: string, caller: string, args: Record<string, unknown>) => Promise<ControlReply>;
-  dropAnycastRequests: () => void;
-  manager: () => Promise<JetStreamManager>;
   notLiveMsg: () => string;
-  plane3MsgId: (entry: Plane3Entry, keySuffix: string) => Partial<JetStreamPublishOptions>;
-  publishDinbox: (principal: string, lifecycleUid: string, entry: Plane3Entry) => Promise<void>;
-  resolveOwnerByName: (name: string) => string | undefined;
-  scheduleResidentSwap: () => void;
-  sendMentionNotice: (msg: CotalMessage, channel: string, seq: number, names: readonly string[]) => Promise<void>;
   emit: (event: string, ...args: unknown[]) => boolean;
 }
 
@@ -190,58 +168,22 @@ export class EndpointDeliveryPlane {
      *  schedules a resident reconnect underneath start-up awaits that are still pending on this
      *  connection. Absent means the composition has no such phase. */
     startupComplete?: () => boolean;
+    /** Composition-root hook: the daemon-served endpoints' bind (A1). `adopt` binds a candidate
+     *  serve credential for one endpoint and answers what bound; the daemon's own JetStream manager is
+     *  passed for the bind's leader reads. `state` answers `serveState`. Absent means the daemon serves
+     *  no endpoint, and both ops refuse loudly. */
+    servedEndpoints?: {
+      adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>;
+      state: (endpoint: string) => unknown;
+    };
   };
   private deliveryLimitRead?: { at: number; stamp: string };
 
-  private readonly aclForAlias: EndpointDeliveryPlaneDeps["aclForAlias"];
-  private readonly channelHistory: EndpointDeliveryPlaneDeps["channelHistory"];
-  private readonly deliveryClassFresh: EndpointDeliveryPlaneDeps["deliveryClassFresh"];
-  private readonly durableJoinFor: EndpointDeliveryPlaneDeps["durableJoinFor"];
-  private readonly durableLeaveFor: EndpointDeliveryPlaneDeps["durableLeaveFor"];
-  private readonly ownerMemberships: EndpointDeliveryPlaneDeps["ownerMemberships"];
-  private readonly ownsDeliveryLease: EndpointDeliveryPlaneDeps["ownsDeliveryLease"];
-  private readonly readDeliveryLease: EndpointDeliveryPlaneDeps["readDeliveryLease"];
-  private readonly readDeliveryLeaseEntry: EndpointDeliveryPlaneDeps["readDeliveryLeaseEntry"];
-  private readonly reloadCreds: EndpointDeliveryPlaneDeps["reloadCreds"];
-  private readonly serveControl: EndpointDeliveryPlaneDeps["serveControl"];
-  private readonly aclRegistry: EndpointDeliveryPlaneDeps["aclRegistry"];
-  private readonly membersRegistry: EndpointDeliveryPlaneDeps["membersRegistry"];
-  private readonly armAnycastRequests: EndpointDeliveryPlaneDeps["armAnycastRequests"];
-  private readonly deliveryAnycast: EndpointDeliveryPlaneDeps["deliveryAnycast"];
-  private readonly dropAnycastRequests: EndpointDeliveryPlaneDeps["dropAnycastRequests"];
-  private readonly manager: EndpointDeliveryPlaneDeps["manager"];
   private readonly notLiveMsg: EndpointDeliveryPlaneDeps["notLiveMsg"];
-  private readonly plane3MsgId: EndpointDeliveryPlaneDeps["plane3MsgId"];
-  private readonly publishDinbox: EndpointDeliveryPlaneDeps["publishDinbox"];
-  private readonly resolveOwnerByName: EndpointDeliveryPlaneDeps["resolveOwnerByName"];
-  private readonly scheduleResidentSwap: EndpointDeliveryPlaneDeps["scheduleResidentSwap"];
-  private readonly sendMentionNotice: EndpointDeliveryPlaneDeps["sendMentionNotice"];
   private readonly emit: EndpointDeliveryPlaneDeps["emit"];
 
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: Readonly<CredentialState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointDeliveryPlaneDeps) {
-    this.aclForAlias = deps.aclForAlias;
-    this.channelHistory = deps.channelHistory;
-    this.deliveryClassFresh = deps.deliveryClassFresh;
-    this.durableJoinFor = deps.durableJoinFor;
-    this.durableLeaveFor = deps.durableLeaveFor;
-    this.ownerMemberships = deps.ownerMemberships;
-    this.ownsDeliveryLease = deps.ownsDeliveryLease;
-    this.readDeliveryLease = deps.readDeliveryLease;
-    this.readDeliveryLeaseEntry = deps.readDeliveryLeaseEntry;
-    this.reloadCreds = deps.reloadCreds;
-    this.serveControl = deps.serveControl;
-    this.aclRegistry = deps.aclRegistry;
-    this.membersRegistry = deps.membersRegistry;
-    this.armAnycastRequests = deps.armAnycastRequests;
-    this.deliveryAnycast = deps.deliveryAnycast;
-    this.dropAnycastRequests = deps.dropAnycastRequests;
-    this.manager = deps.manager;
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: Readonly<CredentialState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointDeliveryPlaneDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "consumers" | "controlPlane" | "credentials" | "deliveryLease" | "durableBackstop" | "history">) {
     this.notLiveMsg = deps.notLiveMsg;
-    this.plane3MsgId = deps.plane3MsgId;
-    this.publishDinbox = deps.publishDinbox;
-    this.resolveOwnerByName = deps.resolveOwnerByName;
-    this.scheduleResidentSwap = deps.scheduleResidentSwap;
-    this.sendMentionNotice = deps.sendMentionNotice;
     this.emit = deps.emit;
   }
 
@@ -256,10 +198,10 @@ export class EndpointDeliveryPlane {
    *  is required, not optional (the responder would otherwise be lost on a broker blip). */
   async startPlane3(
     aclFor: (owner: string, lifecycleUid: string) => MaybePromise<string[] | undefined>,
-    opts: { reloadMembershipCreds?: (expected?: string) => Promise<unknown>; evictPrincipal?: (principal: string, connections?: KickTarget[]) => Promise<unknown>; evictPrincipals?: (principals: string[]) => Promise<unknown>; planeConnLiveness?: (query: unknown) => Promise<unknown>; principalLiveness?: (principal: string) => Promise<unknown>; reloadStoreIdentity?: () => SecretStoreIdentity; onDeliveryCredsAdopted?: () => void; startupComplete?: () => boolean } = {},
+    opts: { reloadMembershipCreds?: (expected?: string) => Promise<unknown>; evictPrincipal?: (principal: string, connections?: KickTarget[]) => Promise<unknown>; evictPrincipals?: (principals: string[]) => Promise<unknown>; planeConnLiveness?: (query: unknown) => Promise<unknown>; principalLiveness?: (principal: string) => Promise<unknown>; reloadStoreIdentity?: () => SecretStoreIdentity; onDeliveryCredsAdopted?: () => void; startupComplete?: () => boolean; servedEndpoints?: { adopt: (endpoint: string, adoptionOpId: string, jsm: JetStreamManager) => Promise<unknown>; state: (endpoint: string) => unknown } } = {},
   ): Promise<void> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
-    this.plane3 = { aclFor, reloadMembershipCreds: opts.reloadMembershipCreds, evictPrincipal: opts.evictPrincipal, evictPrincipals: opts.evictPrincipals, planeConnLiveness: opts.planeConnLiveness, principalLiveness: opts.principalLiveness, reloadStoreIdentity: opts.reloadStoreIdentity, onDeliveryCredsAdopted: opts.onDeliveryCredsAdopted, startupComplete: opts.startupComplete };
+    this.plane3 = { aclFor, reloadMembershipCreds: opts.reloadMembershipCreds, evictPrincipal: opts.evictPrincipal, evictPrincipals: opts.evictPrincipals, planeConnLiveness: opts.planeConnLiveness, principalLiveness: opts.principalLiveness, reloadStoreIdentity: opts.reloadStoreIdentity, onDeliveryCredsAdopted: opts.onDeliveryCredsAdopted, startupComplete: opts.startupComplete, servedEndpoints: opts.servedEndpoints };
     await this.armPlane3();
   }
 
@@ -296,7 +238,7 @@ export class EndpointDeliveryPlane {
     if (req.op === "readHistory") return this.deliveryReadHistory(caller, args);
     if (req.op === ANYCAST_TAKES_OP)
       return this.delivery.anycastUnavailable ? { ok: false, error: `delivery: ${this.delivery.anycastUnavailable}` } : { ok: true, data: { takes: true } };
-    if (req.op === ANYCAST_STATUS_OP || req.op === ANYCAST_CANCEL_OP) return this.deliveryAnycast(req.op, caller, args);
+    if (req.op === ANYCAST_STATUS_OP || req.op === ANYCAST_CANCEL_OP) return this.parts.anycastRail.deliveryAnycast(req.op, caller, args);
     if (req.op === "listMemberships") {
       if (typeof args.lifecycleUid !== "string")
         return { ok: false, error: "listMemberships: the caller's lifecycleUid is required (membership rows are lifecycle-keyed, SPEC 13.1)" };
@@ -307,11 +249,11 @@ export class EndpointDeliveryPlane {
       if (args.channel !== undefined) {
         const channel = this.checkDurableChannelArg(args, "listMemberships", { family: true });
         if (typeof channel !== "string") return channel;
-        memberships = (await listMembers(await this.membersRegistry(), { owner: caller }))
+        memberships = (await listMembers(await this.parts.durableBackstop.membersRegistry(), { owner: caller }))
           .filter((r) => r.channel === channel && r.leaveCursor === undefined)
           .map((r) => ({ channel: r.channel, generation: r.generation, activated: r.activated === true, lifecycleUid: r.lifecycleUid }));
       } else {
-        memberships = await this.ownerMemberships(caller, uid);
+        memberships = await this.parts.durableBackstop.ownerMemberships(caller, uid);
       }
       // FENCE AFTER THE AWAIT, which is the one that matters. The entry check above cannot catch the
       // case this exists for: a request admitted WHILE SERVING, then descheduled inside its broker
@@ -352,7 +294,7 @@ export class EndpointDeliveryPlane {
     // assertion, decides which lifecycle joins. Two live rows (a reservation breach / unfinished
     // teardown) refuse loudly rather than binding a membership to a guessed lifecycle.
     let acl: { allowSubscribe: string[]; lifecycleUid: string } | undefined;
-    try { acl = await this.aclForAlias(caller); }
+    try { acl = await this.parts.durableBackstop.aclForAlias(caller); }
     catch (e) { return { ok: false, error: (e as Error).message }; }
     if (acl === undefined)
       return { ok: false, error: `durableJoin: no read ACL on record for ${caller} (not provisioned for durable delivery)` };
@@ -361,7 +303,7 @@ export class EndpointDeliveryPlane {
     const uid = acl.lifecycleUid;
     // The lookup above may be stale by the time the row is written (a retirement can fence and purge
     // this lifecycle meanwhile), so the write re-checks the exact ACL row itself (`aclFence`).
-    try { return { ok: true, data: await this.membershipWrite(caller, uid, () => this.durableJoinFor(caller, channel, uid, { aclFence: true })) }; }
+    try { return { ok: true, data: await this.membershipWrite(caller, uid, () => this.parts.durableBackstop.durableJoinFor(caller, channel, uid, { aclFence: true })) }; }
     catch (e) { return { ok: false, error: (e as Error).message }; }
   }
 
@@ -370,7 +312,7 @@ export class EndpointDeliveryPlane {
    *  that fails answers true: the caller keeps its in-memory mark, which only ever refuses. */
   private async lifecycleAclUnfenced(principal: string, lifecycleUid: string): Promise<boolean> {
     try {
-      const row = await readAcl(await this.aclRegistry(), principal, lifecycleUid);
+      const row = await readAcl(await this.parts.durableBackstop.aclRegistry(), principal, lifecycleUid);
       return row !== undefined && row.record.allowSubscribe.length > 0;
     } catch {
       return true;
@@ -419,10 +361,10 @@ export class EndpointDeliveryPlane {
     let uid: string;
     try { uid = assertLifecycleToken(args.lifecycleUid); }
     catch (e) { return { ok: false, error: (e as Error).message }; }
-    const existing = await readMember(await this.membersRegistry(), channel, caller, uid);
+    const existing = await readMember(await this.parts.durableBackstop.membersRegistry(), channel, caller, uid);
     if (!existing) return { ok: true, data: { channel, alreadyLeft: true } }; // nothing to tombstone — idempotent
     const generation = args.generation;
-    try { await this.membershipWrite(caller, uid, () => this.durableLeaveFor(caller, channel, uid, generation)); }
+    try { await this.membershipWrite(caller, uid, () => this.parts.durableBackstop.durableLeaveFor(caller, channel, uid, generation)); }
     catch (e) { return { ok: false, error: (e as Error).message }; }
     return { ok: true, data: { channel } };
   }
@@ -470,7 +412,7 @@ export class EndpointDeliveryPlane {
     // Revocation still works: narrowing allowSubscribe stops the next read. Raising the ceiling
     // requires reissueAcl (provision/remint), which is the same act that bakes the list into the JWT.
     let acl: { allowSubscribe: string[]; issuedAllowSubscribe: string[]; lifecycleUid: string } | undefined;
-    try { acl = await this.aclForAlias(caller); }
+    try { acl = await this.parts.durableBackstop.aclForAlias(caller); }
     catch (e) { return { ok: false, error: (e as Error).message }; }
     if (acl === undefined)
       return { ok: false, error: `readHistory: no read ACL on record for ${caller} - not permitted` };
@@ -490,7 +432,7 @@ export class EndpointDeliveryPlane {
     // something older exists behind the page and `complete` is false. Cheaper and more honest than a
     // separate count, which could race the page it describes.
     let page: CotalMessage[];
-    try { page = await this.channelHistory(channel, { limit: limit + 1 }); }
+    try { page = await this.parts.history.channelHistory(channel, { limit: limit + 1 }); }
     catch (e) {
       // Surface the read failure. `streamHistory` deliberately raises rather than returning empty on a
       // denial or a cut-short window, and that distinction must survive the rail: an error here would
@@ -547,7 +489,7 @@ export class EndpointDeliveryPlane {
       try { this.deliveryAdminServeSub.unsubscribe(); } catch { /* already dead */ }
       this.deliveryAdminServeSub = undefined;
     }
-    this.dropAnycastRequests();
+    this.parts.anycastRail.dropAnycastRequests();
     // Stopping the consumers ends the `for await` loops that drive fan-out and the reader. In-flight
     // messages are NOT acked by a stopped consumer, so they redeliver to whoever holds the shard
     // next: quiescing loses no message, it only stops this process from claiming them.
@@ -601,9 +543,9 @@ export class EndpointDeliveryPlane {
     // and silently resuming there would restore exactly the double-serving this guards against
     // while the ownership question is still open.
     if (this.plane3Quiesced) return;
-    await this.manager(); // the manager runs consume:false, so this.conn.jsm is lazy — ensure it
+    await this.parts.consumers.manager(); // the manager runs consume:false, so this.conn.jsm is lazy — ensure it
     this.armDeliveryControl();
-    await this.armAnycastRequests();
+    await this.parts.anycastRail.armAnycastRequests();
     await this.runFanout();
     await this.runReader();
   }
@@ -622,7 +564,7 @@ export class EndpointDeliveryPlane {
     }
     // A request's status and cancel touch only the TASK queue and the anycast records, so they do
     // not wait behind a channel join on the in-order chain.
-    this.deliveryServeSub = this.serveControl(CONTROL_DELIVERY, (req) => this.handleDeliveryControl(req), {
+    this.deliveryServeSub = this.parts.controlPlane.serveControl(CONTROL_DELIVERY, (req) => this.handleDeliveryControl(req), {
       boundReply: true,
       concurrent: (req) => ANYCAST_CONTROL_OPS.has(req.op),
     });
@@ -632,10 +574,33 @@ export class EndpointDeliveryPlane {
       if (i >= 0) this.delivery.subs.splice(i, 1);
     }
     // Membership inventory and exact session evictions run outside the in-order admin chain.
-    this.deliveryAdminServeSub = this.serveControl(CONTROL_DELIVERY_ADMIN, (req) => this.handleDeliveryAdmin(req), {
+    this.deliveryAdminServeSub = this.parts.controlPlane.serveControl(CONTROL_DELIVERY_ADMIN, (req) => this.handleDeliveryAdmin(req), {
       boundReply: true,
       concurrent: (req) => req.op === "lifecycleMemberships" || req.op === "evictSessionConnections",
     });
+  }
+
+  /** A daemon-served endpoint (A1) on the delivery-admin rail. `adoptEndpointCreds` re-reads that
+   *  endpoint's serve credential and binds it only after the daemon's own checks; `serveState` reports
+   *  what is bound now, with the bound credential's fingerprint and the adoption op id, and is
+   *  read-only. */
+  private async deliveryServedEndpoint(req: ControlRequest): Promise<ControlReply> {
+    if (!this.plane3?.servedEndpoints)
+      return { ok: false, error: `${req.op}: this daemon serves no endpoint (start it with --serve)` };
+    const endpoint = typeof req.args?.endpoint === "string" ? req.args.endpoint : "";
+    if (!endpoint) return { ok: false, error: `${req.op}: endpoint must be a non-blank string` };
+    try {
+      if (req.op === "serveState") return { ok: true, data: this.plane3.servedEndpoints.state(endpoint) };
+      if (this.plane3.startupComplete?.() === false)
+        return { ok: false, error: "adoptEndpointCreds: this daemon has not finished starting; nothing adopted" };
+      const opId = typeof req.args?.adoptionOpId === "string" ? req.args.adoptionOpId : "";
+      if (!opId) return { ok: false, error: "adoptEndpointCreds: adoptionOpId must be a non-blank string" };
+      // The daemon's own connection serves the bind's leader reads (gate and spec), under the delivery
+      // credential's grants; it is handed over per adoption, never held by the served endpoint.
+      return { ok: true, data: await this.plane3.servedEndpoints.adopt(endpoint, opId, await this.parts.consumers.manager()) };
+    } catch (e) {
+      return { ok: false, error: (e as Error).message };
+    }
   }
 
   /** Serve one PRIVILEGED delivery-admin request (the D5 rail-split). The cred layer is the caller
@@ -669,7 +634,7 @@ export class EndpointDeliveryPlane {
       // self-healing, NOT witnessed. Neither claims verified resident reauth (that would need a
       // generation-tied reconnect witness on both connections).
       const [delivery, membership] = await Promise.all([
-        this.reloadCreds(expected.delivery).then(
+        this.parts.credentials.reloadCreds(expected.delivery).then(
           (brokerAccepted) => ({ ok: true as const, brokerAccepted, residentSwap: "scheduled" as const }),
           (e) => ({ ok: false as const, error: (e as Error).message }),
         ),
@@ -689,13 +654,14 @@ export class EndpointDeliveryPlane {
       // this reply. Only when delivery actually adopted a new candidate (currentCreds was updated).
       if (delivery.ok) {
         this.plane3?.onDeliveryCredsAdopted?.();
-        this.scheduleResidentSwap();
+        this.parts.credentials.scheduleResidentSwap();
       }
       return failures.length
         ? { ok: false, error: failures.join("; "), data: { delivery, membership } }
         : { ok: true, data: { delivery, membership } };
     }
     if (req.op === "evictSessionConnections") return this.deliveryEvictSessionConnections(req);
+    if (req.op === "adoptEndpointCreds" || req.op === "serveState") return this.deliveryServedEndpoint(req);
     if (req.op === "evictPrincipal") return this.deliveryEvictPrincipal(req);
     if (req.op === "evictPrincipals") {
       // The same executor over a SET: one shared sweep instead of one request and one scan per
@@ -747,7 +713,7 @@ export class EndpointDeliveryPlane {
       // An earlier lifecycle of this principal whose ACL row is retired can bind no join or leave any
       // more, so its mark goes. A failed read keeps the mark, which only ever refuses.
       for (const earlier of [...marked])
-        if (earlier !== uid && await aclRetired(await this.aclRegistry(), principal, earlier).catch(() => false)) marked.delete(earlier);
+        if (earlier !== uid && await aclRetired(await this.parts.durableBackstop.aclRegistry(), principal, earlier).catch(() => false)) marked.delete(earlier);
       // A mark is kept only for an inventory whose caller did not fence (#4996): a lifecycle whose ACL
       // row is narrowed to no reads, or already retired, needs none, since every join re-reads that
       // row around its write. A read that fails proves nothing, so the mark is kept, which only refuses.
@@ -755,7 +721,7 @@ export class EndpointDeliveryPlane {
       else if (marked.size === 0) this.retiringLifecycles.delete(principal);
       await Promise.allSettled(this.membershipWrites.get(`${principal}/${uid}`) ?? []);
       try {
-        const channels = await listLifecycleMemberChannels(await this.membersRegistry(), principal, uid);
+        const channels = await listLifecycleMemberChannels(await this.parts.durableBackstop.membersRegistry(), principal, uid);
         return { ok: true, data: { complete: true, channels } };
       } catch (e) {
         return { ok: false, error: `lifecycleMemberships: the inventory read did not complete (${(e as Error).message})` };
@@ -799,8 +765,8 @@ export class EndpointDeliveryPlane {
         // caller down the same fail-closed path rather than inventing an authority.
         let holdsDeliveryLease = false;
         try {
-          const own = await this.readDeliveryLeaseEntry(0);
-          holdsDeliveryLease = own !== undefined && this.ownsDeliveryLease(own.info);
+          const own = await this.parts.deliveryLease.readDeliveryLeaseEntry(0);
+          holdsDeliveryLease = own !== undefined && this.parts.deliveryLease.ownsDeliveryLease(own.info);
         } catch {
           holdsDeliveryLease = false;
         }
@@ -914,26 +880,26 @@ export class EndpointDeliveryPlane {
     // them can resume after a successor owns the shard. Re-ask immediately before the first WRITE,
     // and again return without acking so the entry redelivers rather than being consumed here.
     if (!this.plane3MayAct()) return;
-    const durable = (await this.deliveryClassFresh(channel)) === "durable";
+    const durable = (await this.parts.durableBackstop.deliveryClassFresh(channel)) === "durable";
     // Each mention is resolved once. A live channel delivers to the agents among them that may read
     // it, and on either class a mention of an agent that may not read the channel is reported to the
     // sender below, so a post never claims a reader it cannot have.
     const mentioned: Array<{ name: string; owner: string; row: { allowSubscribe: string[]; lifecycleUid: string } }> = [];
     for (const name of msg.mentions ?? []) {
-      const owner = this.resolveOwnerByName(name);
+      const owner = this.parts.durableBackstop.resolveOwnerByName(name);
       if (!owner || owner === msg.from.id) continue;
       // A mention arrives as an ALIAS (the roster names no lifecycle): resolve its single live ACL
       // row for BOTH the read-authorization and the lifecycle to address. Ambiguity (two live rows)
       // refuses THIS copy loudly rather than guessing a lifecycle.
       let row: { allowSubscribe: string[]; lifecycleUid: string } | undefined;
-      try { row = await this.aclForAlias(owner); }
+      try { row = await this.parts.durableBackstop.aclForAlias(owner); }
       catch (e) { this.emit("error", e as Error); continue; }
       if (row) mentioned.push({ name, owner, row });
     }
     if (durable) {
       // The channel's own rows and every family row above it (`review.>`). A lifecycle holding two of
       // them gets two publishes and keeps one copy: the dedupe id is per message and lifecycle (#5404).
-      for (const rec of await membersForFanout(await this.membersRegistry(), channel)) {
+      for (const rec of await membersForFanout(await this.parts.durableBackstop.membersRegistry(), channel)) {
         if (rec.owner === msg.from.id) continue;      // never backstop the sender's own post
         if (!durableEligible(rec, seq)) continue;     // routing fast-filter (reader re-checks)
         // Address the member row's RECORDED lifecycle: a retired row (tombstone pending) routes to the
@@ -945,7 +911,7 @@ export class EndpointDeliveryPlane {
         // stopping late is not - the entry is never acked here, so the successor redelivers it and
         // re-sends the whole set; publishDinbox is idempotent per (owner, lifecycle, msgID).
         if (!this.plane3MayAct()) return;
-        await this.publishDinbox(rec.owner, rec.lifecycleUid, {
+        await this.parts.durableBackstop.publishDinbox(rec.owner, rec.lifecycleUid, {
           msg: normalizedMsg, channel, seq, reason: "durable-channel", generation: rec.generation,
           ...(rec.channel !== channel ? { row: rec.channel } : {}),
         });
@@ -954,13 +920,13 @@ export class EndpointDeliveryPlane {
       for (const { owner, row } of mentioned) {
         if (!channelInAllow(row.allowSubscribe, channel)) continue; // @mention can't bypass the read ACL
         if (!this.plane3MayAct()) return;   // same rule on the live-mention path
-        await this.publishDinbox(owner, row.lifecycleUid, { msg: normalizedMsg, channel, seq, reason: "live-mention", generation: 0 });
+        await this.parts.durableBackstop.publishDinbox(owner, row.lifecycleUid, { msg: normalizedMsg, channel, seq, reason: "live-mention", generation: 0 });
       }
     }
     const unreadable = mentioned.filter(({ row }) => !channelInAllow(row.allowSubscribe, channel)).map(({ name }) => name);
     if (unreadable.length) {
       if (!this.plane3MayAct()) return;
-      await this.sendMentionNotice(msg, channel, seq, unreadable);
+      await this.parts.anycastRail.sendMentionNotice(msg, channel, seq, unreadable);
     }
     // FINAL FENCE, BEFORE THE ACK ITSELF, which is the real commit: acking tells the stream this
     // shard's work is done. A daemon that stopped serving mid-fan-out must not make that claim, or
@@ -999,7 +965,7 @@ export class EndpointDeliveryPlane {
   /** Whether one of the lifecycle's rows covering concrete `channel`, the channel's own or a family
    *  above it, is eligible for the post at `seq`. One exact read per row, the channel's own first. */
   private async lifecycleCoversPost(owner: string, lifecycleUid: string, channel: string, seq: number): Promise<boolean> {
-    const kv = await this.membersRegistry();
+    const kv = await this.parts.durableBackstop.membersRegistry();
     for (const row of [channel, ...familiesCovering(channel).reverse()]) {
       const rec = await readMember(kv, row, owner, lifecycleUid);
       if (rec && durableEligible(rec.record, seq)) return true;
@@ -1012,7 +978,7 @@ export class EndpointDeliveryPlane {
    *  brings the reader back here. */
   private async removeRetiredMemberRow(channel: string, owner: string, lifecycleUid: string): Promise<void> {
     try {
-      const kv = await this.membersRegistry();
+      const kv = await this.parts.durableBackstop.membersRegistry();
       if (await readMember(kv, channel, owner, lifecycleUid) === undefined) return;
       await deleteMember(kv, channel, owner, lifecycleUid);
     } catch (e) {
@@ -1043,7 +1009,7 @@ export class EndpointDeliveryPlane {
       // deliver this entry. Drop it AND remove it from the store. Deferring it to the ceiling and
       // keeping it would make every reader that starts from a fresh cursor pay the same sweep again.
       // An ACL row that is merely absent proves nothing and still defers below.
-      if (await aclRetired(await this.aclRegistry(), owner, pr.lifecycleUid)) {
+      if (await aclRetired(await this.parts.durableBackstop.aclRegistry(), owner, pr.lifecycleUid)) {
         if (!this.plane3MayAct()) return;
         // Remove BEFORE the ack. The ack ends the reader's work on this entry, so acking first and
         // then failing the delete would keep the entry with nothing left to remove it. A failed delete
@@ -1118,7 +1084,7 @@ export class EndpointDeliveryPlane {
       // subject (streams.ts filter_subject), and a predecessor's transferred copy must never suppress
       // a successor's under the same alias (disjoint lifecycles, stream-wide dedupe).
       await this.conn.js!.publish(dlvSubject(this.identity.space, pr.owner, pr.actor, pr.lifecycleUid), JSON.stringify(frame), {
-        ...this.plane3MsgId(entry, `${owner}:${pr.lifecycleUid}`),
+        ...this.parts.durableBackstop.plane3MsgId(entry, `${owner}:${pr.lifecycleUid}`),
         headers: frameHeaders,
       });
     } catch {
@@ -1174,7 +1140,7 @@ export class EndpointDeliveryPlane {
       }
       throw e; // a denied bind is not evidence that the read ACL is empty or the durable is absent
     }
-    const lease = await this.readDeliveryLease(0);
+    const lease = await this.parts.deliveryLease.readDeliveryLease(0);
     const liveDeliveryPlane = lease?.ready === true;
     if (!liveDeliveryPlane) this.emit("warning", new Error(
       `delivery durable "${durable}" for space "${this.identity.space}" bound while the plane this connection reaches has no ready delivery lease, so the durable delivers nothing until a delivery daemon serves this plane. If a daemon serves this space on another plane, reconnect against it, which re-binds the durable there.`,

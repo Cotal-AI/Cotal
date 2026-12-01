@@ -23,9 +23,51 @@ The config file has two layers. The space-local file takes precedence over the o
 | Base | `$XDG_CONFIG_HOME/cotal/config.json` (else `~/.config/cotal/config.json`; `%APPDATA%\Cotal\config.json` on Windows) | Operator-level, every space |
 | Override | `<project-root>/.cotal/config.json` | Space-local |
 
+If a file blocks the operator config directory, move that file to an unused name and repeat the command. Keep any earlier saved copy. Cotal creates the directory when it next saves there.
+
 The files merge per connector and server name. A space-local server replaces the whole operator-level
 entry with the same name. Connectors and servers present in only one file remain. A missing file
 means no settings. Invalid JSON, a non-object top level, or an invalid shared server causes an error.
+
+### Trusted project folders [#trusted-project-folders]
+
+A project folder's own `.cotal` may declare these only when the folder is trusted:
+
+- `connectors.<name>.mcpServers` entries and `spawn.env` names in `.cotal/config.json`;
+- `launchOptions` in a persona file under `.cotal/agents/`, or a folder below it, since the
+  connector renders each key into the application's own flags or config. This includes a persona
+  file a manifest names for `cotal up -f` or `cotal team deploy`. Cotal resolves a persona path one
+  symbolic link at a time, refuses its launch options when the path you give, any link or folder on
+  the way, or the file reached lies under the `.cotal/agents` of a folder that is not trusted, and
+  reads the persona from the file it checked.
+
+A spawn that reads either from a folder that is not trusted refuses. The refusal names the file,
+the entries, the folder and the command that trusts it. Nothing launches. For a managed launch,
+run the printed command on the manager's host as the account that runs it. The config file's other
+fields, such as `modelPolicy`, apply whether or not the folder is trusted. A persona file outside
+any project folder, `--opt` given on the command line, and a manifest's own `launchOptions` on an
+agent are not affected.
+
+`cotal trust <path>` trusts one folder. It records the folder's canonical path in
+`trusted-projects.json` in the operator config folder. A trusted folder does not trust the folders
+inside it. Trust follows the path, not the contents: what the folder's files declare later is
+trusted, and so is a folder deleted and made again at the same path. A trusted path later replaced
+by a link does not pass its trust to the link's target.
+
+`cotal setup`, `cotal space create` and `cotal up` trust a folder only when they made its `.cotal`
+in that run. A folder that already had a `.cotal`, such as a cloned repository, is trusted only by
+`cotal trust`. Run it after you read the folder's `.cotal/config.json` and personas.
+
+The upgrade migrates trust for existing registrations and prepared spaces once per Cotal home.
+`trusted-projects-seed.json` records the roots before a new registration can enter the registry.
+An empty migration creates no trusted projects file. Removing `trusted-projects.json` does not
+run a completed migration again: no folder is trusted until `cotal trust` records it. Removing
+`trusted-projects-seed.json` lets the next migration consider the registrations and prepared spaces
+that already exist when it runs.
+
+A space-local file is refused whole when it, or the `.cotal` folder that holds it, belongs to
+another account. `cotal trust` refuses such a folder too. A trusted projects file that another
+account owns or may write trusts nothing.
 
 | Field | Meaning | Merge rule |
 |---|---|---|
@@ -209,7 +251,7 @@ A changed mode produces `PREFERENCES_MODE_CHANGED`; a read-only file does not pr
 
 Invalid JSON, an unsupported schema version, an unknown key, or an invalid value stops commands that use defaults.
 Help, completion, `version`, `docs`, and `daemon` remain available. Machine-daemon operations do not use preference defaults. `status` reports the unreadable part and exits 4.
-The error names the file and fix. Cotal never resets it automatically.
+The error names the file and fix. Cotal never resets it automatically. If this account lacks read access to the file, commands that need it refuse with `PERMISSION_DENIED`. Restore read access and retry. The saved values do not need to change.
 With `--json`, `watch`, `history --follow` and `channel members --follow` write an `error` record
 with the fix and an `end` record with reason `setup-failed`, without a snapshot.
 An initial UTF-8 byte order mark is accepted and omitted on the next write. UTF-16 is refused with the instruction to save as UTF-8.
@@ -217,7 +259,10 @@ Symlinks, FIFOs, devices, and folders at `preferences.json` are refused with `PE
 
 The preferences folder and each ancestor must be writable only by you or root.
 Group write is accepted only for your private group without an extended ACL; world write is refused.
-An unsafe folder permits reads with `PREFERENCES_FOLDER_UNPROTECTED`, naming the path and corrective `chmod`.
+An absolute path can pass through symbolic links when you or root own each link and the physical folders are protected against other local writers.
+A relative `XDG_CONFIG_HOME` cannot pass through symbolic links.
+The preferences folder itself must still be a real folder.
+An unsafe folder permits reads with `PREFERENCES_FOLDER_UNPROTECTED`, naming the path and how to protect it.
 Writes, including setup and `space forget`, refuse `PERMISSION_DENIED` before any change.
 When the folder does not exist, Cotal checks its nearest existing ancestor.
 
@@ -470,6 +515,9 @@ It is gitignored because it holds secrets and local process state.
 | `config.json` | Space-local connector config |
 | `nats.pid` · `nats.log` | Background nats-server PID and log |
 | `manager.<key>.pid` · `manager.<key>.log` | Per-space supervisor PID and log. Console entries begin with their UTC write time in ISO 8601. A multiline entry stamps its first line |
+| `space.<key>/interrupted-run-recovery.json` | Released runs this manager is still retrying. The next boot continues them |
+| `space.<key>/interrupted-run-recovery.lock` | Held while that note is rewritten, so two processes cannot drop each other's rows |
+| `space.<key>/interrupted-run-recovery.json.<pid>.<ms>.tmp` | The private temporary file the note is rewritten through. It is removed when the rewrite finishes |
 | `delivery.<key>.pid` · `delivery.<key>.log` · `space.<key>/delivery.creds` | Per-space delivery daemon PID, log, and scoped credential in auth mode |
 | `web.pid` · `web.log` | Web dashboard PID and log |
 | `space.<key>/membership.json` · `space.<key>/membership-*.creds` | Per-space membership feed state and scoped credentials |
@@ -595,6 +643,7 @@ Move the file aside so Cotal can create the folder when it next saves configurat
 |---|---|
 | `config.json` | Operator-level connector config (the base layer above) |
 | `preferences.json` | Your [preferences](#preferences), private to you (`0600`), written by `cotal config` |
+| `trusted-projects.json` | The [trusted project folders](#trusted-project-folders), private to you (`0600`), written by `cotal trust` |
 | `installs/<sha256>/sets/<version>/cotal/extensions/` | Installed POSIX CLI's `cotal ext` prefix: its own npm root (`node_modules`) plus an `extensions.json` provider/command-display cache. Built-in connectors install here too, seeded on first run |
 | `installs/<sha256>/sets/<version>/cotal/seed/` | Installed POSIX CLI's built-in-connector seeding state: the `ever-seeded` authority (+ durable backup), the init witness, the version stamp, the crash cursor, and `store/<version>/<name>` (the stable payloads `ext add --install-links` reifies each seeded connector from) |
 
