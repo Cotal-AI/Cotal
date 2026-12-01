@@ -95,6 +95,7 @@ import {
   writeUpdateRecovery,
 } from "@cotal-ai/workspace";
 import { createSuite, killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { restampRetainedWorkerVersion } from "./fixtures/retained-worker-version.mjs";
 import { queryDaemon } from "../daemon/client.js";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
 import { preflightInstalledDaemon, renderDaemonUnit, type NativeResult, type NativeRun } from "../daemon/install.js";
@@ -1961,10 +1962,10 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
           const driver = join(dir, "run-app-refresh.mjs");
           writeFileSync(
             driver,
-            `process.argv[1] = ${JSON.stringify(cli)};
-process.execArgv = [];
-const { refreshServiceForApplication } = await import(${JSON.stringify(setupDistHref)});
+            `const { refreshServiceForApplication } = await import(${JSON.stringify(setupDistHref)});
 const { serviceApplicationPath } = await import(${JSON.stringify(desktopPathHref)});
+process.argv[1] = ${JSON.stringify(cli)};
+process.execArgv = [];
 const lines = [];
 const result = await refreshServiceForApplication(
   {
@@ -2137,6 +2138,7 @@ console.log(JSON.stringify({ result, lines }));
               }
             }
             writeFileSync(mf, `${JSON.stringify(m, null, 2)}\n`);
+            if (m.name === "@cotal-ai/lang") restampRetainedWorkerVersion(pkgRoot, ver);
           }
           if (existsSync(join(pkgRoot, "node_modules"))) walkFirstParty(join(pkgRoot, "node_modules"));
         }
