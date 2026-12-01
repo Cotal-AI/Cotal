@@ -43,6 +43,7 @@ const privateHome = track(mkdtempSync(join(tmpdir(), "seed-home-")));
 const HOST_ENV: Record<string, string | undefined> = Object.fromEntries(
   Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_")),
 );
+HOST_ENV.DO_NOT_TRACK = "1";
 for (const [key, name] of Object.entries({
   HOME: "home", COTAL_HOME: "cotal", XDG_CONFIG_HOME: "config", XDG_DATA_HOME: "data",
   XDG_STATE_HOME: "state", XDG_CACHE_HOME: "cache", XDG_RUNTIME_DIR: "run", TMPDIR: "tmp",

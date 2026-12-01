@@ -49,6 +49,11 @@ export class SentList {
     if (cursor && this.list && this.list.runtime.id !== cursor.runtime) this.reset();
   }
 
+  /** Whether a reply from `runtime` speaks for the list on hand: presence shows that runtime now. */
+  holds(runtime: string): boolean {
+    return this.shown?.runtime === runtime && (this.list === undefined || this.list.runtime.id === runtime);
+  }
+
   /** The list must be read again. */
   get dirty(): boolean {
     return this.shown !== undefined && (this.read?.runtime !== this.shown.runtime || this.read.seq !== this.shown.seq);

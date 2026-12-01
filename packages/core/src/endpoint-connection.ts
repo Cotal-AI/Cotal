@@ -16,7 +16,7 @@ import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
 import { watchCleanupScope } from "./endpoint-reply-waits.js";
-import { bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, kvWatchConsumer } from "./endpoint-dial.js";
+import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, kvWatchConsumer } from "./endpoint-dial.js";
 import type { TransportState } from "./endpoint-options.js";
 import { credsRenewalDelayMs, credsClaims } from "./identity.js";
 import { type IssuedSubjectPermission, importNativeSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
@@ -498,13 +498,14 @@ export class EndpointConnection {
     void nc.closed().then((err) => {
       if (this.lifecycle.stopped) return;
       if (this.conn.nc !== nc) return; // epoch-stale — a rebuild already swapped this connection
+      const refusal = this.cred.currentBearer && this.cred.bearerRenewalRefusal && bearerExpiryMs(this.cred.currentBearer) <= Date.now() ? this.cred.bearerRenewalRefusal : undefined;
       // ORDER IS PART OF THE DIAGNOSTIC CONTRACT. MeshAgent retains endpoint errors only while it is
       // not bound, so readiness must turn false before the matching terminal-close error is emitted.
       // Reversing these two lines silently loses the only post-drop reason an agent can report.
       this.emit("connection", { connected: false });
       this.emit(
         expiryAwareErrorEvent(err, this.deps.listenerCount("error") > 0),
-        new Error(`mesh connection closed${err ? `: ${err.message || err.name}` : ""} - re-establishing`),
+        new Error(refusal ?? `mesh connection closed${err ? `: ${err.message || err.name}` : ""} - re-establishing`),
       );
       void this.reestablishLoop();
     });

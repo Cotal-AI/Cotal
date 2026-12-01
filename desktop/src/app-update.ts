@@ -1,5 +1,5 @@
 import { agentInventory } from "./agents";
-import { launchReady } from "./model";
+import { launchReady, TEMPORARY_COPY } from "./model";
 
 export type AppUpdatePhase = "unconfigured" | "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "preparing" | "failed" | "installing";
 export interface AppUpdate {
@@ -48,7 +48,7 @@ export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePre
 }
 function appUpdateResult(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
   if (state.moveRequired && state.phase !== "checking") {
-    const message = "This copy cannot update itself from a disk image or another temporary location. Move Cotal to Applications to update it.";
+    const message = `${TEMPORARY_COPY} Move it to Applications to update it.`;
     return state.version && ["available", "ready"].includes(state.phase)
       ? `Version ${state.version} is available. ${message}`
       : `${updatePhaseSummary(state, automatic)} ${message}`;

@@ -150,6 +150,7 @@ header. A populated single-manager report suggests `cotal attach <name>` and `co
 for the mesh just listed. The hints keep explicit broker addresses that are safe to print and
 include the manager instance when the read was pinned to it. With no agents, `ps` suggests
 `cotal spawn` for the mesh just listed, keeping any explicit broker address it can safely print.
+Roster and component status retries use `--space=-old` for a legacy space named `-old`.
 If `status` reports that no agent application is set up here, it suggests `cotal setup` instead.
 
 When `ps` asks every manager, it then asks each manager that answered for the host name in its own
@@ -598,10 +599,10 @@ the seat before you send it again.
 If `--space` names an unregistered space, `input --json` writes a `refused` envelope with
 `TARGET_NOT_FOUND` to stdout and exits 2. It sends no input.
 
-With no manager running, as after `cotal service stop stack-manager`, `input` refuses
-`TARGET_UNAVAILABLE` (exit 2) before it sends anything. `stop` and `attach` find their seat the
-same way and refuse the same. Like `ps`, they name the local project where `cotal up` starts the
-manager. For a space that runs elsewhere, they tell you to start the manager where its stack runs.
+When the registry has no live manager, `input` refuses `TARGET_UNAVAILABLE` (exit 2) without
+sending an agent request. `stop` and `attach` use the same seat lookup. A manager may still be
+starting or unable to register. If the local stack's manager is stopped, run `cotal up` from its
+project folder. For a space that runs elsewhere, start its manager where the stack runs.
 A manager that stays
 registered but does not answer, such as one that crashed, leaves `input` and `stop` waiting out its
 answer deadline. They then refuse `TARGET_UNAVAILABLE` too, since nothing was sent, with

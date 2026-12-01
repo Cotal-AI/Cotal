@@ -1105,6 +1105,22 @@ the seed keeps stdout to itself:
 | `--reset` | Discard the record and re-seed all seven built-ins (the six connectors plus the web dashboard). **Resurrects any you removed.** Rebuilds cleanly over corrupt seed state. |
 | `--force` | Re-seed the built-ins even when the version stamp is current. Refuses to downgrade a newer shared store. |
 
+After a successful seed, Cotal can remove older connector sets from this installation when it
+can verify that nothing running or recovering needs them. This also applies after an upgrade
+that uses the package manager instead of `cotal update`. A Manager from the same installation
+can hold a set even if it runs from another Cotal home. If its version is unknown, Cotal keeps
+every set it could use. On Linux, Cotal checks local same-account processes' arguments,
+environment, working directories, open files and file mappings. If it cannot finish the check
+or cannot inspect a process that could use the private connector store, it keeps the older sets.
+This includes a Cotal process running under another account. On macOS, Cotal keeps
+older sets because it cannot make those checks. This cleanup does not run on Windows or in the
+desktop app. Cotal does not stop any process or remove sets from separate installations.
+`cotal ext seed` and `cotal status` explain why older sets stay, with the disk size when it can
+be measured within a short scan. When `cotal update` checks for older sets, it reports which
+sets from this installation it keeps. If Linux cannot finish the process check in time, Cotal
+keeps the sets. Run `cotal ext seed` again when the processes using the sets have exited or the
+system is less busy.
+
 Pass at most one maintenance flag. Flags may precede `seed`: `cotal ext --repair seed` is
 equivalent to `cotal ext seed --repair`. When seed records are corrupt, repair keeps built-in
 packages it can verify against the installed CLI's payload. If the extensions manifest is corrupt,
@@ -1344,10 +1360,11 @@ cotal completion script powershell | Out-String | Invoke-Expression
 The stable hidden `__complete` entry reads registered command specifications, the spaces
 registered or prepared on this machine, the extension manifest, the bundled docs index and local
 persona files. It does not contact the mesh or refresh extensions. Every `--space` offers the spaces
-`cotal use` offers, and every `--creds` lets the shell complete a file name. `space show`, `forget`
+`cotal use` offers. When the shell passes `--space=` as one word, the candidates keep that prefix.
+Every `--creds` lets the shell complete a file name. `space show`, `forget`
 and `delete` offer the spaces registered or prepared here. `config` offers its keys, and `config set color` and `config set harness` the
-values a write accepts. `docs` offers its pages, `watch --view` its views and `space add --mode` its
-modes. A channel name for `send -c`, `history` or `channel show`, `members`, `set` and `remove` comes
+values a write accepts. `docs` offers its pages and `space add --mode` its modes. `watch --view`
+offers view names. When the shell passes `--view=` as one word, each name keeps the prefix. A channel name for `send -c`, `history` or `channel show`, `members`, `set` and `remove` comes
 from the channels the target space's personas declare, as `spawn` reads them, so a space prepared
 and not started offers its own. The broker keeps the others, so a persona that declares only `>`
 offers none. A

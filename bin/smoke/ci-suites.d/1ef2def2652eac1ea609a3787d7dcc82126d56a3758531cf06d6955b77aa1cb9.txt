@@ -1,0 +1,5 @@
+# Triaged 2026-12-01, when the UNGATED entry reading "BROKEN: red; cause unconfirmed" hit its recheckBy date.
+# Ran it alone in a private home on current main: BACKUP USER-MODE SMOKE OK (40 passed, 0 failed), 128 s.
+# Gated rather than re-explained, which is the exit the gate asks for and the one that takes the
+# untriaged count down instead of resetting its clock.
+smoke:backup-usermode:live

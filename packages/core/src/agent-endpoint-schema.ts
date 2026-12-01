@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 10 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 11 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -12,10 +12,16 @@
 import { DIGEST_PREFIX, canonicalJson } from "./canonical-json.js";
 import { MAX_NAME_LENGTH, assertValidName } from "./resolve.js";
 import type { PrincipalAuthority } from "./endpoint-subjects.js";
+import {
+  AGENT_NATIVE_ACTION_INPUT_SCHEMA, AGENT_NATIVE_ACTION_OUTPUT_SCHEMA, AGENT_NATIVE_ACTION_STATE_INPUT_SCHEMA, AGENT_NATIVE_ACTION_STATE_OUTPUT_SCHEMA,
+  AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA,
+} from "./agent-native-schema.js";
+
+export * from "./agent-native-schema.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 10;
+export const AGENT_CLUSTER_REVISION = 11;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -35,6 +41,9 @@ export const AGENT_CMD_SENT_ITEM = "sent-item";
 export const AGENT_CMD_STEER = "steer";
 export const AGENT_CMD_OPTIONS = "options";
 export const AGENT_CMD_SET_OPTION = "set-option";
+export const AGENT_CMD_NATIVE_CONTROLS = "native-controls";
+export const AGENT_CMD_NATIVE_ACTION = "native-action";
+export const AGENT_CMD_NATIVE_ACTION_STATE = "native-action-state";
 
 /** An `options` reply lists at most this many settings, and a select offers at most this many choices. */
 export const AGENT_OPTIONS_MAX = 16;
@@ -767,12 +776,13 @@ export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq
   runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
 }));
 
-/** The command rows of revision 10. Every command is untargeted. The prompt commands admit both
+/** The command rows of revision 11. Every command is untargeted. The prompt commands admit both
  *  authority words; `commands`, `command`, `command-cancel`, `command-state`, `interrupt`,
- *  `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and
- *  `set-option` admit `owner` only, so only the owner's interactive session runs an agent's commands,
- *  gives it a turn, steers its turn, stops its turn, reads its usage, switches its model, reads or
- *  changes its settings, renames it, labels it or reads back what it sent. */
+ *  `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`,
+ *  `set-option`, `native-controls`, `native-action` and `native-action-state` admit `owner` only, so
+ *  only the owner's interactive session runs an agent's commands, gives it a turn, steers its turn,
+ *  stops its turn, reads its usage, switches its model, reads or changes its settings, reads or acts
+ *  on its harness's native controls, renames it, labels it or reads back what it sent. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
   { name: AGENT_CMD_PROMPT, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPT_INPUT_SCHEMA, output: AGENT_PROMPT_OUTPUT_SCHEMA },
@@ -792,4 +802,7 @@ export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_STEER, capability: "agent.turn.steer", authorities: ["owner"], input: AGENT_STEER_INPUT_SCHEMA, output: AGENT_STEER_OUTPUT_SCHEMA },
   { name: AGENT_CMD_OPTIONS, capability: "agent.options.read", authorities: ["owner"], input: AGENT_OPTIONS_INPUT_SCHEMA, output: AGENT_OPTIONS_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SET_OPTION, capability: "agent.options.write", authorities: ["owner"], input: AGENT_SET_OPTION_INPUT_SCHEMA, output: AGENT_SET_OPTION_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_NATIVE_CONTROLS, capability: "agent.native.read", authorities: ["owner"], input: AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, output: AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_NATIVE_ACTION, capability: "agent.native.write", authorities: ["owner"], input: AGENT_NATIVE_ACTION_INPUT_SCHEMA, output: AGENT_NATIVE_ACTION_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_NATIVE_ACTION_STATE, capability: "agent.native.read", authorities: ["owner"], input: AGENT_NATIVE_ACTION_STATE_INPUT_SCHEMA, output: AGENT_NATIVE_ACTION_STATE_OUTPUT_SCHEMA },
 ].map((row) => ({ ...row, targeted: false, authorities: row.authorities as PrincipalAuthority[] })));

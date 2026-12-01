@@ -380,7 +380,8 @@ as `cotal up` does for its manager. On a user-auth space registered here from an
 need your sign-in. Before anything is saved, stopped or launched, they confirm the sign-in with its
 IdP. Without one, or when the IdP rejects it because it expired or was revoked, they refuse
 `AUTH_REQUIRED` (exit 2). After signing in with `cotal login --idp <base>`, retry the original
-command. The printed retry keeps an explicit space, dry run and output format. If you supplied
+command. If the local sign-in state could not be read, check that the sign-in cache and the space's
+authentication records are readable and valid before retrying. The printed retry keeps an explicit space, dry run and output format. If you supplied
 an instance or launch settings, the advice asks you to repeat your original options. A
 refused `restart` leaves a running manager as it was and says the running manager was left
 running. Any other failure of that check, such as an IdP that does not answer, is left to the start.
