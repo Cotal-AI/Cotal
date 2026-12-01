@@ -200,11 +200,10 @@ function printComponents(components: readonly ComponentHealth[], code: ErrorCode
   for (const component of components) printComponent(component);
   const exit = Math.max(...components.map((component) => COMPONENT_EXIT[component.verdict]));
   if (exit !== 0) {
-    const absent = exit === COMPONENT_EXIT.absent
-      ? components.filter(({ name, verdict }) => name !== "target" && verdict === "absent").map(({ name }) => name)
-      : [];
+    const failed = components.filter(({ name, verdict }) => name !== "target" && COMPONENT_EXIT[verdict] === exit);
+    const first = failed[0];
     recordTelemetryFailure(exit === COMPONENT_EXIT.refused ? "refused" : "failed", code,
-      absent.length ? `component health reported absent: ${absent.join(", ")}` : undefined);
+      first ? `component health reported ${first.verdict}: ${failed.map(({ name }) => name).join(", ")}` : undefined);
   }
   process.exitCode = exit;
 }
