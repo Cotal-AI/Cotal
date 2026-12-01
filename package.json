@@ -800,6 +800,7 @@
     "smoke:agui-kind": "tsx packages/core/smoke/agui-kind.smoke.ts",
     "smoke:agent-contract-browser": "tsx packages/core/smoke/agent-contract-browser.smoke.ts",
     "smoke:owner-session": "pnpm --filter @cotal-ai/owner-session test",
+    "smoke:owner-session-native": "pnpm --filter @cotal-ai/owner-session --filter @cotal-ai/workspace build && tsx packages/workspace/smoke/owner-session-native-live.smoke.ts",
     "smoke:agui-conformance": "tsx extensions/connector-core/smoke/agui-conformance.smoke.ts",
     "smoke:event-channel-classify": "tsx packages/core/smoke/event-channel-classify.smoke.ts",
     "smoke:agui-render": "tsx extensions/connector-core/smoke/agui-render.smoke.ts",
