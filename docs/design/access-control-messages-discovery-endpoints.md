@@ -559,35 +559,36 @@ Seven rules hold for every row:
    one".
 2. **Size.** A change with no compiled effect is never refused for size. The check before commit sizes
    the credential the change would issue, the same one the authority then issues. An issuance brings
-   back what earlier ones left out for size or for the share of rule 7, every such row on that
-   credential as one group, only where all of it fits, both the bound and, for the rows in it that
-   someone else causes, the share of rule 7. So leaving it out is always an answer that fits. A write
-   never makes room for itself by leaving out a row the credential holds for another reason: it is
-   refused instead. Only a loss of access that nobody wrote can leave such a row out, as below. A change
-   that takes a row or a pin away without writing anything new therefore never fails the check, and the
-   room it frees goes to whatever then fits. A change that takes access away by writing it differently,
-   such as a forbid that turns a wildcard into a list, can make the credential larger, and it is refused
-   when the result would not fit. A compiled path keeps the precommit refusal of §15.5, against the
-   bound of 65,024 B that the owner chose ("Decided"), once it is on for the space: when the rows a rule
-   needs would not fit the credential, the write is refused, nothing is stored, and the writer is told
-   why. A compiled set is lowered as the smaller of an allow list and a wildcard with deny rows, which
-   §15.4 permits when every bound is kept. One bound is about later members: a wildcard is kept only
-   where a target that appears later would be allowed by the rules as they stand, which takes a grant as
-   well as the absence of a forbid. A name a rule already covers, such as an absent channel's, is not a
-   later target. It is in the compiled rows now. A loss of access that nobody wrote, such as a
-   retirement or a lapse, has no write to refuse and is never left in force. Where its exact rows would
-   not fit, the authority issues a credential that fits and allows nothing the decision forbids, by
-   leaving out the whole row being narrowed, the same group every time and never a subset chosen by
-   order. That principal then holds less than its rules allow. The reduced credential is issued only
-   once the loss itself is confirmed as §15.5 requires, with the old credential revoked, its connections
-   evicted and its consumers fenced. Until then nothing is issued. After that the principal is recorded
-   as confirmed with reduced access, which is a different state from not confirmed, and what it lost is
-   shown to its owner and the space owner, projected like any other answer, until someone makes room. A
-   hide is the exception: it is lowered by omission wherever the allowed set can be listed, as "Hidden
-   and absent at the broker" says, even when deny rows would be smaller. Instance admission may narrow a
-   broker route the ceiling already holds. It cannot create a missing route or widen the ceiling.
-   Denial, omission of a row and mediation are three different things and the SPEC text keeps them
-   apart. How many rows fit was measured on main for Cotal issue
+   back what earlier ones left out for size or for the share of rule 7 in two groups. The rows that the
+   subject's owner or the space owner supports come back together when all of them fit the bound. The
+   rows someone else causes come back together after that, when all of them also fit the share. So a row
+   someone else causes never holds the owner's own rows back, and leaving a group out is always an
+   answer that fits. A write never makes room for itself by leaving out a row the credential holds for
+   another reason: it is refused instead. Only a loss of access that nobody wrote can leave such a row
+   out, as below. A change that takes a row or a pin away without writing anything new therefore never
+   fails the check, and the room it frees goes to whatever then fits. A change that takes access away by
+   writing it differently, such as a forbid that turns a wildcard into a list, can make the credential
+   larger, and it is refused when the result would not fit. A compiled path keeps the precommit refusal
+   of §15.5, against the bound of 65,024 B that the owner chose ("Decided"), once it is on for the
+   space: when the rows a rule needs would not fit the credential, the write is refused, nothing is
+   stored, and the writer is told why. A compiled set is lowered as the smaller of an allow list and a
+   wildcard with deny rows, which §15.4 permits when every bound is kept. One bound is about later
+   members: a wildcard is kept only where a target that appears later would be allowed by the rules as
+   they stand, which takes a grant as well as the absence of a forbid. A name a rule already covers,
+   such as an absent channel's, is not a later target. It is in the compiled rows now. A loss of access
+   that nobody wrote, such as a retirement or a lapse, has no write to refuse and is never left in
+   force. Where its exact rows would not fit, the authority issues a credential that fits and allows
+   nothing the decision forbids, by leaving out the whole row being narrowed, the same group every time
+   and never a subset chosen by order. That principal then holds less than its rules allow. The reduced
+   credential is issued only once the loss itself is confirmed as §15.5 requires, with the old
+   credential revoked, its connections evicted and its consumers fenced. Until then nothing is issued.
+   After that the principal is recorded as confirmed with reduced access, which is a different state
+   from not confirmed, and what it lost is shown to its owner and the space owner, projected like any
+   other answer, until someone makes room. A hide is the exception: it is lowered by omission wherever
+   the allowed set can be listed, as "Hidden and absent at the broker" says, even when deny rows would
+   be smaller. Instance admission may narrow a broker route the ceiling already holds. It cannot create
+   a missing route or widen the ceiling. Denial, omission of a row and mediation are three different
+   things and the SPEC text keeps them apart. How many rows fit was measured on main for Cotal issue
    11670. A managed agent with no explicit grant already carries a signed credential of 14,781 B. The
    16,384 B of §13.9 is a reference figure that the callout path does not check: a credential of 16,385
    B was issued and its client connected. What refuses today is the sealed callout response at 263,168 B
@@ -1556,21 +1557,24 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       (`packages/workspace/src/owner-session/live-mesh.ts:700-725`), whose merged view and its reason
       for unread payloads are projected apart from its two reads; the web dashboard's aggregate history
       page (`implementations/web/src/web.ts:687-710`), whose final page is projected for the governed
-      person as well as both reads behind it; the `transfer-writer` exchange view and profile, which
-      writes one transcript object; the Manager's transcript staging through the `transfer-reader`
-      profile and `transcript-receive`, a trusted read into that Manager's own staging area that returns
-      a claim and is mapped apart from delivery to a launched seat; the Manager's `slots`,
-      `chat-session-open` and `chat-session-retire`, which main already refuses in user and open mode;
-      the history reader's read of the oldest retained record and a writer's read of the last payload
-      after a lost acknowledgement; and an event writer's own use of the chat stream's state, which a
-      scoped client loses at the switch and measurement 4 must cover with a writer as well as a joiner.
-      The rules above already say what each must do. One more case runs with 3, 4 and 7: a change with
-      compiled and mediated effects that exceeds a credential budget or stops halfway. Pass: either
-      nothing is stored, or it is stored, fenced and reported as not confirmed, with one audit record
-      and a safe recovery (§15.5, §15.6). The size of a credential was measured under Cotal issue 11670
-      for a managed agent. Memory on the broker was measured there for idle clients only. A person's
-      session, which also carries the principal route's `owner` rows, memory under subscriptions and
-      traffic, and the acceptance of a rule write at the bound are not measured yet.
+      person as well as both reads behind it; its per-agent events page (`:784-797`), which reads the
+      chat and payload rails directly and returns a payload status and a grant hint naming the agent's
+      owner; the CLI's merged channel and DM history on an elevated profile
+      (`implementations/cli/src/commands/history.ts:448-484`); the `transfer-writer` exchange view and
+      profile, which writes one transcript object; the Manager's transcript staging through the
+      `transfer-reader` profile and `transcript-receive`, a trusted read into that Manager's own staging
+      area that returns a claim and is mapped apart from delivery to a launched seat; the Manager's
+      `slots`, `chat-session-open` and `chat-session-retire`, which main already refuses in user and
+      open mode; the history reader's read of the oldest retained record and a writer's read of the last
+      payload after a lost acknowledgement; and an event writer's own use of the chat stream's state,
+      which a scoped client loses at the switch and measurement 4 must cover with a writer as well as a
+      joiner. The rules above already say what each must do. One more case runs with 3, 4 and 7: a
+      change with compiled and mediated effects that exceeds a credential budget or stops halfway. Pass:
+      either nothing is stored, or it is stored, fenced and reported as not confirmed, with one audit
+      record and a safe recovery (§15.5, §15.6). The size of a credential was measured under Cotal issue
+      11670 for a managed agent. Memory on the broker was measured there for idle clients only. A
+      person's session, which also carries the principal route's `owner` rows, memory under
+      subscriptions and traffic, and the acceptance of a rule write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry questions
@@ -1578,8 +1582,10 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
    stream and of channel history under a pattern. Main's reader answers at most 200 records with no
    cursor, refuses a caller with no read ACL on record, as a person's session can be, and the history
    readers number eight (`packages/core/src/endpoint-delivery-plane.ts:61`, `:392-420`,
-   `packages/core/src/subjects.ts:1039`). This step gives it paged cursors, person sessions
-   and more than one worker.
+   `packages/core/src/subjects.ts:1039`). This step gives it paged cursors, person sessions and more
+   than one worker, and a tail read across several channels in one call with the filtering done in the
+   reader, as the dashboard's aggregate page reads today
+   (`implementations/web/src/web-read.ts:502-524`).
 5. Client readers: outcomes, release for role holders, scoped discovery by declaration.
 6. Any hosted backend that serves a governed read is upgraded or fenced.
 7. Writers, behind the census, with atomic audit for the baseline and the mode switches, the guard
