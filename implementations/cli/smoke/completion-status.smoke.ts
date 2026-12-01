@@ -25,6 +25,7 @@ if (!existsSync(BIN)) {
 }
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "ZDOTDIR" && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
+HOST_ENV.DO_NOT_TRACK = "1";
 // A fixture that tests a group-writable path sets that mode itself. Everything else is created at
 // 0755, including on a host whose umask would otherwise make a new directory 0775.
 process.umask(0o022);
@@ -201,6 +202,7 @@ if (platform() === "win32") {
   check("--plain writes the report with no ANSI", plain.status === 0 && !/\x1b\[/.test(plain.stdout) && plain.stdout.includes("modified owned integration"), shown(plain));
   const both = s.run(["completion", "--json", "--plain"]);
   check("--json with --plain is a USAGE_INVALID refusal", both.status === 1 && codeOf(both.stdout) === "USAGE_INVALID", shown(both));
+  check("completion reads and refusals do not create a telemetry identity for the fixture", !existsSync(join(s.home, ".cotal", "telemetry.json")));
 }
 
 // ── A machine with no completion installed: every cell says something ──────────────────────────────
