@@ -8811,7 +8811,7 @@ that a credential checked before a change cannot escape its fence. The committed
 stored even if later enforcement cannot be confirmed. Trusted readers and operation handlers
 MUST enforce its denials from commit, without widening the effective broker credential. Before
 releasing any credential for an affected principal under the new policy, the authority MUST
-revoke superseded credentials, verify eviction of their live connections (§13.1, §13.9),
+revoke superseded credentials at commit, verify eviction of their live connections (§13.1, §13.9),
 and complete both of these steps for affected reads:
 
 1. On a narrowing of channel read access, delete existing lifecycle-scoped `chathist_` consumers
@@ -9037,26 +9037,31 @@ When a member's count is spent, refuse that member's further writes that newly a
 write accepted before then is charged in full, and a charge beyond the count carries into the
 following windows until it is repaid. The refusal stores nothing and gives a reason that names
 the budget and the end of the window, with no count or identity. The space count only paces
-batches. No write is refused because of what other members spent. Each batch serves the
-reissues of the subject's owner's and the space owner's writes first, then the rest in commit
-order. A principal has at most one queued reissue. It is computed against policy when it goes
-out, and a later change or the principal's own renewal replaces it. A write that only
-withdraws access, an unwritten loss and a change with no compiled effect MUST proceed whatever
-either count. Revocation and verified eviction (§15.5) never wait for a batch. A reissue that
-waits for a later batch takes effect no later than the subject's next scheduled renewal or wake,
-which issues against current policy under the client exchange rate limit. That renewal is the
-bound on every wait. The answer to a write whose reissue may wait MUST say that the change is
-committed and the latest time it takes effect. An unwritten loss that no member requested is
-charged to nobody, and an activation is charged under §15.12. Each follows a write or a
-lifecycle that the budget or the connect limits of §10 already bounded. In a space that accepts
-policy writes those connect limits MUST be enforced. The numbers are deployment settings, and
-a later revision specifies defaults. The authority MUST report both limits and the window in the
-space owner's access state (§15.25). Conformance drives one member's writes that newly allow
-access until one is refused within the window. It checks that the refusal stores nothing and
-names the budget and the window's end. It checks that a withdrawal, an unwritten loss and a
-change with no compiled effect still proceed, and that another member's write that newly allows
-access is still accepted. Large sweeps, such as the space owner's switch in §15.16, MUST
-be resumable with renewable authority and may take as many windows as they need.
+batches. No write is refused because of what other members spent. Each batch serves the reissues
+of the subject's owner's and the space owner's writes first, then the rest in commit order. A
+principal has at most one queued reissue. It is computed against policy when it goes out, and a
+later change or the principal's own renewal replaces it. A write that only withdraws access, an
+unwritten loss and a change with no compiled effect MUST proceed whatever either count.
+Revocation and verified eviction (§15.5) never wait for a batch. A reissue that waits for a
+later batch takes effect no later than the subject's next scheduled renewal or wake, which
+issues against current policy under the client exchange rate limit. That renewal is the bound on
+every wait. The answer to a write whose reissue may wait MUST say that the change is committed
+and the latest time it takes effect. That time is the renewal time of the subject's current
+credential, which the authority recorded when it issued it. For an asleep or offline principal
+the answer says the change takes effect when it next connects. A reconnect that follows an
+eviction for a policy change spends the reissue budget and no connect bucket of §10. The
+authority recognizes it by the eviction it recorded for that principal. An unwritten loss that
+no member requested is charged to nobody, and an activation is charged under §15.12. Each
+follows a write or a lifecycle that the budget or the connect limits of §10 already bounded. In
+a space that accepts policy writes those connect limits MUST be enforced. The numbers are
+deployment settings, and a later revision specifies defaults. The authority MUST report both
+limits and the window in the space owner's access state (§15.25). Conformance drives one
+member's writes that newly allow access until one is refused within the window. It checks that
+the refusal stores nothing and names the budget and the window's end. It checks that a
+withdrawal, an unwritten loss and a change with no compiled effect still proceed, and that
+another member's write that newly allows access is still accepted. Large sweeps, such as the
+space owner's switch in §15.16, MUST be resumable with renewable authority and may take as many
+windows as they need.
 
 Installing support for these rules MUST NOT change an existing credential, interrupt a renewal
 or switch a path. Each mode starts at an explicit fenced write. An open development space has no
@@ -9466,12 +9471,12 @@ baseline that withheld `message`, the exception alone would not let the person a
 ### 15.20 Endpoint calls
 
 Select commands only from verified instance declarations. A service owner's object-side rule
-admits another member's agent as endpoint caller grants do today. For the other kinds that is the
-recommendation for pending owner decision 10 (§15.8). Apply the grant cap for the recorded
-side and the proved service owner's authority, then intersect with the existing request-form
-ceiling for rail, route, target mode and instance. A command list does not create a request form.
-A class-wide command covers a later registration only within the service owner's authority.
-Otherwise fence that registration until the rule is evaluated for it.
+admits another member's agent. That is the recommendation for pending owner decision 10 (§15.8).
+Apply the grant cap for the recorded side and the proved service owner's authority, then
+intersect with the existing request-form ceiling for rail, route, target mode and instance. A
+command list does not create a request form. A class-wide command covers a later registration
+only within the service owner's authority. Otherwise fence that registration until the rule is
+evaluated for it.
 
 A class-wide grant on a single-label endpoint requires operator authority because it can reach
 several owners' instances. Refuse it otherwise. On a reverse-DNS endpoint the owner's claim
