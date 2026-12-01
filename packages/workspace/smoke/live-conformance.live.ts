@@ -192,6 +192,7 @@ try {
           fileExists: (file) => existsSync(join(cwd, file)),
           fileText: (file) => { try { return readFileSync(join(cwd, file), "utf8"); } catch { return undefined; } },
           connectOwner,
+          ...(provider ? { delayNextMockReply: provider.delayNextReply } : {}),
           seatTmp: sandbox.TMPDIR,
           space,
           ...(staticAuth ? { nativeObserverRefused: (seat, runtimeId) => nativeObserverRefused(seat, runtimeId) } : {}),

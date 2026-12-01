@@ -22,7 +22,7 @@ type Turn = {
   terminal: boolean;
   interrupted: boolean;
   ack: { resolve(): void; reject(error: Error): void };
-  timer: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
   stopped?: () => void;
 };
 
@@ -181,7 +181,8 @@ export class StructuredSeat implements CommandDispatcher {
     let ack!: Turn["ack"];
     const accepted = new Promise<void>((resolve, reject) => { ack = { resolve, reject }; });
     void accepted.catch(() => {});
-    const timer = setTimeout(this.fatal, ACK_MS);
+    // Compact can summarize before replaying its input. Its own deadline covers both phases.
+    const timer = compact ? undefined : setTimeout(this.fatal, ACK_MS);
     const target: Turn = { uuid, sent: turn.id, event: compact ? undefined : this.events?.track(`${this.threadId}:${uuid}`), compact, delivered,
       ack, timer, acknowledged: false, terminal: false, interrupted: false };
     this.turnState = target;

@@ -46,6 +46,7 @@ export interface SeenRequest {
 export interface MockProvider {
   readonly url: string;
   requests(): SeenRequest[];
+  delayNextReply(ms: number): void;
   close(): Promise<void>;
 }
 
@@ -319,6 +320,7 @@ async function messages(res: ServerResponse, body: Json, p: Plan): Promise<void>
 /** Start the provider on 127.0.0.1. `models` is what `GET /v1/models` lists. */
 export async function startMockProvider(models: readonly string[]): Promise<MockProvider> {
   const seen: SeenRequest[] = [];
+  let nextReplyDelay = 0;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let raw = "";
     req.setEncoding("utf8");
@@ -341,6 +343,12 @@ export async function startMockProvider(models: readonly string[]): Promise<Mock
         if (!api) return void res.writeHead(404).end();
         const r = read(api, body);
         seen.push(r);
+        const delay = nextReplyDelay;
+        nextReplyDelay = 0;
+        if (delay > 0) {
+          await sleep(delay);
+          if (res.destroyed) return;
+        }
         const imageUrls = (api === "responses" ? asArray(body.input) : asArray(body.messages)).flatMap((m) => contentParts((m as Json).content).images);
         const p = plan(r, imageUrls);
         if (api === "responses") await responses(res, body, p);
@@ -357,6 +365,7 @@ export async function startMockProvider(models: readonly string[]): Promise<Mock
   return {
     url: `http://127.0.0.1:${port}/v1`,
     requests: () => [...seen],
+    delayNextReply(ms) { nextReplyDelay = ms; },
     close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
   };
 }
