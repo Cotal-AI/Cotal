@@ -40,8 +40,8 @@ export interface NativeHost {
   readonly cwd: string;
   /** One read request to the seat's own app-server. An error answer throws. */
   nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown>;
-  /** Every notification Codex sends, by method. */
-  on(event: "native", listener: (method: string) => void): unknown;
+  /** Every notification Codex sends, by method, with its params. */
+  on(event: "native", listener: (method: string, params?: Record<string, unknown>) => void): unknown;
 }
 
 /** The notifications after which an earlier native view may be stale. A turn's end moves the
@@ -154,8 +154,10 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       return reader(q);
     },
     watchNative(changed) {
-      host().on("native", (method) => {
+      host().on("native", (method, params) => {
         if (!CODEX_NATIVE_CHANGES.has(method)) return;
+        // A deleted thread is gone from Codex's store, and its row id is forgotten with it.
+        if (method === "thread/deleted" && typeof params?.threadId === "string") threads.delete(idOf("sessions", params.threadId));
         generation++;
         changed();
       });

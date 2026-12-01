@@ -635,6 +635,9 @@ function onChunk(d) {
       continue;
     }
     journal({ ev: "recv", method, params });
+    // FAKE_CODEX_SILENT_METHODS (comma-separated) names methods this fake never answers, as an
+    // app-server does while it waits on a slow MCP startup or the network.
+    if (id !== undefined && (process.env.FAKE_CODEX_SILENT_METHODS ?? "").split(",").includes(method)) continue;
     switch (method) {
       case "initialize":
         if (params?.capabilities?.experimentalApi !== true) {

@@ -98,7 +98,7 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 21. Codex lists no checkpoints.
 22. The account carries no identity, limits are a percent or refused without a login, hooks are read-only, `settings` and `rules` are not served, and a locked option still refuses a wider value.
 23. The thread's tasks offer no stop.
-24. A read pinned to another runtime is refused, two owners read one view, a finished turn makes the earlier view's revision and cursor stale, and `native-action` is `unimplemented`.
+24. A read pinned to another runtime is refused, a second owner connection reads the same view, a finished turn makes the earlier view's revision and cursor stale, and `native-action` is `unimplemented`.
 
 ## The scripted provider
 

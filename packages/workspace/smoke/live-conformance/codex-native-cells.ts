@@ -147,6 +147,6 @@ async function codexFenceProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<
       : undefined;
     const noAction = act !== undefined && !act.ok && act.code === "unimplemented";
     const ok = !stale.ok && stale.code === "failed-precondition" && sameView && moved && cursorGone && noAction;
-    return cell(24, name, ok ? "pass" : "fail", `wrong runtime ${stale.ok ? "answered" : stale.code}; two owners read one view ${sameView}; a finished turn moved the revision ${moved}; the old cursor ${oldCursor === undefined ? "was not issued" : oldCursor.ok ? "answered" : oldCursor.code}; a native action ${act === undefined ? "not sent" : act.ok ? "answered" : act.code}`);
+    return cell(24, name, ok ? "pass" : "fail", `wrong runtime ${stale.ok ? "answered" : stale.code}; a second owner connection reads the same view ${sameView}; a finished turn moved the revision ${moved}; the old cursor ${oldCursor === undefined ? "was not issued" : oldCursor.ok ? "answered" : oldCursor.code}; a native action ${act === undefined ? "not sent" : act.ok ? "answered" : act.code}`);
   } finally { await other.close(); }
 }

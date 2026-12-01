@@ -251,7 +251,7 @@ requirements, `/etc/codex/requirements.toml` with `allowed_approval_policies` an
 
 ### Native controls
 
-On a per-user mesh the owner reads the agent's [native controls](connector-runtime-reference.mdx#native-controls) with `native-controls`.
+Where the mesh authenticates the owner, the owner reads the agent's [native controls](connector-runtime-reference.mdx#native-controls) with `native-controls`.
 The host reads each kind from the agent's own app-server, on its own Codex home. It starts no second app-server and reads no Codex file directly:
 
 | Kind | What the host reads | What a row shows |
@@ -265,7 +265,9 @@ The host reads each kind from the agent's own app-server, on its own Codex home.
 | `limits` | `account/rateLimits/read` | Each rate limit window as a percent used. Without a ChatGPT login Codex refuses the read, and so does the agent |
 | `hooks` | `hooks/list` for the agent's thread | Each hook's event, the kind of handler it runs, and whether it is trusted |
 
-A row never carries a path, a URL, a command, a native thread id, an email address or a workspace name.
+No field copies a native path, URL, command, thread id, email address or workspace name.
+Free text is shown as Codex or the user wrote it: a session title from Codex's preview of the session's first message, a goal's objective, and a skill's or plugin's description.
+An MCP server or hook whose config layer the agent cannot place is not listed.
 A session's id stays the same across reads while the agent runs, and a history read names a session from the latest list.
 `checkpoints`, `rules` and `settings` answer `unimplemented`.
 Codex lists no checkpoints, and its `thread/revert` rewinds a thread's history without restoring files.

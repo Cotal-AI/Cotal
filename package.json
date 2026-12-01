@@ -187,6 +187,7 @@
     "smoke:opencode-sent-run": "pnpm --filter @cotal-ai/connector-opencode... build && tsx extensions/connector-opencode/smoke/sent-run.smoke.ts",
     "smoke:codex-steer": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer.smoke.ts",
     "smoke:codex-native": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/native.smoke.ts",
+    "smoke:codex-native-timeouts": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/native-timeouts.smoke.ts",
     "smoke:codex-steer-host": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer-host.smoke.ts",
     "smoke:codex-dist": "tsx extensions/connector-codex/smoke/codex-dist.smoke.ts",
     "smoke:tree-hygiene": "tsx bin/smoke/tree-hygiene.smoke.ts",
