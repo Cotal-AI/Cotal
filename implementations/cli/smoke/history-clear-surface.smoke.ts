@@ -130,14 +130,17 @@ async function checkConsoleTls(dir: string, server: string, space: string, ca: R
       && readDials().join() === "bare:required,bare:required", { dials: readDials(), exit: terminal.exited, output: clean(terminal.out).slice(-600) });
     if (!pickerReady) return;
     terminal.write("\r");
-    const feedReady = await terminal.waitFor(`${space} · all`, 15_000);
+    // The open fixture has no manager. The initial managed-row poll makes a preflight and
+    // a control dial, then stops. Wait for its notice so neither dial races the assertions.
+    const feedReady = await terminal.waitFor(`${space} · all`, 15_000)
+      && await terminal.waitFor("no managed-agent rows", 15_000);
     check("selecting a space opens the TLS-required console observer", feedReady
-      && readDials().join() === "bare:required,bare:required,named:required", { dials: readDials(), output: clean(terminal.out).slice(-600) });
+      && readDials().join() === "bare:required,bare:required,named:required,bare:required,bare:required", { dials: readDials(), output: clean(terminal.out).slice(-600) });
     if (!feedReady) return;
     await terminal.compose("recorded TLS first send");
     const joined = await terminal.waitFor("on roster", 10_000);
     check("the console first send opens one TLS-required participant", joined
-      && readDials().join() === "bare:required,bare:required,named:required,named:required", { dials: readDials(), output: clean(terminal.out).slice(-600) });
+      && readDials().join() === "bare:required,bare:required,named:required,bare:required,bare:required,named:required", { dials: readDials(), output: clean(terminal.out).slice(-600) });
     await checkConsoleDeleteTls(terminal, space, readDials);
     check("the TLS-required interactive console quits cleanly", await terminal.quit());
   } finally {
@@ -165,9 +168,9 @@ async function checkConsoleDeleteTls(terminal: ConsoleSession, space: string, re
   terminal.write("\r");
   const gone = await terminal.waitFor("no spaces found on this server", 10_000, from);
   // Returning, deleting and refreshing each use one more scoped connection.
-  const expected = [...Array(2).fill("bare:required"), ...Array(2).fill("named:required"), ...Array(3).fill("bare:required")];
+  const dials = readDials();
   check("the picker deletes the sandbox space and refreshes on TLS-required dials", gone
-    && readDials().join() === expected.join(), { dials: readDials(), output: clean(terminal.out).slice(-600) });
+    && dials.length === 9 && dials.slice(6).every((dial) => dial === "bare:required"), { dials, output: clean(terminal.out).slice(-600) });
 }
 
 async function checkRecordedTls(): Promise<void> {
