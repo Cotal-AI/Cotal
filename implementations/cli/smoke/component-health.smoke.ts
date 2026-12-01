@@ -503,11 +503,15 @@ try {
   check("REPRO: existing ps cannot identify the live lease-holder as a component",
     oldPresent.status !== 0 && /service registry.*stream not found|no manager reachable/i.test(oldPresentText), oldPresentText);
 
-  const intake = await openTelemetryIntake();
-  const present = await cliAsync(["status", "--components", "--space", SPACE, "--server", server], {
-    ...env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
-  }).finally(() => intake.server.close());
-  const events = intake.received.filter((body) => body.event === "command");
+  const captureHealth = async () => {
+    const intake = await openTelemetryIntake();
+    const result = await cliAsync(["status", "--components", "--space", SPACE, "--server", server], {
+      ...env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+    }).finally(() => intake.server.close());
+    return { ...result, events: intake.received.filter((body) => body.event === "command") };
+  };
+  const present = await captureHealth();
+  const { events } = present;
   check("a non-serving component reports an error without sending component facts", events.length === 1 && events[0]?.command === "status" && events[0]?.exitCode === 2 && events[0]?.outcome === "error" && events[0]?.errorCode === null && events[0]?.errorMessage === null && events[0]?.errorStack === null);
   const presentText = `${present.stdout}${present.stderr}`;
   check("live lease-holder that never serves exits present-not-serving (2)", present.status === 2, presentText);
@@ -558,12 +562,19 @@ try {
   holder.kill("SIGKILL");
   await holderExited;
   holder = undefined;
-  const killed = cli("status", "--components", "--space", SPACE, "--server", server);
+  const killed = await captureHealth();
   const killedText = `${killed.stdout}${killed.stderr}`;
   check("a killed manager is absent (1) before its lease expires (#6053)",
     killed.status === 1 &&
       killedText.includes(`manager          absent · pid ${held.pid} · stale pidfile · lease holder `) &&
       killedText.includes(`lease pid ${held.pid} · serve no answer`), killedText);
+  const [absentEvent] = killed.events;
+  check("the absent Manager is identified in telemetry without the PID, lease, or target",
+    killed.events.length === 1 && absentEvent?.command === "status" && absentEvent.exitCode === 1 &&
+    absentEvent.outcome === "error" && absentEvent.errorCode === null && absentEvent.errorStack === null &&
+    absentEvent.errorMessage === "component health reported absent: manager" &&
+    ![SPACE, server, root, `pid ${held.pid}`, "lease holder"].some((detail) => JSON.stringify(killed.events).includes(detail)),
+    { count: killed.events.length, exit: absentEvent?.exitCode, outcome: absentEvent?.outcome, message: absentEvent?.errorMessage });
 
   // The same stale record must stay absent after the manager lease's 10s TTL.
   await sleep(10_500);
@@ -616,15 +627,19 @@ try {
   const foreignWeb = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   assert.ok(foreignWeb.pid, "foreign web fixture received a pid");
   writeFileSync(join(root, ".cotal", "web.pid"), String(foreignWeb.pid));
-  const webRefused = cli("status", "--components", "--space", SPACE, "--server", server);
+  const webRefused = await captureHealth();
   const webRefusedText = `${webRefused.stdout}${webRefused.stderr}`;
   check("a live pidfile with no recorded bound address is a probe refusal (3), never a healthy default-port guess",
     webRefused.status === 3 && /web\s+refused/.test(webRefusedText) && webRefusedText.includes("no bound address recorded"), webRefusedText);
+  check("an absent component does not replace a probe refusal in telemetry",
+    webRefused.events.length === 1 && webRefused.events[0]?.outcome === "refused" && webRefused.events[0].errorMessage === null);
   await stop(foreignWeb);
-  const deadWeb = cli("status", "--components", "--space", SPACE, "--server", server);
+  const deadWeb = await captureHealth();
   const deadWebText = `${deadWeb.stdout}${deadWeb.stderr}`;
   check("a dead dashboard with a stale pidfile remains absent (1), not optional not-started",
     deadWeb.status === 1 && /web\s+absent.*stale pidfile/.test(deadWebText), deadWebText);
+  check("two absent components are identified by their fixed labels",
+    deadWeb.events.length === 1 && deadWeb.events[0]?.exitCode === 1 && deadWeb.events[0].errorMessage === "component health reported absent: manager, web");
   rmSync(join(root, ".cotal", "web.pid"), { force: true });
 
   // The shipped dashboard, installed and started as an owned service as an operator does, so these
