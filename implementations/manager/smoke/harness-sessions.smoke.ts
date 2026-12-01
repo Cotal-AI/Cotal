@@ -33,6 +33,7 @@ const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject 
 const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const { nativeRemoteManager } = await import("./_native-remote-manager.js");
+const { claudeSavedSessionFixture } = await import("./_claude-saved-session-fixture.js");
 const { remoteManagerClient, managerClusterArtifacts } = await import("../dist/index.js");
 const managerClusterDocument = () => managerClusterArtifacts().document;
 await import("../../runtime/dist/index.js");
@@ -141,8 +142,15 @@ let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let participant: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let other: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let control: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
+let nativeClaude: Awaited<ReturnType<typeof claudeSavedSessionFixture>> | undefined;
 const callers: Awaited<ReturnType<typeof connect>>[] = [];
 try {
+  const claudeBin = process.env.COTAL_SMOKE_CLAUDE_SAVED_SESSIONS;
+  if (claudeBin) {
+    await import("@cotal-ai/connector-claude-code");
+    nativeClaude = await claudeSavedSessionFixture(claudeBin, fx.dir, cwd);
+    writeFileSync(join(root, ".cotal", "agents", "claude-fork.md"), "---\nname: claude-fork\nagent: claude\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
+  }
   await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space: a.space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false }, platformControl: { observeAssignment: async () => assignment } });
@@ -407,12 +415,38 @@ try {
   if (legacySeat.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "plainer", lifecycleUid: legacySeat.data.lifecycleUid } }).catch(() => undefined);
   const noMode = launches.filter((l) => l.launchOptions?.["seat-mode"] === undefined).length;
   cell("old clients: a launch without seat-mode keeps the connector's default", noMode >= 2, launches);
+  if (nativeClaude) {
+    const fixture = nativeClaude;
+    const requests = fixture.requestCount();
+    const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
+    const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
+    const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
+    const body = JSON.stringify(listed);
+    cell("Claude owner: one opaque row without native id, path or transcript text", rows.length === 1 && /^ncs1_/.test(rows[0]?.handle)
+      && ![fixture.source, fixture.profile, fixture.sourceToken, cwd].some((secret) => body.includes(secret)));
+    cell("Claude owner: another folder is empty, and listing makes no provider request", wrongFolder.kind === "answered"
+      && wrongFolder.data.sessions.supported && wrongFolder.data.sessions.items.length === 0 && fixture.requestCount() === requests);
+    const handle = rows[0]?.handle;
+    assert.equal(typeof handle, "string", "Claude did not issue a saved-session handle");
+    const launch = { name: "claude-fork", cwd, model: fixture.model, events: false, resume: handle };
+    await refusedSpawn("Claude owner: a different caller cannot use the handle", second, launch, /issued to another caller/);
+    await refusedSpawn("Claude owner: a different folder cannot use the handle", launcher, { ...launch, cwd: elsewhere }, /listed for another directory/);
+    const fork = await call(launcher, "spawn", { ...launch, prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
+    cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === "claude-fork", fork.kind);
+    cell("Claude owner: the distinct fork has both assistant replies in order", fork.kind === "answered" && await until(() => fixture.hasFork(), 450));
+    cell("Claude owner: the source transcript is byte-for-byte unchanged", await fixture.sourceUnchanged());
+  }
 } catch (error) {
   failed++; console.log(`FAIL fixture: ${(error as Error).stack}`);
 } finally {
   for (const nc of callers) await nc.close().catch(() => {});
-  await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
-  try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
+  try {
+    await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
+  } finally {
+    try { await nativeClaude?.close(); } finally {
+      try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
+    }
+  }
 }
 console.log(`harness sessions: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
