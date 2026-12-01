@@ -493,7 +493,10 @@ async function runAccountAction(): Promise<void> {
         });
         if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
         if (target.deleteDamagedSession && result.localLogin === "absent") {
-          throw new Error("The sign-in file can now be read or recovered. The selected account had no saved sign-in, so nothing was changed.");
+          clearAccountOutcomeState();
+          accountOutcomeDoneLabel = true;
+          outcomes.push("The sign-in file no longer needs deletion. The selected account had no saved sign-in, so nothing was changed.");
+          return;
         }
         if (result.damagedSessionDeleted === true) {
           signedInProvider = undefined;

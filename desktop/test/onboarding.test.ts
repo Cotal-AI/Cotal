@@ -1662,6 +1662,7 @@ test("recovery with no selected login does not claim sign-out or show the signed
     await a.click("account-outcome-retry");
     await a.click("account-confirm");
     assert.match(a.node("account-outcome").textContent ?? "", /nothing was changed/i);
+    assert.equal(a.node("account-outcome-retry").hidden, true);
     assert.notEqual(a.node("connection-title").textContent, "You signed out");
   } finally { a.dom.window.close(); }
 });
