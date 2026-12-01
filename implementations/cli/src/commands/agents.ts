@@ -1425,7 +1425,7 @@ export async function input(args: ParsedArgs): Promise<void> {
   const reply = await askManager(cliControl, t.space, t.server, "input", { name: v.name, text: v.text, enter: v["no-enter"] !== true }, t.auth, reach, undefined, pin);
   const target = { space: t.space, managerInstanceId: reply.managerInstanceId ?? on ?? null, agent: v.name };
   if (!reply.ok) throw unansweredDescribeRefusal(reply, "terminal input", target, unansweredActionRemedy(v, target))
-    ?? managerFailure(reply, "terminal input", target, rosterCommand(v, v.on !== undefined && on ? ["--on", on] : []));
+    ?? managerFailure(reply, "terminal input", target, rosterCommand({ ...v, space: t.space }, v.on !== undefined && on ? ["--on", on] : []));
   const data = reply.data as { name?: unknown; bytes?: unknown } | undefined;
   if (!data || typeof data.name !== "string" || typeof data.bytes !== "number" || !Number.isSafeInteger(data.bytes) || data.bytes < 0)
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the manager answered, but the terminal-input receipt was unreadable; the text was not sent again", { target, ...(reply.request ? { native: { detail: { request: reply.request } } } : {}) });
