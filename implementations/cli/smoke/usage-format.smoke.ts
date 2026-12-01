@@ -167,6 +167,12 @@ for (const args of [
     refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID"
     && error.message === "Unknown option '--no-such-option'" && error.remedy === "drop the unknown option", shown(refusal));
 }
+for (const body of [["sample"], ["--file", "sample.txt"], ["--stdin"]]) {
+  const refusal = run(["send", "-c", "general", ...body, "--dry-run", "--json"]);
+  const error = parsed(refusal)?.error;
+  check(`send --dry-run with ${body[0]} points to help rather than a real send`, refusal.status === 1 && error?.code === "USAGE_INVALID"
+    && /^send has no dry run; nothing was sent\. See `(?:pnpm )?cotal send --help` for supported options$/.test(error.remedy ?? ""), shown(refusal));
+}
 for (const words of [["sample", "--dry-run"], ["--self", "--force", "--dry-run"], ["--unlisted-stop-option"]]) {
   const refusal = run(["stop", ...words, "--json"]);
   const error = parsed(refusal)?.error;
