@@ -900,6 +900,8 @@ export class Manager {
   get runtimeKind(): string {
     return this.config.execution === "none" ? "none" : this.requiredRuntime.kind;
   }
+  /** @internal Report failure to persist the startup limit without changing admission. */
+  reportMaxAgentsWriteWarning(warning: string): void { (this.config as Mutable<ManagerConfig>).maxAgentsWarning = warning; }
 
   /** Whether this manager's runtime opens a terminal stream on the seats it spawns, so a caller
    *  knows before it asks whether `attach` can open one here. A control instance with no execution
@@ -1154,7 +1156,6 @@ export class Manager {
   /** {@link Preservation.preparePreservation}. */
   preparePreservation(...args: Parameters<Preservation["preparePreservation"]>): ReturnType<Preservation["preparePreservation"]> { return this.preservationComponent.preparePreservation(...args); }
 
-
   /** {@link Preservation.runPreparation}. */
   runPreparation(...args: Parameters<Preservation["runPreparation"]>): ReturnType<Preservation["runPreparation"]> { return this.preservationComponent.runPreparation(...args); }
 
@@ -1166,7 +1167,6 @@ export class Manager {
 
   /** {@link Preservation.preserveState}. */
   preserveState(...args: Parameters<Preservation["preserveState"]>): ReturnType<Preservation["preserveState"]> { return this.preservationComponent.preserveState(...args); }
-
 
   /** {@link Preservation.awaitHandleExit}. */
   protected awaitHandleExit(...args: Parameters<Preservation["awaitHandleExit"]>): ReturnType<Preservation["awaitHandleExit"]> { return this.preservationComponent.awaitHandleExit(...args); }

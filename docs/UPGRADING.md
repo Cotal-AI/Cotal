@@ -2506,11 +2506,14 @@ What happens to existing seats during the upgrade depends on their runtime:
   not take it over. Keep a compatible build available until `up` completes the recovery.
 
 The Manager keeps `--max-agents` in `.cotal/manager.<space-key>.max-agents.json`. Startup reuses
-the saved value and accepts an explicit value from 1 to 120. If the record cannot be read, startup
+the saved value and accepts an explicit value from 1 to 120. The Manager saves the new value once
+it starts serving. A refused start leaves the record unchanged. If the record cannot be read, startup
 and status identify the problem. The Manager still restores retained seats and uses 50 as the limit
 for new spawns. Start with `cotal up --max-agents <n>` to rewrite the record. The local daemon keeps
 a 48 KiB inventory budget inside its 64 KiB frame. If the detailed inventory is unreadable, a known
-positive seat count still blocks a hosted Manager replacement.
+positive seat count still blocks a hosted Manager replacement. A child already observed to have
+exited before the count does not block replacement. A failed count request to a live child still
+refuses it.
 
 A managed launch now accepts the authorized workspace in Claude's native startup dialog. You no
 longer have to open `claude` in that directory and trust it by hand first. Claude keeps its normal

@@ -8,8 +8,8 @@ export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): n
 }
 
 /** What the Manager knows about itself from construction: its identity, its operator settings and its
- *  timing. The Manager builds one and hands every part the same object, read-only. No shipped code
- *  writes a member after the constructor returns. The three timings (readinessTimeoutMs,
+ *  timing. The Manager builds one and hands every part the same object, read-only. The launch
+ *  path can add a warning if it cannot save the slot limit after start. The three timings (readinessTimeoutMs,
  *  staticReconcileRetryDelaysMs, goalAcceptanceRetentionMs) are writable so a test can shorten them
  *  through the Manager's own reference, and a test may overwrite another member through a cast; a
  *  part reads every member at use, so an overwritten value is current. */

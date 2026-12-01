@@ -172,6 +172,7 @@ const peerPid = (s: Socket) => peerCredentials(s).pid;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const { parseHostedAgents } = await import("../daemon/agents.js");
 const { assertHostedGenerationEmpty } = await import("../daemon/manager.js");
+const { hostedManagerChildren } = await import("../daemon/manager-children.js");
 const inventoryRow = { name: "writer", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" };
 assert.deepEqual(parseHostedAgents([{ ...inventoryRow, token: "secret", prompt: "private" }]), [inventoryRow]);
 const largerInventory = Array.from({ length: 80 }, (_, i) => ({ ...inventoryRow, name: `writer-${i}` }));
@@ -188,7 +189,22 @@ assert.equal(parseHostedAgents(realisticInventory.slice(0, 120)).length, 120);
 const oversizedInventory = async () => parseHostedAgents(realisticInventory);
 await assert.rejects(assertHostedGenerationEmpty(175, "test-space", "test-manager", oversizedInventory),
   { code: "SEATS_ACTIVE", message: /175 active seat.*inventory could not be read/ });
-await assert.rejects(assertHostedGenerationEmpty(undefined, "test-space", "test-manager", oversizedInventory), { code: "MANAGER_UNAVAILABLE" });
+// Inspect the exact child that exited before its count was available. No inventory request may
+// follow its exit. A known positive count still refuses even if fetching details fails.
+{
+  const child = spawn(process.execPath, ["-e", ""], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  await new Promise<void>((resolve, reject) => {
+    child.once("exit", () => resolve());
+    child.once("error", reject);
+  });
+  const { generationCall } = hostedManagerChildren({ home: tmpdir(), notify: () => {} });
+  const seats = await generationCall(child, "exited-count", "inspect");
+  assert.equal(seats, undefined);
+  await assertHostedGenerationEmpty(seats, "test-space", "test-manager", async () => {
+    assert.fail("a child that exited before the count cannot supply inventory details");
+  });
+  console.log("  ✓ an exited hosted child does not refuse generation preparation");
+}
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
   if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, JSON.stringify(extra ?? "")?.slice(0, 600)); }

@@ -366,13 +366,19 @@ function recordManagerStartSettings(context: { root: string; space: string }, fl
 function managerStartLimit(context: { root: string; space: string }, raw: string | undefined) {
   const record = inspectManagerMaxAgents(context);
   const requested = parseManagerMaxAgentsFlag(raw);
-  let maxAgentsWarning = record.warning;
-  if (requested !== undefined && requested !== record.recorded) {
-    try { recordManagerMaxAgents(context, requested); maxAgentsWarning = undefined; }
-    catch (e) { maxAgentsWarning = `The Manager could not save the slot limit at ${record.path}: ${rejectionText(e)}. Start with \`cotal up --max-agents <n>\` to retry the write.`; }
-  }
+  const maxAgentsWarning = requested === undefined ? record.warning : undefined;
   if (maxAgentsWarning) console.error(c.yellow(`! ${maxAgentsWarning}`));
-  return { maxAgents: requested ?? record.recorded, maxAgentsWarning };
+  return { requested, record, maxAgents: requested ?? record.recorded, maxAgentsWarning };
+}
+
+function saveManagerStartLimit(mgr: Manager, context: { root: string; space: string }, limit: ReturnType<typeof managerStartLimit>): void {
+  if (limit.requested === undefined || limit.requested === limit.record.recorded) return;
+  try { recordManagerMaxAgents(context, limit.requested); }
+  catch (error) {
+    const warning = `The Manager could not save the slot limit at ${limit.record.path}: ${rejectionText(error)}. Start with \`cotal up --max-agents <n>\` to retry the write.`;
+    mgr.reportMaxAgentsWriteWarning(warning);
+    console.error(c.yellow(`! ${warning}`));
+  }
 }
 
 async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<ApplicationPathRead>): Promise<void> {
@@ -739,6 +745,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // pty runtime under Bun. Render that as one actionable line, not a raw stack (this also lands in
   // `.cotal/manager.log` for a detached `cotal up` daemon).
   let mgr: Manager;
+  const managerLimit = managerStartLimit({ root: managerRoot, space }, v["max-agents"]);
   try {
     // The published-binary supervisor resolves connectors from the operator manifest (seeded +
     // `ext add`ed), NOT from static imports — `bin/cotal.ts` no longer registers any. A direct
@@ -755,7 +762,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       attachHost,
       maxSessions,
       ...(seatCap !== undefined ? { seatCap } : {}),
-      ...managerStartLimit({ root: managerRoot, space }, v["max-agents"]),
+      maxAgents: managerLimit.maxAgents, maxAgentsWarning: managerLimit.maxAgentsWarning,
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
@@ -904,6 +911,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   }
   // A stop that arrived during start owns the exit; this process never announces itself ready.
   if (shuttingDown) return;
+  saveManagerStartLimit(mgr, managerContext, managerLimit);
   // The control capability precedes the pid record, so a stop cannot observe a ready manager
   // before its cooperative endpoint exists. A failed start still publishes no pid record. A
   // managed child already owns its exact starting PID slot; it settles that same process here.

@@ -52,11 +52,10 @@ export class HostedManagerRefusal extends Error {
   constructor(readonly code: "SEATS_ACTIVE" | "GENERATION_PENDING" | "MANAGER_UNAVAILABLE", message: string, readonly remedy: string) { super(message); }
 }
 
-/** An authoritative positive count blocks generation replacement even if details do not fit. */
+/** An authoritative positive count blocks generation replacement even if details do not fit.
+ * `generationCall` reports no count only for an already exited child. A live IPC failure rejects. */
 export async function assertHostedGenerationEmpty(seats: number | undefined, space: string, remedy: string, inventory: () => ReturnType<typeof readHostedAgents>): Promise<void> {
-  if (seats === 0) return;
-  if (seats === undefined)
-    throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", `could not verify whether the hosted Manager for ${space} holds active seats`, remedy);
+  if (seats === undefined || seats === 0) return;
   let detail = "";
   try {
     const agents = await inventory();
@@ -1098,7 +1097,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
           if (!l.child) continue;
           const child = l.child;
           const seats = await generationCall(child, randomUUID(), "inspect");
-          await assertHostedGenerationEmpty(l.child === child ? seats : undefined, l.view.space,
+          await assertHostedGenerationEmpty(seats, l.view.space,
             command(`check the seats through Manager ${l.view.instanceId} in space ${l.view.space}, then run \`cotal daemon setup --space ${l.view.space}\``), () => readHostedAgents(child));
         }
         const readinessDeadline = Date.now() + 15_000;
