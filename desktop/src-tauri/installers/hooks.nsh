@@ -314,6 +314,24 @@ FunctionEnd
 ; Uninstalling removes the background service this installation registered, through the packaged
 ; runtime's own uninstall, before the program files go. An update (/UPDATE) keeps the service.
 ; A refusal stops the uninstall, so no task is left running a deleted program.
+; Each refusal writes the step that refused and the one line its command printed to
+; uninstall-message.txt, so a silent uninstall's code 21 says which step it was. A later uninstall
+; that gets past all three steps removes the file, so it never outlives its cause.
+; Takes the step name on the stack; $1 holds the command's line.
+Function un.CotalUninstallRefused
+  Exch $2
+  Push $3
+  CreateDirectory "$LOCALAPPDATA\CotalSetup"
+  ClearErrors
+  FileOpen $3 "$LOCALAPPDATA\CotalSetup\uninstall-message.txt" w
+  ${IfNot} ${Errors}
+    FileWrite $3 "$2: $1$\r$\n"
+    FileClose $3
+  ${EndIf}
+  Pop $3
+  Pop $2
+FunctionEnd
+
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
   ${AndIf} ${FileExists} "$INSTDIR\cotal-desktop.exe"
@@ -322,6 +340,8 @@ FunctionEnd
     Pop $1
     ${If} $0 != "0"
       DetailPrint "$1"
+      Push "remove-service"
+      Call un.CotalUninstallRefused
       ${IfNot} ${Silent}
         MessageBox MB_ICONSTOP|MB_OK "Cotal could not remove its background service, so nothing was uninstalled.$\r$\n$\r$\n$1"
       ${EndIf}
@@ -335,6 +355,8 @@ FunctionEnd
     Pop $1
     ${If} $0 != "0"
       DetailPrint "$1"
+      Push "close-app"
+      Call un.CotalUninstallRefused
       ${IfNot} ${Silent}
         MessageBox MB_ICONSTOP|MB_OK "Cotal removed its background service but could not close its running programs, so its files were not removed.$\r$\n$\r$\n$1"
       ${EndIf}
@@ -347,11 +369,14 @@ FunctionEnd
     Pop $1
     ${If} $0 != "0"
       DetailPrint "$1"
+      Push "remove-command-line"
+      Call un.CotalUninstallRefused
       ${IfNot} ${Silent}
         MessageBox MB_ICONSTOP|MB_OK "Cotal could not take its cotal command off your PATH, so its files were not removed.$\r$\n$\r$\n$1"
       ${EndIf}
       SetErrorLevel 21
       Quit
     ${EndIf}
+    Delete "$LOCALAPPDATA\CotalSetup\uninstall-message.txt"
   ${EndIf}
 !macroend

@@ -78,6 +78,14 @@ async function listCodexModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalo
   return { source: "codex app-server model/list", models };
 }
 
+/** Codex reports a model that lists no reasoning levels and has no default of its own with the default
+ *  effort "none", filling in the absent value (`default_reasoning_level.unwrap_or(None)`). That row has
+ *  no variants, so it names no default variant. A row that lists levels, or that names any other default
+ *  beside an empty list, keeps its default so the catalog check still refuses a contradiction. */
+function namesNoDefault(m: CodexModelEntry): boolean {
+  return !m.supportedReasoningEfforts?.length && m.defaultReasoningEffort === "none";
+}
+
 /** One catalog row from a `model/list` entry, with the defaults Codex names. A model that offers the
  *  fast tier gets the `fast` toggle, labeled as Codex names that tier. */
 function codexModelInfo(m: CodexModelEntry): ModelInfo {
@@ -96,7 +104,7 @@ function codexModelInfo(m: CodexModelEntry): ModelInfo {
             .map((e) => ({ name: e.reasoningEffort!, ...(e.description ? { options: { description: e.description } } : {}) })),
         }
       : {}),
-    ...(typeof m.defaultReasoningEffort === "string" ? { defaultVariant: m.defaultReasoningEffort } : {}),
+    ...(typeof m.defaultReasoningEffort === "string" && !namesNoDefault(m) ? { defaultVariant: m.defaultReasoningEffort } : {}),
     ...(modes ? { modes } : {}),
   };
 }

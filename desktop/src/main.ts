@@ -819,8 +819,10 @@ function showStage(next: Stage, focus = false): void {
   if (signInCard) {
     for (const id of ["retry-login", "sync", "another-space", "dashboard"]) el(id).hidden = true;
   }
-  el("spaces-heading").hidden = signInCard || (finished && computerAccount?.hostSupport === "supported" ? !anyConnected : connections.size === 0);
-  document.querySelector<HTMLElement>(".connected-spaces-scroll")!.hidden = signInCard || connections.size === 0;
+  const listed = listedConnections();
+  el("spaces-heading").hidden = signInCard || (finished && computerAccount?.hostSupport === "supported" ? !anyConnected : listed.using.length === 0);
+  document.querySelector<HTMLElement>(".connected-spaces-scroll")!.hidden = signInCard || listed.using.length === 0;
+  el("other-spaces").hidden = signInCard || listed.removed.length === 0;
   el("dashboard-spaces-note").hidden = signInCard || !finished || addingSpace || computerAccount?.hostSupport !== "supported" || computerSpaces(computerAccount).length === 0;
   placeRefreshAction();
   document.querySelector(".connection-card")!.classList.toggle("adding-space", addingSpace);
@@ -855,46 +857,61 @@ function placeRefreshAction(): void {
     if (refresh.parentElement !== actions) el("connect").after(refresh);
   } else if (refresh.previousElementSibling !== details) details.after(refresh);
 }
+function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
+  const row = document.createElement("li"); row.dataset.testid = testId; row.dataset.space = space;
+  const copy = document.createElement("span");
+  const name = document.createElement("strong"); name.textContent = shownSpaceLabel(accountSpaces.get(space)?.label, space);
+  const kind = document.createElement("span"); kind.className = "space-kind"; kind.textContent = shownSpaceKind(accountSpaces.get(space)?.kind);
+  copy.append(name, kind);
+  const accountRow = computerRows.get(space);
+  const detail = document.createElement("small"); detail.className = "space-state";
+  const dot = document.createElement("span"); dot.setAttribute("aria-hidden", "true");
+  dot.className = `dot ${accountRow?.lastRefusal ? "error" : state === "launch-ready" ? "connected" : ""}`;
+  // A lost connection's reason is plain words; a Manager refusal's reason stays off the row (rule 0).
+  const reason = accountRow && (accountRow.observed === "offline" || accountRow.observed === "unreachable") ? managerReasons.get(space) : undefined;
+  const status = accountRow ? computerSpaceState(accountRow, state === "launch-ready") : state === "approval-pending" ? "Waiting for owner approval" : "Connected";
+  if (state === "approval-pending") detail.dataset.testid = "approval-pending";
+  detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
+  const restore = accountRow?.observed === "removed on this computer";
+  const recovery = accountRow?.custodyRecovery;
+  const fix = accountRow && (accountRow.lastRefusal || recovery) ? spaceRowRefusal(accountRow) : undefined;
+  const label = fix?.label ?? (restore ? "Add" : "Remove");
+  const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
+  button.addEventListener("click", () => {
+    if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
+    else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
+    else if (fix?.action === "apps") openApps();
+    else if (fix?.action === "check") void action(refresh);
+    else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
+    else void rowAction(space, restore);
+  });
+  if (rowOperation?.space === space) {
+    row.setAttribute("aria-busy", "true");
+    const waiting = document.createElement("small"); waiting.setAttribute("role", "status"); waiting.textContent = `${rowOperation.label}… Waiting for the background service.`; copy.append(waiting);
+  }
+  row.append(copy, detail, button); return row;
+}
+function listedConnections(): { using: [string, string][]; removed: [string, string][] } {
+  const using: [string, string][] = [];
+  const removed: [string, string][] = [];
+  for (const [space, state] of connections) {
+    const row = computerRows.get(space);
+    // A failed removal still has its fix, so it stays in the main list until that is gone.
+    const quietRemoval = row?.observed === "removed on this computer" && !row.lastRefusal && !row.custodyRecovery;
+    (quietRemoval ? removed : using).push([space, state]);
+  }
+  return { using, removed };
+}
 function renderConnections(): void {
+  const { using, removed } = listedConnections();
   const list = el("connected-spaces");
-  text("spaces-heading", `Spaces using this computer (${connections.size})`);
+  text("spaces-heading", `Spaces using this computer (${using.length})`);
+  text("other-spaces-summary", `Other spaces in your account (${removed.length})`);
   const signature = JSON.stringify([...connections].map(([space, state]) => [space, state, accountSpaces.get(space), computerRows.get(space), managerReasons.get(space), busy, rowOperation]));
   if (list.dataset.rows === signature) return;
   list.dataset.rows = signature;
-  list.replaceChildren(...[...connections].map(([space, state]) => {
-    const row = document.createElement("li"); row.dataset.testid = "connected-space-row"; row.dataset.space = space;
-    const copy = document.createElement("span");
-    const name = document.createElement("strong"); name.textContent = shownSpaceLabel(accountSpaces.get(space)?.label, space);
-    const kind = document.createElement("span"); kind.className = "space-kind"; kind.textContent = shownSpaceKind(accountSpaces.get(space)?.kind);
-    copy.append(name, kind);
-    const accountRow = computerRows.get(space);
-    const detail = document.createElement("small"); detail.className = "space-state";
-    const dot = document.createElement("span"); dot.setAttribute("aria-hidden", "true");
-    dot.className = `dot ${accountRow?.lastRefusal ? "error" : state === "launch-ready" ? "connected" : ""}`;
-    // A lost connection's reason is plain words; a Manager refusal's reason stays off the row (rule 0).
-    const reason = accountRow && (accountRow.observed === "offline" || accountRow.observed === "unreachable") ? managerReasons.get(space) : undefined;
-    const status = accountRow ? computerSpaceState(accountRow, state === "launch-ready") : state === "approval-pending" ? "Waiting for owner approval" : "Connected";
-    if (state === "approval-pending") detail.dataset.testid = "approval-pending";
-    detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
-    const restore = accountRow?.observed === "removed on this computer";
-    const recovery = accountRow?.custodyRecovery;
-    const fix = accountRow && (accountRow.lastRefusal || recovery) ? spaceRowRefusal(accountRow) : undefined;
-    const label = fix?.label ?? (restore ? "Add" : "Remove");
-    const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
-    button.addEventListener("click", () => {
-      if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
-      else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
-      else if (fix?.action === "apps") openApps();
-      else if (fix?.action === "check") void action(refresh);
-      else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
-      else void rowAction(space, restore);
-    });
-    if (rowOperation?.space === space) {
-      row.setAttribute("aria-busy", "true");
-      const waiting = document.createElement("small"); waiting.setAttribute("role", "status"); waiting.textContent = `${rowOperation.label}… Waiting for the background service.`; copy.append(waiting);
-    }
-    row.append(copy, detail, button); return row;
-  }));
+  list.replaceChildren(...using.map(([space, state]) => spaceRow(space, state, "connected-space-row")));
+  el("other-spaces-list").replaceChildren(...removed.map(([space, state]) => spaceRow(space, state, "other-space-row")));
 }
 async function rowAction(space: string, restore: boolean, recovery?: { candidate: string; holder: string }): Promise<void> {
   if (busy || rowOperation) return;

@@ -451,3 +451,32 @@ test('close-app never refuses the update: a census or end failure is reported an
   // close-app writes no result and never exits with a refusal: its mode only prints the pass's sentence.
   assert.match(helper, /\} else if \(mode === 'close-app'\) \{\n(?:.*\n){3}    process\.stdout\.write\(`\$\{closeReopenedApps\(\)\}\\n`\);\n  \} else if/);
 });
+
+test('an uninstall refusal records which step refused and the line it printed, and a later pass removes the record', () => {
+  const hooks = readText('hooks.nsh');
+  const start = hooks.indexOf('!macro NSIS_HOOK_PREUNINSTALL');
+  const body = hooks.slice(start, hooks.indexOf('!macroend', start));
+  const steps = [['--remove-service', 'remove-service'], ['--close-app', 'close-app'], ['--remove-command-line', 'remove-command-line']];
+  // Each step: the command, then on a non-zero exit the record, then the dialog (interactive only), then code 21.
+  for (const [flag, name] of steps) {
+    const call = body.indexOf(`cotal-desktop.exe" ${flag}'`);
+    const record = body.indexOf(`Push "${name}"\n      Call un.CotalUninstallRefused`, call);
+    const refusal = body.indexOf('SetErrorLevel 21', call);
+    assert.ok(call > 0 && record > call && refusal > record, `${name}: recorded before code 21`);
+    assert.ok(record < body.indexOf('MessageBox', call), `${name}: recorded before the dialog`);
+  }
+  assert.equal(body.split('SetErrorLevel 21').length, 4, 'what the uninstaller refuses is unchanged: three refusals');
+  assert.equal(body.split('Call un.CotalUninstallRefused').length, 4);
+  // Past all three steps, the record of an earlier refusal goes, inside the same not-update branch.
+  const clear = body.indexOf('Delete "$LOCALAPPDATA\\CotalSetup\\uninstall-message.txt"');
+  assert.ok(clear > body.lastIndexOf('SetErrorLevel 21') && clear < body.lastIndexOf('${EndIf}'));
+  // The record: one plain line, "<step>: <the command's line>", in its own file beside setup's results.
+  const fn = hooks.slice(hooks.indexOf('Function un.CotalUninstallRefused'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function un.CotalUninstallRefused')));
+  assert.match(fn, /FileOpen \$3 "\$LOCALAPPDATA\\CotalSetup\\uninstall-message\.txt" w/);
+  assert.match(fn, /FileWrite \$3 "\$2: \$1\$\\r\$\\n"/);
+  assert.ok(fn.indexOf('Push $3') < fn.indexOf('FileOpen') && fn.lastIndexOf('Pop $3') > fn.indexOf('FileClose'), 'restores the register it uses');
+  assert.doesNotMatch(fn, /CotalSetup\\(?:result\.json|message\.txt)"/, 'setup\'s own result files are left alone');
+  // The presence check puts the record in its failure.
+  const presence = readFileSync(new URL('../scripts/check-presence-windows.ps1', import.meta.url), 'utf8');
+  assert.match(presence, /CotalSetup\\uninstall-message\.txt'[\s\S]{0,200}throw "\$kind uninstall exited \$\(\$p\.ExitCode\)\$reason"/);
+});
