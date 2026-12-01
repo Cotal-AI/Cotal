@@ -1,0 +1,2 @@
+# The prepare-dir job record, its keys, and folder source registration.
+smoke:manager-prepare-dir-record

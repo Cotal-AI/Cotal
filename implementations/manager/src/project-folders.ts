@@ -13,9 +13,14 @@ const refuse = (code: "bad-request" | "already-exists" | "failed-precondition", 
   throw new EpEnvelopeError(code, message, undefined, "not-executed");
 };
 
+/** Whether `name` names one folder: not empty, `.` or `..`, and with no path separator. */
+export function isFolderName(name: string): boolean {
+  return name !== "" && name !== "." && name !== ".." && !/[/\\\0]/.test(name);
+}
+
 function folderName(value: unknown): string {
   const name = String(value);
-  if (name === "" || name === "." || name === ".." || /[/\\\0]/.test(name))
+  if (!isFolderName(name))
     refuse("bad-request", `${JSON.stringify(name)} is not one folder name: it must not be . or .. or contain a path separator`);
   return name;
 }
