@@ -532,7 +532,13 @@ Seven rules hold for every row:
 2. **Size.** A change with no compiled effect is never refused for size. A compiled path keeps the
    precommit refusal of §15.5: when the rows a rule needs would not fit the credential, the write is
    refused, nothing is stored, and the writer is told why. A compiled set is lowered as the smaller of
-   an allow list and a wildcard with deny rows, which §15.4 permits when every bound is kept. A
+   an allow list and a wildcard with deny rows, which §15.4 permits when every bound is kept. One
+   bound is about later members: a wildcard is kept only where a target that appears later would be
+   allowed by the rules as they stand. A loss of access that nobody wrote, such as a retirement or a
+   lapse, has no write to refuse and is never left in force. Where its exact rows would not fit, the
+   authority issues a credential that fits and allows nothing the decision forbids, by leaving out
+   the whole row being narrowed. That principal then holds less than its rules allow. It is recorded
+   as not confirmed (§15.5) and shown to its owner and the space owner until someone makes room. A
    hide is the exception: it is lowered by omission wherever the allowed set can be listed, as
    "Hidden and absent at the broker" says, even when deny rows would be smaller. Instance
    admission may narrow a broker route the ceiling already holds. It cannot create a missing route or
@@ -810,24 +816,23 @@ says what changed. This read says what holds now.
 
 **What a hide costs after that.** The registry answers from the new revision, and a hide that touches
 only discovery reissues nobody. That is the case for a person, a channel the viewer holds no row on, an
-endpoint the viewer holds no `call` row on, and an agent of another owner. An agent hidden from a viewer
-that holds a compiled row on its event channel or payloads is different. A viewer with a concrete
-grant on that event channel (`packages/core/src/event-payloads.ts:9-18`) loses the rows that name it and
-is reissued. A viewer under the agent's own owner holds no row that names it. Every agent credential on
-main carries a live read of `evp.<owner>.*` and eight history reader slots, each of which may create a
-consumer with that filter on the payload stream (`provision-permissions.ts:748-758`, `:783`). A person's
-session carries the same pattern on the chat rail (`:765-769`). One name cannot be taken out of a
-pattern. So that viewer is reissued with a deny row on the live read, under the exception in "Hidden and
-absent at the broker", and without the pattern's create rows, because §15.4 does not let a deny on one
-create subject make a broader filter safe. It then reads retained payloads through the trusted history
-reader, which decides `read` for each event channel. A `read` forbid on an event channel inside the
-pattern is lowered the same way. Main has no trusted reader for the payload stream. It is part of step 4
-of the build order, and a write that needs it is refused until it ships. Whether a scoped space moves
-every retained payload read to that reader at the switch, which would take the eight slots off every
-credential, is for measurement 4. A hide that also removes
-compiled access does reissue: hiding a channel from one of its readers removes that reader's subscribe
-row, and hiding an endpoint from one of its callers removes that caller's `call` and `describe` rows,
-under §15.4 and §15.5.
+endpoint the viewer holds no `call` row on, and an agent the viewer holds no row on. An agent hidden
+from a viewer that holds a compiled row on its event channel or payloads is different. A viewer with a
+concrete grant on that event channel (`packages/core/src/event-payloads.ts:9-18`) loses the rows that
+name it and is reissued. A viewer under the agent's own owner holds no row that names it. Every agent
+credential on main carries a live read of `evp.<owner>.*` and eight history reader slots, each of which
+may create a consumer with that filter on the payload stream (`provision-permissions.ts:748-758`,
+`:783`). A person's session carries the same pattern on the chat rail (`:765-769`). One name cannot be
+taken out of a pattern. So that viewer is reissued with a deny row on the live read, under the exception
+in "Hidden and absent at the broker", and without the pattern's create rows, because §15.4 does not let
+a deny on one create subject make a broader filter safe. It then reads retained payloads through the
+trusted history reader, which decides `read` for each event channel. A `read` forbid on an event channel
+inside the pattern is lowered the same way. Main has no trusted reader for the payload stream. It is
+part of step 4 of the build order, and a write that needs it is refused until it ships. Whether a scoped
+space moves every retained payload read to that reader at the switch, which would take the eight slots
+off every credential, is for measurement 4. A hide that also removes compiled access does reissue:
+hiding a channel from one of its readers removes that reader's subscribe row, and hiding an endpoint
+from one of its callers removes that caller's `call` and `describe` rows, under §15.4 and §15.5.
 
 **How a scoped principal reads.**
 
@@ -870,12 +875,17 @@ under §15.4 and §15.5.
   out. An `owner` row spans every agent of the caller's owner. On main only a person's own session
   holds one, or the owner's caller on a static space (`provision-permissions.ts:174-181`, §13.21). A
   person always discovers their own agents, so an `owner` row is never narrowed for a hide. It is
-  narrowed only where that person may not `message` one of their agents, and then by a deny row for
-  that agent's actor on each acting command, under the `owner` row, which stays. The deny names the
-  actor and every lifecycle, so it holds across the agent's restarts and reissues nobody when another
-  agent restarts. It is taken off under the alias fence of §15.5 when the alias is released. That
-  costs one row per forbidden agent for each acting command. A change to any of these rows reissues
-  its caller, under the size rule.
+  narrowed only where that person may not `message` some of their agents, in one of two ways. Where
+  the rules as they stand would allow every agent launched later, the `owner` row stays and each
+  forbidden agent gets a deny row for its actor on each acting command. The deny names the actor and
+  every lifecycle, so it holds across the agent's restarts and reissues nobody when another agent
+  restarts. It is taken off under the alias fence of §15.5 when the alias is released. Where a forbid
+  covers agents not launched yet, as one written over `owner`, `all` or a tag can, a wildcard would
+  reach a new agent before anyone narrowed it. The `owner` row for the acting commands is then
+  replaced by rows that name the allowed agents with their lifecycle, and a new agent is reached only
+  after the person's credential is issued again. Such a row changes when its target's lifecycle or
+  the allowed set changes. A supervised restart keeps the lifecycle (§13.21) and changes nothing. A
+  change to any of these rows reissues its caller, under the size rule.
 
 **Hidden and absent at the broker.** The broker answers too. A publish with no row is refused, and a
 publish that a row allows and nobody serves gets "no responders" (§13.21). So on a compiled rail a
@@ -901,7 +911,12 @@ class and scatter rails is refused the same way and before any descriptor is bui
 it for anyone (`packages/core/src/endpoint-serve.ts:625-638`) and a descriptor names the instance's
 owner. What the caller can observe is a refusal and never a descriptor.
 
-So the promise of this section holds for a viewer that reaches a target by name. The owner's decision
+So the promise of this section holds for a name the viewer holds no row on, and for a target the
+viewer reaches by name and never held. A viewer that held a row on a name and loses it to a hide
+learns that something changed for that name, as with any grant that is withdrawn. On main a literal
+`post` grant on an unused channel name also lets its holder bring the channel into existence by
+posting (`provision-permissions.ts:510-531`), so that holder can tell an unused name from a hidden
+one. The owner's decision
 on hiding is about other people's agents, and no member holds a pattern over another member's agents.
 The preview of a hide that falls under one of the three cases says what it does not hide, and decision
 2 lists them.
@@ -926,7 +941,8 @@ The second column is what makes one switch necessary:
 | Read on main | Shows | Scoped discovery |
 | --- | --- | --- |
 | Presence Direct Get, watch create and consumer info (`provision-permissions.ts:598-600`) | Agents, people, and each agent's channels | Registry `agents`, with nested channels projected |
-| Registry `STREAM.MSG.GET`, Direct Get, watch create and consumer info (`:609`, `:615-617`) | Channels and their members | Registry `channels`, with members projected |
+| Registry `STREAM.MSG.GET`, Direct Get, watch create and consumer info (`:609`, `:615-617`) | Channel names and their configuration | Registry `channels` |
+| The durable channel-members view, for one channel or a family (`packages/core/src/endpoint-subscriptions.ts:353-371`, `:384-405`) | Channels and their members, offline ones included | Projected: channel keys and member IDs are filtered before groups are built |
 | Presence and registry `STREAM.INFO` with a subject filter (`:562`) | Agents, channels | Withdrawn |
 | Chat `STREAM.INFO` (`:562`) | Channels and sender IDs | Withdrawn. Counts and the join watermark come with the `channels` answer |
 | Event payload `STREAM.INFO` (`:752`) | Every publishing agent | Withdrawn |
@@ -1034,6 +1050,16 @@ inherits nothing, neither a rule nor a held message. On the direct-message rail 
 aliases only for patterns that quantify over an owner or a kind, and none names one recipient. The
 principal route's `grant` form does name one target and its lifecycle (§13.21), and a deny under an
 `owner` row names one actor.
+
+An agent's event channel and its retained payloads are keyed by owner and actor, so two agents that
+held one alias in turn share a channel name and a read key (`packages/core/src/event-channel.ts:39-42`,
+`:71-73`). The listing of the channel follows the agent that holds the alias now. A retained record
+belongs to the agent whose lifecycle published it, resolved by the committed link for the record's
+stream incarnation and sequence, as for a message. Where an alias has had more than one holder, its
+retained records are read through the trusted history reader, which decides each record for the agent
+that published it, and a record that cannot be attributed is not served. A channel whose name has the
+shape of an event channel and no agent behind it is an ordinary channel of the space owner, since main
+does not reserve the prefix (`:93-103`).
 
 ## Change records
 
@@ -1158,7 +1184,13 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       an endpoint, and every command that makes something arrive at a target. Pass: each one maps to
       a row of the closed list of reads, to a path under `message` or to a limit that decision 2
       names, and one that maps to nothing fails the check. The check then stays in the gate, so a
-      later read cannot ship unlisted.
+      later read cannot ship unlisted. It starts from the paths round 8 named that the lists do not
+      carry yet: the live message taps, the all-owner payload read and the direct-message history of
+      an elevated profile held by a governed person; the Manager's `goal-result`, launch results and
+      `run-submission-status`; the Manager's `interrupt`, `despawn` and `turn`; liveness probes; the
+      Direct Get of contract artifacts; and an event writer's own use of the chat stream's state,
+      which a scoped client loses at the switch and measurement 4 must cover with a writer as well
+      as a joiner. The rules above already say what each must do.
    One more case runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a
    credential budget or stops halfway. Pass: either nothing is stored, or it is stored, fenced and
    reported as not confirmed, with one audit record and a safe recovery (§15.5, §15.6).
@@ -1213,12 +1245,12 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
    server writes. It would not cover anonymity, the sender ID on a post in a channel both sides read,
    positions in the streams the space shares, the fact that a name is taken for a target hidden inside a
    pattern its viewer holds (a channel pattern for reading or posting and, between agents of one owner,
-   the event pattern), a refusal by one owner's instance of an endpoint that several owners serve under
-   one class address, the fact that someone the viewer cannot discover took part in a run the viewer may
-   read, a mention's wake at a target on an old client, or contention for the resources one broker
-   account shares. It would not match a separate space. It holds only for the read paths in the closed
-   list. Recommendation: yes, once every row of that list applies it, with the product saying what is
-   not yet hidden.
+   the event pattern), the withdrawal of a grant from a viewer that held one on the hidden name, a
+   refusal by one owner's instance of an endpoint that several owners serve under one class address, the
+   fact that someone the viewer cannot discover took part in a run the viewer may read, a mention's wake
+   at a target on an old client, or contention for the resources one broker account shares. It would not
+   match a separate space. It holds only for the read paths in the closed list. Recommendation: yes,
+   once every row of that list applies it, with the product saying what is not yet hidden.
 3. **Refusal by outcome.** A refused direct message is accepted by the broker and answered a moment
    later. One alternative is an immediate broker refusal, which fits few recipient rows per
    credential (issue 11647) and lets a sender tell a hidden name from an unused one. Another is a
@@ -1276,7 +1308,10 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     enforcement path with its own cost and is not proposed. A bound is switched on per space after a
     census of the credentials already above it, and no unchanged renewal is refused before that. Until
     then a write that changes rows is checked against the gate base §15.4 already names, the 16,384 B of
-    §13.9. What the switch does with a credential above the bound is part of this decision: refuse the
+    §13.9. The bound also has a price in availability: a loss of access
+    that cannot be lowered within it costs the affected principal a whole row, more than the rules
+    take, until someone makes room (rule 2). What the switch
+    does with a credential above the bound is part of this decision: refuse the
     switch until that access is narrowed, which is the recommendation, or stop that credential. The
     chosen bound also sets the share of a credential kept for the subject's owner and how often one
     member's writes may reissue another member's agents (rule 7 under "Enforcement"). What many members
