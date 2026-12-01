@@ -15,6 +15,7 @@ import { DependencyCheckNoSpace, ReleaseNotAvailable, waitForReleasePreflight } 
 import { npmInvocation, npmProjectDirectory, npmUpdateChildEnvironment } from "../src/lib/npm-invocation.js";
 import { claimExtensionMutation, claimExtensionUpdatePass } from "../src/lib/ext-mutation.js";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
+import { checkMissingInventory } from "./update-missing-inventory.smoke.js";
 import { repairRuntimeEntry } from "./update-runtime-entry.smoke.js";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
@@ -2272,6 +2273,9 @@ if (process.platform !== "win32") {
     assert.doesNotMatch(during.output, /getcwd\(\) failed|this folder no longer exists|update preflight failed|registry cannot be reached/i);
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
+
+await checkMissingInventory(assert);
+
 const totalSkipped = skippedCells + registryArrivalSkippedCount();
 console.log(`UPDATE CURRENT SMOKE OK (${counted.cells()} passed, 0 failed; ${totalSkipped} skipped)`);
 emitSentinel({ passed: counted.cells(), failed: 0 });

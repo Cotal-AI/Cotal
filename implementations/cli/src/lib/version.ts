@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { c, cachedUpdateSummary, CorruptExtensionsManifestError, exitCode, globalConfigDirProblem, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, recordOperationContext, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
-import { cliPackageRoot, cliVersion, installedCliVersion } from "../seed/paths.js";
+import { cliPackageRoot, cliVersion, extensionsInventoryMissing, installedCliVersion } from "../seed/paths.js";
 import { isNpx } from "./self-exec.js";
 import { manifestRepair, readUpdatePending } from "./update-pending.js";
 
@@ -59,6 +59,7 @@ export function extensionVersions(): ExtensionVersion[] {
  *  report can say its list is incomplete rather than empty. */
 export function readExtensionVersions(): { versions: ExtensionVersion[]; unreadable?: string; unreadableSelection?: true; remedy?: string } {
   try {
+    if (extensionsInventoryMissing()) return { versions: [], unreadable: "the extensions inventory is missing", remedy: manifestRepair };
     const versions = loadExtensionsManifest().extensions.map((entry) => {
       const refs = extensionProvides(entry);
       return { label: [...new Set(refs.map((ref) => ref.name))].join(", ") || entry.pkg, version: entry.version, pkg: entry.pkg };
