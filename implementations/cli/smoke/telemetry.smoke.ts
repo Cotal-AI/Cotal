@@ -1002,6 +1002,23 @@ for (const prepared of [false, true]) {
   }
 }
 
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const s = sandbox(), space = "private-prepared-space", root = join(s.home, "private-prepared-root");
+  mkdirSync(root, { mode: 0o700 });
+  const made = await s.run(["space", "create", space, "--root", root, "--json"], { DO_NOT_TRACK: "1" });
+  check("fixture prepares the named space", made.status === 0, shown(made));
+  const args = ["status", "--components", "--space", space];
+  chmodSync(root, 0o000);
+  try {
+    const r = await s.run(args), health = r.stdout.split("Component Health").at(-1) ?? "";
+    check("a component check that cannot enter the prepared project refuses instead of claiming absence", r.status === 3 && /target\s+refused · inaccessible/.test(health) && health.includes("could not be accessed") && health.includes("restore access"), { exit: r.status, health });
+    const [event] = r.sent.filter(body => body.event === "command");
+    check("the inaccessible target records a refused check without the project path or space", event?.outcome === "refused" && event.exitCode === 3 && event.errorCode === "TARGET_UNAVAILABLE" && ![space, root].some(detail => JSON.stringify(r.sent).includes(detail)), { outcome: event?.outcome, exit: event?.exitCode, code: event?.errorCode });
+  } finally { chmodSync(root, 0o700); }
+  const restored = await s.run(args);
+  check("once the project is accessible its never-started stack is absent", restored.status === 1 && /target\s+absent · not-started/.test(restored.stdout), shown(restored));
+}
+
 {
   const s = sandbox(), space = "fixture-component-space", root = join(s.home, "fixture-component-path");
   const dir = join(s.env.COTAL_HOME, "meshes"), file = join(dir, `${spaceSegment(space)}.json`);
