@@ -251,6 +251,9 @@ export function logoutFailureOutcome(
   const raw = error instanceof Error ? error.message : String(error);
   const detailObj = error instanceof DaemonRefusal ? error.detail : undefined;
   const file = detailObj?.file;
+  if (file === "session" && detailObj?.fix === "incompatible") {
+    return { summary: "This version of Cotal can't read the shared sign-in file. Cotal kept the file. Update Cotal and try again.", detail: "", action: { kind: "none" } };
+  }
   if (file === "session" && detailObj?.fix === "damaged" && detailObj.canDeleteDamagedSession === true) {
     const names = Array.isArray(detailObj.affectedAccountNames)
       ? detailObj.affectedAccountNames.filter((name): name is string => typeof name === "string" && /^[\p{L}\p{M}\p{N} .@_'’+()[\]:-]{1,360}$/u.test(name)).slice(0, 20)

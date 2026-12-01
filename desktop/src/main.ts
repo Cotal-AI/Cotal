@@ -448,7 +448,7 @@ function confirmDamagedSessionDeletion(provider: string, names: readonly string[
   pendingAccountAction = { kind: "logout", provider, spaces: [], trigger: "account-outcome-retry", deleteDamagedSession: true };
   const known = names.length ? ` Cotal could read these accounts or providers: ${new Intl.ListFormat("en").format(names)}.` : "";
   text("account-confirm-title", "Delete the damaged sign-in file?");
-  text("account-confirm-copy", `Cotal will delete the damaged file without keeping a copy. Every Cotal account signed in on this computer will need to sign in again.${known} This does not revoke provider sessions or touch other accounts' spaces or agent app sign-ins.`);
+  text("account-confirm-copy", `If the file is still irrecoverable, Cotal will delete it without keeping a copy. Every Cotal account signed in on this computer will need to sign in again.${known} If Cotal can read or recover the file, it will sign out only the selected account on this computer, disconnect its spaces and stop its agents. If that account has no saved sign-in, nothing will change. Neither option revokes provider sessions or touches other accounts' spaces or agent app sign-ins.`);
   el("account-confirm-spaces").replaceChildren();
   text("account-confirm", "Delete damaged sign-in file and sign out");
   renderSettings(); el("account-cancel").focus();
@@ -486,12 +486,15 @@ async function runAccountAction(): Promise<void> {
           ...(target.deleteDamagedSession ? { deleteDamagedSession: true } : {}),
         });
         if (result.localLoginCleared !== true && result.localLogin !== "absent") throw new Error("Sign-out was not confirmed. Refresh and check before retrying.");
+        if (target.deleteDamagedSession && result.localLogin === "absent") {
+          throw new Error("The sign-in file can now be read or recovered. The selected account had no saved sign-in, so nothing was changed.");
+        }
         if (result.damagedSessionDeleted === true) {
           signedInProvider = undefined;
           signedInProviders = [];
           signedInProvidersKnown = true;
           computerAccount = undefined;
-          notice("Cotal deleted the damaged sign-in file. Every Cotal account on this computer needs to sign in again. Provider sessions were not revoked.");
+          notice("Cotal deleted the damaged sign-in file. Every Cotal account on this computer needs to sign in again. Cotal did not stop spaces already connected. They can keep running until you sign in again or disconnect them. Provider sessions were not revoked.");
         } else if (target.localOnly || target.deleteDamagedSession) {
           const uncertain = result.conversationCheck === "unavailable" || (typeof result.unconfirmedConversationCount === "number" && result.unconfirmedConversationCount > 0);
           notice(`Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`);

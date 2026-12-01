@@ -4,17 +4,36 @@ import { normalizeIdpUrl, type IdpSession } from "@cotal-ai/auth";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { acquireLock, protectedLocalDirectory, readLocalRecordSource } from "@cotal-ai/workspace";
 
-function readRecoverableSessionMap(raw: string): { ver: 1; sessions: Record<string, IdpSession> } {
+export const INCOMPATIBLE_SESSION_CACHE_MESSAGE = "This version of Cotal can't read the shared sign-in file. Cotal kept the file. Update Cotal and try again.";
+
+export class IncompatibleSessionCacheError extends Error {
+  constructor() { super(INCOMPATIBLE_SESSION_CACHE_MESSAGE); }
+}
+
+function parseSessionCache(raw: string) {
   // Only restore missing closing delimiters. Never scan for fragments or drop an unrecognized row.
-  let value: unknown;
   for (const suffix of ["", "}", "}}"] as const) {
-    try { value = JSON.parse(raw + suffix); break; } catch { /* incomplete document */ }
+    try { return JSON.parse(raw + suffix) as { ver?: unknown; sessions?: unknown } | null; } catch { /* incomplete document */ }
   }
-  const file = value as { ver?: unknown; sessions?: unknown } | undefined;
+  return undefined;
+}
+
+function isIncompatibleSessionCache(file: ReturnType<typeof parseSessionCache>): boolean {
+  if (!file || typeof file !== "object" || Array.isArray(file)) return false;
+  if (typeof file.ver === "number" && file.ver !== 1) return true;
+  if (file.ver !== 1 || !file.sessions || typeof file.sessions !== "object" || Array.isArray(file.sessions)) return false;
+  return Object.keys(file.sessions).some(key => {
+    try { return normalizeIdpUrl(key) !== key; }
+    catch { return true; }
+  });
+}
+
+function readRecoverableSessionMap(file: ReturnType<typeof parseSessionCache>): { ver: 1; sessions: Record<string, IdpSession> } {
+  if (isIncompatibleSessionCache(file)) throw new IncompatibleSessionCacheError();
   if (file?.ver !== 1 || !file.sessions || typeof file.sessions !== "object" || Array.isArray(file.sessions)) throw new Error("cannot recover the sign-in store without losing other sign-ins");
-  for (const [key, value] of Object.entries(file.sessions)) {
+  for (const value of Object.values(file.sessions)) {
     const session = value as Partial<IdpSession> | undefined;
-    if (normalizeIdpUrl(key) !== key || !session || typeof session.token !== "string" || !session.token || !Number.isFinite(session.expiresAt)) {
+    if (!session || typeof session !== "object" || Array.isArray(session) || typeof session.token !== "string" || !session.token || !Number.isFinite(session.expiresAt)) {
       throw new Error("cannot recover the sign-in store without losing other sign-ins");
     }
   }
@@ -35,13 +54,8 @@ function readProtectedSessionCache(home: string) {
   return { path, bytes, stat: current };
 }
 
-function sessionCacheAccountNames(bytes: Buffer): string[] {
+function sessionCacheAccountNames(cache: ReturnType<typeof parseSessionCache>): string[] {
   // Use only structured rows. Never extract arbitrary strings from corrupted bytes.
-  let cache: { ver?: unknown; sessions?: unknown } | undefined;
-  const raw = bytes.toString("utf8");
-  for (const suffix of ["", "}", "}}"] as const) {
-    try { cache = JSON.parse(raw + suffix); break; } catch { /* incomplete document */ }
-  }
   if (cache?.ver !== 1 || !cache.sessions || typeof cache.sessions !== "object" || Array.isArray(cache.sessions)) return [];
   const names = new Set<string>();
   for (const [key, row] of Object.entries(cache.sessions)) {
@@ -55,18 +69,25 @@ function sessionCacheAccountNames(bytes: Buffer): string[] {
   return [...names].sort().slice(0, 20);
 }
 
-function isRecoverable(bytes: Buffer): boolean {
-  try { readRecoverableSessionMap(bytes.toString("utf8")); return true; }
-  catch { return false; }
+function isRecoverable(file: ReturnType<typeof parseSessionCache>): boolean {
+  try { readRecoverableSessionMap(file); return true; }
+  catch (error) {
+    if (error instanceof IncompatibleSessionCacheError) throw error;
+    return false;
+  }
 }
 
-export function inspectDamagedSessionCache(home: string) {
+export function inspectSessionCacheRecovery(home: string) {
   try {
     const source = readProtectedSessionCache(home);
-    if (!source || isRecoverable(source.bytes)) return undefined;
-    const affectedAccountNames = sessionCacheAccountNames(source.bytes);
+    if (!source) return undefined;
+    const file = parseSessionCache(source.bytes.toString("utf8"));
+    if (isRecoverable(file)) return undefined;
+    const affectedAccountNames = sessionCacheAccountNames(file);
     return { file: "session", fix: "damaged", canDeleteDamagedSession: true, ...(affectedAccountNames.length ? { affectedAccountNames } : {}) } as const;
-  } catch { return undefined; }
+  } catch (error) {
+    return error instanceof IncompatibleSessionCacheError ? { file: "session", fix: "incompatible" } as const : undefined;
+  }
 }
 
 export function deleteIrrecoverableSessionCache(home: string): boolean {
@@ -75,7 +96,7 @@ export function deleteIrrecoverableSessionCache(home: string): boolean {
   const lock = acquireLock(resolve(home, "idp-sessions.lock"), { label: "IdP session cache", waitMs: 5000 });
   try {
     const source = readProtectedSessionCache(home);
-    if (!source || isRecoverable(source.bytes)) return false;
+    if (!source || isRecoverable(parseSessionCache(source.bytes.toString("utf8")))) return false;
     const latest = lstatSync(source.path, { throwIfNoEntry: false });
     if (!latest || latest.dev !== source.stat.dev || latest.ino !== source.stat.ino || latest.ctimeMs !== source.stat.ctimeMs || latest.nlink !== 1)
       throw new Error("the sign-in file changed before deletion");
@@ -90,7 +111,7 @@ export function planLocalIdpClear(home: string, normalized: string): { session?:
   if (!stat) return { clear: () => false };
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("the sign-in store is not a regular file");
   const raw = readFileSync(path, "utf8");
-  const file = readRecoverableSessionMap(raw);
+  const file = readRecoverableSessionMap(parseSessionCache(raw));
   const session = file.sessions[normalized];
   return { session, clear: () => {
     if (!session) return false;

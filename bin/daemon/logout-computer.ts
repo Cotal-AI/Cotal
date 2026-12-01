@@ -39,7 +39,7 @@ import { installedGenerationVersion } from "./generation.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime } from "./lifetime.js";
-import { deleteIrrecoverableSessionCache, inspectDamagedSessionCache, planLocalIdpClear } from "./logout-session-cache.js";
+import { deleteIrrecoverableSessionCache, INCOMPATIBLE_SESSION_CACHE_MESSAGE, IncompatibleSessionCacheError, inspectSessionCacheRecovery, planLocalIdpClear } from "./logout-session-cache.js";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import type { LogoutChange, LogoutResult, LogoutRunningAgent } from "./protocol.js";
@@ -56,7 +56,7 @@ export type LogoutErrorEnvelope = {
 };
 
 export type LogoutLocalStateFile = "account-spaces" | "meshes" | "daemon" | "session";
-export type LogoutLocalStateFix = "permissions" | "damaged";
+export type LogoutLocalStateFix = "permissions" | "damaged" | "incompatible";
 
 export type LogoutLocalStateDetail = {
   readonly file: LogoutLocalStateFile;
@@ -154,9 +154,10 @@ export function classifyLogoutSessionReadError(home: string, error: unknown): {
       if (homeCode === "EACCES" || homeCode === "EPERM") targetPath = resolve(home);
     }
   }
+  const detail: LogoutLocalStateDetail = perm ? { file: "session", fix: "permissions" } : inspectSessionCacheRecovery(home) ?? { file: "session", fix: "damaged" };
   return {
-    message: "the cached login could not be read; nothing was cleared",
-    detail: !perm ? inspectDamagedSessionCache(home) ?? { file: "session", fix: "damaged" } : { file: "session", fix: "permissions" },
+    message: detail.fix === "incompatible" ? INCOMPATIBLE_SESSION_CACHE_MESSAGE : "the cached login could not be read; nothing was cleared",
+    detail,
     targetPath,
   };
 }
@@ -1020,6 +1021,10 @@ function localOnlyFailure(message: string, disconnectedSpaces: readonly string[]
   };
 }
 
+function incompatibleSessionCacheFailure(): { ok: false; error: LogoutErrorEnvelope } {
+  return { ok: false, error: { code: "SCHEMA_INVALID", outcome: "refused", message: INCOMPATIBLE_SESSION_CACHE_MESSAGE, detail: { file: "session", fix: "incompatible" } } };
+}
+
 async function performLocalOnlyLogoutSteps(opts: {
   home: string;
   normalized: string;
@@ -1049,15 +1054,20 @@ async function performLocalOnlyLogoutSteps(opts: {
         // This action has no account proof. Do not disconnect spaces or touch any other records.
         return { ok: true, cleared: true, damagedSessionDeleted: true, disconnectedSpaces: [], removedRegistrations: [], skippedServices: [], conversations: {} };
       }
-    } catch { return localOnlyFailure("Cotal couldn't safely delete the damaged sign-in file. It kept the file.", []); }
+    } catch (error) {
+      if (error instanceof IncompatibleSessionCacheError) return incompatibleSessionCacheFailure();
+      return localOnlyFailure("Cotal couldn't safely delete the damaged sign-in file. It kept the file.", []);
+    }
   }
   const currentFailure = probeCurrentLogoutLocalStateFailure(home, normalized);
   if (!deleteDamagedSession && !currentFailure) return changed();
   if (deleteDamagedSession && currentFailure && currentFailure.detail.file !== "session") return { ok: false, error: { code: currentFailure.code, outcome: "refused", message: currentFailure.message, detail: currentFailure.detail } };
   let plan: ReturnType<typeof planLocalIdpClear>;
   try { plan = planLocalIdpClear(home, normalized); }
-  catch {
-    const detail = inspectDamagedSessionCache(home);
+  catch (error) {
+    if (error instanceof IncompatibleSessionCacheError) return incompatibleSessionCacheFailure();
+    const detail = inspectSessionCacheRecovery(home);
+    if (detail?.fix === "incompatible") return incompatibleSessionCacheFailure();
     if (!detail) return localOnlyFailure("Cotal couldn't safely read the shared sign-in file.", []);
     return { ok: false, error: { code: "SCHEMA_INVALID", outcome: "refused", message: "Cotal couldn't read this account's saved sign-in without risking other sign-ins.", detail } };
   }
@@ -1358,12 +1368,13 @@ async function executeStoppedLocalOnlyLogout(home: string, normalized: string, v
   }
 }
 
-function stoppedLocalOnlyLockFailure(path: string): DaemonLogoutOutcome {
+function stoppedLocalOnlyLockFailure(path: string, deleteDamagedSession?: boolean): DaemonLogoutOutcome {
+  const next = deleteDamagedSession ? "Cotal kept the sign-in file. Start the background service and try again." : "It kept your saved sign-in.";
   try {
     const folder = lstatSync(dirname(path), { throwIfNoEntry: false });
-    if (folder && !folder.isDirectory()) return localOnlyFailure("A file is in the way of the background service's settings folder. Cotal kept your saved sign-in.", []);
+    if (folder && !folder.isDirectory()) return localOnlyFailure(`A file is in the way of the background service's settings folder. ${deleteDamagedSession ? next : "Cotal kept your saved sign-in."}`, []);
   } catch { /* Access was not confirmed. No local state was changed. */ }
-  return localOnlyFailure("Cotal couldn't secure the stopped service's settings before sign-out. It kept your saved sign-in.", []);
+  return localOnlyFailure(`Cotal couldn't secure the stopped service's settings before sign-out. ${next}`, []);
 }
 
 export async function runStoppedDaemonLogout(opts: {
@@ -1445,7 +1456,7 @@ export async function runStoppedDaemonLogout(opts: {
       }
     }
     if (localOnly) {
-      if (!exclusion) return stoppedLocalOnlyLockFailure(paths.lock);
+      if (!exclusion) return stoppedLocalOnlyLockFailure(paths.lock, deleteDamagedSession);
       return await executeStoppedLocalOnlyLogout(home, normalized, version, daemonHome, deleteDamagedSession);
     }
     const services = createServiceConnections(home);

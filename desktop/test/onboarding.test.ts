@@ -143,6 +143,7 @@ async function app(options: { logoutError?: Frame["error"] | ((r: Request & Reco
           const out = typeof options.logoutError === "function" ? options.logoutError(r) : options.logoutError;
           if (out) return { v: 1, event: "result", ok: false, error: out } satisfies Frame;
         }
+        if (r.deleteDamagedSession && (options as { noRecoveryRow?: boolean }).noRecoveryRow) return ok({ localLogin: "absent", serverRevoked: null });
         connected = false;
         options.account = { idpUrl: r.idp ?? COTAL_CLOUD_IDP, mode: "signed-out", hostSupport: "unknown", spaces: [] };
         return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
@@ -1621,6 +1622,7 @@ test("irrecoverable shared sign-in requires a separate confirmation before delet
     await a.click("account-outcome-retry");
     assert.match(a.node("account-confirm-copy").textContent ?? "", /every Cotal account signed in on this computer will need to sign in again/i);
     assert.match(a.node("account-confirm-copy").textContent ?? "", /Alice \(example\.com\).*Bob \(example\.com\)/);
+    assert.match(a.node("account-confirm-copy").textContent ?? "", /if.*file.*read.*only.*account.*stop.*its agents/i);
     assert.equal(a.node("account-confirm").textContent, "Delete damaged sign-in file and sign out");
     assert.equal(a.calls.filter(r => r.op === "logout").length, 1);
     await a.click("account-cancel");
@@ -1649,6 +1651,18 @@ test("irrecoverable shared sign-in is actionable from sign-in even with no reada
     const logout = a.calls.find(r => r.op === "logout") as (Request & Record<string, unknown>) | undefined;
     assert.equal(logout?.idp, COTAL_CLOUD_IDP);
     assert.equal(logout?.deleteDamagedSession, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("recovery with no selected login does not claim sign-out or show the signed-out screen", async () => {
+  const loginError = { code: "SCHEMA_INVALID", message: "The shared sign-in file is damaged.", detail: { file: "session", fix: "damaged", canDeleteDamagedSession: true } };
+  const a = await app({ installed: true, count: 0, ...{ loginError, noRecoveryRow: true } });
+  try {
+    await a.click("login");
+    await a.click("account-outcome-retry");
+    await a.click("account-confirm");
+    assert.match(a.node("account-outcome").textContent ?? "", /nothing was changed/i);
+    assert.notEqual(a.node("connection-title").textContent, "You signed out");
   } finally { a.dom.window.close(); }
 });
 

@@ -1,7 +1,7 @@
 /** Local-only sign-out through the public Desktop bridge and the daemon socket. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { loadIdpSession, saveIdpSession } from "@cotal-ai/auth";
 import { registry } from "@cotal-ai/core";
 import { peerCredentials } from "@cotal-ai/seat";
 import { skipSuite } from "@cotal-ai/smoke-kit";
-import { meshFile, recordMesh, spaceKey, spaceSegment, type ConversationSignOut } from "@cotal-ai/workspace";
+import { acquireLock, meshFile, recordMesh, spaceKey, spaceSegment, type ConversationSignOut } from "@cotal-ai/workspace";
 import { conversationAccountKey } from "../../implementations/auth/src/login.js";
 import { runDesktopBridge } from "../daemon/desktop.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -67,15 +67,15 @@ function fixture() {
   const paths = daemonPathsFor(home, { XDG_RUNTIME_DIR: runtime });
   saveIdpSession(home, idp, own);
   saveIdpSession(home, otherIdp, other);
-  async function request(options: Record<string, unknown> = {}) {
+  async function request(options: Record<string, unknown> = {}, targetPaths = paths) {
     const output = new PassThrough();
     let text = "";
     output.setEncoding("utf8").on("data", chunk => { text += chunk; });
-    await runDesktopBridge({ version: "0.188.0", resolveTarget: () => ({ paths, home }), peerUid: socket => peerCredentials(socket).uid,
+    await runDesktopBridge({ version: "0.188.0", resolveTarget: () => ({ paths: targetPaths, home }), peerUid: socket => peerCredentials(socket).uid,
       input: Readable.from([`${JSON.stringify({ op: "logout", idp, ...options })}\n`]), output });
     return JSON.parse(text.trim().split("\n").at(-1)!) as {
       ok: boolean;
-      result?: { serverRevoked?: boolean; disconnectedSpaces?: string[]; localLoginCleared?: boolean; damagedSessionDeleted?: boolean; outcome?: string };
+      result?: { serverRevoked?: boolean | null; disconnectedSpaces?: string[]; localLoginCleared?: boolean; localLogin?: string; damagedSessionDeleted?: boolean; outcome?: string };
       error?: { code?: string; message?: string; detail?: { file?: string; fix?: string; stateChanged?: boolean; canDeleteDamagedSession?: boolean; affectedAccountNames?: string[] } };
     };
   }
@@ -88,7 +88,7 @@ function fixture() {
     return dir;
   }
   function start() { return serveDaemon({ paths, sessionDir: home, version: "0.188.0", peerUid: socket => peerCredentials(socket).uid }); }
-  return { home, config, idp, otherIdp, request, space, start };
+  return { home, config, idp, otherIdp, paths, request, space, start };
 }
 
 type Fixture = ReturnType<typeof fixture>;
@@ -284,6 +284,103 @@ try {
       assert.equal(loadIdpSession(f.home, f.idp), undefined);
       assert.deepEqual(loadIdpSession(f.home, f.otherIdp), other);
       assert(!existsSync(`${cache}.bak`));
+    } finally { await daemon.close(); }
+  });
+
+  for (const kind of ["newer-version", "different-provider-normalization"] as const) {
+    await check(`incompatible-cache-is-never-offered-or-deleted: ${kind}`, async f => {
+      const cache = join(f.home, "idp-sessions.json");
+      const incompatible = JSON.stringify(kind === "newer-version"
+        ? { ver: 2, sessions: { [f.idp]: own } }
+        : { ver: 1, sessions: { [`${f.idp}/`]: own } });
+      const daemon = await f.start();
+      try {
+        writeFileSync(cache, '{"ver":1,"sessions":{broken');
+        assert.equal((await f.request()).error?.detail?.canDeleteDamagedSession, true);
+        writeFileSync(cache, incompatible);
+        const attempts: Awaited<ReturnType<Fixture["request"]>>[] = [];
+        for (const options of [{ op: "login" }, {}, localOnly]) attempts.push(await f.request(options));
+        const consent = await f.request({ stopAgents: true, deleteDamagedSession: true });
+        assert(existsSync(cache), "confirmed deletion must never unlink an incompatible cache");
+        assert.equal(readFileSync(cache, "utf8"), incompatible);
+        for (const reply of [...attempts, consent]) {
+          assert.equal(reply.ok, false);
+          assert.equal(reply.error?.detail?.canDeleteDamagedSession, undefined);
+          assert.match(reply.error?.message ?? "", /update Cotal/i);
+        }
+      } finally { await daemon.close(); }
+    });
+  }
+
+  await check("confirmed-deletion-keeps-a-locked-cache", async f => {
+    const cache = join(f.home, "idp-sessions.json");
+    const damaged = '{"ver":1,"sessions":{broken';
+    const daemon = await f.start();
+    const lock = acquireLock(join(f.home, "idp-sessions.lock"), { label: "IdP session cache", waitMs: 0 });
+    try {
+      writeFileSync(cache, damaged);
+      const reply = await f.request({ stopAgents: true, deleteDamagedSession: true });
+      assert.equal(reply.ok, false);
+      assert.match(reply.error?.message ?? "", /kept the file/i);
+      assert.equal(readFileSync(cache, "utf8"), damaged);
+    } finally { lock.release(); await daemon.close(); }
+  });
+
+  await check("confirmed-deletion-keeps-a-non-private-cache", async f => {
+    const cache = join(f.home, "idp-sessions.json");
+    const damaged = '{"ver":1,"sessions":{broken';
+    const daemon = await f.start();
+    try {
+      writeFileSync(cache, damaged);
+      chmodSync(cache, 0o644);
+      assert.equal((await f.request()).error?.detail?.canDeleteDamagedSession, undefined);
+      const reply = await f.request({ stopAgents: true, deleteDamagedSession: true });
+      assert.equal(reply.ok, false);
+      assert.equal(readFileSync(cache, "utf8"), damaged);
+    } finally { await daemon.close(); }
+  });
+
+  await check("stopped-service-deletes-only-damaged-cache-without-starting", async f => {
+    const cache = join(f.home, "idp-sessions.json");
+    const stoppedMarker = join(f.paths.state, "service-stopped-by-you");
+    writeFileSync(stoppedMarker, "stopped\n", { mode: 0o600 });
+    writeFileSync(cache, '{"ver":1,"sessions":{broken');
+    assert.equal((await f.request()).error?.detail?.canDeleteDamagedSession, true);
+    const reply = await f.request({ stopAgents: true, deleteDamagedSession: true });
+    expectLocalSignout(reply);
+    assert.equal(reply.result?.damagedSessionDeleted, true);
+    assert(!existsSync(cache));
+    assert(!readdirSync(f.home).some(name => name.startsWith("idp-sessions.json.")));
+    assert(!existsSync(f.paths.socket));
+    assert.equal(readFileSync(stoppedMarker, "utf8"), "stopped\n");
+  });
+
+  await check("stopped-service-lock-obstruction-keeps-cache-with-next-step", async f => {
+    const cache = join(f.home, "idp-sessions.json");
+    const damaged = '{"ver":1,"sessions":{broken';
+    const obstruction = join(f.home, "blocked-lock-folder");
+    writeFileSync(obstruction, "obstruction", { mode: 0o600 });
+    writeFileSync(cache, damaged);
+    const reply = await f.request({ stopAgents: true, deleteDamagedSession: true }, { ...f.paths, lock: join(obstruction, "daemon.lock") });
+    assert.equal(reply.ok, false);
+    assert.equal(readFileSync(cache, "utf8"), damaged);
+    assert.equal(readFileSync(obstruction, "utf8"), "obstruction");
+    assert.match(reply.error?.message ?? "", /kept the sign-in file.*start the background service and try again/i);
+  });
+
+  await check("deletion-recheck-with-no-selected-row-is-not-a-sign-out", async f => {
+    const cache = join(f.home, "idp-sessions.json");
+    const daemon = await f.start();
+    try {
+      writeFileSync(cache, '{"ver":1,"sessions":{broken');
+      assert.equal((await f.request()).error?.detail?.canDeleteDamagedSession, true);
+      const restored = JSON.stringify({ ver: 1, sessions: { [f.otherIdp]: other } });
+      writeFileSync(cache, restored);
+      const reply = await f.request({ stopAgents: true, deleteDamagedSession: true });
+      assert.equal(reply.ok, true);
+      assert.equal(reply.result?.localLogin, "absent");
+      assert.equal(reply.result?.damagedSessionDeleted, undefined);
+      assert.equal(readFileSync(cache, "utf8"), restored);
     } finally { await daemon.close(); }
   });
 } finally {

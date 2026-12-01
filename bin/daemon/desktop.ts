@@ -10,7 +10,7 @@ import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, applyUninstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
-import { inspectDamagedSessionCache } from "./logout-session-cache.js";
+import { INCOMPATIBLE_SESSION_CACHE_MESSAGE, inspectSessionCacheRecovery } from "./logout-session-cache.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
 import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
@@ -387,6 +387,9 @@ export function sanitizeDesktopLogoutError(
     };
   }
   const file = detailRaw?.file;
+  if (file === "session" && detailRaw?.fix === "incompatible") {
+    return { code: err.code, outcome: "refused", message: INCOMPATIBLE_SESSION_CACHE_MESSAGE, detail: { file, fix: "incompatible" } };
+  }
   if (file === "session" && detailRaw?.fix === "damaged" && detailRaw.canDeleteDamagedSession === true) {
     const names = Array.isArray(detailRaw.affectedAccountNames)
       ? detailRaw.affectedAccountNames.filter((name): name is string => typeof name === "string" && /^[\p{L}\p{M}\p{N} .@_'’+()[\]:-]{1,360}$/u.test(name)).slice(0, 20)
@@ -840,7 +843,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: await updateViaDaemon(client, req) }); return;
     }
     if (req.op === "login") {
-      const detail = inspectDamagedSessionCache(home ?? homeCotalDir());
+      const detail = inspectSessionCacheRecovery(home ?? homeCotalDir());
       if (detail) {
         const error = sanitizeDesktopLogoutError({ code: "SCHEMA_INVALID", outcome: "refused", message: "The shared sign-in file is damaged.", detail });
         emit({ v: 1, event: "result", ok: false, error });
