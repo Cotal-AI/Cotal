@@ -5,9 +5,9 @@ under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
 Code citations are at main 5cd2165efe, those added since revision 7 at 5b7297cb8b and those added in
-revisions 12 to 22 at cfecdb5af9. The owner asked for a general model on 1 Dec 2026: "I want everything
-to be able to be scoped access. Like we have entities and we have access, and somehow it needs to be
-general."
+revisions 12 to 18 at cfecdb5af9 and those added in revisions 19 to 22 at ec42adcf98. The owner asked
+for a general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have
+entities and we have access, and somehow it needs to be general."
 
 Revision 22 answers the twenty-first review round. The earlier revisions are in the pull request's
 history. What happens when a space turns scoped discovery on, in short: an agent's event posts move to a
@@ -667,17 +667,17 @@ Seven rules hold for every row:
      is theirs, and a forbid added and removed in turn is bounded by its removing half.
 
    No write a member makes to protect what is theirs adds a row it allows to another member's
-   credential. The room such a write frees can let the issuer bring back rows left out for size, as rule
-   2 says. They come back only where they fit the share as well as the bound, counted by who supports
-   them, so the write is never refused for them and they stay out when they do not fit. Rules on agents
-   and people are mediated, an agent's event channel lies outside every channel pattern in a scoped
-   space, and a service owner's rule that would not fit falls back to instance admission. Such a write
-   can take a row away, as when the viewer holds a grant by name on the hidden agent's event channel,
-   and that viewer is reissued. So a member's hide or forbid on their own thing is never refused for
-   someone else's share or size. One case adds a row without a write: a grant by name on an event
-   channel follows the agent that holds the alias, as "Aliases" says. A launch is never refused for it.
-   The change of holder counts under the rate as a change by the alias's owner. The share holds at the
-   activation fence too, counted with the successor's support. The rows that one activation newly
+   credential. The room such a write frees can let the issuer bring back rows left out for size or for
+   the share, as rule 2 says. They come back only where they fit the share as well as the bound, counted
+   by who supports them, so the write is never refused for them and they stay out when they do not fit.
+   Rules on agents and people are mediated, an agent's event channel lies outside every channel pattern
+   in a scoped space, and a service owner's rule that would not fit falls back to instance admission.
+   Such a write can take a row away, as when the viewer holds a grant by name on the hidden agent's
+   event channel, and that viewer is reissued. So a member's hide or forbid on their own thing is never
+   refused for someone else's share or size. One case adds a row without a write: a grant by name on an
+   event channel follows the agent that holds the alias, as "Aliases" says. A launch is never refused
+   for it. The change of holder counts under the rate as a change by the alias's owner. The share holds
+   at the activation fence too, counted with the successor's support. The rows that one activation newly
    charges to others on a credential, new or already held, are one group, such as an event-post row and
    a payload row for the same alias. They stay or come in together when all of them fit the share, and
    otherwise all of them are left out. A row already charged to others before the activation is not
@@ -1567,25 +1567,27 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       (`packages/workspace/src/owner-session/live-mesh.ts:700-725`), whose merged view and its reason
       for unread payloads are projected apart from its two reads; the web dashboard's aggregate history
       page (`implementations/web/src/web.ts:687-710`), whose final page is projected for the governed
-      person as well as both reads behind it; its single-channel history page (`:738-763`), whose
-      answer, timeout and refusal are projected; its live agent-frame watch (`:543-549`, `:765-782`),
-      whose feed is decided at delivery for each viewer, so a viewer that loses the live read stops
-      getting frames while the watch stays up for another; its per-agent events page (`:784-797`), which
-      reads the chat and payload rails directly and returns a payload status and a grant hint naming the
-      agent's owner; the CLI's merged channel and DM history on an elevated profile
-      (`implementations/cli/src/commands/history.ts:448-484`); the `transfer-writer` exchange view and
-      profile, which writes one transcript object; the Manager's transcript staging through the
-      `transfer-reader` profile and `transcript-receive`, a trusted read into that Manager's own staging
-      area that returns a claim and is mapped apart from delivery to a launched seat; the Manager's
-      `slots`, `chat-session-open` and `chat-session-retire`, which main already refuses in user and
-      open mode; the history reader's read of the oldest retained record and a writer's read of the last
-      payload after a lost acknowledgement; and an event writer's own use of the chat stream's state,
-      which a scoped client loses at the switch and measurement 4 must cover with a writer as well as a
-      joiner. The rules above already say what each must do. One more case runs with 3, 4 and 7: a
-      change with compiled and mediated effects that exceeds a credential budget or stops halfway. Pass:
-      either nothing is stored, or it is stored, fenced and reported as not confirmed, with one audit
-      record and a safe recovery (§15.5, §15.6). The size of a credential was measured under Cotal issue
-      11670 for a managed agent. Memory on the broker was measured there for idle clients only. A
+      person as well as both reads behind it; the rest of its routes, the feed's opening snapshot and
+      live taps (`:498-568`, `:625-652`), the roster, membership and channel lists (`:657-686`) and send
+      (`:841-844`), which resolves a DM recipient from the roster; its single-channel history page
+      (`:738-763`), whose answer, timeout and refusal are projected; its live agent-frame watch
+      (`:543-549`, `:765-782`), whose feed is decided at delivery for each viewer, so a viewer that
+      loses the live read stops getting frames while the watch stays up for another; its per-agent
+      events page (`:784-797`), which reads the chat and payload rails directly and returns a payload
+      status and a grant hint naming the agent's owner; the CLI's merged channel and DM history on an
+      elevated profile (`implementations/cli/src/commands/history.ts:448-484`); the `transfer-writer`
+      exchange view and profile, which writes one transcript object; the Manager's transcript staging
+      through the `transfer-reader` profile and `transcript-receive`, a trusted read into that Manager's
+      own staging area that returns a claim and is mapped apart from delivery to a launched seat; the
+      Manager's `slots`, `chat-session-open` and `chat-session-retire`, which main already refuses in
+      user and open mode; the history reader's read of the oldest retained record and a writer's read of
+      the last payload after a lost acknowledgement; and an event writer's own use of the chat stream's
+      state, which a scoped client loses at the switch and measurement 4 must cover with a writer as
+      well as a joiner. The rules above already say what each must do. One more case runs with 3, 4 and
+      7: a change with compiled and mediated effects that exceeds a credential budget or stops halfway.
+      Pass: either nothing is stored, or it is stored, fenced and reported as not confirmed, with one
+      audit record and a safe recovery (§15.5, §15.6). The size of a credential was measured under Cotal
+      issue 11670 for a managed agent. Memory on the broker was measured there for idle clients only. A
       person's session, which also carries the principal route's `owner` rows, memory under
       subscriptions and traffic, and the acceptance of a rule write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
