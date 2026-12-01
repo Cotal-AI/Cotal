@@ -892,8 +892,8 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     s.run(["persona", "create", "beta", "--prompt", "x", "--subscribe", "review", "--space", "rr"]),
   ];
   check("fixture: a prepared space, a registered one and its persona", setup.every((r) => r.status === 0), setup.map(shown));
-  const offered = (words: string[]) => {
-    const r = s.run(["__complete", ...words, ""]);
+  const offered = (words: string[], cursor = "") => {
+    const r = s.run(["__complete", ...words, cursor]);
     const lines = r.stdout.split("\n").filter(Boolean);
     return { ...r, values: lines.filter((line) => !line.startsWith(":")).map((line) => line.split("\t")[0]!), directive: lines.at(-1) };
   };
@@ -901,6 +901,14 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   for (const words of [["config"], ["config", "get"], ["config", "set"], ["status"], ["up"], ["down"], ["watch"], ["history"], ["send"], ["team", "boot"]]) {
     const r = offered([...words, "--space"]);
     check(`${words.join(" ")} --space offers the spaces registered or prepared here`, exactly(r, ["cc", "rr"]), shown(r));
+  }
+  for (const cmd of ["watch", "status"]) {
+    const attached = offered([cmd], "--space=c");
+    check(`${cmd} completes an attached space as one word`, exactly(attached, ["--space=cc", "--space=rr"]), shown(attached));
+  }
+  for (const words of [["watch", "--"], ["version"]]) {
+    const other = offered(words, "--space=c");
+    check("a positional or undeclared option does not offer attached space names", other.status === 0 && !other.values.includes("--space=cc"), shown(other));
   }
   const short = offered(["status", "-s"]);
   check("-s offers them too", exactly(short, ["cc", "rr"]), shown(short));
