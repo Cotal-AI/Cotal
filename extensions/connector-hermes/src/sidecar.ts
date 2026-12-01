@@ -28,6 +28,7 @@ import { gatewayIdle, hermesHookHandle } from "./hermes-hooks.js";
 import { startBridgeServer, type BridgeServer, type ListenBridgePipe } from "./bridge.js";
 import { drainWhileIdle, hermesCommands } from "./commands.js";
 import { startHermesEvents, type HermesEvents } from "./events.js";
+import { hermesNative } from "./native.js";
 import { hermesToolDescriptors } from "./tool-schema.js";
 
 interface Sidecar {
@@ -54,7 +55,9 @@ export function startSidecar(windows?: { onShutdown(): void; listenPipe: ListenB
   // to the message that started the turn. A peer's reply is therefore never a new task for us.
   config.channelRepliesPullOnly = true;
   let bridge: BridgeServer | undefined;
-  const agent = new MeshAgent(config, undefined, { commands: hermesCommands(() => bridge, { managedProfile: opts.managedProfile }) });
+  const agent = new MeshAgent(config, undefined, {
+    commands: { ...hermesCommands(() => bridge, { managedProfile: opts.managedProfile }), native: hermesNative(() => bridge, { managedProfile: opts.managedProfile }) },
+  });
   // The launcher names the turn journal only for an armed event plane; an armed plane without one
   // (a standalone sidecar) has nothing to publish from, so it is refused.
   const armed = eventPlaneArmed(config);

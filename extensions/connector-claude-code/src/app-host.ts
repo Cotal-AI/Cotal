@@ -325,9 +325,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       // so it must not acquire a second delivery hold for context that nobody can receive.
       hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, idle: () => turns?.idle() }) : undefined;
       hooks?.adoptTranscript(binding!.path, "resume");
-      void agent.start();
-      for (let waited = 0; !agent.connected && waited < JOIN_MS; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
-      if (!agent.connected) throw new Error(`the personal conversation did not join within ${JOIN_MS / 1000} s; its identity was retained for exact cleanup`);
+      void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
+      await agent.waitUntilConnected(JOIN_MS);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
         retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });

@@ -4,6 +4,8 @@ import type { NativeDispatcher, NativeReadPage, NativeReadQuery } from "@cotal-a
 import type { AskClaude } from "./claude-initialize.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { readMode } from "./structured-commands.js";
+import type { structuredExtensions } from "./structured-extensions.js";
+import type { StructuredSessionReads } from "./structured-session-reads.js";
 import { record } from "./structured-transport.js";
 
 const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "settings"]);
@@ -73,13 +75,25 @@ function nativePage(query: NativeReadQuery, items: NativeRow[]): NativeReadPage 
 }
 
 /** Read effective state from the running binary. This dispatcher does not offer native writes. */
-export function structuredNative(ask: AskClaude, permissionMode: () => unknown): NativeDispatcher {
+export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
+  extensions?: ReturnType<typeof structuredExtensions>): NativeDispatcher {
   const salt = randomBytes(32);
-  return { kinds: READ_KINDS, async read(query) {
+  const kinds = sessions ? new Set<NativeKind>([...READ_KINDS, "sessions", "history"]) : READ_KINDS;
+  return { get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
+    watchNative: extensions?.watch, async read(query) {
     let items: NativeRow[];
     switch (query.kind) {
       case "mcp": items = mcpRows(await ask({ subtype: "mcp_status" }), salt); break;
       case "settings": items = settingsRows(await ask({ subtype: "get_settings" }), permissionMode(), salt); break;
+      case "extensions": {
+        if (!extensions?.items) throw new Error("Claude Code has not reported its session extensions.");
+        items = extensions.items.map((row) => ({ ...row, id: rowId(salt, "extensions", `${row.category}\0${row.title}`) }))
+          .sort((a, b) => a.title < b.title ? -1 : a.title > b.title ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+        break;
+      }
+      case "sessions": case "history":
+        if (sessions) return sessions.read(query);
+        throw new Error("Claude Code does not serve that native read.");
       default: throw new Error("Claude Code does not serve that native read.");
     }
     return nativePage(query, items);

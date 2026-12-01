@@ -802,7 +802,7 @@ When another process holds it, `up` refuses `CONFLICT`, names the address and th
 launches nothing. A first start names another `--server` as its next step without pinning that
 port. A stack that ran keeps its recorded
 address. On Linux, when nothing listens there and a connection's local end holds the port, the
-refusal says so in place of another process. Only a connection on the bind host's own address or a
+refusal names that connection. A socket can also reserve a port before it starts listening. If the Linux socket tables show no holder, `up` asks you to inspect the address before retrying. Only a connection on the bind host's own address or a
 wildcard counts, so one elsewhere on the machine that shares the port number changes nothing. If
 only closed connections in TIME-WAIT hold a controller stack's recorded address or the address
 for a legacy foreground start, `up` retries the same bind for up to 65 seconds and starts the broker

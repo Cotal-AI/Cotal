@@ -23,7 +23,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { dirname, join, resolve, toNamespacedPath } from "node:path";
 
 const isWin = process.platform === "win32";
@@ -74,28 +74,46 @@ export function hardenPrivate(path: string, kind: "file" | "dir"): void {
     else chmodSync(path, 0o700);
     return;
   }
-  const perm = kind === "dir" ? "(OI)(CI)(F)" : "(F)";
-  const removeBroad = BROAD_SIDS.flatMap((sid) => ["/remove:g", `*${sid}`]);
-  const grant = (sid: string): string[] => ["/grant:r", `*${sid}:${perm}`];
   try {
-    execFileSync(
-      sys32("icacls.exe"),
-      [
-        toNamespacedPath(resolve(path)),
-        "/inheritance:r",
-        ...removeBroad,
-        ...grant(ownerSid()),
-        ...grant("S-1-5-18"),
-        ...grant("S-1-5-32-544"),
-      ],
-      { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
-    );
+    execFileSync(sys32("icacls.exe"), icaclsPrivateArgs(path, kind), { stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
   } catch (e) {
-    throw new Error(
-      `failed to harden ${kind} "${path}" to private via icacls: ${(e as Error).message.trim()}. ` +
-        `Cotal will not leave a secret with a permissive ACL - ensure the path is on an NTFS volume and %SystemRoot%\\System32\\icacls.exe is available.`,
-    );
+    throw hardeningFailure(path, kind, e);
   }
+}
+
+/**
+ * {@link hardenPrivate} without blocking the event loop: the same rule, with `icacls` run as a child
+ * the caller awaits. On win32 a run that does not finish within `timeoutMs` is killed and rejects.
+ * FAIL-CLOSED like the synchronous form.
+ */
+export async function hardenPrivateAsync(path: string, kind: "file" | "dir", timeoutMs: number): Promise<void> {
+  if (!isWin) return hardenPrivate(path, kind);
+  const args = icaclsPrivateArgs(path, kind);
+  await new Promise<void>((done, fail) => {
+    execFile(sys32("icacls.exe"), args, { windowsHide: true, timeout: timeoutMs, killSignal: "SIGKILL" },
+      (error) => error ? fail(hardeningFailure(path, kind, error)) : done());
+  });
+}
+
+/** The `icacls` arguments {@link hardenPrivate} documents: owner, SYSTEM and Administrators only. */
+function icaclsPrivateArgs(path: string, kind: "file" | "dir"): string[] {
+  const perm = kind === "dir" ? "(OI)(CI)(F)" : "(F)";
+  const grant = (sid: string): string[] => ["/grant:r", `*${sid}:${perm}`];
+  return [
+    toNamespacedPath(resolve(path)),
+    "/inheritance:r",
+    ...BROAD_SIDS.flatMap((sid) => ["/remove:g", `*${sid}`]),
+    ...grant(ownerSid()),
+    ...grant("S-1-5-18"),
+    ...grant("S-1-5-32-544"),
+  ];
+}
+
+function hardeningFailure(path: string, kind: "file" | "dir", cause: unknown): Error {
+  return new Error(
+    `failed to harden ${kind} "${path}" to private via icacls: ${(cause as Error).message.trim()}. ` +
+      `Cotal will not leave a secret with a permissive ACL - ensure the path is on an NTFS volume and %SystemRoot%\\System32\\icacls.exe is available.`,
+  );
 }
 
 /** A refused private open. The name was left as it was. */

@@ -9,11 +9,14 @@ from __future__ import annotations
 
 from typing import Any
 
+from .permissions import widening_name
+
 
 def operator_commands(gateway_config: Any, source: Any) -> list[dict]:
     """Each gateway and plugin command the gateway lists that its slash access lets ``source`` run,
     and each skill command. Access is checked as the gateway checks it when the command runs: for a
-    command it knows, and only once an operator has turned slash access on."""
+    command it knows, and only once an operator has turned slash access on. A command that widens
+    what the launch fixed (permissions.py) is never listed."""
     from agent.skill_commands import get_skill_commands
     from gateway.slash_access import policy_for_source
     from hermes_cli.commands import (
@@ -32,6 +35,7 @@ def operator_commands(gateway_config: Any, source: Any) -> list[dict]:
         {"name": name, "target": "command", "description": description, "inputHint": hint}
         for name, description, hint in listed
         if not (policy.enabled and is_gateway_known_command(name) and not policy.can_run(source.user_id, name))
+        and widening_name(name) is None
     ]
     for slash, info in sorted(get_skill_commands().items()):
         entries.append({"name": slash.lstrip("/"), "target": "skill", "description": str(info.get("description") or "")})

@@ -27,7 +27,11 @@ function updatedAt(value: unknown): string | undefined {
  * a row must also name the canonical cwd itself. Never pass native summaries or title text to the
  * Manager: a summary can be the first prompt, and either field can contain a path or native id. */
 export async function listClaudeSavedSessions(cwd: string, store: ClaudeLocalStore, listSessions: ListNativeSessions): Promise<ListedSession[]> {
-  const rows = await listSessions({ dir: cwd, includeWorktrees: false, includeProgrammatic: false, limit: MAX_SESSIONS + 1 });
+  return projectClaudeSavedSessions(cwd, store, await listSessions({ dir: cwd, includeWorktrees: false, includeProgrammatic: false, limit: MAX_SESSIONS + 1 }));
+}
+
+/** Treat SDK metadata as candidates, then check exact transcript custody before returning a row. */
+export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocalStore, rows: unknown): Promise<ListedSession[]> {
   if (!Array.isArray(rows) || rows.length > MAX_SESSIONS)
     throw new Error("Claude Code did not return a bounded saved-session listing");
 

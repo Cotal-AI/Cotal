@@ -167,6 +167,8 @@ exists. On Linux, Claude Code 2.1.332 lists saved sessions for the exact directo
 interactive launch profile. It uses a generic title instead of prompt or transcript text. A
 supported profile with no matching sessions returns an empty list. A connector that does not list
 sessions returns `supported: false` and can still list its seat modes.
+If the Claude connector's required session reader or SDK is missing, the read returns `unavailable`.
+This means the installed reader could not run, not that the profile has no saved sessions.
 
 ```sh
 cotal invoke manager harness-sessions --on <instance> --args '{"agent":"claude","cwd":"/abs/project"}'
@@ -202,7 +204,20 @@ plain `resume` value is unchanged: it still names a session id and still forks.
 
 A Claude saved-session handle starts an interactive fork. It cannot start a structured seat or be
 combined with raw native launch options. Claude gives the fork a new session and leaves the source
-unchanged.
+unchanged. The listing omits the native ID. After a fork, the existing `cotal ps --json` diagnostic
+can report the source session ID in `resume.source`.
+
+A running structured Claude Code 2.1.332 seat on Linux can offer read-only `sessions` and `history`
+in `native-controls` when its local profile already has a session store at launch. These owner reads
+use the seat's exact working directory and profile. Session rows have generic titles and opaque IDs.
+Read `sessions` first, then pass a row's ID as the `resourceId` for `history`. History shows bounded
+user and assistant text, not tool payloads or reasoning. These reads do not resume or change a session.
+
+After Claude Code reports its session initialization on the first ordinary turn, the structured seat
+can list `extensions` in `native-controls`. This read shows the plugin and skill names Claude reported
+for that session at initialization. Before that observation, the catalog omits `extensions` and the
+read returns `unimplemented`, not an empty list. The snapshot does not report installed inventory,
+paths, versions, or later changes. Reading it does not start a turn, launch Claude Code, or reload a plugin.
 
 `spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
 provisioned. It also refuses any value but the default on a runtime that does not run the seat as

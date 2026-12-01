@@ -26,7 +26,7 @@ import { AGENT_CONTRACTS, nativeRowDefect, type NativeControlsOutput, type Nativ
 import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, as the agent endpoint runs it.
 import { NativeLane } from "../../connector-core/dist/native-lane.js";
-import { AppServerDriver, NATIVE_READ_METHODS } from "../src/app-server.js";
+import { AppServerDriver, AppServerRpcError, NATIVE_READ_METHODS } from "../src/app-server.js";
 import { codexNative, CODEX_NATIVE_KINDS, type NativeHost } from "../src/native.js";
 
 const { check, finish } = createSuite();
@@ -40,7 +40,17 @@ class FakeHost extends EventEmitter implements NativeHost {
   readonly calls: { method: string; params: Record<string, unknown> }[] = [];
   thread: string | undefined = THREAD;
   readonly cwd = CWD;
+  busy = false;
+  /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
+  name: string | null = null;
+  nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
   constructor(public answers: Record<string, (params: Record<string, unknown>) => unknown>) { super(); }
+  async nameThread(threadId: string, name: string): Promise<void> {
+    this.calls.push({ method: "thread/name/set", params: { threadId, name } });
+    if (this.nameAnswer === "rpc-error") throw new AppServerRpcError(-32600, "thread name must not be empty");
+    if (this.nameAnswer === "lost") throw new Error("thread/name/set timed out after 60000ms");
+    if (this.nameAnswer === "ok") this.name = name;
+  }
   async nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
     this.calls.push({ method, params });
     const a = this.answers[method];
@@ -58,6 +68,8 @@ const base = (): Record<string, (p: Record<string, unknown>) => unknown> => ({
   "thread/list": (p) => structuredClone(fixtures[p.archived ? "thread/list archived" : "thread/list"]),
 });
 
+/** `thread/read` of the seat's thread, with the name the fake keeps. */
+const readWithName = (host: FakeHost) => () => { const r = structuredClone(fixtures["thread/read"]) as { thread: { name: string | null } }; r.thread.name = host.name; return r; };
 function laneFor(host: FakeHost): NativeLane {
   const lane = new NativeLane({ warn: (m) => console.log(`  (lane) ${m}`) });
   lane.bindRuntime({ id: "rt-codex", startedAt: 1 });
@@ -83,10 +95,10 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const host = new FakeHost(base());
   const lane = laneFor(host);
   const cat = await read(lane, "catalog");
-  check("the catalog lists the eight kinds Codex reads, in schema order, none writable",
-    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"].map((kind) => ({ kind, writable: false }))),
+  check("the catalog lists the eight kinds Codex reads, in schema order, only sessions writable",
+    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"].map((kind) => ({ kind, writable: kind === "sessions" }))),
     cat.ok ? cat.data : cat);
-  check("the presence flags: native controls served, no native actions", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: false }), lane.flags());
+  check("the presence flags: native controls and native actions served", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: true }), lane.flags());
   for (const kind of ["checkpoints", "rules", "settings"]) {
     const r = await read(lane, kind);
     check(`${kind} is not served: unimplemented`, !r.ok && r.code === "unimplemented", r);
@@ -102,8 +114,11 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   for (const kind of ["mcp", "extensions", "sessions", "tasks", "accounts", "hooks"] as const) {
     const out = await page(lane, kind);
     const defects = out.items.map((r) => nativeRowDefect(kind, r)).filter(Boolean);
-    check(`${kind}: the page passes the row schema, every row offers no action, and nothing private leaks`,
-      valid(out) && defects.length === 0 && out.items.every((r) => r.actions.length === 0) && leaks(out).length === 0, { defects, leaks: leaks(out) });
+    // Only the seat's own session row offers an action, and that action is a rename.
+    const offered = out.items.filter((r) => r.actions.length > 0);
+    const offersOk = kind === "sessions" ? offered.length === 1 && (offered[0] as { current?: true }).current === true && JSON.stringify(offered[0]!.actions) === JSON.stringify([{ action: "session-rename", availability: "enabled" }]) : offered.length === 0;
+    check(`${kind}: the page passes the row schema, only the seat's own session offers a rename, and nothing private leaks`,
+      valid(out) && defects.length === 0 && offersOk && leaks(out).length === 0, { defects, leaks: leaks(out), offered });
   }
 }
 
@@ -127,6 +142,15 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("mcp: needs-auth, connecting, and an unreported status reads unknown with no enabled flag",
     ab.oauth?.connection === "needs-auth" && ab.starting?.connection === "connecting" && ab.gone?.connection === "unknown" && ab.gone.origin === "configured" && !("enabled" in ab.gone) && !("tools" in ab.gone), a.items);
   check("mcp: a server the config does not name is profile scope, and no origin URL is shown", ab.oauth?.scope === "profile" && !JSON.stringify(a).includes("example.com"), ab.oauth);
+  // A server the config names, from a layer Codex reports no origin for or one this seat cannot place, is left out, not guessed.
+  const unplaced = new FakeHost({ ...base(), "config/read": () => {
+    const c = structuredClone(fixtures["config/read"]) as { origins: Record<string, { name: { type: string } }> };
+    for (const k of Object.keys(c.origins)) if (k.startsWith("mcp_servers.web.")) delete c.origins[k];
+    for (const [k, v] of Object.entries(c.origins)) if (k.startsWith("mcp_servers.broken.")) v.name.type = "someFutureLayer";
+    return c;
+  } });
+  const placed = (await page(laneFor(unplaced), "mcp")).items.map((r) => r.title);
+  check("mcp: a configured server whose layer is unreported or unknown is left out", JSON.stringify(placed) === JSON.stringify(["fixture"]), placed);
 }
 
 // ---- extensions -------------------------------------------------------------------------------------
@@ -222,6 +246,14 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const hooks = await page(laneFor(new FakeHost(base())), "hooks");
   check("hooks: the session-start hook names its event, handler kind and trust, not its command, path or hash",
     hooks.items.length === 1 && hooks.items[0]?.event === "sessionStart" && hooks.items[0].scope === "session" && hooks.items[0].editable === false && hooks.items[0].enabled === true && hooks.items[0].description === "Runs a command, not trusted" && leaks(hooks).length === 0, hooks.items);
+  const sources = new FakeHost({ ...base(), "hooks/list": () => {
+    const h = structuredClone(fixtures["hooks/list"]) as { data: { hooks: Record<string, unknown>[] }[] };
+    const one = h.data[0]!.hooks[0]!;
+    h.data[0]!.hooks = [{ ...one, key: "k-mdm", source: "mdm" }, { ...one, key: "k-unknown", source: "unknown" }, { ...one, key: "k-managed", source: "user", isManaged: true }];
+    return h;
+  } });
+  const scoped = (await page(laneFor(sources), "hooks")).items.map((r) => r.scope);
+  check("hooks: a managed source is managed, a source the seat cannot place is left out", JSON.stringify(scoped) === JSON.stringify(["managed", "managed"]), scoped);
 }
 
 // ---- failures, staleness, and the driver's read gate --------------------------------------------
@@ -257,6 +289,116 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("every method the dispatcher used is on the driver's read list",
     [...new Set([...before.calls, ...live.calls].map((c) => c.method))].every((m) => NATIVE_READ_METHODS.has(m)));
   check("every account/read the dispatcher sent asked for no refresh", [live, before].flatMap((h) => h.calls).filter((c) => c.method === "account/read").every((c) => c.params.refreshToken === false));
+}
+
+// ---- session-rename -------------------------------------------------------------------------------
+{
+  const key = (() => { let n = 0; return () => `codex-rename-key-${String(++n).padStart(4, "0")}`; })();
+  const env = (() => { let n = 0; return () => `env-${++n}`; })();
+  async function act(lane: NativeLane, view: Page<"sessions">, resourceId: string, title: string, k = key()) {
+    return lane.act({ runtimeId: "rt-codex", revision: view.revision, key: k, action: "session-rename", resourceId, args: { title } }, budget(), { ...caller, envelopeId: env() });
+  }
+  const setup = () => {
+    const host = new FakeHost(base());
+    host.answers["thread/read"] = readWithName(host);
+    host.answers["thread/list"] = (p) => p.archived ? structuredClone(fixtures["thread/list archived"]) : { data: [], nextCursor: null, backwardsCursor: null };
+    return { host, lane: laneFor(host) };
+  };
+  const names = (h: FakeHost) => h.calls.filter((c) => c.method === "thread/name/set");
+
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const own = view.items.find((r) => r.current)!;
+    const seq = lane.seq;
+    const r = await act(lane, view, own.id, "Release notes for 0.192");
+    check("rename: the seat's own session is renamed, Codex reads the new name back, and the state is applied",
+      r.ok && r.data.state.status === "applied" && host.name === "Release notes for 0.192" && names(host).length === 1 && names(host)[0]!.params.threadId === THREAD && lane.seq > seq, { r, calls: names(host) });
+    const again = await page(lane, "sessions");
+    check("rename: the next read shows the new title on the same row id", again.items.find((x) => x.current)?.title === "Release notes for 0.192" && again.items.find((x) => x.current)?.id === own.id, again.items);
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const archived = view.items.find((r) => r.state === "archived")!;
+    const r = await act(lane, view, archived.id, "Someone else's");
+    check("rename: an archived session offers nothing, and a rename of it is refused before Codex is asked", !r.ok && r.code === "failed-precondition" && names(host).length === 0 && archived.actions.length === 0, r);
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const own = view.items.find((r) => r.current)!;
+    const slash = await act(lane, view, own.id, "/approvals never");
+    const url = await act(lane, view, own.id, "see https://example.test/x");
+    check("rename: a slash command or a URL as a title is refused bad-request, and nothing is sent",
+      slash.ok && slash.data.state.status === "refused" && slash.data.state.code === "bad-request" && url.ok && url.data.state.status === "refused" && url.data.state.code === "bad-request" && names(host).length === 0, { slash, url });
+    host.busy = true;
+    const busy = await act(lane, view, own.id, "During a turn");
+    host.busy = false;
+    check("rename: while a turn runs it is refused failed-precondition, and nothing is sent", busy.ok && busy.data.state.status === "refused" && busy.data.state.code === "failed-precondition" && names(host).length === 0, busy);
+    host.nameAnswer = "rpc-error";
+    const refused = await act(lane, view, own.id, "Codex says no");
+    check("rename: Codex's error answer is refused, nothing changed, and Codex's words stay out of the reply",
+      refused.ok && refused.data.state.status === "refused" && !JSON.stringify(refused).includes("must not be empty") && host.name === null, refused);
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const own = view.items.find((r) => r.current)!;
+    host.nameAnswer = "lost";
+    const lost = await act(lane, view, own.id, "Lost answer");
+    check("rename: a request Codex never answered leaves the outcome unknown, not refused", lost.ok && lost.data.state.status === "unknown", lost);
+    host.nameAnswer = "ok";
+    const next = await act(lane, view, own.id, "After the lost one");
+    check("rename: an unknown rename keeps the slot, so a second write is refused until it settles", !next.ok && next.code === "unavailable" && names(host).length === 1, next);
+    // The lost rename did land: Codex reports the name, and the unknown action settles applied.
+    host.name = "Lost answer";
+    host.emit("native", "thread/name/updated", { threadId: THREAD, threadName: "Lost answer" });
+    const k = (lost.ok ? lost.data.key : "") as string;
+    const state = lane.state({ runtimeId: "rt-codex", key: k }, caller);
+    check("rename: Codex's thread/name/updated with the new name settles the unknown rename applied, and frees the slot",
+      state.ok && state.data.state.status === "applied", state);
+    const after = await act(lane, await page(lane, "sessions"), own.id, "After it settled");
+    check("rename: once settled, the next rename runs", after.ok && after.data.state.status === "applied" && names(host).length === 2, after);
+    const same = await act(lane, await page(lane, "sessions"), own.id, "After it settled");
+    check("rename: the title the session already has is refused, since its read-back would prove nothing", same.ok && same.data.state.status === "refused" && same.data.state.code === "failed-precondition" && names(host).length === 2, same);
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const own = view.items.find((r) => r.current)!;
+    host.nameAnswer = "ignored";
+    const ignored = await act(lane, view, own.id, "Never kept");
+    check("rename: an answered rename that Codex does not read back is unknown, never applied", ignored.ok && ignored.data.state.status === "unknown", ignored);
+    host.emit("native", "thread/name/updated", { threadId: "01a230c0-0000-7000-8000-00000000ffff", threadName: "Never kept" });
+    host.emit("native", "thread/name/updated", { threadId: THREAD, threadName: "Something else" });
+    const still = lane.state({ runtimeId: "rt-codex", key: ignored.ok ? ignored.data.key : "" }, caller);
+    check("rename: a name report for another thread, or another name, settles nothing", still.ok && still.data.state.status === "unknown", still);
+  }
+  {
+    const { host, lane } = setup();
+    const view = await page(lane, "sessions");
+    const own = view.items.find((r) => r.current)!;
+    host.emit("native", "thread/name/updated");
+    const stale = await act(lane, view, own.id, "Stale view");
+    check("rename: a view made stale by a native change is refused before Codex is asked", !stale.ok && stale.code === "failed-precondition" && names(host).length === 0, stale);
+    const fresh = await page(lane, "sessions");
+    host.thread = "01a230c0-0000-7000-8000-00000000ffff";
+    const swapped = await act(lane, fresh, own.id, "Thread restarted");
+    check("rename: after the seat's thread changes, the old row is refused at use", swapped.ok && swapped.data.state.status === "refused" && swapped.data.state.code === "failed-precondition" && names(host).length === 0, swapped);
+    host.thread = THREAD;
+    const k = key();
+    const first = await lane.act({ runtimeId: "rt-codex", revision: fresh.revision, key: k, action: "session-rename", resourceId: own.id, args: { title: "Once" } }, budget(), { ...caller, envelopeId: "env-same" });
+    const replay = await lane.act({ runtimeId: "rt-codex", revision: fresh.revision, key: k, action: "session-rename", resourceId: own.id, args: { title: "Once" } }, budget(), { ...caller, envelopeId: "env-same" });
+    const reuse = await lane.act({ runtimeId: "rt-codex", revision: fresh.revision, key: k, action: "session-rename", resourceId: own.id, args: { title: "Once" } }, budget(), { ...caller, envelopeId: "env-other" });
+    check("rename: a redelivered envelope reads the first answer, a new envelope with the same key is refused, and Codex is asked once",
+      first.ok && first.data.state.status === "applied" && replay.ok && replay.data.state.status === "applied" && !reuse.ok && reuse.code === "failed-precondition" && names(host).length === 1, { first, replay, reuse });
+  }
+  {
+    const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+    const other = await driver.nameThread(THREAD, "x").then(() => "sent", (e: Error) => e.message);
+    check("the driver names only its own running thread", other === "only the seat's own thread is named", other);
+  }
 }
 
 finish();

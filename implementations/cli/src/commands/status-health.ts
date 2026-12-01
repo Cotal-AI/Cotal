@@ -70,6 +70,7 @@ import { instanceProjection, serviceInstances } from "../lib/service-instances.j
 import { readStackJournal, STACK_DEFINITION, stackRootGone, stackStartedWithoutManager, unusableStackJournal } from "../lib/stack-journal.js";
 import { askManager } from "@cotal-ai/workspace/control";
 import { managerStopImpactFacts } from "./status-stop-impact.js";
+import { usesRecordedBroker } from "./status-legacy.js";
 import { type Selected, type SelectedPreflight, type SelectedResult, type StatusResult, UnregisteredRoot } from "./status-model.js";
 
 /** The lease `holder` the delivery daemon THIS WORKSPACE launched would write, or `undefined` when it
@@ -469,7 +470,7 @@ async function managerHealth(target: MeshTarget, context: LocalProcessContext, c
     if (!noService) return { name: "manager", verdict: "refused", facts };
     const liveRecord = record.kind === "live";
     const hasLease = facts.some((fact) => fact.startsWith("lease holder "));
-    if (!liveRecord && !hasLease) {
+    if (!liveRecord && !hasLease && usesRecordedBroker(target)) {
       try {
         const journal = readStackJournal(context.root)?.journal;
         const pin = verifyIdentityPin(localProcessPath(MANAGER_OMITTED, context));
@@ -645,7 +646,8 @@ async function brokerHealth(target: MeshTarget, preflight: SelectedPreflight, st
     return { name: "broker", verdict: "refused", facts: ["registered address unavailable", "invalid broker address"] };
   try {
     const context = { root: target.root, space: target.space };
-    const journal = readStackJournal(target.root)?.journal;
+    const recorded = usesRecordedBroker(target);
+    const journal = recorded ? readStackJournal(target.root)?.journal : undefined;
     const serverKey = brokerUrlKey(target.server);
     if (journal?.space === target.space && brokerUrlKey(journal.server) === serverKey) {
       const member = journal.members.find((row) => row.role === "broker");
@@ -654,7 +656,7 @@ async function brokerHealth(target: MeshTarget, preflight: SelectedPreflight, st
       if (!instance || observed && ["gone", "foreign-pid", "previous-boot"].includes(observed))
         return { name: "broker", verdict: "absent", facts: [`registered ${address}`, observed ?? "no local instance"] };
       if (observed !== "running") return { name: "broker", verdict: "refused", facts: [`registered ${address}`, `local process ${observed}`] };
-    } else if (target.origin === "up" && target.mode !== "user" && (target.recordedServer === undefined || brokerUrlKey(target.recordedServer) === serverKey)) {
+    } else if (recorded && target.origin === "up" && target.mode !== "user") {
       const record = processRecord(NATS_PIDFILE, context);
       const verdict = processVerdict(record);
       if (verdict) return { name: "broker", verdict, facts: [`registered ${address}`, ...pidFacts(record), ...(record.kind === "dead" ? ["stale pidfile"] : [])] };

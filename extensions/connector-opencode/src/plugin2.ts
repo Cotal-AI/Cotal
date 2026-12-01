@@ -589,7 +589,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     if (e.kind !== "primary") return;
     const model = `${e.model.providerID}/${e.model.id}`;
     commands.modelRan(model);
-    void agent.setModel(model, e.model.variant);
+    return agent.setModel(model, e.model.variant);
   });
 
   // Surface the running tool as presence activity — parity with 1.x's `tool.execute.before`.

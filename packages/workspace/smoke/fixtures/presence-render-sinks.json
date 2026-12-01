@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1235,
+    "total": 1237,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 25,
-    "non-render/control": 990
+    "non-render/control": 992
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -24,6 +24,20 @@
     }
   ],
   "entries": [
+    {
+      "path": "implementations/cli/src/console/root.tsx",
+      "kind": "derived-output",
+      "anchor": "mesh={mesh}",
+      "class": "non-render/control",
+      "rationale": "The prop identifies the mesh for a transport diagnostic, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/console/root.tsx",
+      "kind": "derived-output",
+      "anchor": "{mesh}",
+      "class": "non-render/control",
+      "rationale": "The expression forwards the mesh name to the space picker for a transport diagnostic."
+    },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "status-token",

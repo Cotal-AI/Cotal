@@ -823,13 +823,14 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // turns into the same 400 and the same operator line every other refusal gets.
       canonicalChannel(channel);
       try {
+        const target = { servers: server, space, tls: conn.tls, channel };
         // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
         // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
         const result = user
           ? await userViewAuth(conn, "channel-purger").then((p: UserViewAuth) =>
-              clearChannel({ servers: server, space, channel, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
+              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
             )
-          : await clearChannel({ servers: server, space, channel, creds: purgeCreds });
+          : await clearChannel({ ...target, creds: purgeCreds });
         return json(res, { ok: true, ...result });
       } catch (e) {
         res.writeHead(400, { "content-type": "application/json" });

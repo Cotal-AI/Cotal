@@ -2,10 +2,12 @@
  * The Codex native rows (SPEC 13.22, revision 11): pure projections of what `codex app-server`
  * answers (codex-cli 0.172.0) onto the closed row model. Nothing here talks to Codex.
  *
- * A projection keeps only what the row model has a field for, and only what Codex reported:
- * an unknown value is left out, never guessed. Free text is cut to one sanitized line, so a row
- * never carries a path, a URL, a command line, a native id, an email address or a workspace name.
- * Every row offers no action.
+ * A projection keeps only what the row model has a field for, and only what Codex reported: an
+ * unknown value is left out, never guessed, and a row whose required field Codex did not report is
+ * left out. No field copies a native path, URL, command line, native id, email address or workspace
+ * name. Free text (a session title from Codex's preview of its first message, a goal's objective, a
+ * skill's or plugin's description) is Codex's own or the user's words, cut to one line with control
+ * characters removed, and is shown as it is. Every row offers no action.
  */
 import type {
   NativeAccountRow, NativeExtensionRow, NativeHistoryRow, NativeHookRow, NativeLimitRow, NativeMcpConnection, NativeMcpRow,
@@ -42,17 +44,17 @@ const CONNECTION: Record<string, NativeMcpConnection> = {
   connected: "connected", starting: "connecting", notStarted: "disconnected", cancelled: "disconnected",
   authenticationRequired: "needs-auth", failed: "failed", disabled: "disabled",
 };
-/** The scope of a Codex config layer, by its source type. */
-function layerScope(type: unknown): NativeScope {
-  if (type === "sessionFlags") return "session";
-  if (type === "project") return "project";
-  if (type === "user" || type === "system" || type === "packagedDefaults") return "profile";
-  return "managed";
-}
+/** The scope of each Codex config layer, by its source type (codex-cli 0.172.0 `ConfigLayerSource`).
+ *  A type not listed here has no scope this seat can name. */
+const LAYER_SCOPE: Record<string, NativeScope> = {
+  sessionFlags: "session", project: "project", user: "profile", system: "profile", packagedDefaults: "profile",
+  mdm: "managed", enterpriseManaged: "managed", legacyManagedConfigTomlFromFile: "managed", legacyManagedConfigTomlFromMdm: "managed",
+};
 
 /** The MCP servers the seat's thread runs: `mcpServerStatus/list` for that thread, with each
  *  server's transport and scope from `config/read`. A plugin's server, which the config does not
- *  name, is `profile`. `tools` is counted only for a connected server. */
+ *  name, is `profile`, as plugins install into the seat's own Codex home. A server the config names
+ *  without a layer this seat can place is left out. `tools` is counted only for a connected server. */
 export function mcpRows(status: unknown, config: unknown, idOf: (name: string) => string): NativeMcpRow[] {
   const servers = list(record(status)?.data, "mcpServerStatus/list");
   const configured = record(record(record(config)?.config)?.mcp_servers) ?? {};
@@ -64,7 +66,8 @@ export function mcpRows(status: unknown, config: unknown, idOf: (name: string) =
     const def = record(configured[name]);
     const transport = def?.url !== undefined || (def === undefined && str(s.httpOrigin)) ? "http" : def?.command !== undefined ? "stdio" : "other";
     const origin = Object.entries(origins).find(([k]) => k.startsWith(`mcp_servers.${name}.`))?.[1];
-    const scope = origin ? layerScope(record(record(origin)?.name)?.type) : "profile";
+    const scope = origin ? LAYER_SCOPE[String(record(record(origin)?.name)?.type)] : def === undefined ? "profile" : undefined;
+    if (!scope) continue;
     const runtime = typeof s.runtimeStatus === "string" ? CONNECTION[s.runtimeStatus] : undefined;
     const connection = runtime ?? "unknown";
     const tools = connection === "connected" && record(s.tools) ? Object.keys(record(s.tools)!).length : undefined;
@@ -241,12 +244,16 @@ export function limitRows(limits: unknown, idOf: (native: string) => string): Na
 
 // ---- hooks --------------------------------------------------------------------------------------
 
-const HOOK_SCOPE: Record<string, NativeScope> = { sessionFlags: "session", project: "project", user: "profile", system: "profile", plugin: "profile" };
+const HOOK_SCOPE: Record<string, NativeScope> = {
+  sessionFlags: "session", project: "project", user: "profile", system: "profile", plugin: "profile",
+  mdm: "managed", cloudRequirements: "managed", cloudManagedConfig: "managed", legacyManagedConfigFile: "managed", legacyManagedConfigMdm: "managed",
+};
 const HANDLERS: Record<string, string> = { command: "Runs a command", mcpTool: "Calls an MCP tool", prompt: "Adds a prompt", agent: "Runs an agent" };
 const TRUST: Record<string, string> = { managed: "managed", untrusted: "not trusted", trusted: "trusted", modified: "changed since it was trusted" };
 
 /** The hooks Codex runs on the seat's thread (`hooks/list`). A row names the event, what kind of
- *  handler it runs and whether it is trusted, never the command, its path or its arguments. */
+ *  handler it runs and whether it is trusted, never the command, its path or its arguments. A hook
+ *  from a source this seat cannot place is left out. */
 export function hookRows(hooks: unknown, idOf: (native: string) => string): NativeHookRow[] {
   const rows: NativeHookRow[] = [];
   for (const entry of list(record(hooks)?.data, "hooks/list").map(record)) {
@@ -254,11 +261,12 @@ export function hookRows(hooks: unknown, idOf: (native: string) => string): Nati
       const key = str(h?.key);
       const event = typeof h?.eventName === "string" && /^[^\s\p{C}]{1,80}$/u.test(h.eventName) ? h.eventName : undefined;
       if (!h || !key || !event) continue;
-      const managed = h.isManaged === true;
+      const scope = h.isManaged === true ? "managed" : HOOK_SCOPE[String(h.source)];
+      if (!scope) continue;
       const description = oneLine([HANDLERS[String(h.handlerType)], TRUST[String(h.trustStatus)]].filter(Boolean).join(", "), 240);
       rows.push({
         id: idOf(key), title: oneLine(`${event} hook`, 120)!, ...(description ? { description } : {}),
-        scope: managed ? "managed" : HOOK_SCOPE[String(h.source)] ?? "managed", actions: [], event,
+        scope, actions: [], event,
         ...(typeof h.enabled === "boolean" ? { enabled: h.enabled } : {}), editable: false,
       });
     }

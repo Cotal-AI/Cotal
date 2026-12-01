@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
-import { AGENT_CONTRACTS, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
+import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
+import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "../src/saved-session-record.js";
+import { claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
+import { structuredExtensions } from "../src/structured-extensions.js";
 
 const hidden = "fixture-secret-value";
 const accountKey = { apiKey: hidden };
@@ -70,4 +76,103 @@ await assert.rejects(native.read({ kind: "history", resourceId: "foreign-private
 await assert.rejects(native.read({ kind: "limits", limit: 20 }), /does not serve/);
 assert.ok(called.every((name) => ["get_settings", "mcp_status"].includes(name)));
 
-console.log("structured-native.smoke: 4 groups passed (catalog, paging and privacy, settings, refusal)");
+const init = { type: "system", subtype: "init", session_id: "target", cwd: "/workspace", claude_code_version: "2.1.332" };
+const extensionSnapshot = structuredExtensions("target", "/workspace");
+const passive = structuredNative(async () => { throw new Error("Reads must not call native control"); }, () => "default", undefined, extensionSnapshot);
+let changes = 0;
+passive.watchNative?.(() => { changes++; });
+const extensions = () => passive.read({ kind: "extensions", limit: 10 });
+for (const frame of [{ ...init, plugins: [] }, { ...init, cwd: "/sibling", plugins: [], skills: [] },
+  { ...init, session_id: "other", plugins: [], skills: [] }, { ...init, parent_tool_use_id: "subagent", plugins: [], skills: [] },
+  { ...init, plugins: [], skills: Array(257).fill("skill") }, { ...init, plugins: [{ name: "/private/path" }], skills: [] }]) {
+  extensionSnapshot.observe(frame);
+  assert.ok(!passive.kinds.has("extensions"));
+  await assert.rejects(extensions(), /has not reported/);
+}
+extensionSnapshot.observe({ ...init, plugins: [{ name: "plugin", path: "/private/path", version: hidden }, { name: "plugin" }, { name: "https://bad.test" }],
+  skills: ["plugin:greet", "greet", "bad\n", "/private/skill"], slash_commands: ["not-a-skill"], plugin_errors: [{ message: hidden }] });
+assert.ok(passive.kinds.has("extensions"));
+const observed = await extensions();
+checkRows("extensions", observed.items);
+assert.deepEqual(observed.items.map((row) => row.title), ["greet", "plugin", "plugin:greet"]);
+assert.doesNotMatch(JSON.stringify(observed), /fixture-secret|private\/|not-a-skill|https:/);
+assert.ok(observed.items.every((row) => row.scope === "session" && !row.actions.length && !("enabled" in row) && !("version" in row) && !("origin" in row)));
+extensionSnapshot.observe({ ...init, plugins: [], skills: [] });
+assert.deepEqual(await extensions(), observed);
+assert.equal(changes, 1);
+const emptySnapshot = structuredExtensions("target", "/workspace");
+emptySnapshot.observe({ ...init, plugins: [], skills: [] });
+const emptyNative = structuredNative(async () => { throw new Error("No native call"); }, () => "default", undefined, emptySnapshot);
+assert.ok(emptyNative.kinds.has("extensions"));
+assert.deepEqual((await emptyNative.read({ kind: "extensions", limit: 10 })).items, []);
+
+const sessionId = "aade6c98-ea3f-4f4d-8d37-2b7c0e76a4a8";
+const messageId = "d59fd1fb-b8b5-48ef-b31d-cd76daef67a4";
+const opaqueMessageId = "opaque-history-row-1234";
+const message = (content: unknown) => ({
+  type: "assistant", session_id: sessionId, uuid: messageId,
+  message: { role: "assistant", content, apiKey: hidden },
+});
+const projectHistory = (raw: unknown) => claudeHistoryRow(raw, sessionId, (uuid) => {
+  assert.equal(uuid, messageId);
+  return opaqueMessageId;
+});
+const reply = projectHistory(message([
+  { type: "thinking", thinking: hidden },
+  { type: "text", text: "A\u0000B\nC" },
+  { type: "tool_use", input: { value: hidden } },
+  { type: "text", text: "D\u2028E" },
+]));
+assert.ok(reply);
+assert.deepEqual(reply, { id: opaqueMessageId, title: "Assistant message", scope: "session", actions: [],
+  role: "assistant", text: "A B\nC\nD E" });
+checkRows("history", [reply]);
+assert.equal(projectHistory(message([{ type: "tool_result", content: hidden }])), undefined);
+assert.equal(projectHistory({ ...message(hidden), type: "system" }), undefined);
+assert.throws(() => projectHistory({ ...message("answer"), session_id: messageId }), /expected session/);
+assert.throws(() => projectHistory({ ...message("answer"), type: "user" }), /mismatched message role/);
+assert.throws(() => projectHistory(message([{ type: "text", text: false }])), /invalid text block/);
+
+const long = projectHistory(message("🙂".repeat(AGENT_NATIVE_HISTORY_TEXT_MAX + 1)));
+assert.ok(long?.cut);
+assert.equal([...long.text].length, AGENT_NATIVE_HISTORY_TEXT_MAX);
+checkRows("history", [long]);
+if (process.platform === "linux") {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "claude-history-custody-")));
+  try {
+    const cwd = join(root, "exact"), otherCwd = join(root, "other"), profile = join(root, "profile");
+    await mkdir(profile);
+    const store = await claudeLocalStore(cwd, { CLAUDE_CONFIG_DIR: profile });
+    assert.ok(store);
+    await mkdir(store.project, { recursive: true });
+    const path = join(store.project, `${sessionId}.jsonl`);
+    const nativeMessage = (folder: string, id = sessionId) => JSON.stringify({ type: "user", cwd: folder, sessionId: id });
+    const clean = `${nativeMessage(cwd)}\n`;
+    await writeFile(path, clean);
+    const snapshot = await claudeRecordSnapshot(store, cwd, sessionId);
+    assert.equal(snapshot?.bytes.toString(), clean);
+    assert.equal(snapshot?.revision, await claudeRecordRevision(store, cwd, sessionId));
+
+    const padding = JSON.stringify({ type: "metadata", text: "x".repeat(64 * 1024) });
+    for (const foreign of [nativeMessage(otherCwd), nativeMessage(cwd, messageId)]) {
+      await writeFile(path, `${clean}${padding}\n${foreign}\n`);
+      assert.ok(await claudeRecordRevision(store, cwd, sessionId));
+      assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    }
+    await writeFile(path, clean.trimEnd());
+    assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    await writeFile(path, `${clean}${"x".repeat(1024 * 1024)}\n`);
+    assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+
+    await writeFile(path, clean);
+    const alias = join(root, "alias");
+    await link(path, alias);
+    assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    await rm(path);
+    await symlink(alias, path);
+    assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+}
+console.log(`structured-native.smoke: 5 groups passed (catalog, paging and privacy, settings, refusal, history projection); Linux snapshot custody ${process.platform === "linux" ? "passed" : "skipped"}`);

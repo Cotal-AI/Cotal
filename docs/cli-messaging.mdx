@@ -28,6 +28,7 @@ and `USAGE_INVALID` (exit 1, without the command's help) for a directory, invali
 that is empty or contains only whitespace.
 The file refusal names the space passed with `--space`, even if it is not registered. Without that option, it names the space when local records identify one. The retry
 uses a quoted body and keeps the destination and any `--space`, `--server` and `--creds` options.
+For a participant named `@reviewer`, use `--to @@reviewer`. A suggested body retry keeps both `@` characters so it still looks up `@reviewer`.
 If the original send used local space selection without a server or credentials override, the retry names that space so a later selection change does not redirect the message. It also keeps `--json` or `--plain` and any `--verbose` flag.
 If the destination is missing, add one destination option and value before any `--` separator.
 If several are present, keep only the intended one. Leave the body and other options unchanged.

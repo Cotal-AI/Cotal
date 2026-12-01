@@ -58,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 129 : 131;
+const EXPECTED = process.platform === "win32" ? 131 : 133;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -544,6 +544,15 @@ try {
   const empty = await run(["send", "-c", "general", "", "--json"]);
   check("an empty quoted body says the message is empty and suggests the same channel",
     empty.code === 1 && empty.stdout.includes('"message":"the message is empty"') && empty.stdout.includes('run `cotal send -c general --json \\"<message>\\"`'), empty);
+  for (const body of [[], ["--file", "absent-fixture.txt"]]) {
+    const refused = await run(["send", "--to", "@@absent-fix", "--space", space, "--json", ...body]);
+    const remedy = JSON.parse(refused.stdout).error?.remedy ?? "";
+    const command = /run `cotal (send [^`]+)`/.exec(remedy)?.[1];
+    const retry = command ? await run(execWords(command.replace("<message>", "fixture"))) : undefined;
+    const result = retry && JSON.parse(retry.stdout);
+    check(`the ${body.length ? "missing file" : "missing body"} retry looks up the literal @ name in the original space`,
+      retry?.code === 2 && result?.error?.code === "TARGET_NOT_FOUND" && result.target?.name === "@absent-fix" && result.target?.space === space);
+  }
   // An empty recipient used to be told to choose one body, with a `-t` remedy whatever flag was given.
   const blanks = await Promise.all([["-t", ""], ["--to=", null], ["-r", ""], ["-c", "#"]].map(([option, value]) => run(["send", option!, ...(value === null ? [] : [value!]), "x", "--json"])));
   check("an empty --to, --role or --channel value is refused for that flag, with a remedy that keeps it",

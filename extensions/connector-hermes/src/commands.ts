@@ -86,7 +86,7 @@ async function switchModel(bridge: BridgeServer, model: string | undefined, vari
   try {
     ran = await bridge.ask("model", { ...(model !== undefined ? { model } : {}), ...(variant !== undefined ? { variant } : {}) });
   } catch (e) {
-    if (e instanceof GatewayRefused) throw new CommandRefused(e.code, e.message);
+    if (e instanceof GatewayRefused && e.code !== "bad-request") throw new CommandRefused(e.code, e.message);
     throw e;
   }
   if (typeof ran.model !== "string" || !ran.model || (ran.variant !== undefined && typeof ran.variant !== "string"))

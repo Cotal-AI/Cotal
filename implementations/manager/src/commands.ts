@@ -358,6 +358,11 @@ function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }
   return true;
 }
 
+async function reportManagerBrokerUnavailable(): Promise<void> {
+  if (!process.connected || !process.send) return;
+  await new Promise<void>(resolve => process.send!({ kind: "manager-start-failure", code: "space-unavailable" }, () => resolve()));
+}
+
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
 export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<ApplicationPathRead>): Promise<void> {
   return runManager(args, "auto", undefined, readApplicationPath);
@@ -473,7 +478,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
           material = refreshed;
           return creds;
         },
-        tlsRequired: target.tlsRequired,
+        tlsRequired: target.tlsRequired, onBrokerUnavailable: args.values["machine-parent"] === true ? reportManagerBrokerUnavailable : undefined,
         evict: async (principals) => (await maintain("evict-family-principal", state.instanceId, [...principals])).evictions!.map((e) => e.verifiedGone),
         reconcileForeignRegistration: async (instanceId) => { await maintain("reconcile-registration", instanceId); },
       });

@@ -1390,7 +1390,7 @@ The JSON `spaceStreams.root` and `spaceStreams.stack` fields are `null` in that 
 When permission to read a selected local space's broker PID file is denied, `status` keeps the
 rest of the report and exits `4`. The warning names the unreadable record, and Next says which
 permissions to restore. A roster read that needs the same file refuses with `PERMISSION_DENIED`.
-Check that your account can read the file and enter its parent directories. If `ps` or `history` finds a directory at the broker PID file path, it refuses with `CONFLICT` (exit 2) and names the path to inspect. The directory and registration are left untouched.
+Check that your account can read the file and enter its parent directories. If `ps` or `history` finds a directory at the broker PID file path, it refuses with `CONFLICT` (exit 2) and names the path to inspect. Too many symbolic links along the PID file path produce the same refusal. `status` keeps the rest of its report and names the path to inspect. These reads leave the path and registration untouched. When `--server` selects a different address, the connection check probes that broker without using the recorded broker's PID file or stack journal.
 A failed connection does not establish that the broker process stopped.
 
 
@@ -1449,7 +1449,7 @@ catalogs, status names both and marks which one spawn launches from. A green `de
 passes the same agent-file loader spawn uses; a present but invalid file is reported as invalid.
 
 `cotal status --components` prints the report, then a fail-loud per-component health pass. It takes
-no `--json`, `--plain` or `--all`. If you pass both output flags, remove both to run the component check. The refusal's retry keeps the explicit space and broker address.
+no `--json`, `--plain` or `--all`. If you pass both output flags, remove both to run the component check. The refusal's retry keeps the explicit space and broker address. If you also passed `--on` or `--creds`, the refusal explains that component checks do not support those options. It does not suggest running a check that drops your selection.
 It reads **each
 component's own control surface**, rather than treating a PID, a lease, or a successful probe of a
 sibling as proof that the component serves. It prints one of `serving`, `absent`, `not-serving`, or
@@ -1460,7 +1460,9 @@ The dashboard check identifies service instances by their recorded dashboard ada
 If this account lacks read access to a registration file, the target row reports `PERMISSION_DENIED` and names the file. Malformed registration data reports `SCHEMA_INVALID`. Both refuse the component check with exit 3.
 The component pass uses the same selected space as the report above it. On open and static-auth meshes,
 the broker row uses the same connection check as the report. A trailing slash in the broker URL does
-not change which startup records the pass reads. If a nonempty legacy broker PID file contains a malformed
+not change which startup records the pass reads. When `--server` selects a different broker,
+the broker row and the check for an intentionally omitted manager ignore the original stack's startup records.
+If a nonempty legacy broker PID file contains a malformed
 process ID, the broker row says `unattributable pidfile` and the check exits 3.
 If the PID file path is a directory, status leaves it untouched and reports the parts it could read.
 Infrastructure status exits 4; component status marks the broker check `refused` and exits 3.

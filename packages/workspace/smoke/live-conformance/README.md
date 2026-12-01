@@ -90,7 +90,7 @@ The scripted provider route creates the MCP, skill and settings fixtures in a pr
 
 Codex runs its own cells 16 to 24 against its real app-server, from `codex-native-cells.ts`:
 
-16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits` and `hooks`, none writable, and a second owner connection reads the same.
+16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits` and `hooks`, with only `sessions` writable, and a second owner connection reads the same.
 17. A restricted static observer cannot read Codex's native controls.
 18. The seat's own Cotal MCP server reads connected over HTTP with its tools, and no URL or token.
 19. The skills Codex lists match the skills `commands` runs, with no path, action or catalog plugin.
@@ -98,7 +98,7 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 21. Codex lists no checkpoints.
 22. The account carries no identity, limits are a percent or refused without a login, hooks are read-only, `settings` and `rules` are not served, and a locked option still refuses a wider value.
 23. The thread's tasks offer no stop.
-24. A read pinned to another runtime is refused, two owners read one view, a finished turn makes the earlier view's revision and cursor stale, and `native-action` is `unimplemented`.
+24. A read pinned to another runtime is refused, a second owner connection reads the same view, and a finished turn makes the earlier view's revision and cursor stale, so a rename on it is refused. Only the seat's own session offers `session-rename`. A slash command or a URL as a title is refused with nothing written. Two owner connections racing one rename write exactly one line to that seat's `session_index.jsonl`, and the second connection reads the new title back.
 
 Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
 
@@ -116,6 +116,22 @@ Run the Jcode native cases with Jcode v0.99.0 on `PATH`:
 
 ```sh
 COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=jcode packages/workspace/smoke/live-conformance/run.sh
+```
+
+Hermes uses the same native cell numbers, on a managed profile:
+
+16. The native catalog lists `mcp`, `extensions`, `sessions` (writable), `history` and `settings`, each read answers, the six other kinds are refused, and a second owner connection agrees.
+17. The restricted static observer cannot call the read, and no session id, path, server command or key appears in a reply.
+18. The launch profile reads as an empty MCP list. After a fixture is added to the profile, a server the gateway has not started reads `unknown` and a disabled one `disabled`, without a command or an offered write.
+19. The Cotal plugin reads as an installed, enabled plugin, and skills are never reported as plugins. No install or reload is offered.
+20. Two sessions are listed, and the current one's saved history pages one row at a time under one revision to the assistant's token. An unknown session is refused.
+21. Checkpoints are refused, and `commands` never lists `/yolo`.
+22. A seat launched with `askPermissions` reads its approval mode as `manual` and read-only. `/yolo`, `/YOLO@cotal`, `/approve always` and `/memory approval off` turns are refused, the mode is unchanged, and the next dangerous command still asks.
+23. Tasks are refused.
+24. A stale runtime is refused. Archiving the current session is locked, and a slash title is refused. Two owner connections send one rename with one key: one applies, the other is refused, and the second owner reads the title back. The profile's `state.db`, read with sqlite, shows exactly that session renamed. Archive and unarchive land on that session alone.
+
+```sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24 packages/workspace/smoke/live-conformance/run.sh
 ```
 
 ## The scripted provider

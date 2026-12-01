@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, posix, win32 } from "node:path";
 import { defaultAgentType } from "@cotal-ai/workspace";
@@ -39,7 +39,8 @@ interface Run {
 // test — so the CLI under test always gets a COTAL_*-scrubbed base env. Cells that need a
 // COTAL_* var (the forged-marker cells) inject it deliberately on top.
 const initialCwd = process.cwd();
-const privateHome = track(mkdtempSync(join(tmpdir(), "seed-home-")));
+const physicalTmp = realpathSync(tmpdir());
+const privateHome = track(mkdtempSync(join(physicalTmp, "seed-home-")));
 const HOST_ENV: Record<string, string | undefined> = Object.fromEntries(
   Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_")),
 );
@@ -67,7 +68,7 @@ function fakeCotal(path: string, version: string): void {
   writeFileSync(path, `#!/bin/sh\nprintf '%s\\n' 'cotal-ai ${version}'\n`);
   chmodSync(path, 0o755);
 }
-const freshCfg = (): string => mkdtempSync(join(tmpdir(), "cotal-seed-smoke-"));
+const freshCfg = (): string => mkdtempSync(join(physicalTmp, "cotal-seed-smoke-"));
 const seedDir = (cfg: string) => join(cfg, "cotal", "seed");
 const manifestPath = (cfg: string) => join(cfg, "cotal", "extensions", "extensions.json");
 const readJson = (p: string) => JSON.parse(readFileSync(p, "utf8"));
@@ -92,7 +93,7 @@ export function cleanupScenario(): void {
   process.chdir(initialCwd);
   const errors: unknown[] = [];
   for (const dir of cleanup) {
-    try { rmSync(dir, { recursive: true, force: true }); }
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: process.platform === "win32" ? 10 : 0, retryDelay: 100 }); }
     catch (error) { errors.push(error); }
   }
   if (errors.length) throw new AggregateError(errors, "seed scenario cleanup failed");
