@@ -181,6 +181,17 @@ function hasDaemonConnectIntent(space: string, home: string): boolean {
   return intentSpace(daemonConnectIntentFile(space, home)) === space;
 }
 
+function connectionResult(space: string, home: string, live: Live | undefined): ServiceConnectionResult {
+  const state = live?.state ?? storedServiceState(space, home);
+  const source = live?.source?.state();
+  const reason = source?.state === "unavailable" ? source.reason ?? live?.reason : live?.reason;
+  const remedy = state === "not-requested" ? `run ${codeSpan(daemonCommandCopy("register", home, [["--space", space]]))} first`
+    : state === "not-signed-in" ? live?.remedy : undefined;
+  return { space, state, message: SENTENCE[state], ...(live?.instanceId ? { instanceId: live.instanceId } : {}),
+    ...(remedy !== undefined ? { remedy } : {}),
+    ...((state === "ended" || state === "refused" || computerRegistrationRefusal(reason)) && reason ? { reason } : {}) };
+}
+
 export function createServiceConnections(home: string = homeCotalDir(), observe?: ObserveWrite): ServiceConnections {
   const live = new Map<string, Live>();
   const queue = new Map<string, Promise<unknown>>();
@@ -189,16 +200,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   const registering = new Map<string, AbortController>();
   let closed = false;
 
-  const result = (space: string): ServiceConnectionResult => {
-    const l = live.get(space);
-    const state = l?.state ?? storedServiceState(space, home);
-    const source = l?.source?.state(), reason = source?.state === "unavailable" ? source.reason ?? l?.reason : l?.reason;
-    const remedy = state === "not-requested" ? `run ${codeSpan(daemonCommandCopy("register", home, [["--space", space]]))} first`
-      : state === "not-signed-in" ? l?.remedy : undefined;
-    return { space, state, message: SENTENCE[state], ...(l?.instanceId ? { instanceId: l.instanceId } : {}),
-      ...(remedy !== undefined ? { remedy } : {}),
-      ...((state === "ended" || state === "refused" || computerRegistrationRefusal(reason)) && reason ? { reason } : {}) };
-  };
+  const result = (space: string) => connectionResult(space, home, live.get(space));
   /** One operation per space at a time: concurrent connects share the outcome of the first. */
   const serial = <T>(space: string, op: () => Promise<T>): Promise<T> => {
     const next = (queue.get(space) ?? Promise.resolve()).then(op, op);
