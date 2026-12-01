@@ -550,17 +550,21 @@ Seven rules hold for every row:
    rule needs would not fit the credential, the write is refused, nothing is stored, and the writer is
    told why. A compiled set is lowered as the smaller of an allow list and a wildcard with deny rows,
    which §15.4 permits when every bound is kept. One bound is about later members: a wildcard is kept
-   only where a target that appears later would be allowed by the rules as they stand. A loss of access
-   that nobody wrote, such as a retirement or a lapse, has no write to refuse and is never left in
-   force. Where its exact rows would not fit, the authority issues a credential that fits and allows
-   nothing the decision forbids, by leaving out the whole row being narrowed. That principal then holds
-   less than its rules allow. Its credential is fenced and usable. It is recorded as reduced, which is a
-   different state from a change whose enforcement is not confirmed (§15.5), and shown to its owner and
-   the space owner until someone makes room. A hide is the exception: it is lowered by omission wherever
-   the allowed set can be listed, as "Hidden and absent at the broker" says, even when deny rows would
-   be smaller. Instance admission may narrow a broker route the ceiling already holds. It cannot create
-   a missing route or widen the ceiling. Denial, omission of a row and mediation are three different
-   things and the SPEC text keeps them apart. How many rows fit was measured on main for Cotal issue
+   only where a target that appears later would be allowed by the rules as they stand, which takes a
+   grant as well as the absence of a forbid. A name a rule already covers, such as an absent channel's,
+   is not a later target. It is in the compiled rows now. A loss of access that nobody wrote, such as a
+   retirement or a lapse, has no write to refuse and is never left in force. Where its exact rows would
+   not fit, the authority issues a credential that fits and allows nothing the decision forbids, by
+   leaving out the whole row being narrowed. That principal then holds less than its rules allow. The
+   reduced credential is issued only once the loss itself is confirmed as §15.5 requires, with the old
+   credential revoked, its connections evicted and its consumers fenced. Until then nothing is issued.
+   After that the principal is recorded as confirmed with reduced access, which is a different state
+   from not confirmed, and what it lost is shown to its owner and the space owner until someone makes
+   room. A hide is the exception: it is lowered by omission wherever the allowed set can be listed, as
+   "Hidden and absent at the broker" says, even when deny rows would be smaller. Instance admission may
+   narrow a broker route the ceiling already holds. It cannot create a missing route or widen the
+   ceiling. Denial, omission of a row and mediation are three different things and the SPEC text keeps
+   them apart. How many rows fit was measured on main for Cotal issue
    11670. A managed agent with no explicit grant already carries a signed credential of 14,781 B. The
    16,384 B of §13.9 is a reference figure that the callout path does not check: a credential of 16,385
    B was issued and its client connected. What refuses today is the sealed callout response at 263,168 B
@@ -804,11 +808,11 @@ stop another member's session. Whether it may make every principal reconnect onc
   one kind, as the table below records, so a switch per kind would withdraw nearly the same reads
   each time and multiply the cases to test.
 - An existing space has it turned on by its space owner, as an explicit act with a preview, or as
-  decision 7 settles for a member's first hide. The
-  preview counts the principals that will be reissued, the sessions whose client has not declared
-  scoped discovery and would be stopped, and the principals whose support is unknown because they
-  are offline. These are administrative counts for the space owner, who reads every policy record in
-  the audit trail anyway, and they are the one stated exception to "Projection".
+  decision 7 settles for a member's first hide. The preview counts the principals that will be reissued,
+  the sessions whose client has not declared scoped discovery and would be stopped, and, counted apart,
+  the admitted sessions whose support is unknown because they are offline. These are administrative
+  counts for the space owner, who reads every policy record in the audit trail anyway, and they are the
+  one stated exception to "Projection".
 - A `discover` forbid, and a baseline that withholds `discover`, are storable only when the setting is
   on. Before that the write is refused with the reason. So in a space where it is off, a member can
   block messages and cannot hide anything. The owner decided that a member may hide their own agents, so
@@ -1084,19 +1088,21 @@ aliases only for patterns that quantify over an owner or a kind, and none names 
 principal route's `grant` form does name one target and its lifecycle (§13.21), and a deny under an
 `owner` row names one actor.
 
-An agent's event channel and its retained payloads are keyed by owner and actor, so two agents that
-held one alias in turn share a channel name and a read key (`packages/core/src/event-channel.ts:39-42`,
-`:71-73`). A retained record
-belongs to the agent whose lifecycle published it, resolved by the committed link for the record's
-stream incarnation and sequence, as for a message. Whenever a record's publisher is not the present
-holder of the alias, which includes the time when nobody holds it, the record is read through the
-trusted history reader, which decides each record for the agent that published it. A record that
-cannot be attributed is not served. The listing follows the same rule. While an agent holds the alias
-the channel is listed where that agent is visible. While nobody holds it, the channel exists for a
-viewer only through records that viewer may read, and its counts, its watermark and its history are
-computed over those records alone. A channel whose name has the
-shape of an event channel and no agent behind it is an ordinary channel of the space owner, since main
-does not reserve the prefix (`:93-103`).
+An agent's event channel and its retained payloads are keyed by owner and actor, so two agents that held
+one alias in turn share a channel name and a read key (`packages/core/src/event-channel.ts:39-42`,
+`:71-73`). A retained record belongs to the agent whose lifecycle published it, resolved by the
+committed link for the record's stream incarnation and sequence, as for a message. Whenever a record's
+publisher is not the present holder of the alias, which includes the time when nobody holds it, the
+record is read through the trusted history reader, which decides each record for the agent that
+published it. A record that cannot be attributed is not served. The listing follows the same rule. While
+an agent holds the alias the channel is listed where that agent is visible. While nobody holds it, the
+channel exists for a viewer only through records that viewer may read, and its counts, its watermark and
+its history are computed over those records alone. Main's direct history reads filter by name and not by
+permanent ID (`packages/core/src/endpoint-messaging.ts:326-330`). So when an agent retires or its alias
+changes hands, the direct history rows that cover its event channel and its payloads, and the consumers
+they created, are withdrawn or fenced on both rails before the change is reported as applied. A channel
+whose name has the shape of an event channel and under which no agent ever published is an ordinary
+channel of the space owner, since main does not reserve the prefix (`:93-103`).
 
 ## Change records
 
@@ -1227,16 +1233,19 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       that the lists do not carry yet: the live message taps, the all-owner payload read and the
       direct-message history of an elevated profile held by a governed person; the Manager's
       `goal-result`, launch results and `run-submission-status`; the Manager's `interrupt`, `despawn`
-      and `turn`; liveness probes; the Direct Get of contract artifacts; and an event writer's own use
-      of the chat stream's state, which a scoped client loses at the switch and measurement 4 must cover
-      with a writer as well as a joiner. The rules above already say what each must do. One more case
-      runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a credential budget
-      or stops halfway. Pass: either nothing is stored, or it is stored, fenced and reported as not
-      confirmed, with one audit record and a safe recovery (§15.5, §15.6). The size of a credential was
-      measured under Cotal issue 11670 for a managed agent. Memory on the
-   broker was measured there for idle clients only. A person's session, which also carries the
-   principal route's `owner` rows, memory under subscriptions and traffic, and the acceptance of a rule
-   write at the bound are not measured yet.
+      and `turn`; liveness probes; the Direct Get of contract artifacts; the Manager's persona
+      catalogue, whose answers carry an owner; a privileged caller's read of registration records for a
+      scatter call; the notices the Manager sends on cancellation, expiry and retry of a turn; the
+      history reader's read of the oldest retained record and a writer's read of the last payload after
+      a lost acknowledgement; and an event writer's own use of the chat stream's state, which a scoped
+      client loses at the switch and measurement 4 must cover with a writer as well as a joiner. The
+      rules above already say what each must do. One more case runs with 3, 4 and 7: a change with
+      compiled and mediated effects that exceeds a credential budget or stops halfway. Pass: either
+      nothing is stored, or it is stored, fenced and reported as not confirmed, with one audit record
+      and a safe recovery (§15.5, §15.6). The size of a credential was measured under Cotal issue 11670
+      for a managed agent. Memory on the broker was measured there for idle clients only. A person's
+      session, which also carries the principal route's `owner` rows, memory under subscriptions and
+      traffic, and the acceptance of a rule write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry
@@ -1352,14 +1361,16 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     renewal is refused before that. Until then a write that changes rows is checked against the gate
     base §15.4 already names, the 16,384 B of §13.9. The bound also has a price in availability: a loss
     of access that cannot be lowered within it costs the affected principal a whole row, more than the
-    rules take, until someone makes room (rule 2). What the switch does with a credential above the
-    bound is part of this decision: refuse the switch until that access is narrowed, which is the
-    recommendation, or stop that credential. The chosen bound also sets the share of a credential kept
-    for the subject's owner and how often one member's writes may reissue another member's agents (rule
-    7 under "Enforcement"). The space that others can occupy on one credential is bounded for all of
-    them together, except that the owner's own change can leave more of it to them than their part,
-    since an owner's change is never refused for the share. How often many members together make one
-    member's agents reconnect is not, and is a risk the owner accepts or asks to have bounded.
+    rules take, until someone makes room (rule 2). The design issues that reduced credential once the
+    loss is confirmed. The alternative is to issue nothing until there is room, which stops that
+    principal altogether. What the switch does with a credential above the bound is part of this
+    decision: refuse the switch until that access is narrowed, which is the recommendation, or stop that
+    credential. The chosen bound also sets the share of a credential kept for the subject's owner and
+    how often one member's writes may reissue another member's agents (rule 7 under "Enforcement"). The
+    space that others can occupy on one credential is bounded for all of them together, except that the
+    owner's own change can leave more of it to them than their part, since an owner's change is never
+    refused for the share. How often many members together make one member's agents reconnect is not,
+    and is a risk the owner accepts or asks to have bounded.
 
 ## Not in this design
 
