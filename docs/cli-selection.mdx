@@ -728,7 +728,8 @@ project whose root has one space other than the selection, it is that space. A c
 `TARGET_NOT_FOUND`, exit 2, before anything is dialed. The refusal says whether it is the selected
 space, this folder's space or the default space, and a space other than the default is also under
 `target`. The default address is never assumed for a credential. If the broker does not answer,
-check the address and whether the broker is running on that host.
+check the address and whether the broker is running on that host. When `--space` and `--server`
+are both supplied and the address is unreachable, the JSON refusal keeps the requested space in `target.space`.
 The file is read and checked with the NATS client's own parser before anything is dialed, and the
 refusal names the file. A missing file is `TARGET_NOT_FOUND`, exit 2. A directory, an empty file and
 a file the client cannot parse are `SCHEMA_INVALID`, exit 1, with the cause: no complete JWT block,

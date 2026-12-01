@@ -1118,6 +1118,10 @@ async function rejectCredential(e: ConnectRefusal, server: string, creds: string
 export async function reachableOrThrow(server: string, auth: RawAuth = {}, credential?: CredentialContext): Promise<void> {
   const failed = await probeRefusal(server, auth);
   if (!failed) return;
+  if (failed.reason === "unreachable" && credential?.named && credential.addressFlags) {
+    const e = failed.refusal;
+    throw new ConnectRefusal(e.rendered, e.hint, { cause: e, kind: e.kind, code: e.code, parts: e.parts, target: { space: credential.space } });
+  }
   if (credential && auth.creds !== undefined && failed.refusal.code === "PERMISSION_DENIED")
     return rejectCredential(failed.refusal, server, auth.creds, credential);
   throw failed.refusal;

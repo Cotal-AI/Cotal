@@ -393,8 +393,11 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   for (const command of [["who"], ["history", "general"]]) {
     const keyed = json([...command, ...flags, "--creds", creds]);
     check(`${command[0]} reports the same unreachable address when a credential file was supplied`, keyed.status === 2 && keyed.env?.error?.code === "TARGET_UNAVAILABLE" && keyed.env.error.message === open.env?.error?.message, shown(keyed));
+    check(`${command[0]} preserves the explicitly requested space as its only target field`, JSON.stringify(keyed.env?.target) === JSON.stringify({ space }) && open.env?.target?.space === space, shown(keyed));
     check(`${command[0]} does not suggest starting a local stack for the broker that did not answer`, keyed.env?.error?.remedy === open.env?.error?.remedy && !keyed.env?.error?.remedy?.includes("cotal up"), shown(keyed));
   }
+  const unnamed = json(["who", "--server", DEAD, "--creds", creds]);
+  check("an unregistered broker and no named space do not invent a target", unnamed.status === 2 && unnamed.env?.error?.code === "TARGET_UNAVAILABLE" && unnamed.env.target === null, shown(unnamed));
 }
 
 const brokerPort = await freePort();
