@@ -8,7 +8,10 @@
 import assert from "node:assert/strict";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
-if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ?? "")) {
+if (process.argv[2] === "child-renewal") {
+  const { witnessRenewal } = await import("./_native-child-renewal.js");
+  await witnessRenewal();
+} else if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ?? "")) {
   await import("@cotal-ai/auth");
   const { parseCommandArgs, registry } = await import("@cotal-ai/core");
   type Command = import("@cotal-ai/core").Command;
@@ -21,21 +24,47 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   }
 } else if (process.argv[2] === "gateway") {
   const { serveFixtureGateway } = await import("../../../extensions/connector-claude-code/smoke/_gateway-fixture.js");
-  await serveFixtureGateway({ cli: [process.execPath, ...process.execArgv, import.meta.filename], cwd: process.cwd(), sessions: JSON.parse(process.argv[3]!) });
+  await serveFixtureGateway({ cli: JSON.parse(process.argv[4] ?? "null") ?? [process.execPath, ...process.execArgv, import.meta.filename], cwd: process.cwd(), sessions: JSON.parse(process.argv[3]!) });
+} else if (process.argv[2] === "codex-gateway") {
+  const { serveGatewayStdio } = await import("../../../extensions/connector-claude-code/smoke/_gateway-fixture.js");
+  const { createCodexPersonalHost } = await import("../../../extensions/connector-codex/src/personal-host.js");
+  const sessions: Array<{ session: string; path: string }> = JSON.parse(process.argv[3]!);
+  const host = createCodexPersonalHost({
+    cotal: () => JSON.parse(process.argv[4] ?? "null") ?? [process.execPath, ...process.execArgv, import.meta.filename],
+    env: process.env,
+    async thread(id) {
+      const entry = sessions.find((seat) => seat.session === id);
+      assert(entry, "the native thread has no rollout in this fixture");
+      return { id, path: entry.path, cwd: process.cwd() };
+    },
+  });
+  const served = await serveGatewayStdio(host, { source: "codex-local", space: true, selection: true, approvalResume: true });
+  let ending: Promise<void> | undefined;
+  const end = () => (ending ??= host.closeAll().then(() => served.close()).finally(() => process.exit(0)));
+  process.stdin.on("end", end);
+  process.on("SIGTERM", end);
 } else {
-  for (const resumeCases of process.argv.includes("--resume-approval") ? [true] : [false, true]) {
+  const availabilityOnly = process.argv.includes("--restart-policy") || process.argv.includes("--restart-exchange");
+  const restartModes = process.env.NATIVE_RESTART_LEGACY_CLI || process.env.NATIVE_RESTART_CHILD ? ["restart"] : ["claude", "codex"].flatMap((host) =>
+    (availabilityOnly ? ["availability"] : ["reconnect", "availability", "disconnect", "revoke", "mismatch"]).map((group) => `restart:${host}:${group}`));
+  const modes = process.argv.includes("--restart-matrix") || availabilityOnly ? restartModes
+    : process.argv.includes("--resume-approval") ? ["resume"]
+    : process.argv.includes("--cleanup-review") ? ["cleanup"] : ["basic", "resume", ...restartModes];
+  let restartChecks = 0;
+  for (const mode of modes) {
+  const resumeCases = mode !== "basic", restartMatrix = mode.startsWith("restart");
   const { spawn } = await import("node:child_process");
   const { createHash, generateKeyPairSync } = await import("node:crypto");
   const { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } = await import("node:fs");
   const { createServer } = await import("node:http");
   const { tmpdir } = await import("node:os");
-  const { join } = await import("node:path");
+  const { dirname, join } = await import("node:path");
   const home = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}personal-recovery-`));
   const root = join(home, "workspace");
   mkdirSync(root);
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
-  const { CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
+  const { acquireLock, CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
   const { authDir, assertUserAuthInfo, findMesh, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, grantActor, grantManagedActor, findManagedActor, loadCalloutAuth, managedActorLedgerDir, revokeManagedActor } = await import("@cotal-ai/auth");
   const { deleteIdpSpaceCatalog, loadIdpSession, saveIdpSession } = await import("../src/login.js");
@@ -46,6 +75,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const { pickFreePort } = await import("./_free-port.js");
   const { EMPTY, startApprovalAuthority } = await import("./_approval-authority.js");
   type Child = import("node:child_process").ChildProcess;
+  type Shutdown = NodeJS.Signals | "stdin";
   type Reply = { result?: { content: Array<{ text: string }>; isError?: boolean }; error?: unknown };
   const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   const until = async (test: () => boolean | Promise<boolean>, message: string, ms = 20_000) => {
@@ -66,7 +96,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const authority = await startApprovalAuthority({ home, human });
   authority.retirement.driverRan = false;
   const { counts, retirement } = authority;
-  const childEnv = { ...process.env, COTAL_HOME: home, NODE_EXTRA_CA_CERTS: authority.caFile };
+  const childEnv = { ...process.env, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NODE_EXTRA_CA_CERTS: authority.caFile };
   const deviceHome = join(home, "device-home"), copiedHome = join(home, "copied-home");
   mkdirSync(deviceHome);
   mkdirSync(copiedHome);
@@ -86,7 +116,10 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
   const idpUrl = `http://127.0.0.1:${(idp.address() as import("node:net").AddressInfo).port}/auth`;
   let broker: Child | undefined;
+  let openBroker: Child | undefined;
+  let releaseOpenBroker: (() => void) | undefined;
   let authService: Child | undefined;
+  let renewalManager: Awaited<ReturnType<typeof import("./_native-child-renewal.js").startRenewalManager>> | undefined;
   let releaseBroker: (() => void) | undefined;
   const gateways: Child[] = [];
   const endpoints: InstanceType<typeof CotalEndpoint>[] = [];
@@ -96,9 +129,11 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     checks++;
     console.log(`  ✓ ${name}`);
   };
-  const stopped = (child: Child | undefined, signal: NodeJS.Signals = "SIGTERM") => new Promise<void>((resolve) => {
+  const stopped = (child: Child | undefined, signal: Shutdown = "SIGTERM") => new Promise<void>((resolve) => {
     if (!child || child.exitCode !== null || child.signalCode !== null) return resolve();
-    child.once("exit", () => resolve()); child.kill(signal);
+    child.once("exit", () => resolve());
+    if (signal === "stdin") child.stdin!.end();
+    else child.kill(signal);
   });
 
   const foreign = `recovery-foreign-${process.pid}`;
@@ -111,9 +146,11 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
 
   // One gateway process speaking MCP over stdio, as Claude Code runs the plugin's server.
   const sessions = new Map<string, string>();
-  const gateway = async (names: string[], userHome = deviceHome) => {
-    const child = spawn(process.execPath, [...process.execArgv, import.meta.filename, "gateway",
-      JSON.stringify(names.map((session) => ({ session, path: sessions.get(session)! })))], { cwd: root,
+  const gateway = async (names: string[], userHome = deviceHome, native: "claude" | "codex" = "claude", cli?: string[]) => {
+    const installedPlugin = native === "claude" ? process.env.NATIVE_RESTART_CLAUDE_PLUGIN : undefined;
+    if (installedPlugin && cli) writeFileSync(join(dirname(installedPlugin), "cli.json"), JSON.stringify({ argv: cli }));
+    const child = spawn(process.execPath, installedPlugin ? [installedPlugin] : [...process.execArgv, import.meta.filename, native === "claude" ? "gateway" : "codex-gateway",
+      JSON.stringify(names.map((session) => ({ session, path: sessions.get(session)! }))), JSON.stringify(cli ?? null)], { cwd: root,
       env: { ...childEnv, HOME: userHome, USERPROFILE: userHome, LOCALAPPDATA: userHome }, stdio: ["pipe", "pipe", "pipe"] });
     gateways.push(child);
     let buffer = "", stderr = "", next = 1;
@@ -135,8 +172,23 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     });
     await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "recovery-fixture", version: "0" } });
     child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    if (installedPlugin) {
+      const { createConnection } = await import("node:net");
+      const socket = join(tmpdir(), `cotal-claude-wake-${process.getuid!()}`, `${process.pid}-${child.pid}.sock.native`);
+      await until(() => existsSync(socket), "published Claude plugin did not start its native lifecycle socket");
+      for (const session of names) await new Promise<void>((resolve, reject) => {
+        const client = createConnection(socket);
+        let response = "";
+        client.on("connect", () => client.write(JSON.stringify({ op: "native", event: {
+          session_id: session, hook_event_name: "SessionStart", transcript_path: sessions.get(session), source: "resume", cwd: root,
+        } }) + "\n"));
+        client.on("error", reject);
+        client.on("data", (part) => { response += part.toString(); });
+        client.on("end", () => response.includes('"ok":true') ? resolve() : reject(new Error(`published plugin rejected native binding: ${response}`)));
+      });
+    }
     const call = async (name: string, args: Record<string, unknown>) => {
-      const reply = await request("tools/call", { name, arguments: args });
+      const reply = await request("tools/call", { name, arguments: args, ...(native === "codex" ? { _meta: { threadId: names[0] } } : {}) });
       if (!reply.result) throw new Error(`gateway ${name} returned no result: ${JSON.stringify(reply.error)}`);
       return { error: reply.result.isError === true, text: reply.result.content.map((part) => part.text).join("\n") };
     };
@@ -155,8 +207,9 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     return { child, call, connect };
   };
   const recordDir = (session: string, at = space) => join(home, "app-identities", createHash("sha256").update(`${at}\0${session}`).digest("hex"));
+  const replacementDir = (session: string, prior: string) => join(home, "app-identities", createHash("sha256").update(`${space}\0${session}\0replacement\0${prior}`).digest("hex"));
   const record = (session: string, at = space) => existsSync(join(recordDir(session, at), "identity.json"))
-    ? JSON.parse(readFileSync(join(recordDir(session, at), "identity.json"), "utf8")) as { state: string; requestId: string; accountKey?: string; consumer: { pid: number; start?: string }; remote: { material?: { actor: string; lifecycleUid: string } } }
+    ? JSON.parse(readFileSync(join(recordDir(session, at), "identity.json"), "utf8")) as { state: string; requestId: string; accountKey?: string; proof?: unknown; consumer: { pid: number; start?: string }; remote: { material?: { actor: string; lifecycleUid: string } } }
     : undefined;
   const settled = (test: () => boolean | Promise<boolean>, ms = 30_000) => until(test, "not settled", ms).then(() => true, () => false);
   // The CLI under a short shell, so the saved consumer is that shell: gone when it exits, or kept
@@ -242,10 +295,11 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     const probes = counts.resumeProbes;
     const reopened = await gateway([session]);
     const approval = await reopened.call("cotal_connect", { name, context: session });
-    check("a saved approval without its account must retire before asking for fresh approval", !approval.error &&
-      !!pendingOf(approval.text) && approval.text.includes("Fresh approval is required") && counts.resumeProbes === probes &&
-      !await granted(actor) && footprint(actor) === "terminal", approval.text);
+    check("an approval without a recorded account cannot reconnect under a held name", approval.error &&
+      !pendingOf(approval.text) && approval.text.includes("the earlier conversation still holds it") && counts.resumeProbes === probes &&
+      await granted(actor) && footprint(actor) === "live", approval.text);
     await stopped(reopened.child);
+    return actor;
   };
 
   const signOut = (local = false) => new Promise<string>((resolve, reject) => {
@@ -271,26 +325,147 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     await setupSpaceStreams({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     saveIdpSession(home, idpUrl, { token: human, sub: "recovery-fixture-human", expiresAt: Math.floor(Date.now() / 1000) + 900 });
     owner = await cotalAuthProvider.ownerForLogin({ store, dir: stateDir, space });
-    grantActor(stateDir, { owner, actor: "cli", scope: ["spawn"], allowSubscribe: [], allowPublish: [`events.${owner}.>`], label: "isolated fixture operator" });
-    const provisioner = new CotalEndpoint({ space, servers, creds: await mintCreds(auth, newIdentity(), "provisioner"), channels: [], consume: false,
+    grantActor(stateDir, { owner, actor: "cli", scope: restartMatrix ? ["spawn", "run", "role:default"] : ["spawn"],
+      allowSubscribe: restartMatrix ? ["team.>"] : [], allowPublish: [`events.${owner}.>`, ...(restartMatrix ? ["team.>"] : [])], label: "isolated fixture operator" });
+    // A restart group can outlast the normal five-minute provisioning window on a slow runner.
+    const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner", restartMatrix ? { expiresInSeconds: 900 } : undefined);
+    const provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, channels: [], consume: false,
       registerPresence: false, watchPresence: false, watchChannels: false, card: { name: "fixture-provisioner", kind: "endpoint" } });
     provisioner.on("error", () => {});
     endpoints.push(provisioner);
     await provisioner.start();
-    authService = spawn(process.execPath, [...process.execArgv, import.meta.filename, "auth-service", "--space", space, "--server", servers,
+    const stockAuth = process.env.NATIVE_RESTART_STOCK_AUTH;
+    authService = spawn(stockAuth ?? process.execPath, [...(stockAuth ? [] : [...process.execArgv, import.meta.filename]), "auth-service", "--space", space, "--server", servers,
       "--exchange-public-port", String(publicPort)], { cwd: root, env: childEnv, stdio: "ignore" });
     await until(async () => { try { return (await fetch(`http://127.0.0.1:${publicPort}/health`)).ok; } catch { return false; } }, "auth service public exchange did not become ready");
     const sentinelCreds = (await loadCalloutAuth(store, space))!.sentinelCreds;
     const userAuth = assertUserAuthInfo(prepared.publicAuth);
+    const [, native, group] = mode.split(":");
+    const childMode = process.env.NATIVE_RESTART_CHILD ?? (["disconnect", "revoke", "mismatch"].includes(group ?? "") ? group : undefined);
+    const advertiseResume = resumeCases && group !== "disconnect" && process.env.NATIVE_RESTART_NO_RESUME !== "1";
     authority.addMesh({ space, server: servers, root, owner, userAuth, sentinelCreds, exchange: `http://127.0.0.1:${publicPort}/exchange`,
-      local: { stateDir, provisioner, auth, servers }, resume: resumeCases, selection: resumeCases });
+      local: { stateDir, provisioner, auth, servers }, resume: advertiseResume, selection: resumeCases });
     mkdirSync(join(home, "foreign-workspace"));
-    authority.addMesh({ space: foreign, server: "nats://127.0.0.1:1", root: join(home, "foreign-workspace"), owner, userAuth, sentinelCreds });
+    authority.addMesh({ space: foreign, server: restartMatrix ? servers : "nats://127.0.0.1:1", root: join(home, "foreign-workspace"), owner, userAuth, sentinelCreds });
     for (const session of [1, 2, 3, 4, 5, 6].map((n) => `recovery-session-${n}`).concat("recovery-orphan-a", "recovery-orphan-b", "recovery-live-ctl", "recovery-unknown-ctl")) {
       sessions.set(session, join(home, `${session}.jsonl`));
       writeFileSync(sessions.get(session)!, JSON.stringify({ type: "user", uuid: `before-${session}`, message: { role: "user", content: "PRIVATE_BEFORE_CONNECT" }, timestamp: new Date().toISOString() }) + "\n");
     }
     check("real broker, auth-service exchange and isolated HTTPS authority are live", broker.exitCode === null && authService.exitCode === null);
+
+    if (restartMatrix) {
+      retirement.driverRan = true;
+      if (childMode) {
+        const { startRenewalManager } = await import("./_native-child-renewal.js");
+        const released = process.env.NATIVE_RESTART_LEGACY_CLI;
+        const remote = findMesh(space)!;
+        // The native client uses a remote registration. The Manager lives at its issuing host.
+        recordMesh({ ...remote, userAuth, origin: "manual" });
+        try {
+          renewalManager = await startRenewalManager({ home, root, space, servers, cli: released ? [released] : [process.execPath, new URL("../../../bin/dist/cotal.js", import.meta.url).pathname],
+            exchange: `${authority.base}/s/${space}`, caFile: authority.caFile });
+        } finally { recordMesh(remote); }
+      }
+      const { observeNativeRestarts } = await import("./_native-restart-cases.js");
+      const openSpace = `recovery-open-${process.pid}`;
+      if (!process.env.NATIVE_RESTART_LEGACY_CLI && !renewalManager) {
+        const openRoot = join(home, "open-workspace"), openPort = await pickFreePort();
+        const openServers = `nats://127.0.0.1:${openPort}`;
+        mkdirSync(join(openRoot, ".cotal", "agents"), { recursive: true });
+        writeFileSync(join(openRoot, ".cotal", "agents", "default.md"), "---\nname: default\nsubscribe: []\n---\nLocal fixture.\n");
+        openBroker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(openPort), "-sd", join(home, "open-js")], { stdio: "ignore" });
+        releaseOpenBroker = teardownOnSignal(openBroker, home);
+        await until(() => isReachable(openServers), "owned open broker did not bind");
+        await setupSpaceStreams({ servers: openServers, space: openSpace });
+        recordMesh({ space: openSpace, server: openServers, root: openRoot, mode: "open", origin: "manual", ts: new Date().toISOString() });
+      }
+      const corrupt = recordDir("corrupt-unrelated-session");
+      const originalPins = findMesh(space)!;
+      const withChangedPins = (enabled: boolean) => recordMesh(enabled ? { ...originalPins, server: "nats://127.0.0.1:1" } : originalPins);
+      const withCorruptRecord = (enabled: boolean) => {
+        if (!enabled) return rmSync(corrupt, { recursive: true, force: true });
+        mkdirSync(corrupt, { mode: 0o700 });
+        writeFileSync(join(corrupt, "identity.json"), "not a conversation record", { mode: 0o600 });
+      };
+      const revoke = (actor: string) => revokeManagedActor(stateDir, owner, actor);
+      restartChecks += await observeNativeRestarts({ home, space, foreign, openSpace, deviceHome, sessions, gateway, stopped, record, granted, pendingOf, authority, idpUrl, signOut, withCorruptRecord, withChangedPins, revoke,
+        renewal: renewalManager ? { owner, ...renewalManager, until, mode: childMode! } : undefined }, native, group);
+      continue;
+    }
+
+    if (mode === "cleanup") {
+      retirement.driverRan = true;
+      const session = "recovery-session-1";
+      const first = await gateway([session]);
+      const old = await first.connect("cleanup_first", session);
+      assert(old.id, old.text);
+      const actor = actorOf(session)!;
+      await stopped(first.child);
+      await cliProvision(["provision", "--space", foreign, "--name", "cleanup_other_space", "--session", session, "--events"]);
+      const otherSpace = record(session, foreign)?.remote.material?.actor;
+      assert(otherSpace && footprint(otherSpace) === "live");
+      const next = await gateway([session]);
+      const current = await next.connect("cleanup_second", session);
+      assert(current.id, current.text);
+      const departed = await next.call("cotal_disconnect", { connection_id: current.id });
+      await stopped(next.child);
+
+      const abandonedSession = "recovery-session-2";
+      const abandoned = await gateway([abandonedSession]);
+      const waiting = await abandoned.call("cotal_connect", { name: "cleanup_abandoned", context: abandonedSession });
+      assert(pendingOf(waiting.text), waiting.text);
+      await stopped(abandoned.child);
+      await cliVia(["reap", "--space", space]);
+      const siblingRetired = !await granted(actor);
+      const abandonedReaped = !record(abandonedSession);
+      console.log(JSON.stringify({ siblingRetired, abandonedReaped, disconnect: departed.text }));
+      assert(!departed.error && siblingRetired && !record(session), departed.text);
+      assert(!record(session, foreign) && footprint(otherSpace) === "terminal", "disconnect must retire the other space's approval");
+      assert(abandonedReaped, "the dead consumer's pending request should be reaped");
+
+      const unclaimedSession = "recovery-session-3";
+      const unclaimed = await gateway([unclaimedSession]);
+      const request = pendingOf((await unclaimed.call("cotal_connect", { name: "cleanup_unclaimed", context: unclaimedSession })).text);
+      assert(request);
+      authority.decide(request.requestId, { approve: EMPTY });
+      await until(() => !!record(unclaimedSession)?.remote.material, "the watcher did not collect approved material");
+      const unclaimedActor = actorOf(unclaimedSession)!;
+      assert(!existsSync(join(recordDir(unclaimedSession), "actor.token")));
+      await stopped(unclaimed.child, "SIGKILL");
+      await cliVia(["reap", "--space", space]);
+      assert(!record(unclaimedSession) && !await granted(unclaimedActor), "the dead consumer never claimed the approved identity");
+
+      const { createAppHost } = await import("../../../extensions/connector-claude-code/src/app-host.js");
+      const stoppedSession = "recovery-session-4", stoppedName = "cleanup_release_retry";
+      const transcript = sessions.get(stoppedSession)!;
+      const host = createAppHost({ cotal: () => [process.execPath, ...process.execArgv, import.meta.filename], cwd: root,
+        env: { ...childEnv, HOME: deviceHome, USERPROFILE: deviceHome, LOCALAPPDATA: deviceHome } });
+      const start = () => host.nativeEvent({ hook_event_name: "SessionStart", session_id: stoppedSession, transcript_path: transcript, cwd: root });
+      const login = loadIdpSession(home, idpUrl)!;
+      saveIdpSession(home, idpUrl, { token: login.token, expiresAt: login.expiresAt });
+      try {
+        await start();
+        await assert.rejects(host.open("local", stoppedName, stoppedSession), { name: "ApprovalRequired" });
+        authority.decide(authority.pending(stoppedName)[0]!.requestId, { approve: EMPTY });
+        await host.open("local", stoppedName, stoppedSession);
+        const original = record(stoppedSession)!;
+        assert(!original.proof && original.remote.material);
+        const deletes = counts.deletes;
+        const lock = acquireLock(`${recordDir(stoppedSession)}.lock`, { waitMs: 0 });
+        try {
+          await assert.rejects(host.nativeEvent({ hook_event_name: "SessionEnd", session_id: stoppedSession }), /cleanup is not finished/);
+          assert(existsSync(join(recordDir(stoppedSession), "actor.token")), "the first release did not run under the held lock");
+        } finally { lock.release(); }
+        await start();
+        await assert.rejects(host.open("local", stoppedName, stoppedSession), /has no resume proof.*another name/);
+        assert.equal(counts.deletes, deletes, "a release retry must not call retirement");
+        assert.deepEqual(record(stoppedSession)?.remote.material, original.remote.material);
+        assert(await granted(original.remote.material.actor));
+        assert(!existsSync(join(recordDir(stoppedSession), "actor.token")), "reconnect retried the release");
+        console.log("  ✓ Claude SessionEnd release failure retries release without retiring the saved approval");
+      } finally { saveIdpSession(home, idpUrl, login); await host.closeAll(); }
+      continue;
+    }
 
     const g1 = await gateway(["recovery-session-1", "recovery-session-2"]);
     const asked = await g1.call("cotal_connect", { name: "recover_a", context: "recovery-session-1" });
@@ -331,13 +506,18 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       const foreignContext = await siblingGateway.call("cotal_connect", { name, context: session });
       check("the second native host cannot select the first host's conversation ID", foreignContext.error &&
         foreignContext.text.includes("has not bound its lifecycle"), foreignContext.text);
+      const heldWhileLive = await siblingGateway.call("cotal_connect", { name, context: sibling });
+      check("a fork cannot use the original's name while the original is connected", heldWhileLive.error &&
+        !pendingOf(heldWhileLive.text) && heldWhileLive.text.includes("the earlier conversation still holds it") &&
+        !(await g2.call("cotal_connection_status", { connection_id: id })).error && await granted(firstActor), heldWhileLive.text);
       mkdirSync(recordDir(sibling), { mode: 0o700 });
       const copied = { ...JSON.parse(original), session: sibling };
       writeFileSync(join(recordDir(sibling), "identity.json"), JSON.stringify(copied), { mode: 0o600 });
       writeFileSync(join(recordDir(sibling), "actor.token"), originalProof, { mode: 0o600 });
       const wrongConversation = await siblingGateway.call("cotal_connect", { name, context: sibling });
-      check("a copied proof cannot join from another native conversation", !wrongConversation.error && !!pendingOf(wrongConversation.text) &&
-        wrongConversation.text.includes("saved approval could not be used") && counts.issues === 1, wrongConversation.text);
+      check("a copied proof cannot join from another native conversation", wrongConversation.error && !pendingOf(wrongConversation.text) &&
+        wrongConversation.text.includes("the earlier conversation still holds it") && counts.issues === 1, wrongConversation.text);
+      rmSync(recordDir(sibling), { recursive: true });
       const disconnected = await g2.call("cotal_disconnect", { connection_id: id });
       check("explicit disconnect removes the proof and retires the original lifecycle", !disconnected.error &&
         !existsSync(recordDir(session)) && !await granted(firstActor) && footprint(firstActor) === "terminal", disconnected.text);
@@ -355,6 +535,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       check("a copied proof without the original device key starts a new approval, not a session", !moved.error &&
         !!pendingOf(moved.text) && moved.text.includes("saved approval could not be used") && counts.issues === 1, moved.text);
       await stopped(copiedGateway.child);
+      rmSync(replacementDir(session, before.requestId), { recursive: true, force: true });
       rmSync(recordDir(session), { recursive: true });
       restore();
       const g3 = await gateway([session]);
@@ -362,7 +543,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       check("the authority refuses a restored proof after explicit disconnect and explains the fresh request",
         !retired.error && !!pendingOf(retired.text) && retired.text.includes("authority did not accept the saved approval") && counts.issues === 1, retired.text);
       const fresh = await g3.connect(name, session);
-      const freshActor = actorOf(session)!;
+      const freshActor = [...authority.requests.values()].find((r) => r.label === name && r.phase === "live")!.actor!;
       check("fresh approval after disconnect creates a different identity", !fresh.error && freshActor !== firstActor && counts.issues === 2, fresh.text);
       await stopped(g3.child, "SIGKILL");
       revokeManagedActor(stateDir, owner, freshActor);
@@ -375,11 +556,10 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       await stopped(g4.child);
       const g5 = await gateway([session]);
       const changed = await g5.call("cotal_connect", { name, context: session, channels: [{ channel: "team", access: "read" }] });
-      check("a different selection cannot resume the saved approval", !changed.error && !!pendingOf(changed.text) &&
-        changed.text.includes("does not cover this name or selection") && counts.issues === 3, changed.text);
-      const pendingChange = pendingOf(changed.text)!;
-      authority.decide(pendingChange.requestId, { approve: EMPTY });
-      assert(!(await g5.call("cotal_connect", { name, context: session, channels: [{ channel: "team", access: "read" }] })).error);
+      check("a different selection cannot reuse a held name", changed.error && !pendingOf(changed.text) &&
+        changed.text.includes("the earlier conversation still holds it") && counts.issues === 3 && !!actorOf(session), changed.text);
+      const unchanged = await g5.connect(name, session);
+      assert(unchanged.id, unchanged.text);
       const recoverySession = "recovery-session-3", recoveryName = "recover_logout";
       await stopped(g5.child);
       const g6 = await gateway([recoverySession]);
@@ -411,8 +591,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       }
       const cloudDefaultNotice = previousAccountConversationsNotice(join(noticeHome, createHash("sha256").update("https://cotal.cloud/api/auth").digest("hex")), "https://cotal.cloud/api/auth", "sub-a");
       const cloudAltNotice = previousAccountConversationsNotice(join(noticeHome, createHash("sha256").update("https://cloud.cotal.ai/api/auth").digest("hex")), "https://cloud.cotal.ai/api/auth", "sub-a");
-      check("switching accounts counts the previous account's remaining resumable approvals and names matching provider commands",
-        switchNotice === `The previous account still has 2 resumable conversation approvals on this computer. Sign in to that account with \`cotal login --idp ${idpUrl}\` and run \`cotal logout --idp ${idpUrl}\`, or revoke them at the space authority, to end them.` &&
+      check("switching accounts counts the previous account's remaining approvals and names matching provider commands",
+        switchNotice === `This computer still holds 4 conversation approvals for the previous account or with no recorded account at its provider. Sign in to the previous account with \`cotal login --idp ${idpUrl}\` and run \`cotal logout --idp ${idpUrl}\`, or revoke them at the space authority, to end them.` &&
         cloudDefaultNotice?.includes("with `cotal login` and run `cotal logout`,") === true &&
         cloudAltNotice?.includes("with `cotal login --idp https://cloud.cotal.ai/api/auth` and run `cotal logout --idp https://cloud.cotal.ai/api/auth`,") === true &&
         previousAccountConversationsNotice(home, idpUrl, "different-recovery-account") === undefined,
@@ -439,20 +619,20 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       delete authority.availability.resumeReply;
       authority.availability.resume = false;
       const unsupported = await g7.call("cotal_connect", { name: recoveryName, context: recoverySession });
-      check("missing resume discovery keeps the live approval and saved record", unsupported.error && unsupported.text.includes("does not currently offer resume") &&
+      check("missing resume discovery keeps the live approval and saved record", unsupported.error && !pendingOf(unsupported.text) && unsupported.text.includes("the earlier conversation still holds it") &&
         await granted(oldActor) && record(recoverySession)?.state === "ready", unsupported.text);
       authority.availability.resume = true;
       const keyFile = join(deviceHome, process.platform === "win32" ? "Cotal" : ".cotal", "conversation-device", "key");
       rmSync(keyFile);
       authority.availability.retirement = false;
       const blocked = await g7.call("cotal_connect", { name: recoveryName, context: recoverySession });
-      check("lost device key cannot request replacement until exact retirement is confirmed", blocked.error && blocked.text.includes("retirement is not confirmed") &&
-        record(recoverySession)?.state === "retiring" && await granted(oldActor) && !authority.pending(recoveryName).length, blocked.text);
+      check("lost device key cannot reuse the original grant or held name", blocked.error && !pendingOf(blocked.text) &&
+        record(recoverySession)?.state === "ready" && await granted(oldActor) && authority.pending(recoveryName).length === 0, blocked.text);
       authority.availability.retirement = true;
-      const afterKeyLoss = await g7.connect(recoveryName, recoverySession);
-      const replacement = actorOf(recoverySession)!;
-      check("lost device key retires the original before connecting the new actor", !afterKeyLoss.error && replacement !== oldActor &&
-        !await granted(oldActor) && footprint(oldActor) === "terminal" && await granted(replacement), afterKeyLoss.text);
+      const afterKeyLoss = await g7.connect(`${recoveryName}_new`, recoverySession);
+      const replacement = [...authority.requests.values()].find((r) => r.label === `${recoveryName}_new` && r.actor)!.actor!;
+      check("lost device key connects only a newly approved actor", !afterKeyLoss.error && replacement !== oldActor &&
+        await granted(oldActor) && footprint(oldActor) === "live" && await granted(replacement), afterKeyLoss.text);
       await stopped(g7.child);
 
       authority.availability.retirement = false;
@@ -473,9 +653,11 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       authority.availability.retirement = true;
       authority.availability.humanSession = true;
       saveIdpSession(home, idpUrl, login);
-      const setAside = join(home, "app-identities", `unconfirmed-${record(recoverySession)!.requestId}-0000000000000000`);
-      renameSync(recordDir(recoverySession), setAside);
-      await checkUnboundApproval();
+      const replacementPath = replacementDir(recoverySession, record(recoverySession)!.requestId);
+      const replacementRequest = JSON.parse(readFileSync(join(replacementPath, "identity.json"), "utf8")).requestId;
+      const setAside = join(home, "app-identities", `unconfirmed-${replacementRequest}-0000000000000000`);
+      renameSync(replacementPath, setAside);
+      const unboundActor = await checkUnboundApproval();
       const manualMesh = findMesh(space)!;
       const catalogOwner = deleteIdpSpaceCatalog(home, idpUrl, login.sub!);
       recordMesh({ ...manualMesh, origin: "catalog", catalogOwner });
@@ -486,6 +668,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
         retirementAttemptsAtRevocation > attemptsBeforeCatalog && retirementAttemptsAtRevocation === counts.retirementAttempts, catalogLogout);
       check("sign-out retires a live lifecycle in a round-one set-aside folder", !existsSync(setAside) &&
         !await granted(replacement) && footprint(replacement) === "terminal");
+      check("sign-out retires a saved proof whose account was not recorded", !await granted(unboundActor) && footprint(unboundActor) === "terminal");
       recordMesh(manualMesh);
       authority.availability.humanSession = true;
       saveIdpSession(home, idpUrl, login);
@@ -495,19 +678,18 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       assert(prooflessConn.id);
       authority.availability.resume = true;
       const prooflessActor = actorOf("recovery-session-5")!;
-      const prooflessId = record("recovery-session-5")!.requestId;
       assert(!("proof" in JSON.parse(readFileSync(join(recordDir("recovery-session-5"), "identity.json"), "utf8"))));
       recordMesh({ ...manualMesh, server: "nats://127.0.0.1:1" });
       authority.availability.humanSession = false;
       await gProofless.call("cotal_disconnect", { connection_id: prooflessConn.id });
       await stopped(gProofless.child);
       recordMesh(manualMesh);
-      const prooflessSetAside = join(home, "app-identities", `unconfirmed-${prooflessId}`);
+      const prooflessSetAside = recordDir("recovery-session-5");
       assert(existsSync(join(prooflessSetAside, "identity.json")));
       authority.availability.humanSession = true;
       authority.availability.retirement = false;
       const firstProoflessLogout = await signOut();
-      check("a temporary sign-out failure reports a proof-less set-aside record and keeps its live lifecycle for retry",
+      check("a temporary sign-out failure reports a proofless record and keeps its live lifecycle for retry",
         firstProoflessLogout.includes("unconfirmedConversations") && firstProoflessLogout.includes("recover_proofless_setaside") &&
         existsSync(join(prooflessSetAside, "identity.json")) && await granted(prooflessActor) && footprint(prooflessActor) === "live",
         firstProoflessLogout);
@@ -515,7 +697,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       authority.availability.humanSession = true;
       saveIdpSession(home, idpUrl, login);
       const secondProoflessLogout = await signOut();
-      check("the next sign-out retries a proof-less set-aside record and finishes its retirement",
+      check("the next sign-out retries a proofless record and finishes its retirement",
         !secondProoflessLogout.includes("unconfirmedConversations") && !existsSync(prooflessSetAside) &&
         !await granted(prooflessActor) && footprint(prooflessActor) === "terminal",
         secondProoflessLogout);
@@ -550,6 +732,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     const other = await g1.connect("recover_b", "recovery-session-2");
     const otherActor = actorOf("recovery-session-2")!;
     retirement.driverRan = false;
+    await g1.call("cotal_disconnect", { connection_id: second.id });
+    await g1.call("cotal_disconnect", { connection_id: other.id });
     await stopped(g1.child);
     check("shutdown with pending retirement retains both saved lifecycles",
       record("recovery-session-1")?.state === "retiring" && record("recovery-session-2")?.state === "retiring" && !other.error);
@@ -574,16 +758,16 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     check("a crashed gateway leaves a ready saved identity behind", !crashed.error && !live.error && record("recovery-session-4")?.state === "ready");
     retirement.driverRan = false;
     const fifth = await g2.connect("recover_five", "recovery-session-5");
-    check("a provably dead consumer is retired after the next connection without blocking it",
-      !fifth.error && await settled(async () => !await granted(crashedActor) && record("recovery-session-4")?.state === "retiring"), fifth.text);
+    check("a provably dead consumer's approval survives the next connection",
+      !fifth.error && await granted(crashedActor) && record("recovery-session-4")?.state === "ready", fifth.text);
     check("live consumers and their saved identities are untouched",
       record("recovery-session-3")?.state === "ready" && await granted(liveActor) && footprint(liveActor) === "live" &&
       !(await g2.call("cotal_connection_status", { connection_id: live.id })).error);
     retirement.driverRan = true;
     await g2.call("cotal_disconnect", { connection_id: fifth.id });
     const again = await g2.connect("recover_five", "recovery-session-5");
-    check("a retained dead-consumer retirement completes after a later connection",
-      !again.error && await settled(() => record("recovery-session-4") === undefined && footprint(crashedActor) === "terminal"), again.text);
+    check("an approved dead consumer remains granted after a later connection",
+      !again.error && record("recovery-session-4")?.state === "ready" && footprint(crashedActor) === "live", again.text);
 
     // Reconciliation stays off the connect path and retires only provably dead identities of this
     // mesh. Controls: a foreign mesh's dead identity, a live consumer, and a live consumer whose saved
@@ -604,24 +788,22 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       orphans.every((o) => !o.error) && record("recovery-orphan-a")?.state === "ready" && record("recovery-orphan-b")?.state === "ready" &&
       record("recovery-foreign-ctl", foreign)?.state === "ready");
     const g5 = await gateway(["recovery-session-6"]);
-    retirement.slow = 2;
     const started = Date.now();
     const quick = await g5.connect("recover_six", "recovery-session-6");
     const took = Date.now() - started;
     console.log(`    connect with two slow dead identities pending cleanup took ${took} ms`);
     check("a connection does not wait for slow cleanup of unrelated dead identities", !quick.error && took < 20_000, { took, text: quick.text });
-    await until(() => retirement.served === 2, "the slow retirements were never requested", 150_000);
     await g5.call("cotal_disconnect", { connection_id: quick.id });
     const sixth = await g5.connect("recover_six", "recovery-session-6");
-    check("dead identities of this mesh retire after a later connection once the authority answers",
-      !sixth.error && await settled(() => record("recovery-orphan-a") === undefined && record("recovery-orphan-b") === undefined, 60_000));
+    check("unrelated approved identities survive a later connection and orphan sweep", !sixth.error &&
+      await granted(actorOf("recovery-orphan-a")!) && await granted(actorOf("recovery-orphan-b")!));
     check("a foreign mesh's dead identity is never retired from this mesh", record("recovery-foreign-ctl", foreign)?.state === "ready" && counts.foreignDeletes === 0);
     check("a live consumer keeps its identity, also when its saved start token reads differently",
       record("recovery-live-ctl")?.state === "ready" && record("recovery-unknown-ctl")?.state === "ready" &&
       await granted(actorOf("recovery-live-ctl")!) && await granted(actorOf("recovery-unknown-ctl")!));
 
-    // The same conversation from another process. A live consumer keeps its identity, also when its
-    // saved start token reads differently; once it is gone, the saved identity is replayed, not rotated.
+    // A live or ambiguous consumer keeps its identity. After a confirmed death, a proofless
+    // approval keeps the old lifecycle and needs an independent approval under a different name.
     const saved = (session: string) => readFileSync(join(recordDir(session), "identity.json"), "utf8");
     const files = (session: string) => ["actor.token", "sentinel.creds", "identity.json"].every((f) => existsSync(join(recordDir(session), f)));
     const kept = { live: saved("recovery-live-ctl"), unknown: saved("recovery-unknown-ctl") };
@@ -638,16 +820,20 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     check("a refused takeover leaves both saved recovery records and secrets unchanged",
       saved("recovery-live-ctl") === kept.live && saved("recovery-unknown-ctl") === kept.unknown && files("recovery-live-ctl") && files("recovery-unknown-ctl"));
     await stopped(holders[0], "SIGKILL");
-    const replayed = await g6.connect("live_ctl", "recovery-live-ctl");
+    const deletesBefore = counts.deletes;
+    const replayed = await g6.call("cotal_connect", { name: "live_ctl", context: "recovery-live-ctl" });
     const before = JSON.parse(kept.live) as { requestId: string; remote: { material: { actor: string; lifecycleUid: string } } };
-    check("once that consumer is gone, the same conversation replays its saved identity without rotating it",
-      !replayed.error && counts.issues === issuedBefore && record("recovery-live-ctl")?.requestId === before.requestId &&
-      actorOf("recovery-live-ctl") === before.remote.material.actor && await granted(before.remote.material.actor), replayed.text);
-    assert(!(await g6.call("cotal_disconnect", { connection_id: replayed.id })).error);
+    check("a dead proofless consumer's name stays held with a next step and no grant change",
+      replayed.error && !pendingOf(replayed.text) && /has no resume proof.*another name/.test(replayed.text) &&
+      counts.issues === issuedBefore && counts.deletes === deletesBefore && record("recovery-live-ctl")?.requestId === before.requestId &&
+      record("recovery-live-ctl")?.remote.material?.lifecycleUid === before.remote.material.lifecycleUid && await granted(before.remote.material.actor), replayed.text);
     await stopped(g6.child);
+    await cliVia(["retire", "--dir", recordDir("recovery-live-ctl")]);
+    assert(!await granted(before.remote.material.actor) && footprint(before.remote.material.actor) === "terminal");
     for (const holder of holders) await stopped(holder, "SIGKILL");
-    for (const [session, at] of [["recovery-unknown-ctl", space], ["recovery-foreign-ctl", foreign]] as const)
+    for (const [session, at] of [["recovery-unknown-ctl", space], ["recovery-foreign-ctl", foreign], ["recovery-orphan-a", space], ["recovery-orphan-b", space]] as const)
       await cliVia(["retire", "--dir", recordDir(session, at)]);
+    await cliVia(["retire", "--dir", recordDir("recovery-session-4")]);
 
     assert(!(await g5.call("cotal_disconnect", { connection_id: sixth.id })).error);
     await stopped(g5.child);
@@ -661,13 +847,20 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     }
   } finally {
     for (const child of [...gateways, ...holders]) await stopped(child, "SIGKILL");
+    await renewalManager?.stop().catch(() => {});
     for (const endpoint of endpoints.reverse()) await endpoint.stop().catch(() => {});
     await stopped(authService);
+    await stopped(openBroker);
+    releaseOpenBroker?.();
     await stopped(broker);
     releaseBroker?.();
     await authority.close();
     await new Promise<void>((resolve) => idp.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });
   }
+  }
+  if (restartChecks) {
+    const { emitSentinel } = await import("@cotal-ai/smoke-kit");
+    emitSentinel({ passed: restartChecks, failed: 0 });
   }
 }

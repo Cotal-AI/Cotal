@@ -3,9 +3,10 @@
  * launch lists and the launch, the agent list and the commands sent to one agent, its `agent`
  * endpoint, and its frames and presence. The ACP bridge depends on this, and so can a terminal
  * client, so a smoke can drive either with a fake space and `live-mesh.ts` binds it to a real one.
- * It names no type of the private `@cotal-ai/owner-session` package.
+ * Its frames are the shared session reader's (`@cotal-ai/owner-session`).
  */
 import type { Presence, PresenceAgentEndpoint } from "@cotal-ai/core";
+import type { AguiEventLike as SessionAguiEvent, SessionFrame } from "@cotal-ai/owner-session";
 
 /** One application a manager can launch, with its model catalog. */
 export interface AgentCatalog {
@@ -112,27 +113,12 @@ export interface SpawnRequest {
   readonly launchOptions?: Readonly<Record<string, string>>;
 }
 
-/** One AG-UI event as the bridge reads it. Only the fields the mapping uses are named. */
-export interface AguiEventLike {
-  readonly type: string;
-  readonly [key: string]: unknown;
-}
+/** One AG-UI event as the reader passes it on. Only `type` is read here. */
+export type AguiEventLike = SessionAguiEvent;
 
 /** One AG-UI frame from a seat's event channel, or from its payload rail (SPEC 13.19), which carries
- *  only its tool calls' arguments and results. */
-export interface SeatFrame {
-  readonly plane: "events" | "payloads";
-  /** The principal whose event channel carried the frame. */
-  readonly owner: string;
-  readonly actor: string;
-  readonly threadId: string;
-  readonly runId: string;
-  readonly epoch: string;
-  readonly seq: number;
-  readonly events: readonly AguiEventLike[];
-  /** When the frame was published, epoch ms. */
-  readonly ts: number;
-}
+ *  only its tool calls' arguments and results: the shared reader's `SessionFrame`. */
+export type SeatFrame = SessionFrame;
 
 /** A seat's retained frames, oldest first, a payload frame before the event frame it belongs to.
  *  `payloadsUnread` says why the payload rail's history could not be read: the event frames are

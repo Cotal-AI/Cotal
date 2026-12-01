@@ -45,6 +45,8 @@ export class AgentPresence {
   private presenceChain: Promise<void> = Promise.resolve();
   /** Host lifecycle status is independent of presence-only updates such as cotal_status. */
   private turnStatus: PresenceStatus | undefined;
+  private activity?: string;
+  private activityNote?: string;
 
   /** Run one presence write through the chain (#636): the write starts only after every earlier
    *  admitted write has settled, and a rejection is swallowed at the TAIL only, so it propagates
@@ -128,7 +130,31 @@ export class AgentPresence {
   }
 
   private async publishStatus(status: PresenceStatus, activity?: string): Promise<void> {
-    await this.ep.setStatus(status, activity);
+    const result = this.ep.setStatus(status, activity === undefined ? undefined : this.withActivityNote(activity));
+    if (activity !== undefined) this.activity = activity;
+    await result;
+  }
+
+  private withActivityNote(activity = this.activity): string {
+    return activity && this.activityNote ? `${this.activityNote} · ${activity}` : this.activityNote ?? activity ?? "";
+  }
+
+  /** Refresh the queue advisory in the same order as ordinary activity writes. */
+  async refreshActivity(agent: MeshAgent): Promise<void> {
+    const currentNote = (): string | undefined => {
+      if (agent.connectionState !== "stalled") return undefined;
+      const oldest = agent.oldestAutomaticReceivedAt();
+      const count = agent.inboxCount("automatic");
+      if (oldest === undefined || !count) return undefined;
+      return `inbound: ${count} automatic queued, oldest since ${new Date(oldest).toISOString()}`;
+    };
+    if (currentNote() === this.activityNote) return;
+    await this.inOrder(async () => {
+      const note = currentNote();
+      if (note === this.activityNote) return;
+      this.activityNote = note;
+      await this.ep.setActivity(this.withActivityNote());
+    });
   }
 
   /** Change only the activity line. Routing it through `setStatus` with the current status read the
@@ -136,7 +162,9 @@ export class AgentPresence {
   async setActivity(activity: string): Promise<void> {
     await this.inOrder(async () => {
       await this.requireConnected();
-      await this.ep.setActivity(activity);
+      const result = this.ep.setActivity(this.withActivityNote(activity));
+      this.activity = activity;
+      await result;
     });
   }
 

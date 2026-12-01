@@ -356,6 +356,10 @@ async function interruptedStopAfterReboot(space: string, cutBeforePublication = 
     check(`the same boot refuses a replacement after an interrupted ${cutBeforePublication ? "unpublished" : "published"} stop`,
       refused.status === (cutBeforePublication ? 3 : 2) && JSON.parse(refused.stdout).error?.code === (cutBeforePublication ? "OPERATION_UNKNOWN" : "LIFECYCLE_BLOCKED")
       && current()?.hash === retained.hash, out(refused));
+    const { error } = JSON.parse(refused.stdout);
+    check("the replacement refusal describes only the stop evidence available", cutBeforePublication
+      ? error.message.includes("terminal stop was not confirmed") && !error.message.includes("retained stop request") && error.remedy.includes(`inspect the original instance with \`cotal service status manager --instance ${initial.name} --space ${space}\``)
+      : error.message.includes("native stop request is retained") && error.remedy.includes("inspect the original request"));
     // Model a reboot followed by a CLI upgrade in the private instance record.
     const { host, adapter } = retained.record.value;
     assert.ok(host.platform !== "win32");

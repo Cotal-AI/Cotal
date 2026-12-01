@@ -467,6 +467,16 @@ export class MeshAgent extends EventEmitter {
       const { owner, actor } = this.ep.principal;
       this.consumerClaim = acquireLocalConsumer(this.config.servers, this.config.space, owner, actor, this.config.lifecycleUid);
     }
+    if (!this.connectFlight && this.config.connector === "claude") {
+      let refreshing = false;
+      const timer = setInterval(() => {
+        if (refreshing || !this.connected || !this.transportConnected) return;
+        refreshing = true;
+        void this.presence.refreshActivity(this).catch(() => {}).finally(() => { refreshing = false; });
+      }, 2_000);
+      timer.unref();
+      this.once("stopping", () => clearInterval(timer));
+    }
     return this.connectFlight ??= this.connectLoop(retryMs);
   }
 

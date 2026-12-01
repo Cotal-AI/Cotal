@@ -280,8 +280,8 @@ console.log('LEGACY_READS=' + legacyReads);
       seedCurrent(config);
       const registry = createRegistry((_request, response) => response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } })));
       await new Promise<void>(resolve => registry.listen(0, "127.0.0.1", resolve));
-      const updateOther = async (cwd: string, updateEnv: NodeJS.ProcessEnv, ...args: string[]) => {
-        const child = spawn(process.execPath, [join(other, "dist/cotal.js"), "update", ...args], {
+      const updateAt = async (cliEntry: string, cwd: string, updateEnv: NodeJS.ProcessEnv, ...args: string[]) => {
+        const child = spawn(process.execPath, [cliEntry, "update", ...args], {
           cwd, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000,
           env: { ...updateEnv, npm_config_registry: `http://127.0.0.1:${(registry.address() as AddressInfo).port}` },
         });
@@ -292,8 +292,25 @@ console.log('LEGACY_READS=' + legacyReads);
         assert.equal(code, 0, output);
         return output;
       };
+      const updateOther = (cwd: string, updateEnv: NodeJS.ProcessEnv, ...args: string[]) => updateAt(join(other, "dist/cotal.js"), cwd, updateEnv, ...args);
       try {
         const cleanEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !key.startsWith("COTAL_")));
+        // A Manager answering in another Cotal home cannot attest its version to this update.
+        const sharedSets = join(env.XDG_CONFIG_HOME!, "cotal/installs", createHash("sha256").update(entry).digest("hex"), "sets");
+        const olderVersion = "0.0.0-other-home", olderSet = join(sharedSets, olderVersion);
+        const olderRoot = join(olderSet, "cotal");
+        for (const dir of [olderRoot, join(olderSet, "holders")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(olderSet, "holders-v1.json"), '{"v":1}\n', { mode: 0o600 });
+        writeFileSync(join(olderSet, "selection.json"), JSON.stringify({ v: 1, entry, version: olderVersion, root: olderRoot }), { mode: 0o600 });
+        const selected = JSON.parse(readFileSync(join(sharedSets, "current.json"), "utf8")).root as string;
+        writeFileSync(join(selected, "seed/stamp.json"), JSON.stringify({ generation: "0.0.0" }));
+        const otherOutput = await updateAt(entry, otherHome, { ...env, COTAL_HOME: join(otherHome, "state") });
+        assert.match(otherOutput, /its root is not registered in this home/);
+        assert.match(otherOutput, /connectors reconciled/);
+        assert.match(otherOutput, /Connector set 0\.0\.0-other-home kept: a running process did not report a valid version\. Run `(?:pnpm )?cotal ext seed` again/);
+        assert.ok(existsSync(olderRoot), "same-installation Manager in another home keeps sets that could be its generation");
+        console.log("another home on the same installation keeps the live Manager's possible connector sets");
+
         const runUpdate = (home: string, ...args: string[]) => updateOther(home, { ...cleanEnv, HOME: home, COTAL_HOME: join(home, "state"),
           XDG_CONFIG_HOME: join(home, "config"), XDG_RUNTIME_DIR: join(home, "runtime"), TMPDIR: home }, ...args);
         // Keep the live Manager's launch entry unavailable, as during a concurrent npm replacement.

@@ -64,7 +64,6 @@ interface LaunchAgentInput {
   readonly logPath: string;
 }
 
-/** The plist this install writes. launchd execs `ProgramArguments` directly, with no shell. */
 export function renderLaunchAgent(input: LaunchAgentInput): { text: string; sha256: string } {
   if ([input.argv[0] ?? "", input.workingDirectory, input.logPath].some((path) => !isAbsolute(path))) throw new CommandFailure("refused", "USAGE_INVALID", "the LaunchAgent needs absolute executable, working and log paths");
   const str = (value: string) => `<string>${xmlText(value)}</string>`;

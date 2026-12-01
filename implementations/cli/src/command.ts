@@ -1183,7 +1183,12 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     try {
       armTelemetry(registry, cmd, words, startedAt);
     } catch (e) {
-      if (isCommandFailure(e)) failureExit(cmd, e, asksForJson(cmd, rest), rest.includes("--plain"), undefined, rest);
+      if (isCommandFailure(e)) {
+        const json = asksForJson(cmd, rest);
+        const end = rest.indexOf("--");
+        const plain = (end === -1 ? rest : rest.slice(0, end)).includes("--plain");
+        failureExit(cmd, e, json, plain, undefined, rest, json ? streamRefusalArgs(cmd, rest) : undefined);
+      }
       throw e;
     }
   };

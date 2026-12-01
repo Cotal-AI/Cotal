@@ -86,6 +86,11 @@ interface SendInput {
   text?: string;
 }
 
+function assertPeerAddress(target: string): void {
+  // The lookup trims a display name. Full instance ids have their own grammar.
+  if (!parsePrincipalKey(target)) assertValidName(target.trim());
+}
+
 /** Resolve the recipient and body-source grammar without reading stdin or opening a connection. */
 export function sendArguments(args: ParsedArgs): SendInput {
   const values = args.values as Values;
@@ -121,8 +126,7 @@ export function sendArguments(args: ParsedArgs): SendInput {
       const problem = concreteChannelProblem(destination.target);
       if (problem) throw new Error(problem);
     } else if (destination.mode === "ask") assertValidRole(destination.target);
-    // The lookup trims the name, and an instance id is not held to the name rule.
-    else if (!parsePrincipalKey(destination.target)) assertValidName(destination.target.trim());
+    else assertPeerAddress(destination.target);
   } catch (error) {
     recordTelemetryError("invalid send destination");
     throw new CommandFailure("refused", "USAGE_INVALID", (error as Error).message);
@@ -131,8 +135,12 @@ export function sendArguments(args: ParsedArgs): SendInput {
     throw new CommandFailure("refused", "USAGE_INVALID", "--reply-to takes a message identifier and requires --to or --channel");
   if (values.mention?.length && destination.mode !== "msg")
     throw new CommandFailure("refused", "USAGE_INVALID", "native mention hints belong to channel publications; they do not change a direct or role destination", { remedy: "drop --mention, or send to a channel with -c <channel>" });
-  if (values.mention?.some((name) => !name.replace(/^@/, "").trim() || /[\/\u0000-\u001f\u007f]/u.test(name)))
-    throw new CommandFailure("refused", "USAGE_INVALID", "each --mention names one agent or full instance id");
+  for (const mention of values.mention ?? []) {
+    try {
+      if (/[\u0000-\u001f\u007f]/u.test(mention)) throw new Error();
+      assertPeerAddress(mention.replace(/^@/, ""));
+    } catch { throw new CommandFailure("refused", "USAGE_INVALID", "each --mention names one agent or full instance id"); }
+  }
   const bodies = Number(args.positionals.length === 1) + Number(values.file !== undefined) + Number(values.stdin === true);
   const output = values.json ? "--json " : values.plain ? "--plain " : "";
   const again = (body: string) => sendAgain(destination, values, `${output}${body}`);
@@ -176,7 +184,7 @@ interface FileRefusal { target(file: string): { space?: string; file: string }; 
 function fileRefusal(input: SendInput, values: Values): FileRefusal {
   const output = values.json ? "--json " : values.plain ? "--plain " : "";
   return {
-    target: (file) => { const space = connectSpace(values); return { ...(space === undefined ? {} : { space }), file }; },
+    target: (file) => { const space = values.space || connectSpace(values); return { ...(space === undefined ? {} : { space }), file }; },
     instead: `or ${sendAgain(input, values, `${output}"<message>"`)}`,
   };
 }

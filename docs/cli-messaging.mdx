@@ -26,7 +26,7 @@ preserved and never printed in the receipt. A file that cannot be used is refuse
 `TARGET_NOT_FOUND` when it does not exist, `PERMISSION_DENIED` when this account may not read it,
 and `USAGE_INVALID` (exit 1, without the command's help) for a directory, invalid UTF-8, or a file
 that is empty or contains only whitespace.
-The refusal names the mesh the send was aimed at when this machine's records name one. The retry
+The file refusal names the space passed with `--space`, even if it is not registered. Without that option, it names the space when local records identify one. The retry
 uses a quoted body and keeps the destination and any `--space`, `--server` and `--creds` options.
 It also keeps `--json` or `--plain` and any `--verbose` flag.
 If the destination is missing, add one destination option and value before any `--` separator.
@@ -75,7 +75,8 @@ To send from a UTF-8 file without changing the pipeline encoding, pass its path 
 
 For a channel post, repeat `--mention <agent>` to add explicit wake hints without changing the
 destination. Each one resolves like a direct target and is sent as that agent's name, which is what
-a receiving session compares. An instance id is refused when its name also resolves to another
+a receiving session compares. Invalid mention names are refused before reading the body or connecting.
+An instance id is refused when its name also resolves to another
 participant, and a shared name refuses with the full identities to send to with `--to` instead.
 If a direct recipient or explicit mention does not appear in a stale or unpopulated live roster,
 `send` refuses with `TARGET_UNAVAILABLE` and sends nothing. Check the roster using the suggested
@@ -226,6 +227,8 @@ session still opens and warns on stderr, naming that participant, because a dire
 refuses as ambiguous while both are present.
 
 The mesh is resolved once, and its recorded auth mode picks the admission. No other mode is tried.
+If you interrupt `chat` during the broker check, it opens no session and keeps the signal exit code,
+even if the check fails. For example, `SIGTERM` gives exit 143.
 
 | Mode | Admission | Lifetime |
 |---|---|---|
@@ -236,8 +239,7 @@ The mesh is resolved once, and its recorded auth mode picks the admission. No ot
 On a static mesh, `chat` checks for a live manager registration before it asks for a session. If
 there is none, it refuses `TARGET_UNAVAILABLE` (exit 2) at once. A manager may still be starting
 or unable to register. If you stopped the local manager, restart it with bare `cotal up`. If a
-registered manager does not answer, `chat` refuses with the same code after the answer deadline
-and points to `cotal status`. No session was requested.
+registered manager does not answer the initial description request, `chat` refuses with the same code after the deadline. No session was requested. Check `cotal status` using the same space and broker options you used for chat.
 
 A static or user session shows its end time in the banner, and says when it ends a minute before.
 After a session ends, `--plain` answers every line with how to leave, and `/quit` or the end of
