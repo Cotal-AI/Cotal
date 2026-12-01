@@ -584,8 +584,9 @@ async function readResponderAxis(selected: Selected, preflight: SelectedPrefligh
   if (!selected.ok) return { state: "unknown", leased };
   const target = selected.target;
   if (target.mode === "user") return { state: "unknown", leased };
+  const recordedBroker = usesRecordedBroker(target);
   let holder: string | undefined;
-  try { holder = await expectedDeliveryHolder(target); }
+  try { if (recordedBroker) holder = await expectedDeliveryHolder(target); }
   catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     gaps.add("DELIVERY_CREDENTIAL_UNREADABLE", isCommandFailure(error) && error.remedy ? `${message}; ${error.remedy}` : message, { root: target.root, space: target.space });
@@ -630,6 +631,8 @@ async function readResponderAxis(selected: Selected, preflight: SelectedPrefligh
         async () => { const lease = await ep.readDeliveryLease(0); leased = lease !== undefined; return lease; },
         holder,
       );
+      // Another broker's lease says nothing about the locally recorded Delivery process.
+      if (!recordedBroker) return { state, leased };
       // A daemon killed before it could release shard 0 leaves its ready row, which names this
       // folder's credential, until the bucket TTL removes it. When this folder's delivery pidfile
       // names a process that is gone, that row is the dead daemon's, the same rule `up` waits on.

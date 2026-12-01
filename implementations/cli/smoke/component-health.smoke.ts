@@ -58,7 +58,7 @@ import {
   setupSpaceStreams,
   writeServiceStatus,
 } from "@cotal-ai/core";
-import { DELIVERY_PIDFILE, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, assertRecordIdentity, authDir, canonicalLocalProcessPath, defaultStartToken, deliveryCredsKey, loadSpaceAuth, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, writeRenewalRecord } from "@cotal-ai/workspace";
+import { CONNECTION_EVICTOR_CREDS_KIND, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, MEMBERSHIP_CONFIG_KIND, MEMBERSHIP_OBSERVER_CREDS_KIND, MEMBERSHIP_RW_CREDS_KIND, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, assertRecordIdentity, authDir, canonicalLocalProcessPath, connectionEvictorCredsKey, defaultStartToken, deliveryCredsKey, loadSpaceAuth, membershipObserverCredsKey, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, spaceSegment, writeRenewalRecord } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, freePort, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { StatusResult } from "../src/commands/status.js";
 import { readStackJournal } from "../src/lib/stack-journal.js";
@@ -551,6 +551,36 @@ async function checkDeliveryBrokerScope(root: string, space: string, recorded: s
         result.status === 0 && text.includes("NOT BOUND") && !misattributesPid && !restartAdvice,
         { exit: result.status, unbound: text.includes("NOT BOUND"), misattributesPid, restartAdvice });
     }
+    const altHome = join(alternateRoot, "home");
+    mkdirSync(altHome, { mode: 0o700 });
+    const materials = join(alternateRoot, ".cotal", spaceSegment(space));
+    mkdirSync(materials, { recursive: true, mode: 0o700 });
+    const composition = { injected: false, root } as const;
+    for (const [kind, key] of [[MEMBERSHIP_OBSERVER_CREDS_KIND, membershipObserverCredsKey(space, composition)], [CONNECTION_EVICTOR_CREDS_KIND, connectionEvictorCredsKey(space, composition)]] as const) {
+      // Both loopback brokers serve the fixture account. Reuse its scoped system observer pair,
+      // but mint a different Delivery identity so the brokers cannot agree on the holder by accident.
+      writeFileSync(join(materials, kind), readFileSync(join(root, ".cotal", key)), { mode: 0o600 });
+    }
+    writeFileSync(join(materials, DELIVERY_CREDS_KIND), await mintCreds(auth, newIdentity(), "delivery"), { mode: 0o600 });
+    writeFileSync(join(materials, MEMBERSHIP_RW_CREDS_KIND), await mintCreds(auth, newIdentity(), "membership-rw"), { mode: 0o600 });
+    writeFileSync(join(materials, MEMBERSHIP_CONFIG_KIND), JSON.stringify({ accountId: auth.account.pub }), { mode: 0o600 });
+    const daemon = spawn(process.execPath, ["--import", TSX_LOADER, CLI, "deliver", "--space", space, "--server", alternate, "--creds", join(materials, DELIVERY_CREDS_KIND)], {
+      cwd: alternateRoot, env: { ...env, COTAL_HOME: altHome, XDG_CONFIG_HOME: join(altHome, "config"), COTAL_TELEMETRY: "off" }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    teardownOnSignal(daemon);
+    let output = "";
+    for (const stream of [daemon.stdout, daemon.stderr]) stream?.on("data", (part) => { output += String(part); });
+    try {
+      const deadline = Date.now() + 40_000;
+      while (!output.includes("delivery daemon up") && daemon.exitCode === null && daemon.signalCode === null && Date.now() < deadline) await sleep(100);
+      check("a second actual Delivery daemon reports readiness on the alternate broker", output.includes("delivery daemon up"), {
+        exit: daemon.exitCode, hasScanError: output.includes("$SYS"), hasSeedError: output.includes("seed"), hasRefusal: output.includes("refuses"),
+      });
+      const ready = json(alternate);
+      check("the alternate broker's ready responder is recognized independently of the local holder",
+        ready.exit === 0 && ready.report.selected.resolved && ready.report.selected.deliveryResponder === "bound" && typeof delivery === "number" && pid(ready.report) === delivery,
+        { exit: ready.exit, state: ready.report.selected.resolved ? ready.report.selected.deliveryResponder : null, sameLocalPid: pid(ready.report) === delivery });
+    } finally { await stop(daemon); }
     const confirmed = json(recorded);
     check("the same local Delivery process remains live and bound", confirmed.exit === 0 && typeof delivery === "number" && pid(confirmed.report) === delivery && confirmed.report.selected.resolved && confirmed.report.selected.deliveryResponder === "bound",
       { exit: confirmed.exit, sameDelivery: pid(confirmed.report) === delivery });

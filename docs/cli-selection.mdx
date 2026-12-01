@@ -1368,8 +1368,9 @@ Delivery rows keep their local process observations if you select another mesh o
 Their service and responder checks stay unchecked until you inspect the folder's own mesh.
 If `--server` points at a different broker, the local controller Manager's endpoint is also
 unchecked. A probe of the other broker cannot show whether the local Manager answers.
-If the other broker has no bound Delivery responder, `status` reports that without blaming
-the local Delivery process or recommending a local restart.
+For a different broker, the infrastructure report reads that broker's Delivery lease without
+comparing its holder to the local Delivery process. An unbound responder there does not lead to
+local restart advice.
 
 When permission to read a selected local space's broker PID file is denied, `status` keeps the
 rest of the report and exits `4`. The warning names the unreadable record, and Next says which
