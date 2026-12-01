@@ -75,16 +75,17 @@ OpenCode uses the same native cell numbers:
 18. OpenCode reads the connection state of a configured MCP server and an unavailable server, without offering writes.
 19. OpenCode pages its plugins and skills with stable, distinct row IDs.
 20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. Saved-session launch and fork are not offered.
-21. OpenCode refuses the unserved checkpoint view. On 2.4.3 the owner can run Compact with no arguments. The empty session reports no change, the seeded session confirms the delayed native summary in `sent-item`, and the next turn replies. The stock 2.0.20 command list omits Compact.
+21. On 2.4.3 the owner can run Compact with no arguments. The empty session reports no change, the seeded session confirms the delayed native summary in `sent-item`, and the next turn replies. The stock 2.0.20 command list omits Compact.
 22. OpenCode reads its settings, session permission rules and an empty native credential inventory without offering edits.
 23. OpenCode 2.4.3 reads an empty goal and then the running goal of this session without revealing its objective or offering a write. OpenCode 2.0.20 refuses the task view.
 24. OpenCode refuses a stale runtime, an unsupported write, and a state read for an unseen key.
 26. On 2.4.3, a disposable MCP peer closes without starting a turn. The owner counter advances, the new read reports the closed connection, and the earlier page cursor is refused.
+27. On 2.4.3, a fresh checkpoint view is empty. Two fixture turns then yield two paged conversation points without prompt text, actions, or another model request. OpenCode 2.0.20 refuses the view.
 
 Run the OpenCode native cases with `@opencode/cli@2.0.20` or `@opencode/cli@2.4.3` on `PATH`:
 
 ```sh
-COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=opencode COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24,26 packages/workspace/smoke/live-conformance/run.sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=opencode COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24,26,27 packages/workspace/smoke/live-conformance/run.sh
 ```
 
 The scripted provider route creates the MCP, skill and settings fixtures in a private sandbox. It needs no provider credential.

@@ -78,9 +78,9 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     version, signal: new AbortController().signal, profileOwned: false,
     session: () => undefined, sessionReady: async () => undefined, running: () => false,
   });
-  const tasks = version === "opencode v2.4.3";
+  const current = version === "opencode v2.4.3";
   check(`${version}: only qualified builds advertise native reads and never shared-profile accounts or writes`,
-    dispatcher.kinds.size === (qualified ? (tasks ? 7 : 6) : 0) && dispatcher.kinds.has("tasks") === tasks &&
+    dispatcher.kinds.size === (qualified ? (current ? 8 : 6) : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === current &&
     !dispatcher.kinds.has("accounts") && !dispatcher.actions?.size && (dispatcher.unsupported?.() === undefined) === qualified);
 }
 
@@ -122,6 +122,43 @@ async function checkNativeGoal(): Promise<void> {
   check("a replaced session invalidates a goal read already in flight", await dispatcher.read(query).then(() => false, () => true));
 }
 await checkNativeGoal();
+
+async function checkNativeCheckpoints(): Promise<void> {
+  const id = "ses_private_checkpoints";
+  let staged = false, change = false, running = false, readCount = 0;
+  const { dispatcher } = opencodeNative2({
+    api: async <T>(path: string): Promise<T> => {
+      readCount++;
+      if (path === `/api/session/${id}`) return { data: { id, time: { updated: 5000 }, ...(staged && { revert: {} }) } } as T;
+      if (!path.startsWith(`/api/session/${id}/message?`)) throw new Error("unexpected checkpoint route");
+      if (change) staged = true;
+      return { data: [
+        { id: "msg_private_user", type: "user", text: "private prompt", time: { created: 3000 } },
+        { id: "msg_private_assistant", type: "assistant", content: [{ type: "tool", input: "private input" }] },
+        { id: "msg_private_compaction", type: "compaction", summary: "private summary" },
+      ], cursor: {} } as T;
+    },
+    version: "opencode v2.4.3", signal: new AbortController().signal, profileOwned: false,
+    session: () => id, sessionReady: async () => id, running: () => running,
+  });
+  const query = { kind: "checkpoints", limit: 1 } as const;
+  const list = await dispatcher.read(query);
+  const session = await dispatcher.read({ kind: "sessions", limit: 1 });
+  const row = list.items[0];
+  check("OpenCode checkpoints expose only a private conversation boundary with its opaque session row",
+    list.items.length === 1 && row !== undefined && "checkpointType" in row && row.checkpointType === "conversation" &&
+    row.sessionId === session.items[0]?.id && row.scope === "session" && !row.actions.length && !JSON.stringify(list).includes("private") &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "checkpoints", revision: "test-revision-1234", items: list.items }));
+  running = true;
+  const before = readCount;
+  const denied = () => dispatcher.read(query).then(() => false, () => true);
+  check("OpenCode does not read checkpoints of a running session", await denied() && readCount === before);
+  running = false; staged = true;
+  check("OpenCode refuses a staged revert rather than advertising hidden points", await denied());
+  staged = false; change = true;
+  check("OpenCode refuses a revert staged while paging its checkpoint source", await denied());
+}
+await checkNativeCheckpoints();
 const historyPaths: string[] = [];
 const historyRows = await openCodeHistoryRows(async (path) => {
   historyPaths.push(path);

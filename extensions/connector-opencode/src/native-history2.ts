@@ -21,10 +21,10 @@ function historyBody(message: Record<string, unknown>, role: HistoryRow["role"])
   return points.length ? { text: points.join("") } : undefined;
 }
 
-/** Read the private server's native cursor into one bounded view, in its newest-first order. */
-export async function openCodeHistoryRows(get: (path: string) => Promise<unknown>, sessionId: string,
-  header: (kind: "history", key: string, title: string, scope: "session") => NativeHeader): Promise<HistoryRow[]> {
-  const rows: HistoryRow[] = [];
+type Get = (path: string) => Promise<unknown>;
+
+/** Read the private server's cursor in newest-first order, with one bound on all native records. */
+async function* historyRecords(get: Get, sessionId: string) {
   const seen = new Set<string>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
@@ -40,13 +40,7 @@ export async function openCodeHistoryRows(get: (path: string) => Promise<unknown
       const id = identity(message.id);
       if (seen.has(id)) throw new Error("OpenCode repeated a history record");
       seen.add(id);
-      const role = message.type;
-      if (role !== "user" && role !== "assistant") continue;
-      const body = historyBody(message, role);
-      if (!body) continue;
-      const at = time(object(message.time).created);
-      rows.push({ ...header("history", JSON.stringify([sessionId, id]), role === "user" ? "User message" : "Assistant message", "session"),
-        role, ...body, ...(at === undefined ? {} : { at }) });
+      yield { message, id };
     }
     const next = object(reply.cursor).next;
     cursor = next === undefined || next === null ? undefined : identity(next);
@@ -55,5 +49,32 @@ export async function openCodeHistoryRows(get: (path: string) => Promise<unknown
       cursors.add(cursor);
     }
   } while (cursor);
+}
+
+export async function openCodeHistoryRows(get: Get, sessionId: string,
+  header: (kind: "history", key: string, title: string, scope: "session") => NativeHeader): Promise<HistoryRow[]> {
+  const rows: HistoryRow[] = [];
+  for await (const { message, id } of historyRecords(get, sessionId)) {
+    const role = message.type;
+    if (role !== "user" && role !== "assistant") continue;
+    const body = historyBody(message, role);
+    if (!body) continue;
+    const at = time(object(message.time).created);
+    rows.push({ ...header("history", JSON.stringify([sessionId, id]), role === "user" ? "User message" : "Assistant message", "session"),
+      role, ...body, ...(at === undefined ? {} : { at }) });
+  }
+  return rows;
+}
+
+/** A stored user message is a native conversation boundary, not a file snapshot. */
+export async function openCodeCheckpointRows(get: Get, sessionId: string, sessionRowId: string,
+  header: (kind: "checkpoints", key: string, title: string, scope: "session") => NativeHeader): Promise<NativeRows["checkpoints"][]> {
+  const rows: NativeRows["checkpoints"][] = [];
+  for await (const { message, id } of historyRecords(get, sessionId)) {
+    if (message.type !== "user") continue;
+    const at = time(object(message.time).created);
+    rows.push({ ...header("checkpoints", JSON.stringify([sessionId, id]), "Conversation point", "session"),
+      checkpointType: "conversation", sessionId: sessionRowId, ...(at === undefined ? {} : { at }) });
+  }
   return rows;
 }

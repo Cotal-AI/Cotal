@@ -43,7 +43,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     return result(16, "native discovery", ok ? "not-served" : "fail", `catalog ${answer}, reads ${!!flags?.nativeControls}, writes ${!!flags?.nativeActions}`);
   }
   const catalog = await read(p, "catalog");
-  const expected = [...kinds, "history", ...(ctx.openCode243 ? ["tasks"] : [])].sort().join(",");
+  const expected = [...kinds, "history", ...(ctx.openCode243 ? ["tasks", "checkpoints"] : [])].sort().join(",");
   const actual = catalog.kind === "catalog" && catalog.items.every((r) => !r.writable) ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or writable";
   const pages = await Promise.all(kinds.map((kind) => read(p, kind)));
   const declined = await refused(p, "native-controls", { kind: "limits" });
@@ -178,13 +178,10 @@ async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
 
 async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "OpenCode native Compact";
-  const checkpoints = await refused(p, "native-controls", { kind: "checkpoints" });
   const list = await call<{ commands: { name: string; target: string }[] }>(p, "commands");
   const count = list.ok ? list.data.commands.filter(c => c.target === "command" && c.name === "compact").length : -1;
-  if (checkpoints !== absent || count !== (ctx.openCode243 ? 1 : 0)) {
-    return result(21, name, "fail", `checkpoints ${checkpoints}; Compact count ${count}`);
-  }
-  if (!ctx.openCode243) return result(21, name, "not-served", "checkpoints refused and Compact not listed");
+  if (count !== (ctx.openCode243 ? 1 : 0)) return result(21, name, "fail", `Compact count ${count}`);
+  if (!ctx.openCode243) return result(21, name, "not-served", "Compact not listed");
   if (!p.providerSaw || !ctx.delayNextMockReply) return result(21, name, "no-evidence", "the Compact fixture requires the scripted provider");
   const seat = await ctx.respawn({ name: "opencode-native-compact-proof" });
   try { return await compactFixture(seat, ctx, name); }
@@ -222,6 +219,40 @@ async function compactTurn(p: SeatProbe, ctx: RunCtx, prefix: string): Promise<b
   return (await turnFor(p, p.harness.prompt(`Reply with ${mark}.`, `ECHO:${mark}`), mark, ctx.turnMs)).replied;
 }
 
+async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "OpenCode conversation points";
+  if (!ctx.openCode243) {
+    const answer = await refused(p, "native-controls", { kind: "checkpoints" });
+    return result(27, name, answer === absent ? "not-served" : "fail", `checkpoints ${answer}`);
+  }
+  if (route() !== "mock") return result(27, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
+  const seat = await ctx.respawn({ name: "opencode-native-checkpoint-proof" });
+  try { return await checkpointFixture(seat, ctx, name); }
+  finally { await seat.mesh.despawn(seat.seat); }
+}
+
+async function checkpointFixture(p: SeatProbe, ctx: RunCtx, name: string): Promise<CellResult> {
+  const blank = await call<NativeControlsOutput>(p, "native-controls", { runtimeId: runtime(p), kind: "checkpoints" });
+  if (!blank.ok) return result(27, name, "fail", `checkpoint view ${blank.code ?? "unknown"}`);
+  if (blank.data.kind !== "checkpoints" || blank.data.items.length) return result(27, name, "fail", "fresh session did not report an empty checkpoint list");
+  for (const prefix of ["PRIVATE-CHECKPOINT-FIRST", "PRIVATE-CHECKPOINT-SECOND"]) {
+    if (!await compactTurn(p, ctx, prefix) || !await until(() => idle(p), ctx.turnMs)) return result(27, name, "fail", "fixture turn did not finish");
+  }
+  const at = Date.now();
+  const pages = await read(p, "checkpoints", { limit: 1 });
+  if (pages.kind !== "checkpoints" || !pages.nextCursor) return result(27, name, "fail", "first checkpoint page did not offer a cursor");
+  const next = await read(p, "checkpoints", { cursor: pages.nextCursor });
+  const sessions = await read(p, "sessions");
+  const rows = [...pages.items, ...(next.kind === "checkpoints" ? next.items : [])];
+  const ids = new Set(rows.map(row => row.id));
+  const closed = rows.length === 2 && ids.size === 2 && sessions.kind === "sessions" && rows.every(row =>
+    row.checkpointType === "conversation" && row.title === "Conversation point" && row.scope === "session" &&
+    row.sessionId === sessions.items[0]?.id && !row.actions.length && !row.description && row.filesAffected === undefined && Boolean(row.at));
+  const paged = next.kind === "checkpoints" && next.revision === pages.revision && !next.nextCursor && pages.revision !== blank.data.revision;
+  const quiet = p.providerSaw?.(at).length === 0;
+  return result(27, name, closed && paged && quiet ? "pass" : "fail", `empty first; two private conversation points ${closed}; consistent pages ${paged}; no inference ${quiet}`);
+}
+
 async function races(p: SeatProbe): Promise<CellResult> {
   const id = key();
   const stale = await refused(p, "native-controls", { kind: "catalog", runtimeId: id });
@@ -257,4 +288,5 @@ export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
   runReadCell(23, "native OpenCode goal", goal),
   runReadCell(24, "native runtime and action fences", races),
   runReadCell(26, "OpenCode native MCP status refresh", mcpRefresh),
+  runReadCell(27, "OpenCode conversation points", checkpoints),
 ];
