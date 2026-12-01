@@ -6,7 +6,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const [mode, rawRoot, targetVersion] = process.argv.slice(2);
-if (process.platform !== 'win32' || !['prepare', 'drain', 'close-app', 'finish', 'abort'].includes(mode) || !rawRoot || !/^\d+\.\d+\.\d+$/.test(targetVersion ?? '')) throw new Error('Unsupported installer service invocation.');
+if (process.platform !== 'win32' || !['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'].includes(mode) || !rawRoot || !/^\d+\.\d+\.\d+$/.test(targetVersion ?? '')) throw new Error('Unsupported installer service invocation.');
 const root = resolve(rawRoot);
 for (const key of Object.keys(process.env)) if (key.startsWith('COTAL_')) delete process.env[key];
 process.env.COTAL_SKIP_CONNECTOR_SEED = '1';
@@ -25,8 +25,13 @@ process.on('exit', code => {
 const stateFile = join(directory, 'service-update.json');
 const resultFile = join(directory, 'result.json');
 const messageFile = join(directory, 'message.txt');
-rmSync(resultFile, { force: true });
-rmSync(messageFile, { force: true });
+// held only records which files were held when the copy stopped partway; it runs after setup has written
+// its code-25 result, so it leaves that result in place.
+if (mode !== 'held') {
+  rmSync(resultFile, { force: true });
+  rmSync(messageFile, { force: true });
+}
+const heldFile = join(directory, 'stopped-partway.txt');
 const script = fileURLToPath(new URL('service-task.ps1', import.meta.url));
 const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath')), COTAL_SETUP_ROOT: root, COTAL_SETUP_VERSION: targetVersion };
@@ -223,6 +228,26 @@ function closeReopenedApps() {
     return `Cotal windows opened during the update could not be checked (${error.message}). Setup continues.`;
   }
 }
+/** held, after the copy stopped partway (code 25): which files of the installation are still held open, and
+ *  by which program, from Windows Restart Manager. Read only. One line per file, "<file>: <program> (<pid>)",
+ *  or a line that says none was found or why the list could not be read. It never changes setup's result. */
+function heldLines(rows) {
+  if (!rows.length) return ['No file of the installation was held open when setup looked.'];
+  return rows.map(row => `${row.file}: ${row.name || 'a program'} (${row.pid})`);
+}
+function recordHeld() {
+  lastStep = 'held';
+  let lines;
+  try {
+    const result = task('held');
+    if (!Array.isArray(result?.held)) throw new Error('The owned task returned an invalid held-files response.');
+    lines = heldLines(result.held);
+  } catch (error) {
+    lines = [`The files held open could not be listed (${error.message}).`];
+  }
+  writeFileSync(heldFile, `${lines.join('\r\n')}\r\n`);
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
 /**
  * Runs after setup has closed the app and before it replaces any file. A bridge the app started can
  * outlive the app (an app from before its bridges joined its job), and a running one keeps the
@@ -339,6 +364,8 @@ try {
         outcome(code, `${error.message} No files were replaced.${recovery}`, 'refused');
       }
     }
+  } else if (mode === 'held') {
+    recordHeld();
   } else if (mode === 'close-app') {
     // Ends installed app windows opened again during the copy; never the launcher, never anything else.
     state = JSON.parse(readFileSync(stateFile, 'utf8'));

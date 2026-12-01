@@ -312,7 +312,7 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   assert.match(done, /\$\{If\} \$\{Errors\}\n    StrCpy \$CotalSkipped 1\n  \$\{EndIf\}/);
   assert.equal(done.split('${Errors}').length, 2);
   assert.match(done, /\$\{If\} \$CotalSkipped = 1\n  \$\{AndIf\} \$CotalCopyAttempt < 5\n    IntOp \$CotalCopyAttempt \$CotalCopyAttempt \+ 1\n[\s\S]*Sleep 3000\n    StrCpy \$CotalCopyRetry 1\n    Return/);
-  assert.match(done, /\$\{If\} \$CotalSkipped = 1\n    StrCpy \$CotalPrepared 0[\s\S]*\$\\"code\$\\":25[\s\S]*StrCpy \$CotalCode "25"\n    Call CotalStoppedPartway\n  \$\{EndIf\}/);
+  assert.match(done, /\$\{If\} \$CotalSkipped = 1\n    StrCpy \$CotalPrepared 0[\s\S]*\$\\"code\$\\":25[\s\S]*StrCpy \$CotalCode "25"\n[\s\S]*service-update\.mjs" held [\s\S]*\n    Call CotalStoppedPartway\n  \$\{EndIf\}/);
   // B1: silence ends only after the last check, the one after the app executable.
   assert.match(done, /^  Pop \$CotalLastCheck$/m);
   assert.match(done, /\$\{If\} \$CotalLastCheck = 1\n  \$\{AndIf\} \$CotalSilenced = 1\n    SetSilent normal/);
@@ -325,7 +325,7 @@ test('nothing from the installation runs when setup replaces files, and a copy e
   assert.doesNotMatch(hooks, /AllowSkipFiles/);
   assert.match(hooks, /\$\{AndIf\} \$CotalCode != "24"/);
   // Drain waits for the app tree prepare recorded, ends only those same lifetimes, and restores the service on refusal.
-  assert.match(helper, /\['prepare', 'drain', 'close-app', 'finish', 'abort'\]/);
+  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'\]/);
   assert.match(helper, /state\.appBridges = appBridges\(rows, launcher\?\.pid\)/);
   assert.match(helper, /recorded\.get\(row\.pid\) === row\.birth/);
   assert.match(helper, /error\.code === 'STILL_RUNNING' \? 24 : 21/);
@@ -412,7 +412,7 @@ test('drain may end only the app window\'s own bridge children, never the servic
   const order = ['GetExitCodeProcess($handle', 'GetProcessTimes($handle', 'QueryFullProcessImageNameW($handle', 'TerminateProcess($handle', 'WaitForSingleObject($handle', 'CloseHandle($handle)'].map(call => endBody.indexOf(call));
   assert.ok(order.every((at, index) => at > 0 && (index === 0 || at > order[index - 1])), `checks, then end, then wait, on one handle: ${order}`);
   assert.match(endBody, /\$creationTime\.ToString\(\) -cne \[string\]\$target\.birth\) \{ \$left \+= \[int\]\$target\.pid; continue \}/);
-  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','recover'\)/);
+  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','recover'\)/);
 });
 
 test('close-app never refuses the update: a census or end failure is reported and the copy goes on', () => {
@@ -450,6 +450,53 @@ test('close-app never refuses the update: a census or end failure is reported an
   assert.deepEqual(none.calls.map(call => call.action), ['census']);
   // close-app writes no result and never exits with a refusal: its mode only prints the pass's sentence.
   assert.match(helper, /\} else if \(mode === 'close-app'\) \{\n(?:.*\n){3}    process\.stdout\.write\(`\$\{closeReopenedApps\(\)\}\\n`\);\n  \} else if/);
+});
+
+test('a stop partway (code 25) records which files were held and by what, and never changes the result', () => {
+  const hooks = readText('hooks.nsh');
+  const helper = readText('service-update.mjs');
+  const task = readText('service-task.ps1');
+  // Setup runs the held step after writing its code-25 result and before the app opens, and clears the
+  // record with its other results when any setup starts.
+  const copied = hooks.slice(hooks.indexOf('Function CotalCopied'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalCopied')));
+  const code25 = copied.indexOf('StrCpy $CotalCode "25"');
+  const held = copied.indexOf('service-update.mjs" held "$INSTDIR" "$CotalVersion"');
+  assert.ok(copied.indexOf('$\\"code$\\":25') < code25 && code25 < held && held < copied.indexOf('Call CotalStoppedPartway'));
+  assert.equal(hooks.split('service-update.mjs" held ').length, 2, 'only at code 25');
+  const clear = hooks.slice(hooks.indexOf('Function CotalClearPhaseResult'), hooks.indexOf('FunctionEnd', hooks.indexOf('Function CotalClearPhaseResult')));
+  assert.match(clear, /Delete "\$LOCALAPPDATA\\CotalSetup\\stopped-partway\.txt"/);
+  // The helper's held mode leaves setup's result in place: only the other modes clear it on start.
+  assert.match(helper, /\['prepare', 'drain', 'close-app', 'held', 'finish', 'abort'\]/);
+  assert.match(helper, /if \(mode !== 'held'\) \{\n  rmSync\(resultFile, \{ force: true \}\);\n  rmSync\(messageFile, \{ force: true \}\);\n\}/);
+  assert.doesNotMatch(helper.slice(helper.indexOf('function recordHeld'), helper.indexOf('\n}\n', helper.indexOf('function recordHeld'))), /outcome\(|resultFile|messageFile|process\.exitCode/);
+  // The record's lines, run in isolation: one per held file, or one that says none or why it could not be read.
+  const start = helper.indexOf('function heldLines(');
+  const end = helper.indexOf('\n/**\n * Runs after setup has closed the app', start);
+  function exercise(answer: (action: string) => unknown) {
+    const written: string[] = [], printed: string[] = [];
+    const record = runInNewContext(`let lastStep;\n${helper.slice(start, end)}\nrecordHeld;`, {
+      heldFile: 'held.txt', task: answer,
+      writeFileSync: (_path: string, text: string) => { written.push(text); },
+      process: { stdout: { write: (text: string) => { printed.push(text); } } },
+    }) as () => void;
+    record();
+    assert.equal(written.length, 1);
+    return written[0];
+  }
+  assert.equal(exercise(() => ({ held: [{ file: 'runtime\\node_modules\\@cotal-ai\\seat\\build\\Release\\win32-x64\\peercred.node', pid: 6500, name: 'Node.js JavaScript Runtime' }] })),
+    'runtime\\node_modules\\@cotal-ai\\seat\\build\\Release\\win32-x64\\peercred.node: Node.js JavaScript Runtime (6500)\r\n');
+  assert.equal(exercise(() => ({ held: [{ file: 'runtime\\package.json', pid: 12, name: '' }] })), 'runtime\\package.json: a program (12)\r\n');
+  assert.equal(exercise(() => ({ held: [] })), 'No file of the installation was held open when setup looked.\r\n');
+  assert.equal(exercise(() => { throw new Error('The owned task could not complete held: timed out'); }), 'The files held open could not be listed (The owned task could not complete held: timed out).\r\n');
+  assert.equal(exercise(() => ({})), 'The files held open could not be listed (The owned task returned an invalid held-files response.).\r\n');
+  // The task's held action reads only: Restart Manager's list, one session per batch and per narrowed file,
+  // and nothing that ends, restarts or changes a process.
+  const action = task.slice(task.indexOf("if ($Action -eq 'held')"), task.indexOf('$owned = Get-OwnedTask'));
+  assert.match(task, /ValidateSet\('inspect','disable','enable','start','census','end','held','recover'\)/);
+  assert.match(action, /RmGetList/);
+  assert.doesNotMatch(action, /RmShutdown|RmRestart|TerminateProcess|Stop-Process|\.Kill\(/);
+  assert.match(action, /function Get-HeldInSession\(\[string\[\]\]\$paths\) \{\n      \$session = \[uint32\]0\n      if \(\[HeldFiles\]::RmStartSession/);
+  assert.equal(action.split('RmStartSession(').length - 1, 2, 'declared once, called once per session');
 });
 
 test('an uninstall refusal records which step refused and the line it printed, and a later pass removes the record', () => {

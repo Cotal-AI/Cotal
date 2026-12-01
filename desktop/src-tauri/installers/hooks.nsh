@@ -30,6 +30,7 @@ FunctionEnd
 Function CotalClearPhaseResult
   Delete "$LOCALAPPDATA\CotalSetup\result.json"
   Delete "$LOCALAPPDATA\CotalSetup\message.txt"
+  Delete "$LOCALAPPDATA\CotalSetup\stopped-partway.txt"
 FunctionEnd
 
 Function CotalHelperExit
@@ -168,6 +169,9 @@ Function CotalCopied
     FileWrite $0 "Setup could not replace a file and stopped partway. Cotal opens so you can finish the update.$\r$\n"
     FileClose $0
     StrCpy $CotalCode "25"
+    ; Which files are still held, and by what, for this stop only: a plain record beside setup's result.
+    nsExec::ExecToLog /TIMEOUT=60000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" held "$INSTDIR" "$CotalVersion"'
+    Pop $0
     Call CotalStoppedPartway
   ${EndIf}
   ${If} $CotalLastCheck = 1

@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][ValidateSet('inspect','disable','enable','start','census','end','recover')][string]$Action)
+param([Parameter(Mandatory=$true)][ValidateSet('inspect','disable','enable','start','census','end','held','recover')][string]$Action)
 function Write-SetupStep([string]$Step) {
   try {
     $elapsed=[long]([DateTime]::UtcNow-[Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()).TotalMilliseconds
@@ -299,12 +299,66 @@ public static class CensusProcess {
     }
     return @{ ended=$ended; left=$left }
   }
+  # The processes Restart Manager says hold any of these files, by pid and program name.
+  function Get-HeldBy([uint32]$session, [string[]]$batch) {
+    if ([HeldFiles]::RmRegisterResources($session, [uint32]$batch.Count, $batch, 0, [IntPtr]::Zero, 0, $null) -ne 0) { return @() }
+    $needed = [uint32]0; $count = [uint32]0; $reasons = [uint32]0
+    $result = [HeldFiles]::RmGetList($session, [ref]$needed, [ref]$count, $null, [ref]$reasons)
+    if ($needed -eq 0) { return @() }
+    $info = New-Object 'HeldFiles+RM_PROCESS_INFO[]' $needed
+    $count = $needed
+    if ([HeldFiles]::RmGetList($session, [ref]$needed, [ref]$count, $info, [ref]$reasons) -ne 0) { return @() }
+    return @($info[0..($count - 1)] | ForEach-Object { @{ pid = [int]$_.Process.dwProcessId; name = [string]$_.strAppName } })
+  }
   if ($Action -eq 'census') {
     ConvertTo-Json -InputObject (Read-OwnedProcesses) -Depth 5 -Compress
     Write-SetupStep 'return'; exit 0
   }
   if ($Action -eq 'end') {
     ConvertTo-Json -InputObject (Stop-OwnedProcesses) -Depth 5 -Compress
+    Write-SetupStep 'return'; exit 0
+  }
+  # Which processes hold files of this installation open, by Windows Restart Manager: read only, it ends
+  # nothing and changes nothing. Setup runs it when the copy stopped partway (code 25), so the stop can say
+  # which file was held and by what. One session per call, over every file in the installation.
+  if ($Action -eq 'held') {
+    Write-SetupStep 'held-list'
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class HeldFiles {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct RM_PROCESS_INFO {
+    public RM_UNIQUE_PROCESS Process;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName;
+    public int ApplicationType; public uint AppStatus; public uint TSSessionId; [MarshalAs(UnmanagedType.Bool)] public bool bRestartable;
+  }
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] public static extern int RmStartSession(out uint session, int flags, System.Text.StringBuilder key);
+  [DllImport("rstrtmgr.dll")] public static extern int RmEndSession(uint session);
+  [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] public static extern int RmRegisterResources(uint session, uint nFiles, string[] files, uint nApps, IntPtr apps, uint nServices, string[] services);
+  [DllImport("rstrtmgr.dll")] public static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, ref uint reasons);
+}
+'@
+    $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+    $rows = @()
+    # A Restart Manager session keeps every file registered in it, so each batch, and each file a batch is
+    # narrowed to, gets its own session. It reports processes, not which file of a batch each one holds.
+    function Get-HeldInSession([string[]]$paths) {
+      $session = [uint32]0
+      if ([HeldFiles]::RmStartSession([ref]$session, 0, [Text.StringBuilder]::new(64)) -ne 0) { throw 'Restart Manager could not start a session.' }
+      try { return @(Get-HeldBy $session $paths) } finally { [HeldFiles]::RmEndSession($session) | Out-Null }
+    }
+    for ($i = 0; $i -lt $files.Count; $i += 200) {
+      $batch = [string[]]($files[$i..([Math]::Min($i + 199, $files.Count - 1))])
+      if ((Get-HeldInSession $batch).Count -eq 0) { continue }
+      foreach ($file in $batch) {
+        foreach ($p in (Get-HeldInSession ([string[]]@($file)))) { $rows += @{ file = $file.Substring($root.Length + 1); pid = $p.pid; name = $p.name } }
+      }
+    }
+    ConvertTo-Json -InputObject @{ held = @($rows) } -Depth 4 -Compress
     Write-SetupStep 'return'; exit 0
   }
   $owned = Get-OwnedTask

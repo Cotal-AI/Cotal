@@ -31,7 +31,7 @@ const updateMode = ['app-update-mode', 'app-update-bridge', 'drain-unrelated', '
 const nextHop = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells].includes(cell);
 const appInstalled = ['app-installed', 'app-update-mode', 'app-update-bridge', 'drain-unrelated', 'drain-reopen', ...holdCells, 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
 const candidateNextChecks = ['installed-candidate-to-next', 'app-installed', 'app-update-mode', 'app-update-bridge', 'app-installed-0.164.9', 'app-installed-latest'].includes(cell);
-let unrelated, reopened, holder;
+let unrelated, reopened, holder, bridgeTimer;
 const expectedVersion = nextHop ? nextVersion : candidateVersion;
 const candidate = nextHop ? process.env.COTAL_SETUP_NEXT : baseCandidate;
 assert.ok(candidate && existsSync(candidate));
@@ -439,6 +439,8 @@ async function runUpdateModeSetup(installerPath, appChild) {
   save();
   return { ...launch, code: parsed.setupExitCode };
 }
+// What setup recorded as held when it stopped partway (code 25), for the run that just returned.
+const heldRecord = () => existsSync(join(setupHome, 'stopped-partway.txt')) ? readText(join(setupHome, 'stopped-partway.txt')).trim() : null;
 // The app's own bridge: the status watch the app starts on the installed Node, which on the lab machine
 // outlived the app by 18-44 s and held a runtime file while setup replaced it. Wait for the app to start
 // it, then poll that process until it is gone, so the cell records when it ended against the copy.
@@ -455,9 +457,10 @@ async function watchAppBridge(appPid, timeoutMs = 90_000) {
   report.appBridge = held;
   save();
   if (!row) return held;
-  held.timer = setInterval(() => {
+  // The poll's timer stays outside the report: the report is written as JSON, and a timer handle is circular.
+  bridgeTimer = setInterval(() => {
     try { process.kill(held.pid, 0); }
-    catch { held.exitedAt = new Date().toISOString(); clearInterval(held.timer); report.appBridge = { ...held, timer: undefined }; save(); }
+    catch { held.exitedAt = new Date().toISOString(); clearInterval(bridgeTimer); bridgeTimer = undefined; save(); }
   }, 250);
   return held;
 }
@@ -747,10 +750,11 @@ try {
         })();
       }
       if (holdCells.includes(cell)) {
-        // Open the file with no sharing once drain is done (the copy is next), and keep it open for 60 s:
-        // longer than every retry together, so setup must stop without a dialog. Logged for the report.
+        // Open the file with no sharing once drain is done (the copy is next), and keep it open until this
+        // proof releases it after setup has returned, so every pass of the copy meets it however long setup
+        // takes. A bound of 10 minutes keeps a lost holder from outliving the job. Logged for the report.
         const target = cell === 'copy-exe-held' ? join(root, 'cotal-desktop.exe') : join(runtime, 'package.json');
-        const script = `$f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); Start-Sleep -Seconds 60; $f.Close()`;
+        const script = `$f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); Start-Sleep -Seconds 600; $f.Close()`;
         const started = Date.now();
         void (async () => {
           while (Date.now() - started < 120_000 && !holder) {
@@ -782,6 +786,15 @@ try {
         })();
       }
       result = await runUpdateModeSetup(candidate, app);
+      // Setup has returned: release the held file, and record when, so the cell's checks and any later run
+      // see the installation free.
+      if (holder?.exitCode === null) {
+        const ended = new Promise(resolve => holder.once('exit', resolve));
+        holder.kill();
+        await ended;
+        report.holder.releasedAt = new Date().toISOString();
+        save();
+      }
     } else result = await runUser(candidate, ['/S'], 420_000);
     if (stopExternalSpawner) stopExternalSpawner();
     report.setup = result;
@@ -836,6 +849,10 @@ try {
       report.setupWindowsAfter = windows.stdout.trim();
       check('Setup ended on its own, with no setup window left waiting', report.setupWindowsAfter === '' || report.setupWindowsAfter === '[]' || report.setupWindowsAfter === 'null');
       check('Setup stopped partway with code 25', result.code === 25 && diagnostic?.code === 25);
+      // The stop records which file was held and by what: here, the file this cell held, by its holder.
+      report.held = heldRecord();
+      const heldPath = report.holder?.file?.slice(root.length + 1);
+      check('The stop names the file this cell held, and its holder', typeof report.held === 'string' && report.held.split(/\r?\n/).some(line => line.startsWith(`${heldPath}: `) && line.endsWith(`(${report.holder.pid})`)));
       const opened = await pollRelaunchedApp(report.appUpdateModeBefore.pid, report.appUpdateModeBefore.birth, 30_000);
       report.stoppedRelaunch = opened;
       check('The app opened visibly after code 25, not in the background', opened.appInstances.length === 1 && !opened.appInstances[0]?.commandLine?.includes('--background'));
@@ -853,7 +870,8 @@ try {
       const restored = await ready(sourceVersion);
       check('The previous background service is running again', restored.version === sourceVersion);
     } else if (cell === 'recover-drain-unrelated') {
-      await delay(65_000); // let the holder from the first run end, so only the recorded-less program remains
+      // The holder was released when the first run returned, so only the recorded-less program remains.
+      check('The held file was released before the second run', report.holder?.releasedAt !== undefined);
       const again = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { env, windowsHide: true, stdio: 'ignore' });
       report.unrelatedOnRecover = { pid: again.pid };
       try {
@@ -891,6 +909,7 @@ try {
         await observeSeatStop('after-stop');
         report.retry = await run(candidate, ['/S'], 420_000);
         report.retryDiagnostic = JSON.parse(readText(join(setupHome, 'result.json')));
+        report.retryHeld = heldRecord();
         await observeSeatStop('after-first-retry');
         if (report.retry.code !== 0) {
           report.delayedRetries = [];
@@ -900,7 +919,7 @@ try {
             const startedSinceStopMs = Date.now() - stoppedAt;
             const result = await run(candidate, ['/S'], 420_000);
             const diagnostic = JSON.parse(readText(join(setupHome, 'result.json')));
-            report.delayedRetries.push({ offsetMs, startedSinceStopMs, sinceStopMs: Date.now() - stoppedAt, result, diagnostic });
+            report.delayedRetries.push({ offsetMs, startedSinceStopMs, sinceStopMs: Date.now() - stoppedAt, result, diagnostic, held: heldRecord() });
             await observeSeatStop(`after-retry-${offsetMs}`);
             save();
             if (result.code === 0) break;
@@ -998,7 +1017,7 @@ finally {
   if (systemExternalTask) {
     await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `& "$env:SystemRoot\\System32\\schtasks.exe" /End /TN '${systemExternalTask}' 2>$null | Out-Null; & "$env:SystemRoot\\System32\\schtasks.exe" /Delete /TN '${systemExternalTask}' /F 2>$null | Out-Null; if (${report.systemExternalNode?.pid ?? 0} -gt 0) { Stop-Process -Id ${report.systemExternalNode?.pid ?? 0} -Force -ErrorAction SilentlyContinue }`], 15_000);
   }
-  for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt']) {
+  for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt', 'stopped-partway.txt']) {
     const path = join(setupHome, file);
     if (existsSync(path)) writeFileSync(join(output, `setup-${file}`), readFileSync(path));
   }
@@ -1024,7 +1043,7 @@ finally {
   }
   if (seat && !seatStopped) { await seat.stop(report.manager.instanceId).catch(error => { report.seatCleanupFailure = error.message; process.exitCode = 1; }); }
   if (app?.exitCode === null) { const ended = new Promise(resolve => app.once('exit', resolve)); app.kill(); await ended; }
-  if (bridge?.timer) clearInterval(bridge.timer);
+  if (bridgeTimer) clearInterval(bridgeTimer);
   if (unrelated?.exitCode === null) { const ended = new Promise(resolve => unrelated.once('exit', resolve)); unrelated.kill(); await ended; }
   if (holder?.exitCode === null) { const ended = new Promise(resolve => holder.once('exit', resolve)); holder.kill(); await ended; }
   if (reopened?.exitCode === null) { const ended = new Promise(resolve => reopened.once('exit', resolve)); reopened.kill(); await ended; }
