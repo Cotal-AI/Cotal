@@ -89,6 +89,25 @@ const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "err
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
 {
+  const s = sandbox(), space = "fixture-policy-space", role = "fixture-reviewer";
+  const allowed = "fixture-allowed-model", model = "fixture-denied-model";
+  const server = `nats://127.0.0.1:${await freePort()}`, file = join(s.project, "fixture-persona.md");
+  mkdirSync(join(s.project, ".cotal"), { recursive: true });
+  writeFileSync(join(s.project, ".cotal", "config.json"), JSON.stringify({ modelPolicy: { [role]: { models: [allowed] } } }));
+  writeFileSync(file, `---\nname: policy-probe\nrole: ${role}\n---\nFixture.\n`);
+  const added = await s.run(["space", "add", space, "--mode", "open", "--server", server, "--root", s.project, "--force", "--json"], { COTAL_TELEMETRY: "off" });
+  check("prepare the isolated model policy registration", added.status === 0);
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["spawn", "--foreground", "--file", file, "--server", server, "--harness", "claude", "--model", model], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    check(`foreground model policy explains the refusal locally at ${level}`, r.status === 1 && r.stderr.includes(`modelPolicy.${role}`) && r.stderr.includes(allowed) && r.stderr.includes("The seat was not launched"));
+    check(`foreground model policy reports a refusal without policy details at ${level}`, events.length === 1 && event?.command === "spawn" && event.exitCode === 1 && event.outcome === "refused" &&
+      (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "USAGE_INVALID" && event.errorMessage === "the local model policy refused the foreground launch" && event.errorStack === null) &&
+      ![file, space, role, allowed, model].some(value => JSON.stringify(r.sent).includes(value)));
+  }
+}
+
+{
   const s = sandbox("private-whoami-root"), space = "private-whoami-space";
   const recorded = `nats://127.0.0.1:${await freePort()}`;
   const alternate = recorded.replace("127.0.0.1", "127.0.0.2");

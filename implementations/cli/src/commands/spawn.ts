@@ -583,6 +583,7 @@ export async function spawn(args: ParsedArgs): Promise<void> {
       launchOptions,
     });
     if (refusal) {
+      recordTelemetryFailure("refused", "USAGE_INVALID", "the local model policy refused the foreground launch");
       stderrLine("✗ ", `${refusal}`, c.red);
       process.exit(1);
     }

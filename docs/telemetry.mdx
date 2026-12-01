@@ -67,7 +67,8 @@ records the typed error code. If a Manager confirms that a precondition blocked 
 an accepted launch failed, the event reports that result with a fixed diagnostic. A failed result
 does not establish whether a child process started. If the Manager refuses before launch because
 its connector is missing, the event reports `DEPENDENCY_UNAVAILABLE` with fixed text. The connector
-and Manager names stay local. A foreground agent that exits nonzero without a signal reports `OPERATION_FAILED` with fixed text. A signal interruption has a separate fixed diagnostic and no error code. The child or signal exit status is preserved. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
+and Manager names stay local. When the local model policy refuses a foreground launch, regular telemetry records `USAGE_INVALID` with fixed text. The model, role, allowed values and persona path stay local.
+A foreground agent that exits nonzero without a signal reports `OPERATION_FAILED` with fixed text. A signal interruption has a separate fixed diagnostic and no error code. The child or signal exit status is preserved. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
 manager pin, `spawn` also keeps the message and stack local. Session IDs, candidate transcripts and
 host names in those diagnostics are not sent. When a JSON watch stream reports a typed setup failure, its command
 event records the code without collecting the stream message or stack. If `up` refuses to convert a
