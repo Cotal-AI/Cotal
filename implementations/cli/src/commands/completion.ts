@@ -111,7 +111,8 @@ async function emitCommandCompletion(cmd: Command | undefined, argv: string[]): 
   }
   // Every `--space` names a space and every `--creds` a file, so one rule completes each for every
   // command: the spaces `use` offers, and the shell's file names.
-  const value = word.startsWith("-") ? undefined : context?.valueFlag?.name;
+  const attachedSpace = word.startsWith("--space=") && !context?.optionsEnded && !context?.valueFlag && flags.some(flag => flag.name === "space" && flag.type === "string");
+  const value = attachedSpace ? "space" : word.startsWith("-") ? undefined : context?.valueFlag?.name;
   const completer = value === "space" ? spaceCompletion : value === "creds" ? fileCompletion : cmd?.complete;
   if (!completer) {
     const cursor = context?.positionals.find((item) => item.index === argv.length - 1);
@@ -123,7 +124,7 @@ async function emitCommandCompletion(cmd: Command | undefined, argv: string[]): 
   }
   try {
     const res = await completer(argv);
-    emit(res.items, res.directive ?? "nofiles");
+    emit(attachedSpace ? res.items.map(item => ({ ...item, value: `--space=${item.value}` })) : res.items, res.directive ?? "nofiles");
   } catch (e) {
     // No fallback: a completer that can't produce its authoritative set (e.g. a malformed agent
     // file) fails the process — nothing on stdout, non-zero exit — so the shell offers nothing and

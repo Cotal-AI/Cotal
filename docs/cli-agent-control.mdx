@@ -267,7 +267,8 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
   nothing answered at all. If the scatter's own registry read fails (the freeze or the reconcile),
   `ps` reports the registry error. If a broker registry request times out before sending the roster
   request, `ps` and `ps --slots` refuse with `TARGET_UNAVAILABLE` (exit 2) and keep
-  `failed-precondition` as the cause. Either registry read can also confirm there are no live
+  `failed-precondition` as the cause. Retry the indicated roster read once the broker's registry
+  responds. The retry keeps the original view and target. Either registry read can also confirm there are no live
   registrations and refuse with `TARGET_UNAVAILABLE`. No roster request is sent in that case.
   If the registry stream is missing, the read still refuses with `LIFECYCLE_BLOCKED` (exit 2).
   None of these cases returns a roster. When nothing answered and this root's stack manager process still runs, as a hung

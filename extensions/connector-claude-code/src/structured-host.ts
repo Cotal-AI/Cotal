@@ -4,11 +4,12 @@ import { readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   MeshAgent, briefing, configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial, startControlServer,
-  type AgentCommand, type AgentTurn, type CommandDispatcher,
+  type AgentCommand, type AgentTurn, type CommandDispatcher, type NativeDispatcher,
 } from "@cotal-ai/connector-core";
 import { PERMISSION_MODE_ID, STRUCTURED_PLAN_ENV, structuredChildEnv, type StructuredLaunchPlan } from "./structured-launch.js";
 import { ClaudeStructuredTransport, STRUCTURED_VERSION, record } from "./structured-transport.js";
 import { StructuredEvents } from "./structured-events.js";
+import { structuredNative } from "./structured-native.js";
 import { StructuredPrompts } from "./structured-prompts.js";
 import { StructuredSeat } from "./structured-seat.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
@@ -17,9 +18,10 @@ function diagnostic(message: string): void {
   process.stderr.write(`[cotal-claude/structured] ${message}\n`);
 }
 
-function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean): CommandDispatcher {
+function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, native: NativeDispatcher): CommandDispatcher {
   return {
     targets: new Set(["command"]), images: true,
+    native,
     list: () => read().list(),
     dispatch: (command: AgentCommand) => read().dispatch(command),
     turn: (turn: AgentTurn) => read().turn(turn),
@@ -67,10 +69,14 @@ async function runStructuredHost(): Promise<void> {
   const config = { ...configFromEnv(), connector: "claude" };
   scrubLaunchMaterial();
   let seat: StructuredSeat | undefined;
-  const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1);
-  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true });
   const threadId = randomUUID();
   let transport: ClaudeStructuredTransport | undefined;
+  const native = structuredNative(async (request) => {
+    if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
+    return transport.ask(request);
+  }, () => seat?.options.permissionMode);
+  const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native);
+  const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true });
   let events: StructuredEvents | undefined;
   let tools: Awaited<ReturnType<typeof startStructuredTools>> | undefined;
   let controlServer: ReturnType<typeof startControlServer> | undefined;

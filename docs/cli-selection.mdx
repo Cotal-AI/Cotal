@@ -641,6 +641,9 @@ says the folder no longer exists instead of naming `cotal up` there, and `send` 
 refuse `TARGET_UNAVAILABLE` rather than report a missing seed. Both name moving the folder back or
 `cotal space forget <space>`. Run with `--space` from the folder it was renamed to, `send` and
 `history` give the refusal they give there without `--space`, which names the move and the way back.
+If a file blocks the registered path to a static-auth project, restore the original directory at that path. The CLI leaves the file and registration in place.
+When the project exists but its static seed is missing, `who` and `ps` return `DEPENDENCY_UNAVAILABLE`. In JSON, `error.remedy` names the project’s `.cotal/auth` directory for restoring the missing material from a matching backup.
+If the registered space still has its account record but the broker trust is missing, the CLI refuses the read and keeps the registration. Restore the matching broker trust from backup, then retry.
 
 With nothing selected, a command run in a project targets the space registered for that project's
 root. If the root has several registrations, a noninteractive `cotal who` refuses with
@@ -701,8 +704,9 @@ registration intact and excludes it from automatic selection if the broker does 
 space. If the CLI cannot read the inventory and still has to refuse, it marks the unchecked
 record as unverified and gives the exact `--space` choice for each candidate. An explicit
 `--server` can still require `--space` when several records name that address. In that case,
-`cotal history` reads, `cotal ps`, and `cotal whoami` give a retry for each space when the broker
+`cotal history` reads, `cotal ps`, `cotal who` and `cotal whoami` give a retry for each space when the broker
 address can be printed unchanged. The retries keep the other arguments without changing the saved selection.
+For an existing name that starts with a dash, the retry attaches the name to `--space=`. A suggested `cotal space show` or `cotal use` command puts `--` before such a name so it is read as the space name.
 Every refusal of a target puts what to run next
 in `error.remedy`, apart from `error.message`, and names the space and root it concerns under
 `target` when they are known, as for a prepared space that is not started.
@@ -724,7 +728,9 @@ else the selected space, else the space of the project the command runs in, else
 project whose root has one space other than the selection, it is that space. A command never picks the only running space for a credential. A space not registered here is refused with
 `TARGET_NOT_FOUND`, exit 2, before anything is dialed. The refusal says whether it is the selected
 space, this folder's space or the default space, and a space other than the default is also under
-`target`. The default address is never assumed for a credential.
+`target`. The default address is never assumed for a credential. If the broker does not answer,
+check the address and whether the broker is running on that host. When `--space` and `--server`
+are both supplied and the address is unreachable, the JSON refusal keeps the requested space in `target.space`.
 The file is read and checked with the NATS client's own parser before anything is dialed, and the
 refusal names the file. A missing file is `TARGET_NOT_FOUND`, exit 2. A directory, an empty file and
 a file the client cannot parse are `SCHEMA_INVALID`, exit 1, with the cause: no complete JWT block,
@@ -1382,7 +1388,9 @@ The JSON `spaceStreams.root` and `spaceStreams.stack` fields are `null` in that 
 
 When permission to read a selected local space's broker PID file is denied, `status` keeps the
 rest of the report and exits `4`. The warning names the unreadable record, and Next says which
-permissions to restore. A failed connection does not establish that the broker process stopped.
+permissions to restore. A roster read that needs the same file refuses with `PERMISSION_DENIED`.
+Check that your account can read the file and enter its parent directories. The registration is kept.
+A failed connection does not establish that the broker process stopped.
 
 
 ### Local records
