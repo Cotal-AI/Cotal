@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
-import { idle, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
+import { call, idle, runStarts, settledItem, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
 import { route } from "./harnesses.js";
 
 type NativeCell = readonly [n: number, name: string, run: (probe: SeatProbe, ctx: RunCtx) => Promise<CellResult>];
@@ -41,7 +41,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     return result(16, "native discovery", ok ? "not-served" : "fail", `catalog ${answer}, reads ${!!flags?.nativeControls}, writes ${!!flags?.nativeActions}`);
   }
   const catalog = await read(p, "catalog");
-  const expected = [...kinds, "history", ...(ctx.openCodeGoalExpected ? ["tasks"] : [])].sort().join(",");
+  const expected = [...kinds, "history", ...(ctx.openCode243 ? ["tasks"] : [])].sort().join(",");
   const actual = catalog.kind === "catalog" && catalog.items.every((r) => !r.writable) ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or writable";
   const pages = await Promise.all(kinds.map((kind) => read(p, kind)));
   const declined = await refused(p, "native-controls", { kind: "limits" });
@@ -136,7 +136,7 @@ async function observeGoal(p: SeatProbe, ms: number, waitForGoal: boolean): Prom
 
 async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "native OpenCode goal";
-  if (!ctx.openCodeGoalExpected) {
+  if (!ctx.openCode243) {
     const answer = await refused(p, "native-controls", { kind: "tasks" });
     return result(23, name, answer === absent ? "not-served" : "fail", `tasks ${answer}`);
   }
@@ -154,11 +154,50 @@ async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   return result(23, name, ok ? "pass" : "fail", `empty then running goal ${ok}; no objective, reason or action offered`);
 }
 
-function missingKind(n: number, name: string, kind: "checkpoints"): NativeCell {
-  return runReadCell(n, name, async (p) => {
-    const answer = await refused(p, "native-controls", { kind });
-    return result(n, name, answer === absent ? "not-served" : "fail", `${kind} ${answer}`);
-  });
+async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "OpenCode native Compact";
+  const checkpoints = await refused(p, "native-controls", { kind: "checkpoints" });
+  const list = await call<{ commands: { name: string; target: string }[] }>(p, "commands");
+  const count = list.ok ? list.data.commands.filter(c => c.target === "command" && c.name === "compact").length : -1;
+  if (checkpoints !== absent || count !== (ctx.openCode243 ? 1 : 0)) {
+    return result(21, name, "fail", `checkpoints ${checkpoints}; Compact count ${count}`);
+  }
+  if (!ctx.openCode243) return result(21, name, "not-served", "checkpoints refused and Compact not listed");
+  if (!p.providerSaw || !ctx.delayNextMockReply) return result(21, name, "no-evidence", "the Compact fixture requires the scripted provider");
+  const seat = await ctx.respawn({ name: "opencode-native-compact-proof" });
+  try { return await compactFixture(seat, ctx, name); }
+  finally { await seat.mesh.despawn(seat.seat); }
+}
+
+async function compactFixture(p: SeatProbe, ctx: RunCtx, name: string): Promise<CellResult> {
+  const run = async (args?: string) => {
+    const sent = await call<{ id: string }>(p, "command", { target: "command", name: "compact", ...(args && { args }) });
+    return sent.ok ? settledItem(p, sent.data.id) : undefined;
+  };
+  const start = Date.now(), emptyFrames = p.frames().length;
+  const wrong = await run("unexpected argument");
+  const empty = await run();
+  const argsDenied = wrong?.state.kind === "refused" && wrong.state.code === "failed-precondition" && !wrong.output;
+  const noEffect = empty?.state.kind === "started" && empty.output === "OpenCode did not compact this conversation." &&
+    runStarts(p, emptyFrames).length === 0 && p.providerSaw?.(start).length === 0;
+  if (!argsDenied || !noEffect) return result(21, name, "fail", `arguments refused ${argsDenied}; empty without effect ${noEffect}`);
+  const seed = await compactTurn(p, ctx, "OPENCODE-BEFORE-COMPACT");
+  if (!seed || !await until(() => idle(p), ctx.turnMs)) return result(21, name, "fail", "the fixture turn did not finish");
+  const at = Date.now(), before = p.frames().length;
+  ctx.delayNextMockReply?.(1800);
+  const applied = await run();
+  const elapsed = Date.now() - at;
+  const confirmed = applied?.state.kind === "started" && applied.output === "Conversation compacted." && elapsed >= 1800;
+  const sawSummary = p.providerSaw?.(at).some(text => text.includes("Do not include the <template> tags"));
+  const noRun = runStarts(p, before).length === 0;
+  const successor = await compactTurn(p, ctx, "OPENCODE-AFTER-COMPACT");
+  return result(21, name, confirmed && sawSummary && noRun && successor ? "pass" : "fail",
+    `empty without effect ${noEffect}; delayed Compact confirmed ${confirmed} (${elapsed} ms); native summary request ${sawSummary}; no event run ${noRun}; next turn replied ${successor}`);
+}
+
+async function compactTurn(p: SeatProbe, ctx: RunCtx, prefix: string): Promise<boolean> {
+  const mark = token(prefix);
+  return (await turnFor(p, p.harness.prompt(`Reply with ${mark}.`, `ECHO:${mark}`), mark, ctx.turnMs)).replied;
 }
 
 async function races(p: SeatProbe): Promise<CellResult> {
@@ -191,7 +230,7 @@ export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
   runReadCell(18, "native MCP", mcp),
   runReadCell(19, "native extensions", extensions),
   runReadCell(20, "native sessions", session),
-  missingKind(21, "native checkpoints", "checkpoints"),
+  runReadCell(21, "OpenCode native Compact", compact),
   runReadCell(22, "native settings and permissions", settings),
   runReadCell(23, "native OpenCode goal", goal),
   runReadCell(24, "native runtime and action fences", races),

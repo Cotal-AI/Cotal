@@ -187,7 +187,7 @@ try {
         const ctx: RunCtx = {
           turnMs: TURN_MS,
           nativeExpected: h.name === "opencode" ? brokerAuth !== ", auth: false" && /^(?:opencode\s+)?v?(?:2\.0\.20|2\.4\.3)$/i.test(result.version) : undefined,
-          ...(h.name === "opencode" ? { openCodeGoalExpected: /^(?:opencode\s+)?v?2\.4\.3$/i.test(result.version) } : {}),
+          ...(h.name === "opencode" ? { openCode243: /^(?:opencode\s+)?v?2\.4\.3$/i.test(result.version) } : {}),
           otherModel,
           cwd,
           fileExists: (file) => existsSync(join(cwd, file)),

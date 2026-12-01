@@ -66,6 +66,9 @@ import { opencodeConnector } from "../src/extension.js";
 import { openCodeHistoryRows } from "../src/native-history2.js";
 import { nativeHeaders } from "../src/native-rows2.js";
 import { opencodeNative2 } from "../src/native2.js";
+import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
+import { OpenCodeHttpError } from "../src/opencode2-http.js";
+import { CommandRefused } from "@cotal-ai/connector-core";
 import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
@@ -147,6 +150,47 @@ async function settled<T>(p: Promise<T>): Promise<{ ok: true; value: T } | { ok:
   try { return { ok: true, value: await p }; } catch (error) { return { ok: false, error }; }
 }
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+async function checkCompact(): Promise<void> {
+  const sessionID = "ses_private_compact_fixture";
+  let current = sessionID, id = "", reads = 0, posts = 0;
+  let response = "success";
+  const run = (args?: string) => settled(compactOpenCode2(async <T>(path: string, init?: RequestInit, ms?: number, max?: number): Promise<T> => {
+    if (init?.redirect !== "error" || init.signal?.aborted || !ms || !max) throw new Error("unbounded native request");
+    if (path === `/api/session/${sessionID}/compact` && init.method === "POST") {
+      posts++;
+      const body = JSON.parse(String(init.body));
+      if (!/^msg_[0-9a-f]{12}[0-9a-z]+$/i.test(body.id) || body.delivery !== "queue" || Object.keys(body).length !== 2) throw new Error("invalid native request");
+      id = body.id;
+      return { data: { id: response === "coalesced" ? "msg_existing_native_request" : id, sessionID, type: "compaction", delivery: "queue" } } as T;
+    }
+    if (path !== `/api/session/${sessionID}/message/${id}` || init.method !== "GET") throw new Error("unexpected native lookup");
+    reads++;
+    if (response === "success" && reads === 1) throw new OpenCodeHttpError(404, undefined, undefined, "private path");
+    if (response === "move") current = "ses_other";
+    return { data: { id: response === "foreign" ? "msg_unrelated" : id, type: "compaction", reason: "manual",
+      status: response === "failed" ? "failed" : "completed", summary: "private summary", error: "private error" } } as T;
+  }, () => current, new AbortController().signal, args));
+  const denied = await run("argument");
+  check("OpenCode Compact refuses arguments before any native call", !denied.ok && denied.error instanceof CommandRefused && posts === 0);
+  const successful = await run();
+  check("OpenCode Compact waits for the accepted ID's exact terminal record", successful.ok && successful.value.output === "Conversation compacted." && reads === 2);
+  response = "coalesced";
+  const coalesced = await run();
+  check("OpenCode Compact does not claim another pending request", !coalesced.ok && coalesced.error instanceof CommandRefused && coalesced.error.message.includes("already") && reads === 2);
+  response = "failed";
+  const failed = await run();
+  check("OpenCode Compact distinguishes failure without exposing the summary or error", failed.ok && failed.value.output === "OpenCode did not compact this conversation.");
+  for (const kind of ["foreign", "move"]) {
+    response = kind;
+    const result = await run();
+    check(`OpenCode Compact cannot confirm a ${kind === "move" ? "replaced session" : "different record"}`, !result.ok &&
+      result.error instanceof Error && result.error.message === "OpenCode did not confirm the result of Compact.");
+  }
+  check("only the exact OpenCode 2.4.3 build qualifies for Compact", supportsCompact2("opencode v2.4.3") &&
+    [undefined, "2.4.2", "2.0.20", "2.4.3-rc.1", "2.4.4"].every(v => !supportsCompact2(v)));
+}
+await checkCompact();
 const WAIT = 15_000;
 const label = (s: CommandState): string => ("code" in s ? `${s.kind}/${s.code}` : s.kind);
 const message = (s?: CommandState): string => (s && "message" in s ? s.message : "");

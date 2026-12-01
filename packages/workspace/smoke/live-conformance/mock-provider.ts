@@ -189,6 +189,9 @@ function shellAlias(name: string, args: string, offered: string[]): { name: stri
 }
 
 function plan(seen: SeenRequest, imageUrls: string[]): Plan {
+  if (seen.last.includes("Do not include the <template> tags") && seen.last.includes("Return only the structured summary")) {
+    return { chunks: ["## Objective\n- Retain the disposable fixture context."], delayMs: 0, hold: false };
+  }
   // A harness's side call (a title or a summary) quotes the transcript as "User: ... Assistant: ...".
   // The directives it quotes were for the turn that already ran, so it gets a plain answer.
   if (/^User: /.test(seen.last) && /\nAssistant: /.test(seen.last)) return { chunks: ["OK"], delayMs: 0, hold: false };
