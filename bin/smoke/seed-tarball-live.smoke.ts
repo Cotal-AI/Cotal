@@ -411,13 +411,14 @@ async function checkPackageLockCellsAndUpgrade(
   mkdirSync(cloneWs, { recursive: true });
   for (const name of ["package.json", "pnpm-workspace.yaml", "tsconfig.base.json"]) cpSync(join(REPO, name), join(cloneWs, name));
   symlinkSync(join(REPO, "node_modules"), join(cloneWs, "node_modules"), "dir");
-  const candidateEntries = new Map<string, { meta: Record<string, unknown>; archive: string }>();
-  const currentEntries = new Map<string, { meta: Record<string, unknown>; archive: string }>();
+  type PackedRelease = { meta: Record<string, unknown> & { name: string; version: string }; archive: string };
+  const candidateEntries = new Map<string, PackedRelease>();
+  const currentEntries = new Map<string, PackedRelease>();
   const archiveBytes = new Map<string, Buffer>();
   for (const tgzName of readdirSync(packedTgzDir).filter(f => f.endsWith(".tgz"))) {
     const full = join(packedTgzDir, tgzName);
     const bytes = readFileSync(full);
-    const meta = JSON.parse(execFileSync("tar", ["xzf", full, "-O", "package/package.json"], { env: noNpmEnv, encoding: "utf8" })) as Record<string, unknown> & { name: string };
+    const meta = JSON.parse(execFileSync("tar", ["xzf", full, "-O", "package/package.json"], { env: noNpmEnv, encoding: "utf8" })) as PackedRelease["meta"];
     const key = `cur-${tgzName}`;
     currentEntries.set(meta.name, { meta, archive: key });
     archiveBytes.set(key, bytes);
@@ -446,7 +447,7 @@ async function checkPackageLockCellsAndUpgrade(
     execFileSync("pnpm", ["-C", dst, "pack", ...skip, "--pack-destination", candidateOut], { env: noNpmEnv, stdio: ["ignore", "ignore", "inherit"] });
     const tgzName = readdirSync(candidateOut).find(f => !before.has(f) && f.endsWith(".tgz"))!;
     const bytes = readFileSync(join(candidateOut, tgzName));
-    const packedMeta = JSON.parse(execFileSync("tar", ["xzf", join(candidateOut, tgzName), "-O", "package/package.json"], { env: noNpmEnv, encoding: "utf8" })) as Record<string, unknown> & { name: string };
+    const packedMeta = JSON.parse(execFileSync("tar", ["xzf", join(candidateOut, tgzName), "-O", "package/package.json"], { env: noNpmEnv, encoding: "utf8" })) as PackedRelease["meta"];
     const key = `cand-${tgzName}`;
     candidateEntries.set(packedMeta.name, { meta: packedMeta, archive: key });
     archiveBytes.set(key, bytes);
@@ -483,15 +484,14 @@ async function checkPackageLockCellsAndUpgrade(
       }
       const packument = structuredClone(upstreamCache.get(name)!) as { "dist-tags": Record<string, string>; versions: Record<string, unknown> };
       const localMap = serveMode === "candidate" ? candidateEntries : currentEntries;
-      const localVer = serveMode === "candidate" ? targetVer : version;
       const local = localMap.get(name);
       if (local) {
         const bytes = archiveBytes.get(local.archive)!;
-        packument.versions[localVer] = {
+        packument.versions[local.meta.version] = {
           ...local.meta,
           dist: { tarball: `${overlayUrl}/__tar/${local.archive}`, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`, shasum: createHash("sha1").update(bytes).digest("hex") },
         };
-        packument["dist-tags"].latest = localVer;
+        packument["dist-tags"].latest = local.meta.version;
       }
       const body = selector ? packument.versions[packument["dist-tags"][selector] ?? selector] : packument;
       res.writeHead(body ? 200 : 404, { "content-type": "application/json" }).end(JSON.stringify(body ?? { error: "not found" }));
