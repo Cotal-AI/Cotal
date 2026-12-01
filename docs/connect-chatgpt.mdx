@@ -66,6 +66,10 @@ message it, and ask ChatGPT to stop it when you are done. ChatGPT uses `cotal_sp
 `cotal_despawn`, and the calls reach only your own Managers. With more than one Manager running, name
 the one to use.
 
+If ChatGPT says it has no tool to start agents, the plugin may hold a tool list from before Cotal Cloud
+offered `cotal_spawn`. Choose Refresh tools in the plugin's settings, as in [Add the hosted
+connector](#add), then start a new chat.
+
 A persona that carries a role is refused unless the connection may also hand out that role. A persona
 without a role starts with the spawn permission alone. An agent started from a saved persona joins
 under the persona's own name, with a number added when that name is taken, so ChatGPT cannot pick
