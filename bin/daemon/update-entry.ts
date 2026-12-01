@@ -46,6 +46,17 @@ function generationWaitOwnership(journaled: boolean) {
   return { currentParent, parentConfirmsBroker: currentParent || linuxAutomaticChild };
 }
 
+function reconcileGenerationWait(version: string, journaled: boolean, restartPrepared: boolean): Promise<void> {
+  const { currentParent, parentConfirmsBroker } = generationWaitOwnership(journaled);
+  return waitForInstalledDaemonGeneration(version, {
+    lifecycle: (paths, deadline) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
+    quiet: currentParent,
+    reportConnection: !parentConfirmsBroker,
+    parentConfirmsBroker,
+    restartPrepared,
+  });
+}
+
 async function posixGenerationLifecycle(paths: DaemonPaths, quiet = false): Promise<{ poll(): Promise<boolean | void>; close(): void }> {
   const initial = readLifetimeRecord(paths.lock);
   let observedLive = Boolean(initial?.start && processBirth(initial.pid) === initial.start);
@@ -569,20 +580,13 @@ const composed: Command = { ...command, async run(args) {
     // A current parent waits after this child and prints the line. An older parent prints nothing,
     // so this child keeps the line. The wait itself runs either way.
     const recovery = readUpdateRecovery();
-    const { currentParent, parentConfirmsBroker } = generationWaitOwnership(recovery !== undefined);
     const restartPrepared = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE !== "1" &&
       process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_TARGET_VERSION === version &&
       recovery?.phase === "verified-ready" && recovery.installed === version && recovery.preparedRestart === true &&
       recovery.owner?.pid === process.ppid && recovery.owner.nonce === process.env.COTAL_UPDATE_CLOSURE_NONCE &&
       recovery.owner.start === process.env.COTAL_UPDATE_CLOSURE_START;
     if (restartPrepared) { const release = claimUpdateClosureAccess(); release(); }
-    await waitForInstalledDaemonGeneration(version, {
-      lifecycle: (paths: DaemonPaths, deadline: number) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
-      quiet: currentParent,
-      reportConnection: !parentConfirmsBroker,
-      parentConfirmsBroker,
-      restartPrepared,
-    });
+    await reconcileGenerationWait(version, recovery !== undefined, restartPrepared);
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {
     if (admission) {
       await consumeAdmission(flags);
