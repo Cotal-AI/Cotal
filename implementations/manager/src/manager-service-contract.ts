@@ -39,6 +39,7 @@
 import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
+import { ATTEMPT_INPUT_SCHEMA, FINALIZE_INPUT_SCHEMA, PRESERVATION_PREPARE_INPUT_SCHEMA, RESUME_INPUT_SCHEMA } from "./maintenance-contract.js";
 import {
   AGENT_COMMAND_ENTRY_SCHEMA,
   AGENT_COMMAND_LIST_MAX,
@@ -779,26 +780,6 @@ const LAUNCH_INPUT_SCHEMA = {
  *  are not part of the goal acceptance; the spawned outcome rides the goal terminal. */
 const LAUNCH_OUTPUT_SCHEMA = SPAWN_OUTPUT_SCHEMA;
 
-// The resume/preservation family (admin maintenance coordination). Inputs pin the coordination
-// keys; the INVENTORY payload and the plan/result outputs stay OPEN objects — their deep schema
-// is the SHARED `parseResumeControlArgs`/plan validation in the handlers (the ctl parser is the
-// single deep gate both doors run), and the action model reshapes these surfaces anyway.
-const ATTEMPT_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId"],
-  properties: { attemptId: { type: "string", minLength: 1 } },
-} as const;
-const PRESERVATION_PREPARE_INPUT_SCHEMA = {
-  ...ATTEMPT_INPUT_SCHEMA,
-  properties: { ...ATTEMPT_INPUT_SCHEMA.properties, resumeVersion: { const: 3 } },
-} as const;
-const RESUME_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId", "inventory"],
-  properties: { attemptId: { type: "string", minLength: 1 }, inventory: { type: "object" } },
-} as const;
-const FINALIZE_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId", "durableCommitToken"],
-  properties: { attemptId: { type: "string", minLength: 1 }, durableCommitToken: { type: "string", minLength: 1 } },
-} as const;
 // `transcript-receive` (#1499, docs/design/resume-transfer.md 5.1): the operator announces carried
 // bytes by digest; the answer is a claim on a staged copy, or a request to upload.
 const TRANSCRIPT_RECEIVE_INPUT_SCHEMA = {
