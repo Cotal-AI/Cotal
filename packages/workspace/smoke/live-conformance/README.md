@@ -77,7 +77,7 @@ OpenCode uses the same native cell numbers:
 20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. Saved-session launch and fork are not offered.
 21. OpenCode refuses the unserved checkpoint view.
 22. OpenCode reads its settings, session permission rules and an empty native credential inventory without offering edits.
-23. OpenCode refuses the unserved task view.
+23. OpenCode 2.4.3 reads an empty goal and then the running goal of this session without revealing its objective or offering a write. OpenCode 2.0.20 refuses the task view.
 24. OpenCode refuses a stale runtime, an unsupported write, and a state read for an unseen key.
 
 Run the OpenCode native cases with `@opencode/cli@2.0.20` or `@opencode/cli@2.4.3` on `PATH`:

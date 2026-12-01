@@ -75,10 +75,50 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     version, signal: new AbortController().signal, profileOwned: false,
     session: () => undefined, sessionReady: async () => undefined, running: () => false,
   });
+  const tasks = version === "opencode v2.4.3";
   check(`${version}: only qualified builds advertise native reads and never shared-profile accounts or writes`,
-    dispatcher.kinds.size === (qualified ? 6 : 0) && !dispatcher.kinds.has("accounts") && !dispatcher.actions?.size &&
-    (dispatcher.unsupported?.() === undefined) === qualified);
+    dispatcher.kinds.size === (qualified ? (tasks ? 7 : 6) : 0) && dispatcher.kinds.has("tasks") === tasks &&
+    !dispatcher.kinds.has("accounts") && !dispatcher.actions?.size && (dispatcher.unsupported?.() === undefined) === qualified);
 }
+
+async function checkNativeGoal(): Promise<void> {
+  const sessionId = "ses_private_native_fixture";
+  let current = sessionId, changeSession = false;
+  let output: unknown = { id: "private-native-goal", status: "active", objective: "private objective", reason: "private reason" };
+  const calls: unknown[] = [];
+  const { dispatcher } = opencodeNative2({
+    api: async <T>(path: string, init?: RequestInit): Promise<T> => {
+      calls.push([path, init?.method, init?.body]);
+      if (init?.method === "GET") return { data: { id: sessionId } } as T;
+      if (changeSession) current = "ses_other";
+      return { output } as T;
+    },
+    version: "opencode v2.4.3", signal: new AbortController().signal, profileOwned: false,
+    session: () => current, sessionReady: async () => current, running: () => false,
+  });
+  const query = { kind: "tasks", limit: 1 } as const;
+  const active = await dispatcher.read(query);
+  check("OpenCode reads the goal only through the fixed method on the launch-owned session",
+    JSON.stringify(calls) === JSON.stringify([[`/api/session/${sessionId}`, "GET", undefined],
+      ["/api/rpc/opencode.goal/get", "POST", JSON.stringify({ input: { sessionID: sessionId } })]]));
+  const row = active.items[0];
+  check("the goal row is schema-closed and contains no native goal or session data",
+    active.items.length === 1 && row !== undefined && "taskType" in row && row.taskType === "goal" && row.state === "running" && !row.actions.length &&
+    !JSON.stringify(active).includes("private") && AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "tasks", revision: "test-revision-1234", items: active.items }));
+  output = { id: "private-native-goal", status: "paused" };
+  const paused = await dispatcher.read(query);
+  const pausedRow = paused.items[0];
+  check("a paused goal retains the opaque row id but changes the view",
+    pausedRow !== undefined && "state" in pausedRow && pausedRow.state === "stopped" && pausedRow.id === row?.id && active.snapshot !== paused.snapshot);
+  output = null;
+  check("OpenCode's explicit null goal reads as an empty list", (await dispatcher.read(query)).items.length === 0);
+  output = undefined;
+  check("a missing goal envelope does not read as empty", await dispatcher.read(query).then(() => false, () => true));
+  output = null;
+  changeSession = true;
+  check("a replaced session invalidates a goal read already in flight", await dispatcher.read(query).then(() => false, () => true));
+}
+await checkNativeGoal();
 const historyPaths: string[] = [];
 const historyRows = await openCodeHistoryRows(async (path) => {
   historyPaths.push(path);
