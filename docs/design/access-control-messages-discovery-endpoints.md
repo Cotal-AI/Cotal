@@ -275,15 +275,24 @@ draft.
 6. Writers, behind the same forbid-write marker as §15.
 7. Cloud: one place to see and change who may message, see and call what, including tags.
 
+## Decided
+
+The owner answered these on 1 Dec 2026.
+
+- **Default (was item 1).** Stock is open: everyone may message, see and ask everyone until a rule
+  says otherwise. The mechanism stays generic. A deployment that wants new spaces closed, as Cloud
+  might, seeds the space with a forbid when it creates it and then grants. Whether Cloud does
+  that is open on the Cloud side and changes nothing in stock.
+- **Recipient-side rules (was item 2).** Yes. A member may forbid other people's agents from
+  messaging or seeing the member's own agents. Each side may refuse.
+- **Open spaces (was item 7).** Yes. An open development space has no authentication, so it stays
+  without access control, and `cotal up` says so.
+
 ## Decisions for the owner
 
-Each item carries the recommendation the design builds on until he answers.
+Each item keeps its original number and carries the recommendation the design builds on until he
+answers.
 
-1. **Default.** Everyone may message, see and ask everyone until a rule says otherwise, so an
-   upgrade changes nothing. The alternative is that new spaces start closed. Recommendation: open
-   default.
-2. **Recipient-side rules.** A member may forbid other people's agents from messaging or seeing
-   the member's own agents. Each side may refuse. Recommendation: yes.
 3. **Refusal.** A refused DM, call or ask tells the sender it was refused, without naming the
    rule. For a hidden target, it reads like an unknown name. Recommendation: yes.
 4. **Hidden means unreachable.** A `discover` forbid also removes other actions on that object.
@@ -292,8 +301,6 @@ Each item carries the recommendation the design builds on until he answers.
    endpoint, and tag selectors for endpoints the writer owns. Recommendation: yes.
 6. **Roles.** Add `ask` on roles, so a DM forbid cannot be bypassed through a role queue.
    Recommendation: yes.
-7. **Open spaces.** An open development space stays without access control, and `cotal up` says
-   so. Recommendation: yes.
 
 ## Not in this design
 
