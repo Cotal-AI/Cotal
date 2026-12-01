@@ -1,6 +1,6 @@
 # Access rules for every entity
 
-Status: design draft, revision 30, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 31, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
@@ -10,8 +10,8 @@ re-pinned in revision 27, the `AGENT_COMMANDS` range included, are at aa8c6ee6d2
 general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities
 and we have access, and somehow it needs to be general."
 
-Revision 30 answers the third read of the SPEC text drawn from revision 27. The earlier revisions are in
-the pull request's history. What happens when a space turns scoped discovery on, in short: an agent's
+Revision 31 records the broker target for DM mediation and the native recovery measurements. The earlier
+revisions are in the pull request's history. What happens when a space turns scoped discovery on, in short: an agent's
 event posts move to a rail of their own that no channel pattern covers, retained reads under a channel
 pattern and of event channels go through the trusted history reader, and the size bound is on before any
 change that alters a compiled row. Hiding a member's agent then needs no deny row and no history grant
@@ -777,16 +777,29 @@ it:
    allowed only when every copy on it is disallowed. The write is reported as applied after that,
    and copies from senders who keep their reach stay.
 
-The candidate to prove first keeps every reader and consumer as it is and moves intake. A new
-work-queue stream captures `inst.>`. `DM_<space>` stops capturing it and ingests only a daemon-only
-subject, with a stream subject transform that stores each record under its original `inst` subject.
-For an allowed message the daemon publishes the delivered record, idempotently, and only then
-acknowledges the original. A crash between the two repeats the publish and loses nothing. Both copies
-exist for a moment, so the history a reader sees holds the message once while peak storage is higher,
-and measurement 1 reads the peak. A refused message is acknowledged and needs no delete call. Removing
-copies already accepted for a recipient (requirement 7) still needs the daemon's purge authority.
-Senders, readers and consumer filters do not change, and the switch does not grow with the number of
-recipients. Nothing here is measured.
+The reference target for new DM mediation is NATS Server 2.15.3. Other stock spaces keep their
+existing broker requirements. Every server eligible to host the mediated streams must support the
+recovery mechanism before the switch. An unverified configuration cannot enable mediation or serve
+already mediated traffic through the old path.
+
+The intake candidate keeps the deployed reader and moves the original publish to a work-queue
+stream. `DM_<space>` ingests a daemon-only copy that a stream subject transform stores under its
+original `inst` subject. In an isolated NATS 2.14.0 test, this change preserved a retained record, a
+filtered durable and its outstanding pull. That does not prove a coordinated cutover or authenticated
+reader compatibility.
+
+For an allowed message the daemon acknowledges intake only after it confirms the delivered copy. A
+bounded native duplicate window cannot cover an arbitrarily late retry. A per-subject write-once
+limit on the transformed stream also rejected two distinct records with the same stored subject.
+The recovery candidate commits a create-only receipt and the copy in one atomic batch. A retry in
+the NATS 2.14.0 and 2.15.3 fixtures refused both writes; the same retry in 2.12.0 stored both again.
+Keep the atomic path provisional until its receipt lifetime, placement, authority and failure
+behavior are verified. The receipt must remain available while the original can redeliver, and a client error
+alone proves neither a commit nor a conflict.
+
+Measurement 1 still covers the full cutover, crash windows and peak storage. A refused message is
+acknowledged and needs no delete call. Removing copies already accepted for a recipient
+(requirement 7) still needs the daemon's purge authority.
 
 **Capacity and the single daemon.** Main runs one delivery daemon per space and rejects more than one
 shard (`implementations/delivery/src/delivery.ts`). In a mediated space every direct message passes
@@ -1714,6 +1727,10 @@ The owner's words, 1 Dec 2026 unless dated.
   To "Several members' rules together forcing one member's agents to reconnect: this has no limit,
   unlike one member's changes. Recommended is to accept that for now." the owner answered "ok", 1 Dec
   2026, relayed on AGTEC-6630.
+
+- Use NATS Server 2.15.3, the latest stable release on 1 Dec 2026, for new DM mediation. To the
+  recommendation to target that release for DM mediation and keep the general broker minimum
+  unchanged, the owner replied "Yes use the latest".
 
 Settled by the designer, shown to the owner with the SPEC text: a request to a role is written as
 `message` on a role, with no second action `ask` (was decision 4).
