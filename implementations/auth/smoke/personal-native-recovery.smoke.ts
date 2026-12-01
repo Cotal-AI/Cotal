@@ -362,8 +362,12 @@ if (process.argv[2] === "child-renewal") {
       const next = await gateway([session]);
       const current = await next.connect("cleanup_second", session);
       assert(current.id, current.text);
+      const reasonsBeforeDisconnect = authority.retireReasons.length;
       const departed = await next.call("cotal_disconnect", { connection_id: current.id });
       await stopped(next.child);
+      const disconnectReasons = authority.retireReasons.slice(reasonsBeforeDisconnect);
+      assert(disconnectReasons.length >= 2 && disconnectReasons.every((r) => r === "disconnect"),
+        `every retirement a disconnect sends states disconnect: ${JSON.stringify(disconnectReasons)}`);
 
       const abandonedSession = "recovery-session-2";
       const abandoned = await gateway([abandonedSession]);
@@ -387,8 +391,11 @@ if (process.argv[2] === "child-renewal") {
       const unclaimedActor = actorOf(unclaimedSession)!;
       assert(!existsSync(join(recordDir(unclaimedSession), "actor.token")));
       await stopped(unclaimed.child, "SIGKILL");
+      const reasonsBeforeReap = authority.retireReasons.length;
       await cliVia(["reap", "--space", space]);
       assert(!record(unclaimedSession) && !await granted(unclaimedActor), "the dead consumer never claimed the approved identity");
+      assert.deepEqual(authority.retireReasons.slice(reasonsBeforeReap), ["reap"], "a reap of a dead consumer states reap");
+      console.log(JSON.stringify({ retireReasons: authority.retireReasons }));
       continue;
     }
 
@@ -591,6 +598,8 @@ if (process.argv[2] === "child-renewal") {
       check("logout retires exact lifecycles before removing the catalog registration and revoking the login", catalogLogout.includes(space) &&
         !catalogLogout.includes("unconfirmedConversations") && !findMesh(space) && !loadIdpSession(home, idpUrl) && idpSignOuts === 2 &&
         retirementAttemptsAtRevocation > attemptsBeforeCatalog && retirementAttemptsAtRevocation === counts.retirementAttempts, catalogLogout);
+      check("every retirement a sign-out sends states logout", authority.retireReasons.length > attemptsBeforeCatalog &&
+        authority.retireReasons.slice(attemptsBeforeCatalog).every((r) => r === "logout"), authority.retireReasons.slice(attemptsBeforeCatalog));
       check("sign-out retires a live lifecycle in a round-one set-aside folder", !existsSync(setAside) &&
         !await granted(replacement) && footprint(replacement) === "terminal");
       check("sign-out retires a saved proof whose account was not recorded", !await granted(unboundActor) && footprint(unboundActor) === "terminal");

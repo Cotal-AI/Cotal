@@ -387,7 +387,10 @@ transcript. When the mesh reports retirement pending or does not confirm it, the
 conversation stays disconnected and keeps its saved record. Every tool then reports the same
 unfinished cleanup with the mesh's retirement phase. Calling `cotal_disconnect` again retries it at
 once. `cotal_connect` retries it too, and connects with a new identity once the mesh confirms
-retirement. A restarted plugin server recovers the same way. New recovery records retain the original
+retirement. A restarted plugin server recovers the same way. Each retirement request tells the space
+why it was sent: `disconnect`, `logout`, `exit`, `replaced`, `reap` or `startup-failed`. A retry
+sends its first reason again. The space decides what each reason ends; the reason grants nothing.
+New recovery records retain the original
 registration pins, so retirement still goes to that authority after the registered addresses change.
 After a registration change, an older issued record without those pins first reads discovery at its
 saved exchange address. Reconstruction keeps the saved root and local registration fields while

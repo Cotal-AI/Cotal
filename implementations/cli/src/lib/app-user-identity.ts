@@ -3,9 +3,9 @@ import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, re
 import { basename, dirname, join, resolve } from "node:path";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
-  checkConversationSelection, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
+  checkConversationSelection, conversationApprovalRefusal, conversationGrant, conversationRetireReason, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity, nextConversationRetireReason,
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
-  type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection,
+  type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationRetireReason, type ConversationSelection,
 } from "@cotal-ai/core";
 import { checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
@@ -38,6 +38,8 @@ interface SavedIdentity {
   /** Opaque key for the approving IdP account. An unbound saved proof cannot resume. */
   accountKey?: string;
   state: "creating" | "ready" | "retiring";
+  /** Why retirement started, saved with the `retiring` state so a retry states the same reason. */
+  retireReason?: ConversationRetireReason;
   consumer: { pid: number; start?: string };
   /** What the identity was requested with beyond its own event channel. Fixed at creation. */
   selection?: ConversationSelection;
@@ -95,6 +97,8 @@ function read(dir: string): SavedIdentity {
   if (record.accountKey !== undefined && (typeof record.accountKey !== "string" || !/^[a-f0-9]{64}$/.test(record.accountKey)))
     throw new Error("conversation approval account is invalid; the saved record was retained");
   if (record.selection !== undefined) checkConversationSelection(record.selection);
+  // A reason this version does not know reads as absent, as an authority treats it.
+  if (record.retireReason !== undefined && !conversationRetireReason(record.retireReason)) delete record.retireReason;
   const pending = record.remote?.approval?.pending;
   if (pending !== undefined) checkConversationApprovalPending(pending, new URL(record.remote!.url).origin);
   return record;
@@ -265,7 +269,7 @@ async function prepareOtherSpaces(session: string, space: string): Promise<void>
     if (record.space === space) continue;
     if (!hasIssuedApproval(record)) retire.push(dir);
   }
-  for (const dir of retire) await retireUserApp(dir);
+  for (const dir of retire) await retireUserApp(dir, "replaced");
 }
 
 async function provisionOnSpace(
@@ -464,7 +468,7 @@ async function prepareSavedIdentity(dir: string, expected: {
   if (changed && previous.state === "creating" && previous.remote && !previous.remote.material) {
     if (previous.consumer.pid !== process.ppid && !consumerGone(previous.consumer))
       throw new Error("this native conversation still has a live inbox consumer; its pending request was not replaced");
-    await retire(dir, (record) => record.state === "creating" && !record.remote?.material);
+    await retire(dir, (record) => record.state === "creating" && !record.remote?.material, homeCotalDir(), false, "replaced");
   }
   return {};
 }
@@ -624,8 +628,8 @@ export function isUserAppDir(dir: string): boolean {
 
 /** Retain the record and secret until exact cleanup is observed, or preserve an older record
  *  separately when its original registration is no longer available. */
-export function retireUserApp(dir: string): Promise<void> {
-  return retire(dir);
+export function retireUserApp(dir: string, reason?: ConversationRetireReason): Promise<void> {
+  return retire(dir, undefined, homeCotalDir(), false, reason);
 }
 
 /** Release a stopped proofless consumer's secret, keeping its exact retirement material. */
@@ -653,7 +657,7 @@ function discardProoflessSecret(dir: string, record: SavedIdentity): void {
 }
 
 /** Retire a native session's approvals without touching another process's live consumer. */
-export async function retireUserAppSession(session: string): Promise<void> {
+export async function retireUserAppSession(session: string, reason?: ConversationRetireReason): Promise<void> {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(session)) throw new Error("retire needs a valid native session");
   const root = identityRoot();
   if (!existsSync(root)) return;
@@ -668,7 +672,7 @@ export async function retireUserAppSession(session: string): Promise<void> {
               (current.consumer.pid !== process.ppid && !consumerGone(current.consumer)))
             throw new Error("the saved record changed or is still held by another process");
           return true;
-        }, homeCotalDir(), true);
+        }, homeCotalDir(), true, reason);
       } catch (error) {
         const detail = error instanceof Error
           ? /^conversation identity retirement is pending at phase "(?:retired|draining)"/.exec(error.message)?.[0] : undefined;
@@ -708,7 +712,7 @@ export const conversationSignOut: ConversationSignOut = {
         if (!matches(record)) continue;
         failure = { label: oneLine(record.label), space: oneLine(record.space) };
         if (record.proof && !matchesResumeBinding(record, record.proof)) throw new Error("the saved proof does not match this record");
-        await retire(dir, (current) => matches(current) && (!current.proof || matchesResumeBinding(current, current.proof)), home, true);
+        await retire(dir, (current) => matches(current) && (!current.proof || matchesResumeBinding(current, current.proof)), home, true, "logout");
       } catch {
         failures.push(failure);
       }
@@ -757,7 +761,7 @@ export async function retireDeadUserApps(target: MeshTarget): Promise<void> {
     try {
       if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) continue;
       const record = read(dir);
-      if (dead(record)) await retire(dir, dead);
+      if (dead(record)) await retire(dir, dead, homeCotalDir(), false, "reap");
       else if (record.trust === trust(target) && consumerGone(record.consumer)) releaseUserApp(dir, false);
     }
     catch { /* retained for a later run */ }
@@ -772,14 +776,17 @@ function setAside(dir: string, record: SavedIdentity, suffix = ""): void {
   if (process.platform !== "win32") syncFile(identityRoot());
 }
 
-/** `when` is decided under the record's lock, so a consumer that reissued it in between keeps it. */
-async function retire(dir: string, when?: (record: SavedIdentity) => boolean, home = homeCotalDir(), signOut = false): Promise<void> {
+/** `when` is decided under the record's lock, so a consumer that reissued it in between keeps it.
+ *  A record already retiring keeps the reason it saved. */
+async function retire(dir: string, when?: (record: SavedIdentity) => boolean, home = homeCotalDir(), signOut = false, reason?: ConversationRetireReason): Promise<void> {
   if (dirname(resolve(dir)) !== resolve(home, "app-identities") || !(/^[a-f0-9]{64}$/.test(basename(dir)) || (signOut && isUnconfirmedDirectory(basename(dir)))))
     throw new Error("not a saved conversation identity directory");
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
     const record = read(dir);
     if (when && !when(record)) return;
+    const retireReason = nextConversationRetireReason(record.state === "retiring" ? record.retireReason : undefined, reason);
+    if (retireReason) record.retireReason = retireReason;
     const current = signOut && record.retirementTarget ? undefined : await resolveTargetOrThrow({ space: record.space });
     let target = record.retirementTarget ?? current!;
     if (!record.retirementTarget && record.remote?.material && trust(target) !== record.trust) {
@@ -847,7 +854,7 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
         const expected = new URL(`${authority.url}/${material.actor}`);
         expected.searchParams.set("lifecycleUid", assertLifecycleToken(material.lifecycleUid));
         if (material.retire.url !== expected.href) throw new Error("saved retirement URL does not name the exact lifecycle");
-        const response = await originalRequest({ url: expected.href, idpUrl: record.remote.idpUrl, method: "DELETE" });
+        const response = await originalRequest({ url: expected.href, idpUrl: record.remote.idpUrl, method: "DELETE", ...(retireReason ? { reason: retireReason } : {}) });
         const phase = conversationRetirementPhase(response.status, response.body, material);
         if (phase !== "terminal")
           throw new Error(`conversation identity retirement is pending at phase ${JSON.stringify(phase)}; its saved lifecycle was retained for an exact retry`);

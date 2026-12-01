@@ -37,6 +37,10 @@ type Approval = { id: string; url: string; expiresAt: string; state: "pending" |
   digest: string; proposed: Selection | null; approved?: Selection; decidedAt?: string; material?: Record<string, any>; refusal?: Record<string, unknown> };
 let base = "", advertise: "v1" | "absent" | "old" = "v1", tamper = "";
 let authenticated = 0, issued = 0, deletes = 0;
+/** The retire reason header of every DELETE, `null` when absent, in order. */
+const retireReasons: (string | null)[] = [];
+/** Answer DELETEs with retirement still pending, as an authority whose cleanup has not finished. */
+let retirementPending = false;
 let failure: { status: number; body: unknown } | undefined;
 let nonJsonFailure = false;
 const capAnswer = (requestId: string) => ({ v: 1, requestId, status: "refused", error: "agent-cap", cap: "agents",
@@ -146,8 +150,11 @@ const server = createServer({ key, cert: ca }, async (req, res) => {
   }
   if (req.method === "DELETE") {
     deletes++;
+    const header = req.headers["cotal-conversation-retire-reason"];
+    retireReasons.push(typeof header === "string" ? header : null);
     const exact = [...approvals.values()].find((a) => a.material?.retire.url === `${base}${req.url}`);
     assert(exact, "retirement must name one issued lifecycle");
+    if (retirementPending) return send(202, { v: 1, actor: exact.material!.actor, lifecycleUid: exact.material!.lifecycleUid, phase: "retired", complete: false });
     retiredActors.add(exact.material!.actor);
     return send(200, { v: 1, actor: exact.material!.actor, lifecycleUid: exact.material!.lifecycleUid, phase: "terminal", complete: true });
   }
@@ -167,9 +174,9 @@ async function cli(values: Record<string, unknown>): Promise<{ code: number; out
   return { code, out, reply: JSON.parse(out) };
 }
 /** The real `cotal` binary in a child, through the dispatcher's strict flag parse. */
-const cotal = (args: string[]) => new Promise<{ code: number; out: string; signal: string | null; err: string }>((resolve) =>
+const cotal = (args: string[], env: Record<string, string> = {}) => new Promise<{ code: number; out: string; signal: string | null; err: string }>((resolve) =>
   execFile(process.execPath, ["--import", "tsx", "bin/cotal.ts", ...args],
-    { cwd: fileURLToPath(new URL("../../../", import.meta.url)), env: { ...process.env, NODE_EXTRA_CA_CERTS: join(home, "server.crt") } },
+    { cwd: fileURLToPath(new URL("../../../", import.meta.url)), env: { ...process.env, NODE_EXTRA_CA_CERTS: join(home, "server.crt"), ...env } },
     (error, stdout, stderr) => resolve({ code: error ? Number(error.code ?? 1) : 0, out: stdout, signal: error?.signal ?? null, err: stderr })));
 const identities = () => existsSync(join(home, "app-identities")) ? readdirSync(join(home, "app-identities")).filter((n) => /^[a-f0-9]{64}$/.test(n)) : [];
 const pendingOf = async (p: ReturnType<typeof provisionUserApp>) => {
@@ -409,6 +416,43 @@ try {
     await retireUserApp(plain.retire.dir);
     assert(!existsSync(approved.retire.dir) && !existsSync(plain.retire.dir));
     assert.equal(deletes, 2);
+    assert.deepEqual(retireReasons, [null, null], "a caller that states no reason sends no retire reason header");
+  });
+  await check("each retirement states its reason, and a retried one states its original reason", async () => {
+    const issue = async (name: string, session: string) => {
+      const p = await pendingOf(provisionUserApp(target, name, session, true));
+      decide(p.requestId, { approve: EMPTY });
+      return connected(provisionUserApp(target, name, session, true));
+    };
+    for (const reason of ["exit", "disconnect", "logout", "replaced", "reap", "startup-failed"] as const) {
+      const c = await issue(`reason_${reason.replace("-", "_")}`, `session-reason-${reason}`);
+      await retireUserApp(c.retire.dir, reason);
+      assert.equal(retireReasons.at(-1), reason);
+      assert(!existsSync(c.retire.dir));
+    }
+    const c = await issue("reason_retry", "session-reason-retry");
+    retirementPending = true;
+    await assert.rejects(retireUserApp(c.retire.dir, "exit"), /pending at phase "retired"/);
+    assert.equal(JSON.parse(readFileSync(join(c.retire.dir, "identity.json"), "utf8")).retireReason, "exit");
+    await assert.rejects(retireUserApp(c.retire.dir, "disconnect"), /pending at phase "retired"/);
+    retirementPending = false;
+    await retireUserApp(c.retire.dir);
+    assert.deepEqual(retireReasons.slice(-3), ["exit", "exit", "exit"], "every retry of one retirement states the reason its first attempt saved");
+    assert(!existsSync(c.retire.dir));
+  });
+  await check("the host's stated reason reaches the wire through the CLI, and an unknown one is sent as absent", async () => {
+    const issue = async (name: string, session: string) => {
+      const p = await pendingOf(provisionUserApp(target, name, session, true));
+      decide(p.requestId, { approve: EMPTY });
+      return connected(provisionUserApp(target, name, session, true));
+    };
+    for (const [stated, sent] of [["disconnect", "disconnect"], ["not-a-reason", null]] as const) {
+      const c = await issue(`host_${sent ?? "unknown"}`, `session-host-${sent ?? "unknown"}`);
+      const r = await cotal(["app-identity", "retire", "--dir", c.retire.dir], { COTAL_CONVERSATION_RETIRE_REASON: stated });
+      assert.equal(r.code, 0, r.err);
+      assert.equal(retireReasons.at(-1), sent);
+      assert(!existsSync(c.retire.dir));
+    }
   });
   const savedFor = (requestId: string) => identities().map((d) => join(home, "app-identities", d, "identity.json"))
     .find((f) => JSON.parse(readFileSync(f, "utf8")).requestId === requestId)!;
@@ -784,7 +828,7 @@ try {
     assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), retirementRecord);
     enforceNames = false;
   });
-  assert.equal(assertions, 51);
+  assert.equal(assertions, 53);
   console.log(`conversation-approval-live: ${assertions} checks passed; isolated HTTPS fixture authority and fixture human decision, not hosted acceptance`);
 } finally {
   await new Promise<void>((resolve) => server.close(() => resolve()));

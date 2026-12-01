@@ -40,6 +40,7 @@ const fs = require('node:fs');
 const root = ${JSON.stringify(root)};
 const args = process.argv.slice(2);
 fs.appendFileSync(root + '/calls.jsonl', JSON.stringify(args) + '\\n');
+fs.appendFileSync(root + '/reasons.jsonl', JSON.stringify(process.env.COTAL_CONVERSATION_RETIRE_REASON ?? null) + '\\n');
 if (args[1] === 'retire') { console.log(JSON.stringify({ ok: true })); return; }
 const plan = JSON.parse(fs.readFileSync(root + '/plan.json', 'utf8'));
 const n = fs.existsSync(root + '/count') ? Number(fs.readFileSync(root + '/count', 'utf8')) : 0;
@@ -57,11 +58,16 @@ if (!reply.ok) process.exitCode = 1;
   const calls = (): string[][] => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]) : [];
   const provisions = () => calls().filter((c) => c[1] === "provision");
   const retirements = () => calls().filter((c) => c[1] === "retire");
+  /** The retire reason the host stated to each retirement it ran, in order. */
+  const reasons = (): (string | null)[] => {
+    const all = existsSync(join(root, "reasons.jsonl")) ? readFileSync(join(root, "reasons.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as string | null) : [];
+    return calls().flatMap((c, i) => c[1] === "retire" ? [all[i] ?? null] : []);
+  };
   const bind = () => host.nativeEvent({ session_id: SESSION, hook_event_name: "SessionStart", transcript_path: join(root, `${SESSION}.jsonl`) });
   const end = () => host.nativeEvent({ session_id: SESSION, hook_event_name: "SessionEnd" });
   const expectPending = () => assert.rejects(host.open("local", "approval_probe", SESSION), (error: unknown) => error instanceof ApprovalRequired);
   const close = async () => { await host.closeAll().catch(() => {}); rmSync(root, { recursive: true, force: true }); };
-  return { host, notices, calls, provisions, retirements, bind, end, expectPending, close };
+  return { host, notices, calls, provisions, retirements, reasons, bind, end, expectPending, close };
 }
 
 const failures: string[] = [];
@@ -109,6 +115,7 @@ await cell("an issued identity nobody claimed is retired when its native session
     await until("approved", () => s.notices.length === 1);
     await s.end();
     assert.deepEqual(s.retirements(), [["app-identity", "retire", "--dir", "/identities/approval_probe"]], "the exact issued identity was retired");
+    assert.deepEqual(s.reasons(), ["exit"], "a session end states its reason to the CLI");
     await s.host.closeAll();
   } finally { await s.close(); }
 });
@@ -263,6 +270,7 @@ await cell("an approved but unclaimed request is retired before asking for a dif
     const asked = calls.findIndex((call) => call.includes("replacement"));
     assert.ok(retired >= 0 && retired < asked, "retirement must precede the new request");
     assert.deepEqual(s.retirements(), [["app-identity", "retire", "--dir", "/identities/approval_probe"]]);
+    assert.deepEqual(s.reasons(), ["replaced"], "a replacement states its reason to the CLI");
   } finally { await s.close(); }
 });
 
