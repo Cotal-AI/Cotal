@@ -839,6 +839,8 @@ try {
   try {
     const request = assertionRequest(), assertion = await issue("user-a", machineAId, request.instanceId);
     const htu = serviceAuthorityUrl(proxy.base), aliasHtu = serviceAuthorityUrl(proxy.alias);
+    const discovery = () => fetch(new URL("/.well-known/cotal-mesh", pub)).then(reply => reply.text());
+    const before = await discovery();
     const absent = await asserted(request, "a", assertion, proxy.base);
     c.check("P1 a pooled public face refuses the genuine proxy target until it is pinned", denied(absent, "computer-possession-invalid"));
     pin(jwksPath, [htu.replace(/^http:/, "HTTP:"), aliasHtu, "https://PUBLIC.example.test:443/s/proxy-space/service-endpoint-authority"]);
@@ -847,6 +849,7 @@ try {
     c.check("P2 both exact pinned proxy URLs and the public face URL register on the same live authority", first.state === "registered"
       && alias.state === "registered" && direct.state === "registered" && first.witness.approvalDigest === alias.witness.approvalDigest
       && direct.witness.approvalDigest === first.witness.approvalDigest, { first: first.state, alias: alias.state, direct: direct.state });
+    c.check("P2 proxy pins leave the public discovery bundle unchanged", (await discovery()) === before && JSON.parse(before).userAuth?.endpoints?.url === pub);
     const unlisted = await asserted(request, "a", assertion, proxy.unlisted);
     c.check("P3 another path on the same proxy is refused", denied(unlisted, "computer-possession-invalid"));
     const envelope = { request, proof: await idpProof("a") };
@@ -877,7 +880,7 @@ try {
       pin(jwksPath, [url]);
       advertisedInvalid ||= (await readRemoteServiceAuthorityInfo(pub, space)).computerAssertion !== undefined;
     }
-    const broken = await proofRequest(pub, serviceAuthorityUrl(pub));
+    const broken = await proofRequest(on.url, serviceAuthorityUrl(on.url));
     c.check("P6 invalid aliases disable support and fail closed for assertions", !advertisedInvalid && broken.status === 503);
   } finally { pin(); await proxy.close(); }
 } finally {
