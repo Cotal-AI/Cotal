@@ -127,6 +127,25 @@ const QUESTION = "Which one?";
   } finally { removeMesh(legacy); }
 }
 
+{
+  const legacy = "--clear", sharedRoot = join(home, "alpha");
+  recordMesh({ space: legacy, server: A, root: sharedRoot, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
+  try {
+    const problem = run(["whoami", "--json"], sharedRoot), error = envelope(problem)?.error;
+    const choices = Array.from(String(error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+    check("generic ambiguity offers both a one-read option and a default for each registration", problem.status === 2 && error?.code === "TARGET_AMBIGUOUS" && choices.length === 4, { code: error?.code, count: choices.length });
+    for (const name of [legacy, "alpha"]) {
+      const option = choices.find(words => words[0]?.startsWith("--space") && words.some(word => word === name || word === `--space=${name}`));
+      const select = choices.find(words => words.includes("use") && words.at(-1) === name);
+      setCurrent("beta");
+      const read = option && run(["whoami", "--json", ...option], work);
+      check(`the suggested one-read option reads ${name} without changing the saved selection`, read?.status === 0 && envelope(read)?.target?.space === name && getCurrent() === "beta", { status: read?.status, current: getCurrent() });
+      const selected = select && run(select.slice(select.indexOf("use")), work);
+      check(`the suggested default command selects ${name} instead of clearing the selection`, selected?.status === 0 && getCurrent() === name, { status: selected?.status, current: getCurrent() });
+    }
+  } finally { clearCurrent(); removeMesh(legacy); }
+}
+
 // ── A script, --json and --no-input refuse an ambiguous target ─────────────────────────────────────────
 {
   const script = run(["who", "--json"]);
