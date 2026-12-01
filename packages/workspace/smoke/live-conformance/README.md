@@ -57,7 +57,7 @@ cannot show it, with the reason).
 13. `sent` reads back the turn and the command from a second connection (revision 8).
 14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
-16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status and selected applied settings, confirms the same MCP server on a second owner connection, and refuses stale runtimes, native rate limits, and writes. Context remains on `usage`. The reads start no model turn. Interactive Claude Code does not advertise native controls and refuses the catalog request (revision 11).
+16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, configured and launch permission effects, and hook events. The owner sees no matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and writes are refused. Context stays on `usage`. The reads start no model turn. Interactive Claude Code does not serve native controls (revision 11).
 17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
 18. Stock pi refuses native MCP reads.
 19. pi lists the loaded skill fixture without a package or reload offer.
@@ -90,7 +90,7 @@ The scripted provider route creates the MCP, skill and settings fixtures in a pr
 
 Codex runs its own cells 16 to 24 against its real app-server, from `codex-native-cells.ts`:
 
-16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits` and `hooks`, none writable, and a second owner connection reads the same.
+16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits` and `hooks`, with only `sessions` writable, and a second owner connection reads the same.
 17. A restricted static observer cannot read Codex's native controls.
 18. The seat's own Cotal MCP server reads connected over HTTP with its tools, and no URL or token.
 19. The skills Codex lists match the skills `commands` runs, with no path, action or catalog plugin.
@@ -98,7 +98,41 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 21. Codex lists no checkpoints.
 22. The account carries no identity, limits are a percent or refused without a login, hooks are read-only, `settings` and `rules` are not served, and a locked option still refuses a wider value.
 23. The thread's tasks offer no stop.
-24. A read pinned to another runtime is refused, two owners read one view, a finished turn makes the earlier view's revision and cursor stale, and `native-action` is `unimplemented`.
+24. A read pinned to another runtime is refused, a second owner connection reads the same view, and a finished turn makes the earlier view's revision and cursor stale, so a rename on it is refused. Only the seat's own session offers `session-rename`. A slash command or a URL as a title is refused with nothing written. Two owner connections racing one rename write exactly one line to that seat's `session_index.jsonl`, and the second connection reads the new title back.
+
+Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
+
+16. The catalog lists `extensions`, `sessions` (writable) and `history`, the same on a second owner connection, and presence shows both native flags.
+17. A restricted static observer cannot read Jcode's native controls, and session rows carry no native session id or seat path.
+18. Jcode refuses native MCP reads.
+19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
+20. The current session's history pages one row at a time under one revision through the owner's prompt and the assistant's token. After a bash tool turn, history holds the reply and not the tool's output. No archive or fork action is served.
+21. Jcode refuses native checkpoint reads.
+22. Jcode refuses native settings, rules, hooks, accounts and limits reads.
+23. Jcode refuses native task reads.
+24. A read pinned to another runtime, a title that reads as a command, a link or two lines, and a rename during a turn are refused, and the saved title stays the same. Two owners race one rename key: one applies, the other is refused, and a second owner reads Jcode's new title back.
+
+Run the Jcode native cases with Jcode v0.99.0 on `PATH`:
+
+```sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=jcode packages/workspace/smoke/live-conformance/run.sh
+```
+
+Hermes uses the same native cell numbers, on a managed profile:
+
+16. The native catalog lists `mcp`, `extensions`, `sessions` (writable), `history` and `settings`, each read answers, the six other kinds are refused, and a second owner connection agrees.
+17. The restricted static observer cannot call the read, and no session id, path, server command or key appears in a reply.
+18. The launch profile reads as an empty MCP list. After a fixture is added to the profile, a server the gateway has not started reads `unknown` and a disabled one `disabled`, without a command or an offered write.
+19. The Cotal plugin reads as an installed, enabled plugin, and skills are never reported as plugins. No install or reload is offered.
+20. Two sessions are listed, and the current one's saved history pages one row at a time under one revision to the assistant's token. An unknown session is refused.
+21. Checkpoints are refused, and `commands` never lists `/yolo`.
+22. A seat launched with `askPermissions` reads its approval mode as `manual` and read-only. `/yolo`, `/YOLO@cotal`, `/approve always` and `/memory approval off` turns are refused, the mode is unchanged, and the next dangerous command still asks.
+23. Tasks are refused.
+24. A stale runtime is refused. Archiving the current session is locked, and a slash title is refused. Two owner connections send one rename with one key: one applies, the other is refused, and the second owner reads the title back. The profile's `state.db`, read with sqlite, shows exactly that session renamed. Archive and unarchive land on that session alone.
+
+```sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24 packages/workspace/smoke/live-conformance/run.sh
+```
 
 ## The scripted provider
 

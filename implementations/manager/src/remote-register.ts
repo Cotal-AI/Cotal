@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { Kvm } from "@nats-io/kv";
-import { UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
+import { ConnectionError, TimeoutError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
 import {
   accountFromCreds,
   credsClaims,
@@ -26,6 +26,14 @@ import {
   type EpIssuanceBarrier,
 } from "@cotal-ai/core";
 import { MANAGER_ENDPOINT, managerAuthorityContractSource, managerClusterArtifacts } from "./manager-service-contract.js";
+
+function brokerDialFailed(error: unknown, server: string): boolean {
+  if (error instanceof TimeoutError) return true;
+  const cause = error instanceof ConnectionError ? error.cause : error;
+  const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+  return /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ENOTFOUND|EAI_AGAIN)$/.test(code ?? "") ||
+    (error instanceof ConnectionError && (/^wss?:\/\//i.test(server.trim()) || error.message === "error connecting - node provided an undefined error"));
+}
 
 async function registerAfterContention<T>(register: () => Promise<T>, deadline: number): Promise<T> {
   for (let retries = 0; ; retries++) {
@@ -60,6 +68,7 @@ export async function registerRemoteManagerAuthority(args: {
    *  here. A participant reaches its host through whatever the record says, so this can be a
    *  `wss://` edge; hardcoding `false` would send the prepare credential to it in the clear. */
   tlsRequired: boolean;
+  onBrokerUnavailable?: () => Promise<void>;
   evict: (principals: readonly string[]) => Promise<boolean[]>;
   /** Host-side guarded repair for a foreign manager slot holder, used once before a retry. */
   reconcileForeignRegistration?: (instanceId: string) => Promise<void>;
@@ -103,6 +112,9 @@ export async function registerRemoteManagerAuthority(args: {
         ...standaloneConnectOpts({ creds: prepareCreds, tls: args.tlsRequired }),
         reconnect: false,
         maxReconnectAttempts: 0,
+      }).catch(async error => {
+        if (args.onBrokerUnavailable && brokerDialFailed(error, args.server)) await args.onBrokerUnavailable();
+        throw error;
       });
       const kvm = new Kvm(nc);
       const recordsKv = await kvm.open(recordsBucket(args.space));

@@ -3,7 +3,7 @@ import { readFileSync, existsSync, closeSync, ftruncateSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
-import { homeCotalDir, isDiskFull, isWaitingRestore, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
+import { homeCotalDir, isDiskFull, isWaitingRestore, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
@@ -20,7 +20,17 @@ function reconciliationPending(version: string): boolean {
   }
 }
 
-interface Attempt { version?: string; failures: number; result: string; next: number; }
+interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; }
+const failureLimit = (version: string) => `version ${version} failed twice; waiting for a newer version or manual update`;
+
+function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: number | null; output: string }, target: string): Attempt {
+  if (ended.code === 0 || recorded.deferred || recorded.next === Number.MAX_SAFE_INTEGER || recorded.result === waitingRestore) return recorded;
+  const failures = Math.max(recorded.failures, (before.version === recorded.version ? before.failures : 0) + 1);
+  const result = failures >= 2 ? failureLimit(recorded.version ?? target) : recorded.result === before.result
+    ? `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`
+    : recorded.result;
+  return { ...recorded, failures, result, next: Math.max(recorded.next, Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS)) };
+}
 interface UpdateHost {
   version: string;
   eligible(): boolean | "pending";
@@ -62,7 +72,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       } catch { /* The last validated state remains visible if a read fails. */ }
     }
     const cached = readUpdateCheck();
-    let automatic = false, notify = false, reason = state.result;
+    let automatic = false, notify = false, capped = false, reason = state.result;
     try {
       const settings = readUpdateSettings();
       notify = settings.notify;
@@ -70,12 +80,15 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       automatic = ["linux", "darwin", "win32"].includes(process.platform) && !desktop && settings.auto && process.env.COTAL_NO_UPDATE_CHECK !== "1" && eligibility !== false;
       if (automatic && eligibility === "pending") reason = "verifying native service ownership";
       const recovery = readUpdateRecovery();
-      if (recovery) {
-        const decision = recoveryDisposition(recovery);
+      const decision = recovery && recoveryDisposition(recovery);
+      if (recovery && decision) {
         const waiting = decision.action === "restore" && isWaitingRestore(recovery);
-        if (decision.action !== "retire" && !waiting) automatic = false;
-        reason = waiting ? decision.instruction : `automatic updates ${decision.action === "retire" ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
+        const retiring = decision.action === "retire";
+        if (!retiring && !waiting) automatic = false;
+        if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
       }
+      capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
+      if (capped && state.version) reason = failureLimit(state.version);
       if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
     } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
     if (process.platform === "win32") {
@@ -91,7 +104,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     }
     if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
     if (desktop) reason = "update the desktop app with its signed platform installer";
-    return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+    return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
   };
   const tick = async (): Promise<void> => {
     if (closed) return;
@@ -134,7 +147,8 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     const restoring = decision?.action === "restore" && isWaitingRestore(recovery);
     const cached = !restoring && process.env.COTAL_NO_UPDATE_CHECK !== "1" && (settings.auto || settings.notify) ? await check() : readUpdateCheck();
     const retiring = decision?.action === "retire";
-    if (closed || !retiring && Date.now() < state.next) return;
+    const newTarget = state.failures >= 2 && cached?.latest && state.version !== cached.latest && !cached.error;
+    if (closed || state.next === Number.MAX_SAFE_INTEGER || (!newTarget && Date.now() < state.next && !(retiring && state.failures === 0 && !state.deferred))) return;
     if (desktop) {
       state = { ...state, next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS };
       persist();
@@ -147,7 +161,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (!restoring) {
       const reconciling = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version);
       if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0 };
-      if (!retiring && state.failures >= 2) { state = { ...state, result: `version ${latest} failed twice; waiting for a newer version or manual update`, next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
+      if (state.failures >= 2) { state = { ...state, result: failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
       if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, result: "up to date", next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS }; persist(); return; }
       if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
     }
@@ -155,7 +169,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     catch (error) { state = { ...state, result: `waiting for idle Managers: ${error instanceof Error ? error.message : String(error)}`, next: Date.now() + 60_000 }; persist(); return; }
     try {
       if (closed || host.eligible() !== true || !status().automatic) return;
-      state = { ...state, failures: state.failures, result: restoring ? "finishing pending update restore" : `updating to ${latest}`, next: Date.now() + UPDATE_HOUR_MS };
+      state = { ...state, deferred: undefined, result: restoring ? "finishing pending update restore" : `updating to ${latest}`, next: Date.now() + UPDATE_HOUR_MS };
       persist();
       if (process.platform === "win32") {
         try { windowsPending = true; observeWrite(observe, home, () => startWindowsUpdate(state.failures)); }
@@ -170,7 +184,6 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         }
         return;
       }
-      const updating = state.result;
       const ended = await new Promise<{ code: number | null; output: string }>(resolve => {
         const logPath = join(homeCotalDir(), "update-attempt.log");
         const outputFd = observeWrite(observe, home, () => openPrivateAppend(logPath));
@@ -185,10 +198,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       });
       child = undefined;
       const recorded = JSON.parse(readFileSync(join(homeCotalDir(), "update-attempt.json"), "utf8")) as Attempt;
-      // An updater that ended without recording an outcome did not update: say so and count it.
-      state = ended.code !== 0 && recorded.result === updating
-        ? { ...recorded, failures: recorded.failures + 1, result: `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`, next: Date.now() + UPDATE_HOUR_MS }
-        : recorded;
+      state = settledAttempt(state, recorded, ended, latest);
       persist(); host.report(state.result);
     } finally { if (!closed) await host.abort(); }
   };

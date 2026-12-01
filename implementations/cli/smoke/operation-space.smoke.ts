@@ -100,18 +100,21 @@ for (const args of [["reviewer", "Audit text"], ["--name", "reviewer", "--text=-
     missing.envelope.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.message?.includes('"fifth_missing"') === true, shown(missing));
 }
 
-const emptyInputPin = cotal("input", "--name", "reviewer", "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
-const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
-const inputInstance = "a".repeat(26);
-const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
-const inputArgs = inputWords.slice(inputWords.indexOf("input"));
-check("an empty input pin keeps the text, --no-enter, target and JSON format in its retry",
-  emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
-  same(inputArgs, ["input", "reviewer", "/compact", "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
-const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
-check("replacing only the manager instance placeholder keeps the retry refusal on JSON stdout",
-  retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
-  retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+for (const name of ["reviewer", "-reviewer"]) {
+  const emptyInputPin = cotal("input", `--name=${name}`, "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
+  const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
+  const inputInstance = "a".repeat(26);
+  const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
+  const inputArgs = inputWords.slice(inputWords.indexOf("input"));
+  const targetAndText = name === "reviewer" ? [name, "/compact"] : ["--name=-reviewer", "--text=/compact"];
+  check(`an empty input pin keeps the text, --no-enter, target and JSON format for ${name}`,
+    emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
+    same(inputArgs, ["input", ...targetAndText, "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
+  const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
+  check(`replacing only the manager instance placeholder keeps the retry refusal on JSON stdout for ${name}`,
+    retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
+    retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+}
 
 const prepared = cotal("space", "create", "opsp", "--root", ".");
 check("fixture: the space is prepared and not started", prepared.status === 0, shown(prepared));
@@ -261,6 +264,13 @@ const emptyPsPin = cotal("ps", "--slots", "--space", "elsewhere", "--json", "--o
 const lookupHint = emptyPsPin.envelope?.error?.message ?? "";
 check("an empty slot pin names the JSON manager lookup and a separate JSON slot retry", emptyPsPin.status === 1
   && lookupHint.includes("`cotal ps --json --space elsewhere`") && lookupHint.includes("`cotal ps --slots --json --space elsewhere --on <instance>`"), shown(emptyPsPin));
+for (const flags of [[], ["--components"]]) {
+  for (const pin of ["", "local.U123"]) {
+    const result = cotal("status", ...flags, "--space", "elsewhere", `--on=${pin}`);
+    check(`${flags.length ? "component" : "infrastructure"} status rejects ${pin ? "a principal" : "an empty pin"} without offering another pin`,
+      result.status === 1 && result.stderr.includes("--on selects a named agent read") && !result.stderr.includes("--on <instance>"), shown(result));
+  }
+}
 const widePsPin = cotal("ps", "--wide", "--plain", "--on", "local.U123");
 check("a roster principal leaves the wide plain view on the pin retry", widePsPin.status === 1
   && widePsPin.stderr.includes("cotal ps --wide --plain --on <instance>"), shown(widePsPin));

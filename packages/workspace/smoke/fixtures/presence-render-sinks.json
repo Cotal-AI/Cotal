@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1235,
+    "total": 1238,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
-    "command-ack": 24,
-    "non-render/control": 991
+    "command-ack": 25,
+    "non-render/control": 993
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -30,6 +30,20 @@
       "anchor": "\"offline\"",
       "class": "non-render/control",
       "rationale": "Names the npm configuration setting that disables registry requests, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/console/root.tsx",
+      "kind": "derived-output",
+      "anchor": "mesh={mesh}",
+      "class": "non-render/control",
+      "rationale": "The prop identifies the mesh for a transport diagnostic, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/console/root.tsx",
+      "kind": "derived-output",
+      "anchor": "{mesh}",
+      "class": "non-render/control",
+      "rationale": "The expression forwards the mesh name to the space picker for a transport diagnostic."
     },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
@@ -7841,7 +7855,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n\n  rt.out(\"Veri",
+      "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n  rt.out(\"Verif",
       "class": "non-render/control",
       "rationale": "The recovery reason formats an npm child process failure before verification, not peer presence."
     },
@@ -8513,6 +8527,13 @@
       "anchor": "`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "derived-output",
+      "anchor": "receipt + `\\nmessage_id: ${sent.id}`",
+      "class": "command-ack",
+      "rationale": "The published message ID is part of the storage receipt. It does not confirm delivery or report work progress."
     },
     {
       "path": "extensions/connector-core/src/native-lane.ts",

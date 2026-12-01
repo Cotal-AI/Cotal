@@ -163,13 +163,15 @@ on the new agent reads how far it got. What each harness lists is in the
 
 The manager's `harness-sessions` command (Manager revision 59) lists the saved sessions a harness
 keeps for a directory on the Manager's host, and the seat modes its launch offers, before any agent
-exists. Only a connector that implements `Connector.sessions` lists sessions. No connector that ships
-with Cotal implements it yet, so for each of them the reply is `supported: false`, and `modes` still
-lists its seat modes. A connector that implements it is described in
-[authoring a connector](authoring-a-connector.mdx).
+exists. On Linux, Claude Code 2.1.332 lists saved sessions for the exact directory in its local
+interactive launch profile. It uses a generic title instead of prompt or transcript text. A
+supported profile with no matching sessions returns an empty list. A connector that does not list
+sessions returns `supported: false` and can still list its seat modes.
+If the Claude connector's required session reader or SDK is missing, the read returns `unavailable`.
+This means the installed reader could not run, not that the profile has no saved sessions.
 
 ```sh
-cotal invoke manager harness-sessions --on <instance> --args '{"agent":"<connector>","cwd":"/abs/project"}'
+cotal invoke manager harness-sessions --on <instance> --args '{"agent":"claude","cwd":"/abs/project"}'
 ```
 
 Only a person's own view of a Manager registered for them holds it, and only when their grant holds
@@ -199,6 +201,29 @@ from another caller, connector or directory, names a session written since or no
 store, or was taken by another spawn request is refused `failed-precondition` and `not-executed`. Two
 requests that name one handle at once launch one seat. A Manager restart forgets every handle. A
 plain `resume` value is unchanged: it still names a session id and still forks.
+
+A Claude saved-session handle starts an interactive fork. It cannot start a structured seat or be
+combined with raw native launch options. Claude gives the fork a new session and leaves the source
+unchanged. The listing omits the native ID. After a fork, the existing `cotal ps --json` diagnostic
+can report the source session ID in `resume.source`.
+
+A running structured Claude Code 2.1.332 seat on Linux can offer read-only `sessions` and `history`
+in `native-controls` when its local profile already has a session store at launch. These owner reads
+use the seat's exact working directory and profile. Session rows have generic titles and opaque IDs.
+Read `sessions` first, then pass a row's ID as the `resourceId` for `history`. History shows bounded
+user and assistant text, not tool payloads or reasoning. These reads do not resume or change a session.
+
+After Claude Code reports its session initialization on the first ordinary turn, the structured seat
+can list `extensions` in `native-controls`. This read shows the plugin and skill names Claude reported
+for that session at initialization. Before that observation, the catalog omits `extensions` and the
+read returns `unimplemented`, not an empty list. The snapshot does not report installed inventory,
+paths, versions, or later changes. Reading it does not start a turn, launch Claude Code, or reload a plugin.
+
+The structured seat also serves read-only `rules` and `hooks`. Rule rows show the effect and a tool
+label. Hook rows show the configured event. User settings have profile scope, project and local
+settings have project scope, and launch flags have session scope. These reads omit rule details, hook
+matchers and handlers. They do not infer whether a hook is enabled. An unrecognized source makes the
+view unavailable. Reading does not change permissions or run hooks.
 
 `spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
 provisioned. It also refuses any value but the default on a runtime that does not run the seat as

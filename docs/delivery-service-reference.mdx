@@ -232,8 +232,9 @@ part of a present but torn observer/evictor rotation. An absent evictor keeps th
 pre-eviction, deny-new-only posture; eviction itself remains unavailable until it is provisioned.
 
 It inherits the mesh's transport on **every** launch, including the relaunch a bare `cotal up`
-performs when the daemon is missing. A TLS-required mesh always starts it with TLS demanded, so it
-refuses a plaintext listener rather than upgrading on the server's unauthenticated greeting. It
+performs when the daemon is missing. A TLS-required mesh demands TLS on every delivery connection,
+including membership, liveness and eviction. The presence watch in `cotal deliver pending` also
+requires TLS for that mesh. These connections refuse a plaintext listener. The daemon
 holds a standing credential and reconnects unattended, so a downgrade here would repeat with nobody
 watching. See [transport.md](transport.mdx).
 

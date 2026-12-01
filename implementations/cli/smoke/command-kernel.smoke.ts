@@ -1998,7 +1998,19 @@ for (const installed of ["0.13.2", "0.13.3"]) {
       return { status: 0 };
     },
   });
+  let rollbackSnapshot: string | undefined;
+  successful.rt.waitForInstalledGeneration = async () => {
+    rollbackSnapshot = readUpdateRecovery()?.snapshot;
+    assert.ok(rollbackSnapshot && existsSync(rollbackSnapshot), "rollback is available while checking activation");
+  };
+  successful.rt.collectCompletedConnectorSets = async version => {
+    assert.equal(version, "0.13.2");
+    assert.equal(readUpdateRecovery(), undefined, "cleanup follows recovery journal retirement");
+    assert.ok(rollbackSnapshot && !existsSync(rollbackSnapshot), "cleanup follows snapshot deletion");
+    successful.events.push("collect-connector-sets");
+  };
   assert.equal(await executeUpdate(true, successful.rt), 0);
+  assert.ok(successful.events.includes("collect-connector-sets"));
   assert.ok(successful.events.some((event) => event.includes("global:install:/alternate/global/node_modules:") && event.includes("install -g cotal-ai@0.13.2")));
   assert.ok(successful.events.includes("claim-global:/alternate/global/node_modules"));
   const installEvent = successful.events.findIndex((event) => event.startsWith("global:install:"));

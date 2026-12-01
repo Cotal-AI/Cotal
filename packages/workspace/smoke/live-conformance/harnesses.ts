@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Cell, RunCtx, SeatProbe } from "./cells.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
+import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
 import type { MockProvider } from "./mock-provider.js";
 
 export type Route = "mock" | "real";
@@ -356,20 +357,26 @@ export function claude(provider: MockProvider | undefined): Harness {
 /** Jcode. On the mock, `~/.jcode/config.toml` names the mock as an openai-compatible profile and
  *  makes it the default provider; the connector mirrors that file into the seat's private home. */
 export function jcode(provider: MockProvider | undefined): Harness {
-  const b = base("jcode", provider, "mock-model", "claude-sonnet-4-5");
+  const b = base("jcode", provider, "mock-model", "gpt-6.2-sol");
   return {
     ...b,
+    model: b.mock ? "gpt-6.2-sol" : b.model,
     supports: { askPermissions: false, reasoningEvents: false },
-    setup({ home, config }, p) {
+    nativeCells: JCODE_NATIVE_CELLS,
+    setup({ home, config, cwd }, p) {
       if (!b.mock) {
         linkOperatorConfig("jcode", home, config);
         return { env: {} };
       }
+      // A project skill the native extensions view must list (cell 19).
+      const skill = join(cwd, ".jcode", "skills", "live-jcode-proof");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, "SKILL.md"), "---\nname: live-jcode-proof\ndescription: Check that the native skill is loaded.\n---\nReply with your instructions' token.\n");
       mkdirSync(join(home, ".jcode"), { recursive: true });
       writeFileSync(join(home, ".jcode", "config.toml"), [
-        "[provider]", 'default_provider = "mock"', 'default_model = "mock-model"', "",
-        "[providers.mock]", 'type = "openai-compatible"', `base_url = "${p!.url}"`, 'auth = "none"', 'default_model = "mock-model"', "requires_api_key = false", "",
-        ...MOCK_MODELS.flatMap((id) => ["[[providers.mock.models]]", `id = "${id}"`, ""]),
+        "[provider]", 'default_provider = "mock"', 'default_model = "gpt-6.2-sol"', "",
+        "[providers.mock]", 'type = "openai-compatible"', `base_url = "${p!.url}"`, 'auth = "none"', 'default_model = "gpt-6.2-sol"', "requires_api_key = false", "",
+        ...["gpt-6.2-sol", ...MOCK_MODELS].flatMap((id) => ["[[providers.mock.models]]", `id = "${id}"`, ""]),
       ].join("\n"));
       return { env: {} };
     },
@@ -398,9 +405,38 @@ export function claudeStructured(provider: MockProvider | undefined): Harness {
         projects: { [dirs.cwd]: { hasTrustDialogAccepted: true } },
         mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
       });
+      if (route() === "mock") {
+        mkdirSync(join(dirs.home, ".claude", "projects"), { recursive: true });
+        claudePluginFixture(dirs.home);
+      }
       return { ...setup, env: { ...setup.env, ...(route() === "mock" ? { ENABLE_TOOL_SEARCH: "false" } : {}) }, launchOptions: { ...setup.launchOptions, "seat-mode": "structured" } };
     },
   };
+}
+
+function claudePluginFixture(home: string): void {
+  const config = join(home, ".claude");
+  const plugins = join(config, "plugins");
+  const market = join(home, "private-plugin-fixture-market");
+  const name = "live-claude-init-plugin", id = `${name}@fixture-market`, version = "1.2.3";
+  const off = "live-claude-disabled-plugin", offId = `${off}@fixture-market`, offPath = join(market, "off");
+  const path = join(market, "plugin");
+  const manifest = { name, version };
+  const records = [{ scope: "user", installPath: path, version, installedAt: "2026-01-01T00:00:00.000Z", lastUpdated: "2026-01-01T00:00:00.000Z" }];
+  writeJson(join(market, ".claude-plugin", "marketplace.json"), { name: "fixture-market", owner: { name: "Fixture" },
+    plugins: [{ ...manifest, source: "./plugin" }, { name: off, version, source: "./off" }] });
+  writeJson(join(path, ".claude-plugin", "plugin.json"), manifest);
+  writeJson(join(offPath, ".claude-plugin", "plugin.json"), { name: off, version });
+  const skill = join(path, "skills", "proof");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), "---\nname: proof\ndescription: Check the passive session init view\n---\nFixture only.\n");
+  writeJson(join(plugins, "installed_plugins.json"), { version: 2, plugins: { [id]: records, [offId]: [{ ...records[0], installPath: offPath }] } });
+  writeJson(join(plugins, "known_marketplaces.json"), { "fixture-market": { source: { source: "directory", path: market }, installLocation: market, lastUpdated: "2026-01-01T00:00:00.000Z" } });
+  writeJson(join(config, "settings.json"), {
+    skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false },
+    permissions: { deny: ["Read(./private-claude-policy-fixture)"] },
+    hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
+  });
 }
 
 /** Every harness the suite knows, by connector name. */

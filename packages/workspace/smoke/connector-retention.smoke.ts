@@ -379,8 +379,12 @@ try {
   assert.equal(readFileSync(join(selected,'extensions/node_modules/old/lazy.js'),'utf8'),'new graph\\n');
   rmSync(retryRollback,{recursive:true});
 } finally { try { clearUpdateRecovery(); } finally { release(); } }
-pruneRetainedConnectorConfig([]);
+writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.4',bin:{cotal:'./dist/cotal.js'}}));
+pruneRetainedConnectorConfig(['0.165.4'],true,'0.165.5');
+assert(fs.existsSync(selected),'post-commit cleanup preserves the generation used by a reported live holder');
+pruneRetainedConnectorConfig([],true,'0.165.5');
 assert.equal(fs.existsSync(selected),unreadableProcessEvidence(selected),'authenticated inventory still requires local process evidence');
+writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));
 assert.equal(readFileSync(join(next,'extensions/node_modules/old/lazy.js'),'utf8'),'new graph\\n');
 assert.equal(readFileSync(join(original,'extensions/node_modules/old/lazy.js'),'utf8'),'old graph\\n');
 ` : ""}

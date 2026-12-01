@@ -104,9 +104,8 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const env = { ...process.env };
 for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-env.COTAL_HOME = home;
-env.XDG_CONFIG_HOME = xdgConfigHome;
-env.COTAL_SKIP_CONNECTOR_SEED = "1";
+Object.assign(env, { HOME: home, USERPROFILE: home, LOCALAPPDATA: home, COTAL_HOME: home, XDG_CONFIG_HOME: xdgConfigHome, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" });
+const telemetryFile = join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json");
 
 async function portOpen(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -669,6 +668,24 @@ try {
   for (let i = 0; i < 100 && !(await portOpen(port)); i++) await sleep(50);
   check("fixture broker started", await portOpen(port));
 
+  // The reachable broker has no manager. Only the recorded address owns the unreadable journal.
+  {
+    const fixture = mkdtempSync(join(home, "journal-override-")), space = "journal-override";
+    const recorded = `nats://127.0.0.1:${await freePort()}`;
+    const isolated = { ...env, COTAL_HOME: join(fixture, "home") };
+    const run = (args: string[]) => cliIn(fixture, args, 30_000, isolated);
+    check("register the fixture's original broker", run(["meshes", "add", space, "--server", recorded, "--root", fixture, "--mode", "open", "--force"]).status === 0);
+    mkdirSync(join(fixture, ".cotal"), { recursive: true });
+    const journal = join(fixture, ".cotal", "stack-controller.json");
+    writeFileSync(journal, "{bad", { flag: "wx" });
+    const health = (address: string) => run(["status", "--components", "--space", space, "--server", address]);
+    const original = health(`${recorded}/`), alternate = health(server);
+    const rows = alternate.stdout.split("Component Health")[1] ?? "";
+    check("the original address still reports its unreadable broker journal", original.status === 3 && /broker\s+refused/.test(original.stdout));
+    check("the alternate broker serves without a manager despite the original journal", alternate.status === 1 && /broker\s+serving/.test(rows) && /manager\s+absent/.test(rows));
+    check("the component check leaves the original journal untouched", readFileSync(journal, "utf8") === "{bad");
+  }
+
   // Make the broker serve the space before registering it. The lease holder below does not serve a manager endpoint.
   const nc = await connect({ servers: server });
   try {
@@ -716,14 +733,16 @@ try {
   check("REPRO: existing ps cannot identify the live lease-holder as a component",
     oldPresent.status !== 0 && /service registry.*stream not found|no manager reachable/i.test(oldPresentText), oldPresentText);
 
+  check("ordinary component probes create no telemetry identity", !existsSync(telemetryFile));
   const captureHealth = async () => {
     const intake = await openTelemetryIntake();
     const result = await cliAsync(["status", "--components", "--space", SPACE, "--server", server], {
-      ...env, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+      ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
     }).finally(() => intake.server.close());
     return { ...result, events: intake.received.filter((body) => body.event === "command") };
   };
   const present = await captureHealth();
+  check("the explicit local capture uses the fixture's telemetry identity", existsSync(telemetryFile));
   const { events } = present;
   const [nonServing] = events;
   check("the non-serving Manager is named in telemetry without local probe details",

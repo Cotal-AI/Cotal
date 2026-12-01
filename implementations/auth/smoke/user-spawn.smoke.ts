@@ -1167,7 +1167,7 @@ try {
   await oracle.start();
   await oracle.startPlane3(() => undefined, {
     planeConnLiveness: (query) => observePlaneLivenessWithCreds({
-      servers: SERVER, observerCreds: oracleObserverCreds, accountId: auth.account.pub,
+      servers: SERVER, tls: false, observerCreds: oracleObserverCreds, accountId: auth.account.pub,
       query: query as import("@cotal-ai/core").PlaneLivenessQuery,
     }),
   });

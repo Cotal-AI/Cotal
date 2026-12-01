@@ -121,6 +121,10 @@ A connector serving several host sessions, such as Hermes, can assign each quest
 An answer returns to the asking session only when the runtime recognizes that ID and authenticates
 the expected peer, or a holder of the requested role for an anycast question.
 A copied conversation ID alone is not sender proof.
+When a reply names a recent DM or channel post sent by the same connector session, the delivery
+includes a short excerpt and the original send time. A private excerpt appears only in a DM from
+the original recipient. The connector keeps these excerpts in memory for the current session.
+It does not look up missing excerpts in message history.
 See [Hermes answer routing](hermes-connector-reference.mdx#answer-routing) and
 [`cotal_dm`](mcp-tools.mdx#cotal_dm).
 
@@ -330,7 +334,7 @@ The connector owes the projection of native data into rows: no path, secret, acc
 No text the connector gives (a `NativeRefused` message, an error, an `unsupported()` cause) reaches a caller or the log; a refusal carries its typed code.
 An action that the harness has not answered within 10 seconds reads `unknown` and keeps that slot until `settle` is called.
 Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
-Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves read-only native controls on OpenCode 2.0.20, and the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server.
+Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves read-only native controls on OpenCode 2.0.20, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves session, history and skill reads and a session rename.
 
 ## Commands before launch [#commands-before-launch]
 

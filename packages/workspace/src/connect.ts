@@ -1207,12 +1207,15 @@ export async function preflightOrThrow(target: MeshTarget, probeCreds?: string, 
     const parts = code === "EISDIR" ? {
       message: `the local broker PID file path is a directory: ${path}`,
       remedy: "inspect the directory at that path before retrying; no broker process state was inferred",
+    } : code === "ELOOP" ? {
+      message: `too many symbolic links while resolving the local broker PID file at ${path}`,
+      remedy: "inspect the links along that path before retrying; no broker process state was inferred",
     } : {
       message: `cannot read the local broker PID file at ${path}`,
       remedy: "check that this account can read the PID file and enter its parent directories, then retry",
     };
     throw new ConnectRefusal(`✗ ${parts.message}`, `  ${parts.remedy}`, {
-      code: code === "EISDIR" ? "CONFLICT" : "PERMISSION_DENIED", cause: error, native: { code }, parts, target: { space: target.space, root: target.root },
+      code: code === "EISDIR" || code === "ELOOP" ? "CONFLICT" : "PERMISSION_DENIED", cause: error, native: { code }, parts, target: { space: target.space, root: target.root },
     });
   });
   if (r.ok) return;

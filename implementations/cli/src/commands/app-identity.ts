@@ -226,7 +226,7 @@ async function provisionLocalLocked(t: MeshTarget, name: string, session: string
   const records = localRecords();
   const held = records.find(({ record }) => record.session === session && ownerAlive(record));
   if (held) return { ok: false, error: `this native conversation already has a live identity on "${held.record.space}"; disconnect it before connecting again` };
-  const taken = await liveMeshNames(t, retired);
+  const taken = await liveMeshNames({ ...t, tls: t.tlsRequired }, retired);
   // A bare `cotal up` starts this mesh only in its own folder; anywhere else it starts a new space.
   if (!taken) return { ok: false, error: `the mesh "${t.space}" at ${t.server} is not answering. Start it with \`${displayCmd()} up --root ${shellWord(t.root)}\`.` };
   if (taken.has(name) || records.some(({ record }) => record.space === t.space && record.alias === name))
@@ -316,7 +316,7 @@ export async function retireLocalAppIdentity(dirArg: string): Promise<void> {
       await retireTerminalSeat({ server: t.server, space: t.space, tlsRequired: t.tlsRequired, auth: t.auth },
         { actor: record.id, alias: record.alias, lifecycleUid: record.lifecycleUid });
     const creds = await mintCreds(t.auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: record.id, lifecycleUid: record.lifecycleUid } });
-    await deprovisionAgent({ servers: t.server, space: t.space, targetId: record.id, lifecycleUid: record.lifecycleUid, creds });
+    await deprovisionAgent({ servers: t.server, space: t.space, tls: t.tlsRequired, targetId: record.id, lifecycleUid: record.lifecycleUid, creds });
   }
   rmSync(join(dir, "agent.creds"), { force: true });
   rmSync(join(dir, RECORD), { force: true });

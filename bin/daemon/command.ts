@@ -99,7 +99,9 @@ function target(args: ParsedArgs, recoverMissingHome?: "install" | "uninstall"):
   }
   let cotalHome: string | undefined;
   try { cotalHome = realpathSync(homeCotalDir()); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-  if (home === cotalHome) throw new CommandFailure("refused", "USAGE_INVALID", "--daemon-home cannot be the Cotal home; name a separate directory for this daemon's state");
+  if (home === cotalHome) throw new CommandFailure("refused", "USAGE_INVALID", "--daemon-home cannot be the Cotal home", {
+    remedy: "omit --daemon-home and its value to use the default daemon, or pass the absolute path of a separate private directory for another daemon",
+  });
   const paths = daemonPathsFor(home);
   if (missing) planUninstall(paths, home, recoverMissingHome === "install" ? missingDaemonHome : undefined);
   return { paths, home };
