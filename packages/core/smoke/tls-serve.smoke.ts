@@ -167,14 +167,20 @@ requireOpenssl();
 {
   const optionCheck = `
     import assert from "node:assert/strict";
-    import { mock } from "node:test";
+    import { registerHooks } from "node:module";
     const url = ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
-    const { default: _default, __esModule: _esModule, ...transport } = await import(url);
     const stopped = new Error("fixture stops before opening a socket");
     let options;
-    mock.module(url, { cache: true, namedExports: { ...transport,
-      connect: async (opts) => { options = opts; throw stopped; },
+    const connect = async (opts) => { options = opts; throw stopped; };
+    const key = Symbol.for("cotal.smoke.transport.connect");
+    globalThis[key] = connect;
+    const moduleSource = "export * from " + JSON.stringify(url) + "; export const connect = globalThis[Symbol.for('cotal.smoke.transport.connect')];";
+    const fixtureUrl = "data:text/javascript," + encodeURIComponent(moduleSource);
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === "@nats-io/transport-node") return { url: fixtureUrl, shortCircuit: true };
+      return next(specifier, context);
     } });
+    assert.equal((await import(fixtureUrl)).connect, connect);
     const core = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
     const calls = [
       ["space history", core.clearSpaceHistory, {}],
@@ -201,7 +207,7 @@ requireOpenssl();
     assert.deepEqual(options.servers, addresses);
     assert.deepEqual(options.tls, {});
   `;
-  const r = spawnSync(process.execPath, ["--experimental-test-module-mocks", "--import", import.meta.resolve("tsx"), "--input-type=module", "-e", optionCheck], {
+  const r = spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", optionCheck], {
     encoding: "utf8", timeout: 15_000,
   });
   assert.equal(r.status, 0, `the operation's final dial carries TLS intent:\n${r.stdout}${r.stderr}`);
