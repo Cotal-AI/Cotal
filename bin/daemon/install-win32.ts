@@ -151,7 +151,6 @@ const READ_TASK = [
 
 /** Windows refresh pauses the owned task without deleting its installation. */
 interface WindowsTaskService extends NativeService {
-  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: () => void): void;
   pause(receipt: UnitReceipt): Promise<void>;
   resume(receipt: UnitReceipt): void;
   inspect(receipt: UnitReceipt): { present: boolean; enabled?: boolean; instances?: number };
@@ -159,6 +158,7 @@ interface WindowsTaskService extends NativeService {
   readonly pendingEnd: boolean;
   /** Start only an enabled idle task, never overriding an operator disable. */
   startEnabled(receipt: UnitReceipt): void;
+  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: () => void): void;
   prepareStop(receipt: UnitReceipt): void;
   finishStop(receipt: UnitReceipt): Promise<void>;
 }

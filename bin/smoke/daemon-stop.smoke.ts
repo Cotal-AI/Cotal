@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { CommandFailure, exitCode } from "@cotal-ai/workspace";
 import { ptySpawn } from "../../implementations/cli/smoke/_console-pty.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
@@ -402,11 +402,11 @@ if (process.platform === "linux") {
     } }, receipt));
     try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: failure }); }
     catch (error) {
-      return { ...state, code: error instanceof CommandFailure ? error.code : "", message: error instanceof Error ? error.message : String(error), remedy: error instanceof CommandFailure ? error.remedy ?? "" : "" };
+      return { ...state, code: error instanceof CommandFailure ? error.code : "", exit: error instanceof CommandFailure ? exitCode(error.outcome, error.code) : undefined, message: error instanceof Error ? error.message : String(error), remedy: error instanceof CommandFailure ? error.remedy ?? "" : "" };
     }
     throw new Error("failed-Start fixture unexpectedly returned success");
   };
-  const stoppedAfterFailure = (result: Awaited<ReturnType<typeof attemptedStart>>) => result.code === "OPERATION_UNKNOWN"
+  const stoppedAfterFailure = (result: Awaited<ReturnType<typeof attemptedStart>>) => result.code === "OPERATION_UNKNOWN" && result.exit === 3
     && result.message.includes("Nothing was started") && result.message.includes("Automatic start is off") && result.message.includes("cotal daemon start")
     && !result.message.includes("the task was not enabled") && !result.message.includes("Automatic start is on again") && existsSync(marker) && !result.on && result.rollbacks === 1;
   const disabledTask = await attemptedStart(false, missingAction);
@@ -450,13 +450,15 @@ if (process.platform === "linux") {
   writeFileSync(join(bare, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism, daemonHome: bare, unit: "fixture", unitPath: missingUnit, unitSha256: "0".repeat(64), installedAt: "2026-11-25T00:00:00Z" })}\n`);
   let goneCode = "";
   let goneRead = "";
+  let goneCalled = false;
   try {
     await startInstalled(barePaths, bare, undefined, undefined, true, { windows: true });
   } catch (error) {
-    goneRead = error instanceof Error ? error.message : String(error);
-    goneCode = error instanceof CommandFailure ? error.code : "";
+    const failure = windowsPersonStartFailure(error, false, () => { goneCalled = true; throw new Error("a damaged record must not be disabled"); });
+    goneRead = failure instanceof Error ? failure.message : String(failure);
+    goneCode = failure instanceof CommandFailure ? failure.code : "";
   }
-  check("a start whose recorded unit file is gone keeps that refusal", goneCode === "TARGET_NOT_FOUND" && goneRead.includes(`the recorded unit file ${missingUnit} is gone`) && goneRead.includes("nothing was removed") && !goneRead.includes("Automatic start"), { goneCode, goneRead });
+  check("a start whose recorded unit file is gone keeps that refusal", goneCode === "TARGET_NOT_FOUND" && goneRead.includes(`the recorded unit file ${missingUnit} is gone`) && goneRead.includes("nothing was removed") && !goneRead.includes("Automatic start") && !goneCalled, { goneCode, goneRead, goneCalled });
   rmSync(bare, { recursive: true, force: true });
   if (process.platform !== "win32") {
     const posix = mkdtempSync(join(tmpdir(), "daemon-stop-posix-"));
