@@ -265,7 +265,8 @@ whether it came from `--harness`, the persona or a preference. Harness names are
 If the installed connector supports direct preview validation, it checks resume, prompt, variant and
 native options without creating launch files or checking its binary or login. Otherwise the preview
 reports connector arguments as not checked. A direct preview that checks connector arguments
-also refuses `--mode` if the connector does not support modes. It does not read the model catalog.
+refuses `--prompt` if the connector cannot deliver an initial prompt and `--mode` if the connector
+does not support modes. It does not read the model catalog.
 When the connector does not support variants, a direct preview or launch that refuses the variant
 names what to remove: the `--variant` option, the `variant:` field in the persona file, or both.
 A launch with a variant or a mode is refused with `USAGE_INVALID` before provisioning unless the

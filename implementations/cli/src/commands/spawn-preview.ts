@@ -10,7 +10,7 @@ import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersona
 import { spawnReadAcl } from "../lib/channel-flags.js";
 import { managerPin } from "../lib/manager-choice.js";
 import { unreadablePersona } from "../lib/persona-files.js";
-import { refuseDirectSpawnName, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
+import { checkPromptSupport, refuseDirectSpawnName, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { checkHarness, invalidEnvironmentValues } from "./config.js";
 import { DEFAULT_AGENT } from "../lib/default-persona.js";
 import { refuseUnmintableName } from "./spawn-managed-launch.js";
@@ -163,6 +163,7 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
     const unavailable = connector.launchUnavailable?.({ resume: values.resume });
     if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { ...target, path } });
     if (connector.supportsLaunchValidation) {
+      checkPromptSupport(connector, values.prompt, { ...target, path });
       const modes = launchModes(connector, values.mode, { ...target, path });
       try {
         const shareTools = parseShareSelection(values["share-tools"]);

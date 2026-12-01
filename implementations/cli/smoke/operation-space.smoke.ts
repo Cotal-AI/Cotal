@@ -780,6 +780,15 @@ const noVariantResult = (noVariant.envelope as { result?: Preview } | undefined)
 check("direct preview passes connector validation after removing the persona variant",
   noVariant.status === 0 && noVariantResult?.variant === null && noVariantResult.connectorArgumentValidation === "checked"
     && noVariant.envelope?.result?.allocated === false && noVariant.envelope.result.launched === false, shown(noVariant));
+const unsupportedPrompt = previewVariant("--json", "--prompt", "fixture-request");
+check("direct preview refuses an initial prompt the connector cannot deliver without quoting it",
+  unsupportedPrompt.status === 1 && unsupportedPrompt.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedPrompt.envelope.error.message === `${NO_VARIANT_HARNESS} connector does not support an initial prompt (prompt)`
+    && !unsupportedPrompt.stdout.includes("fixture-request"), shown(unsupportedPrompt));
+const supportedPrompt = previewVariant("--json", "--harness", "claude", "--prompt", "fixture-request");
+check("direct preview accepts an initial prompt the connector supports",
+  supportedPrompt.status === 0 && (supportedPrompt.envelope?.result as Preview)?.connectorArgumentValidation === "checked"
+    && supportedPrompt.envelope?.result?.launched === false, shown(supportedPrompt));
 const unsupportedMode = previewVariant("--json", "--mode", "sample=true");
 check("direct preview refuses a mode the connector does not support",
   unsupportedMode.status === 1 && unsupportedMode.envelope?.error?.code === "USAGE_INVALID"
