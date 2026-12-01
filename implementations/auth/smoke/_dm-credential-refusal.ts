@@ -13,8 +13,7 @@ import {
   CotalEndpoint, createSpaceAuth, dmStream, isReachable, mintCreds, mintLifecycleUid, nativeNkeySigner, newIdentity,
   permissionsFor, principalKey, principalTags, provisionAgent, serverConfig, setupSpaceStreams, standaloneConnectOpts, unicastSubject,
 } from "@cotal-ai/core";
-import { cotalToolSpecs } from "../../../extensions/connector-core/src/tool-specs.js";
-import { MeshAgent } from "../../../extensions/connector-core/src/agent.js";
+import { cotalToolSpecs, MeshAgent } from "../../../extensions/connector-core/dist/index.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
@@ -88,7 +87,8 @@ try {
         }
         samples.push({ ms: +(performance.now() - start).toFixed(2), ...result });
       }
-      assert(samples.every(s => mode === "allowed" ? s.stream === dmStream(space) : /permission/i.test(s.message ?? "")));
+      assert(samples.every(s => mode === "allowed" ? "stream" in s && s.stream === dmStream(space)
+        : "message" in s && /permission/i.test(s.message)));
       await nc.flush();
       assert(!nc.isClosed());
       console.log(JSON.stringify({ kind: "raw-js-publish", mode, samples, stillConnected: true }));
