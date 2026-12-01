@@ -9,7 +9,7 @@ import { probeLiveness } from "@cotal-ai/workspace/liveness";
 import { createHostedManagers } from "../daemon/manager.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
-import { parentGenerationHandler } from "../../implementations/manager/src/commands.js";
+import { parentGenerationHandler } from "../../implementations/manager/src/parent-generation.js";
 
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
