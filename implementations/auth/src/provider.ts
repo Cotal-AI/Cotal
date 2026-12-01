@@ -903,6 +903,8 @@ async function sendConversationIdentity({ url, idpUrl, method, body }: Parameter
   if (response.status >= 300 && response.status < 400)
     throw new Error("conversation identity authority returned a redirect; no redirect was followed");
   const parsed: unknown = await response.json().catch(() => undefined);
+  if (parsed === undefined && response.status === 401)
+    throw new Error("conversation identity authority answered HTTP 401 with no JSON; retain its saved request for recovery");
   if (parsed === undefined)
     throw new Error("conversation identity authority returned no JSON; retain its saved request for recovery");
   return { status: response.status, body: parsed };

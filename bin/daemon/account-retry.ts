@@ -33,8 +33,8 @@ type AccountReadOutcome =
 
 /** A route refusal during an outage is transient. A removed computer, or a session the provider rejected, is not. */
 function classifyAccountRead(status: number, body: unknown, sessionRejected: boolean, retryAfterMs?: number): AccountReadOutcome {
-  if (sessionRejected) return { kind: "sign-in" };
   if (accountRemoval(body)) return { kind: "sign-in", reason: "computer-removed" };
+  if (sessionRejected) return { kind: "sign-in" };
   if (status === 429) return { kind: "transient", reason: "rate-limited", ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
   if (status === 401 || status === 403 || status === 408 || status >= 500) return { kind: "transient", reason: "refused" };
   return { kind: "answered" };

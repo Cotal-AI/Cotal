@@ -133,7 +133,7 @@ try {
       const setup = setups.get(h.name)!;
       const cwd = join(sandbox.ROOT, h.name);
       mkdirSync(cwd, { recursive: true });
-      const launch = async (name: string, extra: { askPermissions?: true; reasoningEvents?: true; launchOptions?: Record<string, string> } = {}): Promise<SeatProbe> => {
+      const launch = async (name: string, extra: { askPermissions?: true; reasoningEvents?: true; variant?: string; launchOptions?: Record<string, string> } = {}): Promise<SeatProbe> => {
         const options = { ...setup.launchOptions, ...extra.launchOptions };
         const request = { name, agent: h.name, model: h.model, cwd, ...extra, ...(Object.keys(options).length ? { launchOptions: options } : {}) };
         const seat = await mesh.spawn(request).catch(async (e: Error) => {

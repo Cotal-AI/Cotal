@@ -116,7 +116,7 @@ export interface RunCtx {
   /** The turn cell 6 queued behind a running one, which cell 7 expects to run after the interrupt. */
   queued?: { id: string; token: string };
   /** Spawn another seat of this harness with extra launch fields, for cells 10 and 11. */
-  respawn(extra: { askPermissions?: true; reasoningEvents?: true; name: string; launchOptions?: Record<string, string> }): Promise<SeatProbe>;
+  respawn(extra: { askPermissions?: true; reasoningEvents?: true; variant?: string; name: string; launchOptions?: Record<string, string> }): Promise<SeatProbe>;
   /** Put a file under the seat's working folder; cell 10/12/15 check a tool wrote it. */
   readonly cwd: string;
   fileExists(path: string): boolean;
@@ -288,7 +288,7 @@ export const CELLS: [number, string, Cell][] = [
   [11, "reasoningEvents: reasoning is published", async (p, ctx) => {
     if (!p.harness.supports.reasoningEvents) return notServed(11, "reasoning", "the connector declares no reasoningEvents");
     if (!p.harness.reasoningRoute) return cell(11, "reasoning", "no-evidence", "no model and route known to return reasoning on this run");
-    const seat = await ctx.respawn({ reasoningEvents: true, name: `${p.seat.name}-think` });
+    const seat = await ctx.respawn({ reasoningEvents: true, ...(p.harness.reasoningVariant ? { variant: p.harness.reasoningVariant } : {}), name: `${p.seat.name}-think` });
     // A fresh seat may serve turn before its harness is idle and ready for one.
     await until(() => idle(seat), 60_000);
     const at = seat.frames().length;
@@ -303,7 +303,7 @@ export const CELLS: [number, string, Cell][] = [
     const ran = runStarts(seat, at).length > 0;
     const atProvider = seat.providerSaw?.(0).some((x) => x.includes(t));
     await seat.mesh.despawn(seat.seat).catch(() => {});
-    const how = `turn ${sent.ok ? "accepted" : `refused (${sent.error})`}, run ${ran ? "started" : "never started"}, reply ${replied ? "carries" : "lacks"} the token${atProvider === undefined ? "" : `, provider ${atProvider ? "saw" : "never saw"} it`}`;
+    const how = `${p.harness.reasoningVariant ? `variant ${p.harness.reasoningVariant}, ` : ""}turn ${sent.ok ? "accepted" : `refused (${sent.error})`}, run ${ran ? "started" : "never started"}, reply ${replied ? "carries" : "lacks"} the token${atProvider === undefined ? "" : `, provider ${atProvider ? "saw" : "never saw"} it`}`;
     return cell(11, "reasoning", reasoning ? "pass" : "fail", reasoning ? `REASONING_* events published; ${how}` : `no REASONING_* event; ${how}`);
   }],
 
