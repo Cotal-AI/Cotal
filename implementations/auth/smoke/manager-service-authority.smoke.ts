@@ -429,7 +429,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
     },
   } as ManagerIssuanceDeps["authKv"];
   const managerIssuanceGate = (instanceId: string) => serveIssuanceGateKv(kv, space, { endpoint: "manager", instanceId });
-  const observeManagerGate = (id: string) => managerIssuanceGate(id).observe();
+  const observeManagerGate = async (id: string) => managerIssuanceGate(id).observe();
   const unreachable = () => { throw new Error("unexpected authority dependency"); };
   let canSign = true;
   const { issueManagerServiceAuthority } = managerIssuanceAuthority({
