@@ -121,9 +121,9 @@ A connector serving several host sessions, such as Hermes, can assign each quest
 An answer returns to the asking session only when the runtime recognizes that ID and authenticates
 the expected peer, or a holder of the requested role for an anycast question.
 A copied conversation ID alone is not sender proof.
-When a reply names a recent message sent by the same connector session, the delivery includes a
-short excerpt and the original send time. For a DM, the reply must come back as a DM from the
-original recipient. The connector keeps these excerpts in memory for the current session.
+When a reply names a recent DM or channel post sent by the same connector session, the delivery
+includes a short excerpt and the original send time. A private excerpt appears only in a DM from
+the original recipient. The connector keeps these excerpts in memory for the current session.
 It does not look up missing excerpts in message history.
 See [Hermes answer routing](hermes-connector-reference.mdx#answer-routing) and
 [`cotal_dm`](mcp-tools.mdx#cotal_dm).

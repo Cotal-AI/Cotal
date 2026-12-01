@@ -288,6 +288,13 @@ async function checkReplyToOwnMessage(client: Client, sender: string, peer: stri
   const channelReply = await call(client, "cotal_wait", { connection_id: sender, seconds: 3 });
   check("a reply to the session's own channel post quotes the post",
     channelReply.text.includes(`reply_to=${JSON.stringify(helloPostId)}`) && channelReply.text.includes('"hello-from-claude"'), channelReply);
+
+  const { msg: request, ack } = await senderAgent.anycast("reply_probe", "Text reserved for the requested role.");
+  assert(ack.seq > 0, "the broker stored the role request");
+  await observer.unicast(senderAgent.id, "Role request reference", { replyTo: request.id });
+  const roleReply = await call(client, "cotal_wait", { connection_id: sender, seconds: 3 });
+  check("a reference to this session's role request stays bare",
+    roleReply.text.includes(`reply_to=${JSON.stringify(request.id)}] Role request reference`), roleReply);
 }
 
 async function checkHttpSpaceSelection(): Promise<void> {

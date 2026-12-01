@@ -319,7 +319,6 @@ export class AgentMessaging {
     const { stamp, own } = this.stamp();
     this.recordQuestion(own, { role });
     const { msg, ack } = await this.ep.anycastAttributed(role, text, stamp);
-    this.recordSentExcerpt(msg, text);
     this.rememberSent(ack.seq, msg.id);
     return { msg, ack, holdersAtSend };
   }
