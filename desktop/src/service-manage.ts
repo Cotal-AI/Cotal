@@ -290,6 +290,12 @@ export function renderServiceManagement(settingsOpen: boolean): void {
   if (!shown && !loading) void load();
 }
 
+/** A space row has no agent census of its own. Ask the service to name the current agents. */
+export function restartServiceFromSpace(): void {
+  if (!deps || deps.busy()) return;
+  void submit("restart");
+}
+
 export function bindServiceManagement(next: Deps): void {
   deps = next;
   node("restart-service").addEventListener("click", () => {

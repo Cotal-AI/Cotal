@@ -290,7 +290,15 @@ try {
   check("the plugin came online and serves its agent endpoint", served);
   await sleep(300);
   check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
-    same(row()?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false }), row()?.agentEndpoint);
+    same(row()?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }), row()?.agentEndpoint);
+  const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId!, key: "legacy-opencode-fixture" };
+  const native = await Promise.all([
+    call(webEp, "native-controls", { runtimeId: nativeArgs.runtimeId, kind: "catalog" }),
+    call(webEp, "native-action", { ...nativeArgs, revision: nativeArgs.key, resourceId: nativeArgs.key, action: "session-rename", args: { title: "Not applied" } }),
+    call(webEp, "native-action-state", nativeArgs),
+  ]);
+  check("OpenCode 1.x refuses all three native control calls before touching OpenCode",
+    native.every((reply) => verdict(reply) === "unimplemented/not-executed") && calls.length === 0, native.map(verdict));
 
   const listed = await call(webEp, "commands");
   const catalog = listed.ok && listed.value.ok ? listed.value.data : verdict(listed);

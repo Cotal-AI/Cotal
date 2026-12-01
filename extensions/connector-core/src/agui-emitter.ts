@@ -33,7 +33,7 @@ import {
   type CotalMeta,
 } from "./agui.js";
 import type { DurableSource, SourceGap, SourceRead } from "./durable-source.js";
-import type { EventWal } from "./event-wal.js";
+import { WalCorruptError, type EventWal } from "./event-wal.js";
 import { eventChannelForSession } from "./launch.js";
 import { isCotalPayloadExcludedTool } from "./event-payload-policy.js";
 import { FileSubjectFrontier, type SubjectFrontier } from "./subject-frontier.js";
@@ -514,6 +514,9 @@ export class AguiEmitter<T> {
   private async recover(): Promise<void> {
     const p = this.wal.pending;
     if (!p) return;
+    const tip = this.wal.expectedTip;
+    if (p.E > tip)
+      throw new WalCorruptError(this.wal.path, "pending.E <= shared subject tip", `pending.E=${p.E} is ahead of the shared subject tip ${tip}`);
     if (p.state === "acked") {
       await this.wal.fold();
       this.brackets = AguiBrackets.restore(p.brackets);

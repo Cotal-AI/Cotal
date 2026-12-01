@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { SERVICE_AUTHORITY_MAX_BYTES, SERVICE_CALLER_PAYLOAD_FLOOR, type ParsedArgs } from "@cotal-ai/core";
 import {
   parseSeatCapFlag,
+  parseManagerMaxAgentsFlag, inspectManagerMaxAgents, DEFAULT_MANAGER_MAX_AGENTS,
   CommandFailure,
   codeSpan,
   assertSingleSpaceBroker,
@@ -59,12 +60,30 @@ import { assertStoreDirArgument, startupStoreProblem } from "../lib/store-dir.js
 import { parseMaxFileStore, parseAuthTimeout, parseMaxPayload, assertManagerPayload, parseAccountResolver, tlsAddress } from "./up-transport.js";
 import { tlsDialName, WILDCARD_HOSTS } from "./up-host.js";
 
+export function resolveUpMaxAgents(raw: string | undefined, root: string, space: string, noManager: boolean) {
+  if (noManager) return undefined;
+  const maxAgents = parseManagerMaxAgentsFlag(raw);
+  const { recorded, warning } = inspectManagerMaxAgents({ root, space });
+  if (maxAgents === undefined && warning) console.error(`! ${warning}`);
+  if (maxAgents !== undefined && (warning !== undefined || (recorded ?? DEFAULT_MANAGER_MAX_AGENTS) !== maxAgents) && managerRecordState(space, root).state === "alive")
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager keeps its startup slot limit. The requested limit was not applied.", { target: { root, space }, remedy: "pass `--max-agents` the next time this Manager starts" });
+  return maxAgents;
+}
+
 /** `--recreate-issued-stores <backup-dir>` names a directory the step creates, so it must not exist
  *  and its parent must. Checked before anything starts; the step checks again when it creates it. */
 function assertIssuedBackupDirArgument(raw: string): void {
   const dir = resolve(raw);
   const problem = !raw.trim() ? "is empty" : existsSync(dir) ? `${dir} already exists` : !existsSync(dirname(dir)) ? `${dirname(dir)} does not exist` : undefined;
   if (problem) throw new CommandFailure("refused", "USAGE_INVALID", `--recreate-issued-stores names a new backup directory, and ${problem}; nothing was started`, { target: { backupDir: dir }, remedy: "name a directory that does not exist yet, inside one that does" });
+}
+
+function assertTlsPathArguments(values: ParsedArgs["values"]): void {
+  for (const [flag, file] of [["tls-cert", "a PEM certificate file"], ["tls-key", "a PEM private key file"]] as const) {
+    const value = values[flag];
+    if (typeof value === "string" && !value.trim())
+      throw new CommandFailure("refused", "USAGE_INVALID", `--${flag} is empty; name ${file}`);
+  }
 }
 
 /** Launch intent is checked by the kernel before seed or effect preparation. A recovery
@@ -75,6 +94,7 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
     throw new CommandFailure("refused", "USAGE_INVALID", "--file is empty, so it names no manifest; nothing was started or written", { remedy: "name a manifest with --file <cotal.yaml>, or omit --file to start the folder's stack" });
   if (args.values.restore === "")
     throw new CommandFailure("refused", "USAGE_INVALID", "--restore is empty, so it names no backup folder; nothing was started or written", { remedy: "pass the backup folder as --restore <dir>, or omit --restore to start without restoring", selfContained: true });
+  assertTlsPathArguments(args.values);
   // A `.cotal` that is a link, or leads nowhere, is refused before anything reads through it.
   const linked = args.values.root === undefined ? linkedCotalRefusal("up") : undefined;
   if (linked) throw linked;
@@ -138,6 +158,8 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   // its own checks for maintenance re-entries, which do not pass through this validation.
   parsePositiveIntegerFlag("--max-sessions", args.values["max-sessions"] as string | undefined);
   parseSeatCapFlag("--seat-cap", args.values["seat-cap"] as string | undefined);
+  if (parseManagerMaxAgentsFlag(args.values["max-agents"] as string | undefined) !== undefined && (args.values.restore || args.values.file || args.values["no-manager"]))
+    throw new CommandFailure("refused", "USAGE_INVALID", "--max-agents sets the slot limit for the Manager a plain `cotal up` starts; it cannot be combined with --restore, --file or --no-manager");
   parseMaxFileStore(args.values["max-file-store"] as string | undefined);
   const logFile = args.values["log-file"] as string | undefined;
   if (logFile !== undefined && (!logFile.trim() || /[\u0000-\u001f\u007f]/u.test(logFile)))

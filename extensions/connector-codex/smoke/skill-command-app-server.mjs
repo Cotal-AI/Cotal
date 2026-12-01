@@ -124,6 +124,12 @@ function onMessage(msg) {
     reply(msg.id, { thread: { id: THREAD }, model: thread.model, reasoningEffort: thread.effort, approvalPolicy: "never", sandbox: { type: "workspaceWrite", networkAccess: true } });
   }
   else if (msg.method === "skills/list") reply(msg.id, { data: [{ cwd, skills: SKILLS, errors: [] }] });
+  // The native controls' reads, as codex-cli 0.172.0 answers them for this thread.
+  else if (msg.method === "mcpServerStatus/list") reply(msg.id, { data: [{ name: "cotal", runtimeStatus: "connected", tools: { cotal_dm: {}, cotal_send: {} }, toolsError: null, authStatus: "bearerToken", httpOrigin: "http://127.0.0.1:1" }], nextCursor: null });
+  else if (msg.method === "config/read") reply(msg.id, { config: { mcp_servers: { cotal: { url: "http://127.0.0.1:1/mcp", enabled: true } } }, origins: { "mcp_servers.cotal.url": { name: { type: "sessionFlags" }, version: "x" } }, layers: null });
+  else if (msg.method === "thread/read") reply(msg.id, { thread: { id: THREAD, name: null, preview: "first words", status: { type: "idle" }, updatedAt: 1796113493 } });
+  else if (msg.method === "thread/list") reply(msg.id, { data: [], nextCursor: null });
+  else if (msg.method === "plugin/installed") reply(msg.id, { marketplaces: [], marketplaceLoadErrors: [] });
   else if (msg.method === "model/list") listModels(msg);
   else if (msg.method === "thread/settings/update") updateSettings(msg);
   else if (msg.method === "turn/start") {

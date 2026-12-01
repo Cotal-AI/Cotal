@@ -164,7 +164,7 @@ export async function runJcodeHost(): Promise<void> {
   let runOwnerTurn: ((turn: AgentTurn) => Promise<void>) | undefined;
   // Bound once drive exists: a model switch that released the session drives what waited for it.
   let switchReleased: (() => void) | undefined;
-  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.()) });
+  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.(), cwd) });
   const relayServer = await startRelay(agent, config, relay);
   writeMcpConfig(home, relay, config);
 

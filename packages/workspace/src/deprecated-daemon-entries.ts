@@ -19,7 +19,7 @@ export const DEPRECATED_MANAGER_ENTRY = "supervise";
 
 /** The `supervise` flags `cotal manager start` has no form for yet. A run that names one is told
  *  to keep `supervise` for it, not pointed at a replacement that would drop the flag. */
-export const SUPERVISE_ONLY_FLAGS = ["execution", "spawn", "seat-cap", "resume-attempt", "resume-commit-token", "resume-commit-file", "resume-commit-sha256"] as const;
+export const SUPERVISE_ONLY_FLAGS = ["execution", "spawn", "seat-cap", "max-agents", "resume-attempt", "resume-commit-token", "resume-commit-file", "resume-commit-sha256"] as const;
 
 /** The `deliver` flags the `delivery` service preset has no form for yet: the preset starts one
  *  space's daemon, and `--spaces` serves several from one process. */

@@ -188,6 +188,7 @@ export function recordedUpdateManagers(
 export function localUpdateManagers(
   flags: { space?: unknown; server?: unknown; on?: unknown } = {},
   installedEntry: string = entryScript(),
+  onSkippedLiveManager?: () => void,
 ): UpdateManager[] {
   if (process.platform !== "linux") return recordedUpdateManagers(flags, installedEntry);
   const registry = readMeshRegistry();
@@ -346,7 +347,7 @@ export function localUpdateManagers(
       result.set(JSON.stringify([pid, pin.token]), { ownership: "foreign", pid, root: canonicalRoot, space, process: pin });
       continue;
     }
-    if (skipUpdateStack(root, space)) continue;
+    if (skipUpdateStack(root, space)) { onSkippedLiveManager?.(); continue; }
     const entry = entries.find(value => value.space === space);
     const server = option(argv, "server") ?? env.COTAL_SERVER ?? recorded?.server ?? entry?.server;
     if (!server) blocked(`Manager pid ${pid}, root ${root}, space ${space} has no broker address`);

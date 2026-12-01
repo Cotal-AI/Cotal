@@ -264,7 +264,9 @@ A direct `--dry-run` refuses an unknown effective harness with `DEPENDENCY_UNAVA
 whether it came from `--harness`, the persona or a preference. Harness names are case-sensitive.
 If the installed connector supports direct preview validation, it checks resume, prompt, variant and
 native options without creating launch files or checking its binary or login. Otherwise the preview
-reports connector arguments as not checked.
+reports connector arguments as not checked. A direct preview that checks connector arguments
+refuses `--prompt` if the connector cannot deliver an initial prompt and `--mode` if the connector
+does not support modes. It does not read the model catalog.
 When the connector does not support variants, a direct preview or launch that refuses the variant
 names what to remove: the `--variant` option, the `variant:` field in the persona file, or both.
 A launch with a variant or a mode is refused with `USAGE_INVALID` before provisioning unless the
@@ -424,7 +426,24 @@ Manager launches (`--detach` or `--on`) do not accept `--live-only`. With a fore
 
 ### Manager capacity
 
-A manager has 50 seat slots, and each seat counts once. A slot is held by a managed seat (a row in
+A manager admits 50 seat slots by default. This limits a runaway spawn loop because each spawn starts
+a whole agent process. Set `cotal up --max-agents <n>` or `cotal supervise --max-agents <n>` to raise
+the limit at startup. Choose a whole number from 1 to 120. The setting does not change a running
+Manager, and it never prevents an existing seat from resuming. A Manager that restores more seats
+than its limit reports that state and refuses new spawns until a slot is free.
+
+Use a release with wide inventory support at both ends of a preserved stop with more than 50 seats.
+The preserving Manager checks for that support before stopping seats, and the saved cut records
+the required reader format. An earlier release cannot take over that cut. The slot setting does
+not raise broker or local inventory byte limits.
+
+In one local test with idle PTY stubs, the Manager held 77 file descriptors and 50 PTY masters at
+50 seats, and 127 file descriptors and 100 PTY masters at 100 seats. Presence writes rose from about
+1,530 to 3,037 per minute, and the resume inventory grew from 65,412 to 130,760 bytes. All 200 stubs
+connected, but sampling ended before measurements at 200 seats were verified. These numbers do not
+size a host for real agent workloads.
+
+Each seat counts once. A slot is held by a managed seat (a row in
 that manager's `cotal ps`, including a seat still joining), by a reserved launch the manager accepted
 but has not started a process for, or by a cooling hold. A seat that ends within 10 seconds of
 starting leaves its slot cooling until those 10 seconds pass, unless an operator stopped it. Such a
@@ -432,7 +451,7 @@ seat holds only that cooling slot, even while its launch is still reporting the 
 refused at the limit states that split and whether waiting can free a slot:
 
 ```text
-at capacity (50 of 50 slots: 49 managed, 0 reserved, 1 cooling); waiting frees a cooling slot in 7s, or despawn one
+at capacity (50 of 50 slots: 49 managed, 0 reserved, 1 cooling); waiting frees a cooling slot in 7s, or despawn one. The operator can raise the limit with `--max-agents` at Manager startup
 ```
 
 A cooling slot frees at the stated time. A launch that has not settled frees its slot only if it
@@ -440,9 +459,9 @@ fails, and a managed seat frees its slot only when it stops. The refusal counts 
 only while it holds a slot, so a launch whose seat already ended is not counted. The roster counts
 presence, which also includes peers no manager owns, so its total is a different number.
 
-Those 50 slots bound the host. A manager started with `--seat-cap <n>` also bounds how many live
+The slot limit applies to the whole Manager. A manager started with `--seat-cap <n>` also bounds how many live
 seats it holds for ONE owner, so a manager shared by several owners cannot be filled by the first
-one to ask. The default is `unlimited`, which leaves the 50 slots as the only bound. The cap counts
+one to ask. The default is `unlimited`, which leaves only the Manager-wide slot limit. The cap counts
 the seats that manager supervises for the owner the launch belongs to, plus its launches that have
 not started a process yet; it does not count cooling slots, or any other owner's seats. A launch
 over the cap is refused before a name is reserved or anything is minted, and the seats already

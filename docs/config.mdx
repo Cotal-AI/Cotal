@@ -159,7 +159,8 @@ variants.
 ```
 
 `cotal spawn --foreground` and the manager used by managed launches, including `cotal spawn --detach`, check the policy before
-credentials are minted or the seat launches. The check uses the effective role, model, and variant.
+credentials are minted or the seat launches. A foreground `--dry-run` checks the same local policy. A managed preview leaves that check to the manager on the execution host.
+The check uses the effective role, model, and variant.
 `--role`, `--model`, and `--variant` override the persona fields. A role with a policy entry refuses
 a spawn when any of these conditions holds:
 

@@ -159,6 +159,56 @@ on the new agent reads how far it got. What each harness lists is in the
 [connector reference](connector-runtime-reference.mdx#commands-before-launch), and the contract is in
 [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
 
+## Saved sessions before launch [#harness-sessions]
+
+The manager's `harness-sessions` command (Manager revision 59) lists the saved sessions a harness
+keeps for a directory on the Manager's host, and the seat modes its launch offers, before any agent
+exists. On Linux, Claude Code 2.1.332 lists saved sessions for the exact directory in its local
+interactive launch profile. It uses a generic title instead of prompt or transcript text. A
+supported profile with no matching sessions returns an empty list. A connector that does not list
+sessions returns `supported: false` and can still list its seat modes.
+
+```sh
+cotal invoke manager harness-sessions --on <instance> --args '{"agent":"claude","cwd":"/abs/project"}'
+```
+
+Only a person's own view of a Manager registered for them holds it, and only when their grant holds
+`spawn`. The Manager answers it only for the owner it runs for. A Manager that runs for no single
+owner, a delegated runtime and an execution-free Manager answer `unimplemented`. The input takes
+`agent` and `cwd`, both required, and the optional `cursor` and `limit` (1 to 32, default 20).
+
+It answers `{ modes?, sessions, nextCursor? }`. `modes` lists the values of
+`launchOptions["seat-mode"]` the connector takes on this host, default first, as `{ id, label }`
+rows. It is absent for a connector without a seat-mode selector. On a runtime other than the local
+`pty` child it lists only the default. `sessions` is `{ supported: true, items }` or
+`{ supported: false, reason }`. The reason is the Manager's own text: a connector's error and its
+own reason stay in the Manager's log. Each item is `{ handle, title, updatedAt?, state }`, newest first,
+with `state` one of `saved`, `active`, `archived` or `unknown`. A title is plain text, at most 120
+characters. A title that shows the session's id, the directory, the store or the home directory is
+replaced with `Untitled session`. No row carries the harness's session id or a path. A longer list
+carries `nextCursor`. Pass it back with the same `agent` and `cwd` for the next page. A cursor serves
+one page, and it expires after 120 seconds. A cursor used by another caller or with another `agent`
+or `cwd`, including one that does not resolve, is `not-found` and keeps its page. The Manager keeps
+at most 4096 live handles and 4096 live cursors. A listing that would need more is refused
+`resource-exhausted` and issues nothing; a live handle or cursor is never dropped early.
+
+A `handle` is an opaque `ncs1_` token. Pass it as `spawn`'s `resume` on the same Manager within 120
+seconds, from the same view and with the same `agent` and `cwd`. The Manager checks the saved session
+again before anything is provisioned, then forks it as any `resume` does. A handle that expired, came
+from another caller, connector or directory, names a session written since or now read from another
+store, or was taken by another spawn request is refused `failed-precondition` and `not-executed`. Two
+requests that name one handle at once launch one seat. A Manager restart forgets every handle. A
+plain `resume` value is unchanged: it still names a session id and still forks.
+
+A Claude saved-session handle starts an interactive fork. It cannot start a structured seat or be
+combined with raw native launch options. Claude gives the fork a new session and leaves the source
+unchanged.
+
+`spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
+provisioned. It also refuses any value but the default on a runtime that does not run the seat as
+the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved
+Manager's resume checks each seat's mode at preflight and again just before that seat launches.
+
 ## Spawn input resolution [#agent-selection-and-spawn-inputs]
 
 The manager's `resolve-agent` command is minted beside `spawn` in the spawn capability and the
@@ -215,7 +265,9 @@ list the caller's own agents. An `admin` actor's view carries the operator reads
 included. A `run`-only or no-scope agent view gets none of them. A
 person's own view, minted from their sign-in, calls `inspect` and `ps` there whatever its scope,
 with owner-mode `despawn`, `attach`, `input` and `interrupt`
-([your own agents](identity-user-auth.mdx#delegation)). A user
+([your own agents](identity-user-auth.mdx#delegation)). When that person's grant holds `spawn`, their
+own view also calls [`harness-sessions`](#harness-sessions) there. No managed agent, static or
+operator view holds it. A user
 mesh's co-located manager answers every owner's view, so its `status` counts and its `ps` lists only
 the caller's own seats, unless the caller holds `admin`. An absent,
 ambiguous or unauthorized selection refuses before the command is sent. An ambiguous one lists the

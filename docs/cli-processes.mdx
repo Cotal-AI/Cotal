@@ -21,7 +21,7 @@ completion, and removed in `1.0.0`, with the other [deprecated daemon
 entries](UPGRADING.md#deprecated-daemon-entries): every run prints one stderr warning naming
 `cotal manager start`, and `cotal manager start --foreground` for a terminal or a unit. On a
 terminal it wraps like any other warning. A run given
-`--execution`, `--spawn`, `--seat-cap` or a resume flag, which `manager start` does not take yet,
+`--execution`, `--spawn`, `--seat-cap`, `--max-agents` or a resume flag, which `manager start` does not take yet,
 says to keep `supervise` for that run instead. It keeps its flags and its run for existing units,
 scripts and containers. The manager that `cotal up` starts
 runs the same code through a hidden entry. Without `--space` it
@@ -31,6 +31,8 @@ else the space this folder holds or
 hosts. A space the folder only holds, such as a prepared or stopped one or one a `cotal up` in a
 folder above it left, does not take the run from the selection. With nothing selected, a prepared or
 stopped space is refused as not started, and the refusal names the `cotal up` that starts it. A
+legacy broker folder that holds several accounts and has no selected space refuses with
+`TARGET_AMBIGUOUS`, exit 2. Name the space with `--space <name>`. A
 folder that holds no space, with nothing selected, is refused `TARGET_NOT_FOUND` in the words
 `cotal manager start` uses there. Next leads with `cotal manager start --space <name>` or
 `cotal use <name>`, which start the manager of a space a folder on this machine hosts from any
@@ -51,7 +53,8 @@ Next names the folder that hosts the space.
 | `--console-port <n>` | none | Protocol-console port |
 | `--console-host <host>` | loopback | Bind host for the console endpoint. Loopback keeps it machine-local; `cotal up` passes the address it bound the broker to, which is what lets the browser console reach this manager from another machine. `cotal attach` does not use this face: it redeems a mesh session grant over the broker |
 | `--max-sessions <n>` | 64 | Live-session ceiling. Each console pane and each `cotal attach` is one session, so size for agents × panes, not agent count. A capacity refusal names this flag. `cotal up --max-sessions` records the same number on the mesh so a later `supervise` started by repair keeps it |
-| `--seat-cap <n\|unlimited>` | `unlimited` | Live seats this manager admits for one owner. `unlimited` leaves the manager's own 50-slot ceiling as the only bound, so a mesh with one owner keeps every slot. Set a number where several owners share a manager, and one owner cannot take the host. A launch over it is refused before anything is reserved, naming the owner's count, the cap and the remedy. It is recorded in this root, so a later start without the flag keeps it. A recorded cap that cannot be read fails the start, naming the record's path, and the next step is to remove or repair that record. With no record, the start uses `unlimited` |
+| `--seat-cap <n\|unlimited>` | `unlimited` | Live seats this manager admits for one owner. `unlimited` leaves only the Manager-wide slot limit. Set a number where several owners share a manager, and one owner cannot take the host. A launch over it is refused before anything is reserved, naming the owner's count, the cap and the remedy. It is recorded in this root, so a later start without the flag keeps it. A recorded cap that cannot be read fails the start, naming the record's path, and the next step is to remove or repair that record. With no record, the start uses `unlimited` |
+| `--max-agents <n>` | 50 | New spawns use this Manager's slot ceiling (1 to 120). A startup value is kept for the root and space. If the record cannot be read, startup reports the file and uses 50 for new spawns. Existing seats can still resume. |
 | `--name <name>` | none | The manager's name. Its presence card carries it, `who --all` and the manager choice show it, and `--on` takes it on a user-auth mesh. It is recorded in this root, so a later start without `--name` keeps it. Without a name, the manager shows as `<host>/<runtime>` |
 | `--roster <file>` | none | Declarative roster to boot at startup. See [Roster files](define-a-team.mdx#roster-files) |
 | `--launch <spec>` | none | Resolved manifest launch spec (from `up -f` / `team boot`) |
@@ -421,8 +424,10 @@ fingerprint before loading provider code. The launch hook receives the definitio
 names, never their values, and returns executable, argv and working directory separately. It must not launch children, mint credentials or start dependencies while
 planning. A changed adapter is not adopted by a retained instance. Native stop declarations add
 closed impact and terminal hooks; a missing hook refuses instead of using generic signals. The
-manager's adapter supplies its own native policy and receipts. A preset is not installed under an
-OS supervisor.
+manager's adapter supplies its own native policy and receipts. If a Manager stop was interrupted
+before its request was published and its process is gone, `start` reports the unconfirmed stop
+and names the instance to inspect. It does not launch a replacement on that boot. A preset is not
+installed under an OS supervisor.
 
 Readiness hooks receive the pinned process and a bounded cancellation signal. Ready observations
 must match that process and carry a current observation time. An endpoint-serving declaration
@@ -665,7 +670,7 @@ cotal daemon service-disconnect --space <s> [--daemon-home <dir>] [--json|--plai
 cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 ```
 
-`service-connect`, `service-disconnect` and `service-status` reject malformed space names with
+`connect-check`, `register`, `service-connect`, `service-disconnect` and `service-status` reject malformed space names with
 `USAGE_INVALID` before contacting the daemon. Use 1 to 64 ASCII letters, digits, underscores or hyphens.
 
 `cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
@@ -719,6 +724,12 @@ cannot contain whitespace or double quotes. If a wrapper supplies options the se
 need, run the original command and Cotal options using the installed `cotal` executable directly.
 
 On Linux, repeating `cotal daemon install` verifies an unchanged recorded service from this installation. It leaves the unit, receipt and running daemon unchanged. It reports `Already installed` when the unit is enabled and linger is on. Otherwise, it reports why autostart is unavailable or could not be verified. `cotal daemon status` reports confirmed autostart problems even when the daemon is running. A modified source or another installation still refuses installation.
+
+If the Linux service record is missing and the existing unit can be verified, `cotal daemon install`
+restores the record without starting or stopping the service or changing automatic start.
+On Linux and Windows, choose **Repair** in the app if the record is damaged. Repair restores the
+record when it can verify the existing unit or task. It leaves the running service and its agents alone.
+From a terminal, run `cotal daemon repair` to check a damaged record.
 
 When the running service's own cached report says an application is missing, and this shell can run that application, `cotal status` and `cotal setup` say the background service cannot see it and name `cotal daemon setup` as the step to run when no agent is running on this computer. They name that command only while one sign-in is unexpired, the recorded unit pins this installation, this shell's PATH holds only absolute entries, and no unfinished service repair is recorded. The report is the service's first status-watch frame, which does not probe. They stay quiet with no report, no unexpired local sign-in, more than one sign-in, an expired sign-in, no recorded unit, a unit another installation recorded, a relative PATH entry, an unfinished service repair, or a local setup destination. The report itself changes nothing. macOS and Windows take the same path and are untested.
 
@@ -1684,7 +1695,8 @@ process answers on, removes nothing and refuses `CONFLICT` (`ALREADY_RUNNING`), 
 When a process answers, the refusal says another process is listening at that path and `serve` does
 not start until it releases it, and Next names `ss -xlp` and `fuser <path>` to find that process. A
 clean shutdown or a refused socket check clears the record, so a socket at the path afterwards
-is refused the same way, and the reason says the record names no socket. A start that fails before
+is refused the same way. Inspect the reported socket path with your operating system before changing it.
+Retrying cannot start this daemon while the unrecorded socket remains there. A start that fails before
 checking the socket, such as a runtime-directory permission refusal, preserves its predecessor's
 record while releasing the lock. Once the directory is corrected, the next start can recover the
 same dead socket. A non-socket entry there refuses `PERMISSION_DENIED` (`SOCKET_NOT_SOCKET`) and
@@ -1708,6 +1720,7 @@ in File Explorer. Give your account an explicit **Full control** grant. Choose *
 inheritance** and remove inherited permissions. Remove any remaining grants except those for
 your account, SYSTEM and Administrators, and verify the owner.
 
+For the default daemon, omit `--daemon-home` and its value. Passing the shared Cotal home does not select it.
 A relative path or the Cotal home refuses `USAGE_INVALID`, a missing
 directory `TARGET_NOT_FOUND`, and a symlinked, foreign or loose one `PERMISSION_DENIED`. Nothing is
 created or repaired. Bash and Zsh completion offer file paths for `--daemon-home`, including

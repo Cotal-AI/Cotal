@@ -30,12 +30,13 @@ import {
   rejectionText,
 } from "@cotal-ai/core";
 import {
-  assertManagerName, authDir, canonicalLocalProcessPath, canonicalRoot, claimServicePid, consumeManagerShutdownIntent, findCotalRoot, getSpaceAuth, hasUserAuthState, isWorkspaceTargetError, listenForLocalStop, loadManagerInstanceIdentity, loadSpaceAccountAuth, parsePositiveIntegerFlag, parseSeatCapFlag, publishManagerSpareCapability, readManagerName, readManagerSeatCap, reclaimDeadPreUpgradeRecord, recordManagerName, recordManagerSeatCap, removePidPair, resolveMeshTarget, soleSpaceOf, userAuthStateDir, workspaceSecretStore, writePidPair,
+  accountInventory, assertManagerName, authDir, canonicalLocalProcessPath, canonicalRoot, claimServicePid, consumeManagerShutdownIntent, findCotalRoot, getSpaceAuth, hasUserAuthState, isWorkspaceTargetError, listenForLocalStop, loadManagerInstanceIdentity, loadSpaceAccountAuth, parsePositiveIntegerFlag, parseSeatCapFlag, publishManagerSpareCapability, readManagerName, readManagerSeatCap, reclaimDeadPreUpgradeRecord, recordManagerName, recordManagerSeatCap, removePidPair, resolveMeshTarget, userAuthStateDir, workspaceSecretStore, writePidPair,
   c, MANAGER_DELIVERY_AWARE_MARKER, MANAGER_PIDFILE, stderrLines, UNTRUSTED_CERTIFICATE, untilInputEnds,
   brokerAddressForDisplay, brokerUrlCredentialRefusal, brokerUrlHasUserinfo, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, jsonFlag, plainFlag, presentationOf, renderReport, resolveNativeServiceTarget, writeResult, type Report,
   refreshRegistrationPolicy, publishServiceIdleExit, publishServiceStartup, serviceStartupPath, publishServiceStopReceipt, publishServedContract, protectedCredentialReference, readLocalRecordSource, type NativeServiceStopRequest,
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
+  managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
@@ -134,7 +135,18 @@ export function recordManagerPid(root: string, space: string): () => void {
 /** The space to operate on: explicit `--space`, else this folder's `.cotal/auth` space, else the
  *  default — so a manually-run manager matches the folder's mesh instead of assuming the default. */
 function spaceFor(v: Values, root = findCotalRoot()): string {
-  return v.space ?? soleSpaceOf(authDir(root)) ?? DEFAULT_SPACE;
+  if (v.space !== undefined) return v.space;
+  const dir = authDir(root);
+  const { spaces, corrupt } = accountInventory(dir);
+  if (corrupt.length)
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `the account records under ${dir} cannot all be read`, {
+      target: { root }, remedy: "restore the unreadable account records from backup, or name a space with `--space <name>`",
+    });
+  if (spaces.length > 1)
+    throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `the broker in ${root} holds multiple space accounts`, {
+      target: { root, spaces }, remedy: "name one of this folder's spaces with `--space <name>`",
+    });
+  return spaces[0] ?? DEFAULT_SPACE;
 }
 
 /** The space and root a `supervise` runs for. `--space` or `COTAL_SPACE` names the space, and the
@@ -349,6 +361,35 @@ function answerConnectionQuestion(frame: { kind?: unknown; attemptId?: unknown }
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
 export function runMachineManager(args: ParsedArgs, readApplicationPath: () => Promise<ApplicationPathRead>): Promise<void> {
   return runManager(args, "auto", undefined, readApplicationPath);
+}
+
+function recordManagerStartSettings(context: { root: string; space: string }, flags: Values, name: string | undefined, seatCap: SeatCap | undefined): void {
+  if (flags.name !== undefined && name !== undefined) {
+    try { if (readManagerName(context) !== name) recordManagerName(context, name); }
+    catch (e) { console.error(c.yellow(`! the manager name was not recorded, so the next start does not keep it: ${(e as Error).message}`)); }
+  }
+  if (flags["seat-cap"] !== undefined && seatCap !== undefined) {
+    try { if (readManagerSeatCap(context) !== seatCap) recordManagerSeatCap(context, seatCap); }
+    catch (e) { console.error(c.yellow(`! the manager seat cap was not recorded, so the next start does not keep it: ${(e as Error).message}`)); }
+  }
+}
+
+function managerStartLimit(context: { root: string; space: string }, raw: string | undefined) {
+  const record = inspectManagerMaxAgents(context);
+  const requested = parseManagerMaxAgentsFlag(raw);
+  const maxAgentsWarning = requested === undefined ? record.warning : undefined;
+  if (maxAgentsWarning) console.error(c.yellow(`! ${maxAgentsWarning}`));
+  return { requested, record, maxAgents: requested ?? record.recorded, maxAgentsWarning };
+}
+
+function saveManagerStartLimit(mgr: Manager, context: { root: string; space: string }, limit: ReturnType<typeof managerStartLimit>): void {
+  if (limit.requested === undefined || limit.requested === limit.record.recorded) return;
+  try { recordManagerMaxAgents(context, limit.requested); }
+  catch (error) {
+    const warning = `The Manager could not save the slot limit at ${limit.record.path}: ${rejectionText(error)}. Start with \`cotal up --max-agents <n>\` to retry the write.`;
+    mgr.reportMaxAgentsWriteWarning(warning);
+    console.error(c.yellow(`! ${warning}`));
+  }
 }
 
 async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<ApplicationPathRead>): Promise<void> {
@@ -715,6 +756,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // pty runtime under Bun. Render that as one actionable line, not a raw stack (this also lands in
   // `.cotal/manager.log` for a detached `cotal up` daemon).
   let mgr: Manager;
+  const managerLimit = managerStartLimit({ root: managerRoot, space }, v["max-agents"]);
   try {
     // The published-binary supervisor resolves connectors from the operator manifest (seeded +
     // `ext add`ed), NOT from static imports — `bin/cotal.ts` no longer registers any. A direct
@@ -731,6 +773,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       attachHost,
       maxSessions,
       ...(seatCap !== undefined ? { seatCap } : {}),
+      maxAgents: managerLimit.maxAgents, maxAgentsWarning: managerLimit.maxAgentsWarning,
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
@@ -879,6 +922,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   }
   // A stop that arrived during start owns the exit; this process never announces itself ready.
   if (shuttingDown) return;
+  saveManagerStartLimit(mgr, managerContext, managerLimit);
   // The control capability precedes the pid record, so a stop cannot observe a ready manager
   // before its cooperative endpoint exists. A failed start still publishes no pid record. A
   // managed child already owns its exact starting PID slot; it settles that same process here.
@@ -886,14 +930,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   publishManagerSpareCapability(managerContext, mgr.spareSeats);
   if (args.values["machine-parent"] === true && remoteAuthority && process.connected)
     process.send?.({ kind: "manager-ready", instanceId: remoteAuthority.instanceId }, () => { /* The parent can disconnect while this observation is in flight. */ });
-  if (v.name !== undefined && name !== undefined) {
-    try { if (readManagerName(managerContext) !== name) recordManagerName(managerContext, name); }
-    catch (e) { console.error(c.yellow(`! the manager name was not recorded, so the next start does not keep it: ${(e as Error).message}`)); }
-  }
-  if (v["seat-cap"] !== undefined && seatCap !== undefined) {
-    try { if (readManagerSeatCap(managerContext) !== seatCap) recordManagerSeatCap(managerContext, seatCap); }
-    catch (e) { console.error(c.yellow(`! the manager seat cap was not recorded, so the next start does not keep it: ${(e as Error).message}`)); }
-  }
+  recordManagerStartSettings(managerContext, v, name, seatCap);
   if (!service) console.log(
     c.green("✓ manager up") +
       c.dim(` (space ${space} · ${name !== undefined ? `${name} · ` : ""}${mgr.runtimeKind})`) +
@@ -1126,6 +1163,7 @@ const managerCommands: Command[] = [
       { name: "ws-port", type: "string", description: "the prepared broker websocket port" },
       { name: "max-sessions", type: "string", description: "explicit positive native session ceiling" },
       { name: "seat-cap", type: "string", description: "explicit native per-owner seat ceiling, or unlimited" },
+      managerMaxAgentsFlag,
       { name: "idle-exit", type: "string", description: "stop once the manager has held no agents for this many seconds" },
       { name: "launch", type: "string", description: "private native launch spec for this selected space" },
       { name: "launch-sha256", type: "string", description: "full digest pinned by the saved service definition" },
@@ -1171,6 +1209,7 @@ const managerCommands: Command[] = [
       { name: "ws-port", type: "string", value: "<n>", description: "broker ws listener port for the console session client" },
       { name: "max-sessions", type: "string", value: "<n>", description: "live-session ceiling (default 64; one session per console pane, so size for agents × panes)" },
       { name: "seat-cap", type: "string", value: "<n|unlimited>", description: "live seats this manager admits per owner (default unlimited); kept for later starts in this root" },
+      managerMaxAgentsFlag,
       { name: "name", type: "string", value: "<name>", description: "the name who --all, the manager choice and --on use for this manager; kept for later starts in this root" },
       { name: "roster", type: "string", value: "<file>", description: "declarative roster to boot at startup" },
       { name: "launch", type: "string", value: "<spec>", description: "resolved mesh-manifest launch spec (`cotal up -f` / `spawn -f`)" },
@@ -1182,6 +1221,7 @@ const managerCommands: Command[] = [
     ],
     validate: (args) => {
       superviseExecution(args.values as Values);
+      parseManagerMaxAgentsFlag(args.values["max-agents"] as string | undefined);
       // COTAL_SERVER stands in for --server (see superviseTarget), so it is refused as the flag is.
       const server = process.env.COTAL_SERVER;
       if (args.values.server === undefined && server !== undefined && brokerUrlHasUserinfo(server)) throw brokerUrlCredentialRefusal("COTAL_SERVER");

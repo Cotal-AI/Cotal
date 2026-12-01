@@ -1,0 +1,2 @@
+# Codex native controls: each kind read from replies codex-cli 0.172.0 gave, through the shipped native lane and row schema.
+smoke:codex-native

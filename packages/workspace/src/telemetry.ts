@@ -65,7 +65,7 @@ function readFile(): TelemetrySettings | undefined {
   const s = parsed as Record<string, unknown>;
   if (s.v !== 1) throw invalid("v must be 1");
   if (!isLevel(s.level)) throw invalid("level must be off, minimal or regular");
-  if (typeof s.installId !== "string" || !/^[0-9a-f-]{36}$/.test(s.installId)) throw invalid("installId must be a uuid");
+  if (typeof s.installId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(s.installId)) throw invalid("installId must be a lowercase UUID v4");
   if (!isIso(s.createdAt)) throw invalid("createdAt must be a date");
   if (s.noticeShownAt !== undefined && !isIso(s.noticeShownAt)) throw invalid("noticeShownAt must be a date");
   if (s.lastInstallEventAt !== undefined && !isIso(s.lastInstallEventAt)) throw invalid("lastInstallEventAt must be a date");

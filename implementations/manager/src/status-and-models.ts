@@ -198,7 +198,6 @@ export class StatusAndModels {
 
   /** Public local-seat facts for the owning machine daemon. No mesh or secret reads. */
   hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited" }[] {
-    if (this.agents.size > 50) throw new Error("local agent inventory exceeds its bound");
     return [...this.agents.values()].map(a => ({
       name: a.name, id: a.id, lifecycleUid: a.lifecycleUid, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
       cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(),
@@ -226,6 +225,11 @@ export class StatusAndModels {
       runHosting: this.config.execution !== "none" && (this.remoteAuthority ? this.remoteAuthority.runHosting !== undefined : !this.userMode && this.auth !== undefined),
       terminalSessions: this.config.execution !== "none",
       agentCount: ownerFilter === undefined ? this.agents.size : [...this.agents.values()].filter((a) => a.userOwner === ownerFilter).length,
+      ...(ownerFilter === undefined ? { slotLimit: {
+        maxAgents: this.config.maxAgents,
+        aboveLimit: this.agents.size > this.config.maxAgents,
+        ...(this.config.maxAgentsWarning ? { warning: this.config.maxAgentsWarning } : {}),
+      } } : {}),
       uptimeMs: Date.now() - this.config.startedAtMs,
       connectors: servedConnectorStatuses(this.parts.connectorInventory.connectorStatuses),
       classSpawn: this.classSpawnEnabled(),
