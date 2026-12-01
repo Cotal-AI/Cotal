@@ -663,19 +663,17 @@ const appsScenarios = [
   } },
   { name: "agent-apps-only-third-party", state: { ...accountOnly, agentApps: [thirdPartyApp] }, act: openApps, expect: async page => {
     assert.equal(await page.locator("#app-list .app-row").count(), 1);
-    const install = appButton(page, "Install: Thing");
-    const dialog = page.getByRole("dialog", { name: "Install Thing?" });
-    await install.click();
-    assert.ok(await dialog.isVisible());
-    assert.match(await dialog.textContent(), /Thing Co.*cotal-connector-thing.*https:\/\/thing\.example\/install\.sh/);
-    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), []);
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    await dialog.waitFor({ state: "hidden" });
-    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), []);
-    await install.click();
-    await dialog.getByRole("button", { name: "Install", exact: true }).click();
+    await appButton(page, "Install: Thing").click();
+    assert.equal(await page.locator("#apps-panel dialog[open]").count(), 0, "Install must not open another dialog");
     await page.locator('[data-app="thing"][data-state="ready"]').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:thing"]);
     assert.deepEqual(await page.evaluate(() => window.__renderState.installConfirmations), [thirdPartyApp.install.confirmation]);
+  } },
+  { name: "agent-apps-unconfirmed-installer", state: { ...accountOnly, agentApps: [{ ...thirdPartyApp, install: { source: thirdPartyApp.install.source } }] }, act: openApps, expect: async page => {
+    const row = page.locator('[data-app="thing"]');
+    assert.match(await row.textContent(), /can’t confirm who provides this installer/);
+    assert.equal(await appButton(page, "Install: Thing").count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), []);
   } },
   { name: "agent-apps-none-install", state: { ...accountOnly, agentApps: noApps, appInstallHold: true }, act: async page => { await installClaude(page); await page.locator('[data-app="claude"][data-state="busy"]').waitFor(); }, expect: async page => {
     assert.equal(await page.locator("#apps-panel").isVisible(), true);
