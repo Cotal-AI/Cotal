@@ -16,7 +16,10 @@ export function writeReceipt(paths: Pick<DaemonPaths, "state">, receipt: UnitRec
 
 export class InvalidServiceReceipt extends CommandFailure {
   constructor() {
-    super("refused", "CONFLICT", "Cotal couldn't read its background service record.", { native: { code: "SERVICE_RECORD_UNREADABLE" } });
+    super("refused", "CONFLICT", "Cotal couldn't read its background service record.", {
+      native: { code: "SERVICE_RECORD_UNREADABLE" },
+      remedy: "run `cotal daemon repair` to check the background service record",
+    });
   }
 }
 

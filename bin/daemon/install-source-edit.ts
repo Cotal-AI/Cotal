@@ -13,6 +13,7 @@ const editFile = (state: string) => join(state, "service-source-edit.json");
 interface SourceEdit extends ServiceRepairPair { readonly v: 1 }
 
 export function readSourceEdit(state: string): SourceEdit | undefined {
+  if (process.platform !== "linux") return undefined;
   const bytes = readLocalRecordSource(editFile(state), 256 * 1024, true);
   if (!bytes) return undefined;
   const edit = JSON.parse(bytes.toString("utf8")) as SourceEdit;
@@ -25,12 +26,12 @@ export const sourceEditKey = (edit: SourceEdit): string => sourceDigest(JSON.str
 type State = { readonly state: string };
 
 export function pendingServiceSourceEdit(paths: State): string | undefined {
-  if (process.platform !== "linux" && process.platform !== "darwin") return undefined;
   const intent = readSourceEdit(paths.state);
   return intent && sourceEditKey(intent);
 }
 
 export async function resumeSourceEditLocked(paths: State, run: () => void, expected?: string): Promise<void> {
+  if (process.platform !== "linux") return;
   if (expected === undefined && !readSourceEdit(paths.state)) return;
   checkDir(paths.state);
   const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
@@ -41,14 +42,15 @@ export async function resumeSourceEditLocked(paths: State, run: () => void, expe
 export function publishSourceEdit(paths: State, receipt: UnitReceipt, previousSource: string, nextSource: string, env?: NodeJS.ProcessEnv): void {
   const intent: SourceEdit = { v: 1, receipt, previousSource, nextSource };
   const encoded = `${JSON.stringify(intent)}\n`;
-  if (!validServiceRepairPair(intent) || Buffer.byteLength(nextSource) > 64 * 1024 || Buffer.byteLength(encoded) > 256 * 1024)
+  if (process.platform !== "linux" || (receipt.mechanism ?? "systemd-user") !== "systemd-user" ||
+      !validServiceRepairPair(intent) || Buffer.byteLength(nextSource) > 64 * 1024 || Buffer.byteLength(encoded) > 256 * 1024)
     throw new CommandFailure("refused", "CONFLICT", "The new background service definition could not be verified. Nothing was changed.");
   writeSecretFileAtomic(editFile(paths.state), encoded);
   writeSecretFileAtomic(receipt.unitPath, nextSource);
   const next = { ...receipt, unitSha256: sourceDigest(nextSource) };
   assertSystemdSource(next.unitPath, next.unitSha256);
   writeReceipt(paths, next);
-  if ((receipt.mechanism ?? "systemd-user") === "systemd-user") submitSystemdUnitRegistration("reload", receipt.unit, env);
+  submitSystemdUnitRegistration("reload", receipt.unit, env);
   rmSync(editFile(paths.state));
 }
 
@@ -58,7 +60,7 @@ export function finishSourceEdit(paths: State, home: string | undefined, expecte
   if (expected !== undefined && (!intent || sourceEditKey(intent) !== expected))
     throw new CommandFailure("refused", "CONFLICT", "The background service changed since Repair checked it. Nothing was changed.", { native: { code: "PLAN_CHANGED" } });
   if (!intent) return;
-  if (intent.receipt.daemonHome !== home || (intent.receipt.mechanism ?? "systemd-user") !== (process.platform === "darwin" ? "launchd-agent" : "systemd-user"))
+  if (intent.receipt.daemonHome !== home || (intent.receipt.mechanism ?? "systemd-user") !== "systemd-user")
     throw new CommandFailure("refused", "CONFLICT", "The unfinished service change belongs to another installation. Nothing was changed.");
   const receipt = readReceipt(paths);
   if (!receipt || receipt.unitPath !== intent.receipt.unitPath) throw new CommandFailure("refused", "CONFLICT", "The background service record changed during recovery. Nothing was changed.");

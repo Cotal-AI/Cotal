@@ -172,6 +172,9 @@ async function checkReceiptRecovery(finding: string): Promise<void> {
       const status = await request(target, "status");
       assert.equal(status.error?.native?.code, "SERVICE_RECORD_UNREADABLE");
       assert.equal(refusalView(status.error.native.code).action, "repair");
+      const installRefusal = cliInstall(target);
+      assert.notEqual(installRefusal.status, 0);
+      assert.match(installRefusal.stdout + installRefusal.stderr, /run `cotal daemon repair`/);
       const frame = await request(target, "repair-plan");
       const plan = frame.result as unknown as { digest: string; steps: { step: string; outcome: string }[] };
       assert.equal(plan.steps.find(step => step.step === "service-owner")?.outcome, "fix");

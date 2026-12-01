@@ -11,6 +11,13 @@ import { readReceipt, unitReceiptFile } from "./install-receipt.js";
 import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, sourceDigest, type ServiceRepairIntent } from "./service-repair.js";
 import { daemonServeArgv, type NativeRun, type UnitReceipt } from "./install.js";
 
+/** systemd unquotes a whole item, then expands specifiers and `ExecStart` variables. */
+export function unitValue(value: string, exec = false): string {
+  if (!value || value.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value)) throw new CommandFailure("refused", "USAGE_INVALID", "the daemon unit needs bounded arguments without terminal controls; no unit bytes were prepared");
+  const escaped = value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%");
+  return `"${exec ? escaped.replaceAll("$", "$$") : escaped}"`;
+}
+
 /** Only a missing runtime or CLI entry makes the recorded program a repair candidate. */
 export function missingSystemdProgram(source: string): boolean {
   const argv = recordedSystemdArgv(source);
