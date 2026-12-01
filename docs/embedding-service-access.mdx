@@ -11,8 +11,9 @@ With `serviceEndpoints`, both faces also serve `/service-endpoint-authority`, an
 route answers 404. `GET` returns the receiver's account and space, the exact `iss` its service
 access bearers carry, and the public Ed25519 keys `GET /jwks` publishes. `POST` takes a `{request, proof}`
 envelope of at most 2 MiB. An IdP proof derives the owner, who needs a current interactive cli or web
-row; register needs one, and so may activate. A service's renewal proof authorizes activate, renew
-and status, and its access bearer authorizes ready and status; neither is owner authority. A typical
+row. A service uses its renewal proof for activate, renew and status, and its access bearer for
+ready and status. Activate and renew still require the owner's current interactive grant. The owner
+does not need to be signed in for a service renewal proof to work. A typical
 sequence: the service registers and gets `approval-required`; you bind its name with an operator
 `name-bind`; the owner approves with `decide`; the service replays the same register and gets
 `registered` with its witness and snapshot; it activates and gets a `credential` with an access bearer
@@ -53,9 +54,9 @@ the gate's current root expiry is more than 60 seconds and at most 30 days away.
 not attempt renewal in the last minute, leaving room for clock differences and broker delays.
 The host writes the root first. Until it also updates the gate, fresh credentials use the earlier
 expiry. If the instance misses its renewal window, a fresh owner login cannot renew an expired
-root. A copied renewal proof that remains in use can sustain the root until the approval is revoked
-or expires. Removing the owner's interactive grant does not stop renewal by a service renewal proof.
-Revoke the service approval to stop that renewal.
+root. A copied renewal proof can sustain the root only while the approval and the owner's grant
+remain current. Removing the owner's last interactive grant stops new material from being issued.
+It does not revoke an already issued bearer or stop a service proof from reading its own status.
 
 For a serving connection, the auth provider's `serviceEndpointRenewal({ store, dir, witness })` hook
 returns that loop as a bearer function. It is an `AuthProvider` method, not a package export. Pass
@@ -64,7 +65,7 @@ first pull activates on the signed-in login and every later pull renews on the s
 If that proof has expired, as after a machine was off for more than a day, the next pull replays the
 same activate request on the signed-in login, which mints again while the root and the approval stand.
 It keeps one activate and one renew requestId per witness, written to `store` before the first send,
-and replays them, with fresh material each time, for as long as the root and the approval allow.
+and replays them while the root, approval and owner's grant allow fresh material.
 Concurrent pulls share one request. `credential()` is that same pull answering the validated
 `credential` result without its renewal proof, which never leaves the source, as a copy per caller;
 it is what `authorizeGuestServeGrant` takes. `bearer()` and `credential()` share one pull, so the

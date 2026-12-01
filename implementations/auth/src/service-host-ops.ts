@@ -196,9 +196,8 @@ export interface ServiceHostOperationsOptions {
    *  `startAuthService` always supply `makeDeliveryAdminEvictor`. */
   evictPrincipal?: (principal: string) => Promise<EvictionResult>;
 }
-/** One verified public serving request (SPEC 13.1). The face verified the proof: `owner` is an IdP
- *  owner, whose current interactive row the engine still requires, or a service proof's witness
- *  owner whose proof binds `witness`. */
+/** One verified public serving request. A service proof binds the witness but does not replace the
+ *  owner's current interactive grant for issuing fresh service credentials. */
 export interface ServiceServeRequest {
   operation: ServiceServeOperation;
   caller: "owner" | "service";
@@ -254,6 +253,8 @@ export interface ServiceHostOperations {
   serviceState(owner: string, endpoint: string, instanceId: string): Promise<ServiceAssignmentState>;
   /** One verified serving request: intent, quota and binding, then its effect (SPEC 13.1). */
   serve(request: ServiceServeRequest): Promise<ServiceServeResult>;
+  /** Recheck the grant after signing, before either service credential is returned. */
+  ownerGrantCurrent(owner: string): boolean;
   /** Instance or serving-operation status, by the precedence rules; never a guessed absence. */
   serveStatus(query: ServiceStatusQuery): Promise<ServiceStatusAnswer>;
   /** The current bound assignment a service witness names, for the native service callout; throws otherwise. */
@@ -785,7 +786,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   async function serve(req: ServiceServeRequest): Promise<ServiceServeResult> {
     if (tripped !== undefined || closed) return { state: "unavailable", detail: "the service host is fenced or closing" };
     const { owner: o, endpoint: e, instanceId: i } = req;
-    if (req.caller === "owner" && !interactive(o)) return deniedServe("permission-denied");
+    if ((req.caller === "owner" || req.operation === "activate" || req.operation === "renew") && !interactive(o))
+      return deniedServe("permission-denied");
     const id = serviceHostOperationId(space, req.engineRequestId);
     let b: Binding;
     try { b = await bindingOf(discoveryCtx("S-binding"), o, e, i); }
@@ -914,8 +916,10 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
 
   /** Activation and renewal use the current witness and return the bounds on fresh material. */
   async function credentialEffect(ctx: Ctx, inv: Inv, req: ServiceServeRequest, b: Bound): Promise<ServiceServeResult> {
+    const ownerStillGranted = () => interactive(b.binding.owner);
     let triedRenewal = false;
     for (let n = 0; n < S2A_MAX_REDECIDE; n++) {
+      if (!ownerStillGranted()) return deniedServe("permission-denied");
       ctx.step = req.operation === "activate" ? "A-gate" : "W-gate";
       const g = await servedGate(ctx, b);
       if (g.kind === "revoked" || b.row.cancel !== null) return deniedServe("approval-revoked");
@@ -927,11 +931,10 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       if (typeof root !== "number") return root;
       if (!triedRenewal && rootRenewalDue(a.rootExpiresAt! * 1000, Date.now()) && (a.activationIssued || req.operation === "activate")) {
         triedRenewal = true;
-        await renewServiceRoot(ctx, b, current, g, ROOT_CREDENTIAL_TTL_MS, () => req.caller !== "owner" || interactive(b.binding.owner)).catch((e: unknown) => {
+        await renewServiceRoot(ctx, b, current, g, ROOT_CREDENTIAL_TTL_MS, ownerStillGranted).catch((e: unknown) => {
           if (e instanceof Held && (e.reason === "readiness" || e.reason === "post-write-readiness")) throw e;
         });
         await readyBefore(ctx);
-        if (req.caller === "owner" && !interactive(b.binding.owner)) return deniedServe("permission-denied");
         continue;
       }
       if (!a.activationIssued) {
@@ -941,10 +944,13 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
         if (next !== undefined) {
           const bytes = enc.encode(JSON.stringify(next));
           await grammarHeld(ctx, () => b.epgate.parse(bytes));
+          if (!ownerStillGranted()) return deniedServe("permission-denied");
           if ((await write(ctx, "auth", b.epgate.key, bytes, { revision: g.revision, preimage: g.bytes })) === "moved") continue;
         }
       }
-      return { state: "current", witness: current, snapshot: await snapshotOf(ctx, current),
+      const snapshot = await snapshotOf(ctx, current);
+      if (!ownerStillGranted()) return deniedServe("permission-denied");
+      return { state: "current", witness: current, snapshot,
         rootExpiresAt: Math.min(root, a.rootExpiresAt!), approvalExpiresAt: a.approvalExpiresAt };
     }
     return held("contention", ctx.step);
@@ -1122,6 +1128,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     handle: (raw: unknown) => tracked(handle(raw)),
     serviceState: (owner: string, endpoint: string, instanceId: string) => tracked(serviceState(owner, endpoint, instanceId)),
     serve: (request: ServiceServeRequest) => tracked(serve(request)),
+    ownerGrantCurrent: interactive,
     serveStatus: (query: ServiceStatusQuery) => tracked(serveStatus(query)),
     serviceBinding: (witness: ServiceRegistrationWitness) => tracked(serviceBinding(witness)),
     refuse() { closed = true; },

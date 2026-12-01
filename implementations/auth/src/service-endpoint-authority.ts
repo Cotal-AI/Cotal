@@ -277,6 +277,7 @@ export async function answerServiceAuthority(door: ServiceAuthorityDoor, request
       if (accessExpiresAt <= Math.floor(Date.now() / 1000)) return deny("expired");
       return unknown(`the ${request.operation} material was not minted`);
     }
+    if (!door.engine.ownerGrantCurrent(owner)) return deny("permission-denied");
     return reply(200, { state: "credential", witness: r.witness, duty: "serve", accessBearer, accessExpiresAt, renewalProof, renewalExpiresAt, snapshot: r.snapshot });
   }
 

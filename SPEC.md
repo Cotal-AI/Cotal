@@ -2342,14 +2342,19 @@ registration keeps process epoch 0; a pre-activation re-registration advances it
 the gate open with a live approval and native root, the request witness to be the current stamp's,
 and then lands the monotonic `activationIssued` CAS unless it already holds. Renew requires the same
 and an activated gate. Both may attempt the root extension described above, using the endpoint gate
-mirror as the renewal-window deadline. Both answer `credential` with a fresh access bearer and
+mirror as the renewal-window deadline. Activate and renew require a current interactive CLI or web
+grant for the owner, including when the request presents a service renewal proof. The host checks
+that grant before binding either request, when rechecking root renewal, and before releasing
+fresh material. Without the grant the request is `denied` `permission-denied` (403). This check
+does not revoke existing service material or change what a service proof may read.
+Both answer `credential` with a fresh access bearer and
 renewal proof whose expiries are fixed when the door admits the request: at most 60 s and 24 h, and
 never past the earliest of the native root, its endpoint gate mirror and the approval expiry.
 Material that cannot be minted is `expired` only once its fixed access expiry has passed. Any other
 failure answers 503, and the replay mints.
 A replay of either mints replacement material for the same current registration; earlier material
-keeps its own expiry. Ready requires the same as
-renew, plus the native name binding at the witness's revision, and writes the service-reported status
+keeps its own expiry. Ready requires the current witness, live approval and native root, open
+activated gate and native name binding at the witness's revision, and writes the service-reported status
 `ready` at the witness's process epoch and spec revision, with `reportedAt` in Unix seconds, fenced on
 the gate's epoch. It answers `ready`. Every write of a serving request goes through its own
 invocation, whose effect credential publishes exactly its intent and index keys and that operation's
