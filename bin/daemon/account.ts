@@ -13,9 +13,34 @@ import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
+import { latchRejected, provesSameAccount, replacementFor, sessionHandle, type SignInLatch } from "./sign-in-latch.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud };
+type AccountContext = { state: AccountComputerStatus; etag?: string; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud; latch?: SignInLatch };
+
+/** Prove a new handle for a latched account, then poll it again at once. The spaces it runs keep running. */
+function proveSignIn(home: string, context: AccountContext, signal: AbortSignal, tasks: Set<Promise<void>>, settled: () => void): void {
+  const session = context.work ? undefined : replacementFor(home, context.latch);
+  if (!session || !context.latch) return;
+  const latch = context.latch;
+  // The proof runs as the context's work, so no poll overlaps it.
+  context.work = provesSameAccount(latch, session, AbortSignal.any([signal, context.abort.signal])).then((proved) => {
+    if (!proved || context.latch !== latch || context.state.mode !== "sign-in-required") return;
+    context.latch = undefined;
+    context.state.mode = "account";
+    delete context.state.message; delete context.state.reason;
+    context.retryAt = 0;
+  }).finally(() => { tasks.delete(context.work!); context.work = undefined; settled(); });
+  tasks.add(context.work);
+}
+
+/** Stop and forget the contexts of one provider, or of every provider. A later tick starts them afresh. */
+function forgetContexts(contexts: Map<string, AccountContext>, idpUrl?: string): void {
+  for (const [key, context] of contexts) {
+    if (idpUrl !== undefined && normalizeIdpUrl(context.state.idpUrl ?? "") !== idpUrl) continue;
+    context.abort.abort(); contexts.delete(key);
+  }
+}
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -62,7 +87,7 @@ async function runAccountSpaceIntent(
   contexts: Map<string, AccountContext>,
   settlePoll: (owner: string) => Promise<void>,
   abortSignal: AbortSignal,
-  requireSignIn: (context: AccountContext, reason?: "computer-removed") => void,
+  requireSignIn: (context: AccountContext, reason?: "computer-removed", handle?: string) => void,
   space: string,
   enabled: boolean,
   observe?: ObserveWrite,
@@ -171,8 +196,9 @@ export function createAccountComputer(home: string, version: string, reconciler:
     delete context.state.reason;
     if (next.logged) noteCloud(context, next.logged);
   };
-  const requireSignIn = (context: AccountContext, reason?: "computer-removed") => {
+  const requireSignIn = (context: AccountContext, reason?: "computer-removed", handle?: string) => {
     const next = accountSignInRequired(reason);
+    context.latch = latchRejected(context.state.idpUrl, context.state.sub, handle);
     context.state.mode = next.mode;
     context.state.message = next.message;
     if (next.reason) context.state.reason = next.reason;
@@ -201,13 +227,14 @@ export function createAccountComputer(home: string, version: string, reconciler:
       }
       contexts.set(account.ownerKey, context);
       state = context.state;
+      if (context.state.mode === "sign-in-required") proveSignIn(home, context, abort.signal, tasks, () => { notify(); if (!stopped) void tick().catch(() => {}); });
       if (context.work || context.state.mode === "per-space" || context.state.mode === "sign-in-required") return;
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
-      const hooks = { beginRetry, finishRetry, requireSignIn };
+      const hooks = { beginRetry, finishRetry, requireSignIn }, handle = sessionHandle(home, account.idpUrl);
       context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted) return;
-        if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
+        if (error instanceof IdpSessionRejectedError) { requireSignIn(context, undefined, handle); reconciler.accountHealth(account.ownerKey, false); return; }
         reconciler.accountHealth(account.ownerKey, false);
         if (error instanceof Error && error.message.startsWith("invalid computer")) {
           finishRetry(context);
@@ -272,18 +299,12 @@ export function createAccountComputer(home: string, version: string, reconciler:
     },
     beginLogout: (idpUrl: string) => pauseAccountLogout(idpUrl, pausedLogoutIdps, contexts, async () => { await work; await Promise.all([...tasks]); await reconciler.settled(); }, run),
     signedIn(idpUrl?: string) {
-      if (idpUrl) {
-        signedOutIdp = saveSignedOutIdp(home, idpUrl);
-        for (const [key, context] of contexts) {
-          if (context.state.idpUrl !== signedOutIdp) continue;
-          context.abort.abort(); contexts.delete(key);
-        }
-      } else {
-        for (const context of contexts.values()) context.abort.abort();
-        contexts.clear();
-      }
+      if (idpUrl) signedOutIdp = saveSignedOutIdp(home, idpUrl);
+      forgetContexts(contexts, signedOutIdp && idpUrl ? signedOutIdp : undefined);
       if (timer) clearTimeout(timer); state = signedOutState(); notify(); run();
     },
+    /** The daemon's own sign-in proved this provider: only its accounts start afresh. */
+    loggedIn(idpUrl: string) { forgetContexts(contexts, normalizeIdpUrl(idpUrl)); if (!contexts.size) state = signedOutState(); if (timer) clearTimeout(timer); notify(); run(); },
     status: (): AccountComputerStatus => {
       const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
       const computers = new Map<string | undefined, typeof ordered[number]>();

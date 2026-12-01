@@ -523,7 +523,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         onPrompt: (attempt, prompt) => void write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, event: "login-prompt", attempt, prompt }),
         onResult: async (attempt, result) => {
           owned.delete(attempt);
-          if (result.outcome === "signed-in") account.signedIn();
+          if (result.outcome === "signed-in") account.loggedIn(result.idp);
           await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, event: "login-result", attempt, result });
         },
       });

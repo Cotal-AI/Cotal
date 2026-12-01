@@ -205,7 +205,8 @@ try {
         check(`C3b rejected session with expiry ${expiresAt} needs sign-in`, resultOf(r).outcome === "not-signed-in", r);
         check("C3b one token exchange, no authority request or identity", tokenRequests === before + 1 && hits.length === 0 && identityFiles().length === 0);
       }
-      for (const [a, outcome] of [["hang", "unreachable"], [{ status: 503 }, "refused"], [{ status: 200, body: {} }, "refused"]] as const) {
+      // A busy or failing provider is unreachable, as the account poll treats it. A 403 does not end the sign-in.
+      for (const [a, outcome] of [["hang", "unreachable"], [{ status: 503 }, "unreachable"], [{ status: 429 }, "unreachable"], [{ status: 403 }, "refused"], [{ status: 200, body: {} }, "refused"]] as const) {
         idpAnswer = a;
         const r = await ask(paths.socket, { op: "connect-check", space: "ready" });
         check(`C3b provider failure is ${outcome}, not a rejected sign-in`, resultOf(r).outcome === outcome, r);

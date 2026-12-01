@@ -371,6 +371,13 @@ const paths = explicitHome ? daemonPathsFor(explicitHome, { XDG_RUNTIME_DIR: rtD
 const key = await generateKeyPair("EdDSA");
 const jwk = { ...await exportJWK(key.publicKey), kid: "a2b2-idp" };
 const SESSION = "a2b2-session-handle-not-a-secret";
+/** Sign-in-again cells: handles the fixture provider issued or knows, each with the subject it proves.
+ *  `rejectedHandles` answers 401 at the token route, as a revoked session does. */
+const knownHandles = new Map<string, string>([[SESSION, "machine-owner"]]);
+const rejectedHandles = new Set<string>();
+let nextDeviceHandle: { token: string; sub: string } | undefined;
+/** Everything the shipped daemon prints, for the sentinel check. */
+let daemonOutput = "";
 let idpOrigin = "";
 const accountOnly = process.argv.includes("--account-only");
 const startupFailureRepro = process.argv.includes("--account-manager-failure-repro");
@@ -433,7 +440,7 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
   if (req.url === "/api/auth/sign-out") {
     signOutRequests++;
     if (req.method !== "POST") { res.writeHead(405); res.end("{}"); return; }
-    if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
+    if (!knownHandles.has((req.headers.authorization ?? "").replace(/^Bearer /, ""))) { res.writeHead(401); res.end("{}"); return; }
     if (signOutHttp !== 200) { res.writeHead(signOutHttp); res.end("{}"); return; }
     idpRevoked = true;
     signOutSuccesses++;
@@ -443,18 +450,20 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
   if (req.url === "/api/auth/device/token" && deviceFailure) { res.writeHead(400); return void res.end(JSON.stringify({ error: deviceFailure === "denied" ? "access_denied" : "expired_token" })); }
   if (req.url === "/api/auth/device/token") {
     if (recoverOnApproval) idpRevoked = false;
-    return void res.end(JSON.stringify({ access_token: SESSION, expires_in: 3600 }));
+    const issued = nextDeviceHandle ?? { token: SESSION, sub: "machine-owner" };
+    nextDeviceHandle = undefined; knownHandles.set(issued.token, issued.sub);
+    return void res.end(JSON.stringify({ access_token: issued.token, expires_in: 3600 }));
   }
   // Per-space fixtures do not implement account-computer routes.
   if (!accountOnly && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
     if (process.argv.includes("--exchange-retry-repro")) {
-      if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
+      if (!knownHandles.has((req.headers.authorization ?? "").replace(/^Bearer /, ""))) { res.writeHead(401); res.end("{}"); return; }
       unsupportedComputerReads++;
     }
     res.writeHead(404); res.end("{}"); return;
   }
   if (accountOnly && req.url?.startsWith("/api/machines/")) {
-    if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
+    if (!knownHandles.has((req.headers.authorization ?? "").replace(/^Bearer /, ""))) { res.writeHead(401); res.end("{}"); return; }
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const intent = JSON.parse(Buffer.concat(chunks).toString()) as { enabled: boolean; expectedRevision: number };
@@ -551,13 +560,15 @@ const idp = createHttpServer(async (req: IncomingMessage, res: ServerResponse) =
   if (req.url === "/api/auth/token" && tokenFailure === "unreachable") { req.socket.destroy(); return; }
   if (req.url === "/api/auth/token" && tokenFailure === "unusable") { res.writeHead(503); return void res.end("{}"); }
   if (req.url === "/api/auth/token" && idpRevoked) { res.writeHead(401); return void res.end("{}"); }
-  if (req.url === "/api/auth/token" && startupFailureRepro && prerequisite === "provider-403" && accountDesired) { res.writeHead(403); return void res.end("{}"); }
-  if (req.url === "/api/auth/token" && (req.headers.authorization ?? "") === `Bearer ${SESSION}`) {
+  if (req.url === "/api/auth/token" && startupFailureRepro && prerequisite?.startsWith("provider-") && accountDesired) { res.writeHead(Number(prerequisite.slice("provider-".length))); return void res.end("{}"); }
+  const bearer = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+  if (req.url === "/api/auth/token" && rejectedHandles.has(bearer)) { res.writeHead(401); return void res.end("{}"); }
+  if (req.url === "/api/auth/token" && knownHandles.has(bearer)) {
     await tokenGate?.(res);
     if (res.destroyed) return;
     if (catalog) res.setHeader("link", `</catalog>; rel="https://cotal.ai/relations/space-catalog"`);
     const now = Math.floor(Date.now() / 1000);
-    const token = await new SignJWT({ email: "operator@example.test" }).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(idpOrigin).setAudience(idpOrigin).setSubject(custodySubject(req.headers.host).sub ?? "machine-owner").setIssuedAt(now).setExpirationTime(now + idpJwtTtl).sign(key.privateKey);
+    const token = await new SignJWT({ email: "operator@example.test" }).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(idpOrigin).setAudience(idpOrigin).setSubject(custodySubject(req.headers.host).sub ?? knownHandles.get(bearer) ?? "machine-owner").setIssuedAt(now).setExpirationTime(now + idpJwtTtl).sign(key.privateKey);
     jwtsIssued.push(token);
     return void res.end(JSON.stringify({ token }));
   }
@@ -2570,9 +2581,9 @@ process.stdin.once('data', () => {
         let child = launch();
         let errors = "";
         const attach = () => {
-          child.stdout.on("data", chunk => { if (process.argv.includes("--rollback-busy-repro")) console.log("RB DAEMON STDOUT", String(chunk)); });
+          child.stdout.on("data", chunk => { daemonOutput += String(chunk); if (process.argv.includes("--rollback-busy-repro")) console.log("RB DAEMON STDOUT", String(chunk)); });
           errors = "";
-          child.stderr.on("data", chunk => { errors = (errors + String(chunk)).slice(-4000); if (upgrading) console.log("owned daemon", String(chunk)); });
+          child.stderr.on("data", chunk => { daemonOutput += String(chunk); errors = (errors + String(chunk)).slice(-4000); if (upgrading) console.log("owned daemon", String(chunk)); });
           child.once("exit", code => {
             if (process.argv.includes("--rollback-busy-repro") && code !== 0 && errors.includes("restart the daemon with the restored CLI")) {
               check("RB simulated supervisor restarts only after single recovery clears journal", recoveryRestarts++ === 0 && JSON.parse(readFileSync(join(home, "update-recovery.json"), "utf8")) === null);
@@ -2927,7 +2938,7 @@ process.stdin.once('data', () => {
               chmodSync(catalogFolder, 0o500);
             } else if (startupCause === "update-pending") {
               writeFileSync(join(home, "update-recovery.json"), JSON.stringify({ v: 1, phase: "replacing", previous: fixtureVersion, target: fixtureVersion, installed: fixtureVersion, reason: privateDetail, recordedAt: new Date().toISOString() }), { mode: 0o600 });
-            } else if (startupCause === "space-unavailable") {
+            } else if (startupCause === "space-unavailable" && !prerequisite) {
               delete rows[0]!.registration;
               rows[0]!.unavailable = privateDetail;
             } else if (startupCause === "local-state-error") {
@@ -3211,6 +3222,56 @@ process.stdin.once('data', () => {
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--sign-in-again-repro")) {
+            // Opaque handles that carry a sentinel, so any leak of a session handle is visible.
+            const SENTINEL = "SENTINEL-not-for-output";
+            const handle = (name: string) => `${SENTINEL}-${name}`;
+            const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");
+            assert.equal(typeof before?.pid, "number", "the account's Manager must be running");
+            const rejected = handle("rejected");
+            knownHandles.set(rejected, "machine-owner");
+            saveIdpSession(home, idpUrl, { token: rejected, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+            rejectedHandles.add(rejected); accountHttp = 401;
+            try { await waitAccount(s => s.account?.mode === "sign-in-required", "S1 a rejected session asks for a sign-in"); }
+            finally { accountHttp = 200; }
+            const stays = async (label: string, change: () => void) => {
+              change();
+              await sleep(12_000);
+              const now = await observed();
+              check(label, now.account?.mode === "sign-in-required", now.account);
+            };
+            await stays("S2 the same rejected handle written again keeps the sign-in required", () =>
+              saveIdpSession(home, idpUrl, { token: rejected, expiresAt: Math.floor(Date.now() / 1000) + 7200, sub: "machine-owner" }));
+            const stale = handle("stale");
+            await stays("S3 a new handle the provider also rejects keeps the sign-in required", () => {
+              knownHandles.set(stale, "machine-owner"); rejectedHandles.add(stale);
+              saveIdpSession(home, idpUrl, { token: stale, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+            });
+            const other = handle("other-subject");
+            // The file claims the same subject; the provider proves another one.
+            await stays("S4 a handle whose proof names another account keeps the sign-in required", () => {
+              knownHandles.set(other, "another-owner");
+              saveIdpSession(home, idpUrl, { token: other, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+            });
+            const elsewhere = `${idpOrigin}/elsewhere/api/auth`;
+            await stays("S5 another provider's sign-in on this computer leaves this account's sign-in required", () => {
+              saveIdpSession(home, elsewhere, { token: handle("elsewhere"), expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "elsewhere-owner" });
+            });
+            deleteIdpSession(home, elsewhere);
+            saveIdpSession(home, idpUrl, { token: rejected, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+            nextDeviceHandle = { token: handle("fresh"), sub: "machine-owner" };
+            const login = spawn(process.execPath, [cliEntry, "login", "--idp", idpUrl, "--plain"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 60_000, killSignal: "SIGKILL" });
+            let loginOut = "";
+            login.stdout.on("data", chunk => { loginOut += String(chunk); }); login.stderr.on("data", chunk => { loginOut += String(chunk); });
+            check("S6 a plain cotal login signs in again", await new Promise<number | null>((resolve, reject) => { login.once("error", reject); login.once("close", resolve); }) === 0);
+            const after = await waitAccount(s => s.account?.mode === "account", "S7 the running service leaves sign-in-required after the same account's plain cotal login", s => s.account);
+            check("S8 the same Manager process kept answering", after.managers?.some((row: any) => row.space === ON && row.state === "answering" && row.pid === before.pid && row.instanceId === before.instanceId), after.managers);
+            check("S9 the space stayed connected", after.account?.spaces?.some((row: any) => row.space === ON && row.observed === "connected" && row.lastRefusal === undefined), after.account?.spaces);
+            const logFile = join(home, "daemon", "daemon.log");
+            const surfaces = [JSON.stringify(after), JSON.stringify(await ask(paths.socket, { op: "connect-check", space: ON })), daemonOutput, loginOut, existsSync(logFile) ? readFileSync(logFile, "utf8") : ""];
+            check("S10 no session handle reaches status, an IPC reply, the daemon's output or its log", surfaces.every(text => !text.includes(SENTINEL)), surfaces.map(text => text.includes(SENTINEL)));
+            return;
+          }
           if (process.argv.includes("--local-signout-isolation")) {
             const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");
             assert.equal(typeof before?.pid, "number", "the other account's Manager must be running");

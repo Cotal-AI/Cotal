@@ -97,6 +97,7 @@ export {
   IdpDeviceAuthorizationRefusedError,
   IdpSessionRejectedError,
   IdpRateLimitedError,
+  IdpTokenServerError,
   type IdpSession,
   type IdpLoginPins,
   type StagedIdpSession,

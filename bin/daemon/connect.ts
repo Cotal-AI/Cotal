@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { base64url, decodeJwt, decodeProtectedHeader } from "jose";
 import { assertLifecycleToken, isAccountNkey, mintLifecycleUid, resolveAuthProvider } from "@cotal-ai/core";
 import { claimIdentityRecord, codeSpan, findMesh, findPreparedSpace, hasUserAuthState, homeCotalDir, isDiskFull, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { fetchIdpJwt, IdpSessionRejectedError, IdpUnreachableError, loadIdpSession } from "@cotal-ai/auth";
+import { fetchIdpJwt, IdpRateLimitedError, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession } from "@cotal-ai/auth";
 import type { ConnectCheckResult } from "./protocol.js";
 import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
@@ -117,8 +117,9 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
   catch (e) {
     if (e instanceof IdpSessionRejectedError) return { outcome: "not-signed-in", space, message: SENTENCE["not-signed-in"],
       remedy: `run ${codeSpan(daemonCommandCopy("login", home, [["--idp", ua.idp.url]]))}` };
-    if (e instanceof IdpUnreachableError) return { outcome: "unreachable", space, message: "the space's sign-in provider could not be reached" };
-    if ((e as { httpStatus?: number } | null)?.httpStatus === 403) observeRefusal?.("sign-in-required");
+    // A busy or failing provider keeps the sign-in, as the account poll does. Only a 401 ends it.
+    if (e instanceof IdpUnreachableError || e instanceof IdpRateLimitedError || e instanceof IdpTokenServerError)
+      return { outcome: "unreachable", space, message: "the space's sign-in provider could not be reached" };
     return { outcome: "refused", space, message: "the space's sign-in provider gave an answer the daemon cannot use" };
   }
 
