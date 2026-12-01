@@ -140,8 +140,9 @@ mod configured {
             }
         };
         // The executable cannot change location during this process. This is
-        // independent of a dismissed move offer and never grants admission.
-        if matches!(crate::native_presence::transient(app), Ok(true)) {
+        // independent of a dismissed move offer and never grants admission. It is the updater's own
+        // location rule, so the gate in updater_location and this mark always agree.
+        if matches!(crate::native_presence::update_needs_move(app), Ok(true)) {
             if let Ok(mut pending) = state.pending.lock() { pending.view.move_required = Some(true); }
         }
         // A window opened while setup still runs must not read the update result: setup has not written it

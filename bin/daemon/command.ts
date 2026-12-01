@@ -867,7 +867,7 @@ async function run(args: ParsedArgs): Promise<void> {
     const result = reply.result;
     writeResult(presentationOf(args.values), { command: "daemon spaces", target: null, result,
       ...(result.refresh === "not-signed-in"
-        ? { failure: new CommandFailure("refused", "AUTH_REQUIRED", "No provider is signed in; no catalog refresh was attempted", { remedy: "run `cotal daemon login --idp <url>` before refreshing catalogs" }) }
+        ? { failure: new CommandFailure("refused", "AUTH_REQUIRED", "No provider is signed in; no catalog refresh was attempted", { remedy: `run ${codeSpan(daemonCommandCopy("login", home, [["--idp", "<url>"]]))} before refreshing catalogs` }) }
         : result.refresh === "failed" || result.refresh === "partial" || result.unreadable > 0 ? { partial: { message: "Some catalogs or registrations could not be read or applied", remedy: "inspect the recorded conflicts before retrying the refresh" } } : {}),
     }, () => ({ sections: [{ title: "Spaces", blocks: [
       { kind: "fields", rows: result.spaces.map((space): [string, string] => [space.space, `${space.label} (${space.mode})`]) },
@@ -879,7 +879,7 @@ async function run(args: ParsedArgs): Promise<void> {
     const { paths, home } = resolveTarget(args);
     const result = await startInstalled(paths, home, undefined, undefined, true);
     writeResult(presentationOf(args.values), { command: "daemon start", target: { unit: result.unit }, result }, () => ({ sections: [
-      { title: "Start requested", blocks: [{ kind: "lines", lines: [{ text: "The background service is set to start on its own again, and it received the start request. Check `cotal daemon status` for readiness; no connection is assumed.", tone: "hint" }] }] },
+      { title: "Start requested", blocks: [{ kind: "lines", lines: [{ text: `The background service is set to start on its own again, and it received the start request. Check ${codeSpan(daemonCommandCopy("status", home))} for readiness; no connection is assumed.`, tone: "hint" }] }] },
     ] }));
     return;
   }

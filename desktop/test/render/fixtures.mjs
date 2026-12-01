@@ -1008,6 +1008,18 @@ export const scenarios = [
       await page.locator("#update-banner:visible").waitFor();
       assert.equal(await page.locator("#update-banner-copy").textContent(), "Cotal 0.161.0 is available. Move Cotal to Applications to update it.");
     } },
+  // A move only an administrator or Finder can finish leaves no button, but the banner keeps saying why,
+  // never a bare "available" line.
+  ...[["MOVE_NOT_PERMITTED", "Ask an administrator to install Cotal in Applications, then open it from there."], ["MOVE_OPEN_FAILED", "Cotal is in Applications but could not be opened from here. Open it from Applications in Finder."]].map(([code, reason]) => ({
+    name: `banner-move-no-step-keeps-reason-${code.toLowerCase().replaceAll("_", "-")}`,
+    state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, moveError: `${code}: native sentence`, appUpdate: { phase: "available", version: "0.161.0", moveRequired: true } },
+    act: async page => { await page.locator("#update-banner").getByRole("button", { name: "Move to Applications" }).click(); },
+    expect: async page => {
+      await page.locator("#update-banner:visible").waitFor();
+      assert.equal(await page.locator("#update-banner-copy").textContent(), `Cotal 0.161.0 is available. ${reason}`);
+      assert.deepEqual(await page.locator("#update-banner button:visible").allTextContents(), ["Later"], "no action that cannot work; Later still closes the banner");
+    },
+  })),
   // A failed update's reason on the main screen ends with the step that retries it.
   { name: "banner-restart-failed-says-retry", state: { installed: true, signedIn: true, connected: true, autoUpdates: false, update, appUpdate: { phase: "ready", version: "0.161.0" },
       applyResult: { phase: "failed", version: "0.161.0", reason: "The update file could not be verified" } },

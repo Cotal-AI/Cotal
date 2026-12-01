@@ -287,9 +287,10 @@ foreach ($kind in $(if ($LoginScopeOnly) { @('nsis') } else { @('nsis', 'msi') }
       $p.WaitForExit()
     }
     if ($p.ExitCode -notin @(0, 3010)) {
-      # The NSIS uninstaller's refusal (21) records which step refused and the line it printed.
+      # The NSIS uninstaller's refusal (21) records which step refused and the line it printed. Only the
+      # nsis pass reads it: the msi pass runs after it, and a record left by an NSIS refusal is not its reason.
       $why = Join-Path $env:LOCALAPPDATA 'CotalSetup\uninstall-message.txt'
-      $reason = if (Test-Path -LiteralPath $why) { ": $((Get-Content -Raw -LiteralPath $why).Trim())" } else { '' }
+      $reason = if ($kind -eq 'nsis' -and (Test-Path -LiteralPath $why)) { ": $((Get-Content -Raw -LiteralPath $why).Trim())" } else { '' }
       throw "$kind uninstall exited $($p.ExitCode)$reason"
     }
     foreach ($link in $links) { if (Test-Path $link) { throw "Shortcut remains: $link" } }

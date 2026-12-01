@@ -56,7 +56,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertSmokeSandboxDown, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
@@ -822,6 +822,17 @@ try {
     check("with no sign-in, up starts the other members and names cotal login first",
       up2.status === 4 && field(up2.out, "Native code", "AUTH_REQUIRED") && plain(up2.out).includes(`\nNext\n  cotal login --idp ${base}, then`), up2.out);
     const scopedUp = ["up", "--root", root2, "--space", SPACE, "--seat-cap", "3", "--json"];
+    check("the first partial start names the confirmed absence in its summary", up2.status === 4 && plain(up2.out).replace(/\s+/g, " ").includes("started its other members; no user is signed in for this space"));
+    // An empty directory in place of the cache makes the local read fail without creating a session.
+    const cacheDir = join(home2, "idp-sessions.json");
+    mkdirSync(cacheDir, { mode: 0o700 });
+    try {
+      const unreadable = await cotal(scopedUp, { cwd: home2, env });
+      const envelope = JSON.parse(unreadable.out.split("\n").find(line => line.startsWith("{")) ?? "null");
+      check("a reused stack with unreadable sign-in state does not report a missing login or grant", unreadable.status === 4 && envelope?.error?.code === "OPERATION_PARTIAL"
+        && envelope.error.message.includes("already running and were reused; this machine's login for the space could not be read")
+        && !envelope.error.message.includes("no signed-in, granted login exists") && !existsSync(managerPid));
+    } finally { rmdirSync(cacheDir); }
     const partial = await cotal(scopedUp, { cwd: home2, env });
     const retryUp = /then run `cotal ([^`]+)` again/.exec(partial.out)?.[1];
     const copiedUp = retryUp === scopedUp.join(" ") ? await cotal(retryUp.split(" "), { cwd: home2, env }) : undefined;

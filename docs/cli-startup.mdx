@@ -857,8 +857,9 @@ startup. No user caller is replaced by a static or borrowed caller.
 
 The manager requires an existing signed-in, granted CLI login. First enable can therefore start
 the other members and return partial `OPERATION_PARTIAL` with native cause `AUTH_REQUIRED`, while
-leaving the manager unattempted. Sign in with the named provider, obtain the required grant, then
-follow the suggested startup command. When you started from another folder with `--root`, the retry
+leaving the manager unattempted. The summary says why: the login is missing, its grant is missing,
+the provider rejected it, or the local login state could not be read. Follow the recovery step for
+that finding before retrying. When you started from another folder with `--root`, the retry
 keeps that project and space. It also keeps your manager settings and output format. Before it starts the manager, `up`
 confirms the cached sign-in with its IdP. A sign-in the IdP rejects because it expired or was
 revoked counts as none: the manager is not attempted, and Next names `cotal login --idp <base>`,

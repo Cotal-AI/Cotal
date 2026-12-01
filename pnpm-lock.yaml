@@ -123,6 +123,9 @@ importers:
       '@cotal-ai/manager':
         specifier: workspace:*
         version: link:../implementations/manager
+      '@cotal-ai/owner-session':
+        specifier: workspace:*
+        version: link:../packages/owner-session
       '@cotal-ai/registry':
         specifier: workspace:*
         version: link:../implementations/registry
@@ -595,6 +598,9 @@ importers:
       '@cotal-ai/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@cotal-ai/owner-session':
+        specifier: workspace:*
+        version: link:../../packages/owner-session
       '@cotal-ai/workspace':
         specifier: workspace:*
         version: link:../../packages/workspace
@@ -650,6 +656,9 @@ importers:
       '@cotal-ai/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@cotal-ai/owner-session':
+        specifier: workspace:*
+        version: link:../../packages/owner-session
       '@cotal-ai/seat':
         specifier: workspace:*
         version: link:../../packages/seat
@@ -1150,6 +1159,9 @@ importers:
       '@cotal-ai/core':
         specifier: workspace:*
         version: link:../core
+      '@cotal-ai/owner-session':
+        specifier: workspace:*
+        version: link:../owner-session
       '@nats-io/jetstream':
         specifier: 3.4.0
         version: 3.4.0
