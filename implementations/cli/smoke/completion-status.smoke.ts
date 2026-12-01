@@ -949,6 +949,12 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const r = offered([...words]);
     check(`${words.join(" ")} offers ${values.length ? values.join(" ") : "nothing for a space that does not resolve"}`, exactly(r, [...values]), shown(r));
   }
+  for (const [space, flag, value] of [["rr", "channel", "review"], ["cc", "role", "default"]] as const) {
+    const words = ["send", "--space", space], cursor = `--${flag}=${value[0]}`;
+    const attached = offered(words, cursor), positional = offered([...words, "--"], cursor);
+    check(`send completes an attached ${flag} as one word`, exactly(attached, [`--${flag}=${value}`]), shown(attached));
+    check(`send does not complete ${flag} in a positional body`, exactly(positional, []), shown(positional));
+  }
   // A catalog file name holding a control character is not offered: the shell would write it to the
   // terminal, and a newline or tab would forge another candidate or the directive line.
   const agents = join(prepared, ".cotal", "agents");
