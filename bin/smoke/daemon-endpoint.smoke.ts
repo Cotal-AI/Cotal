@@ -65,6 +65,12 @@ const root = mkdtempSync(join(process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir(), "c
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
 chmodSync(root, 0o700);
 const runtime = (name: string) => { const r = join(root, name); mkdirSync(r, { mode: 0o700 }); return r; };
+// The lifetime lock follows the Cotal home, not XDG_RUNTIME_DIR. CLI telemetry follows HOME.
+const home = runtime("home");
+process.env.HOME = home;
+process.env.COTAL_HOME = join(home, ".cotal");
+process.env.XDG_CONFIG_HOME = join(home, ".config");
+process.env.DO_NOT_TRACK = "1";
 // Linux paths always carry the socket directory; only a Windows pipe has none.
 const paths = (rt: string) => { const p = daemonPaths({ XDG_RUNTIME_DIR: rt }); return { ...p, dir: p.dir! }; };
 
@@ -80,11 +86,13 @@ try {
     check("E1 `cotal daemon status` is a registered verb (not an unknown-command refusal)", !/unknown command/i.test(cli.stdout + cli.stderr), (cli.stdout + cli.stderr).slice(0, 300));
     check("E1 with no daemon it refuses TARGET_UNAVAILABLE / NOT_RUNNING", doc.outcome === "refused" && doc.error?.code === "TARGET_UNAVAILABLE" && doc.error?.cause?.code === "NOT_RUNNING", { status: cli.status, doc });
     check("E1 refusal exits 2 (boundary refusal)", cli.status === 2, cli.status);
+    check("E1 the CLI created no telemetry identity", !existsSync(join(home, ".cotal", "telemetry.json")));
   }
 
   // ---- E2: positive lifecycle ----
   {
     const p = paths(runtime("e2"));
+    if (p.lock !== join(home, ".cotal", "daemon", "daemon.lock")) throw new Error("E2 lifetime lock is outside the fixture home");
     const d = await serveDaemon({ paths: p, version: "0.0.0-smoke", peerUid });
     check("E2 dir created 0700 and socket bound 0600, both owned by this uid", d.dirOutcome === "created" && mode(p.dir) === "0700" && mode(p.socket) === "0600" && lstatSync(p.socket).uid === uid && lstatSync(p.socket).isSocket());
     const counters: ClientCounters = { bytesWritten: 0 };
