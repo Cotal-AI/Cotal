@@ -181,6 +181,11 @@ function reconcileInstalledLinuxPolicy(): void {
   catch { /* Unreachable or modified units retain their existing policy without failing update. */ }
 }
 
+function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown }) {
+  if (!reply.ok) throw new Error(reply.error ?? "hosted Manager status did not answer");
+  return reply.data as { agentCount?: number; custody?: string; version?: unknown };
+}
+
 function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: string }, running: unknown, current: string): boolean {
   if (connectorConfigDir() !== globalConfigDir() || running === current) return false;
   const version = typeof running === "string" ? running : "at an unidentified version";
@@ -646,8 +651,7 @@ const composed: Command = { ...command, async run(args) {
         const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
         return askManager({ versionSkew: (text: string) => text, roster: async () => [] }, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
       });
-      if (!reply.ok) throw new Error(reply.error ?? "hosted Manager status did not answer");
-      const status = reply.data as { agentCount?: number; custody?: string; version?: unknown };
+      const status = hostedUpdateStatus(reply);
       if (packageCheck === "offline" && !staged && olderHostedManagerSharesPrefix(manager, status.version, updateRuntime.version())) return "legacy";
       if (status.custody === "legacy" && status.agentCount !== 0) {
         const instanceId = manager.instanceId;
