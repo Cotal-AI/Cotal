@@ -91,7 +91,7 @@ if (SUBCOMMAND === "auth-service") {
 type ChildProcess = import("node:child_process").ChildProcess;
 
 const { execFile, spawn } = await import("node:child_process");
-const { chmodSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+const { chmodSync, mkdirSync, mkdtempSync, renameSync, writeFileSync, rmSync, symlinkSync, unlinkSync } = await import("node:fs");
 const { tmpdir } = await import("node:os");
 const { join } = await import("node:path");
 const { createServer } = await import("node:http");
@@ -462,6 +462,21 @@ try {
   const unknownAgent = await post(`${PUBLIC}/exchange`, { owner: OWNER, actor: "ghost", actorToken: secret.actorToken });
   check("an unknown agent is refused with the SAME sentence (no existence oracle)",
     unknownAgent.status === 401 && unknownAgent.body.error === wrongSecret.body.error, { unknownAgent: unknownAgent.body, wrongSecret: wrongSecret.body });
+  for (const [label, folder] of [["managed", managedActorLedgerDir(dir)], ["chat", join(dir, "chat-sessions")]] as const) {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const saved = `${folder}.saved`;
+    renameSync(folder, saved);
+    try {
+      symlinkSync(saved, folder, process.platform === "win32" ? "junction" : "dir");
+      try {
+        const unproven = { ...agentBody, actorToken: "wrong-secret" };
+        const replies = await Promise.all([unproven, { ...unproven, actor: "ghost" }].map((body) => post(`${PUBLIC}/exchange`, body)));
+        check(`linked ${label} row space sends the ordinary pre-secret 401 without the authority path`,
+          replies.every(({ status, headers, body }) => status === 401 && headers.get("retry-after") === null &&
+            JSON.stringify(body) === JSON.stringify(unknownAgent.body)), replies.map(({ status, body }) => ({ status, body })));
+      } finally { unlinkSync(folder); }
+    } finally { renameSync(saved, folder); }
+  }
   if (!canTestFolderPermissions) {
     console.warn("SKIP: public exchange row-space EACCES needs an unprivileged user");
   } else {
@@ -897,7 +912,7 @@ try {
 }
 
 // Counts, not just "no failures": a cell that stops running stops protecting anything.
-const EXPECTED = canTestFolderPermissions ? 128 : 127;
+const EXPECTED = canTestFolderPermissions ? 130 : 129;
 console.log(`\nremote-exchange smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED) {
   console.log(`  ✗ FAIL: expected ${EXPECTED} cells, ran ${pass + fail} - a cell was added or silently skipped`);
