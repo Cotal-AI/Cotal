@@ -1,6 +1,6 @@
 # Access rules for every entity
 
-Status: design draft, revision 29, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 30, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
@@ -10,7 +10,7 @@ re-pinned in revision 27, the `AGENT_COMMANDS` range included, are at aa8c6ee6d2
 general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities
 and we have access, and somehow it needs to be general."
 
-Revision 29 answers the second read of the SPEC text drawn from revision 27. The earlier revisions are in
+Revision 30 answers the third read of the SPEC text drawn from revision 27. The earlier revisions are in
 the pull request's history. What happens when a space turns scoped discovery on, in short: an agent's
 event posts move to a rail of their own that no channel pattern covers, retained reads under a channel
 pattern and of event channels go through the trusted history reader, and the size bound is on before any
@@ -1183,8 +1183,8 @@ by its recorded source, as "Where a grant comes from" says for each contributor:
 the action, an admission by `access` on the endpoint. Either is limited by the proved service owner's
 authority and by the existing request-form ceiling: rail, route, target mode and instance. So when
 service owner Ana admits Bo's agent to a form that exists, the answer is yes although Bo holds no such
-call, and Bo's forbid still wins. That is how endpoint caller grants work on main, and for the other
-kinds it is the recommended answer to decision 10. A rule never creates a request form the ceiling
+call, and Bo's forbid still wins. That is the
+recommended answer to decision 10. A rule never creates a request form the ceiling
 lacks. A command list selects commands and nothing else: it does not turn a grant pinned to one instance
 into a class-wide one. `"*"` and a class-wide command cover later registrations only when the service
 owner's authority covers them. Otherwise the authority fences the new registration until the rule is
@@ -1256,9 +1256,12 @@ reissue, computed against policy when it goes out and replaced by a later change
 write that only withdraws access, a loss nobody wrote and a change with no compiled effect always
 proceed. Revocation and eviction never wait for a batch. A reissue that waits takes effect by the
 subject's next scheduled renewal or wake at the latest, which issues against current policy under the
-client exchange limit, and the write's answer says the change is committed and by when it takes effect.
-A loss no member requested is charged to nobody, and an activation is charged under rule 7: each follows
-a write or a lifecycle that the budget or the connect limits already bounded, and a space that accepts
+client exchange limit, and the write's answer says the change is committed and by when it takes effect:
+the renewal time the authority recorded for the subject's current credential, or its next connect for a
+principal that is asleep or offline. A reconnect that follows an eviction for a policy change spends the
+reissue budget and no connect bucket, and the authority recognizes it by the eviction it recorded. A
+loss no member requested is charged to nobody, and an activation is charged under rule 7: each follows a
+write or a lifecycle that the budget or the connect limits already bounded, and a space that accepts
 policy writes enforces those limits. The numbers are deployment settings, and a later SPEC revision
 gives defaults. The authority reports both limits and the window in the space owner's access state, so a
 test can drive one member's writes to the refusal and check that withdrawals still proceed and another
