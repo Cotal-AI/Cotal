@@ -4624,7 +4624,9 @@ if (result.status === 0 && args[0] === 'install' && args.includes('-g') && args.
 let receipt = ''; const original = process.stdout.write.bind(process.stdout);
 process.stdout.write = text => { receipt += String(text); return true; };
 await executionPreinstall(process.argv[2]); process.stdout.write = original;
-const fs = await import('node:fs'); fs.writeFileSync(${JSON.stringify(rootEntered)}, JSON.stringify({pid:process.pid,checkpoint:'target-preinstall-receipt',receipt:JSON.parse(receipt.split('\\n').find(line=>line.startsWith('COTAL_PREINSTALL_RESULT ')).slice('COTAL_PREINSTALL_RESULT '.length))}));
+const fs = await import('node:fs'); const marker = ${JSON.stringify(rootEntered)}, staged = marker + '.' + process.pid;
+fs.writeFileSync(staged, JSON.stringify({pid:process.pid,checkpoint:'target-preinstall-receipt',receipt:JSON.parse(receipt.split('\\n').find(line=>line.startsWith('COTAL_PREINSTALL_RESULT ')).slice('COTAL_PREINSTALL_RESULT '.length))}), {flag:'wx',mode:0o600});
+fs.renameSync(staged, marker);
 const deadline=Date.now()+120000; while(!fs.existsSync(${JSON.stringify(rootRelease)})){if(Date.now()>deadline)throw Error('MANUAL_ADMISSION_HOLD_TIMEOUT');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);}
 process.stdout.write(receipt);
 `)});
