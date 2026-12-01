@@ -323,7 +323,13 @@ A retained native start, stop or reseed action is reported as partial by
 require the exact owned receipt and current native unit observation. An older
 private store is reseeded while the unit is stopped, with a separate retained
 action and refreshed generation/tree digest before start. An unconfirmed seed
-is never retried. Restart uses the same exact stop and subsequent start; if
+is never retried. An attributed systemd invocation can be stopped even when
+systemd started it outside Cotal. `service status` shows a confirmed main-process
+exit without updating the instance record. A control command records a
+confirmed exit before acting on the stopped or failed unit. If the process
+exits before readiness, the controller returns a failed start and allows a
+new attempt once it confirms the exit belongs to the submitted start.
+Restart uses the same exact stop and subsequent start; if
 start does not confirm, the stopped original remains in its result.
 Uninstall retains a step before disable, exact unit unlink, reload, private
 tree removal and receipt deletion. A non-confirming step remains visible in
@@ -342,8 +348,9 @@ recorded direct-process unit it also requires no retained installation or
 removal intent, the current native unit invocation and matching physical
 fragment before replacing itself with the saved executable. It does not fork a detached
 wrapper or retry execution. A starting record does not establish successful replacement or
-readiness; an interrupted replacement remains unknown. A later unit invocation refuses an
-unsettled starting, stopping or unknown attempt instead of replacing its request.
+readiness. A later invocation can replace a starting record when the exact
+prior process has ended and systemd identifies a different invocation. A live
+or unconfirmed prior process and a retained uncertain action still block replacement.
 Install dry-run makes only the bounded native directory read above; uninstall
 dry-run reads the exact recorded unit and private-store directory. Neither
 allocates an instance, enables autostart nor removes a receipt or unit.
