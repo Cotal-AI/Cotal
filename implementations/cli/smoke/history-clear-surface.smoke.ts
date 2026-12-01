@@ -52,8 +52,8 @@ process.env.COTAL_HOME = join(home, ".cotal");
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_RUNTIME_DIR: join(home, "runtime"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
-const run = (args: string[], cwd = root, extraEnv: NodeJS.ProcessEnv = {}) => {
-  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 120_000 });
+const run = (args: string[], cwd = root, extraEnv: NodeJS.ProcessEnv = {}, preload?: string, timeout = 120_000) => {
+  const r = spawnSync(process.execPath, [...(preload ? ["--import", preload] : []), BIN, ...args], { cwd, env: { ...env, ...extraEnv }, encoding: "utf8", timeout });
   let envelope: Envelope | undefined;
   try { envelope = JSON.parse(r.stdout ?? "") as Envelope; } catch { envelope = undefined; }
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", envelope };
@@ -67,6 +67,46 @@ const tlsOperations = [
   ["channel", "defaults", "--no-replay"],
   ["channel", "remove", "tls-policy", "--purge", "--yes"],
 ];
+
+function checkOperationTls(dir: string, server: string, space: string, ca: NodeJS.ProcessEnv): void {
+  const observed = join(dir, "tls-options");
+  const hook = join(dir, "observe-dial.mjs");
+  writeFileSync(hook, `
+    import { registerHooks } from "node:module";
+    import { appendFileSync } from "node:fs";
+    globalThis[Symbol.for("cotal.smoke.observe.tls")] = (options) => {
+      if (options.servers === ${JSON.stringify(server)}) {
+        const kind = options.name ? 'named' : 'bare';
+        appendFileSync(${JSON.stringify(observed)}, kind + ':' + (options.tls != null ? "required" : "optional") + "\\n");
+      }
+    };
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier !== "@nats-io/transport-node") return next(specifier, context);
+      const { url } = next(specifier, context);
+      const source = 'export * from ' + JSON.stringify(url) + '; import { connect as realConnect } from ' + JSON.stringify(url) + ';'
+        + 'export function connect(options) { globalThis[Symbol.for("cotal.smoke.observe.tls")](options); return realConnect(options); }';
+      return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };
+    } });
+  `);
+  for (const args of tlsOperations) {
+    writeFileSync(observed, "");
+    const reply = run([...args, "--space", space], dir, ca, hook);
+    const dials = readFileSync(observed, "utf8").trim().split("\n").filter(Boolean);
+    check(`${args.slice(0, 2).join(" ")} requires TLS on preflight and every operation dial`,
+      reply.status === 0 && dials.length >= 2 && dials.every((dial) => dial.endsWith(":required")), { ...shown(reply), dials });
+  }
+  writeFileSync(observed, "");
+  const seeded = run(["send", "-c", "general", "console fixture", "--space", space], dir, ca, hook);
+  const sendDials = readFileSync(observed, "utf8").trim().split("\n").filter(Boolean);
+  check("send seeds the live space and requires TLS on its registry dial", seeded.status === 0
+    && sendDials.length >= 3 && sendDials.every((dial) => dial.endsWith(":required")), { ...shown(seeded), dials: sendDials });
+  writeFileSync(observed, "");
+  const console = run(["console", "--plain", "--space", space], dir, ca, hook, 8_000);
+  const dials = readFileSync(observed, "utf8").trim().split("\n").filter(Boolean);
+  check("the passive console opens an observer that requires recorded TLS", dials.includes("named:required")
+    && dials.length >= 2 && dials.every((dial) => dial.endsWith(":required"))
+    && console.stdout.includes(`watching space ${space}`), { ...shown(console), dials });
+}
 
 async function checkRecordedTls(): Promise<void> {
   for (const transport of ["plaintext", "tls-required"] as const) {
@@ -93,7 +133,12 @@ async function checkRecordedTls(): Promise<void> {
         const reply = run([...args, "--space", space], dir, ca);
         check(`${args.slice(0, 2).join(" ")} works with the ${transport} record`, reply.status === 0, shown(reply));
       }
-      if (transport !== "plaintext") continue;
+      if (transport === "tls-required") {
+        const recordedServer = `nats://127.0.0.1:${port}`;
+        recordMesh({ space, server: recordedServer, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), tlsRequired: true });
+        checkOperationTls(dir, recordedServer, space, ca);
+        continue;
+      }
       recordMesh({ space, server, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), tlsRequired: true });
       for (const args of tlsOperations) {
         const reply = run([...args, "--space", space], dir);

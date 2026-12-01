@@ -45,7 +45,7 @@ async function readMembers(values: Values, channel: string, presentation: Presen
   const user = connection.bearer ? await (state ? userViewAuthOrThrow : userViewAuthOrExit)(connection, "admin") : undefined;
   let opened = false;
   const ep = new CotalEndpoint({
-    space: connection.space, servers: connection.server,
+    space: connection.space, servers: connection.server, tls: connection.tls,
     ...(user ? { bearer: user.source, sentinelCreds: user.sentinelCreds, card: { owner: user.owner, actor: user.actor, name: "channel-members", kind: "endpoint" as const } }
       : { creds: connection.creds, card: { name: "channel-members", kind: "endpoint" as const } }),
     channels: [], consume: false, registerPresence: false, watchPresence: true,

@@ -111,7 +111,7 @@ export function validateCleanArguments(args: ParsedArgs): void {
 
 /** `cotal clean <history|store|all>` - one configurable cleanup verb.
  *   - `history`: purge the retained message backlog on the RUNNING broker (CHAT, plus DMs with
- *     `--dms`) via the least-privilege purger cred. `cotal history clear` is a thin alias.
+ *     `--dms`) via the least-privilege purger cred. `cotal history clear` is the structured history command.
  *   - `store`: delete the STOPPED mesh's JetStream store (`.cotal/nats` or `--store-dir`) - streams,
  *     durables, and messages. The reset for stale on-disk state (e.g. durables minted by an older,
  *     incompatible protocol generation). A store directory that holds anything else is refused.
