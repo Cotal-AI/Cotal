@@ -653,14 +653,16 @@ For inventory, `--server` and `--creds` require `--live`.
 `endpoint --live` adds authorized native service-registration metadata to the local reference
 inventory. It uses the existing scoped service-record read rows, without adding grants or reading
 message bodies. The SDK paginates the filtered metadata list; per-key spec/status reads come from
-the leader. The list can lag concurrent changes and is not an atomic whole-space snapshot.
+the leader. The list shows native classes under their full endpoint names, including dots.
+The list can lag concurrent changes and is not an atomic whole-space snapshot.
 
 The snapshot reads at most 1000 registration keys. Omitted keys, unreadable records or unavailable
-registry access make the requested live portion partial and return exit 4, while preserving the
-local references. If a broker connection fails, the report shows the diagnostic and any recovery
-step. If the selected local space was stopped, the report names the completed stop and the project
-folder where you can restart it. If an explicit `--server` does not answer and the selected space has a recorded
-broker, the report suggests dropping `--server` and using the named `--space` on the retry.
+registry access make the requested live portion partial and return exit 4. The report keeps saved
+references and any readable registrations. If a broker connection fails, the report shows the
+diagnostic and any recovery step. If the selected local space was stopped, the report names the
+completed stop and the project folder where you can restart it. If an explicit `--server` does not
+answer and the selected space has a recorded broker, the report suggests dropping `--server` and
+using the named `--space` on the retry.
 That keeps the inventory on the same space even if you selected a different one with `cotal use`.
 Status projection, reported state, process ownership and a serving response are separate.
 A registration row does not imply an active probe or process control.
