@@ -8421,7 +8421,7 @@ agent card (§6) are self-reported and MUST NOT enter the authority store or aff
 ### 15.1 Record schema
 
 Records are scoped to one authenticated space. The following JSON shapes are closed. All fields are
-required unless their presence depends on the selected variant. The authority sets `v`, the rule
+required except for the legacy assignment case below. The authority sets `v`, the rule
 `id`, writer identity, and timestamps. Timestamps are positive safe integers in Unix milliseconds.
 
 | Record | Fields | Key within the space |
@@ -8433,20 +8433,19 @@ A tag is `name` or `name:value`. Each component MUST match `[a-z0-9][a-z0-9_-]{0
 The limit is 64 ASCII bytes per component, or 129 bytes for a tag with a value. Tags compare
 exactly. The authority MUST reject invalid spellings, not normalize them. `writerOwner` is the
 person key of the writer if the writer is a person, or of the agent's owner at the time of the
-write. The authority derives it from the authenticated identity. Each owner may have at most 64
-assignments on an object. A person and their agents share that limit and share one assignment for
-the same tag. Different owners have separate assignments. An owner's assignments do not use
-another owner's quota on that object. A repeated add by the same owner MUST
-NOT replace the stored writer or timestamp. A tag remains visible on the object while any of
-its assignments remains, subject to the visibility rule in §15.2.
+write. The authority MUST derive it from the authenticated identity and MUST NOT store more than
+64 assignments for one owner on one object. A person and their agents share that limit and share
+one assignment for the same tag. Separate owners' assignments do not use each other's quota.
+A repeated add by the same owner MUST NOT replace `addedBy` or `addedAt`. A tag remains on the
+object while any of its assignments remains, subject to the visibility rule in §15.2.
 
 A legacy assignment with no stored `writerOwner` keeps its recorded writer and timestamp. A
 reader of this revision MUST derive its key from that writer's verified owner at the original
 write, not the current holder of a reusable alias. If that owner cannot be verified, the authority
-MUST fail closed for dependent policy. No assignment is rewritten at upgrade. An older reader
-sees only the original single assignment per object and tag in legacy storage. It cannot safely
-read multiple assignments or authorize using the new key. The authority MUST fence readers and
-writers that do not understand the owner key before enabling owner-keyed policy writes.
+MUST fail closed for dependent policy. Upgrade does not rewrite assignments or audit snapshots.
+An older reader sees only the original single assignment per object and tag in legacy storage.
+It cannot safely read multiple assignments or authorize using the new key. See §15.3 for
+mixed-version checks.
 
 `object` is `{ kind, id }`. The kind determines the exact shape of the stable ID:
 
@@ -8528,14 +8527,13 @@ their authority. An agent's management actions MUST stay within its own reach an
 past the person it acts for.
 
 `tags` permits adding and removing assignments on objects the caller can see, subject to the tag
-edit check below. Only the assignment's owner, the object's controller, or the space owner may
-remove it, and they MUST hold `tags`. The assignment's owner may act as a person or through an
-agent holding `tags`. The object's controller is a principal the authority recognizes as having
-control of that object, not merely visibility. Removal names one full assignment key and MUST
-NOT remove another assignment as a side effect. A tag is visible only to a caller who can see
-the object it is on. `access` permits writing and removing access rules within the caller's
-authorized reach. Neither permission
-grants access to the target by itself.
+edit check below. Only the owner identified by `writerOwner`, the object's controller, or the
+space owner may remove an assignment. The assigning owner may act as a person or through one of
+their agents. In every case the caller MUST hold `tags`. The object's controller is a principal
+the authority recognizes as having control of that object, not merely visibility. Removal names
+one full assignment key and MUST NOT remove another assignment as a side effect. A tag is visible
+only to a caller who can see the object it is on. `access` permits writing and removing access
+rules within the caller's authorized reach. Neither permission grants access to the target by itself.
 The authority MUST check these actions against committed policy before applying the proposed
 write. For an `access` check, the caller MUST be allowed to manage rules for the entire scope
 of `who` that the write governs, not only the subjects that match at the time of the write.
@@ -8547,12 +8545,13 @@ does not expand that reach: this test is on `who`, not `which`. The authority MU
 out-of-reach exact subject at write time and MUST restrict tag matches to the writer's reach at
 evaluation time. `which` can name a person without widening who the writer can govern. Removal
 requires the same delegation authority and reach as writing the rule. An agent acting for an
-ordinary member cannot remove a forbid the space owner or another member wrote. That same
-delegation check applies to editing a tag assignment that the forbid matches. Within its own
-owner's reach, an agent holding `access` can remove a forbid that restrains it if it could
+ordinary member cannot remove a forbid the space owner or another member wrote, or edit an
+assignment that such a forbid reads. Within its own owner's reach, an agent holding `access`
+can remove a forbid that restrains it if it could
 write that rule under the same delegation. It can remove a matching assignment if it also
-holds `tags` and passes the tag edit check below. A person who wants a restraint the agent
-cannot lift can withdraw `access` and `tags` from that agent. This is ordinary permission removal.
+holds `tags` and meets the assignment removal and tag edit checks. A person who wants a restraint
+the agent cannot lift can withdraw `access` and `tags` from that agent. This is ordinary permission
+removal.
 
 An **owner-wide rule** is one written by the space owner acting as a person, with a `who`
 selector that can reach a person or an agent the writer does not own. Only a space owner acting
@@ -8572,23 +8571,22 @@ rule that reads that assignment (§15.3). This requires a `who` or `which` tag s
 edited object's kind that names the tag, and an assignment owner within the rule's delegation
 reach. A rule does not block an edit of an assignment it cannot read. The authority MUST check
 the same delegation authority to write each such rule as if the editor were its author,
-including `access`, reach, and any additional action-specific restriction. The check MUST
-cover the full scope of the existing rule within its
-recorded reach, including eligible subjects that could match later, not a copy whose reach is
-narrowed to the editor's. For example, an ordinary member cannot edit a tag referenced by an
-owner-wide rule that reads the assignment. The check applies to both effects even when other
-required tags do not match or no principal's effective access would change. On a committed policy snapshot, an
-edit checks each distinct referencing rule once. A restart is not a reason to exclude a rule.
-A forbid remains subject to this check even after its author is deleted. The worst case is
-every rule in the space. The authority MUST refuse an edit if it cannot enumerate all
-rules that read the assignment or verify the editor's authority for each. The check and the
-write MUST use the same policy revision. If a concurrent write changes the candidate set or the
-editor's authority, the authority MUST recheck before commit.
+including `access`, reach, and any additional action-specific restriction. The check MUST cover
+the full scope of the existing rule within its recorded reach, including eligible subjects that
+could match later, not a copy whose reach is narrowed to the editor's. For example, an ordinary
+member cannot edit an assignment that an owner-wide rule reads. The check applies to both effects
+even when other required tags do not match or no principal's effective access would change. On a
+committed policy snapshot, an edit checks each distinct rule that reads the assignment once. A
+restart is not a reason to exclude a rule. A forbid remains subject to this check even after its
+author is deleted. The worst case is every rule in the space. The authority MUST refuse an edit
+if it cannot enumerate all rules that read the assignment or verify the editor's authority for
+each. The check and the write MUST use the same policy revision. If a concurrent write changes the
+candidate set or the editor's authority, the authority MUST recheck before commit.
 
-If any check fails for lack of authority, the authority MUST refuse before changing the tag. The
-later write interface MUST return an `EndpointReply` (§13.3) with `ok: false`, `error.code` set to
-`permission-denied`, an `error.message` naming the blocking rule ID, and `error.outcome` set to
-`not-executed`. An entry of `error.details` MUST be
+If a rule blocks the edit for lack of delegation authority, the authority MUST refuse before
+changing the assignment. The later write interface MUST return an `EndpointReply` (§13.3) with
+`ok: false`, `error.code` set to `permission-denied`, an `error.message` naming the blocking rule
+ID, and `error.outcome` set to `not-executed`. An entry of `error.details` MUST be
 `{ kind: "ai.cotal.access.tag-edit-rule", ruleId }`, naming one blocking rule by its stored ID.
 The detail MUST NOT include the rule's selectors, action, effect, or author. This reply does not
 grant access to the rule record.
@@ -8606,23 +8604,25 @@ does not enforce it. The evaluator decides access for a concrete subject, action
 space. A direct grant is the `may` form with exact `who` and `which` and goes through the same
 policy decision. Access given at launch is also a grant input, not an exception.
 
-For a subject-side rule, read only assignments from owner identities within the rule's recorded
-delegation reach. For an own-agent delegation, this means assignments of that owner only. A
-space-wide delegation can read assignments from all owners in the space. This reading rule is
-independent of which subjects match the rule at evaluation time.
+On either selector of a subject-side rule, the evaluator MUST read only assignments whose
+`writerOwner` falls within the rule's recorded delegation reach. A rule written under an
+own-agent delegation reads only assignments of that owner. A rule written under a space-wide
+delegation reads assignments of all owners in the space. The same scope applies regardless of
+which subjects match the rule at evaluation time.
 
 First determine the applicable forbids. A forbid matches using the stored selectors and reach,
 without testing whether its author or the tag writers hold the forbidden action. A tag in a
-forbid matches if the rule can read at least one assignment for that tag on the object. Then start with
-the space's independent grants, excluding forbidden access. An independent grant comes from the
+forbid matches if the rule can read at least one assignment for that tag on the object. Then start
+with the space's independent grants, excluding forbidden access. An independent grant comes from the
 space's authority or membership and does not depend on any rule. Launch and other delegated
 grants retain their existing authority limits. Add a delegated rule's grant only if its author and,
 for an agent subject, the subject's owner hold the concrete access. For each required tag on
-either side, at least one assignment the rule can read MUST have a writer who holds that
-access. An assignment from a writer who lacks access neither supplies nor invalidates another
-writer's authority. An exact selector adds no tag-writer check. Evaluate those caps against the same
-effective access, including forbids. Keep adding justified grants until there are no more. Rules that depend
-only on each other do not create authority. Loss of a prerequisite removes the access it supported.
+either side, at least one assignment the rule can read MUST name a writer in `addedBy` who holds
+that access. An assignment from a writer who lacks access neither supplies nor invalidates another
+writer's authority. An exact selector adds no tag-writer check. Evaluate those caps against the
+same effective access, including forbids. Keep adding justified grants until there are no more.
+Rules that depend only on each other do not create authority. Loss of a prerequisite removes the
+access it supported.
 
 An action is allowed only if at least one applicable source grants it and no applicable rule
 forbids it. A match on `may-not` overrides direct, launch, and rule grants, including exact grants
@@ -8647,6 +8647,10 @@ compatibility check on later starts, reconnects, and session renewal, before all
 authorization to resume. While any forbid is stored, the authority MUST refuse downgrade or
 restore to a reader that cannot enforce forbids. Restore MUST check for stored forbids before
 serving and MUST NOT treat a missing marker as permission to start an incompatible reader.
+
+Before enabling writes under the owner key, the authority MUST fence readers and writers that
+do not understand that key. The authority MUST refuse admission, downgrade, or restore to an
+incompatible reader or writer while owner-keyed policy is enabled or owner-keyed records exist.
 
 ### 15.4 Broker enforcement and reissue
 
