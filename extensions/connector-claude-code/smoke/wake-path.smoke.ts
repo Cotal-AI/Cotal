@@ -45,7 +45,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parsePrincipalKey } from "@cotal-ai/core";
 import { connect as rawConnect } from "@nats-io/transport-node";
 import { AUTOMATIC_QUEUE_STALL_MS, MeshAgent, registerCotalGatewayTools, registerCotalTools, startControlServer, cotalToolSpecs, type InboxItem } from "../../connector-core/dist/index.js";
-import { MAX_IN_FLIGHT } from "../../connector-core/src/agent-inbox-model.js";
+import { MAX_IN_FLIGHT } from "../../connector-core/dist/agent-inbox-model.js";
 import { createClaudeHandle, createWakePolicy } from "../src/hooks.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, controlTranscriptMac, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
