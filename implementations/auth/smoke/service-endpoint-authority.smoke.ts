@@ -62,7 +62,9 @@ async function authorityProxy(upstream: string) {
       const answer = await fetch(serviceAuthorityUrl(upstream), {
         method: req.method, headers, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}),
       });
-      res.writeHead(answer.status, Object.fromEntries(answer.headers));
+      const replyHeaders: Record<string, string> = {};
+      answer.headers.forEach((value, name) => { replyHeaders[name] = value; });
+      res.writeHead(answer.status, replyHeaders);
       res.end(Buffer.from(await answer.arrayBuffer()));
     } catch { res.writeHead(502).end(); }
   });
