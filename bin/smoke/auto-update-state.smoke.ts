@@ -3,7 +3,7 @@ import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { automaticUpdates } from "../daemon/auto-update.js";
@@ -72,5 +72,20 @@ try {
    assert.match(updater.status().lastResult, /Automatic installation is unavailable on freebsd in this release\. Run `cotal update --self` here/);
   }
  } finally { Object.defineProperty(process, "platform", platform); }
- emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally { await updater.close(); rmSync(home, { recursive: true, force: true }); }
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+ const fresh = mkdtempSync(join(tmpdir(), "autoupd-fresh-"));
+ process.env.COTAL_HOME = fresh;
+ process.env.npm_config_registry = "http://127.0.0.1:1";
+ chmodSync(fresh, 0o500);
+ const reports: string[] = [];
+ const unsaved = automaticUpdates({ version: "1.0.0", eligible: () => false, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
+ try {
+  assert.match(reports.join("\n"), /automatic updates paused/, "the first attempt write failed");
+  chmodSync(fresh, 0o700);
+  await new Promise(resolve => setTimeout(resolve, 31_000));
+  assert.equal(existsSync(join(fresh, "update-attempt.json")), true, "the scheduler saves its attempt record once the home accepts writes");
+  assert.ok(unsaved.status().nextAttempt, "a failed first attempt write does not pause automatic updates until a restart");
+ } finally { await unsaved.close(); chmodSync(fresh, 0o700); rmSync(fresh, { recursive: true, force: true }); }
+}
+emitSentinel({ passed: counted.cells(), failed: 0 });

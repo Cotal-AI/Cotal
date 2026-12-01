@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
 import { homeCotalDir, readUpdateSettings, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import { admitLaunchUpdate, launchUpdateResultPath, readLaunchUpdateResult } from "./update-launchd.js";
+import { superviseUpdater, UPDATER_EXPIRED, type UpdaterEnd } from "./updater-watchdog.js";
 
 admitLaunchUpdate(process.argv[2] ?? "");
 const attemptPath = join(homeCotalDir(), "update-attempt.json");
@@ -15,18 +16,16 @@ try {
     writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result: "automatic updates disabled before launchd handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
   } else {
     const log = openPrivateAppend(join(homeCotalDir(), "update-attempt.log"));
-    let code: number | null;
+    let ended: UpdaterEnd;
     try {
       ftruncateSync(log, 0);
-      code = await new Promise<number | null>((resolve, reject) => {
-        const child = spawn(process.execPath, [process.argv[3] ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), "update", "--self"], {
-          env: { ...process.env, COTAL_AUTO_UPDATE: "1", COTAL_NO_UPDATE_CHECK: "1" }, stdio: ["ignore", log, log],
-        });
-        child.once("error", reject);
-        child.once("close", resolve);
-      });
+      ended = await superviseUpdater(spawn(process.execPath, [process.argv[3] ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), "update", "--self"], {
+        env: { ...process.env, COTAL_AUTO_UPDATE: "1", COTAL_NO_UPDATE_CHECK: "1" }, stdio: ["ignore", log, log],
+      }));
     } finally { closeSync(log); }
-    if (code !== 0) throw new Error(`updater exited with ${code ?? "a signal"}; inspect update-attempt.log`);
+    if (ended.error) throw ended.error;
+    if (ended.expired) throw new Error(`${UPDATER_EXPIRED}; inspect update-attempt.log`);
+    if (ended.code !== 0) throw new Error(`updater exited with ${ended.code ?? "a signal"}; inspect update-attempt.log`);
   }
 } catch (error) {
   const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));

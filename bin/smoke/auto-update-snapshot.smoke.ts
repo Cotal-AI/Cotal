@@ -1,7 +1,7 @@
 import "../../implementations/cli/smoke/update-isolation.js";
 import assertions from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, linkSync, lstatSync, statSync, chmodSync, symlinkSync, realpathSync, renameSync, rmSync, unlinkSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, linkSync, lstatSync, statSync, chmodSync, symlinkSync, realpathSync, renameSync, rmSync, unlinkSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
@@ -203,6 +203,13 @@ try {
     const existing = snapshotUpdateClosure();
     assert.equal(statSync(config).mode & 0o777, 0o755);
     existing.discard();
+    if (process.getuid?.() !== 0) {
+      mkdirSync(seed, { recursive: true, mode: 0o700 });
+      writeFileSync(join(seed, "unreadable"), "copy fails here", { mode: 0 });
+      assert.throws(() => snapshotUpdateClosure(), /EACCES/);
+      assert.deepEqual(readdirSync(config).filter(name => name.startsWith(".update-snapshot-")), [], "a failed copy removes its partial snapshot");
+      rmSync(seed, { recursive: true, force: true });
+    }
   }
   for (const dir of [seed, extensions]) { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(join(dir, "stamp"), "previous"); }
   const snapshot = snapshotUpdateClosure();

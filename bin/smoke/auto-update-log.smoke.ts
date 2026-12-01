@@ -52,6 +52,32 @@ try {
  assert.match(ended.result, /^updater ended with 3: refused here$/);
  assert.equal(ended.failures, 1, "an updater that records no outcome counts as a failure");
 } finally { await staged.close(); Reflect.deleteProperty(globalThis, identity); rmSync(prefix, { recursive: true, force: true }); }
+// A hung updater is ended at its deadline. Only the process this scheduler started is signalled.
+const hungPrefix = realpathSync(mkdtempSync(join(tmpdir(), "autoupd-hung-")));
+const hungPid = join(home, "hung-updater.pid");
+Reflect.set(globalThis, identity, Object.freeze({
+ logicalEntry: entry(join(hungPrefix, "lib/node_modules/cotal-ai"), `require("node:fs").writeFileSync(${JSON.stringify(hungPid)}, String(process.pid)); setInterval(() => {}, 1000);`),
+ loadedEntry: entry(join(hungPrefix, "lib/.cotal-generations", "0".repeat(32), "cotal-ai"), ""),
+}));
+writeFileSync(join(home,"update-attempt.json"),JSON.stringify({version:"99.0.0",failures:0,result:"due",next:0}));
+// Shorten only the 30-minute updater deadline so the cell observes it.
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = ((fn: () => void, ms?: number, ...rest: unknown[]) => realSetTimeout(fn, ms === 30 * 60_000 ? 2000 : ms, ...rest)) as typeof setTimeout;
+const hung = automaticUpdates({version:"1.0.0",eligible:()=>true,prepare:async()=>{},abort:async()=>{},report:()=>{}});
+try {
+ await new Promise(resolve=>realSetTimeout(resolve,40000));
+ assert.ok(existsSync(hungPid), "the hung updater started");
+ assert.equal(hung.updating(), false, "a hung updater does not keep the scheduler busy past its deadline");
+ const ended = JSON.parse(readFileSync(join(home,"update-attempt.json"),"utf8"));
+ assert.match(ended.result, /^updater did not finish within 30 minutes and was stopped/);
+ assert.equal(ended.failures, 1, "an updater stopped at its deadline counts as a failure");
+ assert.throws(() => process.kill(Number(readFileSync(hungPid, "utf8")), 0), /ESRCH/, "the hung updater was ended");
+} finally {
+ globalThis.setTimeout = realSetTimeout;
+ await hung.close();
+ if (existsSync(hungPid)) try { process.kill(Number(readFileSync(hungPid, "utf8")), "SIGKILL"); } catch { /* already ended */ }
+ Reflect.deleteProperty(globalThis, identity); rmSync(hungPrefix, { recursive: true, force: true });
+}
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 let mac: ReturnType<typeof automaticUpdates> | undefined;
 try {

@@ -103,7 +103,8 @@ cannot update itself from this account and no changes were made. The original re
 command remain in the refusal. A failure after update work begins can still have an unknown outcome.
 When the daemon's automatic update on Linux meets this refusal, it records the same sentence once,
 does not count a failed attempt and schedules no retry. After the installation changes, a successful
-`cotal update` records a new result and automatic updates resume.
+`cotal update` or `cotal update --self` records a new result and automatic updates resume, also when
+the release was already current.
 Update attempts, successful publications and daemon startup retire abandoned staging and completed
 transactions under the update lock. All execution generations remain, including earlier generations
 that loaded processes may still use. Another account's store is untouched; a cleanup warning does not fail the update.

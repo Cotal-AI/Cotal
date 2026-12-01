@@ -50,6 +50,13 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
        for (const k of Object.keys(m[field] ?? {})) if (k.startsWith('@cotal-ai/')) m[field][k] = ver;
       }
       writeFileSync(mf, JSON.stringify(m, null, 2) + '\n');
+      // The retained workflow worker names its package version in a checked header.
+      const worker = join(pkgRoot, 'dist/engine/worker-entry.retained.js');
+      if (existsSync(worker)) {
+       const bytes = readFileSync(worker);
+       const code = bytes.subarray(bytes.indexOf(0x0a) + 1);
+       writeFileSync(worker, Buffer.concat([Buffer.from(`// retained worker ${JSON.stringify(ver)} ${createHash('sha256').update(code).digest('hex')}\n`), code]));
+      }
      }
      if (existsSync(join(pkgRoot, 'node_modules'))) walkFirstParty(join(pkgRoot, 'node_modules'));
     }

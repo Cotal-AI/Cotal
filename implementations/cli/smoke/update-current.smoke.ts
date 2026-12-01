@@ -99,6 +99,14 @@ const rt: UpdateRuntime = {
 assert.equal(await executeUpdate(true, rt), 0, "current package closure with no newer release succeeds");
 assert.deepEqual(effects, []);
 assert.ok(output.some(line => line.includes("installed package closure is current")) && !output.some(line => line.includes("Run `cotal update` to repair connector integrations")), "a current no-op reports its observed current package closure without inventing connector repair work");
+for (const closure of ["current", "reconciled"] as const) {
+  const attempt = join(process.env.COTAL_HOME!, "update-attempt.json");
+  writeFileSync(attempt, JSON.stringify({ version: "0.13.1", failures: 0, result: "This installation cannot update itself from this account", next: Number.MAX_SAFE_INTEGER }));
+  const manual: UpdateRuntime = { ...rt, isCurrent: () => closure === "current", reportRunningManager: async () => "none", reconcile: async () => {},
+    refreshConnectors: async () => {}, refreshClients: async () => [], extensions: () => [], claimUpdatePass: () => () => {}, out: () => {}, err: () => {} };
+  assert.equal(await executeUpdate(true, manual), 0, closure);
+  assert.ok(JSON.parse(readFileSync(attempt, "utf8")).next < Number.MAX_SAFE_INTEGER, `a manual --self with a ${closure} closure ends the automatic-update pause`);
+}
 for (const [label, env, target, recovering] of [
   ["fresh", {}, {}, false], ["recovery", {}, {}, true], ["automatic", { COTAL_AUTO_UPDATE: "1" }, {}, false],
   ["space", {}, { space: "fixture" }, false], ["on", {}, { on: "fixture" }, false],

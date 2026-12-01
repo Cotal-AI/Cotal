@@ -10,6 +10,7 @@ import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
 import { WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
 import { cleanLaunchUpdate, startLaunchUpdate } from "./update-launchd.js";
 import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-observation.js";
+import { superviseUpdater, updaterEndResult } from "./updater-watchdog.js";
 
 function reconciliationPending(version: string): boolean {
   try {
@@ -52,7 +53,8 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   let windowsPending = process.platform === "win32" && existsSync(join(homeCotalDir(), "update-windows.json"));
   let child: ChildProcess | undefined, busy: Promise<void> | undefined, closed = false, launchdPending = process.platform === "darwin" && (existsSync(join(homeCotalDir(), "update-launchd.json")) || existsSync(join(homeCotalDir(), "update-launchd-result.json")));
   const persist = () => observeWrite(observe, home, () => writeSecretFileAtomic(file, `${JSON.stringify(state)}\n`));
-  try { persist(); } catch (error) { host.report(`automatic updates paused: ${String(error)}`); state.next = Number.MAX_SAFE_INTEGER; }
+  let unsaved: number | undefined;
+  try { persist(); } catch (error) { host.report(`automatic updates paused: ${String(error)}`); unsaved = state.next; state.next = Number.MAX_SAFE_INTEGER; }
   const status = (): DaemonUpdateStatus => {
     if (!busy) {
       try {
@@ -92,6 +94,10 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
   };
   const tick = async (): Promise<void> => {
     if (closed) return;
+    // A first record that could not be saved holds the schedule only until a save succeeds.
+    if (unsaved !== undefined && !existsSync(file)) {
+      try { state.next = unsaved; persist(); unsaved = undefined; } catch { state.next = Number.MAX_SAFE_INTEGER; return; }
+    }
     if (process.platform === "darwin") {
       try {
         launchdPending = true;
@@ -168,23 +174,19 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         return;
       }
       const updating = state.result;
-      const ended = await new Promise<{ code: number | null; output: string }>(resolve => {
-        const logPath = join(homeCotalDir(), "update-attempt.log");
-        const outputFd = observeWrite(observe, home, () => openPrivateAppend(logPath));
-        observeWrite(observe, home, () => ftruncateSync(outputFd, 0));
-        // A daemon loaded from a retained generation starts the updater at the installed entry: the
-        // generation's own bootstrap is not an installation, and its updater refuses to stage from it.
-        child = spawn(process.execPath, [logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), "update", "--self"], { env: { ...process.env, COTAL_NO_UPDATE_CHECK: "1", COTAL_AUTO_UPDATE: "1" }, stdio: ["ignore", outputFd, outputFd], detached: true, windowsHide: true });
-        closeSync(outputFd);
-        const readOutput = () => { try { return readFileSync(logPath, "utf8").slice(-4000); } catch { return "update log unavailable"; } };
-        child.once("error", error => resolve({ code: null, output: error.message }));
-        child.once("close", code => resolve({ code, output: readOutput() }));
-      });
+      const logPath = join(homeCotalDir(), "update-attempt.log");
+      const outputFd = observeWrite(observe, home, () => openPrivateAppend(logPath));
+      observeWrite(observe, home, () => ftruncateSync(outputFd, 0));
+      // A daemon loaded from a retained generation starts the updater at the installed entry: the
+      // generation's own bootstrap is not an installation, and its updater refuses to stage from it.
+      child = spawn(process.execPath, [logicalExecutionEntry() ?? fileURLToPath(new URL("../cotal.js", import.meta.url)), "update", "--self"], { env: { ...process.env, COTAL_NO_UPDATE_CHECK: "1", COTAL_AUTO_UPDATE: "1" }, stdio: ["ignore", outputFd, outputFd], detached: true, windowsHide: true });
+      closeSync(outputFd);
+      const ended = await superviseUpdater(child);
       child = undefined;
       const recorded = JSON.parse(readFileSync(join(homeCotalDir(), "update-attempt.json"), "utf8")) as Attempt;
       // An updater that ended without recording an outcome did not update: say so and count it.
       state = ended.code !== 0 && recorded.result === updating
-        ? { ...recorded, failures: recorded.failures + 1, result: `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`, next: Date.now() + UPDATE_HOUR_MS }
+        ? { ...recorded, failures: recorded.failures + 1, result: updaterEndResult(ended, logPath), next: Date.now() + UPDATE_HOUR_MS }
         : recorded;
       persist(); host.report(state.result);
     } finally { if (!closed) await host.abort(); }

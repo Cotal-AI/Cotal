@@ -678,7 +678,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
     }
     reportConnectorAccessRestored(rt, permissionsRestored);
     if (await reportWithoutConnectorReconciliation(current, rt, target, hadUpdateRecovery || promotionRecovered)) {
-      if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(current, "up to date", true);
+      recordUpdateCompletion(current, "up to date", true);
       reportVersion(current, latest.version, rt, false);
       return 0;
     }
@@ -690,7 +690,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
           recordUpdateReplacement(current);
           recordUpdateCompletion(current, `reconciliation failed at ${current}`, false);
         }
-      } else if (reconciled && rt === updateRuntime) {
+      } else if (reconciled) {
         recordUpdateCompletion(current, `updated to ${current}`, true);
       }
       reportVersion(current, latest.version, rt, reconciled);

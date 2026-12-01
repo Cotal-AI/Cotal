@@ -35,10 +35,11 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
   let release = () => {};
   let path: string;
   const present = new Set<string>();
+  let created: string | undefined;
   try {
     if (existing && (dirname(resolve(existing)) !== resolve(config) || !basename(existing).startsWith(".update-snapshot-") || !lstatSync(existing).isDirectory() || lstatSync(existing).isSymbolicLink())) throw new Error("invalid update snapshot directory");
     release = claimWriter(snapshotRoot);
-    path = existing ?? mkdtempSync(join(config, ".update-snapshot-"));
+    path = existing ?? (created = mkdtempSync(join(config, ".update-snapshot-")));
     chmodSync(path, 0o700);
     for (const name of ["seed", "extensions"]) {
       if (existing) { if (existsSync(join(existing, name))) present.add(name); continue; }
@@ -48,6 +49,9 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
       present.add(name);
       cpSync(source, join(path, name), { recursive: true, dereference: false, verbatimSymlinks: true, filter: candidate => !candidate.split(/[\\/]/).at(-1)!.startsWith("reconcile.lock") });
     }
+  } catch (error) {
+    if (created) rmSync(created, { recursive: true, force: true });
+    throw error;
   } finally { release(); lock.release(); }
   let restored = false;
   return {
