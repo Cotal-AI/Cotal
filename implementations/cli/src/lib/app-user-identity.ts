@@ -7,13 +7,14 @@ import {
   principalKey, provisionAgentDurables, processStartToken, registry, resolveAuthProvider, writeSecretFileAtomic, type AuthProvider,
   type ConversationApprovalPending, type ConversationApprovalRefusal, type ConversationGrant, type ConversationPending, type ConversationSelection,
 } from "@cotal-ai/core";
-import { checkDiscoveryDocument, checkIdpUrl, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, oneLine, resolveTargetOrThrow, userAuthStateDir, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { checkDiscoveryDocument, checkIdpUrl, codeSpan, discoveryDocumentUrl, pinnedFetch, getSpaceAuth, homeCotalDir, loginRecoveryCommand, oneLine, resolveTargetOrThrow, userAuthStateDir, windowsShellWord, workspaceSecretStore, type ConversationAccount, type ConversationSignOut, type MeshTarget, type UnconfirmedConversation } from "@cotal-ai/workspace";
 import { CONVERSATION_RESUME_PREFIX, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
 import {
   agentCapRefusal, checkConversationMaterial, conversationRetirementPhase, discoverConversationAuthority, legacyAgentCapRefusal, legacyNameTakenRefusal, nameTakenRefusal, selectionRefusal, signedInSpace,
   type ConversationAuthority, type ConversationMaterial,
 } from "./conversation-identity.js";
 import { withProvisioner } from "./provisioner.js";
+import { shellWord } from "./endpoint-errors.js";
 import { confirmConversationResume, ConversationRequestError, createResumeProof, matchesResumeBinding, resumeToken } from "./conversation-resume.js";
 
 type RetirementTarget = Pick<MeshTarget, "space" | "root" | "server" | "tlsRequired" | "userAuth">;
@@ -135,6 +136,27 @@ export class ConversationRefusal extends Error {
 
 export { ConversationRequestError } from "./conversation-resume.js";
 
+function accountRefusalExplanation(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { reason, code, error } = value as Record<string, unknown>;
+  switch (reason ?? code ?? error) {
+    case "not signed in": return "This computer is not signed in.";
+    case "machine-forgotten": return "This computer was forgotten by the account service.";
+    case "computer-removed": return "This computer was removed from your account.";
+    default: return undefined;
+  }
+}
+
+/** Use the saved provider pin, not any value from the refusal. */
+function accountSignInHint(idpUrl: string): string {
+  const checked = checkIdpUrl(idpUrl);
+  if (!checked.ok) return " Sign in to the space's provider on this computer again.";
+  const url = checked.url.href;
+  const word = process.platform === "win32" ? windowsShellWord(url) : shellWord(url);
+  if (!word) return ` Sign in on this computer again. Pass the space's provider address ${codeSpan(url)} to \`cotal login --idp\`.`;
+  return ` Sign in on this computer again with ${codeSpan(loginRecoveryCommand(url) === "cotal login" ? "cotal login" : `cotal login --idp ${word}`)}.`;
+}
+
 /** What one creation answer proves. A selection refusal, a recorded denial, expiry or cap refusal,
  *  and a pending approval each prove that nothing was issued. Any other answer than an exact issued identity
  *  leaves the outcome unknown, so it throws and the request stays saved. */
@@ -160,10 +182,13 @@ function creationOutcome(
       return { pending };
     }
   }
-  if (response.status !== 200 && response.status !== 201)
+  if (response.status !== 200 && response.status !== 201) {
+    const explanation = response.status === 401 ? accountRefusalExplanation(response.body) : undefined;
+    const hint = explanation ? `. ${explanation}${accountSignInHint(remote.idpUrl)}` : "";
     throw new ConversationRequestError(legacyNameTakenRefusal(response.status, response.body) ?? legacyAgentCapRefusal(response.status, response.body) ??
-      `conversation identity ${what} answered HTTP ${response.status}; its original request was retained`,
+      `conversation identity ${what} answered HTTP ${response.status}; its original request was retained${hint}`,
       response.status >= 500 || [408, 425, 429].includes(response.status));
+  }
   return { material: checkConversationMaterial(response.body, authority, record.requestId, record.selection, approvalExpectation(remote)) };
 }
 
