@@ -861,13 +861,13 @@ of the optional descriptor. At a single fenced inventory revision, every consume
 reservation has not been authoritatively released contributes exactly one tuple:
 
 ```text
-[intentId, recoveryRevision, actor, lifecycleUid, ownerCharge, 1]
+[intentId, actor, lifecycleUid, ownerCharge, 1]
 ownerCharge = ["owner", owner] | ["quarantined", ownerOrNull]
 ```
 
 `actor` is the Manager's bare name. `lifecycleUid` and `owner` are the pinned target values.
 Only a quarantined tuple may have a null lifecycle UID or owner. A quarantined tuple still needs a
-trusted intent ID, actor and revision, and must represent at most one potentially occupied slot.
+trusted intent ID and actor, and must represent at most one potentially occupied slot.
 The host derives these facts from its durable admission and execution records. Missing proof about
 any of them makes the reservation inventory incomplete. A null recovery descriptor changes none
 of these requirements. Consumed, prepared, create-unknown, eligible, bound and retiring records
@@ -875,24 +875,26 @@ retain the reservation until exact terminal release or compensation is proved. A
 actor on distinct intents quarantines both records, blocks that actor and charges both slots. A
 duplicate intent is invalid. No quarantined record can be claimed, rebound or dispatched again.
 
-The proposed versioned scan binding carries `reservationCount` and `reservationsDigest` alongside
-the existing membership proof, coordinates and `sourceRevision`. The digest is lowercase SHA-256
-hex of the UTF-8 bytes of the canonical JSON array of tuples sorted by intent ID in ascending
-ASCII byte order. The existing `membersDigest` cannot substitute for it: it covers only intent ID,
+The proposed versioned scan binding carries `reservationRevision`, `reservationCount` and
+`reservationsDigest` alongside the existing membership proof, coordinates and recovery
+`sourceRevision`. The reservation revision is a separate durable counter. The digest is lowercase
+SHA-256 hex of the UTF-8 bytes of the canonical JSON array of tuples sorted by intent ID in
+ascending ASCII byte order. The existing `membersDigest` cannot substitute for it: it covers intent ID,
 recovery revision and descriptor digest. The host computes the reservation count and digest from
 the full durable journal, not from the rows it manages to decode for a page. An unreadable row must
 be represented as a trusted quarantine or make the proof incomplete. A quarantine uses a distinct
-member shape, not an ordinary recovery target with an invalid owner. It participates in both proofs
-with the pinned intent ID and revision and a null descriptor digest. The Manager verifies every
+member shape, not an ordinary recovery target with an invalid owner. Its member proof still uses
+the pinned intent ID, recovery revision and a null descriptor digest. The Manager verifies every
 page under the same binding, exactly one tuple per unreleased member and none for released ones,
 the pins for readable targets, the counts and both digests. A missing tuple, even if a page's own
 count is internally consistent, cannot open admission.
 
 **Admission predicate.** The Manager installs the verified holds and charges before requesting
-versioned `finish`. The request names the scan and source revision and supplies the verified
-reservation count and digest. The host returns those same values and `admission: "open"` only if
-current authority and the full reservation set under that revision still match. A stale answer
-does not open delegated admission. A new allocation is allowed only if all applicable checks pass:
+versioned `finish`. The request names the scan and supplies the verified reservation revision,
+count and digest. The host echoes those reservation values and `admission: "open"` only if current
+authority and the complete reservation set still match. Versioned `finish` may open while members
+are held because their names and slots are accounted for. A stale answer does not open delegated
+admission. A new allocation is allowed only if all applicable checks pass:
 
 1. The Manager has installed a current reservation proof,
    and the bare actor is not occupied or reserved. A pinned name refuses on conflict. Automatic
@@ -912,24 +914,32 @@ does not open delegated admission. A new allocation is allowed only if all appli
    not two. Only the Manager enforces its configured owner cap and the host's agent limit. The host
    does not infer a free slot.
 
-**Reclosing and retry.** Recovery and admission have separate state. Retrying a held member does
-not by itself close admission. A durable change to any tuple or to set membership advances the
-reservation proof's source revision, including a new consumption, release or change to a tuple's
-recovery revision. A scan at the same revision must reproduce the installed count and digest.
-A new revision needs a complete verified replacement, and delegated admission also needs a matching
-`finish`. The host refuses consumption against a superseded revision. The Manager
-closes admission to new allocations as soon as it learns the proof is no longer current, or if a
-later scan cannot reproduce the digest, omits a reservation, or cannot complete and verify the
-replacement. Loss of the watch or current authority also closes admission until a new proof is
-installed. Keep existing holds on failure. Do not close nonlaunch work or block retirement. Older
-hosts and Managers keep the current fence. This proposal amends
+**Reclosing and retry.** A claim or settle that only changes recovery evidence can advance
+`recoveryRevision` and invalidate a recovery scan. It does not change `reservationRevision`, the
+reservation digest or admission. A durable addition, release or change to a reservation tuple
+advances `reservationRevision`. Recovery retries continue independently. A scan at the same
+reservation revision must reproduce the installed count and digest. A new reservation revision
+needs a complete verified replacement, and delegated admission also needs a matching `finish`.
+The host retains the reservation snapshot for `finish` independently of a recovery scan's
+validity. Recovery-only invalidation may require rescanning for claims, not a new `finish`.
+The host refuses consumption against a superseded reservation revision. The Manager closes
+admission when the reservation watch reports a change, when the reservation proof cannot be
+reproduced or completed, or when it loses the reservation watch or current authority. A
+recovery-only revision change is not a reservation watch failure. Keep existing holds on failure.
+Do not close nonlaunch work or block retirement. This proposal amends
 [§13.18 Inventory and fencing](../../SPEC.md#L6343-L6366) and
 [Manager recovery](../../SPEC.md#L6368-L6378): unrelated local launches need not wait for rebind,
 but can refuse for a shared name, insufficient slots or unavailable reservation proof.
 
 ### Before the first complete scan
 
-**Startup admission rule.** When delegated recovery is enabled, the Manager admits no launch or
+**Version compatibility.** The proposed mode requires the host to offer the versioned reservation
+binding before `delegatedRecovery` can be enabled. An older host that offers only the current
+binding gets a configuration refusal, not an endless startup wait or a silent downgrade. An
+explicitly deployed legacy Manager and host still use today's delegated-only fence, with the
+existing ordinary-launch name and capacity gap.
+
+**Startup admission rule.** In the proposed versioned mode, the Manager admits no launch or
 resume until it has installed the first complete, verified reservation inventory. This amends the
 Manager recovery paragraph of §13.18. Gate every allocation entry point, including automatic
 launches and batch and single-agent resumes, before any bare name or capacity slot is reserved.
@@ -956,10 +966,13 @@ bare actor conflict, last-slot contention, a rebind with unchanged charges, and 
 Hold the first scan past the startup wait. An ordinary launch and a resume that would take a held
 name or the last slot must refuse without reserving either. Show that unrelated nonlaunch work
 continues and a nonconflicting allocation succeeds after the verified inventory is installed.
+Refuse enabling the proposed mode with a host that offers only the legacy binding.
 In the [host fixture](../../implementations/manager/smoke/_delegated-restart-host.ts#L82-L140)
 and [Core parser cases](../../packages/core/smoke/delegated-recovery.smoke.ts#L110-L145), keep the
 same legacy member digest for a row with a null descriptor but change its actor or owner charge.
-The reservation digest must then fail. Test omission, wrong `finish` digest, a later mismatch that
+The reservation digest must then fail. In a separate case, advance only the recovery revision
+through claim and settle. The member digest changes, but the reservation digest and revision stay
+fixed and delegated admission stays open. Test omission, wrong `finish` digest, a later mismatch that
 recloses admission before any new allocation, and reopening only on a fresh proof. Test duplicate
 actors on distinct intents as quarantined, but reject duplicate intents or incomplete inventory.
 Keep the stale-epoch, unchanged lifecycle, pause, independent retry and no-replacement checks.
@@ -976,38 +989,54 @@ memory retention and expiry are provider facts to verify, not stock guarantees. 
 and the hosted provider design for [capabilities](environment-provider-hosted.md#1-probe-capabilities)
 and [lifetime](environment-provider-hosted.md#3-network-mode-and-lifetime).
 
+**Required runtime capabilities.** The plan author requires the selected runtime to declare a
+memory-preserving pause (`pauseKeepsMemory: true`) and support for renewing that pause before its
+provider deadline. The Manager refuses to enable the proposed delegated recovery option if either
+capability is false, missing or unverified. The refusal names each missing capability. There is no
+fallback to a pause that discards process state or a pause that cannot be renewed. A non-false
+`extend` for `extendHosted` only describes environment lifetime extension. It does not by itself
+prove that the separate pause renewal path works.
+
 Record lost contact as a disposition on the existing host lifecycle record. Keep the last verified
 provider binding, pause or isolation evidence, the reason and the last observation time. Show the
 owner whether containment is confirmed. Do not mark the record terminal or replace its identity
 proof. A later scan can clear the disposition only on exact rebind or verified terminal release.
 
-On lost contact with a running child, the hosted side cuts unverified authority, requests a pause
-of the exact sandbox from its authenticated create binding, and tells the owner. It does not wait
-for the owner to answer or elect to leave an unverified child running. A known sandbox handle can
+Under the plan author's decision, the hosted side cuts unverified authority on lost contact with a
+running child, requests a pause of the exact sandbox from its authenticated create binding, and
+tells the owner. It neither waits for an answer nor chooses to leave the child running. A known sandbox handle can
 target a provider pause but does not prove execution continuity. If a safe pause cannot be targeted
 or confirmed, keep the authority cut, keep the name and slot held, retry within the provider's
 capabilities, and report that containment is unconfirmed. Do not report the process as paused or
 ended on a timeout.
 
-Before a held paused sandbox's provider deadline, use the hosted sleep design's *Renewing a pause*
-path and tell the owner, who can retire the agent. Keep the same sandbox and lifecycle, the
-credential cut, and the turn and presence gates closed throughout renewal. If the provider needs
-an internal thaw and re-pause, use it only under those gates. There is no turn or peer-visible wake.
+Before a held paused sandbox's provider deadline, renew the pause and tell the owner, who can retire
+the agent. This depends on [Renewing a pause in the draft sleep and wake design](https://github.com/Cotal-AI/Cotal/blob/5e2c41b36bd99323be72f7be152472324c05f4a7/docs/design/sleep-and-wake.md#renewing-a-pause).
+That path is not available in this branch and is distinct from `extendHosted`. Its normal path
+assumes a quiesced agent and a presence keeper. For a child that lost contact before sleeping, the
+hosted side must fence turn delivery and guest presence at the host and verify both gates before
+any internal thaw, without relying on the unverified guest to quiesce itself. Keep the same sandbox
+and lifecycle and the credential cut. There is no turn or visible wake.
 Persist the new deadline only on provider confirmation. Unlike renewal of a verified sleeping
 agent, failed renewal must not fall through to a normal wake. Retry safely and alert the owner
-while there is time to protect the files. Do not deliberately choose expiration or file deletion:
-hosted support must be able to renew or protect the files without restoring authority. A provider
-deadline or a failed renewal is not by itself proof of a terminal lifecycle.
+while there is time to protect the files. Expiry is not a fallback. A provider outage can still
+prevent an otherwise supported pause or renewal from completing. If the running-child pause or a
+paused-child renewal stays unconfirmed at the deadline, the provider can end the process and delete
+its files. Report that risk and the deadline to the owner and operator before it passes. Keep
+retrying safe operations, keep the credential cut, and keep the record held. A deadline or failed
+request alone is not proof of a terminal lifecycle.
 
 - **Credential.** A recovery hold already refuses the held caller at Manager control. That is
   not broker revocation. Without proved containment the child's credential must not remain live.
   Deny new access and verify eviction of existing access without retiring the lifecycle. Keep the
   credential cut during pause renewal. Once verification proves the original execution and current
-  authority, issue a fresh credential, not a reinstatement of the cut credential. Issuance must not
-  replay enrollment or handoff, wake a paused child, or deliver a turn. This needs a separate
-  reversible authority contract with the hosted side and a change to the stock custody rules. The
-  current rebind path does not remint credentials. Stock retirement removes the managed grant
-  and footprint, freezes issuance, revokes the credential family and verifies eviction. It is not
+  authority, the host issues a fresh credential instead of reinstating the cut credential. This proposal
+  amends [§13.18 Custody and identity](../../SPEC.md#L6282-L6287) only for host issuance after
+  verification of the exact execution and current authority. Missing or changed custody evidence
+  still cannot trigger reminting. Issuance must not replay enrollment or handoff, wake a paused
+  child, or deliver a turn. This needs a separate reversible authority contract with the hosted
+  side. The current rebind path does not remint credentials. Stock retirement removes the managed
+  grant and footprint, freezes issuance, revokes the credential family and verifies eviction. It is not
   a suspend-and-restore path. Neither a provider pause nor a successful renewal proves revocation.
   See [§13.18 Custody and identity](../../SPEC.md#L6282-L6299),
   [`seat-stop.ts` lines 609–619](../../implementations/manager/src/seat-stop.ts#L609-L619),
@@ -1031,11 +1060,12 @@ Test a confirmed paused hold with files retained, no wake or terminal outcome, a
 and explicit retirement with a separate supported file export. Also test failure to confirm pause,
 denying access throughout renewal, a failed renewal that produces no wake, issuance of a fresh
 credential only after verified recovery, and releasing no alias or slot while the execution might
-still exist.
+still exist. At enablement, refuse a missing renewal capability and a non-memory-preserving pause
+separately. Verify that neither refusal starts a fallback policy.
 
 ### Unknown create and provider lookup
 
-**Rider A (proposed SPEC amendment).** The design author's call is that an authenticated provider
+**Rider A (proposed SPEC amendment).** The plan author's call is that an authenticated provider
 not-found for a sandbox the host created counts as gone. That would amend the sentence in
 [§13.17 Readiness](../../SPEC.md#L6215-L6220) that a provider answer of no resource is not an
 observed exit or close, and the corresponding
@@ -1079,7 +1109,7 @@ The host would need these answer shapes before mapping them to stock recovery or
   matches, an unfenced in-flight create, a timeout or an unavailable provider leaves the record
   `create-unknown`. Do not close a listed resource, free the alias or issue another create.
 
-A conclusive lookup removes the need to wait 30 minutes. Provider silence or an inconclusive
+A conclusive lookup can resolve an unknown create. Provider silence or an inconclusive
 answer still leaves an unknown create. A time-based release would need a separately verified lifetime
 and no-late-create guarantee for the original operation. Keep that provider question open and do
 not treat the default lifetime alone as proof. Test a dropped create reply with a unique match, a

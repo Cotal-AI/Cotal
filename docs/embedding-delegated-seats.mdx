@@ -92,10 +92,11 @@ request. After validating the launch reply, return the host's enrolled intent re
 reply. The manager confirms the original actor token and sentinel by digest before dispatching
 to the runtime. The host and runtime retain execution evidence independently of the manager.
 
-On start, the manager gives recovery up to ten seconds before continuing the rest of startup.
-Non-delegated launches, unrelated goal reconciliation and workflow runs continue. The host
-keeps new delegated launches closed for every owner on that manager until it verifies the
-complete inventory. A child that cannot be recovered can keep this fence closed indefinitely.
+With the current contract, the manager gives recovery up to ten seconds before continuing the
+rest of startup. Non-delegated launches can proceed before the first verified scan. This is the
+current behavior, not the proposed reservation gate. Unrelated goal reconciliation and workflow
+runs continue. The host keeps new delegated launches closed for every owner on that manager until
+it verifies the complete inventory. A child that cannot be recovered can keep this fence closed indefinitely.
 Only authoritative retirement or host compensation can resolve such a record. The runtime
 leaves a paused child paused and never delivers a turn during recovery.
 
