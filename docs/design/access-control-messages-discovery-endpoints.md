@@ -678,8 +678,8 @@ decision can refuse one: a baseline that no longer grants `message` and `discove
 and people, or any forbid that covers `message` or `discover` on an agent or a person. The switch is a
 fenced step of that write. The write is reported as applied only after the daemon has confirmed the
 revision and no recipient can receive a message the daemon has not evaluated. Once on, mediation stays
-on. Turning it off is a separate fenced step, never required, and refused while the baseline or any
-rule can still refuse a message. A narrow baseline with no forbid at all is enough to refuse it.
+on. This design has no step that turns it off, for the same reason as scoped discovery: the reverse
+cutover of the message streams is a migration of its own.
 
 **What the accepted path must guarantee.** Main's reader terminates any record it does not parse as an
 `inst` record (`packages/core/src/endpoint-consumers.ts:310-315`), so the path a recipient reads has to
@@ -856,9 +856,10 @@ stop another member's session. Whether it may make every principal reconnect onc
   `implementations/auth/src/delivery-admin.ts:19`). A space of thousands needs a sweep that can be
   resumed and a session that renews. That is a prerequisite and part of measurement 4. The same sweep
   serves any other change that reissues many compiled credentials.
-- It stays on. Turning it off is refused while any rule or baseline still needs it. Where nothing
-  needs it, turning it off gives every principal its bulk reads back. That is a change with a
-  security effect, so it has a preview and an audit record like turning it on.
+- It stays on. This design has no step that turns it off. Going back would put the bulk reads on every
+  credential again, move event posts back and reissue the whole space a second time, and it helps
+  nobody enforce a hide. A later reversal would be a migration of its own, with its own preview, audit
+  and restore checks.
 
 The space owner can read the access state at any time: whether message mediation and scoped discovery
 are on, the stored baseline or that none is stored, and what the census admits today. The audit trail
@@ -935,8 +936,10 @@ caller's `call` and `describe` rows, under §15.4 and §15.5.
   actor on each acting command. The deny names the actor and every lifecycle, so it holds across the
   agent's restarts and reissues nobody when another agent restarts. It is taken off under the alias
   fence of §15.5 when the alias is released. Otherwise a wildcard would reach a new agent before any
-  rule allowed it. That is so when a forbid covers agents not launched yet, as one written over `owner`,
-  `all` or a tag can, and when a closed baseline admits the person to agents one by one. The `owner` row
+  rule allowed it. That is so when a forbid covers agents
+  not launched yet, as one written over `owner`, `all` or a tag can, when a closed baseline admits
+  the person to agents one by one, and when a rule keeps the person from messaging themselves, which
+  covers their later sessions. The `owner` row
   for the acting commands is then replaced by rows that name every allowed target with its lifecycle,
   the person's other sessions among them, each with the `owner` word it had. A row with the `owner` word
   and one target pinned is a new form, which the SPEC text adds. It does not make an owner-only command
@@ -1267,13 +1270,15 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       sleeping principal and an open bulk connection, in a space large enough to exceed one eviction
       call. Pass: preview counts match, nothing is reported applied before revocation, a failure
       recovers, no consumer created under a withdrawn read still delivers, a principal asleep on an old
-      client is counted apart from a stopped session, and turning it off is refused while a rule needs
-      it. A member close to the rate of rule 7 writes the first hide in a compatible space. Then a hide
-      that removes a compiled read, with the principals reissued counted and not assumed. The size of a
-      credential with no rule is read before and after the switch, because it sets the room every rule
-      has, and a credential with no rule is already 14,781 B (issue 11670). Whether the switch makes it
-      larger or smaller is not settled by estimates. The run is repeated with message mediation off,
-      where a role holder still binds its queue.
+      client is counted apart from a stopped session, and the space stays scoped. What a principal keeps
+      still arrives after the switch: the history of an ordinary channel it reads under a pattern, an
+      event read under its own owner's pattern, an event read granted by name and an agent's own event
+      posts. A member close to the rate of rule 7 writes the first hide in a compatible space. Then a
+      hide that removes a compiled read, with the principals reissued counted and not assumed. The size
+      of a credential with no rule is read before and after the switch, because it sets the room every
+      rule has, and a credential with no rule is already 14,781 B (issue 11670). Whether the switch
+      makes it larger or smaller is not settled by estimates. The run is repeated with message mediation
+      off, where a role holder still binds its queue.
    5. **Compatibility gates.** An issuer on an unrelated path that understands only base §15, in a
       space where a writer tries to store a `message` forbid. Pass: the write is refused and that
       issuer keeps renewing. Then a child launched before the release whose parent alias has since
