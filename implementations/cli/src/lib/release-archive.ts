@@ -18,16 +18,20 @@ export function releaseArchiveMetadata(json: string, name: string, version: stri
   }
 }
 
-/** Match npm's strongest supported SRI digest, never the weaker digest in a multi-hash value. */
-export async function archiveMatchesIntegrity(path: string, integrity: string): Promise<boolean> {
+/** Use npm's strongest supported SRI digest, never a weaker digest in a multi-hash value. */
+export function archiveDigests(integrity: string): { algorithm: string; digest: string }[] {
   const hashes = integrity.trim().split(/\s+/).flatMap(value => {
     const match = /^(sha512|sha384|sha256|sha1)-([A-Za-z0-9+/]+={0,2})(?:\?\S*)?$/.exec(value);
     return match ? [{ algorithm: match[1]!, digest: match[2]! }] : [];
   });
   const algorithm = ["sha512", "sha384", "sha256", "sha1"].find(name => hashes.some(hash => hash.algorithm === name));
-  if (!algorithm) return false;
-  const hash = createHash(algorithm);
+  return hashes.filter(candidate => candidate.algorithm === algorithm);
+}
+
+export async function archiveMatchesIntegrity(path: string, digests: ReturnType<typeof archiveDigests>): Promise<boolean> {
+  if (!digests.length) return false;
+  const hash = createHash(digests[0]!.algorithm);
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   const digest = hash.digest("base64");
-  return hashes.some(candidate => candidate.algorithm === algorithm && candidate.digest === digest);
+  return digests.some(candidate => candidate.digest === digest);
 }

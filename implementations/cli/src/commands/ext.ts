@@ -21,7 +21,7 @@ import { spawnSync } from "node:child_process";
 import { isAuthenticSeedChild, markSeedChildLive, clearChildMarker } from "../seed/lock.js";
 import { cliVersion, seedStoreDir } from "../seed/paths.js";
 import { localDiagnostic } from "../telemetry.js";
-import { archiveMatchesIntegrity, releaseArchiveMetadata } from "../lib/release-archive.js";
+import { archiveDigests, archiveMatchesIntegrity, releaseArchiveMetadata } from "../lib/release-archive.js";
 import { runNpm, runNpmAsync, STRICT_SEMVER } from "./update-process.js";
 
 export const extFlags = [
@@ -293,6 +293,23 @@ export interface ExtensionInstallRequest {
 
 const cacheOnly = ["--offline", "--update-notifier=false"];
 
+/** npm also stores tarballs by integrity without keeping an HTTP response for their URL. */
+function copyCachedArchive(path: string, digests: ReturnType<typeof archiveDigests>): boolean {
+  const config = runNpm(["config", "get", "cache", "--json=false", "--logs-max=0", ...cacheOnly]);
+  const cache = config.stdout.replace(/\r?\n$/, "");
+  if (config.status !== 0 || !isAbsolute(cache) || /[\r\n\0]/.test(cache)) return false;
+  for (const { algorithm, digest } of digests) {
+    const hex = Buffer.from(digest, "base64").toString("hex");
+    if (hex.length < 6) continue;
+    // This is npm cacache's content-v2 path. Only fixed algorithm names and hex reach the path.
+    const content = join(cache, "_cacache", "content-v2", algorithm, hex.slice(0, 2), hex.slice(2, 4), hex.slice(4));
+    if (!lstatSync(content, { throwIfNoEntry: false })?.isFile()) continue;
+    copyFileSync(content, path);
+    return true;
+  }
+  return false;
+}
+
 /** npm resolves metadata and bytes from its configured cache. Install only the private file we checked. */
 async function verifiedCachedArchive(stage: string, pkg: string, version: string) {
   const spec = `${pkg}@${version}`;
@@ -300,18 +317,21 @@ async function verifiedCachedArchive(stage: string, pkg: string, version: string
   const view = await runNpmAsync(["view", spec, ...flags]);
   if (view.status !== 0) throw new Error(`metadata for ${spec} is unavailable: ${npmInstallFailure(view.error ?? view.stderr, view.scrub)}`);
   const { dist } = releaseArchiveMetadata(view.stdout, pkg, version);
-  if (!/^https?:\/\//i.test(dist.tarball)) throw new Error(`metadata for ${spec} is incomplete or invalid`);
+  const digests = archiveDigests(dist.integrity);
+  if (!/^https?:\/\//i.test(dist.tarball) || !digests.length) throw new Error(`metadata for ${spec} is incomplete or invalid`);
   const dir = mkdtempSync(join(stage, "archive-"));
-  // npm view and npm pack use different packument representations. The cache need not hold both.
-  // The URL comes from the manifest we just validated, and the digest is checked independently.
-  const packed = await runNpmAsync(["pack", dist.tarball, "--ignore-scripts", "--dry-run=false", "--pack-destination", dir, ...flags]);
-  if (packed.status !== 0) {
-    const code = /^npm (?:error|ERR!) code ([A-Z0-9_]+)\b/m.exec(packed.stderr)?.[1];
-    throw new Error(`archive for ${spec} could not be verified${code ? `: npm ${code}` : ""}`);
+  const local = join(dir, `${pkg.slice(1).replace("/", "-")}-${version}.tgz`);
+  if (!copyCachedArchive(local, digests)) {
+    // Read the cached HTTP response without asking npm for a second packument representation.
+    const packed = await runNpmAsync(["pack", dist.tarball, "--ignore-scripts", "--dry-run=false", "--pack-destination", dir, ...flags]);
+    if (packed.status !== 0) {
+      const code = /^npm (?:error|ERR!) code ([A-Z0-9_]+)\b/m.exec(packed.stderr)?.[1];
+      throw new Error(`archive for ${spec} could not be verified${code ? `: npm ${code}` : ""}`);
+    }
   }
   const files = readdirSync(dir);
   const path = files.length === 1 && files[0]!.endsWith(".tgz") ? join(dir, files[0]!) : undefined;
-  if (!path || !lstatSync(path).isFile() || !await archiveMatchesIntegrity(path, dist.integrity))
+  if (!path || !lstatSync(path).isFile() || !await archiveMatchesIntegrity(path, digests))
     throw new Error(`archive for ${spec} does not match the cached integrity value`);
   return { path, version, ...dist };
 }
