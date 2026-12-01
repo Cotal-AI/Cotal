@@ -174,7 +174,7 @@ function publishStop(buffer: SharedArrayBuffer, reason: string): void {
 /**
  * THE WORKER ENTRY IS AN INPUT, not something this module derives.
  *
- * A thread's entry is a FILE ON DISK, and which file that is depends on how the caller was built and
+ * A thread's entry is a module URL or path, and which entry that is depends on how the caller was built and
  * installed - not on anything this module can see about itself. From the compiled package it is
  * `new URL("./worker-entry.js", import.meta.url)` resolved in the compiled module; a suite that
  * wants to grade the SHIPPED artifact names that artifact; a bundler that rewrote the layout names
@@ -192,7 +192,7 @@ function publishStop(buffer: SharedArrayBuffer, reason: string): void {
 export interface WorkerRunOptions {
   /**
    * The module the thread starts at: `engine/worker-entry`, in whatever build the caller is running.
-   * A `file:` URL or an absolute path.
+   * A `file:` or `data:` URL, or an absolute path.
    */
   readonly entry: URL | string;
   /** Called for each `log` the run emits, as it emits it. */

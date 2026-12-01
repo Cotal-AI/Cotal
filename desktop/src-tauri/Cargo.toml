@@ -41,6 +41,9 @@ windows = { version = "0.62.2", features = ["UI_Shell", "Win32_Foundation", "Win
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+core-foundation = "0.10"
+security-framework = "3"
+security-framework-sys = "2"
 
 [profile.release]
 strip = true

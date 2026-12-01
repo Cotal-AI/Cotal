@@ -88,6 +88,30 @@ const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
+{
+  const s = sandbox("private-whoami-root"), space = "private-whoami-space";
+  const recorded = `nats://127.0.0.1:${await freePort()}`;
+  const alternate = recorded.replace("127.0.0.1", "127.0.0.2");
+  const added = await s.run(["space", "add", space, "--mode", "open", "--server", recorded, "--root", s.project, "--force", "--json"]);
+  check("prepare an unchecked identity registration", added.status === 0 && recorded !== alternate);
+  for (const [address, warning, diagnostic] of [
+    [recorded, "MODE_NOT_CHECKED", "the registered identity mode was not checked against the broker"],
+    [alternate, "BROKER_NOT_PROBED", "the selected space is not registered at the requested broker address"],
+  ] as const) {
+    for (const level of ["regular", "minimal"]) {
+      const r = await s.run(["whoami", "--space", space, "--server", address, "--json"], { COTAL_TELEMETRY: level });
+      const events = r.sent.filter(row => row.event === "command"), [event] = events;
+      const payload = JSON.stringify(r.sent);
+      check(`partial whoami preserves the local ${warning} warning at ${level}`, r.status === 4 && r.envelope?.completeness === "partial" &&
+        (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" && (r.envelope.warnings as Body[] | undefined)?.some(w => w.code === warning) === true);
+      check(`partial whoami reports ${warning} safely at ${level}`, events.length === 1 && event?.command === "whoami" && event.exitCode === 4 && event.outcome === "error" &&
+        ![s.project, space, recorded, alternate].some(detail => payload.includes(detail)) && (level === "minimal" ? sameKeys(event, MINIMAL)
+          : event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === diagnostic && event.errorStack === null),
+        { exit: r.status, eventCount: events.length, outcome: event?.outcome, code: event?.errorCode, blankMessage: event?.errorMessage === null });
+    }
+  }
+}
+
 for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"], [true, "minimal"]] as const) {
   const s = sandbox("fixture-private-doctor-root"), space = "fixture-private-doctor-space";
   const record = renewalRecordPath(s.project, space), marker = "fixture private invalid renewal contents";
@@ -308,6 +332,30 @@ for (const denied of [false, true]) {
     event.errorCode === (denied ? "PERMISSION_DENIED" : "SCHEMA_INVALID") &&
     event.errorMessage === (denied ? null : "the extensions inventory could not be validated before self-update") &&
     event.errorStack === null && !JSON.stringify(r.sent).includes(marker) && !JSON.stringify(r.sent).includes(bytes), shown(r));
+}
+
+for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
+  const s = sandbox("fixture-private-version-root"), config = join(s.home, "fixture-private-version-config");
+  const manifest = join(config, "cotal", "extensions", "extensions.json");
+  const bytes = "{ fixture-private-version-inventory\n";
+  mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+  writeFileSync(manifest, bytes, { mode: 0o600 });
+  const r = await s.run(["version", ...args], { XDG_CONFIG_HOME: config, COTAL_TELEMETRY: level });
+  const events = r.sent.filter(row => row.event === "command"), [event] = events;
+  const report = r.envelope, warnings = report?.warnings as Body[] | undefined;
+  const local = args.length === 0
+    ? r.stdout.startsWith("cotal-ai ") && r.stderr.includes(manifest) && r.stderr.includes("corrupt extensions manifest")
+    : r.stderr === "" && report?.outcome === "partial" && report.completeness === "partial" &&
+      (report.error as Body | undefined)?.code === "OPERATION_PARTIAL" && warnings?.[0]?.code === "EXTENSIONS_UNREADABLE" &&
+      String(warnings[0].message).includes(manifest);
+  check(`version preserves its ${args.length ? "JSON" : "text"} partial report and inventory at ${level}`,
+    r.status === 4 && local && readFileSync(manifest, "utf8") === bytes,
+    { exit: r.status, local });
+  check(`version reports an incomplete extension inventory at ${level} without private details`,
+    events.length === 1 && event?.command === "version" && event.outcome === "error" && event.exitCode === 4 &&
+    !JSON.stringify(r.sent).includes("fixture-private-version-") && (level === "minimal" ? sameKeys(event, MINIMAL)
+      : event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "the installed extensions could not be listed" && event.errorStack === null),
+    { exit: r.status, events: events.length, outcome: event?.outcome, code: event?.errorCode, blank: event?.errorMessage === null });
 }
 
 // ---- regular: the first command of the day sends the install event, then its own ----

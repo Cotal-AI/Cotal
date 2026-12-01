@@ -1,9 +1,11 @@
 /** Repair's plan asks before anything that stops or starts what the person may be using, never
  *  downgrades the service, acts only on what the plan named, and reports a step that fails partway. */
 import assert from "node:assert/strict";
-import { dirname, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
+import { homedir } from "node:os";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
+import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
 
 const VERSION = "2.4.0";
@@ -13,6 +15,14 @@ const other = (version?: string): RepairProbe["service"] => ({ kind: "other", in
 const step = (probe: RepairProbe, name: string) => planFrom(probe, VERSION).steps.find(item => item.step === name)!;
 const refused = (space: string, reason = "the manager did not start", hosted = true): HostedManager => ({ space, state: "refused", restarts: 3, reason, lastRefusal: reason, hostingIntent: hosted });
 const STALE = "Manager cleanup identity differs from its recorded instance";
+/** A Mac's `mount` output: the sealed system root, two read-only disk images and a writable external disk. */
+const MOUNTS = parseDarwinMounts([
+  "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)",
+  "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)",
+  "/dev/disk4s1 on /Volumes/Cotal (hfs, local, nodev, nosuid, read-only, noowners, quarantine, mounted by ada)",
+  "/dev/disk6s1 on /Volumes/Cotal 1 (hfs, local, nodev, nosuid, read-only, noowners, quarantine, mounted by ada)",
+  "/dev/disk5s1 on /Volumes/Work (apfs, local, nodev, nosuid, journaled, noowners, mounted by ada)",
+].join("\n"));
 
 const failed: string[] = [];
 let cells = 0;
@@ -203,17 +213,14 @@ await cell("W8: a rolled-back move and a failed restore each get their own next 
   assert.equal(restore, "This app's service didn't start, and the other copy's service didn't start again either, so no background service runs on this computer. Choose Repair to set up this app's service.");
 });
 
-await cell("a recorded service that can't run (gone, or in a disk image, App Translocation or Downloads) is moved whatever its version; a real copy keeps the version guard", () => {
-  // The recorded paths use this computer's separator, as a real record does. A disk image mounts under
-  // /Volumes on macOS only, so that location is checked where paths are POSIX.
+await cell("a recorded service that can't run (gone, under App Translocation or on a read-only disk image) is moved whatever its version; a Downloads or writable-disk copy keeps the version guard", () => {
   const native = (posix: string) => posix.split("/").join(sep);
-  const home = native("/Users/ada");
-  const at = (entry: string, version?: string): RepairProbe => ({ status: undefined, statusUnknown: false, service: { kind: "other", installed: dirname(dirname(entry)), entry, ...(version ? { version } : {}) } });
-  const owner = (probe: RepairProbe) => planFrom(probe, VERSION, home).steps.find(item => item.step === "service-owner")!;
+  // The probe decides `temporary` with `temporaryCopy` against this Mac's mounts, as `readProbe` does.
+  const at = (entry: string, version?: string): RepairProbe => ({ status: undefined, statusUnknown: false, service: { kind: "other", installed: dirname(dirname(entry)), entry, ...(version ? { version } : {}), ...(temporaryCopy(entry, MOUNTS) ? { temporary: true } : {}) } });
+  const owner = (probe: RepairProbe) => planFrom(probe, VERSION).steps.find(item => item.step === "service-owner")!;
   for (const entry of [
     ...(sep === "/" ? ["/Volumes/Cotal/Cotal.app/Contents/Resources/runtime/dist/cotal.js"] : []),
     native("/private/var/folders/xy/abc/T/AppTranslocation/1234-5678/d/Cotal.app/Contents/Resources/runtime/dist/cotal.js"),
-    native("/Users/ada/Downloads/Cotal.app/Contents/Resources/runtime/dist/cotal.js"),
   ]) {
     const step = owner(at(entry));
     assert.equal(step.outcome, "fix", entry);
@@ -223,9 +230,46 @@ await cell("a recorded service that can't run (gone, or in a disk image, App Tra
   }
   const gone = owner({ status: undefined, statusUnknown: false, service: { kind: "other", installed: "/opt/cotal", entry: "/opt/cotal/dist/cotal.js", missing: true } });
   assert.equal(gone.consent, "takeover", "a recorded program that no longer exists moves too");
-  const real = owner(at("/opt/cotal/dist/cotal.js"));
-  assert.equal(real.outcome, "cannot", "a real installed copy whose version can't be read keeps the W5 guard");
-  assert.equal(owner(at(native("/Users/ada/Downloads-old/Cotal.app/Contents/Resources/runtime/dist/cotal.js"))).outcome, "cannot", "a folder that only starts with Downloads is not Downloads");
+  for (const entry of [
+    // The real home's Downloads, which main's Repair treated as temporary.
+    join(homedir(), "Downloads", "Cotal.app", "Contents", "Resources", "runtime", "dist", "cotal.js"),
+    "/Volumes/Work/Cotal.app/Contents/Resources/runtime/dist/cotal.js",
+    "/opt/cotal/dist/cotal.js",
+  ]) {
+    assert.equal(owner(at(entry)).outcome, "cannot", `an ordinary copy whose version can't be read keeps the W5 guard: ${entry}`);
+    assert.equal(owner(at(entry, "9.0.0")).outcome, "cannot", `a newer ordinary copy is not replaced: ${entry}`);
+    assert.equal(owner(at(entry, "2.3.0")).consent, "takeover", `an older ordinary copy moves with consent: ${entry}`);
+  }
+});
+
+await cell("Repair from a temporary copy of this app refuses up front: no takeover, no setup, the one fix is Move", () => {
+  const here = { status: undefined, statusUnknown: false, thisTemporary: true } as const;
+  for (const service of [other("2.3.0"), { kind: "none" as const }, { kind: "other" as const, installed: "/opt/cotal", entry: "/opt/cotal/dist/cotal.js", missing: true }]) {
+    const owner = planFrom({ ...here, service }, VERSION).steps.find(item => item.step === "service-owner")!;
+    assert.equal(owner.outcome, "cannot", service.kind);
+    assert.equal(owner.action, "move");
+    assert.equal(owner.consent, undefined, "nothing to consent to: nothing would stop");
+    assert.match(owner.found, /^This copy is running from a disk image or a temporary App Translocation folder/);
+  }
+  const running = planFrom({ ...here, status: status(), service: { kind: "this" } }, VERSION).steps.find(item => item.step === "service-owner")!;
+  assert.equal(running.outcome, "ok", "a service this copy already runs is not refused");
+});
+
+await cell("one table for a temporary copy: translocation and a read-only volume are temporary; Applications, Downloads, a writable disk and an admin-owned folder are not", () => {
+  const rows: Array<[string, boolean]> = [
+    ["/private/var/folders/xy/abc/T/AppTranslocation/1234-5678/d/Cotal.app/Contents/Resources/runtime/dist/cotal.js", true],
+    ["/Volumes/Cotal/Cotal.app/Contents/Resources/runtime/dist/cotal.js", true],
+    ["/Volumes/Cotal 1/Cotal.app/Contents/Resources/runtime/dist/cotal.js", true],
+    ["/Volumes/Work/Cotal.app/Contents/Resources/runtime/dist/cotal.js", false],
+    ["/Volumes/Cotal-old/Cotal.app/Contents/Resources/runtime/dist/cotal.js", false],
+    ["/Users/ada/Downloads/Cotal.app/Contents/Resources/runtime/dist/cotal.js", false],
+    // A writable volume, in a folder this user can't write: an admin or .pkg install into /Applications.
+    ["/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js", false],
+    ["/Users/ada/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js", false],
+  ];
+  for (const [entry, temporary] of rows) assert.equal(temporaryCopy(entry, MOUNTS), temporary, entry);
+  assert.equal(temporaryCopy("/Volumes/Cotal/Cotal.app/Contents/Resources/runtime/dist/cotal.js", []), false, "unreadable mounts call nothing temporary");
+  assert.deepEqual(readMounts("linux"), [], "no Mac, no disk images");
 });
 
 if (failed.length) { console.log(`${failed.length} of ${cells} cells failed`); process.exit(1); }

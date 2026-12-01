@@ -286,7 +286,13 @@ foreach ($kind in $(if ($LoginScopeOnly) { @('nsis') } else { @('nsis', 'msi') }
       if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; throw 'msi uninstall with the app open did not finish within 240 s' }
       $p.WaitForExit()
     }
-    if ($p.ExitCode -notin @(0, 3010)) { throw "$kind uninstall exited $($p.ExitCode)" }
+    if ($p.ExitCode -notin @(0, 3010)) {
+      # The NSIS uninstaller's refusal (21) records which step refused and the line it printed. Only the
+      # nsis pass reads it: the msi pass runs after it, and a record left by an NSIS refusal is not its reason.
+      $why = Join-Path $env:LOCALAPPDATA 'CotalSetup\uninstall-message.txt'
+      $reason = if ($kind -eq 'nsis' -and (Test-Path -LiteralPath $why)) { ": $((Get-Content -Raw -LiteralPath $why).Trim())" } else { '' }
+      throw "$kind uninstall exited $($p.ExitCode)$reason"
+    }
     foreach ($link in $links) { if (Test-Path $link) { throw "Shortcut remains: $link" } }
     if (Get-ItemProperty -Path $run -Name Cotal -ErrorAction SilentlyContinue) { throw 'App login entry remains after uninstall.' }
     if (Test-Path -LiteralPath 'Registry::HKEY_CLASSES_ROOT\cotal') { throw 'The cotal: link handler remains after uninstall.' }
