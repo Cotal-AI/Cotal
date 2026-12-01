@@ -410,11 +410,11 @@ if (process.platform === "linux") {
     && result.message.includes("Nothing was started") && result.message.includes("Automatic start is off") && result.message.includes("cotal daemon start")
     && !result.message.includes("the task was not enabled") && !result.message.includes("Automatic start is on again") && existsSync(marker) && !result.on && result.rollbacks === 1;
   const disabledTask = await attemptedStart(false, missingAction);
-  check("a failed start of a disabled task ends disabled, keeps the marker, exits 3, and names another start", stoppedAfterFailure(disabledTask), disabledTask);
+  check("windowsPersonStartFailure maps a disabled-task attempt to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(disabledTask), disabledTask);
   const enabledTask = await attemptedStart(true, missingAction);
-  check("a failed start of a task that was already enabled ends disabled, keeps the marker, and exits 3", stoppedAfterFailure(enabledTask), enabledTask);
+  check("windowsPersonStartFailure maps an already-enabled task attempt to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(enabledTask), enabledTask);
   const unreadableStart = await attemptedStart(false, new Error("the started task's readiness could not be read"));
-  check("an unreadable Windows start of a stopped task ends disabled, keeps the marker, and exits 3", stoppedAfterFailure(unreadableStart), unreadableStart);
+  check("windowsPersonStartFailure maps an injected unreadable-readiness error to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(unreadableStart), unreadableStart);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   let prepared = false;
   const disabled = disableFailedPersonStart({ prepareStop() { prepared = true; } }, taskReceipt);
