@@ -34,9 +34,6 @@ async function until<T>(timeoutMs: number, fn: () => Promise<T | undefined>, ste
 
 interface ClusterHarness {
   ports: number[];
-  confs: string[];
-  procs: Array<ChildProcess | undefined>;
-  releases: Array<(() => void) | undefined>;
   stopPeers(): Promise<void>;
   startPeers(): Promise<void>;
   closeAll(): Promise<void>;
@@ -51,20 +48,19 @@ async function startThreeNodeCluster(
   const ports = [port0, await pickFreePort(), await pickFreePort()];
   const cports = [await pickFreePort(), await pickFreePort(), await pickFreePort()];
   const routes = cports.map((p) => `"nats://127.0.0.1:${p}"`).join(", ");
-  const confs = ports.map((p, i) => {
-    const file = join(clusterDir, `n${i}.conf`);
+  const configPath = (i: number) => join(clusterDir, `${SMOKE_BROKER_TOKEN}n${i}.conf`);
+  ports.forEach((p, i) => {
     const storeDir = join(clusterDir, `js-${i}`);
     mkdirSync(storeDir, { recursive: true });
     const cfg = serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: p, storeDir, extraAccounts })
       + `\nserver_name: "n${i}"\ncluster {\n  name: "fsb-js-outage"\n  host: 127.0.0.1\n  port: ${cports[i]}\n  routes: [${routes}]\n}\n`;
-    writeFileSync(file, cfg);
-    return file;
+    writeFileSync(configPath(i), cfg);
   });
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_")));
   const procs: Array<ChildProcess | undefined> = [undefined, undefined, undefined];
   const releases: Array<(() => void) | undefined> = [undefined, undefined, undefined];
   const launch = (i: number) => {
-    const proc = spawn("nats-server", ["-c", confs[i]!], { env, stdio: "ignore" });
+    const proc = spawn("nats-server", ["-c", configPath(i)], { env, stdio: "ignore" });
     procs[i] = proc;
     releases[i] = teardownOnSignal(proc);
   };
@@ -73,7 +69,7 @@ async function startThreeNodeCluster(
     assert(await until(15_000, async () => (await isReachable(`nats://127.0.0.1:${p}`)) ? true : undefined, 100), `broker on ${p} did not start`);
   }
   return {
-    ports, confs, procs, releases,
+    ports,
     async stopPeers() {
       for (const i of [1, 2]) {
         if (procs[i]) await killAndAwaitExit(procs[i]!, "SIGKILL");
