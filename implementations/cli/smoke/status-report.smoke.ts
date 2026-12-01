@@ -624,16 +624,25 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("…and its chmod suggestion quotes the folder as one argument", (envelope?.result?.hints ?? []).includes(`make it readable by you, for example with chmod u+rx '${folder.replaceAll("'", "'\\''")}'`), envelope?.result?.hints);
 }
 
-// Follow both printed retries, including for a registration made before leading hyphens were refused.
+// Follow printed retries, including for a registration made before leading hyphens were refused.
 {
   const { home, run } = sandbox();
-  const server = `nats://127.0.0.1:${await freePort()}`;
+  const port = await freePort();
+  const server = `nats://127.0.0.1:${port}`;
+  const override = `nats://127.0.0.2:${port}`;
   const previous = process.env.COTAL_HOME;
   process.env.COTAL_HOME = join(home, ".cotal-home");
   try {
     for (const space of ["-old", "ordinary"]) {
       recordMesh({ space, server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() });
       const flag = `--space=${space}`;
+      const refused = run(["ps", flag, "--server", override, "--json"]);
+      const option = /retry with `([^`]+)`/.exec(refused.envelope?.error?.remedy ?? "")?.[1];
+      const recovered = option && run(["ps", ...option.split(" "), "--json"]);
+      check(`the broker override retry reaches the recorded broker for ${space}`,
+        refused.status === 2 && refused.envelope?.error?.message.includes(override) === true &&
+        !!recovered && recovered.status === 2 && recovered.envelope?.target?.space === space &&
+        recovered.envelope.error?.code === "TARGET_UNAVAILABLE" && recovered.envelope.error.message.includes(server));
       const ps = run(["ps", flag, "--on=", "--json"]);
       const roster = /`(?:pnpm )?cotal (ps [^`]+)`/.exec(ps.envelope?.error?.message ?? "")?.[1];
       const listed = roster && run(roster.split(" "));
