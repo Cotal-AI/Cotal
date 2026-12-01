@@ -210,7 +210,13 @@ On an authenticated mesh, a managed pi seat running 0.84.3 or later can serve `n
 
 `native-action` offers `session-rename` for a fresh managed session after pi saves it. The session must be idle and the action must name the current session row. Reopened sessions are read-only here.
 
-pi does not offer other native writes. Its resource reload can replace the Cotal extension. `native-controls` does not expose host provider accounts, other configuration, or stock MCP, task, permission rule, hook, or rate limit views. Use `usage` for context and cost, and `options` for `ask-before-tools`.
+Cotal offers no other native writes for Pi. Pi's resource reload can replace the Cotal extension.
+`native-controls` does not expose host provider accounts, other configuration, tasks, permission
+rules, hooks, or rate limits. Use `usage` for context and cost, and `options` for `ask-before-tools`.
+
+Pi 1.7.0 has its own MCP manager. Cotal does not show its live inventory because the extension API
+lists only extension registrations, including registrations that file configuration overrides.
+Pi's JSON list command opens its own connections and cannot report the running seat's state.
 
 ## Event plane
 
