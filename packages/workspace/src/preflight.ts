@@ -132,7 +132,8 @@ export async function preflightTarget(
   // Do not prescribe a restart that cannot bind that address, or delete its registration.
   const plain = /^nats:\/\//i.test(target.server) && !target.tlsRequired;
   let ownBroker = false;
-  if (plain && target.origin === "up") {
+  // Local process records describe the recorded broker, not an explicit alternate address.
+  if (plain && target.origin === "up" && (target.recordedServer === undefined || brokerUrlKey(target.recordedServer) === brokerUrlKey(target.server))) {
     let brokerGone = false;
     if (existsSync(stackJournalPath(target.root))) {
       try {
