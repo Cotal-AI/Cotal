@@ -32,6 +32,7 @@ import { basename, join, win32 } from "node:path";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
 import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local-observation";
 import { xmlText } from "./install-xml.js";
+import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
@@ -151,6 +152,7 @@ const READ_TASK = [
 
 /** Windows refresh pauses the owned task without deleting its installation. */
 interface WindowsTaskService extends NativeService {
+  recoverReceipt(paths: DaemonPaths, daemonHome: string | undefined, argv: readonly string[]): UnitReceipt | undefined;
   pause(receipt: UnitReceipt): Promise<void>;
   resume(receipt: UnitReceipt): void;
   inspect(receipt: UnitReceipt): { present: boolean; enabled?: boolean; instances?: number };
@@ -289,6 +291,18 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
   };
   return {
     mechanism: "scheduled-task",
+    recoverReceipt(paths, daemonHome, argv) {
+      const user = sid();
+      const unitPath = join(paths.state, "service-task.xml");
+      const file = lstatSync(unitPath, { throwIfNoEntry: false });
+      if (!file?.isFile()) return undefined;
+      const { sha256 } = renderScheduledTask({ sid: user, argv, workingDirectory: homedir() });
+      const receipt: UnitReceipt = { v: 1, mechanism: "scheduled-task", unit: scheduledTaskName(daemonHome, user), unitPath, unitSha256: sha256, installedAt: file.birthtime.toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}) };
+      if (!owned(receipt).present) return undefined;
+      const source = readLocalRecordSource(unitPath, SOURCE_LIMIT, true);
+      if (!source || createHash("sha256").update(source).digest("hex") !== sha256) throw new CommandFailure("refused", "CONFLICT", "The background service definition changed during inspection. Nothing was changed.");
+      return receipt;
+    },
     stopped(receipt) {
       const task = owned(receipt, true);
       return !task.present || (task.instances === 0 && (task.state === "Ready" || task.state === "Disabled"));
