@@ -67,7 +67,7 @@ async function startSeat(seat: SeatRef, kinds: "mcp" | "none"): Promise<Child> {
   const creds = join(dir, `${seat.actor}.creds`);
   writeFileSync(creds, await mintCreds(auth, newIdentity(), "agent", { principal: { owner: seat.owner, actor: seat.actor }, lifecycleUid: seat.lifecycleUid }));
   const proc = spawn(process.execPath, ["--import", TSX, SEAT_MAIN], {
-    env: { ...process.env, COTAL_NSEAT_SERVER: server, COTAL_NSEAT_SPACE: space, COTAL_NSEAT_CREDS: creds, COTAL_NSEAT_UID: seat.lifecycleUid, COTAL_NSEAT_ACTOR: seat.actor, COTAL_NSEAT_KINDS: kinds },
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), COTAL_HOME: join(dir, "home"), COTAL_NSEAT_SERVER: server, COTAL_NSEAT_SPACE: space, COTAL_NSEAT_CREDS: creds, COTAL_NSEAT_UID: seat.lifecycleUid, COTAL_NSEAT_ACTOR: seat.actor, COTAL_NSEAT_KINDS: kinds },
     stdio: ["pipe", "pipe", "inherit"],
   });
   const child: Child = { proc, events: [], send: (op) => void proc.stdin!.write(`${JSON.stringify({ op })}\n`) };
