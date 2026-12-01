@@ -39,12 +39,14 @@ export interface WorkspaceErrorParts {
 
 const parts = (message: string, remedy?: string): WorkspaceErrorParts => (remedy === undefined ? { message } : { message, remedy });
 
+const forgetCommand = (space: string): string => codeSpan(`cotal space forget ${space.startsWith("-") ? "-- " : ""}${shellPath(space)}`);
+
 /** The choices when a prepared space's recorded path cannot be used. */
 export function preparedRootRemedy(space: string, problem: ProjectRootProblem, retryAfterMissing?: string): string {
   if (problem === "inaccessible") return "restore access to the original project folder, then try again";
   const name = shellPath(space);
   const next = problem === "missing" && retryAfterMissing ? retryAfterMissing : `prepare it again with ${codeSpan(`cotal space create ${space.startsWith("-") ? "<name>" : name} --root <dir>`)}`;
-  return `restore the original project folder at its recorded path, or forget it with ${codeSpan(`cotal space forget ${space.startsWith("-") ? "-- " : ""}${name}`)}, then ${next}`;
+  return `restore the original project folder at its recorded path, or forget it with ${forgetCommand(space)}, then ${next}`;
 }
 
 /** A workspace failure as its message and remedy, for a caller that reports them apart, such as a
@@ -221,7 +223,7 @@ function preflightFailureParts(kind: PreflightFailure, t: MeshTarget, pruned: bo
         return parts(`no space is registered or prepared here for ${t.root}`, `prepare one there with \`cotal space create <name> --root ${shellPath(t.root)}\`, or select one with \`cotal use <name>\``);
       // Missing a registered broker from here says nothing about whether it still serves its host.
       if (t.origin === "manual" || t.origin === "catalog") {
-        const unregister = t.origin === "catalog" ? "remove it from the provider's catalog and run `cotal sync`" : `run ${codeSpan(`cotal space forget ${shellPath(t.space)}`)}`;
+        const unregister = t.origin === "catalog" ? "remove it from the provider's catalog and run `cotal sync`" : `run ${forgetCommand(t.space)}`;
         return parts(`no broker answered at ${server} from this machine; "${t.space}" is still registered here`,
           `check the address and connection to the host; start the broker there if it is stopped. To unregister this space, ${unregister}`);
       }
@@ -232,7 +234,7 @@ function preflightFailureParts(kind: PreflightFailure, t: MeshTarget, pruned: bo
       // the recorded root so the operator restarts THAT mesh, not a new one from cwd.
       // A deleted root cannot be restarted from, so the step is moving it back or forgetting the space (#7318).
       if (!existsSync(t.root))
-        return parts(`no mesh running at ${server}; mesh "${t.space}" is recorded at ${t.root}, which no longer exists`, `if that folder was moved or renamed, move it back and run \`cotal up\` there; otherwise forget the space with ${codeSpan(`cotal space forget ${shellPath(t.space)}`)}`);
+        return parts(`no mesh running at ${server}; mesh "${t.space}" is recorded at ${t.root}, which no longer exists`, `if that folder was moved or renamed, move it back and run \`cotal up\` there; otherwise forget the space with ${forgetCommand(t.space)}`);
       return { message: `no mesh running at ${server}; mesh "${t.space}" is recorded at ${t.root} but not running`, remedy: "run `cotal up` there to restart", restartRoot: t.root };
     // The registry-mismatch pair, like `unreachable`, must not prescribe `cotal up` for a mesh this
     // machine only registered: the repair there is the credentials under `--root`, or re-registering
