@@ -715,12 +715,14 @@ export async function connectOrThrow(flags: ConnectFlags, role: Profile, opts: C
       );
     }
     const tls = tlsIntent(flags.server, false);
-    try {
-      await reachableOrThrow(flags.server, { tls });
-    } catch (error) {
-      if (!isConnectRefusal(error) || error.code !== "TARGET_UNAVAILABLE") throw error;
-      // Preparation can guide recovery, but it must not affect which broker we dial.
+    const failed = await probeRefusal(flags.server, { tls });
+    if (failed) {
+      const { reason, refusal: error } = failed;
+      if (reason !== "unreachable" && reason !== "timeout") throw error;
       const prepared = findPreparedSpace(flags.space);
+      const target = { space: flags.space, ...(prepared ? { root: prepared.root } : {}) };
+      if (reason === "timeout") throw new ConnectRefusal(error.rendered, error.hint, { cause: error, kind: error.kind, code: error.code, parts: error.parts, target });
+      // Only a failed dial can justify advice to start the prepared space.
       const at = checkServer(flags.server, "--server").ok && !flags.server.includes(",") ? new URL(flags.server) : undefined;
       const rootProblem = prepared ? projectRootProblem(prepared.root) : undefined;
       if (prepared && at && rootProblem === undefined) {
@@ -740,7 +742,7 @@ export async function connectOrThrow(flags: ConnectFlags, role: Profile, opts: C
       const message = error.failure().message;
       throw new ConnectRefusal(`✗ ${message} - ${remedy}`, undefined, {
         cause: error, kind: error.kind, code: error.code, parts: { message, remedy },
-        target: { space: flags.space, ...(prepared ? { root: prepared.root } : {}) },
+        target,
       });
     }
     return { server: flags.server, space: flags.space, tls };
@@ -1114,6 +1116,14 @@ async function rejectCredential(e: ConnectRefusal, server: string, creds: string
 
 /** Check reachability without pruning. With credential context, diagnose a broker-rejected file. */
 export async function reachableOrThrow(server: string, auth: RawAuth = {}, credential?: CredentialContext): Promise<void> {
+  const failed = await probeRefusal(server, auth);
+  if (!failed) return;
+  if (credential && auth.creds !== undefined && failed.refusal.code === "PERMISSION_DENIED")
+    return rejectCredential(failed.refusal, server, auth.creds, credential);
+  throw failed.refusal;
+}
+
+async function probeRefusal(server: string, auth: RawAuth) {
   // A credential past its own expiry is dead, and no endpoint presents it, but the broker still
   // accepts it until its last second ends. So it is refused without a dial.
   let probe: ProbeResult = auth.creds !== undefined && inspectCredHealth(auth.creds).state === "expired" ? { ok: false, reason: "stale-auth" } : await probeConnect(server, auth);
@@ -1132,9 +1142,7 @@ export async function reachableOrThrow(server: string, auth: RawAuth = {}, crede
   const code: RefusalCode =
     kind === "transient" ? "TARGET_UNAVAILABLE" : probe.reason === "tls-unsupported" ? "DEPENDENCY_UNAVAILABLE" : probe.reason === "auth-required" && hasAuth ? "PERMISSION_DENIED" : "AUTH_REQUIRED";
   const refusal = workspaceRefusal({ kind: "reachable", reason: probe.reason, server, hasAuth }, { kind, code, ...(probe.reason === "auth-required" && !hasAuth ? { native: { code: "CREDENTIALS_MISSING" } } : {}) });
-  if (credential && auth.creds !== undefined && code === "PERMISSION_DENIED")
-    return rejectCredential(refusal, server, auth.creds, credential);
-  throw refusal;
+  return { reason: probe.reason, refusal };
 }
 
 /** {@link reachableOrThrow} with the exiting disposition. */
