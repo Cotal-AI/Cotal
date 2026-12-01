@@ -282,7 +282,7 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
 **The verdict is scoped to the endpoint rail the request rode.** An issued caller rides the
 versioned `ep.v1` rail, a separate subject space from the legacy `ep` rail, and an endpoint serves
 both (SPEC 13.15). A manager older than the versioned rail serves `ep` alone, so it can be running,
-registered and answering while an issued caller's request reaches nobody. Silence on `ep.v1` is
+registered and answering while an issued caller's request reaches nobody. An unanswered initial endpoint read on `ep.v1` is
 reported as `no manager answered on the <rail> rail` with `ep.v1` as the rail, and names both causes
 it is consistent with: no manager running, or one older than the rail. The CLI cannot tell them
 apart, because the service registry records no package version, so check whether a manager is
@@ -292,6 +292,9 @@ names the caller as its answerer. A hosted verb that no manager answered refuses
 `TARGET_UNAVAILABLE`, exit 2, leading with `the manager registered for this space did not answer`,
 and its Next is `cotal status`, which names a stack manager that runs but does not answer, with its
 pid.
+
+If a published command misses its reply deadline, the CLI reports which reply was missing.
+For a chat open, the manager may already have admitted the session. The CLI does not submit it again.
 
 If the manager's initial endpoint read does not answer before `stop` or `input`, the CLI
 refuses with `TARGET_UNAVAILABLE` without sending the action. Its recovery points to a roster
