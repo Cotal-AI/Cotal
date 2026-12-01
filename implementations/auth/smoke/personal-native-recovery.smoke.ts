@@ -48,7 +48,8 @@ if (process.argv[2] === "child-renewal") {
   const restartModes = process.env.NATIVE_RESTART_LEGACY_CLI || process.env.NATIVE_RESTART_CHILD ? ["restart"] : ["claude", "codex"].flatMap((host) =>
     (availabilityOnly ? ["availability"] : ["reconnect", "availability", "disconnect", "revoke", "mismatch"]).map((group) => `restart:${host}:${group}`));
   const modes = process.argv.includes("--restart-matrix") || availabilityOnly ? restartModes
-    : process.argv.includes("--resume-approval") ? ["resume"] : ["basic", "resume", ...restartModes];
+    : process.argv.includes("--resume-approval") ? ["resume"]
+    : process.argv.includes("--cleanup-review") ? ["cleanup"] : ["basic", "resume", ...restartModes];
   let restartChecks = 0;
   for (const mode of modes) {
   const resumeCases = mode !== "basic", restartMatrix = mode.startsWith("restart");
@@ -361,8 +362,36 @@ if (process.argv[2] === "child-renewal") {
         writeFileSync(join(corrupt, "identity.json"), "not a conversation record", { mode: 0o600 });
       };
       const revoke = (actor: string) => revokeManagedActor(stateDir, owner, actor);
-      restartChecks += await observeNativeRestarts({ home, space, foreign, openSpace, deviceHome, sessions, gateway, stopped, record, granted, pendingOf, authority, idpUrl, withCorruptRecord, withChangedPins, revoke,
+      restartChecks += await observeNativeRestarts({ home, space, foreign, openSpace, deviceHome, sessions, gateway, stopped, record, granted, pendingOf, authority, idpUrl, signOut, withCorruptRecord, withChangedPins, revoke,
         renewal: renewalManager ? { owner, ...renewalManager, until, mode: childMode! } : undefined }, native, group);
+      continue;
+    }
+
+    if (mode === "cleanup") {
+      retirement.driverRan = true;
+      const session = "recovery-session-1";
+      const first = await gateway([session]);
+      const old = await first.connect("cleanup_first", session);
+      assert(old.id, old.text);
+      const actor = actorOf(session)!;
+      await stopped(first.child);
+      const next = await gateway([session]);
+      const current = await next.connect("cleanup_second", session);
+      assert(current.id, current.text);
+      const departed = await next.call("cotal_disconnect", { connection_id: current.id });
+      await stopped(next.child);
+
+      const abandonedSession = "recovery-session-2";
+      const abandoned = await gateway([abandonedSession]);
+      const waiting = await abandoned.call("cotal_connect", { name: "cleanup_abandoned", context: abandonedSession });
+      assert(pendingOf(waiting.text), waiting.text);
+      await stopped(abandoned.child);
+      await cliVia(["reap", "--space", space]);
+      const siblingRetired = !await granted(actor);
+      const abandonedReaped = !record(abandonedSession);
+      console.log(JSON.stringify({ siblingRetired, abandonedReaped, disconnect: departed.text }));
+      assert(!departed.error && siblingRetired && !record(session), departed.text);
+      assert(abandonedReaped, "the dead consumer's pending request should be reaped");
       continue;
     }
 
@@ -485,8 +514,8 @@ if (process.argv[2] === "child-renewal") {
       }
       const cloudDefaultNotice = previousAccountConversationsNotice(join(noticeHome, createHash("sha256").update("https://cotal.cloud/api/auth").digest("hex")), "https://cotal.cloud/api/auth", "sub-a");
       const cloudAltNotice = previousAccountConversationsNotice(join(noticeHome, createHash("sha256").update("https://cloud.cotal.ai/api/auth").digest("hex")), "https://cloud.cotal.ai/api/auth", "sub-a");
-      check("switching accounts counts the previous account's remaining resumable approvals and names matching provider commands",
-        switchNotice === `The previous account still has 4 resumable conversation approvals on this computer. Sign in to that account with \`cotal login --idp ${idpUrl}\` and run \`cotal logout --idp ${idpUrl}\`, or revoke them at the space authority, to end them.` &&
+      check("switching accounts counts the previous account's remaining approvals and names matching provider commands",
+        switchNotice === `This computer still holds 4 conversation approvals for the previous account or with no recorded account at its provider. Sign in to the previous account with \`cotal login --idp ${idpUrl}\` and run \`cotal logout --idp ${idpUrl}\`, or revoke them at the space authority, to end them.` &&
         cloudDefaultNotice?.includes("with `cotal login` and run `cotal logout`,") === true &&
         cloudAltNotice?.includes("with `cotal login --idp https://cloud.cotal.ai/api/auth` and run `cotal logout --idp https://cloud.cotal.ai/api/auth`,") === true &&
         previousAccountConversationsNotice(home, idpUrl, "different-recovery-account") === undefined,

@@ -28,6 +28,7 @@ interface Observation {
   pendingOf(text: string): { requestId: string } | undefined;
   authority: ApprovalAuthority;
   idpUrl: string;
+  signOut(local?: boolean): Promise<string>;
   renewal?: {
     owner: string;
     mode: string;
@@ -120,6 +121,16 @@ async function observeRenewal(o: Observation, native: Native, signal: Shutdown, 
   const before = childRenewals.issued;
   await child.until(() => childRenewals.issued > before || !!childRenewals.refused, "no child renewal while the conversation was away");
   const whileAway = childRenewals.refused ?? "issued";
+  if (child.mode === "logout") {
+    assert(!proofBeforeExit && savedOnExit && grantOnExit && whileAway === "issued", "the proofless approval and child must survive before sign-out");
+    const result = await o.signOut(true);
+    assert(!result.includes("unconfirmedConversations"), result);
+    assert(!await o.granted(granted.actor), "sign-out must remove the original proofless grant");
+    assert(!o.record(session), "confirmed sign-out must remove the saved record");
+    await child.until(() => !!childRenewals.refused, "the exchange did not refuse the child's next renewal after sign-out");
+    console.log(JSON.stringify({ native, proofBeforeExit, retiredOnSignOut: true, childRenewalRefused: true }));
+    return 1;
+  }
   const second = await o.gateway([session], o.deviceHome, native,
     process.env.NATIVE_RESTART_COMPARISON_CLI ? [process.env.NATIVE_RESTART_COMPARISON_CLI] : sweep?.argv ?? cli);
   if (fixed && replacement) {

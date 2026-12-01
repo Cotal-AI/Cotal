@@ -273,7 +273,13 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
         await h.conn.agent.stop();
         h.stopped = true;
       }
-      try { if (h.retireRequested || !h.resumable) await retire(h.dir, lastCwd); }
+      try {
+        if (h.retireRequested && h.resumable) {
+          stopWatch(h.thread);
+          const reply = await plumbing(["retire-session", "--session", h.thread], lastCwd);
+          if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
+        } else if (h.retireRequested || !h.resumable) await retire(h.dir, lastCwd);
+      }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);
       return true;
@@ -303,7 +309,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       const reply = await plumbing(["saved-approval", "--session", thread], lastCwd);
       return reply.ok ? reply.savedApproval : undefined;
     }),
-    close: (account, id) => (owned(account, id) ? close(id) : Promise.resolve(false)),
+    close: (account, id) => serial(() => owned(account, id) ? close(id) : Promise.resolve(false)),
     threadFor: (id) => held.get(id)?.thread,
     async closeAll() {
       refusals.clear();

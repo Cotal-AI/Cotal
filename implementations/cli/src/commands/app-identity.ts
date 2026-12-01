@@ -38,7 +38,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { defaultPersonaFix } from "../lib/default-persona.js";
 import { liveMeshNames } from "../lib/live-names.js";
-import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, retireDeadUserApps, retireUserApp, savedUserAppApproval } from "../lib/app-user-identity.js";
+import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, retireDeadUserApps, retireUserApp, retireUserAppSession, savedUserAppApproval } from "../lib/app-user-identity.js";
 
 /** Every conversation identity on an open or static mesh has a fresh `mkdtemp` directory with this
  *  prefix, which retire removes. It is made under {@link recordRoot}, which a reboot keeps, so the
@@ -64,7 +64,7 @@ export const appIdentityFlags = [
   { name: "name", type: "string", value: "<name>", description: "provision: the agent name to open, exactly" },
   { name: "space", type: "string", value: "<space>", description: "the mesh to use; defaults as `cotal spawn` does" },
   { name: "dir", type: "string", value: "<dir>", description: "retire: the credential directory provision returned" },
-  { name: "session", type: "string", value: "<id>", description: "provision or saved-approval: the native conversation identity, required" },
+  { name: "session", type: "string", value: "<id>", description: "provision, retire-session or saved-approval: the native conversation identity, required" },
   { name: "events", type: "boolean", description: "provision: a real native transcript source is bound" },
   { name: "selection", type: "string", value: "<json>", description: "provision: channels, role and capabilities to request within your own grant" },
   // Every provision on a signed-in mesh needs a person's approval, with or without this flag. A caller
@@ -113,9 +113,13 @@ export async function appIdentity(args: ParsedArgs): Promise<void> {
   try {
     if (verb === "provision" && args.positionals.length === 1) return reply(await provision(values));
     if (verb === "retire" && args.positionals.length === 1) return reply(await retire(values));
+    if (verb === "retire-session" && args.positionals.length === 1 && values.session) {
+      await retireUserAppSession(values.session);
+      return reply({ ok: true, env: {} });
+    }
     if (verb === "reap" && args.positionals.length === 1) return reply(await reap(values));
     if (verb === "saved-approval" && args.positionals.length === 1) return reply({ ok: true, savedApproval: await savedUserAppApproval(values.session) });
-    reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | reap [--space <space>] | saved-approval --session <id>" });
+    reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | retire-session --session <id> | reap [--space <space>] | saved-approval --session <id>" });
   } catch (e) {
     reply({ ok: false, error: errorText(e), ...(e instanceof ConversationRefusal ? { refused: e.decision } : {}),
       ...(e instanceof ConversationRequestError ? { retryable: e.retryable } : {}) });

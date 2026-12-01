@@ -334,7 +334,13 @@ export function createAppHost(o: AppHostOptions): AppHost {
         await h.conn.agent.stop();
         h.stopped = true;
       }
-      try { if (h.retireRequested || !h.resumable) await retire(h.dir); }
+      try {
+        if (h.retireRequested && h.resumable && h.session) {
+          stopWatch(h.session);
+          const reply = await plumbing(["retire-session", "--session", h.session]);
+          if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
+        } else if (h.retireRequested || !h.resumable) await retire(h.dir);
+      }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);
       return true;
@@ -351,7 +357,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       return h?.conn;
     },
     savedApproval: () => savedApprovalFor(bindings, held, plumbing),
-    close: (_account, id) => close(id),
+    close: (_account, id) => serial(() => close(id)),
     ...(o.participate ? { participate: (_account: string, connection: GatewayConnection) => o.participate!(connection) } : {}),
     sessionFor: (id) => held.get(id)?.session,
     async nativeEvent(event) {
