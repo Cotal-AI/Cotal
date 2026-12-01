@@ -44,6 +44,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
 
   spawn(name: string, spec: LaunchSpec, cwd: string, reference?: RuntimeReference): AgentHandle {
     try {
+      if (spec.headless) throw new Error("The custodial terminal runtime cannot supervise a headless connector.");
       if (process.platform !== "linux") throw unsupportedTransport();
       if (reference !== undefined && reference.kind !== "pty")
         throw new Error(`cannot spawn under runtime kind "${reference.kind}" with pty`);

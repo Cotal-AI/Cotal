@@ -92,6 +92,7 @@ export class TerminalInput {
     // delivered nothing, and an earlier slice may already have reached the seat.
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
+    requireTerminal(a);
     this.refuseSleepingInput(a);
     if (a.handle.status() !== "running")
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" is not running (${a.handle.status()}); nothing to type into`, undefined, "not-executed");
@@ -208,6 +209,7 @@ export class TerminalInput {
   async interruptAuthorized(a: ManagedAgent): Promise<{ name: string }> {
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
+    requireTerminal(a);
     if (a.handle.status() !== "running")
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" is not running (${a.handle.status()}); nothing to interrupt`, undefined, "not-executed");
     const key = (await this.resolveConnector(a.agent)).interruptKey;
@@ -239,6 +241,7 @@ export class TerminalInput {
     // incarnation this caller was actually authorized for, never on whoever holds the name now.
     if (this.agents.get(a.name) !== a)
       throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" was replaced during authorization - retry`, undefined, "not-executed");
+    requireTerminal(a);
     // Never establish a session over a dead agent — a doomed session (the caller would get an
     // immediate process-exit at best, a confusing empty terminal at worst). Refuse honestly.
     if (a.handle.status() !== "running") throw new EpEnvelopeError("failed-precondition", `agent "${a.name}" is not running (${a.handle.status()}); nothing to attach`, undefined, "not-executed");
@@ -296,6 +299,7 @@ export class TerminalInput {
     try {
       const a = this.agents.get(name);
       if (!a) throw new Error(`no managed agent "${name}"`);
+      requireTerminal(a);
       if (a.handle.status() !== "running") throw new Error(`agent "${name}" is not running (${a.handle.status()}); nothing to attach`);
       const session = a.handle.attach(); // throws for non-streamable runtimes — surfaced to the browser as a 500
       // The loopback operator is the console's holder (same-host trust boundary).
@@ -318,4 +322,9 @@ export class TerminalInput {
       throw e;
     }
   }
+}
+
+function requireTerminal(a: ManagedAgent): void {
+  if (a.handle.headless) throw new EpEnvelopeError("unimplemented", "This structured seat has no terminal. Use its agent endpoint to work in the session.",
+    [{ kind: RUNTIME_NO_TERMINAL_DETAIL, runtime: a.handle.kind }], "not-executed");
 }

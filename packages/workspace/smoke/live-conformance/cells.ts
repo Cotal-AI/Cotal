@@ -28,6 +28,9 @@ export interface SeatProbe {
   frames(): readonly SeatFrame[];
   /** The text the provider saw, when the suite runs its own provider. Undefined on a real route. */
   providerSaw?(since: number): string[];
+  nativeInput?(token: string): ReadonlyArray<{ images: number; last: string }>;
+  attachRefused?(): boolean;
+  discoveryQuiet?: boolean;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -120,6 +123,7 @@ export interface RunCtx {
   /** Put a file under the seat's working folder; cell 10/12/15 check a tool wrote it. */
   readonly cwd: string;
   fileExists(path: string): boolean;
+  fileText?(path: string): string | undefined;
 }
 
 export const CELLS: [number, string, Cell][] = [
@@ -268,6 +272,12 @@ export const CELLS: [number, string, Cell][] = [
       if (!option) return `no ${verdict} option (${read.data.prompt.content.options.map((o) => o.id).join(",")})`;
       const answered = await call(asking, "prompt-answer", { id: prompt.id, digest: read.data.prompt.digest, option: option.id });
       if (!answered.ok) return `answer refused: ${answered.error}`;
+      if (p.harness.structured) {
+        const opposite = read.data.prompt.content.options.find((o) => o.id !== option.id);
+        if (!opposite) return "the prompt offered no opposite decision";
+        const conflicting = await call(asking, "prompt-answer", { id: prompt.id, digest: read.data.prompt.digest, option: opposite.id });
+        if (conflicting.ok) return "a conflicting decision for the same prompt was accepted";
+      }
       await until(() => runFinished(asking, at) || undefined, ctx.turnMs);
       await until(() => idle(asking), 30_000);
       const wrote = ctx.fileExists(file);
@@ -277,6 +287,7 @@ export const CELLS: [number, string, Cell][] = [
         const tail = after.slice(after.lastIndexOf(file)).slice(0, 200);
         return `approved but the file is missing${tail ? ` (tool result as the model saw it: ${JSON.stringify(tail)})` : ""}`;
       }
+      if (p.harness.structured && verdict === "allow" && ctx.fileText?.(file)?.trim() !== "done") return "approved tool did not write the expected sentinel once";
       return verdict === "allow" ? "ok" : (wrote ? "denied but the file was written" : "ok");
     };
     const allow = await run("allow");
@@ -316,7 +327,8 @@ export const CELLS: [number, string, Cell][] = [
     await until(() => idle(p), 30_000);
     const payload = await until(() => p.frames().slice(at).find((f) => f.plane === "payloads" && JSON.stringify(f.events).includes(file)), 10_000);
     const types = payload ? [...new Set(payload.events.map((e) => e.type))].join(",") : "";
-    return cell(12, "payloads", payload ? "pass" : "fail", payload ? `payload frame ${types} names the file` : `no payload frame names ${file}; tool ran: ${ctx.fileExists(file)}`);
+    const paired = !p.harness.structured || Boolean(payload && p.frames().slice(at).some((f) => f.plane === "events" && f.runId === payload.runId && f.events.some((e) => e.type === "TOOL_CALL_START")));
+    return cell(12, "payloads", payload && paired ? "pass" : "fail", payload ? `payload frame ${types} names the file; paired tool marker: ${paired}` : `no payload frame names ${file}; tool ran: ${ctx.fileExists(file)}`);
   }],
 
   [13, "sent: the turn and a command read back from a second connection", async (p, ctx) => {
@@ -386,7 +398,32 @@ export const CELLS: [number, string, Cell][] = [
     }
     return cell(15, "options", ok ? "pass" : "fail", `${shown}; ${effects.join("; ")}`);
   }],
+  [25, "Claude Code structured launch, native images and terminal refusal", async (parent, ctx) => {
+    if (!parent.harness.structured) return notServed(25, "structured launch", "this seat did not select structured Claude Code");
+    const p = await ctx.respawn({ name: "claude-structured-proof" });
+    try { return await structuredLaunchProof(p, ctx); }
+    finally { await p.mesh.despawn(p.seat).catch(() => {}); }
+  }],
 ];
+
+async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+    const refused = await p.mesh.input(p.seat, "This must not reach Claude Code").then(() => false, (error: unknown) => failCode(error) === "unimplemented");
+    const attach = p.attachRefused?.() === true;
+    const steer = await call(p, "steer", { text: "This must not reach Claude Code", run: { threadId: "t", runId: "r" }, key: steerKey() });
+    const t = token("STRUCTURED-IMAGE");
+    const image = await turnFor(p, p.harness.prompt(`Reply with ${t} and name this image's color.`, `ECHO:${t}`), p.nativeInput ? "IMAGE-SEEN red" : t, ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
+    if (!image.sent.ok) return cell(25, "structured launch", "fail", `image turn refused: ${image.sent.code}: ${image.sent.error}`);
+    const color = image.replied && Boolean(await until(() => [...runTexts(p, image.at).values()].some((s) => s.includes(t) && /red/i.test(s)), ctx.turnMs));
+    const native = p.nativeInput?.(t);
+    const nativeImage = native !== undefined && native.some((input) => input.images === 1);
+    const privateText = !p.frames().slice(image.at).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TEXT_MESSAGE_START" && e.role === "user"));
+    await until(() => idle(p), 30_000);
+    const toolToken = token("STRUCTURED-MCP");
+    const tool = await turnFor(p, p.harness.prompt(`Call the cotal_orientation tool, then reply with ${toolToken}.`, `ECHO:${toolToken}`), toolToken, ctx.turnMs);
+    const meshTool = tool.replied && Boolean(await until(() => p.frames().slice(tool.at).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TOOL_CALL_START" && String(e.toolCallName).endsWith("cotal_orientation"))), ctx.turnMs));
+    const ok = refused && attach && !steer.ok && steer.code === "unimplemented" && color && privateText && meshTool && p.discoveryQuiet !== false && (native === undefined || nativeImage);
+    return cell(25, "structured launch", ok ? "pass" : "fail", `input refused ${refused}, attach refused ${attach}, steer ${steer.ok ? "accepted" : steer.code}, assistant token and color ${color}, native image ${native === undefined ? "not observed" : nativeImage}, Cotal tool ${meshTool}, private user text ${privateText}, quiet discovery ${p.discoveryQuiet ?? "not observed"}${!color ? `; matching native requests ${native?.length ?? 0}, assistant text ${JSON.stringify([...runTexts(p, image.at).values()][0]?.slice(0, 80) ?? "")}` : ""}`);
+}
 
 /** Run every cell in order, one at a time; a cell that throws is a fail naming the error. Between
  *  cells the seat is brought back to idle, by an interrupt if a cell left a turn running, so one
@@ -394,6 +431,7 @@ export const CELLS: [number, string, Cell][] = [
 export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<number>): Promise<CellResult[]> {
   const out: CellResult[] = [];
   for (const [n, name, run] of CELLS) {
+    if (n === 25 && !p.harness.structured && !only?.has(n)) continue;
     if (only && !only.has(n)) continue;
     try {
       out.push(await run(p, ctx));
