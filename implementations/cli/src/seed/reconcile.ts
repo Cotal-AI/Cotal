@@ -234,16 +234,16 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
     // interrupted. A LIVE lock holder ⇒ it is in flight: fall through and WAIT on the lock, then
     // re-check the fast path (it will have stamped). No live holder ⇒ it crashed → fail loud.
     if (cursor || recoveryPending()) {
-      if (automatic && extensionsInventoryMissing()) {
-        console.error(`the extensions inventory is missing. Run \`${displayCmd()} ext seed --repair\` to preserve the damaged file and rebuild the built-in inventory.`);
-        return NOOP;
-      }
       if (!reconcileLockActive()) {
         const child = seedChildStatus();
         if (child.kind === "live")
           throw new Error(`a connector seed child (pid ${child.pid}) is still installing - retry once it finishes`);
         if (child.kind === "ambiguous")
           throw ambiguousSeedChild(child.path);
+        if (automatic && extensionsInventoryMissing()) {
+          console.error(`the extensions inventory is missing. Run \`${displayCmd()} ext seed --repair\` to preserve the damaged file and rebuild the built-in inventory.`);
+          return NOOP;
+        }
         const migration = cursor ? interruptedUpgrade(cursor, generation) : undefined;
         if (child.kind === "stale") {
           await reconcile("repair", automatic);
@@ -261,7 +261,7 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
         }
         if (!canResumeSeed(cursor, generation, resumeFirstSeed, retryFailed)) throw seedRepairRefusal(cursor, generation);
       }
-    } else if (automatic && extensionsInventoryMissing()) {
+    } else if (automatic && extensionsInventoryMissing() && !reconcileLockActive()) {
       console.error(`the extensions inventory is missing. Run \`${displayCmd()} ext seed --repair\` to preserve the damaged file and rebuild the built-in inventory.`);
       return NOOP;
     } else if (readWitness() && authorityIntact() && builtinsAccounted() && builtinsMetadataCurrent() && !extensionsInventoryMissing() && officialExtensionsCurrent(generation) && readStamp()?.generation === generation && !reconcileLockActive()) {
@@ -813,6 +813,8 @@ async function installVerifiedSet(
 export function deferredSeedRefusal(): Error | undefined {
   const generation = seedGeneration();
   if (extensionsInventoryMissing()) {
+    const downgrade = seedDowngradeRefusal(generation);
+    if (downgrade) return downgrade;
     console.error(`the extensions inventory is missing. Run \`${displayCmd()} ext seed --repair\` to preserve the damaged file and rebuild the built-in inventory.`);
     return undefined;
   }

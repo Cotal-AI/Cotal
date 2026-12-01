@@ -65,7 +65,8 @@ A prefix that was seeded and still has packages installed is not current when `e
 missing. The same is true when the packages are gone but `package-lock.json` remains.
 `cotal version`, `cotal update --check`, and `cotal ext list` say the inventory is missing
 and name `cotal ext seed --repair`.
-`cotal up` and `cotal backup restore` print that hint and continue.
+`cotal up` and `cotal backup restore` print that hint and continue when only the inventory is missing.
+An older CLI still refuses a newer seed store.
 Plain `cotal update` and `cotal update --self` rebuild the inventory.
 Self-update registers the built-in packages that are still on disk, or writes an empty
 inventory when none remain, and names a real `@cotal-ai` directory left on disk without a
