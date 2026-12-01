@@ -855,7 +855,13 @@ try {
       check('The stop names the file this cell held, and its holder', typeof report.held === 'string' && report.held.split(/\r?\n/).some(line => line.startsWith(`${heldPath}: `) && line.endsWith(`(${report.holder.pid})`)));
       const opened = await pollRelaunchedApp(report.appUpdateModeBefore.pid, report.appUpdateModeBefore.birth, 30_000);
       report.stoppedRelaunch = opened;
-      check('The app opened visibly after code 25, not in the background', opened.appInstances.length === 1 && !opened.appInstances[0]?.commandLine?.includes('--background'));
+      if (cell === 'copy-exe-held') {
+        // Known limit: the held file is the app executable itself, so setup cannot start the app from it at
+        // code 25. The app stays closed until the holder lets go and the installer runs again.
+        check('No app started from the held app executable after code 25', opened.appInstances.length === 0);
+      } else {
+        check('The app opened visibly after code 25, not in the background', opened.appInstances.length === 1 && !opened.appInstances[0]?.commandLine?.includes('--background'));
+      }
       const handover = existsSync(join(setupHome, 'service-update.json')) ? JSON.parse(readText(join(setupHome, 'service-update.json'))) : null;
       check('The handover stays open for the next run to finish', handover?.phase === 'copying');
       check('The background service was not started on a partial install', !(await daemon('status')).stdout.includes('"state":"ready"'));
