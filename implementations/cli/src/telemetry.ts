@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { basename, join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { findSubcommand, type Command, type Registry } from "@cotal-ai/core";
+import { findSubcommand, type Command, type FlagSpec, type Registry } from "@cotal-ai/core";
 import {
   CommandFailure,
   claimTelemetryInstallEvent,
@@ -23,6 +23,7 @@ import {
 } from "@cotal-ai/workspace";
 import { SERVICE_LOG_QUOTE } from "./lib/private-log.js";
 import { metadataPositionals } from "./lib/command-path.js";
+import { asksForHelp, GLOBAL_FLAG_WORDS } from "./lib/leading-flags.js";
 import { cliVersion, SeedWriterRefusal } from "./seed/paths.js";
 
 /**
@@ -89,7 +90,7 @@ export function localDiagnostic<T extends Error>(error: T): T {
   return error;
 }
 
-export function telemetryErrorText(command: string, error: unknown, flags: readonly string[] = []): ErrorText {
+export function telemetryErrorText(command: string, error: unknown, flags: readonly string[] = [], subcommand: string | null = null): ErrorText {
   // Restart and stack commands can wrap the original failure, but the quoted log line stays private.
   if ((error instanceof Error ? error.message : String(error)).includes(SERVICE_LOG_QUOTE)) return { message: null, stack: null };
   // A pinned input usage error can repeat the terminal text in the original command's retry.
@@ -104,11 +105,37 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   if (isConnectRefusal(error) && isWorkspaceTargetError(error.cause) && error.cause.code === "not-started") return { message: null, stack: null };
   // Help shows the requested topic and can suggest commands from local extensions.
   if (command === "help" && isCommandFailure(error) && error.code === "USAGE_INVALID") return { message: null, stack: null };
+  // A negative daemon lookup shows the whole local endpoint path to the operator.
+  if (command === "daemon" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "NOT_RUNNING")
+    return { message: "no daemon answered at the selected local endpoint", stack: null };
+  // The endpoint and lifetime lock diagnostics identify the local holder.
+  if (command === "daemon" && subcommand === "serve" && isCommandFailure(error) && error.code === "CONFLICT") {
+    if (error.native?.code === "ALREADY_RUNNING") return { message: "the selected daemon endpoint was already occupied", stack: null };
+    if (error.native?.code === "LOCK_HELD") return { message: "the selected daemon lifetime lock was held", stack: null };
+  }
+  // A workflow answer refusal can name a run, a step, or the selected Manager.
+  if (command === "run" && subcommand === "answer" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND")
+    return { message: "the workflow answer target was not found", stack: null };
   // A manager's negative attach lookup names the agent and the answering instance.
   if (command === "attach" && isCommandFailure(error) && error.code === "TARGET_NOT_FOUND" && error.native?.code === "not-found") return { message: null, stack: null };
   // A spawn diagnostic can include native terminal output or the original launch arguments.
-  if (command === "spawn" && isCommandFailure(error) && (error.native !== undefined
-      || (error.code === "USAGE_INVALID" && error.message.includes("--on <instance>")))) return { message: null, stack: null };
+  if (command === "spawn" && isCommandFailure(error)) {
+    if (error.code === "LIFECYCLE_BLOCKED" && error.native?.code === "failed-precondition" && error.native.outcome === "not-executed")
+      return { message: "the manager refused the launch before execution", stack: null };
+    if (error.native !== undefined || (error.code === "USAGE_INVALID" && error.message.includes("--on <instance>")))
+      return { message: null, stack: null };
+  }
+  // Unhosted or unreadable space status diagnostics name local spaces, hosted sets, and record paths.
+  if (command === "daemon" && isCommandFailure(error)) {
+    const native = error.native?.code;
+    if ((subcommand === "status" && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(native))) ||
+        ((subcommand === "service-status" || subcommand === "service-connect") && error.code === "TARGET_NOT_FOUND" && native === "NOT_REGISTERED"))
+      return { message: null, stack: null };
+  }
+  // A roster deadline can echo the selected Manager's full instance ID.
+  if (command === "ps" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "deadline-exceeded" &&
+      error.target !== null && typeof error.target === "object" && "managerInstanceId" in error.target &&
+      typeof error.target.managerInstanceId === "string") return { message: "the selected manager did not answer the roster read", stack: null };
   // A missing Manager pin names the requested instance, its space and any running instances.
   if (isCommandFailure(error) && (error.code === "TARGET_NOT_FOUND" || error.code === "TARGET_UNAVAILABLE") &&
       error.target !== null && typeof error.target === "object" && "requestedManagerInstance" in error.target &&
@@ -141,18 +168,27 @@ function silent(cmd: Command): boolean {
 
 const MAX_FLAGS = 32;
 const FLAG = /^--?[A-Za-z][\w-]*/;
+// These parsers can mistake unsent message or workflow text for an option.
+const PRIVATE_PARSER_DIAGNOSTICS = new Map([
+  ["send", "invalid send arguments"],
+  ["run", "invalid run arguments"],
+]);
 
 /** The names of the flags in `words`, values stripped: `--server=x` and `--server x` both read as
- *  `--server`, and a word after `--` is text. An unknown flag counts by name too. */
+ *  `--server`, and a word after `--` is text. Unknown flags count by name except on commands whose
+ *  parser diagnostics stay local. */
 export function flagNames(cmd: Command, words: readonly string[]): string[] {
-  const valued = new Set((cmd.flags ?? []).flatMap((flag) => (flag.type === "string" ? [`--${flag.name}`, ...(flag.short ? [`-${flag.short}`] : [])] : [])));
+  const flags = cmd.flags ?? [];
+  const spellings = ({ name, short }: FlagSpec) => [`--${name}`, ...(short ? [`-${short}`] : [])];
+  const valued = new Set(flags.filter((flag) => flag.type === "string").flatMap(spellings));
+  const known = PRIVATE_PARSER_DIAGNOSTICS.has(cmd.name) ? new Set([...flags.flatMap(spellings), ...GLOBAL_FLAG_WORDS]) : undefined;
   const names = new Set<string>();
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!;
     if (word === "--") break;
     const name = FLAG.exec(word)?.[0];
     if (!name) continue;
-    names.add(name);
+    if (!known || known.has(name) || asksForHelp([name])) names.add(name);
     if (valued.has(name) && name === word) i++;
   }
   return [...names].slice(0, MAX_FLAGS);
@@ -205,10 +241,16 @@ export function recordTelemetryFailure(outcome: Outcome, code: ErrorCode | null,
   if (error !== undefined) recordTelemetryError(error);
 }
 
+/** Retain a fixed classifier before a parser refusal can record the original words. */
+export function recordPrivateParserDiagnostic(command: string | undefined): void {
+  const diagnostic = command === undefined ? undefined : PRIVATE_PARSER_DIAGNOSTICS.get(command);
+  if (diagnostic !== undefined) recordTelemetryError(diagnostic);
+}
+
 /** Record the error a command threw, once: the first one recorded is the original, and a wrapper
  *  the kernel builds from it afterwards does not replace it. */
 export function recordTelemetryError(error: unknown): void {
-  if (pending && !pending.error) pending.error = telemetryErrorText(pending.command, error, pending.flags);
+  if (pending && !pending.error) pending.error = telemetryErrorText(pending.command, error, pending.flags, pending.subcommand);
 }
 
 /**

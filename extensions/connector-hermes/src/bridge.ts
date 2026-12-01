@@ -46,6 +46,7 @@
  *     {t:"turn", id, text, images?}            a turn in the user's own words, run in the
  *                                              adapter's operator chat (see submitTurn)
  *     {t:"interrupt"|"usage"|"commands", id}   a request the adapter answers (see ask)
+ *     {t:"model", id, model?, variant?}        the owner's set-model (plugin/cotal/model_switch.py)
  *     {t:"tool_result", id, ok, text?, isError?, error?}   reply to a {t:"tool"} request
  *     {t:"approval_answer", id, choice, reason?}   the owner's answer to approval <id>
  *     {t:"clarify_answer", id, response}       the reply Hermes hands the model for question <id>
@@ -133,6 +134,17 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
   };
 }
 
+/** A request the adapter answers. */
+export type BridgeRequest = "interrupt" | "usage" | "commands" | "model";
+
+/** The adapter ran a request and the gateway refused it with nothing changed, for the reason `code`. */
+export class GatewayRefused extends Error {
+  override readonly name = "GatewayRefused";
+  constructor(readonly code: "not-found" | "failed-precondition", message: string) {
+    super(message);
+  }
+}
+
 export interface BridgeServer {
   /** Stop accepting, end every accepted connection, and resolve once the server has closed. */
   close(): Promise<void>;
@@ -142,9 +154,11 @@ export interface BridgeServer {
    *  refused it. A turn handed to an adapter that disconnects before it answers is not handed again,
    *  because whether the gateway started it cannot be known. */
   submitTurn(text: string, images?: readonly TurnImage[]): Promise<void>;
-  /** Ask the subscribed adapter to run a request on the gateway, resolving with its answer's data.
-   *  Rejects when no adapter is subscribed, or it fails or disconnects before it answers. */
-  ask(request: "interrupt" | "usage" | "commands"): Promise<Record<string, unknown>>;
+  /** Ask the subscribed adapter to run a request on the gateway, with `args` beside its id,
+   *  resolving with its answer's data. Rejects when no adapter is subscribed, or it fails or
+   *  disconnects before it answers. A failure whose cause the adapter names comes as a
+   *  {@link GatewayRefused}. */
+  ask(request: BridgeRequest, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** An adapter is subscribed, the gateway has no Cotal message or turn in progress, and no turn
    *  waits for its answer. */
   idle(): boolean;
@@ -269,7 +283,11 @@ function adapterEvent(frame: Record<string, unknown>, events: BridgeEvents): voi
 function deskFrame(frame: Record<string, unknown>, desk: ReturnType<typeof createTurnDesk>): void {
   if (frame.t === "answer") {
     if (frame.ok === true) desk.settleRequest(frame.id, { data: (frame.data ?? {}) as Record<string, unknown> });
-    else desk.settleRequest(frame.id, { error: new Error(String(frame.error ?? "the gateway did not say why")) });
+    else {
+      const message = String(frame.error ?? "the gateway did not say why");
+      const code = frame.code;
+      desk.settleRequest(frame.id, { error: code === "not-found" || code === "failed-precondition" ? new GatewayRefused(code, message) : new Error(message) });
+    }
   } else if (frame.t === "turn_taken") desk.settleTurn(frame.id);
   else desk.settleTurn(frame.id, new CommandRefused("failed-precondition", `the gateway did not take the turn: ${String(frame.error)}`));
 }

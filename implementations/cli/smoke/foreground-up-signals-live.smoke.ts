@@ -40,6 +40,7 @@ import { observeServiceProcess, serviceInstances } from "../src/lib/service-inst
 import { readStackJournal } from "../src/lib/stack-journal.js";
 import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { checkInheritedPipeCleanup } from "./_foreground-pipe-fixture.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 import { resolveNatsServer } from "../src/lib/nats-bin.js";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
@@ -258,7 +259,7 @@ async function crashPath(root: string): Promise<string> {
   return bin;
 }
 
-async function cell(name: string, options: { auth?: boolean; ready?: boolean; refusal?: boolean; managerCrash?: boolean; signal?: "SIGINT" | "SIGTERM"; twice?: boolean; crash?: boolean; nativeLog?: boolean; externalDown?: "named" | "folder"; repairDelivery?: boolean; openBrokerExit?: boolean; openManagerExit?: boolean }): Promise<boolean> {
+async function cell(name: string, options: { auth?: boolean; ready?: boolean; refusal?: boolean; managerCrash?: boolean; signal?: "SIGINT" | "SIGTERM"; signalTelemetry?: boolean; twice?: boolean; crash?: boolean; nativeLog?: boolean; externalDown?: "named" | "folder"; repairDelivery?: boolean; openBrokerExit?: boolean; openManagerExit?: boolean }): Promise<boolean> {
   const root = join(base, name), home = join(root, "home"), folderNamed = options.externalDown === "folder" || options.openManagerExit;
   const mesh = join(root, folderNamed ? name : "mesh"), store = join(mesh, "store");
   for (const p of [root, home, mesh, ...(options.nativeLog ? [] : [join(mesh, ".cotal")]), join(home, "xdg"), join(home, "machine")]) mkdirSync(p, { recursive: true, mode: 0o700 });
@@ -281,7 +282,9 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
     }] }), { mode: 0o600 });
   }
   const args = ["--import", tsx, cliEntry, "up", "--foreground", "--server", `nats://127.0.0.1:${port}`, ...(folderNamed ? [] : ["--space", space]), ...(options.auth ? [] : options.openBrokerExit || options.openManagerExit || options.externalDown ? ["--open"] : ["--open", "--no-manager"]), ...(options.openManagerExit || (!options.auth && options.externalDown) ? ["--store-dir", store] : []), ...(options.nativeLog ? ["--log-file", "./broker.log", "--logfile-size-limit", "1048576"] : [])];
-  const child: ChildProcess = spawn(process.execPath, args, { cwd: mesh, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const intake = options.signalTelemetry ? await openTelemetryIntake() : undefined;
+  const childEnv = intake ? { ...env, DO_NOT_TRACK: undefined, CI: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } : env;
+  const child: ChildProcess = spawn(process.execPath, args, { cwd: mesh, env: childEnv, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "", timeline = "";
   child.stdout?.on("data", (b: Buffer) => { const text = b.toString(); out += text; timeline += text; });
   child.stderr?.on("data", (b: Buffer) => { const text = b.toString(); err += text; timeline += text; });
@@ -538,6 +541,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
     }
     ownRecords();
     const broker = token(brokerPath); assert.ok(broker && live(broker));
+    if (intake) { assert.equal(readStackJournal(mesh), undefined, "signal telemetry cell uses the retained launcher"); passed++; }
     if (options.crash) process.kill(broker.pid, "SIGKILL");
     else {
       assert.ok(child.pid);
@@ -581,6 +585,14 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
       }
       assert.equal([...owned.values()].some(live), false, "no recorded owned process survives successful teardown"); passed++;
       assert.deepEqual([brokerPath, managerPath, deliveryPath].filter((file) => existsSync(file)), [], "no recorded pidfile survives successful teardown"); passed++;
+      if (intake) {
+        const events = intake.received.filter(event => event.event === "command"), [event] = events;
+        const signal = options.signal ?? "SIGINT";
+        assert.ok(events.length === 1 && event?.command === "up" && event.exitCode === signalExit && event.outcome === "error" &&
+          event.errorCode === null && event.errorMessage === `foreground up ended after ${signal}` && event.errorStack === null,
+        `FOREGROUND SIGNAL TELEMETRY ${signal}: count=${events.length} exit=${event?.exitCode} diagnostic=${event?.errorMessage == null ? "absent" : "present"}`);
+        passed++;
+      }
     }
     console.log(`PASS foreground-up-signals ${name}`);
     return true;
@@ -592,6 +604,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
       if (suspended && live(suspended)) process.kill(suspended.pid, "SIGCONT");
       await finishOwnedChild(child, state, ownRecords, () => owned.values(), root);
     } finally {
+      intake?.server.close();
       writeFileSync(join(root, "stdout.log"), out, { mode: 0o600 });
       writeFileSync(join(root, "stderr.log"), err, { mode: 0o600 });
       writeFileSync(join(root, "timeline.log"), timeline, { mode: 0o600 });
@@ -1804,9 +1817,9 @@ await cell("external-folder", { auth: true, ready: true, externalDown: "folder" 
 await cell("external-open", { externalDown: "named" });
 await checkInheritedPipeCleanup();
 passed += 10;
-await cell("group", {});
+await cell("group", { signalTelemetry: true });
 await cell("native-log", { nativeLog: true });
-await cell("term", { signal: "SIGTERM" });
+await cell("term", { signal: "SIGTERM", signalTelemetry: true });
 await cell("double", { twice: true });
 await cell("auth-startup-failure", { auth: true, managerCrash: true });
 await cell("auth-interrupted-failure", { auth: true, managerCrash: true, signal: "SIGINT" });

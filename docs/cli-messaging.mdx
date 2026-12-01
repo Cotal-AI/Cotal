@@ -29,16 +29,21 @@ that is empty or contains only whitespace.
 The refusal names the mesh the send was aimed at when this machine's records name one. The retry
 uses a quoted body and keeps the destination and any `--space`, `--server` and `--creds` options.
 It also keeps `--json` or `--plain` and any `--verbose` flag.
-No destination, several destinations, several body sources or an empty message is refused. A lone
-`-` is refused too, because stdin is read only through `--stdin` or `--file -`. The suggested
-stdin command keeps the same receipt options. An empty
-`--to`, `--channel` or `--role` value is refused before reading the body. Set that destination in the original command to keep the body source, space and output format.
-The recipient grammar is checked before connector installation or target preparation. Channel
+If the destination is missing, add one destination option and value before any `--` separator.
+If several are present, keep only the intended one. Leave the body and other options unchanged.
+Several body sources or an empty message are refused. A lone `-` is refused too, because stdin is
+read only through `--stdin` or `--file -`. The suggested stdin command keeps the same receipt
+options. Set an empty `--to`, `--channel` or `--role` value in the original command to keep the
+body source, space and output format.
+The CLI checks the recipient before suggesting a body retry, installing a connector, or preparing
+a target. Channel
 and role names use the native subject grammar. A channel name holding `*` or `>` is refused with
 `name one concrete channel, without wildcards`, and a channel or role name outside the grammar is
 refused with the rule it breaks.
-A direct target resolves by its full identity or an unambiguous name. Names match without regard
-to case, so `bob`, `Bob` and `BOB` are one name, and a participant whose name another shares in any
+A direct target resolves by its full identity or an unambiguous name. If you paste a `name/role`
+roster label, check `cotal who --all` with the original target options and replace only the
+recipient. The CLI checks the label before suggesting how to fix a missing body.
+Names match without regard to case, so `bob`, `Bob` and `BOB` are one name, and a participant whose name another shares in any
 case is reached by its full identity. A name that no participant
 can carry, such as one holding `\` or longer than 128 characters, is refused with the name rule
 before any presence lookup. A name collision refuses
@@ -133,7 +138,10 @@ On an authenticated space, and on a space this machine started, `send` reads the
 that destination before it publishes. A channel post is stored on the chat stream, a direct message
 on the DM stream, and a role send on the task stream. When that stream is confirmed absent, `send`
 refuses `TARGET_UNAVAILABLE` (exit 2) and publishes nothing. A direct message is still stored when
-only the chat stream is absent. A read that fails does not count as absence.
+only the chat stream is absent. If the read confirms that the destination stream has publish
+acknowledgements disabled (`no_ack: true`), `send` refuses `UNSUPPORTED` (exit 2) before publishing.
+Ask the broker operator to enable acknowledgements on that stream before retrying. A failed stream
+read does not establish either condition.
 On an open space that runs elsewhere, the first participant creates the space's streams, and `send`
 creates them before it publishes, as a chat session does when it starts.
 A broker that cannot write its store sends no
@@ -154,19 +162,22 @@ The sending principal comes from the selected space's credentials or user login.
 is the OS login and host, not `COTAL_NAME`. A one-shot sender never registers as a participant.
 The broker and native channel policy still decide which publications are authorized.
 
-The transient endpoint never joins the roster and binds no inbox. With the static credential this
-machine records for the space, on an open mesh, or on a user-auth mesh on your user bearer, it reads
-the roster and the channel registry once when it connects and binds no watch consumer, so it leaves
-nothing on the broker when it exits. A `--creds` credential reads once when its own grant allows the
-batched read, as an agent credential from `cotal auth mint` does, and watches otherwise; each watch's
-consumer stays on the broker for five minutes after the send exits, and a sustained send rate on a
+The transient endpoint never joins the roster and binds no inbox. Direct and role sends read the
+roster without opening the channel registry. Channel sends read both. With the space's recorded
+static credential, on an open mesh, or with a user bearer, those startup reads run once and bind no
+watch consumer. If a startup read times out after the broker connection opens, `send` refuses
+with `TARGET_UNAVAILABLE` (exit 2) before sending anything.
+
+A `--creds` credential reads once when its own grant allows the required batched reads, as an
+agent credential from `cotal auth mint` does, and watches otherwise. Each watch's
+consumer stays on the broker for five minutes after the send exits. A sustained send rate on a
 watch can reach the broker's limit of 1000 consumers per stream, after which the broker refuses
 further sends until the old consumers expire. A channel send also reads that channel's policy, with
-one Direct Get where the credential allows it and with one more scan consumer otherwise. On a
-user-auth mesh whose auth service predates the batched registry read, the send refuses with
-`PERMISSION_DENIED` and names the release to update to. A `--creds` credential that may not
-read the roster and the channel registry at all refuses with `PERMISSION_DENIED` (exit 2) before
-anything is sent, and the remedy says to run without `--creds`.
+one Direct Get where the credential allows it and with one more scan consumer otherwise. If the
+auth service does not grant a required batched read on a user-auth mesh, the send refuses with
+`PERMISSION_DENIED` and points to an auth service update. If a `--creds` credential cannot perform a
+required read at all, the send refuses with `PERMISSION_DENIED` (exit 2) before anything is sent, and
+the remedy says to run without `--creds`.
 
 A recipient can still answer a `send --to` or `send --role` with `cotal_dm` or from a `chat`
 session. On a static or open mesh every send has its own principal under the same display name, so
@@ -222,12 +233,11 @@ The mesh is resolved once, and its recorded auth mode picks the admission. No ot
 | static | The space's manager admits the session and mints its own credential ([Static chat sessions](control-surface.mdx#static-chat-sessions)) | 15 minutes, never renewed |
 | user | The auth service admits it under your own `cli` grant; sign in with `cotal login` first | Up to 8 hours, never extended |
 
-On a static mesh, `chat` reads the space's service registry before it asks the manager for a
-session. When the registry lists no live manager, as after `cotal service stop stack-manager`, it
-refuses `TARGET_UNAVAILABLE` (exit 2) at once and names bare `cotal up`, as the run verbs do. A
-manager that stays registered but does not answer, such as one that crashed, is refused
-`TARGET_UNAVAILABLE` too once its answer deadline passes, with `cotal status` as the next step,
-because no session was asked for.
+On a static mesh, `chat` checks for a live manager registration before it asks for a session. If
+there is none, it refuses `TARGET_UNAVAILABLE` (exit 2) at once. A manager may still be starting
+or unable to register. If you stopped the local manager, restart it with bare `cotal up`. If a
+registered manager does not answer, `chat` refuses with the same code after the answer deadline
+and points to `cotal status`. No session was requested.
 
 A static or user session shows its end time in the banner, and says when it ends a minute before.
 After a session ends, `--plain` answers every line with how to leave, and `/quit` or the end of
@@ -345,8 +355,9 @@ and user-auth admissions take no role.
 
 A session that ends by leaving, by end of input or at its lifetime exits 0 when its connection
 close was confirmed and it was retired, or was an open-mesh session with nothing to retire. It exits
-4 when its connection close was confirmed and its retirement was requested but not confirmed. It
-exits 3 when the retirement outcome is unknown and the session did not end itself, when its
+4 when its connection close was confirmed and its retirement was requested but not confirmed.
+Regular telemetry records this outcome without sending the session or Manager details in the local
+report. The session exits 3 when the retirement outcome is unknown and the session did not end itself, when its
 connection close was not confirmed, or when no close was observed. A session that cannot reconnect because its inbox is gone from the broker, as when the
 space restarted and retired it while the connection was down, ends by itself with that reason and
 exits 5 when its close is confirmed. A manager restart does the same while the connection stays
@@ -586,6 +597,8 @@ the id. A member the roster has not named says `name not reported`. JSON keeps t
 or null when the roster has none. With `--follow --json`, it emits membership NDJSON
 records. If it refuses invalid arguments or setup fails before the snapshot, it writes an `error`
 with the code and any remedy, then an `end` with `reason: "setup-failed"` and `lastAsOf: null`.
+It exits without waiting for the broker to close its socket. If the membership reader's connection
+times out before it opens, both the finite read and follow refuse with `TARGET_UNAVAILABLE` (exit 2).
 Both records name the requested channel and the space when known, including the name retained by
 a directly started local space after it stops. If `--space` has a missing or blank value,
 `target.space` is `null` even if a later `--space` supplies a value.
@@ -705,7 +718,11 @@ cotal history limit [--max-age <age|none>] [--per-sender <n|none>] [--inbox-max-
 Reads the newest retained messages in the selected space, newest last. Name a channel to read
 only that channel. Without a channel, `history` reads every accessible channel, including names
 such as `events.team.standup`. Add `--dms` to also include accessible DMs. Do not combine a channel
-name with `--dms`.
+name with `--dms`. If the history reader's broker connection times out, the command refuses
+with `TARGET_UNAVAILABLE` (exit 2) without returning a history result. If the history read times
+out after connecting and cannot return a result, it reports `OPERATION_FAILED` (exit 5) and tells
+you to check the broker connection before retrying.
+
 To read a channel named `clear`, use `cotal history '#clear'`.
 Use the same quoted `#` form for `limit`. `channel show` uses this form for every channel in its
 history recommendation. A name holding `*` or `>` is refused with
@@ -869,8 +886,9 @@ An `error` record names a failure on the live feed, and a lost
 connection is one `TARGET_UNAVAILABLE` error. A
 `gap` record says the connection was re-established and messages sent while it was down are not
 shown. If the follow refuses invalid read arguments, cannot open its target or cannot read the
-snapshot, it writes an `error` with the code and any remedy, then an `end` with `reason: "setup-failed"`,
-without a snapshot. Invalid arguments include a missing `--limit` value, an invalid `--server` URL
+snapshot, it writes an `error` with the code and any remedy, then an `end` with `reason: "setup-failed"`.
+It exits without a snapshot or waiting for an unresponsive broker to close the connection.
+Invalid arguments include a missing `--limit` value, an invalid `--server` URL
 and an empty `--space` value.
 Both targets include the requested `channel` (`null` if none) and `dms` flag, along with any known
 space or project root. If `--space` has a missing or blank value, `target.space` is `null` even if

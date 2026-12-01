@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { assertValidName, parseAgentUid, parsePersonaEndpoints, parseShareSelection, rejectionText, writeSecretFileAtomic } from "@cotal-ai/core";
+import { assertValidName, parseAgentUid, parseFixedOptions, parsePersonaEndpoints, parseShareSelection, rejectionText, writeSecretFileAtomic } from "@cotal-ai/core";
 import { heldSeatRecordRemedies, seatRecordPath } from "@cotal-ai/workspace";
 import { z } from "zod";
 import type { ManagerResumeInventory } from "./manager.js";
@@ -118,6 +118,11 @@ const agent = z.strictObject({
     // Kept only when the spawn asked, so a record written before these fields reads as not asked.
     askPermissions: z.literal(true).optional(),
     reasoningEvents: z.literal(true).optional(),
+    // A seat recorded before fixed options existed has none, and relaunches handing its seat `{}`.
+    fixedOptions: z.record(z.string(), z.array(z.string())).optional()
+      .superRefine((v, ctx) => {
+        try { if (v !== undefined) parseFixedOptions(v, "launch.fixedOptions"); } catch (e) { ctx.addIssue({ code: "custom", message: (e as Error).message }); }
+      }),
     // Start takes any declared server key as written, empty or long, so a bound per name here would
     // refuse to preserve an agent that launched. The args byte cap bounds the list.
     shareTools: z.array(z.string()).optional(),

@@ -261,6 +261,7 @@ const connector: Connector = {
   kind: "connector",
   name: "preserve-connector",
   supportsModes: true,
+  fixedOptions: ["approval-policy", "sandbox"],
   buildLaunch: (opts) => {
     capturedLaunch = opts;
     return { command: "true", args: [], env: {} };
@@ -714,6 +715,44 @@ let openInventory: ManagerResumeAgent;
   const refused = await refusing.resumePreserved(inventoryOf({ ...withModes, launch: { ...withModes.launch, connector: "preserve-no-modes" } }));
   check("a resume whose connector no longer renders modes is refused, not launched without them",
     !refused.ok && /does not support modes \(modes\)/.test(JSON.stringify(refused)), JSON.stringify(refused));
+}
+
+// A seat's fixed options are part of its launch record: the cut writes them, the resume schema reads
+// them, and the resumed seat's launch hands them to the connector from that record. A resume whose
+// connector does not enforce one is refused, not launched with nothing holding it.
+{
+  const fixedOptions = { "approval-policy": ["untrusted", "on-request"], sandbox: ["read-only"] };
+  const manager = managerWith((name) => fakeHandle(name));
+  const map = (manager as unknown as { agents: Map<string, { launch: Record<string, unknown> }> }).agents;
+  map.set("worker", managed("worker", "open_principal_fixed", fakeHandle("worker"), "persona"));
+  map.get("worker")!.launch.fixedOptions = fixedOptions;
+  const cut = await manager.preparePreservation("fixed-cut");
+  check("the cut writes the seat's fixed options into the inventory", cut.ok && isDeepStrictEqual(cut.inventory.agents[0]?.launch.fixedOptions, fixedOptions), JSON.stringify(cut.inventory.agents[0]?.launch));
+  manager.abortPreservation("fixed-cut");
+
+  const withFixed: ManagerResumeAgent = { ...openInventory, launch: { ...openInventory.launch, fixedOptions } };
+  let accepted = true;
+  try { parseResumeControlArgs({ attemptId: "fixed-schema", inventory: inventoryOf(withFixed) }); } catch { accepted = false; }
+  let badRefused = false;
+  try { parseResumeControlArgs({ attemptId: "fixed-bad", inventory: inventoryOf({ ...withFixed, launch: { ...withFixed.launch, fixedOptions: { sandbox: [] } } }) }); } catch (e) { badRefused = /fixedOptions\.sandbox/.test((e as Error).message); }
+  check("the resume schema reads fixed options and refuses a setting with no allowed value", accepted && badRefused, { accepted, badRefused });
+
+  const resumer = managerWith((name) => fakeHandle(name));
+  resetCapturedLaunch();
+  const resumed = await resumer.resumePreserved(inventoryOf(withFixed));
+  const seat = (resumer as unknown as { agents: Map<string, { launch: { fixedOptions?: unknown } }> }).agents.get("worker");
+  check("a resumed seat launches with its recorded fixed options and keeps them on its launch record",
+    resumed.ok && isDeepStrictEqual(capturedLaunch?.fixedOptions, fixedOptions) && isDeepStrictEqual(seat?.launch.fixedOptions, fixedOptions), JSON.stringify({ resumed, fixed: capturedLaunch?.fixedOptions }));
+  resetCapturedLaunch();
+  const unfixed = await managerWith((name) => fakeHandle(name)).resumePreserved(inventoryOf(openInventory));
+  check("a resumed seat with none recorded launches with none, so every widening setting stays as launched",
+    unfixed.ok && capturedLaunch !== undefined && !("fixedOptions" in capturedLaunch), JSON.stringify({ unfixed, launch: capturedLaunch && Object.keys(capturedLaunch) }));
+
+  const noFixed: Connector = { kind: "connector", name: "preserve-no-fixed", buildLaunch: () => ({ command: "true", args: [] }) };
+  registry.register(noFixed);
+  const refused = await managerWith((name) => fakeHandle(name)).resumePreserved(inventoryOf({ ...withFixed, launch: { ...withFixed.launch, connector: "preserve-no-fixed" } }));
+  check("a resume whose connector does not enforce a recorded fixed option is refused, naming it",
+    !refused.ok && /do not enforce fixed values for approval-policy, sandbox \(fixedOptions\)/.test(JSON.stringify(refused)), JSON.stringify(refused));
 }
 
 // A manager replacement after the coordinator fsyncs commit evidence re-adopts the inventory,

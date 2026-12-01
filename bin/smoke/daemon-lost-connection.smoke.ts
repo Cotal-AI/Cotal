@@ -539,6 +539,13 @@ if (control) {
       result.code === 0 && result.ms < 6000 && reportsAnswering(result.stdout) && /Connection:\s+unreachable: 127\.0\.0\.1 is not answering/.test(result.stdout),
       { ...result, stdout: result.stdout.split(`Manager: ${SPACE}`).at(-1) });
   }
+  const missing = "unhosted-during-cut";
+  const refused = await readStatusCli("--space", missing, "--json");
+  const refusal = refused.code === 2 ? JSON.parse(refused.stdout) : undefined;
+  check(`S5 CLI status refuses an unhosted space in ${refused.ms}ms during the cut without fabricating a Manager`,
+    refused.code === 2 && refused.ms < 6000 && refusal?.outcome === "refused" && refusal.result === null
+    && refusal.target?.requested === missing && refusal.error?.code === "TARGET_NOT_FOUND"
+    && refusal.error?.cause?.code === "NOT_REGISTERED" && refusal.error?.message?.includes(`Spaces hosted by the background service: ${SPACE}.`), refused);
   reconnectNetwork();
   const quietBackAt = Date.now();
   const justBack = await readStatusCli();
@@ -661,5 +668,5 @@ if (control) {
 if (fail > 0) console.log(`\n--- last daemon output ---\n${daemonLog.slice(-60).join("\n")}`);
 console.log(`\n=== daemon-lost-connection smoke: ${pass} passed, ${fail} failed ===`);
 emitSentinel({ passed: pass, failed: fail });
-if (fail > 0 || pass !== 25) process.exit(1);
+if (fail > 0 || pass !== 26) process.exit(1);
 process.exit(0);

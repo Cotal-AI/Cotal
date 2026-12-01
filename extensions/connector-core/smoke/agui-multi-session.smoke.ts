@@ -51,9 +51,11 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync, appendFileSync, readFile
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import { CotalEndpoint, isReachable, mintLifecycleUid, principalKey } from "@cotal-ai/core";
 import { runFinished, runStarted } from "../src/agui.js";
-import { AguiEmitter } from "../src/agui-emitter.js";
+import { AguiEmitter, AguiEmitterHalted } from "../src/agui-emitter.js";
+import { AguiEmitterHolder, eventPlaneStopped } from "../src/agui-holder.js";
 import { MeshAgent } from "../src/agent.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
@@ -525,6 +527,83 @@ try {
       onDisk.tip === mid.tip && onDisk.tip > staleView, { onDisk: onDisk.tip, mid: mid.tip, staleView });
     c("fence:...and-the-stale-view-itself-never-moved-either",
       stale.tip === staleView, { was: staleView, now: stale.tip });
+  }
+
+  // Another emitter can move the tip repeatedly without changing which frozen frame is refused.
+  {
+    const actor = `A${randomUUID().replace(/-/g, "").toUpperCase().slice(0, 40)}`;
+    const principal = principalKey(OWNER, actor).key;
+    const threadId = "halt_retries";
+    const loc = locFor(threadId, actor);
+    mkdirSync(loc.threadDir, { recursive: true });
+    const sourcePath = join(loc.threadDir, "source.jsonl");
+    writeFileSync(sourcePath, "");
+    const writerRoot = join(root, "halt-writer");
+    const ep = endpoint(actor);
+    await ep.start();
+
+    const log: string[] = [];
+    const refusals: Error[] = [];
+    const delays: (number | null)[] = [];
+    const report = eventPlaneStopped({ log: (line) => log.push(line) });
+    const realNow = performance.now.bind(performance);
+    let clockOffset = 0;
+    const clock = mock.method(performance, "now", () => realNow() + clockOffset);
+    const tips: number[] = [];
+    let advance: Promise<void> | undefined;
+    const moveTip = async () => {
+      const result = await session(`halt_writer_${tips.length}`, { actor, workspaceRoot: writerRoot });
+      if (result.published !== 1 || result.tip <= (tips.at(-1) ?? 0)) throw new Error(`second writer did not advance: ${JSON.stringify(result)}`);
+      tips.push(result.tip);
+    };
+    const holder = new AguiEmitterHolder(async () => {
+      await advance;
+      return AguiEmitter.start({
+        endpoint: ep,
+        wal: await EventWal.open(loc.walPath, { space: SPACE, principal, threadId, subjectMayExist: false }),
+        subjectFrontier: await FileSubjectFrontier.open(loc.subjectPath, { space: SPACE, principal }),
+        source: new JsonlFileSource(sourcePath),
+        map: () => ({ runId: "halt-run", events: [runStarted({ threadId, runId: "halt-run", timestamp: 1 })] }),
+      });
+    }, {
+      sourceEnd: () => new JsonlFileSource(sourcePath).end(),
+      retryMs: 100,
+      onError: (error, delay) => {
+        refusals.push(error);
+        delays.push(delay);
+        report(error, delay);
+        if (refusals.length === 3) clockOffset += 60_000;
+        if (refusals.length < 4) {
+          advance = moveTip();
+          void advance.catch(() => {});
+        }
+      },
+    });
+    async function waitForRefusals(count: number): Promise<void> {
+      const deadline = Date.now() + 10_000;
+      while (refusals.length < count && Date.now() < deadline) await wait(10);
+      if (refusals.length < count) throw new Error(`expected ${count} broker refusals, got ${refusals.length}`);
+    }
+    try {
+      holder.flush(sourcePath);
+      await holder.settled();
+      await moveTip();
+      appendFileSync(sourcePath, "{}\n");
+      holder.flush(sourcePath);
+      await waitForRefusals(4);
+      await advance;
+      c("halt log: the initial publish and all three retries saw advancing tips", refusals.every((e, i) =>
+        e instanceof AguiEmitterHalted && e.reason === "cas-loss" && e.message.includes(`wrong last sequence: ${tips[i]})`)), { tips, refusals });
+      c("halt log: advancing tips do not reset the retry delay", delays.join(",") === "100,200,400,800", delays);
+      c("halt log: one full diagnostic and one short summary for three repeats",
+        log.length === 2 && log[0]?.includes(`wrong last sequence: ${tips[0]})`) &&
+        /halt cause unchanged \(3 retries suppressed\)/.test(log[1] ?? "") && (log[1]?.length ?? 0) < 150, log);
+    } finally {
+      await holder.close();
+      // The clock mock is process-global. Subsequent cells need the real monotonic clock.
+      clock.mock.restore();
+      await ep.stop();
+    }
   }
 
   // ------------------------------------------------------------------ the runtime requirement

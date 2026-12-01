@@ -46,17 +46,19 @@ const NATIVE = new Map<string, NativeCommand>(Object.entries({
 } satisfies Record<string, NativeCommand>));
 
 /** `host` is the host's turn state, read at each call: a bridge recovery replaces its client.
- *  `startTurn` runs the owner's turn; the host binds it once its turn closures exist. */
+ *  `startTurn` runs the owner's turn; the host binds it once its turn closures exist. `idle` is
+ *  called when a model switch releases the session, so the host drives what waited for it. */
 export function jcodeCommands(
-  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "tokenUsage" | "provider">,
+  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "tokenUsage" | "provider" | "model" | "contextWindow">,
   startTurn: (turn: AgentTurn) => Promise<void>,
+  idle: () => void = () => {},
 ): CommandDispatcher {
   return {
     targets: new Set<CommandTarget>(["command"]),
     images: true,
     turn: (turn) => startTurn(turn),
-    usage: async () => jcodeUsage(host.provider, host.tokenUsage),
-    setModel: (model, variant) => switchJcodeModel(host, model, variant),
+    usage: async () => jcodeUsage(host.provider, host.tokenUsage, host.contextWindow, host.model),
+    setModel: (model, variant) => switchJcodeModel(host, model, variant, idle),
     async list(): Promise<CommandEntry[]> {
       return [...NATIVE].map(([name, c]) => ({ name, target: "command", description: c.description, ...(c.inputHint ? { inputHint: c.inputHint } : {}) }));
     },
@@ -65,14 +67,18 @@ export function jcodeCommands(
       if (!command) throw new CommandRefused("not-found", `Jcode has no command named "${name}"`);
       const { client, sessionId } = host;
       if (!client || !sessionId) throw new CommandRefused("failed-precondition", "Jcode's session is not ready");
+      let answer: unknown;
       try {
-        await command.run(client, sessionId, args.trim());
+        answer = await command.run(client, sessionId, args.trim());
       } catch (e) {
         // An `invalid_request` answer is Jcode refusing the operation; any other failure may have
         // reached the session.
         if (e instanceof HarnessError && e.code === "invalid_request") refuse(e.message);
         throw e;
       }
+      // `compact` answers Jcode's own line about the compaction it scheduled. It is for the owner,
+      // who reads it on `sent-item`; the event channel never carries it.
+      return typeof answer === "string" && answer !== "" ? { output: answer } : undefined;
     },
     // Jcode ends a cancelled turn with `turn_done`, as it does when its user stops one, so the host
     // ends that turn on its usual path. A cancel sent to an idle session would leave a `cancelled`

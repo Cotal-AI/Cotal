@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { assertRecordIdentity, codeSpan, exitCode, findMesh, formatRecord, homeCotalDir, identityRecord, parseRecord, renderReport, shellPath, userCotalDir } from "@cotal-ai/workspace";
 import { entryScript } from "../seed/paths.js";
+import { recordTelemetryError } from "../telemetry.js";
 import { shellWord } from "./endpoint-errors.js";
 import { displayCmd, selfArgv } from "./self-exec.js";
 import { observeServiceProcess, serviceInstanceStore } from "./service-instances.js";
@@ -119,6 +120,7 @@ export function hangupForegroundStack(root: string, space: string, outsideCmd: s
       : `use a Cotal installation outside the project to run ${command} from another folder to stop it`;
   }
   process.stderr.write(`The terminal closed. This stack is still running; ${remedy}.\n`);
+  recordTelemetryError("foreground up ended after SIGHUP");
   process.exitCode = 129;
   releaseForegroundHold(root);
   process.exit(129);

@@ -508,10 +508,11 @@ delivers, the other only wakes:
   A hook whose handler throws still returns an empty reply so the session is never blocked, and
   that reply carries nothing, so it commits nothing: the batch it had started to surface stays
   un-acked and goes out on a later frame. A manager-launched seat pulls its run turns
-  (`turn-pending`) when its manager's turn notice arrives, when it connects, and after a reconnect
-  while it holds a turn. The manager repeats a notice until the seat pulls the new turn, so an idle
-  seat sends nothing. A pull that fails because the manager is down or unanswered is
-  retried once every 15 seconds until one succeeds; a refusal is logged and not retried. The seat
+  (`turn-pending`) when its manager's turn notice arrives, when it first connects, and after a
+  reconnect if it holds a turn or still owes a pull. The manager repeats a notice until the seat
+  pulls the new turn. A pull that fails because the manager is down or unanswered is retried every
+  15 seconds until one succeeds. If the retry falls while the seat is offline, it runs on reconnect.
+  A refusal is logged and not retried on a timer. The seat
   also drops any `turn-pending` row that breaks
   the manager contract, such as a run's turn with no integer deadline, and says so once in its log. A reply
   with no `turns` array changes nothing: the seat keeps the turns it already holds.
@@ -919,13 +920,17 @@ on every space. The connector log records `AG-UI emitter stopped` with the reaso
 before it re-establishes the plane: at once after a failure, then every second while the plane
 stays down, so the plane is back within a second of the fault clearing. A halt is a refusal that a
 retry cannot clear by itself, such as a channel tip another writer moved. After a halt the wait
-starts at one second and doubles with each further halt, up to five minutes. The re-establish
-is a fresh start: it reopens the write-ahead log, settles any frame it left pending, builds the
-mapper from the run the log has open, and reads on from the stored cursor, which is the same
-recovery a connector restart runs. A pending frame that the broker stored before its
-acknowledgement was lost is settled as published when the broker's two-minute duplicate window
-still holds its id, or when the seat may read its own event channel and that frame is the newest
-one there. Otherwise the plane halts, because nothing proves the frame at the tip is that frame.
+starts at one second and doubles while the cause is unchanged, up to five minutes. The halt backoff
+resets when the cause changes, the emitter recovers, or a failure is not a halt. A moving subject
+tip does not change the cause of a refusal to publish the same frame. At the ceiling the emitter
+retries at most once every five minutes, and restarting the connector retries at once. The log
+records the full cause once, then summarizes unchanged retries at most once a minute.
+Re-establishing the plane reopens the write-ahead log, settles any frame it left pending, builds
+the mapper from the run the log has open, and reads on from the stored cursor. Restarting the
+connector uses the same recovery. A pending frame that the broker stored before its acknowledgement
+was lost is settled as published when the broker's two-minute duplicate window still holds its id,
+or when the seat may read its own event channel and that frame is the newest one there. Otherwise
+the plane halts, because nothing proves the frame at the tip is that frame.
 Before a new thread publishes, it also settles pending frames in earlier thread logs under the
 same principal and state root. Their frozen ids and expectations are preserved. A new thread
 does not discard an ended session's pending frame or publish against its stale subject record.
@@ -998,6 +1003,12 @@ still carries no tool inputs or outputs. It keeps tool boundaries and the `CUSTO
 `cotal.toolResult` with `{ toolCallId, isError }`, so metadata-only readers keep completion status.
 A connector whose harness record does not say whether a call failed leaves `isError` out.
 
+The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
+`LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the
+call's kind, a one-line title, the file it touches and, for an edit or a write, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). The view is built from the call's own input.
+`TodoWrite`, `TaskCreate`, `TaskUpdate`, MCP tools and every other tool carry none.
+
 On an older host, a missing payload stream or a publish permission refusal on
 `$JS.API.STREAM.INFO.EVP_<space>` keeps the emitter publishing names and times only.
 It logs one warning naming the missing stream or permission and does not retry that read while
@@ -1026,7 +1037,10 @@ later chat retention changes. Binary handling depends on the connector mapping; 
 promise that every native content type has a qualified mapping.
 
 WAL v4 freezes both publications, writes the payload first, and advances the source cursor only
-after both are settled. Old pending metadata frames migrate without reconstructed payloads. An old
+after both are settled. If the broker stored the payload but its acknowledgement was lost, the seat
+can recover the acknowledgement by matching the frozen payload to the newest frame on its own payload
+subject. This uses the seat's existing payload history access, even after the duplicate window closes.
+Old pending metadata frames migrate without reconstructed payloads. An old
 emitter refuses v4. A frozen public frame containing payload events still halts recovery rather
 than exposing them on the public channel. Enabling withholding with a frozen sibling pending is
 refused until it is settled under its prior policy. Old ordinary-channel readers still see only
@@ -1387,11 +1401,18 @@ commands cannot overwrite a generation while another command verifies it. Disabl
 stay disabled during an update. Claude Code can apply an update run in a project folder to an
 enclosing project that has its own installation, so the folder's local or project installation stays
 old. That installation does not stop the refresh or later commands: Cotal prints a warning naming the
-folder and the `claude plugin uninstall` command to run there to remove it. A user-scope installation
-that does not update is still an error. `cotal status` checks the resolved payload's manifest version and
-file contents. A folder-backed plugin can retain older version metadata in Claude's installation
-records; that metadata does not override the files Claude loads. Running sessions keep the
-code they loaded; reload plugins or reopen Claude to load the update.
+folder and the `claude plugin uninstall` command to run there to remove it. If neither `claude` on
+`PATH` nor Desktop's bundled Code executable is available, an update leaves the installed plugins
+unchanged and reports that the refresh was deferred. Run `cotal update` from a shell that has
+`claude`, then reopen Claude Code. If a file occupies the marketplace path, the update defers the
+refresh and leaves the file untouched. `cotal status` marks the plugin stale and names the file to
+move before you retry. Explicit setup still fails at that path. Other failures to update a
+user-scope plugin remain errors unless the update defers them. `cotal status` checks the resolved
+payload's manifest version and file contents. If Claude Code cannot run, status can report a plugin version mismatch from the
+on-disk records without claiming to have checked the payload Claude loads. A folder-backed plugin
+can retain older version metadata in Claude's installation records; that metadata does not override
+the files Claude loads. Running sessions keep the code they loaded; reload plugins or reopen Claude
+to load the update.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that

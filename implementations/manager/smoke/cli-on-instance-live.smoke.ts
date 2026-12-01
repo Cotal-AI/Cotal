@@ -78,7 +78,8 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer, connect as tcpConnect, type Socket } from "node:net";
+import { createServer as createHttpServer } from "node:http";
+import { createServer, connect as tcpConnect, type AddressInfo, type Socket } from "node:net";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -87,6 +88,7 @@ import {
 import { authDir, saveExtensionsManifest, saveSpaceAuth, recordMesh } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "../../cli/smoke/_telemetry-intake.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 const repoRoot = join(import.meta.dirname, "..", "..", "..");
 
@@ -135,10 +137,10 @@ const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
 /** How the child ENDED rides in the result: a launch failure, a signal death, or this suite's own
  *  timeout each produce output that would otherwise be graded as if the command had spoken. */
 type Run = { status: number | null; out: string; stdout: string; timedOut: boolean; signal: NodeJS.Signals | null; launchError?: string };
-function cotal(args: string[], cwd: string, timeoutMs = 90_000, stdin: number | "ignore" = "ignore"): Promise<Run> {
+function cotal(args: string[], cwd: string, timeoutMs = 90_000, stdin: number | "ignore" = "ignore", extraEnv?: NodeJS.ProcessEnv): Promise<Run> {
   return new Promise((res) => {
     const child = spawn(TSX, [BIN, ...args], {
-      cwd, env: { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: [stdin, "pipe", "pipe"],
+      cwd, env: { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", ...extraEnv }, stdio: [stdin, "pipe", "pipe"],
     });
     let out = "", stdout = "", timedOut = false, settled = false;
     let status: number | null = null, signal: NodeJS.Signals | null = null;
@@ -178,6 +180,46 @@ function envelopeOf(r: Run): PsEnvelope | undefined {
   const lines = r.stdout.split("\n").filter(Boolean);
   if (lines.length !== 1) return undefined;
   try { return JSON.parse(lines[0]!) as PsEnvelope; } catch { return undefined; }
+}
+
+async function checkEndpointCallerDial(root: string): Promise<void> {
+  const sockets = new Set<Socket>();
+  let accepted = 0, allow = Infinity;
+  const listener = createServer(client => {
+    sockets.add(client);
+    client.on("error", () => client.destroy());
+    client.once("close", () => sockets.delete(client));
+    if (++accepted > allow) { client.resume(); return; }
+    const upstream = tcpConnect(PORT, "127.0.0.1");
+    upstream.once("error", () => client.destroy());
+    upstream.once("close", () => client.destroy());
+    client.once("close", () => upstream.destroy());
+    client.pipe(upstream).pipe(client);
+  });
+  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
+  try {
+    const server = `nats://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+    for (const verb of ["describe", "invoke"]) {
+      const args = ["endpoint", verb, "manager", ...(verb === "invoke" ? ["status"] : []), "--space", space, "--server", server, "--json"];
+      accepted = 0;
+      allow = Infinity;
+      const healthy = await cotal(args, root);
+      mustHaveRun(healthy, `healthy endpoint ${verb} through the relay`);
+      if (healthy.status !== 0 || accepted < 2) throw new Error(`endpoint ${verb} did not reach the live peer through its preflights`);
+      allow = accepted - 1;
+      accepted = 0;
+      const held = await cotal(args, root);
+      mustHaveRun(held, `endpoint ${verb} with only the caller handshake held`);
+      const doc = JSON.parse(held.stdout) as { outcome: string; target: { space?: string }; result: unknown; error?: { code: string; message: string; cause?: { code?: string; outcome?: string } } };
+      check(`endpoint ${verb} names the broker dial timeout without claiming a request was sent`,
+        accepted === allow + 1 && held.status === 2 && doc.outcome === "refused" && doc.target?.space === space && doc.result === null &&
+        doc.error?.code === "TARGET_UNAVAILABLE" && doc.error.message === "the endpoint caller's broker connection timed out" &&
+        doc.error.cause?.code === "connect-timeout" && doc.error.cause.outcome === "not-executed", { accepted, allow, status: held.status });
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => listener.close(() => resolve()));
+  }
 }
 
 async function checkRelativeDirectoryRefusals(root: string, instance: string): Promise<void> {
@@ -437,6 +479,7 @@ try {
         parsed.result.contractSource === "fresh-native-resolution" && parsed.result.responder?.instanceId === IID1,
       { status: refreshDescribe.status, stdout: refreshDescribe.stdout.slice(0, 400) });
   }
+  await checkEndpointCallerDial(root1);
 
   // ---- 4. THE PIN ROUTES: IT DOES NOT FALL THROUGH TO THE CLASS QUEUE -------------------------
   // THE DISCRIMINATOR, and the reason cell 3's two green exits are not vacuous. A `--on` that were
@@ -715,8 +758,8 @@ try {
     outcome: string; completeness: string; warnings: { code: string; target: { agent?: string } }[]; error?: { code: string };
     result: { items: { agent: string; supported: boolean; models: { id: string }[]; unavailable?: string; error?: string }[] } | null;
   };
-  const modelsJson = async (agent?: string): Promise<{ run: Run; env: ModelsEnvelope | undefined }> => {
-    const run = await cotal(["models", ...(agent ? ["--harness", agent] : []), "--json", "--space", space], root1);
+  const modelsJson = async (agent?: string, extraEnv?: NodeJS.ProcessEnv): Promise<{ run: Run; env: ModelsEnvelope | undefined }> => {
+    const run = await cotal(["models", ...(agent ? ["--harness", agent] : []), "--json", "--space", space], root1, undefined, undefined, extraEnv);
     mustHaveRun(run, `\`models${agent ? ` --harness ${agent}` : ""} --json\``);
     let env: ModelsEnvelope | undefined;
     try { env = JSON.parse(run.stdout) as ModelsEnvelope; } catch { env = undefined; }
@@ -737,7 +780,24 @@ try {
   check("the one catalog --harness names could not be read: failed, exit 5, with the connector's reason",
     broken.run.status === 5 && broken.env?.outcome === "failed" && broken.env.error?.code === "OPERATION_FAILED" && /fixture catalog could not be read/.test(broken.run.stdout),
     { status: broken.run.status, stdout: broken.run.stdout.slice(-600) });
-  const every = await modelsJson();
+  const received: Record<string, unknown>[] = [];
+  const intake = createHttpServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    received.push(JSON.parse(body));
+    response.writeHead(204).end();
+  });
+  await new Promise<void>((resolve) => intake.listen(0, "127.0.0.1", resolve));
+  const every = await modelsJson(undefined, {
+    DO_NOT_TRACK: undefined,
+    COTAL_TELEMETRY: "regular",
+    COTAL_TELEMETRY_URL: `http://127.0.0.1:${(intake.address() as AddressInfo).port}/v1/telemetry`,
+  }).finally(() => new Promise<void>((resolve) => intake.close(() => resolve())));
+  const event = received.find((body) => body.event === "command" && body.command === "models");
+  check("partial model telemetry reports the failed step without the catalog details",
+    event?.exitCode === 4 && event.outcome === "error" && event.errorCode === "OPERATION_PARTIAL" &&
+      event.errorMessage === "one or more model catalogs could not be read" && event.errorStack === null &&
+      ![root1, space, "models-broken", "fixture catalog could not be read"].some((value) => JSON.stringify(event).includes(value)), event);
   const rowOf = (agent: string) => every.env?.result?.items.find((row) => row.agent === agent);
   check("every catalog with one unreadable is partial, exit 4, with MODEL_CATALOG_UNREADABLE naming only that one",
     every.run.status === 4 && every.env?.outcome === "partial" && every.env.completeness === "partial" &&
@@ -831,6 +891,24 @@ try {
   check("...and its --json refusal carries the same code, manager and Next",
     pinnedAppJson.status === 2 && pinnedAppEnv?.error?.code === "DEPENDENCY_UNAVAILABLE" && pinnedAppEnv.error.message?.includes(onHost) === true && pinnedAppEnv.error.remedy?.startsWith(addThere) === true,
     { status: pinnedAppJson.status, stdout: pinnedAppJson.stdout.slice(-900) });
+  const connectorIntake = await openTelemetryIntake();
+  try {
+    for (const [harness, packageName, custom] of [["claude", "@cotal-ai/connector-claude-code", false], ["fixture-missing-connector", "<npm-package>", true]] as const) {
+      const beforeEvent = connectorIntake.received.length;
+      const refused = await cotal(["spawn", "bare", "--detach", "--on", IID5, "--harness", harness, "--space", space, "--json"], root1, 90_000, "ignore", {
+        DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: connectorIntake.url,
+      });
+      mustHaveRun(refused, "a pinned spawn with a missing connector and loopback telemetry");
+      const error = (JSON.parse(refused.stdout) as { error?: { code?: string; message?: string; remedy?: string; cause?: { outcome?: string } } }).error;
+      const event = connectorIntake.received.slice(beforeEvent).find(row => row.event === "command" && row.command === "spawn");
+      check(`a missing ${custom ? "custom" : "official"} connector keeps the local refusal and recovery`, refused.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
+        error.cause?.outcome === "not-executed" && error.message?.includes(onHost) === true && error.message.includes("nothing was launched") &&
+        error.remedy?.includes(packageName) === true && error.remedy.includes("check the harness name") === custom);
+      check(`a missing ${custom ? "custom" : "official"} connector reports fixed telemetry without identifying details`, event?.exitCode === 2 &&
+        event.outcome === "refused" && event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === "the selected manager did not have the requested connector" &&
+        event.errorStack === null && ![IID5, harness].some(value => JSON.stringify(event).includes(value)));
+    }
+  } finally { await new Promise<void>(resolve => connectorIntake.server.close(() => resolve())); }
   const unpinnedApp = await cotal(["spawn", "bare", "--detach", "--harness", "claude", "--space", space], root1);
   mustHaveRun(unpinnedApp, "an unpinned spawn with no agent application");
   const unpinnedAppOut = strip(unpinnedApp.out);
