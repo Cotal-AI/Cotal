@@ -62,9 +62,23 @@ assert.ok(changed.items.some((row) => "connection" in row && row.connection === 
 
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);
-checkRows("settings", settings.items);
-assert.doesNotMatch(JSON.stringify(settings.items), new RegExp(hidden));
-assert.ok(settings.items.every((row) => "editable" in row && row.editable === false));
+const effective = { autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
+  customSettings: hidden, env: accountKey };
+replies.get_settings = { ...replies.get_settings, effective, sources: [{ path: `/private/${hidden}`, settings: effective }] };
+const configured = await native.read({ kind: "settings", limit: 20 });
+checkRows("settings", configured.items);
+assert.deepEqual(configured.items.map((row) => "setting" in row && [row.setting, row.value]), [
+  ["permission-mode", "default"], ["effort", "high"], ["auto-memory", false], ["show-turn-duration", true], ["spinner-tips", false], ["update-channel", "stable"],
+]);
+assert.doesNotMatch(JSON.stringify(configured.items), new RegExp(`${hidden}|/private/|customSettings`));
+assert.ok(configured.items.every((row) => "editable" in row && row.editable === false && row.actions.length === 0 && row.scope === "session"));
+replies.get_settings = { ...replies.get_settings, effective: { ...effective, autoMemoryEnabled: true, showTurnDuration: "true", autoUpdatesChannel: hidden } };
+const updated = await native.read({ kind: "settings", limit: 20 });
+assert.notEqual(updated.snapshot, configured.snapshot);
+assert.deepEqual(updated.items.map((row) => "setting" in row && [row.setting, row.value]), [
+  ["permission-mode", "default"], ["effort", "high"], ["auto-memory", true], ["spinner-tips", false],
+]);
+assert.equal(updated.items[2]?.id, configured.items[2]?.id);
 
 replies.mcp_status = { mcpServers: [] };
 assert.deepEqual((await native.read({ kind: "mcp", limit: 20 })).items, []);
