@@ -1415,9 +1415,11 @@ exclusively a lifecycle barrier's job, never a bare re-mint. A bearer MAY carry 
 **view** claim, selected only by the exchange and re-authorized against the live grant ledger at
 every connect. The callout then mints the connection as that closed profile instead of `agent`.
 
-Agent-secret and IdP exchanges MUST cap a bearer at its root credential's expiry, rounded down
-to Unix seconds. The broker JWT MUST also end no later than the expiry of its checked credential
-row, without extending any earlier deadline that applies to the view.
+Agent-secret and hosted IdP exchanges MUST cap a bearer at its root credential's expiry, rounded
+down to Unix seconds. An embedded IdP bridge whose legacy mint hook supplies only a credential ID
+keeps the existing IdP proof and session bounds, without a bearer root cap. The connect authority
+still checks the live root row. The broker JWT MUST end no later than the expiry of its checked
+credential row, without extending any earlier deadline that applies to the view.
 
 Authenticated managed-agent exchange and service activation or renewal MAY extend the active
 root in place without changing its id. They may start a renewal only with more than 60 seconds and

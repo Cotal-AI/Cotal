@@ -29,7 +29,7 @@ import type { CryptoKey, JWTPayload, JWTVerifyGetKey } from "jose";
 import { assertValidOwnerToken, type UserAuthGrant } from "@cotal-ai/core";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import type { UserTokenIssuer } from "./issuer.js";
-import { CLOCK_TOLERANCE_SEC, USER_TOKEN_VIEWS, VIEW_REQUIRED_SCOPE, viewTtlCapSec, type UserTokenSession, type UserTokenTransferWriter, type UserTokenView } from "./token.js";
+import { assertCredentialIdClaim, CLOCK_TOLERANCE_SEC, USER_TOKEN_VIEWS, VIEW_REQUIRED_SCOPE, viewTtlCapSec, type UserTokenSession, type UserTokenTransferWriter, type UserTokenView } from "./token.js";
 import { grantCommandLine } from "./grant-command.js";
 import type { ConnectLimiter } from "./connect-limit.js";
 
@@ -82,7 +82,8 @@ export interface CreateIdpBridgeOpts {
   authorizeActor: (owner: string, actor: string) => ActorGrant | Promise<ActorGrant>;
   /** The ROOT-credential ensure (R1, SPEC 13.1): returns the incarnation's live root credential
    *  id and absolute expiry in milliseconds, minting it release-last on first exchange; throws to
-   *  deny. The id rides `act.credentialId`, which the connect arm requires against the LIVE `cred.` row. REQUIRED and
+   *  deny. A legacy id-only return omits the bearer root cap, not the live-row check at connect.
+   *  The id rides `act.credentialId`, which the connect arm requires against the LIVE `cred.` row. REQUIRED and
    *  construction-validated (like {@link authorizeActor}): a bridge that could mint a CLAIMLESS
    *  bearer is a silent-degrade hazard — in ANY composition that wires this public bridge without
    *  the v0.4 deny-new arm, a claimless bearer means the credential-liveness check has nothing to
@@ -91,7 +92,7 @@ export interface CreateIdpBridgeOpts {
    *  genuinely different connect-authority model gets its own explicit constructor that still
    *  emits a conformant credential id. (`validateUserToken` stays tolerant of an absent claim so
    *  the CONNECT boundary owns the signed deny-new denial for pre-cut/forged tokens.) */
-  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<{ credentialId: string; expiresAtMs: number }>;
+  mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string | { credentialId: string; expiresAtMs: number }>;
   /** The dedicated `aud` of `dm-reader` proofs (#4189), from the same pinned IdP issuer and keys.
    *  Explicit operator config: it is never derived from, or defaulted to, `idp.audience`, and
    *  construction refuses it when it equals `idp.audience`, so every exact-audience verifier of
@@ -369,7 +370,10 @@ export function createIdpBridge(opts: CreateIdpBridgeOpts): IdpBridge {
       // bearer bytes are signed, so the row the connect arm requires is durable before any
       // bearer naming it exists. Views included: EVERY bearer carries the claim. The hook is
       // required at construction, so this never mints a claimless bearer.
-      const { credentialId, expiresAtMs } = await opts.mintConnectCredential({ owner, actor: req.actor, lifecycleUid: grant.lifecycleUid });
+      const root = await opts.mintConnectCredential({ owner, actor: req.actor, lifecycleUid: grant.lifecycleUid });
+      const credentialId = typeof root === "string" ? root : root.credentialId;
+      assertCredentialIdClaim(credentialId);
+      if (typeof root !== "string") notAfter = Math.min(notAfter, Math.floor(root.expiresAtMs / 1000));
       const token = await opts.issuer.issue({
         owner,
         space: opts.space,
@@ -383,7 +387,7 @@ export function createIdpBridge(opts: CreateIdpBridgeOpts): IdpBridge {
         ...(session ? { session } : {}),
         ...(req.transferWriter ? { transferWriter: req.transferWriter } : {}),
         ttlSec,
-        notAfter: Math.min(notAfter, Math.floor(expiresAtMs / 1000)),
+        notAfter,
       });
       const { exp } = decodeJwt(token);
       if (typeof exp !== "number") throw new Error("idp bridge: minted bearer is missing exp - issuer contract violated");

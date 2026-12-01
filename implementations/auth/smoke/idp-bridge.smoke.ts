@@ -118,6 +118,34 @@ const bridge = createIdpBridge({
 });
 
 const expectedOwner = deriveOwnerToken(SECRET, JSON.stringify([origin, userId]));
+{
+  const legacy = createIdpBridge({
+    idp: { issuer: origin, audience: origin, key: pinnedJwksResolver(`${origin}/api/auth/jwks`) },
+    space: SPACE, spaceSecret: SECRET, issuer: cotalIssuer,
+    mintConnectCredential: async () => "root0002",
+    authorizeActor: () => ({ lifecycleUid: hookUid }),
+  });
+  const idpExp = decodeJwt(idpJwt).exp!;
+  for (const ttlSec of [60, 300]) {
+    try {
+      const reply = await legacy.exchange(idpJwt, { actor: "agent_1", ttlSec });
+      const token = await validateUserToken(reply.token, { key: cotalIssuer.localKeySet(), issuer: "https://auth.cotal.test", audience: SPACE });
+      const { iat } = decodeJwt(reply.token);
+      check(`a legacy string mint hook exchanges with ttlSec=${ttlSec} and keeps the original expiry bounds`,
+        token.owner === expectedOwner && token.credentialId === "root0002" && token.act.lifecycleUid === hookUid
+        && typeof iat === "number" && reply.exp === token.exp && token.exp === Math.min(iat + ttlSec, idpExp));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      check(`a legacy string mint hook exchanges with ttlSec=${ttlSec}: ${reason}`, false);
+    }
+  }
+  const sessionExp = Math.floor(Date.now() / 1000) + 30;
+  const session = await legacy.exchange(idpJwt, { actor: "agent_1", view: "session-caller", ttlSec: 300,
+    verifySession: async () => ({ endpoint: "manager", sessionId: mintLifecycleUid(), epoch: 1, exp: sessionExp }) });
+  const bearer = await validateUserToken(session.token, { key: cotalIssuer.localKeySet(), issuer: "https://auth.cotal.test", audience: SPACE });
+  check("a legacy string mint hook preserves an earlier session grant expiry", bearer.credentialId === "root0002"
+    && session.exp === sessionExp && bearer.exp === sessionExp && bearer.act.session?.exp === sessionExp);
+}
 const res = await bridge.exchange(idpJwt, { actor: "agent_1" });
 check("exchange mints a bearer bound to the issuer-namespaced derived owner", res.owner === expectedOwner);
 check("exchange reports the bearer exp", typeof res.exp === "number" && res.exp === decodeJwt(res.token).exp);
