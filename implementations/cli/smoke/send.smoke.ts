@@ -611,6 +611,10 @@ try {
   const notUtf8 = join(storeDir, "not-utf8.txt");
   writeFileSync(notUtf8, Buffer.from([0x6f, 0x6b, 0xff, 0xfe]));
   const [noFile, dirBody, badBody] = await Promise.all([absentFile, dirFile, notUtf8].map((file) => run(["send", "-c", "general", "--file", file])));
+  const unknownFile = await run(["send", "-c", "general", "--space", "not-registered", "--file", absentFile, "--json"]);
+  const fileError = JSON.parse(unknownFile.stdout);
+  check("a local file refusal keeps the explicitly requested unregistered space", unknownFile.code === 2
+    && fileError.error?.code === "TARGET_NOT_FOUND" && fileError.target?.space === "not-registered" && fileError.target.file === absentFile);
   // Each block begins with the mesh and ends with a Next that keeps the destination, as a refusal after connecting does.
   check("a missing, directory or non-UTF-8 --file is each refused in one classified block naming the path and the mesh, with a Next and without the usage block",
     noFile.code === 2 && /Code: +TARGET_NOT_FOUND/.test(noFile.stderr) && noFile.stderr.includes(`"${absentFile}" does not exist`) && noFile.stderr.includes('check the path, or run `cotal send -c general "<message>"`')

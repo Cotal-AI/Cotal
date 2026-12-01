@@ -301,7 +301,8 @@ When a broker registered by hand does not answer, commands such as `send` and th
 name `cotal space forget <name>` as the way to unregister it. The refusal keeps the registration
 and does not start a local replacement. The broker may still be running on its host. Check the registered address and your connection to that host before restarting it.
 When `status` reports a manually registered open or static-auth broker as unreachable, its Next
-section gives the same recovery steps instead of offering the live roster.
+section gives the same recovery steps instead of offering the live roster. For a legacy name
+beginning with a hyphen, the suggested forget command puts `--` before the name.
 For a discovered space, the next step names removal from the provider's catalog followed by
 `cotal sync`, because `space forget` cannot remove a catalog-owned registration.
 
@@ -378,6 +379,7 @@ the folder, because no space was resolved there.
 In open or static-auth mode, an unanswered `--server` address that differs from the registration
 retained by target resolution gives `TARGET_UNAVAILABLE`, naming the address that did not answer.
 Its Next names the recorded broker and says to drop `--server` and retry with the named `--space`.
+For a legacy name beginning with a hyphen, it attaches the value to the option, as in `--space=-old`.
 If resolution retained no registration, the Next says to check the address instead. For a prepared
 space and an explicit `nats://127.0.0.1:<port>` address, it also gives `cotal up --root <root> --space <space> --server <url>`
 to start that project there. The request is not sent to the recorded broker in its place.
@@ -1450,6 +1452,8 @@ The component pass uses the same selected space as the report above it. On open 
 the broker row uses the same connection check as the report. A trailing slash in the broker URL does
 not change which startup records the pass reads. If a nonempty legacy broker PID file contains a malformed
 process ID, the broker row says `unattributable pidfile` and the check exits 3.
+If the PID file path is a directory, status leaves it untouched and reports the parts it could read.
+Infrastructure status exits 4; component status marks the broker check `refused` and exits 3.
 That exit replaces the report's own, so a partial report followed by a clean pass exits 0:
 
 - **manager**: local PID record, its liveness-lease holder and PID, then the manager's own typed

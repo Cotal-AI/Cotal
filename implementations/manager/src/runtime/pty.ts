@@ -14,6 +14,7 @@ import {
 } from "@cotal-ai/seat";
 import { preparePtyLaunch } from "./windows-launch.js";
 import { WindowsSeatStop } from "./windows-stop.js";
+import { spawnHeadless } from "./headless.js";
 
 /**
  * In-process node-pty ownership. The worker is the child's parent, so killing
@@ -27,6 +28,7 @@ export class LegacyPtyRuntime implements Runtime {
   readonly reportsStartupOutcome = true;
 
   spawn(name: string, spec: LaunchSpec, cwd: string): AgentHandle {
+    if (spec.headless) return spawnHeadless(name, spec, cwd);
     // POSIX: passthrough (node-pty's exec resolves the bare name). win32: resolve the EXACT file and
     // adapt — a `.cmd`/`.bat` shim runs through cmd.exe with a pre-escaped command line. Resolve
     // against `spec.env` (the env we actually launch with), not the manager's, so executable
