@@ -32,6 +32,7 @@ export function nativeStub(scenario) {
         state.appChecks = [...(state.appChecks ?? []), { manual: args?.manual === true }];
         if (state.nativeCheckError) throw new Error("Native check unavailable");
         if (state.nativeCheckPending) await new Promise(() => {});
+        if (args?.manual && state.manualCheckError) throw state.manualCheckError;
         if (args?.manual && state.manualCheckResult) state.appUpdate = state.manualCheckResult;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
@@ -84,7 +85,7 @@ export function nativeStub(scenario) {
         if (state.loading) await new Promise(() => {});
         return ok({ version: "0.156.0", machine: state.aboutMachine ?? "Studio-Mac", platform: state.platform ?? "darwin", arch: state.arch ?? "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
-      if (request.op === "update-policy") { if (state.policyError) throw new Error("Preference unavailable"); if (request.auto !== undefined) state.autoUpdates = request.auto; return ok({ auto: state.autoUpdates !== false }); }
+      if (request.op === "update-policy") { if (state.policyError) throw new Error("Preference unavailable"); if (request.auto !== undefined) state.autoUpdates = request.auto; return ok({ auto: state.autoUpdates !== false && !state.timerStopped }); }
       // The bridge answers update-latest before it looks for the service, as bin/daemon/desktop.ts does.
       if (request.op === "update-latest") {
         state.linuxChecks = (state.linuxChecks ?? 0) + 1;
@@ -1129,6 +1130,32 @@ export const scenarios = [
       }
     },
   })),
+
+  { name: "linux-signed-package-check-refused", state: { installed: true, signedIn: true, connected: true,
+      platform: "linux", arch: "x64", linuxPackage: "deb", autoUpdates: true, update,
+      appUpdate: { phase: "failed", reason: "Cotal couldn't reach the update repository." },
+      manualCheckError: "The system updater couldn't complete this request. Check again." },
+    act: async page => { await page.click("#view-settings"); await page.getByRole("button", { name: "Check again" }).click(); },
+    expect: async page => {
+      await page.waitForFunction(() => document.querySelector("#settings-message").textContent.includes("The system updater couldn't complete this request"));
+      assert.equal(await page.locator("#settings-download-row").isVisible(), true);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), []);
+    },
+  },
+
+  { name: "linux-signed-package-timer-off", state: { installed: true, signedIn: true, connected: true,
+      platform: "linux", arch: "x64", linuxPackage: "deb", autoUpdates: true, timerStopped: true, update,
+      appUpdate: { phase: "current" } },
+    act: async page => { await page.click("#view-settings"); },
+    expect: async page => {
+      const toggle = page.locator("#update-preference");
+      await toggle.waitFor({ state: "visible" });
+      assert.equal(await toggle.isChecked(), false);
+      await toggle.click();
+      await page.waitForFunction(() => document.querySelector("#settings-message").textContent.includes("system update timer isn't running"));
+      assert.equal(await toggle.isChecked(), false);
+    },
+  },
 
   // Installer-only Linux builds check the release feed directly.
   // realUpdateCheckGate makes the service's update-check refuse while the service is stopped, as the real

@@ -190,6 +190,7 @@ async function checkAppUpdates(manual = false): Promise<void> {
     if (appUpdaterConfigured() && appUpdate.phase !== "unsupported") await readAutoUpdates();
     if (linuxManualFallback() && !linuxRelease && !newerVersion(updateStatus?.latest, appVersion ?? "")) await linuxReleaseCheck();
   } catch (error) {
+    if (manual) throw error;
     if (linuxPackageUpdater()) {
       appUpdate = { phase: "failed", reason: "Cotal couldn't check for automatic updates." };
       interval = 5_000;
@@ -197,7 +198,6 @@ async function checkAppUpdates(manual = false): Promise<void> {
       if (!linuxRelease && !newerVersion(updateStatus?.latest, appVersion ?? "")) await linuxReleaseCheck();
       return;
     }
-    if (manual) throw error;
     text("settings-message", error instanceof Error ? error.message : String(error));
     return;
   } finally {
@@ -1817,6 +1817,11 @@ async function settingsAction(body: Request): Promise<void> {
     if (body.op === "update-policy") {
       if (typeof result.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
       autoUpdates = result.auto;
+      if (linuxPackageUpdater() && body.auto === true && !autoUpdates) {
+        const message = "Automatic updates are off because the system update timer isn't running.";
+        text("settings-message", message); announce(message);
+        return;
+      }
     } else updateStatus = result.update as UpdateStatus | undefined;
     announce("Update preference saved.");
     text("settings-message", "");

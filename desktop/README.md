@@ -104,6 +104,8 @@ Linux deb/rpm builds configured for a signed repository check for updates on a s
 
 The package enables the timer when it first creates updater state, including on an upgrade from an installer-only build. An administrator's mask or unit override takes precedence, and upgrades with existing updater state preserve disabled timers and the Off setting. After an automatic update fails, **Check again** checks without installing. Failed and unsupported updates also offer the matching installer when Settings can verify a release asset, or the release page.
 
+Settings shows automatic installation as Off if the system timer is not scheduling Cotal updates, even if nobody turned the switch off. The switch does not start or unmask the timer. If initial timer setup fails while creating its link, reinstalling or upgrading the configured package can retry. If updater state is missing, Settings offers the installer instead of showing an On switch.
+
 The DEB and RPM pre-removal hook blocks new update jobs and drains active workers. If a job already holds the package manager's transaction lock, removal may wait or report a lock error. Debian 12 and Fedora 44 both reported a lock error in the lifecycle test and removed successfully on retry. The updater service orders after `network-online.target`, uses nice level 10 and idle I/O scheduling, and has a 30-minute start timeout. Its units do not recreate a missing `/var/lib/cotal-package-update` directory. Reinstalling the configured package can recreate it, but cannot recover a deleted Off preference.
 
 ### Build Linux package repositories

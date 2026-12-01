@@ -117,6 +117,12 @@ previous release until the desktop workflow verifies that all six installers and
 manifest are attached. If an installer build or upload fails, that run does not change GitHub
 Latest. npm publishing and its `latest` tag are independent of installer publication.
 
+Before a signed Linux desktop release, run `bash desktop/scripts/check-linux-package-lifecycle.sh deb desktop`
+in a disposable Debian LXD systemd container and `bash desktop/scripts/check-linux-package-lifecycle.sh rpm desktop`
+in a disposable Fedora LXD systemd container. CI does not run this step. Do not set
+`COTAL_LINUX_REPOSITORY_URL` until the signed HTTPS repository and its metadata are reachable.
+The workflow does not enforce that publication check.
+
 The job installs the Markdown parser from the workspace lockfile. If that installation fails, a
 version has no changelog section or summaries, or the detail script fails otherwise, the job keeps
 the diagnostic, emits a warning, and creates the release without the optional summaries. These

@@ -1,5 +1,5 @@
 use crate::{update_receipt::{self, Receipt}, updater::UpdateView};
-use std::{fs, path::Path, process::{Command, Stdio}};
+use std::{fs, os::unix::fs::MetadataExt, path::Path, process::{Command, Stdio}, time::SystemTime};
 
 const STATE: &str = "/var/lib/cotal-package-update";
 const UNSUPPORTED: &str = "Automatic updates aren't available on this Linux system.";
@@ -11,7 +11,9 @@ pub fn packaged() -> bool {
 
 fn unsupported_reason() -> Option<&'static str> {
     let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
-    support_reason(format.as_deref().map(str::trim), |path| Path::new(path).exists())
+    support_reason(format.as_deref().map(str::trim), |path| Path::new(path).exists()).or_else(|| {
+        (!Path::new(STATE).is_dir()).then_some("Automatic updates aren't available because Cotal's updater setup is incomplete. Use the installer to set it up again.")
+    })
 }
 
 fn support_reason(format: Option<&str>, exists: impl Fn(&str) -> bool) -> Option<&'static str> {
@@ -93,6 +95,19 @@ fn job_running() -> bool {
         })
 }
 
+pub type ReceiptRevision = Option<(u64, u64, SystemTime)>;
+
+pub fn receipt_revision() -> ReceiptRevision {
+    let metadata = fs::metadata(Path::new(STATE).join("receipt.json")).ok()?;
+    Some((metadata.dev(), metadata.ino(), metadata.modified().ok()?))
+}
+
+pub fn check_result(result: Result<(), String>, after: UpdateView, before: ReceiptRevision, now: ReceiptRevision) -> Result<UpdateView, String> {
+    // The worker replaces its receipt atomically, even when it records the same failure again.
+    if after.phase != "failed" || now.is_none() || now == before { result?; }
+    Ok(after)
+}
+
 fn available_on_disk(current: &str, installed: &str) -> bool {
     fn parts(version: &str) -> Option<[u64; 3]> {
         let mut values = version.split('.').map(str::parse::<u64>);
@@ -104,7 +119,31 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{available_on_disk, support_reason};
+    use super::{available_on_disk, check_result, support_reason, timer_schedules_updates, SystemTime, UpdateView};
+
+    #[test]
+    fn failed_check_reports_request_error_unless_the_worker_wrote_a_new_failure() {
+        let mut view = UpdateView::disabled();
+        view.phase = "failed";
+        view.reason = Some("Repository connection failed.".into());
+        let old = Some((1, 2, SystemTime::UNIX_EPOCH));
+        let new = Some((1, 3, SystemTime::UNIX_EPOCH));
+        for revision in [old, None] {
+            assert_eq!(check_result(Err("Request was refused.".into()), view.clone(), old, revision).err().as_deref(), Some("Request was refused."));
+        }
+        let after = check_result(Err("Worker failed.".into()), view, old, new).ok().unwrap();
+        assert_eq!(after.reason.as_deref(), Some("Repository connection failed."));
+    }
+
+    #[test]
+    fn timer_must_be_active_and_trigger_the_cotal_worker() {
+        let active = "SubState=waiting\nTriggers=cotal-package-update@scheduled.service\n";
+        assert!(timer_schedules_updates(active));
+        assert!(timer_schedules_updates(&active.replace("waiting", "running")));
+        for output in ["", "SubState=dead\nTriggers=cotal-package-update@scheduled.service\n", "SubState=elapsed\nTriggers=cotal-package-update@scheduled.service\n", "SubState=waiting\nTriggers=other.service\n"] {
+            assert!(!timer_schedules_updates(output));
+        }
+    }
 
     #[test]
     fn reports_each_missing_package_updater_prerequisite() {
@@ -158,5 +197,17 @@ pub async fn request(mode: &'static str) -> Result<(), String> {
 
 pub async fn preference(auto: Option<bool>) -> Result<bool, String> {
     if let Some(value) = auto { request(if value { "enable" } else { "disable" }).await?; }
-    Ok(!Path::new(STATE).join("automatic-off").exists())
+    if !Path::new(STATE).is_dir() || Path::new(STATE).join("automatic-off").exists() { return Ok(false); }
+    Ok(tauri::async_runtime::spawn_blocking(|| {
+        Command::new("/usr/bin/timeout").args(["2", "/usr/bin/systemctl", "--system", "--no-pager", "show",
+            "--property=SubState", "--property=Triggers", "cotal-package-update.timer"])
+            .stdin(Stdio::null()).stderr(Stdio::null()).output().is_ok_and(|out| {
+                out.status.success() && timer_schedules_updates(&String::from_utf8_lossy(&out.stdout))
+            })
+    }).await.unwrap_or(false))
+}
+
+fn timer_schedules_updates(properties: &str) -> bool {
+    properties.lines().any(|line| matches!(line, "SubState=waiting" | "SubState=running"))
+        && properties.lines().any(|line| line == "Triggers=cotal-package-update@scheduled.service")
 }

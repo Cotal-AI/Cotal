@@ -55,14 +55,14 @@ pub fn app_update_receipt() -> Result<Option<serde_json::Value>, String> { Ok(No
 #[cfg(target_os = "linux")]
 #[tauri::command]
 pub async fn app_update_check(app: tauri::AppHandle, manual: bool) -> Result<UpdateView, String> {
-    use crate::linux_update::{request, snapshot};
+    use crate::linux_update::{check_result, receipt_revision, request, snapshot};
     let version = app.package_info().version.to_string();
     let before = snapshot(&version)?;
     if !manual || matches!(before.phase, "unconfigured" | "unsupported" | "ready") { return Ok(before); }
+    let revision = receipt_revision();
     let result = request("check").await;
     let after = snapshot(&version)?;
-    if after.phase != "failed" { result?; }
-    Ok(after)
+    check_result(result, after, revision, receipt_revision())
 }
 
 #[cfg(target_os = "linux")]
