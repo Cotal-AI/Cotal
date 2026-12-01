@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -19,19 +20,86 @@ const event = (session: string, hook_event_name: string) => ({
   hook_event_name, session_id: session, transcript_path: join(root, `${session}.jsonl`),
   prompt: "PRIVATE_PROMPT", tool_input: { secret: "PRIVATE_INPUT" }, tool_response: "PRIVATE_RESPONSE",
 });
-const hook = (value: unknown) => new Promise<void>((resolveHook, reject) => {
+const hook = (value: unknown, pluginRoot?: string, claudePid = process.pid) => new Promise<string>((resolveHook, reject) => {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "CLAUDE_PLUGIN_DATA"));
+  if (pluginRoot) env.CLAUDE_PID = String(claudePid);
+  if (pluginRoot) env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+  else delete env.CLAUDE_PLUGIN_ROOT;
   const child = spawn(process.execPath, [resolve(import.meta.dirname, "../dist/hook.cjs")], { env, stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   child.stdout.on("data", (piece: Buffer) => { stdout += piece.toString(); });
   child.stderr.on("data", (piece: Buffer) => { stderr += piece.toString(); });
   child.on("error", reject);
   child.on("close", (code) => {
-    try { assert.equal(code, 0); assert.equal(stdout, ""); assert.equal(stderr, ""); resolveHook(); }
+    try { assert.equal(code, 0); if (!pluginRoot) assert.equal(stdout, ""); assert.equal(stderr, ""); resolveHook(stdout); }
     catch (error) { reject(error); }
   });
   child.stdin.end(JSON.stringify(value));
 });
+async function checkUpdateNotice() {
+  const pluginRoot = join(root, "installed");
+  mkdirSync(join(pluginRoot, ".claude-plugin"), { recursive: true });
+  const install = (version: string) => writeFileSync(join(pluginRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ version }));
+  const before = randomUUID(), cleared = randomUUID();
+  const start = (session: string, source: string, pid?: number) => hook({ ...event(session, "SessionStart"), source }, pluginRoot, pid);
+  const prompt = (session: string, pid?: number) => hook(event(session, "UserPromptSubmit"), pluginRoot, pid);
+  const end = (session: string, reason: string, pid?: number) => hook({ ...event(session, "SessionEnd"), reason }, pluginRoot, pid);
+  install("0.191.0+123456789abc");
+  assert.equal(await start(before, "startup"), "");
+  const killedId = randomUUID();
+  await withNoticeHost(async (pid) => {
+    await start(killedId, "startup", pid);
+    assert.equal(await prompt(killedId, pid), "");
+  });
+  install("0.191.0+abcdef123456");
+  assert.equal(await prompt(before), "");
+  install("0.190.0+abcdef123456");
+  assert.equal(await prompt(before), "");
+  install("0.192.0+abcdef123456");
+
+  const updates = join(root, `cotal-claude-updates-${process.getuid?.() ?? "local"}`);
+  const stale = readdirSync(updates);
+  assert.equal(stale.length, 2);
+  await withNoticeHost(async (pid) => {
+    assert.equal(await start(killedId, "resume", pid), "");
+    assert.equal(await prompt(killedId, pid), "");
+    await end(killedId, "prompt_input_exit", pid);
+  });
+  assert.deepEqual(readdirSync(updates), stale);
+
+  await end(before, "clear");
+  await start(cleared, "clear");
+  await start(cleared, "compact");
+  assert.equal(await hook({ ...event(cleared, "UserPromptSubmit"), agent_id: "child" }, pluginRoot), "");
+  assert.equal(await prompt(cleared, 0), "");
+  const outputs = await Promise.all([prompt(cleared), prompt(cleared)]);
+  const notices = outputs.filter(Boolean);
+  assert.equal(notices.length, 1);
+  const text = "This conversation is running Cotal plugin 0.191.0. Restart this conversation to load the installed version 0.192.0.";
+  assert.deepEqual(JSON.parse(notices[0]!), { systemMessage: text, hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: text } });
+  install("0.193.0+abcdef123456");
+  assert.equal(await prompt(cleared), "");
+  await end(cleared, "resume");
+  await start(before, "resume");
+  assert.equal(await prompt(before), "");
+  await end(before, "prompt_input_exit");
+  assert.equal(readdirSync(updates).length, 1);
+  console.log("  ✓ the installed command hook preserves its baseline in one host and starts fresh in a different host");
+}
+
+/** Use a separate live host PID without sending SessionEnd on teardown. */
+async function withNoticeHost(run: (pid: number) => Promise<void>): Promise<void> {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const closed = once(child, "close");
+  try {
+    await once(child, "spawn");
+    assert(child.pid);
+    await run(child.pid);
+  } finally {
+    child.kill("SIGKILL");
+    await closed;
+  }
+}
 try {
   await hook(event(a, "SessionStart"));
   await hook(event(b, "SessionStart"));
@@ -62,6 +130,8 @@ try {
   assert(!existsSync(join(state, `${a}.json`)) && !existsSync(join(state, `${a}.json.host`)));
   assert.equal(readPersonalBinding(b).session_id, b);
   console.log("  ✓ native session end clears only its metadata after confirmed lifecycle handoff");
+
+  if (process.platform !== "win32") await checkUpdateNotice();
 } finally {
   feed.close();
   if (original === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = original;
