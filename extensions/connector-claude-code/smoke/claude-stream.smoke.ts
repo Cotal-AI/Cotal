@@ -245,10 +245,13 @@ console.log("\nthe structured Claude stream");
   frame(final);
   frame(final);
   frame({ ...final, parent_tool_use_id: "child", message: { id: "child", content: [{ type: "text", text: "child output" }] } });
+  frame({ type: "assistant", message: { id: "tool-message", content: [{ type: "tool_use", id: "private-tool", name: "mcp__cotal__cotal_inbox", input: { private: "hidden argument" } }] } });
+  frame({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "private-tool", content: "hidden result" }] } });
   run.close("success");
   run.close("failed");
   check("structured stream and canonical assistant text merge exactly once", emitted.filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta).join("") === "one two", emitted);
   check("structured subagents, unarmed reasoning and duplicate terminals publish nothing", !JSON.stringify(emitted).includes("private reasoning") && !JSON.stringify(emitted).includes("child output") && emitted.filter((e) => e.type === "RUN_FINISHED").length === 1, emitted);
+  check("the structured journal keeps Cotal tool markers but no private payload", emitted.some((e) => e.type === "TOOL_CALL_START") && !JSON.stringify(emitted).includes("hidden"), emitted);
 }
 
 {

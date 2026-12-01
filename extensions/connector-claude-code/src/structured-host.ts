@@ -43,6 +43,20 @@ function checkInitialization(reply: Record<string, unknown>, plan: StructuredLau
   }
 }
 
+async function waitForCotalTools(transport: ClaudeStructuredTransport): Promise<void> {
+  const end = Date.now() + 5_000;
+  do {
+    const { mcpServers } = await transport.ask({ subtype: "mcp_status" });
+    if (!Array.isArray(mcpServers)) break;
+    if (mcpServers.some((server) => {
+      const row = record(server);
+      return row?.name === "cotal" && row.status === "connected";
+    })) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < end);
+  throw new Error("Claude Code did not connect its Cotal tool server.");
+}
+
 async function runStructuredHost(): Promise<void> {
   const path = process.env[STRUCTURED_PLAN_ENV];
   if (!path) throw new Error("Structured Claude Code did not receive launch material.");
@@ -98,6 +112,7 @@ async function runStructuredHost(): Promise<void> {
       (frame) => seat?.frame(frame), (error) => close(error.message));
     const reply = await transport.ask({ subtype: "initialize", appendSystemPrompt: briefing(config, "claude-code") });
     checkInitialization(reply, plan);
+    await waitForCotalTools(transport);
     if (stopping) return;
     if (eventPlaneArmed(config)) events = new StructuredEvents(agent, config, threadId, () => diagnostic("The structured event stream could not publish its next frame."));
     const prompts = new StructuredPrompts(agent, transport, fatal);
@@ -107,7 +122,7 @@ async function runStructuredHost(): Promise<void> {
     await agent.waitUntilConnected();
     await stopped;
   } catch (error) {
-    close(error instanceof Error && ["Claude Code did not identify as the qualified version.", "Claude Code did not confirm its starting permission mode.", "Claude Code has no configured provider credential for this seat."].includes(error.message)
+    close(error instanceof Error && ["Claude Code did not identify as the qualified version.", "Claude Code did not confirm its starting permission mode.", "Claude Code has no configured provider credential for this seat.", "Claude Code did not connect its Cotal tool server."].includes(error.message)
       ? error.message : "Could not start the structured Claude Code session.");
   } finally {
     await stopped;

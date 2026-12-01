@@ -2,7 +2,7 @@ import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { principalKey } from "@cotal-ai/core";
 import {
-  AguiEmitter, EventWal, FileSubjectFrontier, JsonlFileSource, StreamedParts, ensureEventWalDir,
+  AguiEmitter, EventWal, FileSubjectFrontier, JsonlFileSource, StreamedParts, ensureEventWalDir, isCotalPayloadExcludedTool,
   resolveEventsStateRoot, runError, runFinished, runStarted, toolCallArgs, toolCallEnd, toolCallResult,
   toolCallStart, toolResultMarker, type AguiEvent, type AgentConfig, type MeshAgent,
 } from "@cotal-ai/connector-core";
@@ -73,7 +73,7 @@ export class StructuredEvents {
 export class StructuredRunEvents {
   private readonly parts = new StreamedParts();
   private readonly messages = new Set<string>();
-  private readonly tools = new Map<string, string>();
+  private readonly tools = new Map<string, { id: string; payload: boolean }>();
   private readonly results = new Set<string>();
   private message?: string;
   private count = 0;
@@ -153,11 +153,12 @@ export class StructuredRunEvents {
   private tool(block: Record<string, unknown>, timestamp: number): void {
     if (typeof block.id !== "string" || typeof block.name !== "string" || this.tools.has(block.id)) return;
     const toolCallId = `${this.runId}:${block.id}`;
-    this.tools.set(block.id, toolCallId);
-    const delta = JSON.stringify(block.input ?? {});
+    const payload = !isCotalPayloadExcludedTool(block.name);
+    this.tools.set(block.id, { id: toolCallId, payload });
+    const delta = payload ? JSON.stringify(block.input ?? {}) : undefined;
     this.append([
       toolCallStart({ toolCallId, toolCallName: block.name, timestamp }),
-      ...(Buffer.byteLength(delta) <= 64 * 1024 ? [toolCallArgs({ toolCallId, delta, timestamp })] : []),
+      ...(delta !== undefined && Buffer.byteLength(delta) <= 64 * 1024 ? [toolCallArgs({ toolCallId, delta, timestamp })] : []),
       toolCallEnd({ toolCallId, timestamp }),
     ]);
   }
@@ -167,13 +168,14 @@ export class StructuredRunEvents {
     for (const value of message.content) {
       const block = record(value);
       if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string" || this.results.has(block.tool_use_id)) continue;
-      const toolCallId = this.tools.get(block.tool_use_id);
-      if (!toolCallId) continue;
+      const tool = this.tools.get(block.tool_use_id);
+      if (!tool) continue;
+      const toolCallId = tool.id;
       this.results.add(block.tool_use_id);
       const isError = typeof block.is_error === "boolean" ? block.is_error : undefined;
-      const content = typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "");
+      const content = !tool.payload ? undefined : typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "");
       this.append([toolResultMarker({ toolCallId, isError, timestamp }),
-        ...(Buffer.byteLength(content) <= 64 * 1024 ? [toolCallResult({ messageId: `${toolCallId}:result`, toolCallId, timestamp, content })] : []),
+        ...(content !== undefined && Buffer.byteLength(content) <= 64 * 1024 ? [toolCallResult({ messageId: `${toolCallId}:result`, toolCallId, timestamp, content })] : []),
       ]);
     }
   }
