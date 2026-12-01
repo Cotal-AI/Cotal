@@ -460,10 +460,15 @@ try {
       && readFileSync(previousLog, "utf8") === bounded && !readFileSync(log, "utf8").includes("x".repeat(1000)));
     check("previous native log is private", process.platform === "win32" || (lstatSync(previousLog).mode & 0o777) === 0o600);
     const logModule = new URL("../dist/daemon/native-log.js", import.meta.url).href;
+    // A replacement publishes once its hardening settles, so these scripts await `settle()` after a write
+    // whose replacement must land before the next one, through the module's own hardening seam.
     const capture = (script: string, env: NodeJS.ProcessEnv = nativeEnv) => spawnSync(process.execPath, ["--input-type=module", "-e",
-      `const { captureNativeDaemonOutput } = await import(${JSON.stringify(logModule)});
+      `const nativeLog = await import(${JSON.stringify(logModule)});
        const [state, log] = process.argv.slice(1);
-       captureNativeDaemonOutput(state);
+       let last = Promise.resolve();
+       nativeLog.setNativeLogHardeningForTest((real) => (path) => { const running = real(path); last = running.catch(() => {}); return running; });
+       const settle = async () => { await last; await new Promise((resolve) => setImmediate(resolve)); };
+       nativeLog.captureNativeDaemonOutput(state);
        ${script}`, nativeHome, log], { cwd: root, encoding: "utf8", timeout: 60_000, env });
     const body = (text: string) => text.slice(text.indexOf("\n") + 1);
     // The retention rule restated: append while the log stays within 64 KiB, else keep the newest 32 KiB.
@@ -485,7 +490,7 @@ try {
     };
     const expectLog = (writes: string[]) => retained(writes).saved;
     const lines = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix} ${String(i).padStart(4, "0")} ${"n".repeat(40)}\n`);
-    const writeLines = (prefix: string) => `for (let i = 0; i < 3000; i++) process.stderr.write(${JSON.stringify(prefix)} + " " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n");`;
+    const writeLines = (prefix: string) => `for (let i = 0; i < 3000; i++) { process.stderr.write(${JSON.stringify(prefix)} + " " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n"); await settle(); }`;
     const ordered = capture(writeLines("line"));
     const orderedLog = readFileSync(log, "utf8");
     check("across the cap the log holds exactly the newest output the retention rule keeps, in order", ordered.status === 0
@@ -493,8 +498,10 @@ try {
       && Buffer.byteLength(body(orderedLog)) <= 64 * 1024, body(orderedLog).slice(0, 120));
     const longLine = `${"x".repeat(100_000)}\n`;
     const long = capture(`process.stdout.write("x".repeat(100000) + "\\n" + "fatal\\n");
+       await settle();
        (await import("node:fs")).rmSync(log);
-       process.stderr.write("after-unlink\\n");`);
+       process.stderr.write("after-unlink\\n");
+       await settle();`);
     const longLog = readFileSync(log, "utf8");
     check("a long line keeps its newest bytes with the lines after it, and a write after the log is removed publishes a new log",
       long.status === 0 && body(longLog) === newestOutput(`${longLine}fatal\nafter-unlink\n`, 32 * 1024), body(longLog).slice(-80));
@@ -504,7 +511,10 @@ try {
       import { syncBuiltinESMExports } from "node:module";
       import childProcess from "node:child_process";
       const run = childProcess.execFileSync;
-      childProcess.execFileSync = (file, args, ...rest) => { if (/icacls/i.test(String(file)) && /daemon\\.log\\.\\d+\\.tmp$/.test(String(args?.[0]))) appendFileSync(${JSON.stringify(calls)}, "icacls\\n"); return run(file, args, ...rest); };
+      const runAsync = childProcess.execFile;
+      const record = (file, args) => { if (/icacls/i.test(String(file)) && /daemon\\.log\\.\\d+\\.tmp$/.test(String(args?.[0]))) appendFileSync(${JSON.stringify(calls)}, "icacls\\n"); };
+      childProcess.execFileSync = (file, args, ...rest) => { record(file, args); return run(file, args, ...rest); };
+      childProcess.execFile = (file, args, ...rest) => { record(file, args); return runAsync(file, args, ...rest); };
       syncBuiltinESMExports();
       const fs = (await import("node:fs")).default;
       const temporary = /daemon\\.log\\.\\d+\\.tmp$/;
@@ -548,11 +558,11 @@ try {
         const marker = await new Promise((resolve) => { let out = ""; reader.stdout.setEncoding("utf8"); reader.stdout.on("data", (c) => { out += c; if (out.includes("\\n")) resolve(out.trim()); }); reader.once("exit", (code) => resolve("exit " + code)); });
         if (marker !== "HELD-READY") { writeSync(1, JSON.stringify({ marker }) + "\\n"); process.exit(2); }
         let returned = 0;
-        for (let i = 0; i < 3000; i++) { process.stderr.write("held " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n"); returned++; }
+        for (let i = 0; i < 3000; i++) { process.stderr.write("held " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n"); returned++; await settle(); }
         const whileHeld = readFileSync(log, "utf8");
         reader.stdin.end("\\n");
         await new Promise((resolve) => reader.once("exit", resolve));
-        for (let i = 0; i < 1000; i++) process.stderr.write("after " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n");
+        for (let i = 0; i < 1000; i++) { process.stderr.write("after " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n"); await settle(); }
         writeSync(1, JSON.stringify({ marker, returned, whileHeld }) + "\\n");`);
       const report = JSON.parse(held.stdout.trim().split("\n").at(-1) ?? "{}") as { marker?: string; returned?: number; whileHeld?: string };
       const heldLog = readFileSync(log, "utf8");
@@ -563,6 +573,48 @@ try {
       const everything = fits.concat(lines("after", 1000)).join("");
       check("win32: after the reader releases it, a later write publishes an ordered tail of the output ending with the newest line",
         body(heldLog).length > 0 && Buffer.byteLength(body(heldLog)) <= 64 * 1024 && everything.endsWith(body(heldLog)) && body(heldLog).endsWith(lines("after", 1000).at(-1)!), body(heldLog).slice(-120));
+      const serverModule = new URL("../dist/daemon/server.js", import.meta.url).href;
+      const clientModule = new URL("../dist/daemon/client.js", import.meta.url).href;
+      const slowState = join(root, "slow-hardening");
+      mkSecretDir(slowState);
+      const slowPipe = `\\\\.\\pipe\\cotal-daemon-smoke-slow-${sha(slowState).slice(0, 8)}`;
+      const serveEnv = Object.fromEntries(Object.entries(nativeEnv).filter(([key]) => key !== "COTAL_IDP_TIMEOUT_MS"));
+      const slow = spawnSync(process.execPath, ["--input-type=module", "-e", `
+        const nativeLog = await import(${JSON.stringify(logModule)});
+        const { serveDaemon } = await import(${JSON.stringify(serverModule)});
+        const { cachedDaemonStatus } = await import(${JSON.stringify(clientModule)});
+        const { join } = await import("node:path");
+        const { readFileSync, writeSync } = await import("node:fs");
+        const [state, socket] = process.argv.slice(1);
+        let hardening = 0, last = Promise.resolve();
+        nativeLog.setNativeLogHardeningForTest((real) => (path) => {
+          hardening++;
+          const running = new Promise((resolve) => setTimeout(resolve, 2000)).then(() => real(path));
+          last = running.catch(() => {});
+          return running;
+        });
+        nativeLog.captureNativeDaemonOutput(state);
+        const paths = { socket, state, lock: join(state, "daemon.lock") };
+        const daemon = await serveDaemon({ paths, version: "0.0.0-slow-hardening", sessionDir: state });
+        for (let i = 0; i < 1400; i++) process.stderr.write("slow " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n");
+        const outstanding = hardening;
+        const started = Date.now();
+        const status = await cachedDaemonStatus({ paths });
+        const answeredMs = Date.now() - started;
+        await last;
+        await new Promise((resolve) => setImmediate(resolve));
+        process.stderr.write("slow-done\\n");
+        const published = readFileSync(join(state, "daemon.log"), "utf8");
+        await daemon.close();
+        writeSync(1, JSON.stringify({ outstanding, hardening, answered: status?.pid === process.pid, answeredMs, published }) + "\\n");`, slowState, slowPipe],
+        { cwd: root, encoding: "utf8", timeout: 60_000, env: serveEnv });
+      const slowReport = JSON.parse(slow.stdout.trim().split("\n").at(-1) ?? "{}") as { outstanding?: number; hardening?: number; answered?: boolean; answeredMs?: number; published?: string };
+      check("win32: a status request to the same daemon answers within its 1 s limit while a 2 s hardening is outstanding",
+        slow.status === 0 && slowReport.outstanding === 1 && slowReport.answered === true && (slowReport.answeredMs ?? 9999) < 1000, { slowReport: { ...slowReport, published: undefined }, stderr: slow.stderr.slice(-300) });
+      const slowKept = newestOutput(lines("slow", 1400).join(""), 64 * 1024);
+      const slowPublished = body(slowReport.published ?? "");
+      check("win32: after the slow hardening the log is the newest 32 KiB kept when it settled, then the line after it, in order",
+        slowPublished === `${newestOutput(slowKept, 32 * 1024)}slow-done\n`, slowPublished.slice(-160));
     }
     const sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
     check("default task name carries the SID", scheduledTaskName(undefined, sid) === `cotal-daemon-${sid}`);

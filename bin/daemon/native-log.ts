@@ -1,7 +1,7 @@
 /** Bounded native-service output, retained when Task Scheduler has no terminal to show it in. */
 import { closeSync, fstatSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { createPrivateRecord, hardenPrivate, openPrivateAppend, writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
+import { createPrivateRecord, hardenPrivateAsync, openPrivateAppend, writePrivateRecord, writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
 import { readLocalRecordSource } from "@cotal-ai/workspace";
 
 export const nativeDaemonLog = (state: string): string => join(state, "daemon.log");
@@ -14,6 +14,11 @@ const replacedOutput = 32 * 1024;
 export const nativeDaemonLogBytes = outputLimit + replacedOutput + 128;
 const hardeningDeadlineMs = 5_000;
 let capturing = false;
+/** Test seam: wraps the hardening call, for example to make it slow or to await it. */
+let harden = (path: string): Promise<void> => hardenPrivateAsync(path, "file", hardeningDeadlineMs);
+export function setNativeLogHardeningForTest(wrap: (real: (path: string) => Promise<void>) => (path: string) => Promise<void>): void {
+  harden = wrap(harden);
+}
 
 function archivePreviousLog(state: string, file: string): boolean {
   try {
@@ -35,29 +40,14 @@ function newest(output: Buffer, limit: number): Buffer {
   return Buffer.from(output.subarray(start));
 }
 
-/** Replace `file` by `bytes` through a private temporary file that gets the launch log's ACL. A
- *  hardening call that passes its deadline fails the replacement. */
-function replaceLog(file: string, bytes: Buffer, close: () => void): void {
-  const temporary = `${file}.${process.pid}.tmp`;
-  try {
-    rmSync(temporary, { force: true });
-    createPrivateRecord(temporary, bytes);
-    hardenPrivate(temporary, "file", hardeningDeadlineMs);
-    close();
-    renameSync(temporary, file);
-  } catch (error) {
-    rmSync(temporary, { force: true });
-    throw error;
-  }
-}
-
 /** Appends output to the launch log in order, only to the file daemon.log still names. When the log
- *  would pass the limit, or its file is gone, it is replaced by the newest `replacedOutput`, so
- *  replacements come at most once per `replacedOutput` of output. A failed write is never thrown to the
- *  logging caller: unwritten output waits in memory. A failed replacement leaves the saved log as it
- *  was, appending continues up to `nativeDaemonLogBytes`, and the next attempt waits for another
- *  `replacedOutput` of output. */
+ *  would pass the limit, or its file is gone, one replacement starts: an empty private temporary file
+ *  is hardened off the event loop while appends continue, then gets the newest `replacedOutput` and is
+ *  renamed over the log. A failed write is never thrown to the logging caller. A failed replacement
+ *  leaves the saved log as it was, appending continues up to `nativeDaemonLogBytes`, and the next
+ *  attempt waits for another `replacedOutput` of output. */
 function launchLog(file: string, header: Buffer) {
+  const temporary = `${file}.${process.pid}.tmp`;
   let fd: number | undefined = openPrivateAppend(file);
   let kept: Buffer = Buffer.alloc(0);
   let pending: Buffer = Buffer.alloc(0);
@@ -65,28 +55,38 @@ function launchLog(file: string, header: Buffer) {
   let size = 0;
   let failed = false;
   let sinceAttempt = 0;
+  let replacing = false;
   const reopen = () => { try { fd = openPrivateAppend(file); } catch { fd = undefined; } };
   const named = (open: number): boolean => {
     const held = fstatSync(open, { bigint: true });
     const current = statSync(file, { bigint: true, throwIfNoEntry: false });
     return current !== undefined && current.ino === held.ino && current.dev === held.dev;
   };
-  const replace = (): boolean => {
-    sinceAttempt = 0;
+  const publish = (): void => {
     const output = newest(kept, replacedOutput);
-    try {
-      replaceLog(file, Buffer.concat([header, output]), () => { if (fd !== undefined) closeSync(fd); fd = undefined; });
-    } catch {
-      failed = true;
-      if (fd === undefined) reopen();
-      return false;
-    }
-    failed = false;
-    reopen();
+    writePrivateRecord(temporary, Buffer.concat([header, output]));
+    if (fd !== undefined) closeSync(fd);
+    fd = undefined;
+    try { renameSync(temporary, file); } finally { reopen(); }
     size = output.length;
     pending = Buffer.alloc(0);
     gap = false;
-    return true;
+  };
+  const replace = (): void => {
+    replacing = true;
+    sinceAttempt = 0;
+    const prepared = (async () => {
+      rmSync(temporary, { force: true });
+      createPrivateRecord(temporary, Buffer.alloc(0));
+      await harden(temporary);
+      publish();
+    })();
+    prepared.then(() => { failed = false; }, () => {
+      failed = true;
+      sinceAttempt = 0;
+      try { rmSync(temporary, { force: true }); } catch { /* A later attempt replaces it. */ }
+      if (fd === undefined) reopen();
+    }).finally(() => { replacing = false; });
   };
   const flush = (): void => {
     if (gap || pending.length === 0 || size + pending.length > outputLimit + replacedOutput) return;
@@ -101,13 +101,14 @@ function launchLog(file: string, header: Buffer) {
       if (!gap) pending = Buffer.concat([pending, bytes]);
       try {
         if (!gap && (pending.length > outputLimit || fd === undefined || !named(fd))) { gap = true; pending = Buffer.alloc(0); }
-        const due = !failed || sinceAttempt >= replacedOutput;
-        if ((gap || size + pending.length > outputLimit) && due && replace()) return;
+        const due = !replacing && (!failed || sinceAttempt >= replacedOutput);
+        if ((gap || size + pending.length > outputLimit) && due) replace();
         flush();
       } catch { /* The output stays in memory until a later write can save it. */ }
     },
     close(): void {
       try { if (fd !== undefined) closeSync(fd); } catch { /* The process is exiting. */ }
+      if (replacing) try { rmSync(temporary, { force: true }); } catch { /* The process is exiting. */ }
     },
   };
 }

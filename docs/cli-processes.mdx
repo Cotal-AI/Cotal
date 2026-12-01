@@ -1464,9 +1464,10 @@ whole line unless that would keep less than 16 KiB, in which case it starts insi
 write that fails, for example on a full disk, never interrupts the daemon. A failed replacement
 leaves the saved log as it was, the daemon keeps appending to it up to 96 KiB, and it tries again
 only after another 32 KiB of output. A short append can leave a partial line at the end of the log.
-On Windows a replacement gets the same private access as the launch log, and if that takes longer
-than 5 seconds the replacement fails and the saved log stays. It saves the preceding launch in
-`daemon.previous.log`. The
+Only one replacement runs at a time. On Windows it first gets the same private access as the launch
+log, in the background while the daemon keeps answering requests and appending to the log. If that
+takes longer than 5 seconds the replacement fails and the saved log stays. It saves the preceding
+launch in `daemon.previous.log`. The
 Background service log in Settings shows up to 8 KiB from each launch, with the current launch last.
 
 On macOS it is a LaunchAgent. It writes a plist to `~/Library/LaunchAgents`, then loads it into the
