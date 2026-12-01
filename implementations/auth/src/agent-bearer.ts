@@ -135,8 +135,13 @@ async function runAgentBearer(args: ParsedArgs): Promise<void> {
         process.stdout.write(`retry-after ${limited.retryAfterSeconds}\n`);
         throw Object.assign(new Error(`agent-bearer: ${limited.message}; ${limited.remedy}`), { exitCode: 2 });
       }
-      const detail = res.status === 401 ? missingSpawnerDiagnosis(body.error, actor, space) : body.error;
-      throw new Error(`agent-bearer: exchange refused: ${detail ?? `HTTP ${res.status}`}`);
+      if (res.status === 401 || res.status === 403) {
+        const refusal = (body as { refusal?: unknown }).refusal;
+        if (refusal === "definitive" || refusal === "transient") process.stdout.write(`refusal ${refusal}\n`);
+        const detail = res.status === 401 ? missingSpawnerDiagnosis(body.error, actor, space) : body.error;
+        throw new Error(`agent-bearer: exchange refused: ${detail ?? `HTTP ${res.status}`}`);
+      }
+      throw new Error(`agent-bearer: the exchange answered HTTP ${res.status}${body.error ? `: ${body.error}` : ""}`);
     }
     const out = (await readAuthResponseJson(res, `agent-bearer: the exchange at ${exchangeUrl}`)) as { token?: string };
     if (typeof out.token !== "string" || !out.token)

@@ -14,7 +14,7 @@
  */
 import assert from "node:assert/strict";
 import { createAccount } from "@nats-io/nkeys";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -25,6 +25,7 @@ import {
   revokeActor,
   newActorToken,
   ledgerAuthorizeAgentExchange,
+  ledgerRowFilename,
   managedActorLedgerDir,
   type AuthorizeDelegatedUserIntentAdmissionArgs,
 } from "../src/index.js";
@@ -284,6 +285,24 @@ try {
   });
   const minted = ledgerAuthorizeAgentExchange(dir, OWNER, "worker", actorToken);
   check("a within-envelope agent exchanges (parent rides the grant)", minted.parent === CLI);
+  const normalRefusal = rejects("a wrong secret has the ordinary pre-secret refusal", () =>
+    ledgerAuthorizeAgentExchange(dir, OWNER, "worker", "wrong-secret"), "unknown agent or wrong secret");
+  const workerRow = join(managedActorLedgerDir(dir), ledgerRowFilename(OWNER, "worker"));
+  const heldWorkerRow = `${workerRow}.saved`;
+  let routingRead = false;
+  try {
+    await ledgerAuthorizeAgentExchange(dir, OWNER, "worker", actorToken, async () => {
+      renameSync(workerRow, heldWorkerRow);
+      routingRead = true;
+      writeFileSync(workerRow, "{", { mode: 0o600 });
+      return { enabled: false };
+    });
+    check("a row damaged during the routing read must not mint a bearer", false);
+  } catch (e) {
+    check("the post-routing row recheck uses the same refusal as a bad secret", routingRead && e instanceof Error && e.message === normalRefusal);
+  } finally {
+    if (routingRead) renameSync(heldWorkerRow, workerRow);
+  }
   // The operator NARROWS the spawner (upsert) — the already-granted agent's next refresh must refuse.
   grantActor(dir, {
     owner: OWNER, actor: "cli", scope: ["spawn"], allowSubscribe: ["general"], allowPublish: ["general"], label: "smoke human",

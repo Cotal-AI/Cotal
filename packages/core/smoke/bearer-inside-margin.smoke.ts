@@ -30,6 +30,8 @@
  *
  * Run: pnpm smoke:bearer-inside-margin
  */
+import { mock } from "node:test";
+import { bearerCommandFailure } from "../src/auth-provider.js";
 import { CotalEndpoint } from "../src/index.js";
 
 let ok = 0, fail = 0;
@@ -49,8 +51,9 @@ const mintBearer = (expiresInMs: number, sig = "sig"): string =>
   mintAt(Math.floor((Date.now() + expiresInMs) / 1000), sig);
 
 type Internals = {
-  credentials: { refreshBearer: (initial?: boolean) => Promise<void> };
+  credentials: { refreshBearer: (initial?: boolean) => Promise<void>; brokerBearerExpiryMs?: number };
   cred: { currentBearer?: string; bearerRenewalRefusal?: string };
+  conn: { nc?: { info: { server_id: string; client_id: number }; isClosed(): boolean; close(): Promise<void> } };
   presence: { bearerCondition?: { code: string; message: string } };
 };
 
@@ -265,6 +268,49 @@ const [outageDelay] = await refreshAt(orphan.internals, Date.now());
 c("an outage clears missing-spawner presence and honors the source's named wait",
   !orphan.internals.presence.bearerCondition && !orphan.internals.cred.bearerRenewalRefusal && outageDelay === 30_000 &&
   orphan.warnings.at(-1)?.message.includes("exchange down") === true, outageDelay);
+
+const exchangeFailure = (stderr: string) => bearerCommandFailure(Object.assign(new Error("exit 1"), { code: 1 }), stderr, 15_000);
+const ambiguous = "agent-bearer: exchange refused: agent exchange refused: unknown agent or wrong secret";
+for (const [label, intervening] of [
+  ["HTTP 429", "agent-bearer: the exchange answered HTTP 429: too many refused exchanges"],
+  ["HTTP 503", "agent-bearer: the exchange answered HTTP 503: retry shortly"],
+  ["different ambiguous refusal", `${ambiguous} - different detail`],
+  ["successful exchange", undefined],
+  ["new broker CID", ambiguous],
+] as const) {
+  let fetch = -1;
+  const replies = label === "new broker CID" ? [ambiguous, ambiguous, ambiguous] : [ambiguous, intervening, ambiguous, ambiguous];
+  const { internals } = armed("s-managed-refusal", async () => {
+    if (fetch < 0) { fetch++; return HEALTHY; }
+    const reply = replies[fetch++];
+    if (reply) throw exchangeFailure(reply);
+    return EDGE_RESIGNED;
+  });
+  await internals.credentials.refreshBearer(true);
+  let closed = false;
+  internals.credentials.brokerBearerExpiryMs = Date.now() + 3_600_000;
+  const socket = internals.conn.nc = {
+    info: { server_id: "broker", client_id: 23 },
+    isClosed: () => closed,
+    close: async () => { closed = true; },
+  };
+  let now = 0;
+  const clock = mock.method(performance, "now", () => now);
+  const observations: Array<{ closed: boolean; hasBearer: boolean }> = [];
+  try {
+    for (let attempt = 0; attempt < replies.length; attempt++) {
+      if (label === "new broker CID" && attempt === 1) socket.info.client_id++;
+      const [delay] = await refreshAt(internals, Date.now());
+      observations.push({ closed, hasBearer: internals.cred.currentBearer !== undefined });
+      now += delay ?? 0;
+    }
+  } finally {
+    clock.mock.restore();
+    internals.conn.nc = undefined;
+  }
+  c(`${label} resets the managed refusal count: only the next consecutive matching pair closes the socket`,
+    observations.every(({ closed, hasBearer }, i) => closed === (i === replies.length - 1) && hasBearer !== closed), observations);
+}
 
 // ── The cadence of a healthy short-TTL source, on the live clock ──────────────────────────────────
 // For it the 5s floor is the renewal cadence: a blanket backoff would leave its 5s token dead most

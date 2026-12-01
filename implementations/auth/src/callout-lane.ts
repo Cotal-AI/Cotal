@@ -15,7 +15,7 @@
  * It never answers a connect it cannot authorize from live reads.
  */
 import type { NatsConnection } from "@nats-io/transport-node";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { dialerFor, EpEnvelopeError, holdIssuerSession, isReachable, nativeCredsAuthenticator, type SecretStore } from "@cotal-ai/core";
 import { loadManagerInstanceIdentity, userAuthStateDir } from "@cotal-ai/workspace";
 import { calloutReplicaGrants, openAuthorityClient, openAuthorityClientInternal, type AuthorityClient, type AuthorityClientOpts, type AuthorityRenewalProbe } from "./authority-client.js";
@@ -28,6 +28,7 @@ import { openLifecycleRegistry, registryStores, type LifecycleRegistry } from ".
 import { parseServiceAdmissionRecord } from "./service-host-ops.js";
 import { ADMISSION_KEY } from "./service-host-kernel.js";
 import { startSessionConnectionSweep } from "./session-connections.js";
+import { startManagedConnectionSweep } from "./managed-connections.js";
 import { dataAccountAuth, loadCalloutAuth, loadIssuer, loadServiceKeys, spaceIssuer } from "./store.js";
 
 /** What one space's callout membership exposes to whoever holds it. */
@@ -112,6 +113,33 @@ async function loadLaneMaterial({ space, server, secrets }: CalloutLaneOptions) 
   return { keys, callout, issuer };
 }
 
+function startLaneSweeps(opts: {
+  dir: string;
+  space: string;
+  server: string;
+  dataAccount: { pub: string; signingSeed: string };
+  recordsJsm: JetStreamManager;
+  registry: LifecycleRegistry;
+  reader: () => ConnectReader | Promise<ConnectReader>;
+  authTimeoutMs?: number;
+  canSweep: () => boolean;
+  log: (line: string) => void;
+}): () => Promise<void> {
+  const { dir, space, server, dataAccount, recordsJsm, registry, reader, authTimeoutMs, canSweep, log } = opts;
+  const kv = registryStores(registry).authKv;
+  const stopSessionSweep = startSessionConnectionSweep({
+    jsm: recordsJsm, kv, space, secret: dataAccount.signingSeed,
+    releaseWindowMs: (authTimeoutMs ?? 2000) + 1000,
+    canSweep, evict: makeDeliveryAdminEvictor({ space, server, dataAccount, log }), log,
+  });
+  const stopManagedSweep = startManagedConnectionSweep({
+    dir, space, secret: dataAccount.signingSeed, jsm: recordsJsm, kv, reader,
+    releaseWindowMs: authTimeoutMs ?? 2000,
+    canSweep, evict: makeDeliveryAdminEvictor({ space, server, dataAccount, log: () => {} }), log,
+  });
+  return async () => { await Promise.all([stopSessionSweep(), stopManagedSweep()]); };
+}
+
 /** The lane composition. Only in-package smoke fixtures can supply a probe. */
 export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe?: LaneProbe): Promise<CalloutLane> {
   const { space, server, root } = options;
@@ -124,7 +152,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
   const lost = new Promise<string>((resolve) => { settle = resolve; });
   const clients: AuthorityClient[] = [];
   let calloutNc: NatsConnection | undefined;
-  let stopSessionSweep: (() => Promise<void>) | undefined;
+  let stopSweeps: (() => Promise<void>) | undefined;
   let startupLoss: string | undefined;
   let serving = false;
   let reader: ConnectReader | undefined;
@@ -140,7 +168,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
   const closeAll = async (): Promise<void> => {
     // The callout connection goes first: from then on the queue group routes around this lane.
     await calloutNc?.close().catch(() => {});
-    await stopSessionSweep?.();
+    await stopSweeps?.();
     await issuerSession.close();
     for (const client of clients) await client.close().catch(() => {});
   };
@@ -235,11 +263,9 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
     }, eventPayloadsWithheld: options.eventPayloadsWithheld, ...(options.limits !== undefined ? { limits: options.limits } : {}) });
     await calloutNc.flush();
     if (startupLoss) throw new Error(`auth callout lane lost ${startupLoss} during startup`);
-    stopSessionSweep = startSessionConnectionSweep({
-      jsm: recordsJsm, kv: registryStores(registry).authKv, space, secret: dataAccount.signingSeed,
-      releaseWindowMs: (options.limits?.authTimeoutMs ?? 2000) + 1000,
-      canSweep: () => !stopping,
-      evict: makeDeliveryAdminEvictor({ space, server, dataAccount, log }), log,
+    stopSweeps = startLaneSweeps({
+      dir, space, server, dataAccount, recordsJsm, registry, reader: () => proof ?? currentReader(),
+      authTimeoutMs: options.limits?.authTimeoutMs, canSweep: () => !stopping, log,
     });
     serving = true;
   } catch (e) {

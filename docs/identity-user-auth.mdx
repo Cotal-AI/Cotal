@@ -276,18 +276,54 @@ exited 15 seconds after SIGTERM. A legacy stack has no command that stops only t
 
 **Your agents are yours.** `cotal spawn` on a user mesh grants a managed actor under the
 *spawning operator's* owner and launches the agent with a bearer command instead of a
-creds file. The agent exchanges its spawn-time secret for short bearers (five minutes or
-less). It renews each one at a random point between half and four fifths of its lifetime and
-moves its connection onto the new bearer, so the broker never closes the connection for an
-expired one. Agents started together draw different points, and two connections in one process
-for the same space renew at least a second apart. An agent never presents an expired bearer: it
-renews first. While renewal fails it retries with growing, randomized waits of up to a minute.
+creds file. The agent exchanges its spawn-time secret for a bearer valid for at most five minutes.
+The broker accepts that bearer only on a new connection. A Manager-custodied seat using the full
+five-minute bearer gets a broker credential that lasts up to 60 minutes, bounded by its admission.
+Connections with separately approved endpoint caller grants keep their shorter lifetime.
+The managed endpoint renews around half-life with a small randomized offset. It waits for pending
+requests before moving the connection onto fresh credentials. On HTTP 401 and 403 exchange error
+bodies, the client reads the optional `refusal` field (`"definitive"` or `"transient"`) when
+present and falls back to matching the `error` text when `refusal` is absent or holds another
+value (this release reads `refusal` without emitting it). Either recognized value applies even
+without an `error` field. A definitive exchange refusal closes the existing connection immediately.
+If the exchange only says "unknown agent or wrong secret", the seat waits for the next normal
+retry and closes only if it gets the same answer again. A different answer, rate limit, server
+error, or timeout resets the confirmation, so a removed seat can remain connected until its broker
+credential expires. An unreachable or restarting authority, or
+`refusal: "transient"`, does not close it. While renewal fails it retries with growing, randomized
+waits of up to a minute, and the broker closes the connection when its credential expires. If the
+broker connection drops sooner, the seat cannot reconnect until the authority is available.
 If the exchange says a spawner's grant is gone, the seat reports the refusal in its presence and
 retries every two to four minutes while that refusal continues. After the seat loses its mesh
 connection, its presence shows only what it last reported, while `cotal ps` shows its latest
 renewal failure. A different failure clears the missing-grant diagnosis and resumes normal
 backoff. If the grant the seat needs returns, the next successful renewal reconnects the same
-seat and clears the diagnosis. A locally provisioned foreground launch
+seat and clears the diagnosis. Foreground launches, shorter bearers and views keep their existing
+expiry rules.
+
+Removing a managed grant blocks new exchanges. The authority rechecks live managed connections
+and asks the delivery daemon to disconnect those that lose their grant, delegation, or admission.
+A missing, malformed, deleted, or conflicting authority record triggers eviction on the next
+scan, with no grace period. Each scan step checks up to 64 receipt entries with a 100-millisecond
+pause between batches, and a completed scan starts again within a second, so detection time scales
+with active receipt count (past one second above roughly 640 receipts). An unreachable reader,
+row-space permission fault, or unclassified store error is retried without an eviction decision.
+At `/exchange`, a row-level read fault before the actor secret is verified answers the same 401 and
+charges the peer refusal budget like an absent grant, while a row-space fault or a post-secret
+spawner row-read fault answers 503 with an integer-seconds `Retry-After` header rather than a
+definitive 401 refusal.
+If eviction cannot complete, the authority cannot read the row or the store (such as a folder
+permission fault, missing reader permission, or JetStream outage), the authority is rolled back to
+a release without the reconciler,
+the delivery daemon does not support exact connection eviction, or an older delivery daemon on a
+multi-server broker reports verified absence without a reply from the target server, a revoked
+socket can keep its broker permissions until expiry, up to **60 minutes instead of five**. A
+cooperating seat closes sooner when the exchange definitively refuses it at its next renewal,
+normally within about 30 to 33 minutes if the exchange can answer directly. If unauthenticated
+probing fills a shared public reverse-proxy peer bucket, refused exchanges answer 429 instead of
+401, so the revoked seat retries rather than closing early until the peer bucket drains or its
+broker credential expires. Its expired or revoked bearer cannot authorize a fresh
+connection. A locally provisioned foreground launch
 refuses an existing actor rather than rotating another launch's secret. Its exit and failed-start cleanup
 revoke only the grant matching the launch's token and lifecycle. Broker-footprint deletion follows
 a successful owned revoke; credential files are removed only while they still hold this launch's

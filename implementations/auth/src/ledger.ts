@@ -34,9 +34,10 @@
  * live grant from the operator).
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
+  EpEnvelopeError,
   acquireLock,
   assertDerivedOwnerToken,
   assertLifecycleToken,
@@ -58,7 +59,7 @@ import {
   type RunDelegation,
 } from "@cotal-ai/core";
 import { grantCommandLine } from "./grant-command.js";
-import { chatSessionAliasPresent } from "./chat-session-row.js";
+import { assertSessionsDirectory, chatSessionAliasPresent } from "./chat-session-row.js";
 import type { ActorGrant } from "./idp.js";
 import type { ValidatedUserToken } from "./token.js";
 import type { AclResolver } from "./permissions.js";
@@ -144,12 +145,32 @@ function spaceDir(dir: string, kind: ActorKind): string {
   return join(dir, kind === "interactive" ? ACTORS_DIR : MANAGED_DIR);
 }
 
+function definitiveLedgerRefusal(message: string): Error {
+  return Object.assign(new Error(message), { ledgerDefinitive: true });
+}
+
+export function isDefinitiveLedgerRefusal(error: unknown): boolean {
+  return (error as { ledgerDefinitive?: unknown } | null)?.ledgerDefinitive === true;
+}
+
 function assertRowSpaceDirectory(dir: string, kind: ActorKind): string | undefined {
   const path = spaceDir(dir, kind);
-  if (!existsSync(path)) return undefined;
-  const stat = lstatSync(path);
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(path);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return undefined;
+    if (code === "ENOTDIR") throw definitiveLedgerRefusal(`${path}: actor row space must be a real directory, not a symlink or non-directory`);
+    throw new Error(`${path}: actor row space cannot be inspected (${e instanceof Error ? e.message : String(e)})`, { cause: e });
+  }
   if (stat.isSymbolicLink() || !stat.isDirectory())
-    throw new Error(`${path}: actor row space must be a real directory, not a symlink or non-directory`);
+    throw definitiveLedgerRefusal(`${path}: actor row space must be a real directory, not a symlink or non-directory`);
+  try {
+    accessSync(path, constants.R_OK | constants.X_OK);
+  } catch (e) {
+    throw new Error(`${path}: actor row space cannot be inspected (${e instanceof Error ? e.message : String(e)})`, { cause: e });
+  }
   return path;
 }
 
@@ -184,13 +205,24 @@ function managedRowHasLinkedVersion(dir: string, owner: string, actor: string): 
  *  reclassification (an interactive row carrying a token hash was written by the wrong path; a
  *  managed row without a valid one has a corrupted grant — both deny with the repair). */
 function readRow(path: string, kind: ActorKind): ActorRow {
-  let parsed: RowFile;
+  let raw: string;
   let fd: number | undefined;
   try {
-    if (lstatSync(path).isSymbolicLink()) throw new Error("actor grant must be a regular non-symlink file");
+    if (lstatSync(path).isSymbolicLink()) throw definitiveLedgerRefusal("actor grant must be a regular non-symlink file");
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    if (!fstatSync(fd).isFile()) throw new Error("actor grant must be a regular non-symlink file");
-    parsed = JSON.parse(readFileSync(fd, "utf8")) as RowFile;
+    if (!fstatSync(fd).isFile()) throw definitiveLedgerRefusal("actor grant must be a regular non-symlink file");
+    raw = readFileSync(fd, "utf8");
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    const shape = isDefinitiveLedgerRefusal(e) || code === "ELOOP" || code === "EISDIR" || code === "ENOTDIR";
+    const err = new Error(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`, { cause: e });
+    throw shape ? Object.assign(err, { ledgerDefinitive: true }) : err;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  let parsed: RowFile;
+  try {
+    parsed = JSON.parse(raw) as RowFile;
     if (parsed?.ver === LEDGER_VER) {
       assertUnlinkedRow(parsed);
     } else if (parsed?.ver === LINKED_LEDGER_VER) {
@@ -200,27 +232,29 @@ function readRow(path: string, kind: ActorKind): ActorRow {
       assertLifecycleToken(parsed.lifecycleUid);
     }
   } catch (e) {
-    throw new Error(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`);
-  } finally {
-    if (fd !== undefined) closeSync(fd);
+    throw definitiveLedgerRefusal(`${path}: unreadable actor grant (${e instanceof Error ? e.message : String(e)}) - fix or remove the row; a broken row denies its actor and fails ledger listings`);
   }
   if (parsed === null || typeof parsed !== "object" || (parsed.ver !== LEDGER_VER && parsed.ver !== LINKED_LEDGER_VER))
-    throw new Error(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} (expected ${LEDGER_VER} or ${LINKED_LEDGER_VER}) - refusing to guess at an authorization row`);
-  assertDerivedOwnerToken(parsed.owner);
+    throw definitiveLedgerRefusal(`${path}: unknown actor-grant version ${String((parsed as { ver?: unknown })?.ver)} (expected ${LEDGER_VER} or ${LINKED_LEDGER_VER}) - refusing to guess at an authorization row`);
+  try {
+    assertDerivedOwnerToken(parsed.owner);
+    assertValidOwnerToken(parsed.actor);
+  } catch (e) {
+    throw definitiveLedgerRefusal(`${path}: ${e instanceof Error ? e.message : String(e)}`);
+  }
   if (parsed.eventPayloads !== undefined && parsed.eventPayloads !== false)
-    throw new Error(`${path}: eventPayloads restriction must be false`);
-  assertValidOwnerToken(parsed.actor);
+    throw definitiveLedgerRefusal(`${path}: eventPayloads restriction must be false`);
   if (!Array.isArray(parsed.scope) || !Array.isArray(parsed.allowSubscribe) || !Array.isArray(parsed.allowPublish))
-    throw new Error(`${path}: actor grant is missing explicit scope/allowSubscribe/allowPublish lists`);
+    throw definitiveLedgerRefusal(`${path}: actor grant is missing explicit scope/allowSubscribe/allowPublish lists`);
   if (kind === "interactive" && parsed.tokenHash !== undefined)
-    throw new Error(`${path}: an interactive grant must not carry an agent token hash - it was written by the wrong path; remove the row and re-grant (\`cotal actor grant\`)`);
+    throw definitiveLedgerRefusal(`${path}: an interactive grant must not carry an agent token hash - it was written by the wrong path; remove the row and re-grant (\`cotal actor grant\`)`);
   if (kind === "managed-agent" && !(typeof parsed.tokenHash === "string" && /^[0-9a-f]{64}$/.test(parsed.tokenHash)))
-    throw new Error(`${path}: managed-agent grant has a missing/corrupted secret hash - respawn the agent (\`cotal spawn\`) to rewrite it`);
+    throw definitiveLedgerRefusal(`${path}: managed-agent grant has a missing/corrupted secret hash - respawn the agent (\`cotal spawn\`) to rewrite it`);
   if (kind === "interactive" && parsed.custody !== undefined)
-    throw new Error(`${path}: an interactive grant must not carry managed custody - it was written by the wrong path; remove the row and re-grant (\`cotal actor grant\`)`);
+    throw definitiveLedgerRefusal(`${path}: an interactive grant must not carry managed custody - it was written by the wrong path; remove the row and re-grant (\`cotal actor grant\`)`);
   if (kind === "managed-agent" && parsed.custody !== undefined) {
     try { assertManagedGrantCustody(parsed.custody); }
-    catch (e) { throw new Error(`${path}: managed-agent grant has a malformed custody record (${e instanceof Error ? e.message : String(e)}) - respawn the agent to rewrite it`); }
+    catch (e) { throw definitiveLedgerRefusal(`${path}: managed-agent grant has a malformed custody record (${e instanceof Error ? e.message : String(e)}) - respawn the agent to rewrite it`); }
   }
   const { ver: _ver, ...row } = parsed;
   return row;
@@ -253,12 +287,24 @@ export function loadActorLedger(dir: string): Array<ActorRow & { kind: ActorKind
 /** Find one row in ONE space, reading only that row's file. Undefined = not granted there. A
  *  corrupt file for THIS principal throws — deny with the reason, not a miss. */
 function findIn(dir: string, kind: ActorKind, owner: string, actor: string): ActorRow | undefined {
-  const p = rowPath(dir, kind, owner, actor);
+  let p: string;
+  try {
+    p = rowPath(dir, kind, owner, actor);
+  } catch (e) {
+    throw definitiveLedgerRefusal(e instanceof Error ? e.message : String(e));
+  }
   if (!assertRowSpaceDirectory(dir, kind)) return undefined;
-  if (!existsSync(p)) return undefined;
+  try {
+    lstatSync(p);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return undefined;
+    if (code === "ENOTDIR") throw definitiveLedgerRefusal(`${p}: actor row space must be a real directory, not a symlink or non-directory`);
+    throw new Error(`${p}: actor grant could not be inspected (${e instanceof Error ? e.message : String(e)})`, { cause: e });
+  }
   const row = readRow(p, kind);
   if (row.owner !== owner || row.actor !== actor)
-    throw new Error(
+    throw definitiveLedgerRefusal(
       `${p}: actor grant principal "${row.owner}.${row.actor}" does not match requested canonical principal "${owner}.${actor}" - refusing to authenticate one row as another`,
     );
   return row;
@@ -281,12 +327,21 @@ export function findActorUnified(dir: string, owner: string, actor: string): (Ac
   // THE THIRD SPACE: a principal present in `chat-sessions/` AND in either grant space is a
   // broken ledger and denies. A chat row is never returned here: it is not an actor grant, and its
   // connect authority is the chat arm's closed reader plus the holder index (chat-session-row.ts).
-  if ((interactive || managed) && chatSessionAliasPresent(dir, owner, actor))
-    throw new Error(
+  let chatPresent = false;
+  if (interactive || managed) {
+    try {
+      chatPresent = chatSessionAliasPresent(dir, owner, actor);
+    } catch (e) {
+      if (e instanceof EpEnvelopeError && e.cause === undefined) throw definitiveLedgerRefusal(e.message);
+      throw e;
+    }
+  }
+  if (chatPresent)
+    throw definitiveLedgerRefusal(
       `actor "${actor}" is present in BOTH the chat-session row space and a grant row space - a broken ledger denies; a chat alias is never an interactive or managed grant`,
     );
   if (interactive && managed)
-    throw new Error(
+    throw definitiveLedgerRefusal(
       `actor "${actor}" is granted in BOTH the interactive and managed row spaces - a broken ledger denies; remove one of ${rowPath(dir, "interactive", owner, actor)} / ${rowPath(dir, "managed-agent", owner, actor)}`,
     );
   if (interactive) return { ...interactive, kind: "interactive" };
@@ -391,10 +446,9 @@ function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
  *  spawner's own grant. A spawn-scoped actor can delegate only a SUBSET of what it holds — channel
  *  ACLs by NATS-pattern containment ({@link patternInAllow}), capability scope by set inclusion —
  *  never more; a spawner whose row carries `admin` is the operator authority and is exempt, and a
- *  row with NO parent is an operator/roster boot (the operator is the authority). Enforced at BOTH
- *  managed-row boundaries: authorship ({@link grantManagedActor}) and every agent bearer exchange
- *  ({@link ledgerAuthorizeAgentExchange}) — so narrowing or revoking a spawner bites its agents at
- *  their next refresh (≤ {@link AGENT_BEARER_TTL_SEC}s), instead of leaving them orphaned. */
+ *  row with NO parent is an operator/roster boot (the operator is the authority). Enforced when
+ *  authoring a managed row ({@link grantManagedActor}), at every agent bearer exchange
+ *  ({@link ledgerAuthorizeAgentExchange}), and reconciliation of live managed connections. */
 export function assertWithinSpawnerGrant(
   dir: string,
   row: Pick<ActorRow, "owner" | "actor" | "scope" | "allowSubscribe" | "allowPublish" | "parent" | "role">,
@@ -416,7 +470,7 @@ export function assertWithinSpawnerGrant(
     const childKey = `${child.owner}.${child.actor}`;
     const deep = child !== row;
     if (seen.has(parentKey))
-      throw new Error(
+      throw definitiveLedgerRefusal(
         `agent "${leaf}": its delegation chain contains a cycle at "${parentKey}" - a broken ledger denies; repair the parent links (\`cotal actor list\`)`,
       );
     seen.add(parentKey);
@@ -425,7 +479,7 @@ export function assertWithinSpawnerGrant(
     const pActor = parentKey.slice(dot + 1);
     const parent = findActorUnified(dir, pOwner, pActor);
     if (!parent)
-      throw new Error(
+      throw definitiveLedgerRefusal(
         boundary === "spawn"
           ? `spawner "${parentKey}"${deep ? ` (an ancestor of "${leaf}")` : ""} has no grant in this space - delegation flows from a granted spawner chain, so grant "${pActor}" under owner "${pOwner}" first, carrying "spawn" in its --scope. NO ready-to-run line is printed for it, deliberately: the row does not exist, so there is nothing to copy its read and post sets from, and any \`cotal actor grant\` short of all three flags widens the spawner on paste. Choose --allow-subscribe and --allow-publish yourself, because a flag left off is the WIDE default (\`>\` read, \`>\` post), and a spawner's own ACL is the ceiling every agent spawned under it is attenuated against`
           : `agent "${leaf}": spawner "${parentKey}"${deep ? ` (an ancestor)` : ""} is no longer granted. Renewal requires that spawner's grant.`,
@@ -433,7 +487,7 @@ export function assertWithinSpawnerGrant(
     const admin = parent.scope.includes("admin");
     if (admin && !pluginChannelsEnabled) return;
     if (!admin && child.owner !== pOwner)
-      throw new Error(
+      throw definitiveLedgerRefusal(
         `agent "${childKey}" cannot be delegated by spawner "${parentKey}" of a different owner - cross-owner spawns are operator (admin) launches only`,
       );
     const { overScope, overSub, overPub, needRole } = overreachOf(parent, child, pluginChannelsEnabled);
@@ -441,7 +495,7 @@ export function assertWithinSpawnerGrant(
       const wrongs = describeOverreach({ overScope, overSub, overPub, needRole }, parent, child.role);
       const widen = widenGrantCommand(pOwner, pActor, parent, [...overScope, ...(needRole ? [needRole] : [])], overSub, overPub);
       const who = deep ? `agent "${leaf}": its ancestor "${childKey}"` : `agent "${leaf}"`;
-      throw new Error(
+      throw definitiveLedgerRefusal(
         (boundary === "spawn"
           ? `${who} would exceed its spawner's grant - delegation only narrows: `
           : `${who} exceeds its spawner's CURRENT grant (narrowed since spawn): `) +
@@ -575,9 +629,7 @@ function rawGrantManaged(dir: string, row: ManagedGrantInput, pluginChannelsEnab
   return full;
 }
 
-/** Revoke a row in one space. Returns false when there was nothing to revoke. NOTE: this stops NEW
- *  bearer mints and NEW connects immediately (both boundaries read fresh); an ALREADY-LIVE
- *  connection dies at its bearer-bound JWT expiry — live eviction is the D5 lever, not the ledger's. */
+/** Remove a grant so the next exchange and connect deny it. Live eviction is separate from this write. */
 export function revokeActor(dir: string, owner: string, actor: string): boolean {
   return withManagedGrantTransaction(dir, (tx) => tx.revokeInteractive(owner, actor));
 }
@@ -713,13 +765,20 @@ export function notGrantedReason(actor: string): string {
 export function ledgerAuthorizeGrant(dir: string): (owner: string, actor: string) => ActorGrant {
   return (owner, actor) => {
     // Reader isolation: a chat alias never exchanges as an interactive human bearer.
-    if (chatSessionAliasPresent(dir, owner, actor))
-      throw new Error(`actor "${actor}" is a chat session - it exchanges only through the chat bearer exchange with its holder proof, never as an interactive grant`);
+    let chatPresent = false;
+    try {
+      chatPresent = chatSessionAliasPresent(dir, owner, actor);
+    } catch (e) {
+      if (e instanceof EpEnvelopeError && e.cause === undefined) throw definitiveLedgerRefusal(e.message);
+      throw e;
+    }
+    if (chatPresent)
+      throw definitiveLedgerRefusal(`actor "${actor}" is a chat session - it exchanges only through the chat bearer exchange with its holder proof, never as an interactive grant`);
     const row = findInteractiveActor(dir, owner, actor);
     if (!row) {
       if (findManagedActor(dir, owner, actor))
-        throw new Error(`actor "${actor}" is a managed agent - it authenticates with its own spawn-time secret; interact with it via the mesh, or respawn it with \`cotal spawn\``);
-      throw new Error(
+        throw definitiveLedgerRefusal(`actor "${actor}" is a managed agent - it authenticates with its own spawn-time secret; interact with it via the mesh, or respawn it with \`cotal spawn\``);
+      throw definitiveLedgerRefusal(
         `${notGrantedReason(actor)} - the mesh operator lets them in with \`cotal actor grant ${actor} --owner ${owner} --full\` (or --sub <their IdP subject>, printed by their \`cotal login\`), which is the FULL grant: all channels, may spawn. For a narrow row, name --scope, --allow-subscribe and --allow-publish instead of --full`,
       );
     }
@@ -728,7 +787,7 @@ export function ledgerAuthorizeGrant(dir: string): (owner: string, actor: string
     // row without one is a pre-cut grant and cannot mint (re-grant rotates one in); minting a
     // claimless bearer here would only defer the same refusal to every connect it attempts.
     if (!row.lifecycleUid)
-      throw new Error(`actor "${actor}" has no lifecycleUid on its ledger row - re-grant it (bearers are lifecycle-bound from v0.4)`);
+      throw definitiveLedgerRefusal(`actor "${actor}" has no lifecycleUid on its ledger row - re-grant it (bearers are lifecycle-bound from v0.4)`);
     // The ACLs ride along so a refusal ABOVE this layer can print the row's REAL current values
     // instead of a placeholder. A remedy that names a placeholder is a remedy whose shortest
     // successful recovery is to delete the flag, and a deleted flag is the wide default.
@@ -844,9 +903,7 @@ export function managedActorLedgerDir(dir: string): string {
   return spaceDir(dir, "managed-agent");
 }
 
-/** Agent bearers are SHORT by design — a spawned agent's endpoint re-exchanges ahead of every
- *  expiry, so revocation (row deletion) bites a live connection within this window even before
- *  live eviction lands. There is no upstream IdP proof to cap to; this constant is that cap. */
+/** An agent's exchange bearer can authorize a new connection for at most this many seconds. */
 export const AGENT_BEARER_TTL_SEC = 300;
 
 /** Generate a fresh per-agent exchange secret (returned to the spawner ONCE) + its ledger hash. */
@@ -882,15 +939,29 @@ export function ledgerAuthorizeAgentExchange(
   routing: boolean | (() => Promise<{ enabled: boolean }>) = false,
 ): AuthorizedAgentExchange | Promise<AuthorizedAgentExchange> {
   const deny = () =>
-    new Error("agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant");
+    definitiveLedgerRefusal("agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant");
+  let managedSpace: string | undefined;
+  try {
+    assertSessionsDirectory(dir);
+    managedSpace = assertRowSpaceDirectory(dir, "managed-agent");
+  } catch (e) {
+    // A definite directory-shape refusal has the same public response as a missing grant.
+    // Filesystem failures with an OS cause still reach the exchange's retryable 503 path.
+    if (!isDefinitiveLedgerRefusal(e) && !(e instanceof EpEnvelopeError && e.cause === undefined)) throw e;
+    console.error(`auth-service: agent exchange row space refused before secret check: ${e instanceof Error ? e.message : String(e)}`);
+    throw deny();
+  }
   let row: ActorRow | undefined;
   try {
-    // Reader isolation: a chat alias is refused with the SAME sentence as every other
-    // failure here, so this unauthenticated surface never reveals that a chat session exists.
+    // Reader isolation: a chat alias or unreadable per-actor row before secret verification refuses
+    // with the SAME counted 401 sentence as a missing row, so an unauthenticated caller cannot tell
+    // whether an actor or chat row exists or bypass the face's refused-exchange budget.
     if (chatSessionAliasPresent(dir, owner, actor)) throw deny();
-    row = findManagedActor(dir, owner, actor);
-  } catch {
-    throw deny(); // a corrupt row denies exactly like a missing one on this unauthenticated surface
+    row = managedSpace ? findManagedActor(dir, owner, actor) : undefined;
+  } catch (e) {
+    if (!isDefinitiveLedgerRefusal(e) && typeof (e as { cause?: NodeJS.ErrnoException } | null)?.cause?.code === "string")
+      console.error(`auth-service: agent exchange row read failed before secret check: ${e instanceof Error ? e.message : String(e)}`);
+    throw deny();
   }
   if (!row?.tokenHash) throw deny();
   const presented = Buffer.from(hashActorToken(actorToken), "hex");

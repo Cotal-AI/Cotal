@@ -18,7 +18,7 @@
  * writers can race a rename; the row is therefore never the fence. The holder index CAS is, and the
  * sweep repairs a row whose state lags its retired index (named residual in HANDOFF).
  */
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, type Stats } from "node:fs";
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, renameSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import {
   EpEnvelopeError,
@@ -163,17 +163,22 @@ function chatRowPath(dir: string, owner: string, actor: string): string {
  *  (never `existsSync`, which follows links and reads a dangling symlink as absent) decides: ENOENT
  *  alone is absence; a symlink (dangling or not), a non-directory, or any other stat failure
  *  refuses, so a planted link can never make a present row read as missing. */
-function assertSessionsDirectory(dir: string): string | undefined {
+export function assertSessionsDirectory(dir: string): string | undefined {
   const path = sessionsDir(dir);
   let stat: Stats;
   try {
     stat = lstatSync(path);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw new EpEnvelopeError("failed-precondition", `${path}: the chat-session row space cannot be inspected (${(e as Error).message}); an unreadable authority directory never reads as empty`);
+    throw Object.assign(new EpEnvelopeError("failed-precondition", `${path}: the chat-session row space cannot be inspected (${(e as Error).message}); an unreadable authority directory never reads as empty`), { cause: e });
   }
   if (stat.isSymbolicLink() || !stat.isDirectory())
     throw new EpEnvelopeError("failed-precondition", `${path}: the chat-session row space must be a real directory, not a symlink or non-directory`);
+  try {
+    accessSync(path, constants.R_OK | constants.X_OK);
+  } catch (e) {
+    throw Object.assign(new EpEnvelopeError("failed-precondition", `${path}: the chat-session row space cannot be inspected (${(e as Error).message}); an unreadable authority directory never reads as empty`), { cause: e });
+  }
   return path;
 }
 

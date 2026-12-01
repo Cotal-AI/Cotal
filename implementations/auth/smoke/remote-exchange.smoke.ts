@@ -91,7 +91,7 @@ if (SUBCOMMAND === "auth-service") {
 type ChildProcess = import("node:child_process").ChildProcess;
 
 const { execFile, spawn } = await import("node:child_process");
-const { mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+const { chmodSync, mkdirSync, mkdtempSync, renameSync, writeFileSync, rmSync, symlinkSync, unlinkSync } = await import("node:fs");
 const { tmpdir } = await import("node:os");
 const { join } = await import("node:path");
 const { createServer } = await import("node:http");
@@ -123,7 +123,7 @@ const { connect } = await import("@nats-io/transport-node");
 const { authDir, createManagerInstanceIdentity, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
 const {
   cotalAuthProvider, establishIdpSession, grantActor, grantManagedActor, revokeManagedActor,
-  loadAuthServiceInfo, loadCalloutAuth, newActorToken,
+  loadAuthServiceInfo, loadCalloutAuth, managedActorLedgerDir, newActorToken,
 } = await import("@cotal-ai/auth");
 const { createLocalJWKSet, decodeJwt, jwtVerify } = await import("jose");
 type DeviceLoginPrompt = import("@cotal-ai/auth").DeviceLoginPrompt;
@@ -136,6 +136,7 @@ const check = (name: string, cond: boolean, extra?: unknown) => {
   else { fail++; console.log(`  ✗ FAIL: ${name}`, extra ?? ""); }
 };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const canTestFolderPermissions = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
 
 const PORT = await pickFreePort();
 const SERVER = `nats://127.0.0.1:${PORT}`;
@@ -247,13 +248,20 @@ try {
   // and `--exchange-public-port 0` on purpose: both faces take OS-assigned ports, which is also
   // what makes B's "endpoints.url is finalized after bind" assertion meaningful.
   const publicPort = await pickFreePort();
+  const directoryFaultLogs = new Set<string>();
   authChild = spawn(
     process.execPath,
     [...process.execArgv, SELF, "auth-service", "--space", SPACE, "--server", SERVER,
      "--exchange-public-port", String(publicPort), "--exchange-public-url", PUBLIC_URL,
      "--exchange-trusted-proxy"],
-    { cwd: root, env: childEnv, stdio: "ignore" },
+    { cwd: root, env: childEnv, stdio: ["ignore", "ignore", "pipe"] },
   );
+  const { createInterface } = await import("node:readline");
+  createInterface({ input: authChild.stderr! }).on("line", (line) => {
+    for (const folder of [managedActorLedgerDir(dir), join(dir, "chat-sessions")]) {
+      if (line.includes("row space refused before secret check") && line.includes(`${folder}:`)) directoryFaultLogs.add(folder);
+    }
+  });
   let info: ReturnType<typeof loadAuthServiceInfo>;
   {
     const end = Date.now() + 20000;
@@ -461,6 +469,36 @@ try {
   const unknownAgent = await post(`${PUBLIC}/exchange`, { owner: OWNER, actor: "ghost", actorToken: secret.actorToken });
   check("an unknown agent is refused with the SAME sentence (no existence oracle)",
     unknownAgent.status === 401 && unknownAgent.body.error === wrongSecret.body.error, { unknownAgent: unknownAgent.body, wrongSecret: wrongSecret.body });
+  for (const [label, folder] of [["managed", managedActorLedgerDir(dir)], ["chat", join(dir, "chat-sessions")]] as const) {
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    const saved = `${folder}.saved`;
+    renameSync(folder, saved);
+    try {
+      symlinkSync(saved, folder, process.platform === "win32" ? "junction" : "dir");
+      try {
+        const unproven = { ...agentBody, actorToken: "wrong-secret" };
+        const replies = await Promise.all([unproven, { ...unproven, actor: "ghost" }].map((body) => post(`${PUBLIC}/exchange`, body)));
+        check(`linked ${label} row space sends the ordinary pre-secret 401 without the authority path`,
+          replies.every(({ status, headers, body }) => status === 401 && headers.get("retry-after") === null &&
+            JSON.stringify(body) === JSON.stringify(unknownAgent.body)), replies.map(({ status, body }) => ({ status, body })));
+        for (let i = 0; i < 10 && !directoryFaultLogs.has(folder); i++) await wait(50);
+        check(`linked ${label} row-space path is retained in the authority log`, directoryFaultLogs.has(folder));
+      } finally { unlinkSync(folder); }
+    } finally { renameSync(saved, folder); }
+  }
+  if (!canTestFolderPermissions) {
+    console.warn("SKIP: public exchange row-space EACCES needs an unprivileged user");
+  } else {
+    const folder = managedActorLedgerDir(dir);
+    chmodSync(folder, 0);
+    try {
+      const unproven = { ...agentBody, actorToken: "wrong-secret" };
+      const replies = await Promise.all([unproven, { ...unproven, actor: "ghost" }].map((body) => post(`${PUBLIC}/exchange`, body)));
+      check("capless row-space faults return the same fixed 503 for existing and absent actors",
+        replies.every(({ status, headers, body }) => status === 503 && headers.get("retry-after") === "5" &&
+          JSON.stringify(body) === JSON.stringify({ error: "the authority could not read its grant store; retry shortly" })), replies);
+    } finally { chmodSync(folder, 0o700); }
+  }
   check("revoking the row takes effect with no restart", revokeManagedActor(dir, OWNER, AGENT));
   const afterRevoke = await post(`${PUBLIC}/exchange`, agentBody);
   check("a revoked row's actorToken is refused at the NEXT public exchange", afterRevoke.status === 401, afterRevoke.body);
@@ -883,7 +921,7 @@ try {
 }
 
 // Counts, not just "no failures": a cell that stops running stops protecting anything.
-const EXPECTED = 127;
+const EXPECTED = canTestFolderPermissions ? 132 : 131;
 console.log(`\nremote-exchange smoke: ${pass} passed, ${fail} failed`);
 if (pass + fail !== EXPECTED) {
   console.log(`  ✗ FAIL: expected ${EXPECTED} cells, ran ${pass + fail} - a cell was added or silently skipped`);
