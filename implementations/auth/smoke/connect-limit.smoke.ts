@@ -525,13 +525,14 @@ try {
     const cliRow = join(actorLedgerDir(a.stateDir), ledgerRowFilename(human, "cli"));
     const seatRow = join(managedActorLedgerDir(a.stateDir), ledgerRowFilename(human, "fault_seat"));
     const folder = managedActorLedgerDir(a.stateDir);
+    const sanitized503 = { error: "the authority could not read its grant store; retry shortly" };
     chmodSync(folder, 0);
     try {
       const replies = await Promise.all(["fault_seat", "absent_seat"].map((actor) =>
         exchange({ owner: human, actor, actorToken: "wrong-secret" })));
       check("public row-space faults return the same sanitized 503 for existing and absent actors",
         replies.every(({ status, retryAfter, body }) => status === 503 && retryAfter === "5" &&
-          JSON.stringify(body) === JSON.stringify({ error: "the authority could not read its grant store; retry shortly" })), replies);
+          JSON.stringify(body) === JSON.stringify(sanitized503)), replies);
     } finally { chmodSync(folder, 0o700); }
     chmodSync(cliRow, 0);
     try {
@@ -541,8 +542,9 @@ try {
         wrongOnSpawnerFault.status === 401 && absentOnSpawnerFault.status === 401 &&
         JSON.stringify(wrongOnSpawnerFault) === JSON.stringify(absentOnSpawnerFault), { wrongOnSpawnerFault, absentOnSpawnerFault });
       const provenSpawnerFault = await exchange({ owner: human, actor: "fault_seat", actorToken: faultSecret.actorToken });
-      check("once the caller proves the secret, a spawner row fault answers 503 with positive integer Retry-After seconds",
-        provenSpawnerFault.status === 503 && provenSpawnerFault.retryAfter === "5", provenSpawnerFault);
+      check("once the caller proves the secret, a spawner row fault answers with the sanitized 503 and Retry-After",
+        provenSpawnerFault.status === 503 && provenSpawnerFault.retryAfter === "5" &&
+        JSON.stringify(provenSpawnerFault.body) === JSON.stringify(sanitized503), provenSpawnerFault);
     } finally { chmodSync(cliRow, 0o600); }
     chmodSync(seatRow, 0);
     try {
@@ -553,7 +555,7 @@ try {
         unreadableWrong.status === 401 && JSON.stringify(unreadableWrong) === JSON.stringify(absentProbe) &&
         JSON.stringify(unreadableRight) === JSON.stringify(absentProbe), { unreadableWrong, unreadableRight, absentProbe });
       // Prior refused exchanges in this 60s loopback window: wrongOnSpawnerFault(1) + absentOnSpawnerFault(2) +
-      // unreadableWrong(3) + unreadableRight(4) + absentProbe(5) = 5; provenSpawnerFault(503) charged 0.
+      // unreadableWrong(3) + unreadableRight(4) + absentProbe(5) = 5; the three preceding 503s charged 0.
       let statusAt30 = 0;
       for (let n = 6; n <= 30; n++) statusAt30 = (await exchange({ owner: human, actor: "fault_seat", actorToken: "wrong-secret" })).status;
       const at31 = await exchange({ owner: human, actor: "fault_seat", actorToken: "wrong-secret" });

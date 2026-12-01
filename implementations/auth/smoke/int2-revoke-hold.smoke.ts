@@ -238,7 +238,7 @@ const e2eCon: Connector = {
       ...(o.lifecycleUid ? { COTAL_LIFECYCLE_UID: o.lifecycleUid } : {}),
       FSB_READY: join(root, "child-connected"),
       ...((connectionCase === "renewal-row-fault" && o.userAuth?.actor === AGENT) ||
-        (connectionCase === "revocation" && (o.userAuth?.actor === "unrevoked" || o.userAuth?.actor === "narrowed_renew"))
+        (connectionCase === "revocation" && o.userAuth?.actor && ["unrevoked", "narrowed_renew", "revoked_renew"].includes(o.userAuth.actor))
         ? { FSB_BEARER_LOG: join(root, `renewal-attempts-${o.userAuth!.actor}`) } : {}),
       ...(connectionCase === "continuity" && o.userAuth?.actor === AGENT ? { FSB_REQUEST: join(root, "renewal-request") } : {}),
     },
@@ -403,6 +403,7 @@ async function verifyManagedRevoke(owner: string, victim: BrokerSeat, control: B
   // Restore parent grant and spawn a fresh direct child to test narrowing while delivery is stopped:
   grantActor(dir, parent);
   const directChild = await spawn("narrowed_renew");
+  const revoked = await spawn("revoked_renew");
   // The four revocations and seat starts can span the healthy control's own half-life renewal.
   const liveControl = await untilObserved(10_000, async () =>
     (await read(false)).find(({ authorized_user }) => authorized_user === control.authorized_user));
@@ -416,14 +417,16 @@ async function verifyManagedRevoke(owner: string, victim: BrokerSeat, control: B
       `the control's original connection must only close for its own renewal, got ${replaced?.reason} at ${age}ms`);
     console.log(`unrevoked control renewed: seat ${control.cid} closed at age ${age} ms: ${replaced.reason}`);
   }
-  await verifyRefusalWithoutEviction(owner, directChild, parent, read);
+  await verifyRefusalWithoutEviction(owner, directChild, revoked, parent, read, kv);
 }
 
 async function verifyRefusalWithoutEviction(
   owner: string,
   directChild: BrokerSeat,
+  revoked: BrokerSeat,
   parent: NonNullable<ReturnType<typeof findInteractiveActor>>,
   read: ReadSeats,
+  kv: Awaited<ReturnType<InstanceType<typeof Kvm>["open"]>>,
 ): Promise<void> {
   const actor = "unrevoked";
   const { lifecycleUid } = JSON.parse(readFileSync(join(managedActorLedgerDir(dir), ledgerRowFilename(owner, actor)), "utf8")) as { lifecycleUid: string };
@@ -431,6 +434,14 @@ async function verifyRefusalWithoutEviction(
   assert(victim);
   const { lifecycleUid: childUid } = JSON.parse(readFileSync(join(managedActorLedgerDir(dir), ledgerRowFilename(owner, "narrowed_renew")), "utf8")) as { lifecycleUid: string };
   const childToken = readFileSync(agentLifecycleSecretFilePaths(root, SPACE, "narrowed_renew", childUid).actorToken, "utf8").trim();
+  const { lifecycleUid: revokedUid } = JSON.parse(readFileSync(join(managedActorLedgerDir(dir), ledgerRowFilename(owner, "revoked_renew")), "utf8")) as { lifecycleUid: string };
+  const revokedToken = readFileSync(agentLifecycleSecretFilePaths(root, SPACE, "revoked_renew", revokedUid).actorToken, "utf8").trim();
+  const exchange = await agentExchange("revoked_renew", revokedToken, owner);
+  assert.equal(exchange.status, 200);
+  const claim = JSON.parse(Buffer.from(exchange.body.token!.split(".")[1]!, "base64url").toString()) as { act: { credentialId: string } };
+  const rootKey = credRowKey(revokedUid, claim.act.credentialId);
+  const rootRow = await kv.get(rootKey);
+  assert(rootRow);
   const da = delivery!;
   await da.stop();
   delivery = undefined;
@@ -438,6 +449,10 @@ async function verifyRefusalWithoutEviction(
   const deniedAfter = Date.now();
   assert(await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid }));
   assert.equal((await agentExchange(actor, actorToken, owner)).status, 401);
+  await kv.update(rootKey, JSON.stringify({ ...rootRow.json<Record<string, unknown>>(), state: "revoked" }), rootRow.revision);
+  const revokedEx = await agentExchange("revoked_renew", revokedToken, owner);
+  assert.equal(revokedEx.status, 401);
+  assert.match(revokedEx.body.error ?? "", /the root credential .* is revoked;/);
   // Narrow the direct non-admin parent (`cli`) while delivery is stopped so eviction cannot kick `narrowed_renew`:
   grantActor(dir, { ...parent, allowPublish: [] });
   const narrowEx = await agentExchange("narrowed_renew", childToken, owner);
@@ -445,6 +460,7 @@ async function verifyRefusalWithoutEviction(
   assert.match(narrowEx.body.error ?? "", /^agent "narrowed_renew" exceeds its spawner's CURRENT grant \(narrowed since spawn\):/);
   assert((await read(false)).some(({ cid }) => cid === victim.cid), "the resident socket is live just after the revoke with delivery down");
   assert((await read(false)).some(({ cid }) => cid === directChild.cid), "the narrowed direct child is live just after parent narrowing with delivery down");
+  assert((await read(false)).some(({ cid }) => cid === revoked.cid), "the root-revoked seat is live just after revocation with delivery down");
   const maxRenewalMs = Math.ceil(connectionSec * 550) + 8000;
   const closed = await untilObserved(maxRenewalMs, async () => (await read(true)).find(({ cid }) => cid === victim.cid));
   assert(closed?.stop);
@@ -455,18 +471,23 @@ async function verifyRefusalWithoutEviction(
   const removalClose = Date.parse(closed.stop);
   assert(removed[0] && removed[1] && removed[0].error === removed[1].error && removed[1].at - removed[0].at >= 2_500 &&
     removalClose >= removed[1].at && removalClose - removed[1].at < 2_000,
-  `a removed seat must close on the second spaced matching refusal: ${JSON.stringify({ removed, removalClose })}`);
-  const childClosed = await untilObserved(maxRenewalMs, async () => (await read(true)).find(({ cid }) => cid === directChild.cid));
-  assert(childClosed?.stop, "direct child whose non-admin parent was narrowed while delivery was down must self-close at renewal");
-  const childAge = Date.parse(childClosed.stop) - Date.parse(directChild.start);
-  assert(childAge >= connectionSec * 500 - 2000 && childAge < maxRenewalMs, `narrowed direct child must close at renewal, not at expiry: ${childAge}ms`);
-  assert.equal(childClosed.reason, "Client Closed");
-  const [proven] = bearerAttempts("narrowed_renew").filter(({ at, error }) => at >= deniedAfter && error?.includes("exceeds its spawner's CURRENT grant"));
-  assert(proven && Date.parse(childClosed.stop) >= proven.at && Date.parse(childClosed.stop) - proven.at < 2_000,
-    "the proven delegation refusal must close on its first failed renewal, without waiting for a retry");
+    `a removed seat must close on the second spaced matching refusal: ${JSON.stringify({ removed, removalClose })}`);
+  for (const [seat, name, reason] of [
+    [directChild, "narrowed_renew", /exceeds its spawner's CURRENT grant/],
+    [revoked, "revoked_renew", /the root credential .* is revoked;/],
+  ] as const) {
+    const proofClose = await untilObserved(maxRenewalMs, async () => (await read(true)).find(({ cid }) => cid === seat.cid));
+    assert(proofClose?.stop && proofClose.reason === "Client Closed", `${name} must self-close at renewal`);
+    const closeAt = Date.parse(proofClose.stop);
+    const proofAge = closeAt - Date.parse(seat.start);
+    assert(proofAge >= connectionSec * 500 - 2000 && proofAge < maxRenewalMs, `${name} must close at renewal, not expiry: ${proofAge}ms`);
+    const proven = bearerAttempts(name).find(({ at, error }) => at >= deniedAfter && error !== null && reason.test(error));
+    assert(proven && closeAt >= proven.at && closeAt - proven.at < 2_000, `${name} must close on its first proven refusal`);
+    console.log(`${name} closed on the first renewal refusal (${closeAt - proven.at}ms after refusal)`);
+  }
   assert.equal(evictionWarnings.filter((line) => line.includes(`/${victim.cid}:`)).length, 1,
     "failed exact eviction must log once per resident socket even across retries");
-  console.log(`removed seat closed on the second refusal (${removed[1].at - removed[0].at}ms apart); narrowed seat closed on the first (${Date.parse(childClosed.stop) - proven.at}ms after refusal)`);
+  console.log(`removed seat closed on the second refusal (${removed[1].at - removed[0].at}ms apart)`);
 }
 
 type ReadSeats = (closed: boolean) => Promise<BrokerSeat[]>;
@@ -718,8 +739,10 @@ async function verifyRenewalRowFault(owner: string, original: BrokerSeat, read: 
   assert(success, "the real bearer renewal must succeed after the row is readable again");
   const closed = await untilObserved(9_000, async () => (await read(true)).find(({ cid }) => cid === original.cid));
   const closeAt = Date.parse(closed?.stop ?? "");
-  console.log(`row-fault renewal: refusal at ${failed.at}, successful retry at ${success.at}, original CID ${original.cid} closed at ${closeAt}: ${closed?.reason}`);
   assert(closed?.reason === "Client Closed" && closeAt >= success.at, "a transient row fault must not close the original seat before successful renewal");
+  const renewed = await untilObserved(8_000, async () => (await read(false)).find(({ cid, name }) => cid !== original.cid && name === original.name));
+  assert(renewed && Date.parse(renewed.start) >= success.at, "the managed seat must reconnect using the fresh credential");
+  console.log(`row-fault renewal: refusal at ${failed.at}, successful retry at ${success.at}, original CID ${original.cid} closed at ${closeAt}, renewed CID ${renewed.cid}`);
 }
 
 async function verifyManagedConnections(mode: string, owner: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, nc: import("@nats-io/transport-node").NatsConnection): Promise<void> {

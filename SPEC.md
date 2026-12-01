@@ -1504,11 +1504,12 @@ exchange routes MAY carry an optional `refusal` field with value `"definitive"` 
 The client reads `refusal` when it is `"definitive"` or `"transient"` and falls back to matching
 the `error` text when `refusal` is absent or holds any other value. Issuers do not emit `refusal`
 in this revision. Either recognized value applies even when there is no `error` field. A fallback
-refusal of "unknown agent or wrong secret" retains the connection until the next attempt after
-the normal retry interval receives the same answer. An HTTP 401 or 403 classified as a definitive refusal of the seat's identity,
-whether by `refusal: "definitive"` or by a removed grant, narrowed delegation, or retired
-lifecycle in `error`, makes a cooperating endpoint discard its bearer and close the resident
-connection immediately. An HTTP 401 or 403 with `refusal: "transient"`, or a transport failure,
+refusal of "unknown agent or wrong secret" retains the connection. The seat closes that connection
+only if the next attempt, after the normal retry interval, receives the same refusal. An HTTP 401
+or 403 classified as a definitive refusal of the seat's identity, whether by `refusal: "definitive"`
+or by a proven refusal such as narrowed delegation or a retired lifecycle in `error`, makes a
+cooperating endpoint discard its bearer and close the resident connection immediately. An HTTP 401
+or 403 with `refusal: "transient"`, or a transport failure,
 timeout, 5xx, rate limit, or authority restart reply, retains the live connection and retries with
 backoff. A broker closes the connection at its issued deadline even if the authority is
 unreachable. A seat that loses its broker socket during an authority outage cannot reconnect until

@@ -44,7 +44,7 @@ export class EndpointCredentials {
   private credsTxn: Promise<unknown> = Promise.resolve();
   private credsTimer?: NodeJS.Timeout;
   private brokerBearerExpiryMs?: number;
-  private pendingBearerRefusal?: { connection: NatsConnection; reason: string; retryAt: number };
+  private pendingBearerRefusal?: { connection: NatsConnection; serverId: string; cid: number; reason: string; retryAt: number };
   private missingSpawner = false;
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: CredentialState, private readonly deps: EndpointCredentialsDeps, private readonly parts: Pick<EndpointParts, "reconnection" | "presence">) {}
@@ -68,6 +68,10 @@ export class EndpointCredentials {
    *  a definitive managed identity refusal closes the extended connection. Other failures retain
    *  the live socket and retry on a jittered, capped backoff, with one warning per run of failures. */
   async refreshBearer(initial = false): Promise<void> {
+    const connection = this.conn.nc;
+    const cid = connection?.info?.client_id;
+    const serverId = connection?.info?.server_id;
+    const started = performance.now();
     try {
       const bearer = await this.identity.bearerSource!();
       this.pendingBearerRefusal = undefined;
@@ -131,17 +135,19 @@ export class EndpointCredentials {
       }
       const refusal = e as { bearerRefused?: unknown; bearerRefusalNeedsConfirmation?: unknown } | null;
       const pending = this.pendingBearerRefusal;
-      const connection = this.conn.nc;
       this.pendingBearerRefusal = undefined;
-      const ambiguous = refusal?.bearerRefusalNeedsConfirmation === true && connection && !connection.isClosed();
+      // A retry can only confirm a refusal for the same resident socket, even after a library reconnect.
+      const ambiguous = refusal?.bearerRefusalNeedsConfirmation === true && connection && cid !== undefined && serverId !== undefined &&
+        this.conn.nc === connection && connection.info?.client_id === cid && connection.info.server_id === serverId && !connection.isClosed();
       if (this.brokerBearerExpiryMs !== undefined && (refusal?.bearerRefused === true ||
-          (ambiguous && pending?.connection === connection && pending.reason === reason && Date.now() >= pending.retryAt))) {
+          (ambiguous && pending?.connection === connection && pending.cid === cid && pending.serverId === serverId &&
+           pending.reason === reason && started >= pending.retryAt))) {
         await this.closeRefusedBearer(e, this.missingSpawner);
         if (!this.missingSpawner) return;
       }
       const retryAt = this.retryBearer(e, reason);
       if (ambiguous && this.brokerBearerExpiryMs !== undefined) {
-        this.pendingBearerRefusal = { connection, reason, retryAt };
+        this.pendingBearerRefusal = { connection, serverId, cid, reason, retryAt };
       }
     }
   }
@@ -171,8 +177,8 @@ export class EndpointCredentials {
     const slow = EndpointCredentials.MISSING_SPAWNER_RETRY_MS;
     const delay = this.missingSpawner ? Math.max(named, jitteredBackoffMs(0, slow, slow)) : this.bearerRetryDelay(named);
     this.cred.bearerRenewalFailures++;
-    const retryAt = Date.now() + delay;
-    const timer = setTimeout(() => void this.renewBearerOnTimer(), delay);
+    const retryAt = Math.floor(performance.now()) + Math.floor(delay);
+    const timer = setTimeout(() => void this.renewBearerOnTimer(), Math.ceil(delay));
     timer.unref?.();
     this.armBearerTimer(() => clearTimeout(timer));
     return retryAt;
