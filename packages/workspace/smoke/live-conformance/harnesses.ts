@@ -278,6 +278,7 @@ export function pi(provider: MockProvider | undefined): Harness {
         return { env: dir ? { PI_CODING_AGENT_DIR: dir } : {} };
       }
       const dir = agentDir(home);
+      writeJson(join(dir, "settings.json"), { compaction: { enabled: false }, retry: { enabled: true } });
       writeJson(join(dir, "models.json"), {
         providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: ["gpt-6.2-sol", ...MOCK_MODELS].map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
       });

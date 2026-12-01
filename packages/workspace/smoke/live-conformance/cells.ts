@@ -115,6 +115,7 @@ export type Cell = (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>;
 export interface RunCtx {
   readonly turnMs: number;
   readonly nativeExpected: boolean | undefined;
+  readonly piSettingsExpected?: boolean;
   /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
   readonly otherModel?: string;
   /** The first turn's token and reply text, for history replay (cell 9). */
@@ -416,12 +417,14 @@ export const CELLS: [number, string, Cell][] = [
     const catalog = await nativeRead(p, "catalog");
     if (!catalog.ok) return nativeUnavailable(16, "native discovery", catalog);
     const kinds = catalog.data.items.map((row) => row.kind).join(",");
+    const settings = catalog.data.items.find((row) => row.kind === "settings");
+    const expected = `extensions,sessions,history,checkpoints${(ctx.piSettingsExpected ?? !!settings) ? ",settings" : ""}`;
     const other = await ctx.connectOwner();
     try {
       const again = await nativeRead({ ...p, mesh: other }, "catalog");
       const unsupported = await nativeRead(p, "mcp");
       const ok = AGENT_CONTRACTS["native-controls"].output.validate(catalog.data) &&
-        kinds === "extensions,sessions,history,checkpoints" && p.mesh.served(p.seat)?.nativeControls === true &&
+        kinds === expected && settings?.writable !== true && p.mesh.served(p.seat)?.nativeControls === true &&
         again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data) && !unsupported.ok && unsupported.code === "unimplemented";
       return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; second owner connection ${again.ok}; stock MCP ${unsupported.ok ? "answered" : unsupported.code}`);
     } finally { await other.close(); }
@@ -705,12 +708,21 @@ async function piCheckpointProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult>
 async function piOptionProof(ctx: RunCtx): Promise<CellResult> {
   const p = await ctx.respawn({ name: "pi-native-ask-locked", askPermissions: true });
   try {
+    const started = Date.now();
     const settings = await nativeRead(p, "settings");
+    const rows = settings.ok ? settings.data.items : [];
+    const expected = ctx.piSettingsExpected ?? settings.ok;
+    const readOnly = settings.ok && AGENT_CONTRACTS["native-controls"].output.validate(settings.data) && rows.every((r) =>
+      (r.setting === "auto-compaction" || r.setting === "auto-retry") && typeof r.value === "boolean" && r.scope === "session" && !r.editable && !r.actions.length);
+    const fixture = !p.providerSaw || (rows.length === 2 && rows.some((r) => r.setting === "auto-compaction" && r.value === false) &&
+      rows.some((r) => r.setting === "auto-retry" && r.value === true));
+    const quiet = !p.providerSaw || p.providerSaw(started).length === 0;
+    const native = expected ? readOnly && fixture : !settings.ok && settings.code === "unimplemented";
     const widened = await call(p, "set-option", { id: "ask-before-tools", value: false });
     const options = await call<{ options?: SessionOption[] }>(p, "options");
     const opt = options.ok && options.data.options?.find((r) => r.id === "ask-before-tools");
-    const ok = !settings.ok && settings.code === "unimplemented" && !widened.ok && opt && opt.value === true;
-    return cell(22, "native settings", ok ? "pass" : "fail", `native settings ${settings.ok ? "answered" : settings.code}; locked ask-before-tools ${widened.ok ? "widened" : widened.code}`);
+    const ok = native && quiet && !widened.ok && opt && opt.value === true;
+    return cell(22, "native settings", ok ? "pass" : "fail", `native settings ${settings.ok ? `${rows.map((r) => r.setting).join(",")}; read-only ${readOnly}; fixture ${fixture}` : settings.code}; quiet ${quiet}; locked ask-before-tools ${widened.ok ? "widened" : widened.code}`);
   } finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
 

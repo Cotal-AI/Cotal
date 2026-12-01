@@ -5,12 +5,15 @@ import { NativeRefused, type NativeDispatcher, type NativeReadPage, type NativeR
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const kinds: ReadonlySet<NativeKind> = new Set(["extensions", "sessions", "history", "checkpoints"]);
+const settingsKinds: ReadonlySet<NativeKind> = new Set([...kinds, "settings"]);
+// Pi's minimum extension types predate the optional native settings getter.
+type PiNativeHost = Pick<ExtensionAPI, "getCommands" | "setSessionName"> & { getSettings?(): unknown };
 type Session = ExtensionContext["sessionManager"];
 type Entry = ReturnType<Session["getBranch"]>[number];
 type Id = (...coordinates: string[]) => string;
 
 interface PiNativeHooks {
-  host(): Pick<ExtensionAPI, "getCommands" | "setSessionName"> | undefined;
+  host(): PiNativeHost | undefined;
   context(): ExtensionContext | undefined;
   /** The session the managed launcher selected, never a choice made by a mesh caller. */
   custody: { id: string; cwd: string; fresh: boolean };
@@ -132,6 +135,22 @@ function* transcript(session: Session, sessionId: string, id: Id): Iterable<Nati
   }
 }
 
+function settingsPage(query: NativeReadQuery, host: PiNativeHost, sessionId: string, id: Id): NativeReadPage {
+  const settings = typeof host.getSettings === "function" ? host.getSettings() : undefined;
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error("pi did not report its settings");
+  const values = settings as Record<string, unknown>;
+  const rows: NativeRows["settings"][] = [];
+  for (const [key, setting, title] of [
+    ["compaction", "auto-compaction", "Automatic compaction"],
+    ["retry", "auto-retry", "Automatic retry"],
+  ] as const) {
+    const group = values[key];
+    if (!group || typeof group !== "object" || Array.isArray(group) || !("enabled" in group) || typeof group.enabled !== "boolean") continue;
+    rows.push({ id: id("setting", sessionId, setting), title, scope: "session", setting, value: group.enabled, editable: false, actions: [] });
+  }
+  return page(query, id("settings", sessionId, JSON.stringify(rows)), rows);
+}
+
 export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { changed(): void; bind(context: ExtensionContext): void } {
   const salt = randomBytes(32);
   const id: Id = (...parts) => createHmac("sha256", salt).update(JSON.stringify(parts)).digest("base64url");
@@ -149,7 +168,7 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
     return { row, snapshot: id("sessions", session.getLeafId() ?? "", session.getSessionName() ?? "", journal, JSON.stringify(row)) };
   };
   return {
-    kinds,
+    get kinds() { return typeof hooks.host()?.getSettings === "function" ? settingsKinds : kinds; },
     ...(custody.fresh ? { actions: new Set<NativeActionName>(["session-rename"]) } : {}),
     watchNative(changed) { notify = changed; },
     changed() { notify?.(); },
@@ -168,9 +187,10 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
       }
       const session = ctx.sessionManager;
       if (!file) {
-        if (query.kind === "history") throw new Error("the launch's native session is not open");
+        if (query.kind === "history" || query.kind === "settings") throw new Error("the launch's native session is not open");
         return page(query, id(query.kind, "no-owned-session"), []);
       }
+      if (query.kind === "settings") return settingsPage(query, host, sessionId, id);
       const leaf = session.getLeafId() ?? "";
       switch (query.kind) {
         case "sessions": {
