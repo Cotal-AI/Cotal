@@ -63,12 +63,14 @@ function cliCommand(here: string): () => string[] {
 }
 
 export async function serveCodexPersonal(): Promise<void> {
-  const here = dirname(process.argv[1] ?? "");
+  const cotal = cliCommand(dirname(process.argv[1] ?? ""));
   const codexHome = resolve(process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"));
+  // Keep the server and its children out of the version directory that refresh replaces.
+  process.chdir(codexHome);
   let controller: CodexController | undefined;
   const native = (): CodexController => (controller ??= new CodexController({ bin: codexParentBinary(), env: process.env, codexHome }));
   const host = createCodexPersonalHost({
-    cotal: cliCommand(here),
+    cotal,
     env: process.env,
     cwd: codexHome,
     // Codex's own record of the thread, and its queue, before anything is requested: a conversation

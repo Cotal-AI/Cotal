@@ -101,13 +101,14 @@ const corpus = Buffer.concat(members);
 const index = gzipSync(encodeIndex(bundle));
 writeFileSync(join(dirname(out), CORPUS_FILE), corpus);
 writeFileSync(join(dirname(out), INDEX_FILE), index);
-/** The refusal when a data file is not the one built with the module. The files are read lazily, so a
- *  session that loaded the module and was then updated in place reads the new release's files: the
- *  refusal is right, and it tells the agent that a restart loads the matching pair. */
-const mismatch = file =>
-  JSON.stringify(`docs data file ${file} beside this module is not the one built with it for Cotal ${version}: ` +
-    "it changed after this process loaded, usually because Cotal was updated under a running session. " +
-    "Restart the session to read the docs of the installed version");
+/** Pinned reads report a startup mismatch. Lazy reads can encounter a different installed release. */
+const mismatch = file => {
+  const message = `docs data file ${file} beside this module is not the one built with it for Cotal ${version}: `;
+  const pinned = "the file read at startup did not match this server. Run `cotal setup` again, then start a new Codex conversation";
+  const lazy = "it changed after this process loaded, usually because Cotal was updated under a running session. " +
+    "Restart the session to read the docs of the installed version";
+  return `${JSON.stringify(message)} + (pinDocAssets ? ${JSON.stringify(pinned)} : ${JSON.stringify(lazy)})`;
+};
 /** The loader text that reads one of them. */
 const loader = (name, file, packed, returns, body) =>
   `export function ${name}(): ${returns} {\n` +
@@ -136,10 +137,11 @@ writeFileSync(
     'import { join } from "node:path";\n' +
     'import { gunzipSync } from "node:zlib";\n\n' +
     "declare const COTAL_PIN_DOC_ASSETS: boolean;\n\n" +
-    "/** An installed Codex plugin can replace the cache directory of a running personal server. */\n" +
+    'const pinDocAssets = typeof COTAL_PIN_DOC_ASSETS !== "undefined" && COTAL_PIN_DOC_ASSETS;\n\n' +
+    "/** Each personal Codex conversation keeps about 2 MB of compressed docs buffers from startup. */\n" +
     "function assetReader(file: string): () => Buffer {\n" +
     "  const read = () => readFileSync(join(import.meta.dirname, file));\n" +
-    '  if (typeof COTAL_PIN_DOC_ASSETS === "undefined" || !COTAL_PIN_DOC_ASSETS) return read;\n' +
+    "  if (!pinDocAssets) return read;\n" +
     "  try { const packed = read(); return () => packed; }\n" +
     "  catch (error) { return () => { throw error; }; }\n" +
     "}\n" +
