@@ -25,7 +25,7 @@ import { z } from "zod";
 import { assertValidName, conversationSelection, MAX_NAME_LENGTH, SELECTION_MAX_ITEMS, type ConversationPending, type ConversationSelection } from "@cotal-ai/core";
 import { DOCS_VERSION } from "./docs.js";
 import { cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type CotalToolSpec, type ToolResult } from "./tool-specs.js";
-import { connectionNotReadyWarning } from "./tool-specs-inbox.js";
+import { connectionNotReadyWarning, stalledInboxNotice } from "./tool-specs-inbox.js";
 import { hostedOverview, OVERVIEW, type OverviewPresence } from "./tool-overview.js";
 import { briefing } from "./briefing.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
@@ -433,7 +433,12 @@ async function runFor(spec: CotalToolSpec, c: GatewayConnection, args: Record<st
 
 /** The line most routed tools add when messages are waiting, so a
  *  conversation that never polls still learns of them on its next call. */
-function waitingNotice(agent: MeshAgent): { type: "text"; text: string } | undefined {
+function waitingNotice(agent: MeshAgent, suppress: boolean): { type: "text"; text: string } | undefined {
+  if (agent.config.connector === "claude") {
+    const text = stalledInboxNotice(agent);
+    if (text) return { type: "text", text };
+  }
+  if (suppress) return undefined;
   const n = wakeCount(agent);
   if (!n) return undefined;
   return { type: "text", text: `${n} new message${n === 1 ? "" : "s"} waiting. Read ${n === 1 ? "it" : "them"} with cotal_inbox.` };
@@ -487,7 +492,7 @@ function registerRoutedGatewayTools(
         };
         const result = spec.name === "cotal_inbox" ? await holdFor(c, run) : await run();
         // Inbox and overview describe their own unread counts.
-        const notice = overview || spec.name === "cotal_inbox" || wake?.inboxNotice?.(c) === false ? undefined : waitingNotice(c.agent);
+        const notice = overview || spec.name === "cotal_inbox" ? undefined : waitingNotice(c.agent, wake?.inboxNotice?.(c) === false);
         return notice ? { ...result, content: [...result.content, notice] } : result;
       },
     );
