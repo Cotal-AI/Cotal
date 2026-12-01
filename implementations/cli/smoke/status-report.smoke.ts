@@ -666,6 +666,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const r = run(["status", ...args]);
     check(`status ${args.join(" ")} is one USAGE_INVALID envelope, exit 1`, r.status === 1 && r.envelope?.error?.code === "USAGE_INVALID", shown(r));
   }
+  for (const [option, value] of [["--on", "a".repeat(26)], ["--creds", "unused-fixture.creds"]] as const) {
+    const args = ["status", "--components", option, value];
+    const refused = run([...args, "--json"]), advice = refused.envelope?.error?.remedy ?? "";
+    const retry = run(args);
+    check(`component format advice does not discard ${option}`, refused.status === 1 && advice.includes("original command") && advice.includes(option) && !advice.includes(value) && !advice.includes("`"), shown(refused));
+    check(`removing only the format keeps the ${option} refusal`, retry.stdout === "" && retry.stderr.includes(option) && retry.status === (option === "--on" ? 1 : 2), shown(retry));
+  }
   const plainOnly = run(["status", "--components", "--plain"]);
   check("status --components --plain is refused before any probe, exit 1", plainOnly.status === 1 && plainOnly.stdout === "" && /--components checks the selected mesh/.test(plainOnly.stderr), shown(plainOnly));
   const all = run(["status", "--components", "--all"]);
