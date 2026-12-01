@@ -31,7 +31,7 @@ export function claudeSeatMode(value: unknown): "interactive" | "structured" {
 function qualifiedBinary(opts: Pick<LaunchOpts, "resolvedBinaries">, env: Record<string, string>): string | undefined {
   const bin = resolveHostExe(opts.resolvedBinaries?.claude ?? "claude", env);
   if (!bin) return undefined;
-  const version = spawnSync(bin, ["--version"], { env, encoding: "utf8", timeout: 2_000, maxBuffer: 8192 });
+  const version = spawnSync(bin, ["--version"], { env, encoding: "utf8", timeout: 2_000, maxBuffer: 8192, windowsHide: true });
   const named = version.stdout?.trim().split(/\s/, 1)[0];
   return version.status === 0 && named === STRUCTURED_VERSION ? bin : undefined;
 }
