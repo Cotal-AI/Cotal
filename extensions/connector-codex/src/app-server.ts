@@ -117,6 +117,12 @@ export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
   "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/items/list",
   "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list",
 ]);
+/** How long a native read waits for Codex: the native lane's own bound, so the read is given up
+ *  when the lane gives up on it. */
+export const NATIVE_READ_TIMEOUT_MS = 10_000;
+/** How many native reads one seat has with Codex at once. One owner read sends at most two, and a
+ *  panel opens a few kinds together; a read past the cap is refused before it is sent. */
+export const NATIVE_READS_IN_FLIGHT = 8;
 
 /** Written into the thread at start so a rollout exists on disk for the TUI to resume. It lands
  *  in model-visible history, so it reads as a plain statement of fact rather than an instruction. */
@@ -385,12 +391,24 @@ export class AppServerDriver extends EventEmitter {
 
   /** One read for the native controls, to this seat's own app-server. Only a method in
    *  {@link NATIVE_READ_METHODS} is sent, and `account/read` never refreshes a token. An error answer
-   *  throws {@link AppServerRpcError}. */
+   *  throws {@link AppServerRpcError}.
+   *
+   *  A native read is not evidence about the child's health: Codex can be slow to answer one while it
+   *  waits on an MCP startup or the network, in the middle of a turn. So it has its own deadline,
+   *  {@link NATIVE_READ_TIMEOUT_MS}, it never counts toward the consecutive timeouts that kill an
+   *  unresponsive child, and its pending entry goes at the deadline, so a late answer is ignored. At
+   *  most {@link NATIVE_READS_IN_FLIGHT} are with Codex at once. */
   nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (!NATIVE_READ_METHODS.has(method)) return Promise.reject(new Error(`${method} is not a native read`));
     if (method === "account/read" && params.refreshToken !== false) return Promise.reject(new Error("account/read is sent without a token refresh"));
-    return this.request(method, params);
+    if (this.nativeInFlight >= NATIVE_READS_IN_FLIGHT) return Promise.reject(new Error(`${NATIVE_READS_IN_FLIGHT} native reads are already in flight`));
+    this.nativeInFlight++;
+    const settle = (): void => { this.nativeInFlight--; };
+    return this.request(method, params, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false }).finally(settle);
   }
+
+  /** Native reads sent and not yet answered or given up. */
+  private nativeInFlight = 0;
 
   constructor(opts: DriverOpts) {
     super();
@@ -977,8 +995,12 @@ export class AppServerDriver extends EventEmitter {
 
   private consecutiveTimeouts = 0;
 
-  private request(method: string, params?: Record<string, unknown>): Promise<unknown> {
+  /** Send one request. `timeoutMs` is its deadline, {@link REQUEST_TIMEOUT_MS} by default. A request
+   *  that `counts` (the default) and times out adds to the consecutive timeouts that kill a child
+   *  that stopped answering; one that does not count only rejects. */
+  private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean } = {}): Promise<unknown> {
     const id = this.nextId++;
+    const timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise<unknown>((resolve, reject) => {
       if (!this.writeLine({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) }))
         return reject(new Error("app-server not running"));
@@ -986,14 +1008,15 @@ export class AppServerDriver extends EventEmitter {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         if (this.pendingStarts.delete(id)) this.releaseBuffered(); // a start that never answers can hold nothing
+        if (o.counts === false) return reject(new Error(`${method} timed out after ${timeoutMs}ms`));
         this.consecutiveTimeouts++;
-        this.log(`request ${method} timed out (${REQUEST_TIMEOUT_MS}ms, ${this.consecutiveTimeouts} consecutive)`);
+        this.log(`request ${method} timed out (${timeoutMs}ms, ${this.consecutiveTimeouts} consecutive)`);
         if (this.consecutiveTimeouts >= FATAL_CONSECUTIVE_TIMEOUTS) {
           this.log("app-server unresponsive — killing it so the host can exit and redeliver");
           this.child?.kill("SIGKILL"); // the exit finalizer rejects the rest + emits closed
         }
-        reject(new Error(`${method} timed out after ${REQUEST_TIMEOUT_MS}ms`));
-      }, REQUEST_TIMEOUT_MS);
+        reject(new Error(`${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, method, timer });
     });
@@ -1132,7 +1155,7 @@ export class AppServerDriver extends EventEmitter {
 
   private onNotification(method: string, params: Record<string, unknown>): void {
     // The native controls hear every notification and pick the ones that change a view (native.ts).
-    this.emit("native", method);
+    this.emit("native", method, params);
     switch (method) {
       case "turn/started": {
         const turn = params.turn as { id?: string } | undefined;
