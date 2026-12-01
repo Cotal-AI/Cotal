@@ -880,7 +880,7 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
         throw new Error("the saved local conversation no longer matches its live grant; no broker footprint was removed");
       const creds = await mintCreds(infra, newIdentity(), "deprovisioner", { deprovisionTarget: {
         principal: principalKey(local.owner, local.actor).key, lifecycleUid: local.lifecycleUid } });
-      await deprovisionAgent({ servers: target.server, space: target.space, targetId: principalKey(local.owner, local.actor).key,
+      await deprovisionAgent({ servers: target.server, space: target.space, tls: target.tlsRequired, targetId: principalKey(local.owner, local.actor).key,
         lifecycleUid: local.lifecycleUid, creds });
     }
     removeSavedIdentity(dir);

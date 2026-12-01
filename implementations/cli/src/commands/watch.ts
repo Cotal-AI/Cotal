@@ -75,7 +75,7 @@ async function watchSession(args: ParsedArgs, resolved: { space?: string }): Pro
   const user = connection.bearer ? values.json ? await userViewAuth(connection, "admin") : await userViewAuthOrExit(connection, "admin") : undefined;
   let opened = false;
   const ep = openObserver({
-    space: connection.space, server: connection.server, name: "watch", auth: user ? { user } : { creds: connection.creds },
+    space: connection.space, server: connection.server, tls: connection.tls, name: "watch", auth: user ? { user } : { creds: connection.creds },
     onConnection: () => { opened = true; },
   });
   const tapSubject = connection.creds || user ? chatWildcard(connection.space) : undefined;
