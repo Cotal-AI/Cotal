@@ -73,6 +73,7 @@ import { createTurnDesk } from "./bridge-turns.js";
 import {
   CommandRefused,
   cotalToolSpecs,
+  fmtReplyExcerpt,
   parseToolArgs,
   NO_TOOL_ARGS,
   type MeshAgent,
@@ -124,6 +125,7 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
     historical: i.historical,
     text: i.text,
     replyTo: i.replyTo,
+    replyExcerpt: fmtReplyExcerpt(i),
     contextId: i.contextId,
     // The delivery daemon's notice about a role request or a mention this seat sent: the sidecar
     // labels it as the mesh's own word and gives it no chat to answer in.

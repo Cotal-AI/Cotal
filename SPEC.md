@@ -381,6 +381,12 @@ Delivery messages are UTF-8 JSON objects with this shape (`CotalMessage`):
 | `replyTo` | string | MAY | id of the message replied to |
 | `contextId` | string | MAY | thread/conversation correlation id |
 
+After a successful publish, `cotal_dm` and `cotal_send` include the envelope's `id` as
+`message_id` in the tool result. This does not confirm delivery. A connector can show a short
+excerpt and the original send time beside an incoming `replyTo` using its own session's recent
+sends. It does not read other senders' messages to resolve that ID. A private DM's excerpt is
+shown only on a DM back from the original recipient. The excerpt is not a wire field.
+
 `Part` is one of the three core shapes, or an extension object whose `kind` is namespaced
 as described in §11:
 
