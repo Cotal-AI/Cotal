@@ -7848,7 +7848,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n\n  rt.out(\"Veri",
+      "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n  rt.out(\"Verif",
       "class": "non-render/control",
       "rationale": "The recovery reason formats an npm child process failure before verification, not peer presence."
     },
