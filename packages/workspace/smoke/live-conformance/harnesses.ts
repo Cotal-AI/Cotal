@@ -122,6 +122,7 @@ export function codex(provider: MockProvider | undefined): Harness {
           model_provider: '"mock"',
           // Codex knows nothing about mock-model, so it is told the model returns reasoning summaries.
           model_supports_reasoning_summaries: "true",
+          model_verbosity: '"low"', check_for_update_on_startup: "false", web_search: '"cached"',
           "model_providers": `{ mock = { name = "mock", base_url = "${p!.url}", wire_api = "responses", supports_websockets = false } }`,
         },
       };
