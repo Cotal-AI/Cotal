@@ -376,6 +376,14 @@ if (process.platform === "linux" || process.platform === "darwin") {
       && r.env.error.message.includes(path) && r.env.error.remedy?.includes("inspect"), shown(r));
   }
   check("refusal preserves the directory and registration", readFileSync(join(path, "keep"), "utf8") === "fixture" && JSON.stringify(registryFiles()) === JSON.stringify(saved));
+  renameSync(path, `${path}.aside`);
+  symlinkSync("nats.pid", path);
+  for (const command of ["ps", "history"]) {
+    const r = json([command, "--space", space]);
+    check(`${command} identifies an unresolvable broker PID link`, r.status === 2 && r.env?.error?.code === "CONFLICT" && r.env.error.cause?.code === "ELOOP" && r.env.error.message.includes(path) && r.env.error.remedy?.includes("inspect"), shown(r));
+  }
+  const report = json(["status", "--space", space]);
+  check("status retains partial results and the PID link inspection step", report.status === 4 && report.env?.warnings?.some((w: { code: string }) => w.code === "PIDFILE_UNREADABLE") && report.env.result?.hints.some((h: string) => h.includes("inspect") && h.includes(path)), shown(report));
   removeMesh(space);
 }
 
