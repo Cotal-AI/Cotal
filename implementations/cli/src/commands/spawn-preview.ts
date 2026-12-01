@@ -3,7 +3,8 @@ import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { connectorServers, loadCotalConfig, modelPolicyRefusal, parseAgentFileSource, parseShareSelection, ProjectConfigTrustError, spawnEnvAllow, token, type AgentDef, type Connector, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { CommandFailure, findMesh, isCommandFailure, recordOperationSpace, brokerAddressForDisplay, cachedPreferences, isWorkspaceTargetError, previewPersonaReader, projectTrustForPreview, personaDir, PersonaSourceError, presentationOf, pruneStaleMeshes, resolveAgentType, resolveMeshTarget, resolvePreference, resolveReadsLiveness, targetErrorCode, workspaceErrorParts, writeResult, type MeshTarget, type OutputWarning, type Report } from "@cotal-ai/workspace";
-import { mergeLaunchOptions, parseLaunchModes, parseLaunchOptions } from "@cotal-ai/workspace";
+import { mergeLaunchOptions, parseLaunchOptions } from "@cotal-ai/workspace";
+import { launchModes } from "../lib/launch-modes.js";
 import { extensionNames, materializeExtension, preflightRuntime } from "../ext-loader.js";
 import { brokenPersonaLink, callerHarness, checkSpawnExpiryTarget, directPersonaPath, directSpawnCwd, missingConnector, missingPersonaFailure, nonDirectoryPersonaPath, spawnPersona, spawnUsesManager, type PersonaSite } from "../lib/spawn-defaults.js";
 import { spawnReadAcl } from "../lib/channel-flags.js";
@@ -162,11 +163,12 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
     const unavailable = connector.launchUnavailable?.({ resume: values.resume });
     if (unavailable) throw new CommandFailure("refused", "UNSUPPORTED", unavailable, { target: { ...target, path } });
     if (connector.supportsLaunchValidation) {
+      const modes = launchModes(connector, values.mode, { ...target, path });
       try {
         const shareTools = parseShareSelection(values["share-tools"]);
         connector.buildLaunch({
           validateOnly: true, space, name: requestedName, role, model, variant, launchOptions,
-          configPath: personaWrite === "none" && !blockedDefault ? path : undefined, modes: parseLaunchModes(values.mode),
+          configPath: personaWrite === "none" && !blockedDefault ? path : undefined, modes,
           prompt: values.prompt, resume: values.resume, events: values.events || (!values["no-events"] && !!connector.eventChannel),
           mcpServers: connectorServers(config, harness, shareTools), mcpServersExclusive: shareTools !== undefined,
           envAllow: spawnEnvAllow(config), workspaceRoot: root,

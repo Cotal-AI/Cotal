@@ -780,6 +780,10 @@ const noVariantResult = (noVariant.envelope as { result?: Preview } | undefined)
 check("direct preview passes connector validation after removing the persona variant",
   noVariant.status === 0 && noVariantResult?.variant === null && noVariantResult.connectorArgumentValidation === "checked"
     && noVariant.envelope?.result?.allocated === false && noVariant.envelope.result.launched === false, shown(noVariant));
+const unsupportedMode = previewVariant("--json", "--mode", "sample=true");
+check("direct preview refuses a mode the connector does not support",
+  unsupportedMode.status === 1 && unsupportedMode.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedMode.envelope.error.remedy === "omit `--mode`" && unsupportedMode.envelope.target?.path === variantPersona, shown(unsupportedMode));
 const variantFlag = previewVariant("--json", "--variant", "high");
 check("direct preview names only the variant flag when the file has no variant",
   variantFlag.status === 1 && variantFlag.envelope?.error?.remedy === "omit `--variant`", shown(variantFlag));
