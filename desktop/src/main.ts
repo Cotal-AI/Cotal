@@ -12,6 +12,7 @@ import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
+import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
 
@@ -284,7 +285,7 @@ async function openInstaller(): Promise<void> {
 }
 let dismissedUpdate = localStorage.getItem("dismissed-update") ?? undefined;
 let trayUpdate: string | undefined;
-let stopNames: string[] | undefined;
+let stopNames: ServiceLine[] | undefined;
 let stopRefusal: ReturnType<typeof stopOutcomeView>;
 let stopReviewGeneration = 0;
 let servicePowerUnknown: "stop" | "start" | undefined;
@@ -296,14 +297,18 @@ function clearStopReview(): void {
 function renderServiceControls(): void {
   const canStop = serviceStatus?.state === "ready";
   const disabled = busy || loginActive || setupActive || appApplyRunning;
-  el("service-controls").hidden = servicePowerUnknown === "stop" || !canStop && !stopNames;
-  el("stop-service").hidden = !!stopNames || !!stopRefusal;
+  const shown = servicePowerShown();
+  const reviewing = !!stopNames || !!stopRefusal;
+  el("service-controls").hidden = servicePowerUnknown === "stop" || !reviewing;
+  el("stop-service").hidden = servicePowerUnknown === "stop" || reviewing || (shown ? !shown.stop : !canStop);
+  el("start-service").hidden = servicePowerUnknown !== undefined || reviewing || (shown ? !shown.start : true);
   el("service-stop-refusal").hidden = !stopRefusal;
   text("service-stop-refusal-copy", stopRefusal?.description ?? "");
   text("stop-service-retry", stopRefusal?.label ?? "");
   el<HTMLButtonElement>("stop-service-retry").disabled = disabled || !canStop;
   el("service-confirmation").hidden = !stopNames;
   el<HTMLButtonElement>("stop-service").disabled = disabled || !canStop;
+  el<HTMLButtonElement>("start-service").disabled = disabled;
   el<HTMLButtonElement>("service-confirm").disabled = disabled;
   el<HTMLButtonElement>("service-cancel").disabled = disabled;
   el("service-stop-result").hidden = servicePowerUnknown !== "stop";
@@ -316,6 +321,7 @@ function renderSettings(): void {
   syncViewTabs();
   renderApps();
   renderServiceControls();
+  renderServiceManagement(settingsOpen);
   const ownLinux = linuxOwnCheck() && linuxRelease!.version && newerVersion(linuxRelease!.version, appVersion ?? "") && updateStatus?.notify !== false && linuxRelease!.version !== dismissedUpdate ? linuxRelease!.version : undefined;
   const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : linuxOwnCheck() ? ownLinux : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
   const nextTray = configured ? latest : undefined;
@@ -1287,6 +1293,14 @@ function observeMissingService(error: unknown): void {
     computerAccount = { idpUrl: detailIdp, ...(detailLabel ? { label: detailLabel } : {}), mode: "account", hostSupport: "unknown", spaces: [] };
   }
 }
+/** The window already knows a removed service is gone, so the pill says Not set up before the next status read. */
+function markServiceRemoved(): void {
+  serviceAvailability = "not-set-up";
+  connections.clear();
+  computerRows.clear();
+  renderConnections();
+  showStage(stage);
+}
 function showServiceWord(): boolean {
   if (problem === "NOT_ANSWERING" || problem && !statusProblem) return false;
   return Boolean(serviceAvailability && (serviceAvailability === "stopped" || listOpened));
@@ -1484,23 +1498,7 @@ el("recover").addEventListener("click", () => {
   else if (recovery === "connect") el<HTMLButtonElement>("connect").click();
   else if (recovery === "spaces") void action(async () => { await spaces(true); nextAfterSignIn(); });
   else if (recovery === "disk") void action(async () => { clearDetails(); await refresh(); });
-  else if (recovery === "start") void action(async () => {
-    clearDetails();
-    const result = await request(SERVICE_START).catch((error: unknown) => {
-      if (error instanceof DaemonRefusal && !servicePowerUnconfirmed(error)) {
-        if (error.message) throw error;
-        const code = error.native ?? error.code;
-        const message = code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the installed background service to start it."
-          : code === "TARGET_UNAVAILABLE" ? "Cotal couldn't verify that the background service could start."
-          : code === "CONFLICT" ? "The recorded background service could not be started by this installation."
-          : refusalView(code).description;
-        throw new DaemonRefusal(error.code, message, error.native);
-      }
-      return undefined;
-    });
-    if (result?.state === "start-requested") { await refresh(); if (ready) return; }
-    await recheckServicePower("start");
-  });
+  else if (recovery === "start") void action(startStoppedService);
   else if (recovery === "install") void action(async () => {
     clearDetails();
     await startService();
@@ -1510,14 +1508,42 @@ el("recover").addEventListener("click", () => {
   });
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
+async function startStoppedService(): Promise<void> {
+  clearDetails();
+  const result = await request(SERVICE_START).catch((error: unknown) => {
+    if (error instanceof DaemonRefusal && !servicePowerUnconfirmed(error)) {
+      if (error.message) throw error;
+      const code = error.native ?? error.code;
+      const message = code === "TARGET_NOT_FOUND" ? "Cotal couldn't find the installed background service to start it."
+        : code === "TARGET_UNAVAILABLE" ? "Cotal couldn't verify that the background service could start."
+        : code === "CONFLICT" ? "The recorded background service could not be started by this installation."
+        : refusalView(code).description;
+      throw new DaemonRefusal(error.code, message, error.native);
+    }
+    return undefined;
+  });
+  if (result?.state === "start-requested") { await refresh(); if (ready) return; }
+  await recheckServicePower("start");
+}
 async function recheckServicePower(operation: "stop" | "start", review = stopReviewGeneration): Promise<void> {
   clearDetails();
   servicePowerUnknown = operation;
   showStage(stage);
-  await new Promise<void>(resolve => setTimeout(resolve, 2000));
   try {
-    const observedReady = await refresh(true);
-    if (operation === "stop" && settingsOpen && review === stopReviewGeneration) {
+    if (operation === "start") {
+      await new Promise<void>(resolve => setTimeout(resolve, 2000));
+      await refresh(true);
+      return;
+    }
+    const deadline = Date.now() + 10_000;
+    let observedReady = true;
+    while (Date.now() < deadline) {
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(1_000, deadline - Date.now())));
+      if (!settingsOpen || review !== stopReviewGeneration) return;
+      observedReady = (await refresh(true)) === true;
+      if (!observedReady) break;
+    }
+    if (settingsOpen && review === stopReviewGeneration) {
       if (observedReady) {
         el<HTMLDetailsElement>("service-log").open = false;
         stopRefusal = { description: "The background service is still running. It wasn't stopped.", action: "stop", label: "Stop again" };
@@ -1678,7 +1704,7 @@ function syncViewTabs(): void {
 }
 function selectView(id: typeof viewTabs[number]): void {
   const changed = appsOpen !== (id === "view-apps") || settingsOpen !== (id === "view-settings");
-  if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); }
+  if (settingsOpen && id !== "view-settings") { stopReviewGeneration++; clearStopReview(); clearServiceReview(); }
   appsOpen = id === "view-apps";
   settingsOpen = id === "view-settings";
   renderSettings();
@@ -1687,12 +1713,13 @@ function selectView(id: typeof viewTabs[number]): void {
   if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh();
   if (settingsOpen && appUpdaterConfigured()) void readAutoUpdates().then(renderSettings);
 }
-async function stopBackgroundService(names?: readonly string[]): Promise<void> {
-  if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !names && serviceStatus?.state !== "ready") return;
+async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<void> {
+  if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !lines && serviceStatus?.state !== "ready") return;
+  clearServiceReview();
   selectView("view-settings");
   const review = stopReviewGeneration;
   await action(async () => {
-    const body: Request = names ? { op: "stop", confirm: true, agents: names } : { op: "stop" };
+    const body: Request = lines ? { op: "stop", confirm: true, agents: lines.map((line) => line.id) } : { op: "stop" };
     clearStopReview();
     let result: Record<string, unknown> | undefined;
     try { result = await request(body); }
@@ -1705,11 +1732,19 @@ async function stopBackgroundService(names?: readonly string[]): Promise<void> {
         }
         return;
       }
+      if (!servicePowerUnconfirmed(error)) {
+        if (review === stopReviewGeneration) {
+          selectView("view-connection");
+          refusal(error);
+        }
+        return;
+      }
     }
-    if (result?.state === "needs-confirm" && Array.isArray(result.agents) && result.agents.length && result.agents.every((name): name is string => typeof name === "string" && name.length > 0 && name.length <= 256)) {
+    const next = result?.state === "needs-confirm" ? readServiceLines(result.lines ?? result.agents) : undefined;
+    if (next?.length) {
       if (review !== stopReviewGeneration) return;
-      stopNames = [...result.agents];
-      el("service-confirm-agents").replaceChildren(...stopNames.map(name => Object.assign(document.createElement("li"), { textContent: name })));
+      stopNames = next;
+      el("service-confirm-agents").replaceChildren(...stopNames.map(line => Object.assign(document.createElement("li"), { textContent: line.label })));
       el<HTMLDetailsElement>("service-log").open = false;
       renderSettings(); el("service-confirm-title").focus();
       return;
@@ -1728,6 +1763,12 @@ async function stopBackgroundService(names?: readonly string[]): Promise<void> {
 }
 el("stop-service").addEventListener("click", () => void stopBackgroundService());
 el("stop-service-retry").addEventListener("click", () => { if (settingsOpen && stopRefusal?.action === "stop") void stopBackgroundService(); });
+bindServiceManagement({
+  request, action, busy: () => busy || loginActive || setupActive || appApplyRunning,
+  start: startStoppedService,
+  setup: startService, repair: async () => { selectView("view-connection"); await openRepair(); }, clearStop: clearStopReview,
+  disconnected: markServiceRemoved,
+});
 el("service-confirm").addEventListener("click", () => { if (settingsOpen && stopNames) void stopBackgroundService(stopNames); });
 el("service-cancel").addEventListener("click", () => {
   clearStopReview(); renderServiceControls(); el("stop-service").focus();

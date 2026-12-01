@@ -167,6 +167,37 @@ const SERVED = ["open1", "open3", "open4", "open5"];
   await seedChannelRegistry({ servers: LIVE, space: "open1", file: { channels: { general: { description: "General" } } } });
 }
 
+{
+  const client = mkdtempSync(join(home, "registration-after-seed-failure-"));
+  const project = join(client, "project"), config = join(client, "xdg"), seed = join(config, "cotal", "seed");
+  mkdirSync(project, { recursive: true, mode: 0o700 });
+  mkdirSync(seed, { recursive: true, mode: 0o700 });
+  const cursor = join(seed, "reconcile.cursor.json");
+  const failed = JSON.stringify({ nonce: "fixture-seed-attempt", package: "claude", phase: "add", failed: "fixture unrelated connector installation failed" });
+  writeFileSync(cursor, failed, { mode: 0o600 });
+  const clientEnv = { HOME: client, USERPROFILE: client, LOCALAPPDATA: config, XDG_CONFIG_HOME: config, COTAL_HOME: join(client, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "0" };
+  const register = async (...args: string[]) => {
+    const child = await run([...args, "--json"], clientEnv, project);
+    const report = child.stdout ? JSON.parse(child.stdout) as { outcome?: string; error?: { code: string; message: string }; result?: { verified?: boolean; space?: { space: string } } } : {};
+    return { status: child.status, report };
+  };
+  const added = await register("space", "add", "open1", "--server", LIVE, "--root", project, "--mode", "open");
+  check("space add verifies the real broker and saves its registration without repairing connectors",
+    added.status === 0 && added.report.outcome === "ok" && added.report.result?.verified === true && added.report.result.space?.space === "open1",
+    { exit: added.status, code: added.report.error?.code });
+  const listed = await register("space", "show", "open1");
+  check("the standalone client reads the new saved registration", listed.status === 0 && listed.report.outcome === "ok", { exit: listed.status, code: listed.report.error?.code });
+  const trust = await register("space", "add", "fixture-no-trust", "--server", LIVE, "--root", project, "--mode", "auth");
+  check("space add still refuses an auth registration without its trust",
+    trust.status === 2 && trust.report.error?.code === "DEPENDENCY_UNAVAILABLE" && trust.report.error.message.includes("trust material"),
+    { exit: trust.status, code: trust.report.error?.code });
+  const create = await register("space", "create", "fixture-seed-needed");
+  check("space create still refuses the retained connector seed failure",
+    create.status === 2 && create.report.error?.code === "DEPENDENCY_UNAVAILABLE" && create.report.error.message.includes("previous connector seed failed"),
+    { exit: create.status, code: create.report.error?.code });
+  check("the failed connector journal is unchanged", readFileSync(cursor, "utf8") === failed);
+}
+
 const root = projectRoot("proj");
 const ISSUER = "https://idp.example.test/";
 const bundle = (over: Record<string, unknown> = {}) => ({

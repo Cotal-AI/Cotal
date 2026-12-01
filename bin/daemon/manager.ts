@@ -13,13 +13,14 @@ import {
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
 import { writeDefaultPersonaForLaunch } from "@cotal-ai/cli/default-persona";
 import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerAuthorityRoute, retainManagerAuthorityRoute, withIdpSessionDir } from "@cotal-ai/auth";
+import { remoteManagerClient } from "@cotal-ai/manager";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, findMesh, homeCotalDir, isCommandFailure, isDiskFull, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 import { installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
-import { readHostedAgents, readServeBound } from "./agents.js";
+import { readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
 import { lostConnection } from "./lost-connection.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup } from "./manager-cleanup.js";
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
@@ -65,6 +66,7 @@ export interface Live {
   exited?: Promise<void>;
   starting?: Promise<HostedManager>;
   refreshing?: Promise<HostedManager>;
+  refreshingConnectors?: Promise<boolean>;
   probeSession?: ProbeSession;
   probeOpening?: Promise<ProbeSession>;
   exchangeFailedUntil?: number;
@@ -207,7 +209,6 @@ async function preflightHostedDisconnect(input: {
   let cleanup = readManagerCleanup(home, space);
   let instanceId = view.instanceId ?? cleanup?.instanceId;
   try {
-    const { remoteManagerClient } = await import("@cotal-ai/manager");
     instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
   } catch {
     throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "the recorded Manager identity could not be read; its registration may be left behind", command(cleanupRemedyForSpace(home, space, instanceId)));
@@ -322,7 +323,6 @@ async function staleCleanupDeps(home: string, space: string, live: {
   readonly start: () => Promise<void>;
   readonly finishDisconnect: () => Promise<void>;
 }): Promise<StaleCleanupDeps> {
-  const { remoteManagerClient } = await import("@cotal-ai/manager");
   const read = (): StaleCleanup | undefined => {
     const cleanup = readManagerCleanup(home, space);
     const recorded = cleanup?.instanceId;
@@ -1004,6 +1004,21 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   return {
     start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
+    async refreshConnectors(): Promise<void> {
+      if (closed || generationPending) return;
+      const changed = await Promise.all([...live.values()].map(l => {
+        const child = l.child, instance = l.view.instanceId;
+        if (!child || l.stopping || l.starting || l.view.state !== "answering") return false;
+        return l.refreshingConnectors ??= readHostedConnectors(child).then(connectors => {
+          if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || closed || generationPending) return false;
+          const old = l.view.connectors?.map(({ agent, state, reason }) => ({ agent, state, ...(reason === undefined ? {} : { reason }) }));
+          if (JSON.stringify(old) === JSON.stringify(connectors)) return false;
+          l.view = { ...l.view, connectors };
+          return true;
+        }, () => false).finally(() => { l.refreshingConnectors = undefined; });
+      }));
+      if (changed.some(Boolean)) notify();
+    },
     async agents(cachedOnly = false): Promise<HostedAgents[]> {
       const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
         if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
@@ -1173,7 +1188,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       };
       if (!options?.local && held.view.registrationCleanup === "unknown") incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
       try {
-        const { remoteManagerClient } = await import("@cotal-ai/manager");
         instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
       }
       catch { incomplete("the recorded Manager identity could not be read; its registration may be left behind"); }

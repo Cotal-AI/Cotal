@@ -22,6 +22,8 @@ export interface ConnectorSetupInput {
   readonly wrote?: (what: string, path: string) => void;
   /** Prepare an unattended machine host without changing its Desktop or project integration. */
   readonly machineHost?: boolean;
+  /** Absolute harness paths that the machine Manager already resolved and pinned. */
+  readonly resolvedBinaries?: Readonly<Record<string, string>>;
   /** Current authored skills for refreshing an already installed skills integration. */
   readonly skills?: ConnectorSkillsSetupInput;
   /** The space setup is for, when its members sign in. */

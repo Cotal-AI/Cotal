@@ -167,7 +167,8 @@ function section(name: string): void {
  * flatten those questions — the manager incident was exactly a live lease holder that had not
  * reached its service rail. */
 type ComponentVerdict = "serving" | "not-installed" | "not-started" | "absent" | "not-serving" | "refused";
-type ComponentHealth = { name: string; verdict: ComponentVerdict; facts: string[]; code?: ErrorCode };
+type ComponentName = "manager" | "delivery" | "web" | "broker" | "target";
+type ComponentHealth = { name: ComponentName; verdict: ComponentVerdict; facts: string[]; code?: ErrorCode };
 
 const COMPONENT_EXIT: Record<ComponentVerdict, number> = {
   serving: 0,
@@ -198,7 +199,13 @@ function printComponent(component: ComponentHealth): void {
 function printComponents(components: readonly ComponentHealth[], code: ErrorCode | null = null): void {
   for (const component of components) printComponent(component);
   const exit = Math.max(...components.map((component) => COMPONENT_EXIT[component.verdict]));
-  if (exit !== 0) recordTelemetryFailure(exit === COMPONENT_EXIT.refused ? "refused" : "failed", code);
+  if (exit !== 0) {
+    const absent = exit === COMPONENT_EXIT.absent
+      ? components.filter(({ name, verdict }) => name !== "target" && verdict === "absent").map(({ name }) => name)
+      : [];
+    recordTelemetryFailure(exit === COMPONENT_EXIT.refused ? "refused" : "failed", code,
+      absent.length ? `component health reported absent: ${absent.join(", ")}` : undefined);
+  }
   process.exitCode = exit;
 }
 
@@ -657,7 +664,10 @@ async function brokerHealth(target: MeshTarget, store: StoreWriteObservation | u
       : store?.state === "full" ? `store full: ${store.used} bytes exceeds ${store.cap} bytes at ${store.path}` : undefined;
     if (target.mode !== "user") {
       const preflight = await preflightTarget(target);
-      if (!preflight.ok) return { name: "broker", verdict: "not-serving", facts: [`registered ${address}`, workspaceErrorParts({ kind: "preflight", failure: preflight.kind, target, pruned: false, ...(preflight.pid === undefined ? {} : { pid: preflight.pid }) }).message] };
+      if (!preflight.ok) {
+        if (preflight.kind === "broker-stopped") recordTelemetryError("the broker process was suspended during the component health check");
+        return { name: "broker", verdict: "not-serving", facts: [`registered ${address}`, workspaceErrorParts({ kind: "preflight", failure: preflight.kind, target, pruned: false, ...(preflight.pid === undefined ? {} : { pid: preflight.pid }) }).message] };
+      }
       return { name: "broker", verdict: storeFailure ? "not-serving" : "serving", facts: [`registered ${address}`, "reachable", ...(storeFailure ? [storeFailure] : [])] };
     }
     const reachable = await isReachable(target.server, target.tlsRequired ? { tls: true } : {});
@@ -671,7 +681,7 @@ async function brokerHealth(target: MeshTarget, store: StoreWriteObservation | u
   }
 }
 
-function movedStackComponent(name: string, facts: string[] = []): ComponentHealth {
+function movedStackComponent(name: ComponentName, facts: string[] = []): ComponentHealth {
   return { name, verdict: "refused", facts: [...facts, "stack health cannot be checked at the recorded project folder"] };
 }
 

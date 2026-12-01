@@ -271,7 +271,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
     });
   };
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
-    const result = { ...status(), agents: await managers.agents(cachedAgents) };
+    const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);
+    const result = { ...status(), agents };
     if (!result.update) return result;
     // A hosted Manager that is starting or stopping cannot give restart evidence. Status still
     // answers, and an updater that needs the evidence refuses without it.

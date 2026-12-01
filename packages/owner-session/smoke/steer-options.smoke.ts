@@ -7,9 +7,10 @@
  *    and a fresh key of the form the agent takes, and is tracked as a `steer` item, `started`, with
  *    that key and run;
  *  - a refusal before the hand-over leaves no item; one that carries the steer's own state records
- *    that state under the steer's id; one of unknown effect with no state keeps the steer as `lost`
- *    under its key, and asking again with that key, text and run replaces it in place with what the
- *    agent answers, with one item for the key;
+ *    that state under the steer's id and binds the key, so asking again with that key, text and run
+ *    is a lookup that replaces it in place with what the agent answers, with one item for the key;
+ *    one of unknown effect with no state keeps the steer as `lost` under its key, and since the agent
+ *    may hold no key for it, asking again under that key is refused and nothing is sent (review-4 N1);
  *  - the settings are read when the session opens and whenever the presence counter moves, a reply
  *    older than one taken is dropped, a list naming one setting twice is refused and the list kept and
  *    stale, a `set-option` reply's settings are taken with no read after them, and a refused write
@@ -123,16 +124,37 @@ const call = async (s: unknown, name: string, ...args: unknown[]): Promise<unkno
   const key = (local?.steer as Any | undefined)?.key as string | undefined;
   check("a steer of unknown effect with no state given rejects and stays in sent as lost, under its key",
     lost instanceof CallRefused && (local?.state as Any | undefined)?.kind === "lost" && typeof key === "string", s.state().sent);
+  // Review-4 N1: no answer says the first request reached the agent, so the key may be unbound and
+  // the same key would be admitted as a new steer. It is not sent again.
+  seat.answers.set("steer", () => ({ id: "k".repeat(26), delivered: "running-turn" }));
+  const before = seat.count("steer");
+  const again = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("asking again under a key the agent never answered for is refused, and nothing is sent", again instanceof Error && seat.count("steer") === before, { again: String(again), sent: seat.count("steer") - before });
+  check("...and the lost row does not advise asking again as a lookup", /may hand them over twice/.test(String(((local?.state as Any | undefined)?.message))) && !/ask again with the same key to learn/.test(String((local?.state as Any | undefined)?.message)), (local?.state as Any | undefined)?.message);
+  s.close();
+}
+
+// ── a steer the agent answered for with no item id yet, asked again with its key ──
+{
+  const seat = new FakeSeat({ steer: true, turn: true });
+  const s = openSession(seat, { now: () => 9 });
+  await settle();
+  seat.answers.set("turn", () => ({ id: "q".repeat(26) }));
+  await call(s, "turn", "first turn");
+  // The harness did not answer in time: the agent says so with the steer's own state, which binds the key.
+  seat.answers.set("steer", () => { throw new CallRefused("the harness did not answer in 10 s", "internal", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id: "k".repeat(26), state: "unknown" }]); });
+  await outcomeOf(() => call(s, "steer", "steer me", RUN));
+  const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
   seat.answers.set("turn", () => ({ id: "w".repeat(26) }));
   await call(s, "turn", "second turn");
   seat.answers.set("steer", () => ({ id: "k".repeat(26), delivered: "running-turn" }));
   const again = (await call(s, "steer", "steer me", RUN, key).catch((e: Error) => ({ failed: e.message }))) as Any;
   const resent = seat.calls.filter((c) => c.command === "steer");
-  check("asking again sends the same key, text and run", resent.length === 2 && resent[1]!.args.key === key && resent[1]!.args.text === "steer me", resent);
+  check("asking again under a key the agent answered for sends the same key, text and run", resent.length === 2 && resent[1]!.args.key === key && resent[1]!.args.text === "steer me", resent);
   const rows = s.state().sent as unknown as Any[];
-  check("...and the agent's answer replaces the lost item in its place, one item for the key",
+  check("...and the agent's answer moves the steer on in its place, one item for the key",
     again.id === "k".repeat(26) && rows.map((r) => r.label).join("|") === "first turn|steer me|second turn"
-      && rows.filter((r) => (r.steer as Any | undefined)?.key === key).length === 1 && (rows[1]!.state as Any).kind === "started", rows.map((r) => [r.id, r.label, (r.state as Any).kind]));
+      && rows.filter((r) => (r.steer as Any | undefined)?.key === key).length === 1, rows.map((r) => [r.id, r.label, (r.state as Any).kind]));
   s.close();
 }
 
@@ -226,7 +248,7 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
   let clock = 1_000;
   const s = openSession(seat, { now: () => clock });
   await settle();
-  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  seat.answers.set("steer", () => { throw new CallRefused("the harness did not answer in 10 s", "internal", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id: "h".repeat(26), state: "unknown" }]); });
   await outcomeOf(() => call(s, "steer", "steer me", RUN));
   const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
   // The agent restarts: presence now shows another runtime.
@@ -241,22 +263,33 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
   s.close();
 }
 {
+  // The key's age is measured on the monotonic clock (`elapsed`), the wall clock (`now`) only shows.
   const seat = new FakeSeat({ steer: true });
-  let clock = 1_000;
-  const s = openSession(seat, { now: () => clock });
+  let wall = 1_000, tick = 0;
+  const s = openSession(seat, { now: () => wall, elapsed: () => tick });
   await settle();
-  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  const bindFirst = (id: string) => seat.answers.set("steer", () => { throw new CallRefused("the harness did not answer in 10 s", "internal", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id, state: "unknown" }]); });
+  bindFirst("h".repeat(26));
   await outcomeOf(() => call(s, "steer", "steer me", RUN));
   const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
   seat.answers.set("steer", () => ({ id: "n".repeat(26), delivered: "running-turn" }));
-  clock += 61_000;
+  wall += 61_000; tick += 61_000;
   const before = seat.count("steer");
   const late = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
   check("asking again with a key more than 60 s after the steer was sent is refused, not sent", late instanceof Error && seat.count("steer") === before, { late: String(late), sent: seat.count("steer") - before });
-  clock -= 30_000;
-  const inTime = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  // Review-5 R4: the wall clock is set back 30 s. The key is still 61 s old, and stays refused.
+  wall -= 30_000;
+  const rolledBack = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("a wall clock set back does not make an expired key young: still refused, nothing sent", rolledBack instanceof Error && seat.count("steer") === before, { rolledBack: String(rolledBack), sent: seat.count("steer") - before });
+  // Control: a bound key asked about within 60 s of monotonic time is sent, to the process it went to.
+  bindFirst("j".repeat(26));
+  await outcomeOf(() => call(s, "steer", "steer me too", RUN));
+  const key2 = ((s.state().sent as unknown as Any[]).find((i) => i.id === "j".repeat(26))?.steer as Any | undefined)?.key as string;
+  seat.answers.set("steer", () => ({ id: "o".repeat(26), delivered: "running-turn" }));
+  tick += 30_000; wall -= 300_000;
+  const inTime = await outcomeOf(() => call(s, "steer", "steer me too", RUN, key2));
   const retry = seat.calls.filter((c) => c.command === "steer").at(-1);
-  check("within 60 s on the same run it is sent, to the process the steer first went to (control)", inTime === "resolved" && retry?.pin?.runtimeId === "rt1" && retry.args.key === key, { inTime: String(inTime), retry });
+  check("within 60 s on the same run it is sent, to the process the steer first went to, whatever the wall clock says (control)", inTime === "resolved" && retry?.pin?.runtimeId === "rt1" && retry.args.key === key2, { inTime: String(inTime), retry });
   s.close();
 }
 
@@ -264,9 +297,9 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
 {
   const seat = new FakeSeat({ steer: true, turn: true });
   let clock = 1_000;
-  const s = openSession(seat, { now: () => clock });
+  const s = openSession(seat, { now: () => clock, elapsed: () => clock });
   await settle();
-  seat.answers.set("steer", () => { throw new CallRefused("no reply in time", "unavailable", "unknown"); });
+  seat.answers.set("steer", () => { throw new CallRefused("the harness did not answer in 10 s", "internal", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id: "h".repeat(26), state: "unknown" }]); });
   await outcomeOf(() => call(s, "steer", "steer me", RUN));
   const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
   // 300 turns push the steer's row out of the shown list (256 rows at most).
