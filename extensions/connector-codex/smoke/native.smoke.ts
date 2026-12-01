@@ -1,0 +1,279 @@
+/**
+ * Codex `native-controls` (SPEC 13.22, revision 11), with no broker: the native lane from
+ * connector-core over the Codex dispatcher, against a stand-in for the seat's app-server that answers
+ * with the replies codex-cli 0.172.0 was measured to give (fixtures/native-0.172.json, recorded from
+ * the installed binary on a private CODEX_HOME with one stdio MCP fixture, one missing command and one
+ * unreachable HTTP server).
+ *
+ * Covered: the catalog lists exactly the eight kinds Codex reads, none writable, and `checkpoints`,
+ * `rules` and `settings` answer `unimplemented`. Every kind's page passes the wire's own row schema.
+ * MCP rows tell connected, failed and needs-auth apart, count tools only for a connected server, take
+ * transport and scope from the config, and carry no path, URL or error text. Extensions list installed
+ * plugins and skills, not the catalog, with no path. Sessions put the seat's own thread first as
+ * `current`, then saved, then archived, and page across Codex's cursor without a duplicate. History
+ * reads one listed session newest first, keeps the user's and Codex's words only, and refuses a
+ * resource it never listed as `not-found`. A signed-out account reads `signed-out` with no identity,
+ * a ChatGPT account names its provider and never its email or workspace, and limits without a login
+ * are `unavailable`, not empty. A hook row names its event and handler kind, never its command. A
+ * Codex error answer is `unavailable`. A notification that changes a view makes the earlier revision
+ * stale. The driver sends only its read methods, and `account/read` never with a token refresh.
+ *
+ * Run: pnpm smoke:codex-native
+ */
+import { readFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { AGENT_CONTRACTS, nativeRowDefect, type NativeControlsOutput, type NativeKind } from "@cotal-ai/core";
+import { createSuite } from "@cotal-ai/smoke-kit";
+// The built lane, as the agent endpoint runs it.
+import { NativeLane } from "../../connector-core/dist/native-lane.js";
+import { AppServerDriver, NATIVE_READ_METHODS } from "../src/app-server.js";
+import { codexNative, CODEX_NATIVE_KINDS, type NativeHost } from "../src/native.js";
+
+const { check, finish } = createSuite();
+const fixtures = JSON.parse(readFileSync(new URL("./fixtures/native-0.172.json", import.meta.url), "utf8")) as Record<string, unknown>;
+const THREAD = "01a230b4-ed6e-7782-b257-2ece1cccda41";
+const CWD = "/home/someone/private-work";
+const SECRETS = ["/home/someone", "/var/tmp", "127.0.0.1", "someone@example.com", "Acme Workspace", "/bin/true", "does-not-exist", "rollout-", THREAD, "sha256:"];
+
+/** A stand-in for the driver: each method answers from `answers`, and every call is recorded. */
+class FakeHost extends EventEmitter implements NativeHost {
+  readonly calls: { method: string; params: Record<string, unknown> }[] = [];
+  thread: string | undefined = THREAD;
+  readonly cwd = CWD;
+  constructor(public answers: Record<string, (params: Record<string, unknown>) => unknown>) { super(); }
+  async nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+    this.calls.push({ method, params });
+    const a = this.answers[method];
+    if (!a) throw new Error(`unexpected ${method}`);
+    return a(params);
+  }
+}
+const fx = (k: string) => () => structuredClone(fixtures[k]);
+const base = (): Record<string, (p: Record<string, unknown>) => unknown> => ({
+  "mcpServerStatus/list": fx("mcpServerStatus/list"), "config/read": fx("config/read"), "plugin/installed": fx("plugin/installed"),
+  "skills/list": fx("skills/list"), "thread/read": fx("thread/read"), "thread/items/list": fx("thread/items/list"),
+  "thread/backgroundTerminals/list": fx("thread/backgroundTerminals/list"), "thread/goal/get": fx("thread/goal/get"),
+  "account/read": fx("account/read"), "hooks/list": fx("hooks/list"),
+  "account/rateLimits/read": () => { throw Object.assign(new Error("codex account authentication required to read rate limits"), { code: -32600 }); },
+  "thread/list": (p) => structuredClone(fixtures[p.archived ? "thread/list archived" : "thread/list"]),
+});
+
+function laneFor(host: FakeHost): NativeLane {
+  const lane = new NativeLane({ warn: (m) => console.log(`  (lane) ${m}`) });
+  lane.bindRuntime({ id: "rt-codex", startedAt: 1 });
+  lane.attach(codexNative(() => host), true);
+  return lane;
+}
+const caller = { self: false, caller: "owner.web.uid", envelopeId: "env", runtimeId: "rt-codex" };
+const budget = () => ({ deadlineMs: 30_000, receivedAt: performance.now() });
+async function read(lane: NativeLane, kind: string, extra: Record<string, unknown> = {}) {
+  return lane.read({ runtimeId: "rt-codex", kind, ...extra } as never, budget(), caller);
+}
+const valid = (out: unknown) => AGENT_CONTRACTS["native-controls"].output.validate(out);
+const leaks = (out: unknown) => SECRETS.filter((s) => JSON.stringify(out).includes(s));
+type Page<K extends NativeKind> = Extract<NativeControlsOutput, { kind: K }>;
+async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Record<string, unknown> = {}): Promise<Page<K>> {
+  const a = await read(lane, kind, extra);
+  if (!a.ok) throw new Error(`${kind}: ${a.code} ${a.message}`);
+  return a.data as Page<K>;
+}
+
+// ---- catalog and unserved kinds ------------------------------------------------------------------
+{
+  const host = new FakeHost(base());
+  const lane = laneFor(host);
+  const cat = await read(lane, "catalog");
+  check("the catalog lists the eight kinds Codex reads, in schema order, none writable",
+    cat.ok && JSON.stringify((cat.data as { items: unknown[] }).items) === JSON.stringify(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"].map((kind) => ({ kind, writable: false }))),
+    cat.ok ? cat.data : cat);
+  check("the presence flags: native controls served, no native actions", JSON.stringify(lane.flags()) === JSON.stringify({ nativeControls: true, nativeActions: false }), lane.flags());
+  for (const kind of ["checkpoints", "rules", "settings"]) {
+    const r = await read(lane, kind);
+    check(`${kind} is not served: unimplemented`, !r.ok && r.code === "unimplemented", r);
+  }
+  check("no app-server request for the catalog or an unserved kind", host.calls.length === 0, host.calls);
+  check("the dispatcher's kinds are the catalog's", [...CODEX_NATIVE_KINDS].length === 8);
+}
+
+// ---- every served kind passes the wire schema and leaks nothing -----------------------------------
+{
+  const host = new FakeHost(base());
+  const lane = laneFor(host);
+  for (const kind of ["mcp", "extensions", "sessions", "tasks", "accounts", "hooks"] as const) {
+    const out = await page(lane, kind);
+    const defects = out.items.map((r) => nativeRowDefect(kind, r)).filter(Boolean);
+    check(`${kind}: the page passes the row schema, every row offers no action, and nothing private leaks`,
+      valid(out) && defects.length === 0 && out.items.every((r) => r.actions.length === 0) && leaks(out).length === 0, { defects, leaks: leaks(out) });
+  }
+}
+
+// ---- mcp --------------------------------------------------------------------------------------------
+{
+  const host = new FakeHost(base());
+  const lane = laneFor(host);
+  const out = await page(lane, "mcp");
+  const by = Object.fromEntries(out.items.map((r) => [r.title, r]));
+  check("mcp: the recorded stdio server Codex has not started reads disconnected, enabled, with no tool count", by.fixture?.origin === "configured" && by.fixture.connection === "disconnected" && by.fixture.tools === undefined && by.fixture.transport === "stdio" && by.fixture.enabled === true, by.fixture);
+  const up = new FakeHost({ ...base(), "mcpServerStatus/list": () => { const r = structuredClone(fixtures["mcpServerStatus/list"]) as { data: { name: string; runtimeStatus: string }[] }; for (const s of r.data) if (s.name === "fixture") s.runtimeStatus = "connected"; return r; } });
+  const upRow = (await page(laneFor(up), "mcp")).items.find((r) => r.title === "fixture");
+  check("mcp: a connected server counts its tools", upRow?.origin === "configured" && upRow.connection === "connected" && upRow.tools === 2, upRow);
+  check("mcp: a missing command reads failed with no tool count", by.broken?.origin === "configured" && by.broken.connection === "failed" && by.broken.tools === undefined, by.broken);
+  check("mcp: an unreachable URL server reads failed over http", by.web?.origin === "configured" && by.web.transport === "http" && by.web.connection === "failed", by.web);
+  check("mcp: servers from launch flags are session scope", out.items.every((r) => r.scope === "session"), out.items.map((r) => r.scope));
+  check("mcp: the thread's own status is asked for, without resources", host.calls.some((c) => c.method === "mcpServerStatus/list" && c.params.threadId === THREAD && c.params.detail === "toolsAndAuthOnly"));
+  const auth = new FakeHost({ ...base(), "mcpServerStatus/list": () => ({ data: [{ name: "oauth", runtimeStatus: "authenticationRequired", tools: {}, authStatus: "notLoggedIn", httpOrigin: "https://mcp.example.com" }, { name: "starting", runtimeStatus: "starting", tools: {} }, { name: "gone", runtimeStatus: null, tools: { a: {} } }], nextCursor: null }) });
+  const a = await page(laneFor(auth), "mcp");
+  const ab = Object.fromEntries(a.items.map((r) => [r.title, r]));
+  check("mcp: needs-auth, connecting, and an unreported status reads unknown with no enabled flag",
+    ab.oauth?.connection === "needs-auth" && ab.starting?.connection === "connecting" && ab.gone?.connection === "unknown" && ab.gone.origin === "configured" && !("enabled" in ab.gone) && !("tools" in ab.gone), a.items);
+  check("mcp: a server the config does not name is profile scope, and no origin URL is shown", ab.oauth?.scope === "profile" && !JSON.stringify(a).includes("example.com"), ab.oauth);
+  // A server the config names, from a layer Codex reports no origin for or one this seat cannot place, is left out, not guessed.
+  const unplaced = new FakeHost({ ...base(), "config/read": () => {
+    const c = structuredClone(fixtures["config/read"]) as { origins: Record<string, { name: { type: string } }> };
+    for (const k of Object.keys(c.origins)) if (k.startsWith("mcp_servers.web.")) delete c.origins[k];
+    for (const [k, v] of Object.entries(c.origins)) if (k.startsWith("mcp_servers.broken.")) v.name.type = "someFutureLayer";
+    return c;
+  } });
+  const placed = (await page(laneFor(unplaced), "mcp")).items.map((r) => r.title);
+  check("mcp: a configured server whose layer is unreported or unknown is left out", JSON.stringify(placed) === JSON.stringify(["fixture"]), placed);
+}
+
+// ---- extensions -------------------------------------------------------------------------------------
+{
+  const host = new FakeHost({ ...base(), "plugin/installed": () => ({ marketplaces: [{ name: "m", path: "/var/tmp/x", plugins: [
+    { id: "kit@m", name: "kit", installed: true, enabled: false, localVersion: "1.2.3", interface: { displayName: "Kit", shortDescription: "Builds kits" }, source: { type: "local", path: "/var/tmp/kit" } },
+    { id: "nope@m", name: "nope", installed: false, enabled: false, interface: null },
+  ] }], marketplaceLoadErrors: [] }) });
+  const out = await page(laneFor(host), "extensions");
+  const plugin = out.items.find((r) => r.category === "plugin");
+  const skills = out.items.filter((r) => r.category === "skill");
+  check("extensions: an installed plugin, disabled, with its version; a catalog plugin is not listed",
+    out.items.filter((r) => r.category === "plugin").length === 1 && plugin?.title === "Kit" && plugin.enabled === false && plugin.version === "1.2.3" && plugin.origin === "installed", plugin);
+  check("extensions: Codex's system skills are builtin skills, enabled, profile scope",
+    skills.length === 6 && skills.every((s) => s.origin === "builtin" && s.enabled === true && s.scope === "profile"), skills.map((s) => s.title));
+  check("extensions: no skill or plugin path reaches the row", leaks(out).length === 0, leaks(out));
+}
+
+// ---- sessions and history ------------------------------------------------------------------------
+{
+  const recorded = await page(laneFor(new FakeHost(base())), "sessions");
+  check("sessions (recorded): the seat's own thread once, current and active, titled by its first words, then the archived one by its name",
+    recorded.items.length === 2 && recorded.items[0]?.current === true && recorded.items[0].state === "active" && recorded.items[0].title === "hello TOKEN-ONE" &&
+    recorded.items[1]?.state === "archived" && recorded.items[1].title === "Second thread title" && recorded.items[1].updatedAt === "2026-12-01T09:13:54.000Z" && recorded.nextCursor === undefined, recorded.items);
+  // A saved thread besides the seat's own, on a second page of Codex's own listing.
+  const saved = (structuredClone(fixtures["thread/list archived"]) as { data: Record<string, unknown>[] }).data[0]!;
+  const other = { ...saved, id: "01a230c0-0000-7000-8000-00000000aaaa", name: null, preview: "an older saved session", status: { type: "notLoaded" }, forkedFromId: THREAD };
+  const host = new FakeHost({ ...base(), "thread/list": (p) => p.archived ? structuredClone(fixtures["thread/list archived"])
+    : p.cursor === "next-1" ? { data: [other], nextCursor: null, backwardsCursor: null } : { ...(structuredClone(fixtures["thread/list"]) as object), nextCursor: "next-1" } });
+  const lane = laneFor(host);
+  const out = await page(lane, "sessions", { limit: 2 });
+  const [own, second] = out.items;
+  check("sessions: the own thread first, then a saved one from Codex's next page, forked from the own thread", own?.current === true && second?.state === "saved" && second.title === "an older saved session" && second.parentId === own.id, out.items);
+  check("sessions: a full page carries a cursor", typeof out.nextCursor === "string", out);
+  const rest = await page(lane, "sessions", { cursor: out.nextCursor });
+  const all = [...out.items, ...rest.items];
+  check("sessions: the next page reads the archived thread, with no duplicate and no further cursor",
+    rest.items.length === 1 && rest.items[0]?.state === "archived" && new Set(all.map((r) => r.id)).size === all.length && rest.nextCursor === undefined, rest.items);
+  check("sessions: thread/list is asked for this working directory only", host.calls.filter((c) => c.method === "thread/list").every((c) => JSON.stringify(c.params.cwd) === JSON.stringify([CWD])));
+
+  const rec = await page(lane, "history", { resourceId: own!.id });
+  check("history (recorded): the user's words of the seat's own thread, with their time", valid(rec) && rec.items.length === 1 && rec.items[0]?.role === "user" && rec.items[0].text === "hello TOKEN-ONE" && rec.items[0].at === "2026-12-01T09:13:54.819Z", rec.items);
+  const turn = "01a230c0-0000-7000-8000-000000000002";
+  const items = new FakeHost({ ...base(), "thread/items/list": (p) => p.cursor === "older" ? structuredClone(fixtures["thread/items/list"]) : { data: [
+    { turnId: turn, item: { type: "agentMessage", id: "a1", text: "Reply ALPHA\r\nsecond line\u0007", phase: null, moderation: null, memoryCitation: null, delivery: null, questions: null }, startedAtMs: null, completedAtMs: 1796116440000 },
+    { turnId: turn, item: { type: "reasoning", id: "r1", summary: ["private"], content: ["thinking"] }, startedAtMs: null, completedAtMs: null },
+    { turnId: turn, item: { type: "commandExecution", id: "c1", command: "cat /home/someone/secret", cwd: "/home/someone", status: "completed" }, startedAtMs: null, completedAtMs: null },
+    { turnId: turn, item: { type: "userMessage", id: "u1", clientId: null, content: [{ type: "text", text: "look at this", text_elements: [] }, { type: "localImage", path: "/home/someone/shot.png" }] }, startedAtMs: 1796116439000, completedAtMs: null },
+  ], nextCursor: "older", backwardsCursor: null } });
+  const itemLane = laneFor(items);
+  const ownId = (await page(itemLane, "sessions")).items[0]!.id;
+  const h = await page(itemLane, "history", { resourceId: ownId, limit: 4 });
+  check("history: newest first, the user's and Codex's words only, lines kept, controls and paths gone",
+    valid(h) && h.items.map((r) => r.role).join(",") === "assistant,user" && h.items[0]?.text === "Reply ALPHA\nsecond line " && h.items[1]?.text === "look at this\n[image]" && leaks(h).length === 0 && !JSON.stringify(h).includes("thinking"), h.items);
+  const earlier = await page(itemLane, "history", { resourceId: ownId, limit: 4, cursor: h.nextCursor });
+  check("history: Codex's own cursor pages to earlier items under one revision", earlier.revision === h.revision && earlier.items[0]?.text === "hello TOKEN-ONE" && earlier.nextCursor === undefined
+    && items.calls.some((c) => c.method === "thread/items/list" && c.params.sortDirection === "desc" && c.params.threadId === THREAD && c.params.cursor === "older"), earlier.items);
+  const cut = new FakeHost({ ...base(), "thread/items/list": () => ({ data: [{ turnId: "t", item: { type: "agentMessage", id: "i", text: "x".repeat(5000) } }], nextCursor: null }) });
+  const cutLane = laneFor(cut);
+  const s = await page(cutLane, "sessions");
+  const long = await page(cutLane, "history", { resourceId: s.items[0]!.id });
+  check("history: a long reply is cut at 4096 code points and marked", long.items[0]?.cut === true && Array.from(long.items[0].text).length === 4096 && valid(long), long.items[0]?.text.length);
+  const foreign = await read(lane, "history", { resourceId: "AAAAAAAAAAAAAAAAAAAAAAAA" });
+  check("history: a resource the seat never listed is not-found before Codex is asked", !foreign.ok && foreign.code === "not-found", foreign);
+}
+
+// ---- tasks, accounts, limits, hooks -------------------------------------------------------------
+{
+  const host = new FakeHost({ ...base(),
+    "thread/backgroundTerminals/list": () => ({ data: [{ itemId: "i", processId: "p1", command: "sleep 100 && /bin/true", cwd: "/var/tmp/x", osPid: 4242, cpuPercent: null, rssKb: null }], nextCursor: null }),
+    "thread/goal/get": () => ({ goal: { threadId: THREAD, objective: "Ship the release notes", status: "budgetLimited", tokenBudget: 10, tokensUsed: 10, timeUsedSeconds: 3, createdAt: 1796113493, updatedAt: 1796113494 } }) });
+  const t = await page(laneFor(host), "tasks");
+  check("tasks: a background terminal shows no command, cwd or pid", t.items.some((r) => r.taskType === "terminal" && r.state === "running" && r.title === "Background terminal") && !JSON.stringify(t).includes("sleep") && !JSON.stringify(t).includes("4242"), t.items);
+  check("tasks: a goal stopped at its budget is a stopped goal with its objective", t.items.some((r) => r.taskType === "goal" && r.state === "stopped" && r.description === "Ship the release notes" && r.startedAt === "2026-12-01T08:24:53.000Z"), t.items);
+  const empty = await page(laneFor(new FakeHost(base())), "tasks");
+  check("tasks: no terminal and no goal is a genuine empty page", empty.items.length === 0 && valid(empty));
+
+  const out = await page(laneFor(new FakeHost(base())), "accounts");
+  check("accounts (recorded): a seat on a model provider that needs no OpenAI login reads unknown", out.items.length === 1 && out.items[0]?.state === "unknown", out.items);
+  const signedOut = await page(laneFor(new FakeHost({ ...base(), "account/read": () => ({ account: null, userId: null, requiresOpenaiAuth: true, workspaceRouting: null }) })), "accounts");
+  check("accounts: an OpenAI route with no login reads signed-out", signedOut.items[0]?.state === "signed-out", signedOut.items);
+  const chat = await page(laneFor(new FakeHost({ ...base(), "account/read": () => ({ account: { type: "chatgpt", email: "someone@example.com", planType: "pro", workspaceName: "Acme Workspace" }, userId: "user-123", requiresOpenaiAuth: true }) })), "accounts");
+  check("accounts: a ChatGPT login names its provider, never the email, workspace or user id",
+    chat.items[0]?.state === "signed-in" && chat.items[0].provider === "ChatGPT" && leaks(chat).length === 0 && !JSON.stringify(chat).includes("user-123") && !JSON.stringify(chat).includes("\"pro\"") && !JSON.stringify(chat).includes("planType"), chat.items);
+
+  const host2 = new FakeHost(base());
+  const lim = await read(laneFor(host2), "limits");
+  check("limits: without a login the read is unavailable, not an empty page, and Codex's own words stay out of the reply", !lim.ok && lim.code === "unavailable" && !/authentication required/.test(lim.message), lim);
+  const withLimits = await page(laneFor(new FakeHost({ ...base(), "account/rateLimits/read": () => ({ ordinaryUsageAllowed: true, rateLimits: {}, accountId: "acct-9", rateLimitsByLimitId: { codex: { limitId: "codex", limitName: null, primary: { usedPercent: 42.5, windowDurationMins: 300, resetsAt: 1796120000 }, secondary: { usedPercent: 7, windowDurationMins: 10080, resetsAt: null } } } }) })), "limits");
+  check("limits: each window is a percent of 100 with its reset, no account id",
+    valid(withLimits) && withLimits.items.length === 2 && withLimits.items[0]?.used === 42.5 && withLimits.items[0].limit === 100 && withLimits.items[0].title === "codex, 5 h window" && typeof withLimits.items[0].resetAt === "string" && withLimits.items[1]?.title === "codex, 7 d window" && !JSON.stringify(withLimits).includes("acct-9"), withLimits.items);
+
+  const hooks = await page(laneFor(new FakeHost(base())), "hooks");
+  check("hooks: the session-start hook names its event, handler kind and trust, not its command, path or hash",
+    hooks.items.length === 1 && hooks.items[0]?.event === "sessionStart" && hooks.items[0].scope === "session" && hooks.items[0].editable === false && hooks.items[0].enabled === true && hooks.items[0].description === "Runs a command, not trusted" && leaks(hooks).length === 0, hooks.items);
+  const sources = new FakeHost({ ...base(), "hooks/list": () => {
+    const h = structuredClone(fixtures["hooks/list"]) as { data: { hooks: Record<string, unknown>[] }[] };
+    const one = h.data[0]!.hooks[0]!;
+    h.data[0]!.hooks = [{ ...one, key: "k-mdm", source: "mdm" }, { ...one, key: "k-unknown", source: "unknown" }, { ...one, key: "k-managed", source: "user", isManaged: true }];
+    return h;
+  } });
+  const scoped = (await page(laneFor(sources), "hooks")).items.map((r) => r.scope);
+  check("hooks: a managed source is managed, a source the seat cannot place is left out", JSON.stringify(scoped) === JSON.stringify(["managed", "managed"]), scoped);
+}
+
+// ---- failures, staleness, and the driver's read gate --------------------------------------------
+{
+  const host = new FakeHost({ ...base(), "hooks/list": () => { throw new Error("Codex is restarting"); } });
+  const r = await read(laneFor(host), "hooks");
+  check("a Codex error answer is unavailable, never an empty page", !r.ok && r.code === "unavailable", r);
+  const before = new FakeHost(base());
+  before.thread = undefined;
+  const early = await read(laneFor(before), "mcp");
+  check("before the thread starts a read is unavailable", !early.ok && early.code === "unavailable", early);
+  const broken = new FakeHost({ ...base(), "skills/list": () => ({ nope: true }) });
+  const bad = await read(laneFor(broken), "extensions");
+  check("a malformed Codex answer is unavailable, not a guessed row", !bad.ok && bad.code === "unavailable", bad);
+
+  const live = new FakeHost(base());
+  const lane = laneFor(live);
+  const seq = lane.seq;
+  const first = await page(lane, "sessions", { limit: 1 });
+  live.emit("native", "item/agentMessage/delta");
+  check("a notification that changes no view keeps the revision and the counter", lane.seq === seq && (await page(lane, "sessions", { limit: 1 })).revision === first.revision);
+  live.emit("native", "thread/archived");
+  const after = await page(lane, "sessions", { limit: 1 });
+  const stale = await read(lane, "sessions", { cursor: first.nextCursor });
+  check("thread/archived makes the earlier view stale: a new revision, the counter moves, and its cursor is gone",
+    after.revision !== first.revision && lane.seq > seq && !stale.ok && stale.code === "not-found", { stale });
+
+  const driver = new AppServerDriver({ cwd: CWD, codexHome: "/nonexistent", configOverrides: [] });
+  const write = await driver.nativeRequest("thread/archive", { threadId: THREAD }).then(() => "sent", (e: Error) => e.message);
+  const refresh = await driver.nativeRequest("account/read", { refreshToken: true }).then(() => "sent", (e: Error) => e.message);
+  check("the driver refuses a method outside its read list before anything is sent", write === "thread/archive is not a native read", write);
+  check("the driver refuses account/read with a token refresh", refresh === "account/read is sent without a token refresh", refresh);
+  check("every method the dispatcher used is on the driver's read list",
+    [...new Set([...before.calls, ...live.calls].map((c) => c.method))].every((m) => NATIVE_READ_METHODS.has(m)));
+  check("every account/read the dispatcher sent asked for no refresh", [live, before].flatMap((h) => h.calls).filter((c) => c.method === "account/read").every((c) => c.params.refreshToken === false));
+}
+
+finish();

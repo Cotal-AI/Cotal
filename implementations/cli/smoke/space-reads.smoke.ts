@@ -363,6 +363,22 @@ function checkConfigScope(live: string): void {
     readFileSync(project, "utf8") === "replacement file\n", shown(forgot));
 }
 
+if (process.platform === "linux" || process.platform === "darwin") {
+  const space = "pid-path-conflict", project = mkdtempSync(join(home, "pid-project-")), path = join(project, ".cotal", "nats.pid");
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "keep"), "fixture");
+  recordMesh({ space, root: project, server: DEAD, mode: "open", origin: "up", ts: new Date().toISOString() });
+  const saved = registryFiles();
+  for (const command of ["ps", "history"]) {
+    const r = json([command, "--space", space]);
+    check(`${command} identifies a directory at the broker PID path`, r.status === 2 && r.env?.error?.code === "CONFLICT"
+      && r.env.error.cause?.code === "EISDIR" && r.env.target?.space === space && r.env.target?.root === project
+      && r.env.error.message.includes(path) && r.env.error.remedy?.includes("inspect"), shown(r));
+  }
+  check("refusal preserves the directory and registration", readFileSync(join(path, "keep"), "utf8") === "fixture" && JSON.stringify(registryFiles()) === JSON.stringify(saved));
+  removeMesh(space);
+}
+
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const space = "access-roster", parent = mkdtempSync(join(home, "roster-parent-")), project = join(parent, "project");
   mkdirSync(project, { mode: 0o700 });

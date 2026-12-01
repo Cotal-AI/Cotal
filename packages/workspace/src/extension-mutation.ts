@@ -3,7 +3,7 @@ import { closeSync, existsSync, fstatSync, futimesSync, lstatSync, mkdirSync, op
 import { dirname, join } from "node:path";
 import { acquireLock, acquireLockAsync, inspectLock, processStartToken, type AcquireOptions, type HeldLock } from "./advisory-lock.js";
 import { extensionMutationLockPath } from "./extensions.js";
-import { claimUpdateClosureAccess } from "./update-closure.js";
+import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync } from "./update-closure.js";
 
 function extensionUpdatePassLockPath(): string {
   return `${extensionMutationLockPath()}.update`;
@@ -227,7 +227,7 @@ export function claimExtensionMutationLock(opts: ExtensionMutationOptions = {}, 
 /** {@link claimExtensionMutationLock} for async callers: the wait is an awaited timer, not a blocked
  *  event loop, and `waitMs` is one deadline shared by the pass and the writer acquisition. */
 export async function claimExtensionMutationLockAsync(opts: Omit<ExtensionMutationOptions, "borrowUpdateParent"> = {}): Promise<() => void> {
-  const release = claimUpdateClosureAccess();
+  const release = await claimUpdateClosureAccessAsync();
   try {
     const writer = await runPolicyAsync(mutationPolicy(opts), opts.waitMs ?? 0);
     return () => { try { writer(); } finally { release(); } };

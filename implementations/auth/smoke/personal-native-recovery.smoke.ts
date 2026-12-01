@@ -6,6 +6,7 @@
  * reported Cloud route, which revokes access and answers `202 phase "retired"` until a later driver
  * removes the footprint. No hosted acceptance is claimed. */
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 if (process.argv[2] === "child-renewal") {
@@ -47,9 +48,13 @@ if (process.argv[2] === "child-renewal") {
   const availabilityOnly = process.argv.includes("--restart-policy") || process.argv.includes("--restart-exchange");
   const restartModes = process.env.NATIVE_RESTART_LEGACY_CLI || process.env.NATIVE_RESTART_CHILD ? ["restart"] : ["claude", "codex"].flatMap((host) =>
     (availabilityOnly ? ["availability"] : ["reconnect", "availability", "disconnect", "revoke", "mismatch"]).map((group) => `restart:${host}:${group}`));
-  const modes = process.argv.includes("--restart-matrix") || availabilityOnly ? restartModes
+  const startupModes = process.env.NATIVE_RESTART_LEGACY_CLI || process.env.NATIVE_RESTART_CHILD || process.env.NATIVE_RESTART_CLAUDE_PLUGIN
+    ? [] : ["startup-conflict"];
+  const modes = process.argv.includes("--startup-conflict") ? ["startup-conflict"]
+    : availabilityOnly ? restartModes
+    : process.argv.includes("--restart-matrix") ? [...startupModes, ...restartModes]
     : process.argv.includes("--resume-approval") ? ["resume"]
-    : process.argv.includes("--cleanup-review") ? ["cleanup"] : ["basic", "resume", ...restartModes];
+    : process.argv.includes("--cleanup-review") ? ["cleanup"] : ["basic", "resume", ...startupModes, ...restartModes];
   let restartChecks = 0;
   for (const mode of modes) {
   const resumeCases = mode !== "basic", restartMatrix = mode.startsWith("restart");
@@ -100,6 +105,7 @@ if (process.argv[2] === "child-renewal") {
   const deviceHome = join(home, "device-home"), copiedHome = join(home, "copied-home");
   mkdirSync(deviceHome);
   mkdirSync(copiedHome);
+  const nativeEnv = { ...childEnv, HOME: deviceHome, USERPROFILE: deviceHome, LOCALAPPDATA: deviceHome };
   const jwks = JSON.stringify({ keys: [generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" })] });
   let idpSignOuts = 0;
   let retirementAttemptsAtRevocation = 0;
@@ -136,6 +142,50 @@ if (process.argv[2] === "child-renewal") {
     else child.kill(signal);
   });
 
+  async function checkManagedClaudeConflict(env: NodeJS.ProcessEnv): Promise<void> {
+    const { randomBytes } = await import("node:crypto");
+    const { fileURLToPath } = await import("node:url");
+    const entry = fileURLToPath(new URL("../../../extensions/connector-claude-code/dist/mcp.cjs", import.meta.url));
+    const host = spawn(process.execPath, [entry], { cwd: root, env: { ...nativeEnv, ...env,
+      COTAL_CONTROL_SOCKET: join(home, "claude.sock"), COTAL_CONTROL_KEY: randomBytes(32).toString("hex"),
+      COTAL_CONTROL_VERSION: "1", COTAL_MODEL: "claude-opus-5-5" }, stdio: ["pipe", "ignore", "pipe"] });
+    let stderr = "";
+    host.stderr.on("data", (data: Buffer) => { stderr += data; });
+    try {
+      const [code] = await once(host, "close", { signal: AbortSignal.timeout(20_000) });
+      check("managed Claude exits 1 on an event startup refusal",
+        code === 1 && /EventStateConflictError: Cannot start events .*no acknowledged transcript frontier/.test(stderr), stderr);
+    } finally { await stopped(host, "SIGKILL"); }
+  }
+
+  async function checkManagedCodexConflict(env: NodeJS.ProcessEnv): Promise<void> {
+    const { fileURLToPath } = await import("node:url");
+    const { killAndAwaitExit } = await import("@cotal-ai/smoke-kit");
+    const base = new URL("../../../extensions/connector-codex/", import.meta.url);
+    const entry = fileURLToPath(new URL("src/host-main.ts", base));
+    const fake = fileURLToPath(new URL("smoke/fake-codex.mjs", base));
+    const bin = join(home, "fake-codex"), log = join(home, "fake-codex.jsonl");
+    writeFileSync(bin, `#!/bin/sh\nexec "${process.execPath}" "${fake}" "$@"\n`, { mode: 0o700 });
+    const host = spawn(process.execPath, [...process.execArgv, entry], { cwd: root, env: { ...nativeEnv, ...env,
+      COTAL_CODEX_BIN: bin, COTAL_CODEX_HOME: home, COTAL_MODEL: "gpt-6.2-sol", FAKE_CODEX_LOG: log },
+    stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    host.stderr.on("data", (data: Buffer) => { stderr += data; });
+    const pid = (): number | undefined => existsSync(log) ? JSON.parse(readFileSync(log, "utf8").split("\n")[0]!).pid : undefined;
+    const running = (id: number): boolean => { try { process.kill(id, 0); return true; } catch { return false; } };
+    try {
+      const [code] = await once(host, "exit", { signal: AbortSignal.timeout(60_000) });
+      const app = pid();
+      assert(app, `managed Codex started its app-server: ${stderr}`);
+      check("managed Codex reports the event startup error and exits through launch cleanup",
+        code === 1 && /\[cotal-codex\] fatal: Cannot start events .*no acknowledged transcript frontier/.test(stderr) && !running(app), stderr);
+    } finally {
+      await killAndAwaitExit(host);
+      const app = pid();
+      if (app && running(app)) process.kill(app, "SIGKILL");
+    }
+  }
+
   const foreign = `recovery-foreign-${process.pid}`;
   let owner = "";
   // The structured pending answer the gateway returns while the person has not decided.
@@ -166,8 +216,11 @@ if (process.argv[2] === "child-renewal") {
     });
     const request = (method: string, params: unknown) => new Promise<Reply>((resolve, reject) => {
       const id = next++;
-      const timer = setTimeout(() => reject(new Error(`gateway ${method} timed out; stderr: ${stderr}`)), 90_000);
-      replies.set(id, (value) => { clearTimeout(timer); resolve(value); });
+      const finish = () => { clearTimeout(timer); child.off("close", closed); replies.delete(id); };
+      const closed = (code: number | null) => { finish(); reject(new Error(`gateway ${method} exited (${code}); stderr: ${stderr}`)); };
+      const timer = setTimeout(() => { finish(); reject(new Error(`gateway ${method} timed out; stderr: ${stderr}`)); }, 90_000);
+      child.once("close", closed);
+      replies.set(id, (value) => { finish(); resolve(value); });
       child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
     });
     await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "recovery-fixture", version: "0" } });
@@ -307,6 +360,76 @@ if (process.argv[2] === "child-renewal") {
       writeFileSync(sessions.get(session)!, JSON.stringify({ type: "user", uuid: `before-${session}`, message: { role: "user", content: "PRIVATE_BEFORE_CONNECT" }, timestamp: new Date().toISOString() }) + "\n");
     }
     check("real broker, auth-service exchange and isolated HTTPS authority are live", broker.exitCode === null && authService.exitCode === null);
+
+    if (mode === "startup-conflict") {
+      const { execFile } = await import("node:child_process");
+      const { randomUUID } = await import("node:crypto");
+      const { promisify } = await import("node:util");
+      const { eventChannel, eventPrincipalLocation, principalKey } = await import("@cotal-ai/core");
+      const { aguiFrame, runStarted, runFinished } = await import("../../../extensions/connector-core/src/agui.js");
+      const { FileSubjectFrontier } = await import("../../../extensions/connector-core/src/subject-frontier.js");
+      const session = "recovery-session-1", name = "startup_conflict";
+      const first = await gateway([session]);
+      assert((await first.connect(name, session)).id, "an actor with a fresh state root and no retained events connects");
+      await stopped(first.child, "stdin");
+      const { actor, lifecycleUid } = record(session)!.remote.material!;
+      const dir = recordDir(session);
+      const bearer = [process.execPath, ...process.execArgv, import.meta.filename, "agent-bearer", "--exchange-url", `${authority.base}/s/${space}`,
+        "--space", space, "--owner", owner, "--actor", actor, "--token-file", join(dir, "actor.token")];
+      const writer = new CotalEndpoint({ space, servers, bearer: async () => (await promisify(execFile)(bearer[0]!, bearer.slice(1), { env: nativeEnv })).stdout.trim(),
+        sentinelCreds, lifecycleUid, channels: [], consume: false, registerPresence: false, watchPresence: false,
+        watchChannels: false, card: { owner, actor, name, kind: "agent" } });
+      endpoints.push(writer);
+      await writer.start();
+      const channel = eventChannel({ owner, actor });
+      const run = { threadId: session, runId: randomUUID(), timestamp: Date.now() };
+      const frame = aguiFrame({ ...run, epoch: randomUUID(), seq: 0, events: [runStarted(run), runFinished(run)] });
+      const { ack } = await writer.multicastExpecting({ channel, parts: [{ ...frame }], id: randomUUID(), expectedLastSubjectSeq: 0 });
+      assert(ack.seq > 0, "the broker retained an event on this actor's channel");
+      await writer.stop();
+      const workspaceRoot = join(home, "empty-event-state");
+      mkdirSync(workspaceRoot);
+      const cli = join(home, "retained-event-provision.cjs");
+      const env = { COTAL_SPACE: space, COTAL_SERVERS: servers, COTAL_NAME: name, COTAL_TLS: "0",
+        COTAL_OWNER: owner, COTAL_ACTOR: actor, COTAL_LIFECYCLE_UID: lifecycleUid,
+        COTAL_SENTINEL_CREDS: join(dir, "sentinel.creds"), COTAL_BEARER_CMD: JSON.stringify(bearer), COTAL_ALLOW_PUBLISH: channel,
+        COTAL_WORKSPACE_ROOT: workspaceRoot, COTAL_EVENTS: "1", COTAL_EVENTS_REQUIRED: "1" };
+      const savedRoot = join(home, "acknowledged-event-state");
+      const principal = principalKey(owner, actor).key;
+      const location = eventPrincipalLocation({ workspaceRoot: savedRoot, space, principal });
+      mkdirSync(location.principalDir, { recursive: true });
+      const frontier = await FileSubjectFrontier.open(location.subjectPath, { space, principal });
+      await frontier.advance(ack.seq);
+      const selectRoot = (stateRoot: string) => writeFileSync(cli,
+        `console.log(JSON.stringify(process.argv[3] === "provision" ? ${JSON.stringify({ ok: true, env: { ...env, COTAL_WORKSPACE_ROOT: stateRoot } })} : { ok: true }));`);
+      const failures: unknown[] = [];
+      for (const native of ["claude", "codex"] as const) {
+        try {
+          selectRoot(workspaceRoot);
+          const g = await gateway([session], deviceHome, native, [process.execPath, cli]);
+          const args = native === "claude" ? { name, context: session } : { name };
+          const result = await g.call("cotal_connect", args);
+          check(`${native}: connect returns the event startup error`, result.error && /Cannot start events .*no acknowledged transcript frontier/.test(result.text), result.text);
+          const again = await g.call("cotal_connect", args);
+          check(`${native}: the same gateway serves another call`, again.error && again.text === result.text, again.text);
+          selectRoot(savedRoot);
+          const recovered = await g.call("cotal_connect", args);
+          check(`${native}: the same gateway connects after restoring acknowledged state`,
+            !recovered.error && /connection_id: \S+/.test(recovered.text), recovered.text);
+          await stopped(g.child, "stdin");
+          assert.equal(g.child.exitCode, 0);
+        } catch (error) { failures.push(error); }
+      }
+      if (process.platform !== "win32") {
+        try { await checkManagedClaudeConflict(env); }
+        catch (error) { failures.push(error); }
+        try { await checkManagedCodexConflict(env); }
+        catch (error) { failures.push(error); }
+      }
+      if (failures.length) throw new AggregateError(failures, "personal gateway startup conflict");
+      restartChecks += checks;
+      continue;
+    }
 
     if (restartMatrix) {
       retirement.driverRan = true;

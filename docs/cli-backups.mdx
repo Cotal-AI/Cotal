@@ -240,7 +240,7 @@ cleanup already ran.
 
 ## Restore receipts
 
-On the retained launcher, `up --restore <dir> --json` refuses before staging a restore. Its `target` names the project root and the preserved space, even when you omit `--space`.
+On the retained launcher, `up --restore <dir> --json` refuses before staging a restore. Its `target` names the project root and the preserved space, even when you omit `--space`. If `up --restore` refuses `--json` or `--plain`, repeat the restore from the same working directory without that output flag. Keep the artifact, store and other options unchanged. A fresh project has no preserved cut to restore.
 
 `backup restore <dir>` is the canonical restore. It runs the same guarded restore as
 `up --restore <dir>`, with the same lock, claim, trust and space proofs and the same resume, and

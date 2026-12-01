@@ -78,6 +78,14 @@ function assertIssuedBackupDirArgument(raw: string): void {
   if (problem) throw new CommandFailure("refused", "USAGE_INVALID", `--recreate-issued-stores names a new backup directory, and ${problem}; nothing was started`, { target: { backupDir: dir }, remedy: "name a directory that does not exist yet, inside one that does" });
 }
 
+function assertTlsPathArguments(values: ParsedArgs["values"]): void {
+  for (const [flag, file] of [["tls-cert", "a PEM certificate file"], ["tls-key", "a PEM private key file"]] as const) {
+    const value = values[flag];
+    if (typeof value === "string" && !value.trim())
+      throw new CommandFailure("refused", "USAGE_INVALID", `--${flag} is empty; name ${file}`);
+  }
+}
+
 /** Launch intent is checked by the kernel before seed or effect preparation. A recovery
  *  re-entry supplies its recorded mode explicitly rather than inheriting the new public default. */
 export function validateUpArguments(args: ParsedArgs, beforeRestore = false): void {
@@ -86,6 +94,7 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
     throw new CommandFailure("refused", "USAGE_INVALID", "--file is empty, so it names no manifest; nothing was started or written", { remedy: "name a manifest with --file <cotal.yaml>, or omit --file to start the folder's stack" });
   if (args.values.restore === "")
     throw new CommandFailure("refused", "USAGE_INVALID", "--restore is empty, so it names no backup folder; nothing was started or written", { remedy: "pass the backup folder as --restore <dir>, or omit --restore to start without restoring", selfContained: true });
+  assertTlsPathArguments(args.values);
   // A `.cotal` that is a link, or leads nowhere, is refused before anything reads through it.
   const linked = args.values.root === undefined ? linkedCotalRefusal("up") : undefined;
   if (linked) throw linked;

@@ -249,6 +249,35 @@ ran before the interrupt has run. The boundary a client cannot cross is Codex's 
 requirements, `/etc/codex/requirements.toml` with `allowed_approval_policies` and
 `allowed_sandbox_modes`, set by the machine's administrator.
 
+### Native controls
+
+Where the mesh authenticates the owner, the owner reads the agent's [native controls](connector-runtime-reference.mdx#native-controls) with `native-controls`.
+The host reads each kind from the agent's own app-server, on its own Codex home. It starts no second app-server and reads no Codex file directly:
+
+| Kind | What the host reads | What a row shows |
+| --- | --- | --- |
+| `mcp` | `mcpServerStatus/list` for the agent's thread, and `config/read` | Each MCP server the thread runs, its connection, whether it is enabled, its transport, its scope, and its tool count while connected |
+| `extensions` | `plugin/installed` and `skills/list` for the agent's working directory | Installed plugins with their version, and the skills Codex finds, each enabled or not |
+| `sessions` | `thread/read` for the agent's thread, then `thread/list` for its working directory | The agent's own thread first as `current`, then saved threads, then archived ones, newest first |
+| `history` | `thread/items/list` of one listed session | The user's words and Codex's replies, newest first, with an attached image shown as `[image]` |
+| `tasks` | `thread/backgroundTerminals/list` and `thread/goal/get` | The thread's background terminals and its goal |
+| `accounts` | `account/read`, without a token refresh | Whether a ChatGPT, API key, Bedrock or Google Cloud login is in use. A model provider that needs no OpenAI login reads `unknown` |
+| `limits` | `account/rateLimits/read` | Each rate limit window as a percent used. Without a ChatGPT login Codex refuses the read, and so does the agent |
+| `hooks` | `hooks/list` for the agent's thread | Each hook's event, the kind of handler it runs, and whether it is trusted |
+
+No field copies a native path, URL, command, thread id, email address or workspace name.
+Free text is shown as Codex or the user wrote it: a session title from Codex's preview of the session's first message, a goal's objective, and a skill's or plugin's description.
+An MCP server or hook whose config layer the agent cannot place is not listed.
+A session's id stays the same across reads while the agent runs, and a history read names a session from the latest list.
+`checkpoints`, `rules` and `settings` answer `unimplemented`.
+Codex lists no checkpoints, and its `thread/revert` rewinds a thread's history without restoring files.
+The app-server lists no permission rules, and the agent's own settings are its [session settings](#session-settings).
+
+The agent carries out no native action: every row offers none, and `native-action` answers `unimplemented`.
+A Codex notification that changes a view moves presence `nativeControls.seq`.
+Such notifications include a thread that starts, ends a turn, is renamed or archived, and an MCP server that starts.
+A read Codex refuses or does not answer is `unavailable`, never an empty list.
+
 ## Sandbox options
 
 A spawned Codex agent is woken by peer messages, which arrive when nobody is watching the

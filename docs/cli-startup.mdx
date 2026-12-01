@@ -71,6 +71,9 @@ cotal up -f <cotal.yaml> [--dry-run] [--runtime <name>]
 | `--recreate-membership-store` | off | Convert a stopped local space's derived membership feed from File to Memory. Cannot be combined with `--file` (`-f`) or `--restore`. See the [membership store migration](UPGRADING.md#memory-backed-derived-membership-after-01634) for the procedure. |
 | `--recreate-issued-stores <backup-dir>` | none | Back up the space's issued-authority stores created before 0.111.0 into `<backup-dir>`, which must not exist yet, delete them, and let the start create them again. Runs only on a broker this start launches, before any issuer of the space, so it needs a stopped stack and every other issuer stopped. Refused with `-f` or `--restore`, and `CONFLICT` when neither store predates bounded retention ([Upgrading](UPGRADING.md#issued-authority-stores-after-01110)) |
 
+An empty or whitespace-only `--tls-cert` or `--tls-key` value refuses `USAGE_INVALID` (exit 1).
+The command starts nothing and does not print a dry-run plan.
+
 `cotal up` boots a local nats-server with JetStream and, in auth mode (the default), JWT auth and
 per-agent ACLs. It runs in the background by default and records the mesh so `cotal spawn` from
 any directory can find it; `--detach` explicitly names the same mode. `--foreground` keeps the
@@ -799,7 +802,7 @@ When another process holds it, `up` refuses `CONFLICT`, names the address and th
 launches nothing. A first start names another `--server` as its next step without pinning that
 port. A stack that ran keeps its recorded
 address. On Linux, when nothing listens there and a connection's local end holds the port, the
-refusal says so in place of another process. Only a connection on the bind host's own address or a
+refusal names that connection. A socket can also reserve a port before it starts listening. If the Linux socket tables show no holder, `up` asks you to inspect the address before retrying. Only a connection on the bind host's own address or a
 wildcard counts, so one elsewhere on the machine that shares the port number changes nothing. If
 only closed connections in TIME-WAIT hold a controller stack's recorded address or the address
 for a legacy foreground start, `up` retries the same bind for up to 65 seconds and starts the broker

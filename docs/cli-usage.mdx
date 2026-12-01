@@ -306,7 +306,7 @@ The command does not check the registry. `result.reconciliation` describes wheth
 records or extension versions need attention. It is `{"kind":"none"}` when there is nothing to
 reconcile. Other kinds include an `instruction` with the next step. `result.extensions` lists
 installed extensions by `package` and `version`.
-If the update recovery record cannot be read, the JSON report keeps the running version and any readable extensions, includes a `RECONCILIATION_UNREADABLE` warning and exits 4. A cleared or absent recovery record produces no warning.
+If the update recovery record cannot be read, the JSON report keeps the running version and any readable extensions, includes a `RECONCILIATION_UNREADABLE` warning and exits 4. A cleared or absent recovery record produces no warning. If the extension inventory is also unreadable during an update or its recovery, `error.remedy` gives the update instruction first. Repair the inventory only if it remains unreadable afterward.
 
 If the extension manifest cannot be read, `cotal version`, `cotal --version`, and `cotal -V`
 still print the running CLI version on stdout, explain the inventory failure on stderr, and exit 4.

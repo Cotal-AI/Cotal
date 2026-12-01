@@ -5,6 +5,7 @@ import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, c
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
+import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -163,6 +164,17 @@ export class SeatStart {
     if (shared.length)
       return `${delegatedBy}, so it cannot share MCP servers that run on this host (${shared.join(", ")}); pass --share-tools none`;
     return undefined;
+  }
+
+  private prepareResume(connector: Connector, agent: string, launch: LaunchOpts & { cwd: string }, exact: boolean, resumeFromHandle: boolean): string | undefined {
+    const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
+      space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
+    }) : undefined;
+    if (resumeFromHandle && connector.supportsLaunchValidation) {
+      connector.buildLaunch({ ...launch, resumeFromHandle: true, reopenSession,
+        prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
+    }
+    return reopenSession;
   }
 
   async startActive(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
@@ -527,6 +539,7 @@ export class SeatStart {
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact
     // session or the recorded assignment does not match this declaration.
     const exact = opts.resolved?.continuity === "exact";
+    const resumeFromHandle = isSessionHandle(opts.resume);
     const unsupported = this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, events })
       ?? (opts.firstCommand && this.firstCommandRefusal(runtime, { prompt, once: opts.once !== undefined }))
       ?? await this.choiceRefusal(connector, runtime, hostFields, { model, variant, modes: opts.modes })
@@ -535,13 +548,12 @@ export class SeatStart {
     const onceRefused = opts.once && this.onceRefusal(connector, runtime, { ...opts, launchOptions, prompt }, spawner, hooks);
     if (onceRefused) return { ok: false, error: onceRefused };
     let reopenSession: string | undefined;
-    if (exact) {
-      try {
-        reopenSession = readContinuityAssignment(this.config.workspaceRoot, { space: this.config.space, name: identityName, connector: agent, cwd: resolvedCwd ?? this.config.workspaceRoot });
-      } catch (e) {
-        return { ok: false, error: rejectionText(e) };
-      }
-    }
+    try {
+      reopenSession = this.prepareResume(connector, agent, { ...hostFields, name: identityName, role, configPath, model, variant,
+        modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
+        eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
+      }, exact, resumeFromHandle);
+    } catch (error) { return { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
     const unportable = runtime.spawnDelegated ? Object.keys(launchOptions ?? {}).filter((k) => typeof launchOptions![k] !== "string") : [];
     if (unportable.length)
@@ -919,6 +931,7 @@ export class SeatStart {
         // control arg), never from `opts.resolved` — so the manifest launch path carries no resume by
         // construction. An unsupported connector throws here before any process is spawned.
         resume: opts.resume,
+        ...(resumeFromHandle ? { resumeFromHandle: true } : {}),
         reopenSession,
         // Initial prompt: the `--prompt` flag, or the manifest entry's `prompt:` on a resolved launch.
         // A reopened session already had its kickoff turn, so it is not submitted again. A once

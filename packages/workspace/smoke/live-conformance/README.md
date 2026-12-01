@@ -88,6 +88,36 @@ COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=opencode COTAL_LIVE_CELLS=16,17,18
 
 The scripted provider route creates the MCP, skill and settings fixtures in a private sandbox. It needs no provider credential.
 
+Codex runs its own cells 16 to 24 against its real app-server, from `codex-native-cells.ts`:
+
+16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits` and `hooks`, none writable, and a second owner connection reads the same.
+17. A restricted static observer cannot read Codex's native controls.
+18. The seat's own Cotal MCP server reads connected over HTTP with its tools, and no URL or token.
+19. The skills Codex lists match the skills `commands` runs, with no path, action or catalog plugin.
+20. The seat's own thread is the one current session, and its history pages back from the reply to the user's words. An unlisted session is `not-found`.
+21. Codex lists no checkpoints.
+22. The account carries no identity, limits are a percent or refused without a login, hooks are read-only, `settings` and `rules` are not served, and a locked option still refuses a wider value.
+23. The thread's tasks offer no stop.
+24. A read pinned to another runtime is refused, a second owner connection reads the same view, a finished turn makes the earlier view's revision and cursor stale, and `native-action` is `unimplemented`.
+
+Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
+
+16. The catalog lists `extensions`, `sessions` (writable) and `history`, the same on a second owner connection, and presence shows both native flags.
+17. A restricted static observer cannot read Jcode's native controls, and session rows carry no native session id or seat path.
+18. Jcode refuses native MCP reads.
+19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
+20. The current session's history pages one row at a time under one revision through the owner's prompt and the assistant's token. After a bash tool turn, history holds the reply and not the tool's output. No archive or fork action is served.
+21. Jcode refuses native checkpoint reads.
+22. Jcode refuses native settings, rules, hooks, accounts and limits reads.
+23. Jcode refuses native task reads.
+24. A read pinned to another runtime, a title that reads as a command, a link or two lines, and a rename during a turn are refused, and the saved title stays the same. Two owners race one rename key: one applies, the other is refused, and a second owner reads Jcode's new title back.
+
+Run the Jcode native cases with Jcode v0.99.0 on `PATH`:
+
+```sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=jcode packages/workspace/smoke/live-conformance/run.sh
+```
+
 ## The scripted provider
 
 `mock-provider.ts` speaks OpenAI Responses, OpenAI Chat Completions and Anthropic Messages. Its reply

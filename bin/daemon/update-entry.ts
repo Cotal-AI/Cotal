@@ -14,7 +14,7 @@ import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } 
 import { managerViaDaemon, queryDaemon } from "./client.js";
 import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
-import { isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
+import { hostedContinuitySettled, isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
@@ -41,6 +41,24 @@ export function currentParentWaits(env: NodeJS.ProcessEnv, parentPid: number, jo
 
 function parentOwnsConnectorSnapshot(recovery: ReturnType<typeof readUpdateRecovery>): boolean {
   return Boolean(recovery?.snapshot && recovery.owner?.pid === process.ppid && process.env.COTAL_UPDATE_PARENT === String(process.ppid));
+}
+
+function generationWaitOwnership(journaled: boolean) {
+  const currentParent = currentParentWaits(process.env, process.ppid, journaled);
+  const linuxAutomaticChild = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" &&
+    process.env.COTAL_UPDATE_PARENT === String(process.ppid) && journaled;
+  return { currentParent, parentConfirmsBroker: currentParent || linuxAutomaticChild };
+}
+
+function reconcileGenerationWait(version: string, journaled: boolean, restartPrepared: boolean): Promise<void> {
+  const { currentParent, parentConfirmsBroker } = generationWaitOwnership(journaled);
+  return waitForInstalledDaemonGeneration(version, {
+    lifecycle: (paths, deadline) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
+    quiet: currentParent,
+    reportConnection: !parentConfirmsBroker,
+    parentConfirmsBroker,
+    restartPrepared,
+  });
 }
 
 async function posixGenerationLifecycle(paths: DaemonPaths, quiet = false): Promise<{ poll(): Promise<boolean | void>; close(): void }> {
@@ -588,18 +606,13 @@ const composed: Command = { ...command, async run(args) {
     // A current parent waits after this child and prints the line. An older parent prints nothing,
     // so this child keeps the line. The wait itself runs either way.
     const recovery = readUpdateRecovery();
-    const currentParent = currentParentWaits(process.env, process.ppid, recovery !== undefined);
     const restartPrepared = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE !== "1" &&
       process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_TARGET_VERSION === version &&
       recovery?.phase === "verified-ready" && recovery.installed === version && recovery.preparedRestart === true &&
       recovery.owner?.pid === process.ppid && recovery.owner.nonce === process.env.COTAL_UPDATE_CLOSURE_NONCE &&
       recovery.owner.start === process.env.COTAL_UPDATE_CLOSURE_START;
     if (restartPrepared) { const release = claimUpdateClosureAccess(); release(); }
-    await waitForInstalledDaemonGeneration(version, {
-      lifecycle: (paths: DaemonPaths, deadline: number) => process.platform === "win32" ? windowsGenerationLifecycle(paths, deadline, currentParent) : posixGenerationLifecycle(paths, currentParent),
-      quiet: currentParent,
-      restartPrepared,
-    });
+    await reconcileGenerationWait(version, recovery !== undefined, restartPrepared);
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {
     if (admission) {
       await consumeAdmission(flags);
@@ -813,10 +826,11 @@ const composed: Command = { ...command, async run(args) {
     }
   }
   const deadline = Date.now() + 120_000;
+  const parentConfirmsBroker = runtime.generationWaited === true || currentParentWaits(process.env, process.ppid, readUpdateRecovery() !== undefined);
   for (;;) {
     try {
       const reply = await queryDaemon({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
-      if (reply.ok && reply.result.version === expectedVersion && hostedSpaces.every((space) => reply.result.managers?.some((manager) => manager.space === space && manager.state === "answering"))) return;
+      if (reply.ok && reply.result.version === expectedVersion && await hostedContinuitySettled(reply.result.managers, hostedSpaces, standaloneReconcile && !runtime.generationWaited, deadline, parentConfirmsBroker)) return;
     } catch (error) {
       if (!isDaemonStatusInterrupted(error) && !(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code))) throw error;
     }

@@ -126,6 +126,10 @@ export interface LaunchOpts {
    *  left untouched — resuming MUST NOT hijack the source session. A connector that can't fork
    *  THROWS at {@link Connector.buildLaunch} rather than silently spawning fresh. */
   resume?: string;
+  /** Set only by the Manager after admitting a saved-session handle. The accompanying {@link resume}
+   * is the resolved native id. Connectors can enforce handle-specific fork constraints without
+   * changing legacy id resumes. This field is not a request option and is never persisted. */
+  resumeFromHandle?: true;
   /** A carried {@link resume} (docs/design/resume-transfer.md section 7): the transcript was carried
    *  from another host and staged by the manager. `home` is the seat-private config home the manager
    *  created for this seat, `transcript` the staged copy the connector places into it, and `cwd` the
