@@ -1446,8 +1446,9 @@ state wins). The optional dashboard prints `not-installed` when its extension is
 or `not-started` when it is installed but has no process record or unsettled owned instance. Both exit `0`.
 The dashboard check identifies service instances by their recorded dashboard adapter. An unrelated program named `web` has its own service status and does not affect dashboard health.
 If this account lacks read access to a registration file, the target row reports `PERMISSION_DENIED` and names the file. Malformed registration data reports `SCHEMA_INVALID`. Both refuse the component check with exit 3.
-The component pass uses the same selected space as the report above it. A trailing slash in the
-broker URL does not change which startup records the pass reads.
+The component pass uses the same selected space as the report above it. On open and static-auth meshes,
+the broker row uses the same connection check as the report. A trailing slash in the broker URL does
+not change which startup records the pass reads.
 That exit replaces the report's own, so a partial report followed by a clean pass exits 0:
 
 - **manager**: local PID record, its liveness-lease holder and PID, then the manager's own typed

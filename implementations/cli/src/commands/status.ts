@@ -342,7 +342,7 @@ export async function status(args: ParsedArgs): Promise<void> {
       beyondService: serviceHiddenApplicationNames(),
     }),
   );
-  if (values.components) return printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  if (values.components) return printComponentHealth(selected, preflight, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
   recordPartialStatus(gaps.warnings);
 }
 
