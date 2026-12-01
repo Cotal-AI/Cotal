@@ -1,6 +1,6 @@
 # Access rules for every entity
 
-Status: design draft, revision 8, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 9, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 85f9c67663 (SPEC §15, "Tags and access rules"), which already
 has the management actions `tags` and `access`, a person as a rule target and the audit trail (§15.6),
 together with eight changes to it that its plan author confirmed on 1 Dec and that are listed under
@@ -8,18 +8,23 @@ together with eight changes to it that its plan author confirmed on 1 Dec and th
 5b7297cb8b. The owner asked for a general model on 1 Dec 2026: "I want everything to be able to be
 scoped access. Like we have entities and we have access, and somehow it needs to be general."
 
-Revision 8 answers the seventh review round. It states one rule for everyone who contributes to a
-grant, names the two patterns and the class address under which a hide cannot be lowered by
-omission, classifies every principal-route command by whether it reads or acts, covers terminal
-attachments, a run's journal and an agent's own membership answer, gives the two bounds on another
-member's writes one unit each, and says what a sleeping agent on an old client meets when scoped
-discovery is turned on. Revision 7 answered the sixth round, in which the usability lens found the
-design ready. It gave a controller an independent
-grant to see what is theirs, kept the cap on the writer of each tag, lowered a hide by omission so
-the broker answers a hidden name like an unused one, said what a reply, a run's turn and a mention's
-wake are under `message`, and charged changes to another member's credentials to the member who
-caused them. Revision 6 said which paths count as a message,
-who may enforce a decision and how stored content is kept from being redirected.
+Revision 9 answers the eighth review round, in which architecture and security found every item of round
+7 answered and raised narrower ones. Policy now stays with a channel's name while the channel is absent,
+rules and tags alike. A person's reach over their own agents is narrowed by a deny per forbidden agent,
+or by a list where a forbid covers agents not launched yet. A loss of access that does not fit a
+credential costs a whole row and is reported. Retained event data belongs to the agent that published
+it. The share of a credential that others may occupy is attributed against the owner's rules alone.
+Revision 8 answered the seventh round. It stated one rule for everyone who contributes to a grant, named
+the two patterns and the class address under which a hide cannot be lowered by omission, classified
+every principal-route command by whether it reads or acts, covered terminal attachments, a run's journal
+and an agent's own membership answer, gave the two bounds on another member's writes one unit each, and
+said what a sleeping agent on an old client meets when scoped discovery is turned on. Revision 7
+answered the sixth round, in which the usability lens found the design ready. It gave a controller an
+independent grant to see what is theirs, kept the cap on the writer of each tag, lowered a hide by
+omission so the broker answers a hidden name like an unused one, said what a reply, a run's turn and a
+mention's wake are under `message`, and charged changes to another member's credentials to the member
+who caused them. Revision 6 said which paths count as a message, who may enforce a decision and how
+stored content is kept from being redirected.
 
 ## Why
 
@@ -608,13 +613,16 @@ Seven rules hold for every row:
      removed in turn is bounded by its removing half.
 
    A loss of access that nobody wrote, such as a retirement, a lapse or the end of a lifecycle, is the
-   authority's own change. It is charged to no member, and no used-up budget keeps a lapsed grant
-   alive (§15.5). The first hide that turns scoped discovery on is two changes committed together:
-   the switch, charged to the authority as it would be with the policy unchanged, and the hide,
-   charged to the member for what it adds in a space that is already scoped. Neither bound limits
-   what many members together do to one subject. That remainder and both numbers belong to decision
-   13. A write refused for either bound stores nothing and gives a generic reason, with no principal,
-   rule or count the writer may not see.
+   authority's own change. It is charged to no member, and no used-up budget keeps a lapsed grant alive
+   (§15.5). The first hide that turns scoped discovery on is two changes committed together: the switch,
+   charged to the authority as it would be with the policy unchanged, and the hide, charged to the
+   member for what it adds in a space that is already scoped. The share is one bound per credential for
+   everyone else together, so several members cannot occupy more than it between them. The rate is per
+   member. Several members together can still reissue one subject more often than any one of them may,
+   and one member's changes can reach many credentials up to the rate. That remainder, the size of the
+   share and the rate with its window are separate numbers, and all of them belong to decision 13. A
+   write refused for either bound stores nothing and gives a generic reason, with no principal, rule or
+   count the writer may not see.
 
 ### Direct messages
 
@@ -893,14 +901,15 @@ wildcard. A hidden target and an unused name are then both refused the same way.
 wherever the allowed set can be listed: the principal route's `grant` rows, endpoints reached by
 instance and channels granted by name.
 
-Two grants on main are patterns that cover names not in use yet, so they cannot be listed: a `read`
-or a `post` granted by a channel pattern (`provision-permissions.ts:526-531`), and the own-owner event
-pattern. The principal route's `owner` word is a third pattern, and it never meets a hide, because
-only a person holds it and a person always discovers their own agents. A pattern is kept, because a
-list in its place would take away the names it covers later. A target hidden from a principal inside
-a pattern it holds is lowered as a deny row. That principal can tell the hidden name from
-an unused one by the broker's refusal, and its credential has a different shape from one with nothing
-hidden. The content and the listing of the hidden target stay hidden.
+Two grants on main are patterns that cover names not in use yet, so they cannot be listed: a `read` or a
+`post` granted by a channel pattern (`provision-permissions.ts:526-531`), and the own-owner event
+pattern. The principal route's `owner` word is a third pattern, and it never meets a hide, because only
+a person holds it and a person always discovers their own agents. A channel pattern can also cover an
+agent's event channel, which carries no payload read. A pattern is kept, because a list in its place
+would take away the names it covers later. A target hidden from a principal inside a pattern it holds is
+lowered as a deny row. That principal can tell the hidden name from an unused one by the broker's
+refusal, and its credential has a different shape from one with nothing hidden. The content and the
+listing of the hidden target stay hidden.
 
 An endpoint reached by a class row is a third case. The class address carries no owner, so one owner's
 instances cannot be left out of it. A hide or a `call` forbid that a service owner writes on their own
@@ -908,7 +917,8 @@ instances is enforced at those instances' admission, as base §15.4 allows, and 
 class row. A class request can still land on such an instance and be refused there. `describe` on the
 class and scatter rails is refused the same way and before any descriptor is built, because main answers
 it for anyone (`packages/core/src/endpoint-serve.ts:625-638`) and a descriptor names the instance's
-owner. What the caller can observe is a refusal and never a descriptor.
+owner. What the caller can observe is a refusal, whose reply
+subject names the answering instance and its epoch (§13.2, §13.3), and never a descriptor.
 
 So the promise of this section holds for a name the viewer holds no row on, and for a target the
 viewer reaches by name and never held. A viewer that held a row on a name and loses it to a hide
@@ -1178,24 +1188,26 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       compiled and mediated results, with same-tag agents that differ in launcher, tag writer, exact
       grant or call ceiling. It includes a lone `post`, two grants that support only each other, a
       discovery forbid, role entry and a hidden channel behind a wildcard read.
-   8. **Inventory census.** A check over main that enumerates every broker grant a profile is issued,
-      every field of an answer written by a server component that carries a principal, a channel or
-      an endpoint, and every command that makes something arrive at a target. Pass: each one maps to
-      a row of the closed list of reads, to a path under `message` or to a limit that decision 2
-      names, and one that maps to nothing fails the check. The check then stays in the gate, so a
-      later read cannot ship unlisted. It starts from the paths round 8 named that the lists do not
-      carry yet: the live message taps, the all-owner payload read and the direct-message history of
-      an elevated profile held by a governed person; the Manager's `goal-result`, launch results and
-      `run-submission-status`; the Manager's `interrupt`, `despawn` and `turn`; liveness probes; the
-      Direct Get of contract artifacts; and an event writer's own use of the chat stream's state,
-      which a scoped client loses at the switch and measurement 4 must cover with a writer as well
-      as a joiner. The rules above already say what each must do.
-   One more case runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a
-   credential budget or stops halfway. Pass: either nothing is stored, or it is stored, fenced and
-   reported as not confirmed, with one audit record and a safe recovery (§15.5, §15.6).
-   The size of a credential was measured under Cotal issue 11670 for a managed agent. A person's
-   session, which also carries the principal route's `owner` rows, memory per credential on the
-   broker and the acceptance of a rule write at the bound are not measured yet.
+   8. **Inventory census.** A check over main that starts from the builders that issue grants, the
+      declared commands and the encoders that write answers, and enumerates every broker grant a profile
+      is issued, every field of an answer written by a server component that carries a principal, a
+      channel or an endpoint, and every command that makes something arrive at a target. Pass: each one
+      maps to a row of the closed list of reads, to a path under `message` or to a limit that decision 2
+      names, and one that maps to nothing fails the check. A grant that bears no entity, such as a
+      connection's own reply subject, is mapped to "no governed effect" with its reason. The check then
+      stays in the gate, so a later read cannot ship unlisted. It starts from the paths round 8 named
+      that the lists do not carry yet: the live message taps, the all-owner payload read and the
+      direct-message history of an elevated profile held by a governed person; the Manager's
+      `goal-result`, launch results and `run-submission-status`; the Manager's `interrupt`, `despawn`
+      and `turn`; liveness probes; the Direct Get of contract artifacts; and an event writer's own use
+      of the chat stream's state, which a scoped client loses at the switch and measurement 4 must cover
+      with a writer as well as a joiner. The rules above already say what each must do. One more case
+      runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a credential budget
+      or stops halfway. Pass: either nothing is stored, or it is stored, fenced and reported as not
+      confirmed, with one audit record and a safe recovery (§15.5, §15.6). The size of a credential was
+      measured under Cotal issue 11670 for a managed agent. A person's session, which also carries the
+      principal route's `owner` rows, memory per credential on the broker and the acceptance of a rule
+      write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry
@@ -1307,15 +1319,15 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     enforcement path with its own cost and is not proposed. A bound is switched on per space after a
     census of the credentials already above it, and no unchanged renewal is refused before that. Until
     then a write that changes rows is checked against the gate base §15.4 already names, the 16,384 B of
-    §13.9. The bound also has a price in availability: a loss of access
-    that cannot be lowered within it costs the affected principal a whole row, more than the rules
-    take, until someone makes room (rule 2). What the switch
-    does with a credential above the bound is part of this decision: refuse the
+    §13.9. The bound also has a price in availability: a loss of access that cannot be lowered within it
+    costs the affected principal a whole row, more than the rules take, until someone makes room (rule
+    2). What the switch does with a credential above the bound is part of this decision: refuse the
     switch until that access is narrowed, which is the recommendation, or stop that credential. The
     chosen bound also sets the share of a credential kept for the subject's owner and how often one
-    member's writes may reissue another member's agents (rule 7 under "Enforcement"). What many members
-    together do to one member's credentials is bounded by neither and is a risk the owner accepts or
-    asks to have bounded.
+    member's writes may reissue another member's agents (rule 7 under "Enforcement"). The space that
+    others can occupy on one credential is bounded for all of them together. How often many members
+    together make one member's agents reconnect is not, and is a risk the owner accepts or asks to have
+    bounded.
 
 ## Not in this design
 
