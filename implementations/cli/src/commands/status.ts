@@ -13,7 +13,7 @@ import {
   type ParsedArgs,
 } from "@cotal-ai/core";
 import {
-  UnreadableConnectorSelection,
+  UnreadableConnectorSelection, retainedConnectorNotes,
   stackRunsUnderOtherHome,
   accountInventory,
   authDir,
@@ -226,7 +226,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   // Every command warns about a preferences folder another account could write; status also lists its fix.
   const preferencesFolder = preferencesFolderWarning();
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
-  const machineHints: string[] = [];
+  const machineHints = retainedConnectorNotes();
   const machine = await readMachine(selected, gaps, machineHints);
   hints.push(...machineHints);
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");

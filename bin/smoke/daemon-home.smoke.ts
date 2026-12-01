@@ -310,8 +310,8 @@ try {
         && !/daemon (setup|start|serve)/.test(noManager.doc.error.remedy), noManager.doc);
     }
     const invalidSpace = await cli(["status", "--space", "bad.space", "--json"]);
-    for (const mode of ["service-connect", "service-disconnect", "service-status"]) {
-      const invalid = await cli([mode, "--space", "bad.space", "--json"]);
+    for (const mode of ["connect-check", "register", "service-connect", "service-disconnect", "service-status"]) {
+      const invalid = await builtCli([mode, "--space", "bad.space", "--json"]);
       check(`G2 stopped ${mode} rejects a malformed space locally`, invalid.status === 1 && invalid.doc.command === `daemon ${mode}` && invalid.doc.target?.space === "bad.space" && invalid.doc.error?.code === "USAGE_INVALID" && invalid.doc.error.cause?.code === "BAD_FIELD" && invalid.doc.error.remedy === undefined && invalid.doc.error.message === invalidSpace.doc.error?.message, invalid);
     }
     for (const mode of ["connect-check", "register", "service-connect", "service-disconnect", "service-status", "setup"]) {
@@ -408,8 +408,8 @@ try {
     const st = await cli(["status", "--json"]);
     check("H0 no-flag status answers ready with the legacy serve's pid, exit 0", st.status === 0 && st.doc.result?.state === "ready" && st.doc.result?.pid === legacyServe.child.pid, { status: st.status, doc: st.doc });
     const invalidSpace = await cli(["status", "--space", "bad.space", "--json"]);
-    for (const mode of ["service-connect", "service-disconnect", "service-status"]) {
-      const invalid = await cli([mode, "--space", "bad.space", "--json"]);
+    for (const mode of ["connect-check", "register", "service-connect", "service-disconnect", "service-status"]) {
+      const invalid = await builtCli([mode, "--space", "bad.space", "--json"]);
       check(`H0 running ${mode} reports the same malformed space as status`, invalid.status === 1 && invalid.doc.error?.code === "USAGE_INVALID" && invalid.doc.error.cause?.code === "BAD_FIELD" && invalid.doc.error.remedy === undefined && invalid.doc.error.message === invalidSpace.doc.error?.message, invalid);
     }
     check("H0 the runtime dir holds exactly the legacy socket", JSON.stringify(runtimeEntries()) === JSON.stringify(["daemon.sock"]), runtimeEntries());

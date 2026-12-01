@@ -260,7 +260,9 @@ grants, and their own agents' commands whatever the scope: `inspect`, `ps`, and 
 (`define-persona`, `remove-persona`, `list-personas`, `show-persona`) and
 `goal-result`, plus the reads `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that one
 instance. That `ps` lists only the person's own agents, unless their grant holds `admin`, whose `ps`
-lists every owner's. Operator reads such as `slots` come only with `admin`, and the broker refuses a
+lists every owner's. A person's own view that carries `spawn` also carries
+[`harness-sessions`](control-discovery.mdx#harness-sessions) there, which no managed agent's or
+operator's view carries. Operator reads such as `slots` come only with `admin`, and the broker refuses a
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
 

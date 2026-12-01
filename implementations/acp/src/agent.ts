@@ -37,6 +37,7 @@ import { TERMINAL_AUTH } from "./auth-method.js";
 import { FrameMapper, type RunSignal } from "./frames.js";
 import { switchSeat } from "./model-switch.js";
 import { answer, permissionRequest, plainOptions, PromptFollower } from "./prompts.js";
+import { neutralise as shown } from "@cotal-ai/owner-session";
 import { deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type ManagerChoice, type Mesh, type SeatFrame, type SeatList, type SeatRef, type SeatRow } from "@cotal-ai/workspace/owner-session";
 import { launchManagers } from "./manager-start.js";
 import type { ClientTitle } from "./thread-title.js";
@@ -552,12 +553,18 @@ async function askPrompt(b: Pick<Bridge, "options" | "send" | "client">, session
   const seat = session.seat;
   if (!seat) return;
   const { content } = prompt;
-  const formOption = content.form ? content.options.find((o) => o.form === "required" && o.note !== "required") : undefined;
+  // A form's accept carries no option, so the form is offered only when accepting can mean one option:
+  // the prompt has exactly one form option, and the message names it with its effect and how long it
+  // lasts. A prompt with several form options cannot be shown faithfully as one form, and the bridge
+  // never picks one of them for the person: it is not offered as a form.
+  const formOptions = content.form ? content.options.filter((o) => o.form === "required") : [];
+  const formOption = formOptions.length === 1 && formOptions[0]!.note !== "required" ? formOptions[0] : undefined;
   if (content.form && formOption && b.client.capabilities?.elicitation?.form) {
+    const title = permissionRequest(session.id, seat.name, harnessOf(session), prompt).toolCall.title ?? shown(content.title);
     const reply = await session.client.request(methods.client.elicitation.create, {
       sessionId: session.id,
       mode: "form",
-      message: permissionRequest(session.id, seat.name, harnessOf(session), prompt).toolCall.title ?? content.title,
+      message: `${title}\nSubmitting answers: ${formChoice(formOption)}`,
       requestedSchema: content.form.schema,
       ...(content.source?.toolCallId ? { toolCallId: content.source.toolCallId } : {}),
     });
@@ -570,13 +577,20 @@ async function askPrompt(b: Pick<Bridge, "options" | "send" | "client">, session
   }
   const request = permissionRequest(session.id, seat.name, harnessOf(session), prompt, session.cwd);
   if (request.options.length === 0) {
-    await b.send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${seat.name} asks "${content.title}", which can be answered only at its terminal.` } })
+    await b.send(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${seat.name} asks "${shown(content.title)}", which can be answered only at its terminal.` } })
       .catch((e: Error) => b.options.log(`session ${session.id}: update not sent: ${e.message}`));
     return;
   }
   const reply = await session.client.request(methods.client.session.requestPermission, request);
   if (reply.outcome.outcome !== "selected") return;
   b.options.log(`session ${session.id}: ${seat.name}'s prompt ${prompt.id} answered ${reply.outcome.optionId}: ${await answer(m, seat, prompt, reply.outcome.optionId)}`);
+}
+
+/** How a form's one submitting option reads in its message: its label, what it does, and what it
+ *  changes beyond this prompt, each as a renderer shows it. */
+function formChoice(option: { label: string; effect: string; persists?: string; description?: string }): string {
+  const effect = option.effect === "proceed" ? "allows it" : option.effect === "refuse" ? "refuses it" : "cancels it";
+  return [`${shown(option.label)} (${effect}${option.persists ? `, ${shown(option.persists)}` : ", this time only"})`, ...(option.description ? [shown(option.description)] : [])].join(". ");
 }
 
 /** What a turn owns once its `start` resolved, with the time a queued prompt was taken when it was one:

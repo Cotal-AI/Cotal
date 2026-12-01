@@ -160,6 +160,17 @@ if (process.platform === "linux") {
     recordMesh({ space: "ancestor-owner", root: join(fixture, ".."), server: "nats://127.0.0.1:4222", mode: "open", origin: "manual", ts: new Date().toISOString() });
     assert.throws(() => localUpdateManagers({ space: "unrelated" }, entry), /missing identity/, "nested own-root cwd cannot become foreign");
     assert.deepEqual(scoped({ space: "selected" }), [], "unrelated missing identity is excluded before validation");
+    const gone = join(fixture, "gone-root");
+    mkdirSync(gone);
+    recordMesh({ space: "gone-root", root: gone, server: "nats://127.0.0.1:4222", mode: "open", origin: "manual", ts: new Date().toISOString() });
+    const live = spawn(process.execPath, [entry, "supervise", "--space", "gone-root", "--root", gone], { cwd: fixture, stdio: "ignore" });
+    await once(live, "spawn");
+    try {
+      rmSync(gone, { recursive: true });
+      let skipped = 0;
+      assert.deepEqual(localUpdateManagers({ space: "gone-root" }, entry, () => skipped++), [], "gone-root Manager stays out of continuity");
+      assert.equal(skipped, 1, "reclamation is told about the live Manager it cannot query");
+    } finally { live.kill(); await once(live, "exit"); }
   } finally {
     process.argv[1] = priorEntry!;
     child.kill();
