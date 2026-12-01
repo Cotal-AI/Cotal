@@ -25,6 +25,7 @@ export interface ApprovalNotice { name: string; status: "approved" | "denied" | 
 interface CodexPersonalHostOptions {
   cotal: () => readonly string[];
   env: NodeJS.ProcessEnv;
+  cwd?: string;
   /** Codex's own record of a thread. */
   thread: (id: string) => Promise<CodexThreadFacts>;
   /** Tell the conversation what the person decided. */
@@ -135,7 +136,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
   const watch = o.watch ?? WATCH;
   /** The one thread this server serves: Codex starts one server per thread. */
   let served: string | undefined;
-  let lastCwd = process.cwd();
+  let lastCwd = o.cwd ?? process.cwd();
   let opening: Promise<unknown> = Promise.resolve();
   /** Every CLI provision runs alone: a replay and a `cotal_connect` share a record lock. */
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
