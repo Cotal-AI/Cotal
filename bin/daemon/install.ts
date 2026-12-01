@@ -80,7 +80,7 @@ export interface UnitReceipt {
   readonly omittedRelativePathEntries?: readonly string[];
 }
 
-import { damagedReceiptRecovery, readReceipt, restoreDamagedReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
+import { damagedReceiptRecovery, InvalidServiceReceipt, readReceipt, restoreDamagedReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 export { unitReceiptFile } from "./install-receipt.js";
 import { clearPersonStop, personStopped } from "./service-stop.js";
 export { clearPersonStop, personStopped, startInstalled, stopInstalled } from "./service-stop.js";
@@ -768,6 +768,7 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (!readLocalRecordSource(unitReceiptFile(paths), 64 * 1024, true)) throw failure("the install receipt was not verified");
     } else if (!readReceipt(paths)) return false;
   } catch (error) {
+    if (error instanceof InvalidServiceReceipt) throw error;
     if (linux) throw new CommandFailure("refused", error instanceof CommandFailure && error.code === "CONFLICT" ? "CONFLICT" : "TARGET_UNAVAILABLE", `could not verify the recorded daemon program: ${(error as Error).message}`, { remedy });
     throw error;
   }
