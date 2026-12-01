@@ -553,8 +553,12 @@ Seven rules hold for every row:
    its client connected. What refuses today is the sealed callout response at 263,168 B by default
    and the broker's `max_payload`, and the static mint path at 65,024 B. Above the baseline, 16,384 B
    leaves room for 9 exact posts, or 3 complete channel reads, or 5 exact DM recipients, or 2 held
-   roles, or 2 endpoint commands of three rows. The 263,168 B limit leaves room for about 1,074
-   exact posts, 551 complete channel reads, 335 held roles or 249 such endpoint commands. On the
+   roles, or 2 endpoint commands of three rows. A bound of 65,024 B on the signed credential leaves
+   room for 296 exact posts, or 151 complete channel reads, or 180 exact DM recipients, or 92 held
+   roles, or 68 such endpoint commands. The 263,168 B limit leaves room for about 1,074 exact posts,
+   551 complete channel reads, 335 held roles or 249 such endpoint commands. An idle connected client
+   added about 0.25 MiB to the broker's memory with a credential of 16,384 B, 0.6 MiB at 65,024 B and
+   1.6 MiB at the transport limit, measured over 64 clients as growth of the whole process. On the
    measurement's closed set of channels, 12 exact post allows do not fit under 16,384 B even once,
    while a wildcard with one deny that admits the same set fits 4 times. That compares sizes on a
    fixed catalogue. The two forms are not interchangeable for a rule over names, because a wildcard
@@ -1205,9 +1209,10 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a credential budget
       or stops halfway. Pass: either nothing is stored, or it is stored, fenced and reported as not
       confirmed, with one audit record and a safe recovery (§15.5, §15.6). The size of a credential was
-      measured under Cotal issue 11670 for a managed agent. A person's session, which also carries the
-      principal route's `owner` rows, memory per credential on the broker and the acceptance of a rule
-      write at the bound are not measured yet.
+      measured under Cotal issue 11670 for a managed agent. Memory on the
+   broker was measured there for idle clients only. A person's session, which also carries the
+   principal route's `owner` rows, memory under subscriptions and traffic, and the acceptance of a rule
+   write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry
@@ -1313,7 +1318,11 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     names, under which three channel rules fill a credential; to enforce 65,024 B, which the static mint
     path already checks; or to set no bound on the signed credential beyond what each mint path and the
     transport already refuse, which on the callout path is the sealed response at 263,168 B by default.
-    A larger credential costs memory on the broker for every connection, which is not measured.
+    A larger credential
+    costs memory on the broker for every connection: about 0.25 MiB for an idle client at 16,384 B,
+    0.6 MiB at 65,024 B and 1.6 MiB at the transport limit, so a space of 2,000 connected agents at
+    the middle bound adds about 1.2 GiB if every credential is full. That is measured without
+    subscriptions or traffic.
     Recommendation: enforce 65,024 B on every mint path and reword §13.9 to say so, with the precommit
     refusal of §15.5 for a write that does not fit. Carrying such a write another way would be its own
     enforcement path with its own cost and is not proposed. A bound is switched on per space after a
