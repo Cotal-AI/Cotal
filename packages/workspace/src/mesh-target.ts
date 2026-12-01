@@ -247,6 +247,8 @@ function loadTrustOrThrow(root: string, space: string): SpaceAuth | undefined {
   try {
     return loadSpaceAuth(authDir(root), space);
   } catch (e) {
+    if (projectRootProblem(root) === "not-directory")
+      throw new MeshTargetError("unreadable-auth", `the registered project path ${root} is not a directory`, { space, root, rootProblem: "not-directory" }, { cause: e });
     throw new MeshTargetError("unreadable-auth", (e as Error).message, { space, root, ...(isCommandFailure(e) && e.remedy ? { trustRemedy: e.remedy } : {}) });
   }
 }

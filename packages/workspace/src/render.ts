@@ -114,6 +114,8 @@ function targetErrorParts(err: MeshTargetError): WorkspaceErrorParts {
         ? parts(`registry entry "${d.space}" points at ${d.root}, whose auth is now for "${d.found}"`, `re-register it with ${codeSpan(`cotal meshes add ${d.space === undefined ? "<space>" : shellPath(d.space)} --server <url> --root <dir>`)} (\`--force\` replaces), or ${codeSpan(`cotal meshes rm ${d.space === undefined ? "<space>" : shellPath(d.space)}`)}`)
         : parts(`registry entry "${d.space}" points at ${d.root}, whose auth is now for "${d.found}"; stale entry removed`, "re-run `cotal up` or check `cotal meshes`");
     case "unreadable-auth":
+      if (d.rootProblem === "not-directory" && d.root !== undefined)
+        return parts(err.message, `restore the original project directory at ${shellPath(d.root)}, then retry`);
       // With no space, the root's trust folder itself could not be read or entered, or holds an
       // account record that will not load, so it names no space. A folder above it this account
       // cannot enter is named with no chmod, as it may belong to another account.

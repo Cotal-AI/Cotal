@@ -733,6 +733,24 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
   check("those refusals changed nothing: alpha is registered, the selection is kept and zeta was not prepared", findMesh("alpha") !== undefined && getCurrent() === selected && !existsSync(join(elsewhere, ".cotal")), { selected, now: getCurrent() });
 }
 
+// A trust file cannot be repaired through a registered path occupied by a regular file.
+{
+  const space = "static-root-check", root = join(home, "registered-project");
+  writeFileSync(root, "fixture-blocker");
+  recordMesh({ space, server: DEAD, root, mode: "auth", origin: "manual", ts: new Date().toISOString() });
+  try {
+    const read = () => json(["who", "--space", space]);
+    const blocked = read(), error = blocked.env?.error;
+    check("a blocked static-auth root names the project path and its directory remedy", blocked.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
+      error.message.includes(root) && error.message.includes("is not a directory") && error.remedy.includes("restore the original project directory") && !error.remedy.includes("trust file"), shown(blocked));
+    check("the read preserves the blocking file and registration", readFileSync(root, "utf8") === "fixture-blocker" && findMesh(space)?.root === root);
+    renameSync(root, `${root}-blocker`);
+    mkdirSync(root);
+    const restored = read();
+    check("an accessible project directory without its seed still refuses under static auth", restored.status === 2 && restored.env?.error?.code === "DEPENDENCY_UNAVAILABLE" && restored.env.error.message.includes("seed"), shown(restored));
+  } finally { removeMesh(space); }
+}
+
 // The broker and the listener would keep the process alive past the last cell.
 await killAndAwaitExit(broker);
 catalogServer.close();
