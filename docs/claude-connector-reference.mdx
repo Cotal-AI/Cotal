@@ -304,8 +304,8 @@ A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_perso
 `cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect`.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a
-managed seat. `cotal_despawn` without a name refuses rather than stopping your app, and
-`cotal_disconnect` retires only that connection.
+managed seat. `cotal_despawn` without a name refuses rather than stopping your app. For a signed-in
+native connection, `cotal_disconnect` retires approvals for that conversation, not other conversations.
 
 `cotal_turn_participate` opts the exact personal lifecycle into workflow turns for a short lease.
 Call it before starting a program that uses `participant()`, and renew it before expiry or after a
@@ -354,9 +354,7 @@ and call `cotal_connect` with the saved name and space. Omit `channels`, `role` 
 to take back only what the person approved, even if they edited the original proposal. The
 original proposal and an exact restatement of the approved selection also work. An explicitly
 empty selection is refused. A different name, selection or signed-in space needs its own approval.
-The saved grant stays in force while the person decides. If the space supports replacing the
-approval under the same name, it can issue a new lifecycle without dropping the actor's grant.
-If the space refuses the held name, reconnect with the saved approval or request another name.
+The saved grant stays in force while the person decides. A name that is still in use is refused.
 If the resume exchange is temporarily unavailable, retry the same request when it returns.
 A saved approval does not block a local mesh.
 An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
@@ -364,9 +362,8 @@ the refusal names its approved access and how to reconnect. Use the new ID that 
 The connector keeps an owner-private proof on this computer and requires an unexpired local sign-in
 for the account that requested the approval. The authority checks that the approval is still valid
 each time the conversation resumes. An approval made before 0.183.0, or when the space did not
-offer resume, has no resume proof. If its saved record and grant still exist, repeat the original
-request. The authority must confirm the same identity and grant. An older plugin can retire the
-grant on exit, leaving no approval to recover.
+offer resume, has no resume proof. A restarted conversation cannot take it back without approval.
+If the earlier conversation is gone for good, revoke its identity at the space to free its name.
 The connector does not carry approval to a fork with a new native session ID or use a copied proof
 on another computer. With the default layout, a copy of the Cotal home
 includes both the proof and the device key. Anyone who also has the original computer's public OS
@@ -377,9 +374,11 @@ If the authority cannot be reached, the connector keeps the saved proof for a la
 
 An approval can last until you disconnect, sign out or revoke the identity. Disconnect conversations
 you no longer use with `cotal_disconnect`, or revoke the identity on the space's agent management
-page. Sign-out attempts to retire the signed-out account's resumable conversations and reports any it
-could not confirm. `cotal meshes rm` and `cotal space forget` remove local registrations, not the
-resumable identities at their authorities. Other conversations stay connected when you disconnect one.
+page. Sign-out attempts to retire saved conversations at that provider for the signed-out account,
+including records without a known account, and reports any it could not confirm. `cotal meshes rm`
+and `cotal space forget` remove local registrations, not the grants at their authorities. Explicit
+disconnect on a signed-in native connection retires that conversation's saved approvals, including
+on other spaces, and reports any it cannot confirm. Other conversations stay connected.
 Ending or restarting the plugin process does not retire an approved signed-in identity. Its agents
 can keep renewing while it is away. There is no separate inactivity timeout on the saved grant. The
 space still decides whether it remains valid at each bearer exchange. A disconnect waits at most 3 seconds for the
@@ -401,12 +400,11 @@ credentials and do not confirm retirement. No credential is sent to the replacem
 If the earlier identity still holds its name, a matching terminal refusal releases only the fresh,
 unissued request. The person can then choose another name and approve a new connection, or retire
 an earlier agent they no longer use before reusing its name. Offline alone does not mean unused.
-A different issuer or audience never authorizes reuse of the old request. After each connection, the plugin
-retires the same mesh's saved identities whose plugin server process no longer exists, such as one
-killed before it could retire them. This runs in the background, so the connection does not wait
-for it. A server process that still exists keeps its identity, and a retirement that does not finish
-stays saved for a later run. A mesh requiring events refuses a connection without a native
-transcript source.
+A different issuer or audience never authorizes reuse of the old request. After each connection,
+the plugin checks the same mesh's records in the background. It reaps dead consumers' unclaimed
+requests and retries unfinished retirement. It keeps claimed approvals, but drops a dead proofless
+consumer's raw exchange secret. A live consumer keeps its credential. A mesh requiring events
+refuses a connection without a native transcript source.
 
 The gateway's MCP annotations distinguish read-only queries from updates. Orientation, connection
 status, the roster, the docs and channel information are read-only. Sending messages, connecting and joining

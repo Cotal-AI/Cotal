@@ -24,11 +24,18 @@ export const STEER_KEY_HELD_MS = 60_000;
  *  bound a new steer is refused before anything is sent. */
 export const STEER_KEYS_MAX = 256;
 
+/** The platform's monotonic clock, in milliseconds: `performance.now()` in a browser and in Node. */
+const monotonic = (): number => globalThis.performance.now();
+
 /** One steer key the session made: where it went, when, with what, whether a request under it is
  *  still out, and whether the agent is known to have bound it. */
 export interface SteerKeyRecord {
   readonly pin: { readonly uid: string; readonly runtimeId: string };
+  /** When it was first sent, on the reader's wall clock, for display. */
   readonly sentAt: number;
+  /** When it was first sent, on the monotonic clock: the only time its age is measured from, so a
+   *  wall clock set back never makes an expired key look young. */
+  readonly sentTick: number;
   readonly text: string;
   readonly run: SteerRun;
   inFlight: boolean;
@@ -59,13 +66,15 @@ export type SteerKeyOutcome =
 export class SteerKeys {
   private readonly keys = new Map<string, SteerKeyRecord>();
 
-  constructor(private readonly now: () => number, private readonly max = STEER_KEYS_MAX) {}
+  /** `now` is the wall clock a record shows; `elapsed` is a monotonic clock in milliseconds that
+   *  measures a key's age. */
+  constructor(private readonly now: () => number, private readonly max = STEER_KEYS_MAX, private readonly elapsed: () => number = monotonic) {}
 
   /** Drop the keys past their {@link STEER_KEY_HELD_MS}, to make room for a new one. A key past its
    *  time is refused by {@link again} whether or not it was dropped. */
   private sweep(): void {
-    const now = this.now();
-    for (const [key, r] of this.keys) if (!r.inFlight && now - r.sentAt > STEER_KEY_HELD_MS) this.keys.delete(key);
+    const tick = this.elapsed();
+    for (const [key, r] of this.keys) if (!r.inFlight && tick - r.sentTick > STEER_KEY_HELD_MS) this.keys.delete(key);
   }
 
   /** Reserve a fresh key for a new steer. Throws, sending nothing, when {@link STEER_KEYS_MAX} keys
@@ -74,7 +83,7 @@ export class SteerKeys {
     this.sweep();
     if (this.keys.has(key)) throw new Error("a steer under this key is already held; it is not sent again as a new steer");
     if (this.keys.size >= this.max) throw new Error(`the session holds ${this.max} steer keys the agent may still hold; it sends no new steer until one expires`);
-    const record: SteerKeyRecord = { pin: { uid: pin.uid, runtimeId: pin.runtimeId }, sentAt: this.now(), text, run: { threadId: run.threadId, runId: run.runId }, inFlight: true, bound: false };
+    const record: SteerKeyRecord = { pin: { uid: pin.uid, runtimeId: pin.runtimeId }, sentAt: this.now(), sentTick: this.elapsed(), text, run: { threadId: run.threadId, runId: run.runId }, inFlight: true, bound: false };
     this.keys.set(key, record);
     return record;
   }
@@ -88,7 +97,7 @@ export class SteerKeys {
     if (!r) throw new Error("this session holds no steer under this key, so it cannot tell whether the agent still holds it; it is not sent");
     if (r.inFlight) throw new Error("a request under this steer key is still out; wait for its answer before asking again");
     if (!r.bound) throw new Error("the agent never answered for this steer, so it may hold no key for it and asking again could hand the words over as a new steer; it is not sent. Its read-back list shows whether the words arrived");
-    if (this.now() - r.sentAt > STEER_KEY_HELD_MS) throw new Error("the agent no longer holds this steer's key, so asking again could hand the words over twice; it is not sent again");
+    if (this.elapsed() - r.sentTick > STEER_KEY_HELD_MS) throw new Error("the agent no longer holds this steer's key, so asking again could hand the words over twice; it is not sent again");
     if (r.pin.runtimeId !== current.runtimeId || r.pin.uid !== current.uid) throw new Error("the steer under this key went to another run of the agent, which no longer answers for it; it is not sent again");
     if (r.text !== text || r.run.threadId !== run.threadId || r.run.runId !== run.runId) throw new Error("asking again under a steer key takes the same text and run as the first request");
     r.inFlight = true;

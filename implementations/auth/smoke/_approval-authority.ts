@@ -17,8 +17,8 @@ import {
   type ConversationSelection, type CotalEndpoint,
 } from "@cotal-ai/core";
 import { recordMesh, type assertUserAuthInfo } from "@cotal-ai/workspace";
-import { grantManagedActor, loadAuthServiceInfo } from "@cotal-ai/auth";
-import { revokeManagedActorIf, supersedeConversationGrant } from "../src/ledger.js";
+import { grantManagedActor } from "@cotal-ai/auth";
+import { findManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
 
 type Approved = ConversationSelection;
 /** What a person who approves nothing optional approves: a concrete empty selection, never null. */
@@ -30,18 +30,6 @@ export interface LocalIssuer {
   provisioner: CotalEndpoint;
   auth: Parameters<typeof mintCreds>[0];
   servers: string;
-}
-
-async function retirePredecessor(stateDir: string, owner: string, actor: string, lifecycleUid: string): Promise<void> {
-  const service = loadAuthServiceInfo(stateDir);
-  if (!service) throw new Error("fixture auth service did not publish its loopback endpoint");
-  const response = await fetch(`${service.url}/managed-lifecycle/retire`, {
-    method: "POST", headers: { authorization: `Bearer ${service.cap}`, "content-type": "application/json" },
-    body: JSON.stringify({ owner, actor, lifecycleUid }), signal: AbortSignal.timeout(20_000),
-  });
-  const receipt = await response.json() as { retired?: boolean; lifecycleUid?: string; error?: string };
-  if (!response.ok || receipt.retired !== true || receipt.lifecycleUid !== lifecycleUid)
-    throw new Error(`fixture predecessor retirement was not confirmed (HTTP ${response.status}): ${receipt.error ?? "no exact terminal receipt"}`);
 }
 
 export interface FixtureRequest {
@@ -71,7 +59,7 @@ export interface ApprovalAuthority {
   /** `slow` retirements each answer after 35 s, past the client's own request deadline. */
   readonly retirement: { driverRan: boolean; slow: number; served: number };
   /** Temporarily stop advertising resume or answering retirement for a live test. */
-  readonly availability: { resume: boolean; retirement: boolean; humanSession: boolean; refuseHeldName?: boolean; supersedeHeldName?: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } };
+  readonly availability: { resume: boolean; retirement: boolean; humanSession: boolean; withheldSpace?: string; unavailableSpace?: string; resumeReply?: { status: 429 | 503; retryAfter?: string } };
   /** Serve a mesh's discovery and identities, and record it in the workspace as a signed-in mesh.
    *  `exchange` is the auth service's public exchange URL; `local` issues into a real ledger. */
   addMesh(mesh: {
@@ -105,6 +93,7 @@ export async function startApprovalAuthority(o: { home: string; human: string })
   type Mesh = { owner: string; bundle: Record<string, unknown>; exchange?: string; local?: LocalIssuer };
   const meshes = new Map<string, Mesh>();
   const requests = new Map<string, FixtureRequest>();
+  const refusedNames = new Map<string, { space: string; digest: string }>();
   const counts = { posts: 0, issues: 0, deletes: 0, foreignDeletes: 0, resumeProbes: 0, retirementAttempts: 0 };
   const childRenewals: ApprovalAuthority["childRenewals"] = { issued: 0 };
   const retirement = { driverRan: true, slow: 0, served: 0 };
@@ -112,24 +101,21 @@ export async function startApprovalAuthority(o: { home: string; human: string })
   let base = "";
   const eventPolicy = (space: string) => ({ events: "required", ...(availability.withheldSpace === space ? { eventPayloads: "withheld" } : {}) });
 
+  const heldName = (mesh: Mesh, space: string, label: string, requestId: string): boolean => [...requests.values()].some((row) =>
+    row.requestId !== requestId && row.space === space && row.label.toLowerCase() === label.toLowerCase() && !!row.actor &&
+    (mesh.local ? !!findManagedActor(mesh.local.stateDir, mesh.owner, row.actor) : row.phase === "live"));
+
   const issue = async (row: FixtureRequest, mesh: Mesh) => {
-    const predecessor = availability.supersedeHeldName && [...requests.values()]
-      .find((old) => old.space === row.space && old.label === row.label && old.phase === "live");
-    const actor = predecessor ? predecessor.actor! : `pa_${base32(26)}`;
-    const lifecycleUid = mintLifecycleUid(), owner = mesh.owner;
+    const actor = row.actor ?? `pa_${base32(26)}`;
+    const lifecycleUid = row.lifecycleUid ?? mintLifecycleUid(), owner = mesh.owner;
+    Object.assign(row, { actor, lifecycleUid, phase: "live" });
     const grant = contractGrant(owner, actor, row.approved!);
     if (mesh.local) {
       const next = { scope: grant.scope, ...(grant.role ? { role: grant.role } : {}),
         allowSubscribe: grant.allowSubscribe, allowPublish: grant.allowPublish, tokenHash: row.tokenHash, lifecycleUid };
-      if (!predecessor) grantManagedActor(mesh.local.stateDir, { ...next, owner, actor, parent: `${owner}.cli`, label: row.label, custody: { kind: "foreground" } });
+      grantManagedActor(mesh.local.stateDir, { ...next, owner, actor, parent: `${owner}.cli`, label: row.label, custody: { kind: "foreground" } });
       await provisionAgentDurables(mesh.local.provisioner, { owner, actor, lifecycleUid },
         { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) });
-      if (predecessor) {
-        supersedeConversationGrant(mesh.local.stateDir, { owner, actor, previousLifecycleUid: predecessor.lifecycleUid!, next });
-        await retirePredecessor(mesh.local.stateDir, owner, actor, predecessor.lifecycleUid!);
-        predecessor.phase = "retired";
-        await retire(predecessor, mesh);
-      }
     }
     Object.assign(row, { state: "issued", actor, lifecycleUid, phase: "live", material: {
       v: 1, requestId: row.requestId, space: row.space, owner, actor, lifecycleUid, grant, policy: eventPolicy(row.space),
@@ -142,7 +128,8 @@ export async function startApprovalAuthority(o: { home: string; human: string })
   const retire = async (row: FixtureRequest, mesh: Mesh) => {
     if (retirement.slow > 0) { retirement.slow--; await wait(35_000); retirement.served++; }
     if (row.phase === "live") {
-      if (mesh.local) revokeManagedActorIf(mesh.local.stateDir, mesh.owner, row.actor!, { lifecycleUid: row.lifecycleUid!, custody: { kind: "foreground" } });
+      if (mesh.local) withManagedGrantTransaction(mesh.local.stateDir, (tx) =>
+        tx.revokeManagedIf(mesh.owner, row.actor!, { lifecycleUid: row.lifecycleUid!, custody: { kind: "foreground" } }));
       row.phase = "retired";
     }
     if (row.phase === "retired" && retirement.driverRan) {
@@ -205,9 +192,13 @@ export async function startApprovalAuthority(o: { home: string; human: string })
         counts.posts++;
         const digest = canonicalJson(body);
         let row = requests.get(body.requestId);
-        if (!row && availability.refuseHeldName && [...requests.values()].some((r) => r.space === at && r.label === body.label && r.phase === "live"))
-          return send(409, { v: 1, requestId: body.requestId, status: "refused", error: "name-taken" });
         if (row && (row.digest !== digest || row.space !== at)) return send(409, { error: "requestId reused with a different request" });
+        const refused = refusedNames.get(body.requestId);
+        if (refused && (refused.digest !== digest || refused.space !== at)) return send(409, { error: "requestId reused with a different request" });
+        if (refused || (!row || row.state === "approved") && heldName(mesh, at, body.label, body.requestId)) {
+          refusedNames.set(body.requestId, { space: at, digest });
+          return send(409, { v: 1, requestId: body.requestId, status: "refused", error: "name-taken" });
+        }
         if (!row) {
           const id = base32(26);
           row = { space: at, requestId: body.requestId, label: body.label, tokenHash: body.tokenHash, digest, proposed: body.selection ?? null,

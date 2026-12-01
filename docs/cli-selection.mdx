@@ -1363,7 +1363,11 @@ unresolved, because resolution refuses it, and the readable records are still li
 row asks the service endpoint once: a live process that does
 not answer is `not serving`, and a probe that could not be made leaves the row
 `running · service unchecked`. A broker that takes the connection and does not answer, as a
-stopped one does, leaves it unchecked too, and `status` still exits.
+stopped one does, leaves it unchecked too, and `status` still exits. The folder's Manager and
+Delivery rows keep their local process observations if you select another mesh or broker address.
+Their service and responder checks stay unchecked until you inspect the folder's own mesh.
+If `--server` points at a different broker, the local controller Manager's endpoint is also
+unchecked. A probe of the other broker cannot show whether the local Manager answers.
 
 When permission to read a selected local space's broker PID file is denied, `status` keeps the
 rest of the report and exits `4`. The warning names the unreadable record, and Next says which

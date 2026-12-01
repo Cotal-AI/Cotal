@@ -136,6 +136,14 @@ Manager.prototype.start = async function (...args) {
       chat.status === 2 && chat.out.includes("no live manager is registered for this space to admit a chat session") &&
       chat.out.includes("A manager may still be starting or unable to register") && alive(child.pid),
     { exit: chat.status, claimsStopped: chat.out.includes("no manager is running for this space") });
+    const seat = "fixture-target-before-registration";
+    const stop = cli("stop", seat, "--space", "crash", "--json");
+    const report = JSON.parse(stop.stdout) as { target?: { agent?: string }; error?: { code: string; message: string; cause?: { code?: string } }; result?: unknown };
+    check("a targeted stop describes missing registration without claiming the Manager stopped",
+      stop.status === 2 && report.error?.code === "TARGET_UNAVAILABLE" && report.result === null && report.target?.agent === seat &&
+      report.error.cause?.code === "failed-precondition" && report.error.message.includes("no live manager is registered") &&
+      report.error.message.includes("no agent request was sent") && alive(child.pid),
+      { exit: stop.status, code: report.error?.code, native: report.error?.cause?.code, claimsStopped: report.error?.message.includes("no manager is running for this space") });
     writeFileSync(release, "", { mode: 0o600 });
     let answered = false;
     for (let i = 0; i < 10 && child.exitCode === null && !answered; i++) {

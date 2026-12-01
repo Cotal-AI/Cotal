@@ -3,7 +3,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
-import { ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
+import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
 import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
@@ -50,6 +50,8 @@ interface Held {
   conn: GatewayConnection;
   dir?: string;
   resumable?: boolean;
+  retireSession?: boolean;
+  releaseProofless?: boolean;
   retireRequested?: boolean;
   session?: string;
   hooks?: ClaudeHooks;
@@ -60,8 +62,19 @@ interface Held {
   unfinished?: string;
 }
 
+async function closeApproval(h: Held, call: (args: string[]) => Promise<Reply>, retire: (dir?: string) => Promise<void>): Promise<void> {
+  if (h.retireRequested && h.retireSession && h.session) {
+    const reply = await call(["retire-session", "--session", h.session]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
+  } else if (h.retireRequested || !h.resumable) await retire(h.dir);
+  else if (h.releaseProofless && h.dir) {
+    const reply = await call(["release", "--dir", h.dir]);
+    if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
+  }
+}
+
 type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant; savedApproval?: string }
-  | ({ ok: false; pending: true; error?: string } & ConversationPending)
+  | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; pending?: false; taken?: true; error?: string; refused?: "denied" | "expired" | "refused"; retryable?: boolean };
 
 async function savedApprovalFor(bindings: ReadonlyMap<string, NativeBinding>, held: ReadonlyMap<string, Held>, plumbing: (args: string[]) => Promise<Reply>): Promise<string | undefined> {
@@ -77,6 +90,7 @@ async function savedApprovalFor(bindings: ReadonlyMap<string, NativeBinding>, he
  *  records a decision, the request expires, or the session ends; an issued identity waits here,
  *  unclaimed, for that conversation's own `cotal_connect`. */
 interface Watch {
+  watchOnly?: true;
   name: string;
   args: string[];
   approval: ConversationApprovalPending;
@@ -129,6 +143,21 @@ function launchEnv(base: NodeJS.ProcessEnv, printed: Record<string, string>): No
   return { ...env, ...printed };
 }
 
+function identityCall(o: AppHostOptions, args: string[]): Promise<Reply> {
+  return new Promise((resolve, reject) => {
+    const cotal = o.cotal();
+    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd: o.cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
+      try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
+      catch {
+        const diagnostic = args[0] === "provision" && typeof error?.code === "number"
+          ? appIdentityDiagnostic(stderr, "The recorded Cotal CLI cannot enforce permission approval. Update Cotal, run `cotal setup`, then reopen Claude. No connection was started.")
+          : undefined;
+        reject(new Error(diagnostic ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery"));
+      }
+    });
+  });
+}
+
 export function createAppHost(o: AppHostOptions): AppHost {
   const held = new Map<string, Held>();
   const bindings = new Map<string, NativeBinding>();
@@ -148,17 +177,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
   let reaping: Promise<void> | undefined;
   let reapAgain = false;
   let reapSpace: string | undefined;
-  const plumbing = (args: string[]): Promise<Reply> => new Promise((resolve, reject) => {
-    const cotal = o.cotal();
-    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd: o.cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (_error, stdout, stderr) => {
-      try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
-      catch {
-        reject(new Error(/Unknown option ['"]--require-approval['"]/.test(stderr)
-          ? "The recorded Cotal CLI cannot enforce permission approval. Update Cotal, run `cotal setup`, then reopen Claude. No connection was started."
-          : "the Cotal CLI did not return an identity result; any saved request was retained for recovery"));
-      }
-    });
-  });
+  const plumbing = (args: string[]) => identityCall(o, args);
   const retire = async (dir?: string): Promise<void> => {
     if (!dir) return;
     const reply = await plumbing(["retire", "--dir", dir]);
@@ -195,7 +214,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     void serial(async () => {
       if (w.stopped) return;
       let reply: Reply | undefined;
-      try { reply = await plumbing(w.args); } catch { reply = undefined; }
+      try { reply = await plumbing(w.watchOnly ? [...w.args, "--watch-approval"] : w.args); } catch { reply = undefined; }
       if (w.stopped) return;
       if (reply?.ok) {
         w.stopped = true;
@@ -220,11 +239,11 @@ export function createAppHost(o: AppHostOptions): AppHost {
       w.timer.unref();
     });
   };
-  const startWatch = (session: string, name: string, args: string[], approval: ConversationApprovalPending): void => {
+  const startWatch = (session: string, name: string, args: string[], approval: ConversationApprovalPending, watchOnly?: true): void => {
     const current = watches.get(session);
     if (current && current.approval.id === approval.id && !current.stopped) { current.approval = approval; return; }
     stopWatch(session);
-    const w: Watch = { name, args, approval, stopped: false };
+    const w: Watch = { name, args, approval, watchOnly, stopped: false };
     watches.set(session, w);
     w.timer = setTimeout(() => replay(session, w), watch.pollMs);
     w.timer.unref();
@@ -273,7 +292,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (!reply.ok) {
       if (reply.pending) {
         // A bound session can be told the decision, so the host follows the request for it.
-        if (binding) startWatch(binding.session, name, args, reply.approval);
+        if (binding) startWatch(binding.session, name, args, reply.approval, reply.watchOnly);
         throw new ApprovalRequired({ requestId: reply.requestId, approval: reply.approval, proposed: reply.proposed }, space, reply.error);
       }
       if ((reply.refused || reply.retryable === false) && binding) stopWatch(binding.session);
@@ -310,7 +329,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       for (let waited = 0; !agent.connected && waited < JOIN_MS; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
       if (!agent.connected) throw new Error(`the personal conversation did not join within ${JOIN_MS / 1000} s; its identity was retained for exact cleanup`);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
-      held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane });
+      held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,
+        retireSession: reply.env.COTAL_RETIRE_APPROVAL_SESSION === "1", releaseProofless: reply.env.COTAL_RELEASE_PROOFLESS_APPROVAL === "1" });
       if (binding && hooks) await hooks.handle(agent, binding.event);
       if (config.userAuth) reap(config.space);
       return conn;
@@ -333,7 +353,10 @@ export function createAppHost(o: AppHostOptions): AppHost {
         await h.conn.agent.stop();
         h.stopped = true;
       }
-      try { if (h.retireRequested || !h.resumable) await retire(h.dir); }
+      try {
+        if (h.retireRequested && h.session) stopWatch(h.session);
+        await closeApproval(h, plumbing, retire);
+      }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);
       return true;
@@ -350,7 +373,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       return h?.conn;
     },
     savedApproval: () => savedApprovalFor(bindings, held, plumbing),
-    close: (_account, id) => close(id),
+    close: (_account, id) => serial(() => close(id)),
     ...(o.participate ? { participate: (_account: string, connection: GatewayConnection) => o.participate!(connection) } : {}),
     sessionFor: (id) => held.get(id)?.session,
     async nativeEvent(event) {

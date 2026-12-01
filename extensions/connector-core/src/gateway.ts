@@ -16,6 +16,7 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Readable, Writable } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
@@ -351,6 +352,15 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** The last diagnostic from an app-identity subprocess that exited without a JSON reply. */
+export function appIdentityDiagnostic(stderr: string, upgrade?: string): string | undefined {
+  const plain = stripVTControlCharacters(stderr);
+  if (/Unknown option ['"]--(?:require-approval|name|space|session|events|selection)['"]|unknown command:\s*app-identity\b/i.test(plain))
+    return upgrade ?? "The installed Cotal CLI is too old for this connection. Update Cotal with `cotal update --self`, then try again. No connection was started.";
+  return plain.trim().split(/\r?\n/).at(-1)
+    ?.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().replace(/^✗\s+/, "").slice(0, 500) || undefined;
+}
+
 /** Focus @mentions per agent since a gateway read last cleared them. In `focus` an @mention is
  *  acked at ingest and recalled by the next `cotal_inbox`, so nothing buffered marks it, and one
  *  that arrives between two waits would otherwise end neither. */
@@ -593,7 +603,7 @@ export function registerCotalGatewayTools(
         "On an open or static local mesh, the next free name is chosen (name_2, name_3, ...) and reported. " +
         "Never reuse another conversation's connection_id or approval_id." +
         (options.selection ? ` ${SELECTION_TEXT}` : "") +
-        (host.savedApproval && options.space ? " To reconnect a native conversation on a signed-in space, use its saved name and space, and omit channels, role and capabilities to take back a proof-bearing approval. Repeat the original request for a legacy approval. A different request needs its own approval and does not revoke the existing grant." : "") +
+        (host.savedApproval && options.space ? " Follow the saved approval guidance to reconnect a signed-in native conversation without a new approval. That requires an existing resume proof. A different request needs its own approval and does not revoke the existing grant." : "") +
         (options.space
           ? " Use space to choose the mesh for this conversation without changing the default. Omit it to use the host's default space. " +
             "If connecting locally to an open or static mesh, no browser approval is needed. The connection holds the channels, role and capabilities of that mesh's default persona, " +
@@ -719,7 +729,9 @@ export function registerCotalGatewayTools(
     {
       title: "Cotal: disconnect this conversation",
       annotations: gatewayAnnotations("cotal_disconnect"),
-      description: "Leave the mesh for this conversation's connection. Other conversations stay connected.",
+      description: host.savedApproval
+        ? "Disconnect this native conversation and retire its saved signed-in approvals on this computer. Other conversations stay connected."
+        : "Leave the mesh for this conversation's connection. Other conversations stay connected.",
       inputSchema: z.strictObject({ connection_id: CONNECTION_ID }),
     },
     async ({ connection_id }, extra) => {
