@@ -719,7 +719,9 @@ Reads the newest retained messages in the selected space, newest last. Name a ch
 only that channel. Without a channel, `history` reads every accessible channel, including names
 such as `events.team.standup`. Add `--dms` to also include accessible DMs. Do not combine a channel
 name with `--dms`. If the history reader's broker connection times out, the command refuses
-with `TARGET_UNAVAILABLE` (exit 2) without returning a history result.
+with `TARGET_UNAVAILABLE` (exit 2) without returning a history result. If the history read times
+out after connecting and cannot return a result, it reports `OPERATION_FAILED` (exit 5) and tells
+you to check the broker connection before retrying.
 
 To read a channel named `clear`, use `cotal history '#clear'`.
 Use the same quoted `#` form for `limit`. `channel show` uses this form for every channel in its
