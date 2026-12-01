@@ -49,6 +49,7 @@ When a named agent command refuses an invalid `--on`, its suggested roster looku
 If `stop` or `attach` refuses multiple agent names, keep just one name in your original command so its space and Manager selector stay the same.
 If `stop`, `attach`, `input` or named `status` refuses an empty pin or a roster principal ID, look up
 the manager in the space and on the broker you selected. The refusal identifies that roster.
+A suggested retry keeps the broker address but omits URL user information, query strings and fragments.
 When `stop` or `input` cannot find a named agent, its suggested roster keeps your space, broker,
 explicit manager pin and requested output format.
 

@@ -4263,6 +4263,14 @@ incarnation (advanced epoch) refuses old-epoch grants, and a same-name successor
 
 ### 13.7 Contracts and discovery
 
+Manager revision 60 adds optional `resumeVersion: 3` to `prepare-preservation`. A coordinator
+sends it only when its fetched input contract accepts it. A Manager requires this declaration
+before it prepares a cut with more than 50 seats. Such cuts carry a `cotal-manager-resume/v3`
+inventory and a version 2 local resume descriptor. Smaller cuts keep their existing format.
+Manager `status` may include `slotLimit` for an unfiltered caller: the startup `maxAgents`, an
+`aboveLimit` boolean, and an optional `warning` about the saved setting. The limit governs new
+spawns, not activation of retained seats.
+
 **Clusters.** An endpoint's surface is a set of composable **capability clusters**, each
 `{ urn, revision, attributes[], commands[], events[] }`:
 
@@ -4497,8 +4505,9 @@ refs) or referencing other contract-store artifacts **by digest** only. `$id`/`$
 MUST NOT occur. Contract identity is the **closure digest** (above): the digest of the
 manifest naming the complete resolved closure, not of the root document alone. Registration-time bounds (loud `contract-invalid`, distinct from
 invocation-time `bad-request`): document ≤ 256 KiB, closure ≤ 1 MiB, nesting ≤ 32, ref chain
-≤ 32, bounded pattern complexity, compile/validation time budgets, and a bounded compiled-schema cache (reference: 256-entry LRU) (§13.8). Runtime
-validation at the serving boundary is mandatory: args before any effect, replies against the
+≤ 32, bounded pattern complexity, compile/validation time budgets, and a bounded compiled-schema cache (reference: 256-entry LRU) (§13.8).
+Explicit repetition counts in schema patterns MUST NOT exceed 100,000.
+Runtime validation at the serving boundary is mandatory: args before any effect, replies against the
 output schema. Authoring tooling is free (the reference implementation authors in Zod); the
 wire artifact and validation semantics are the JSON Schema documents themselves.
 **Every command declares BOTH an input and an output schema**: a side with no payload
@@ -6466,8 +6475,10 @@ An open broker provides no such isolation. A writer may publish only its own pri
 Publication is on by default where the connector maps payloads. Withholding MUST preserve the
 ordinary tool start, end and result-status events. A space policy requiring withholding MUST NOT
 be weakened by a seat. Cotal's registered tool inputs and results MUST be excluded by tool identity,
-not by scanning their text. Native connector mapping and qualification determine which other tools
-are supported; this revision does not claim complete connector coverage.
+not by scanning their text. Exclusion uses the bare tool name regardless of the MCP server name, so
+tools that share a registered Cotal tool's name are excluded as well. Native connector mapping and
+qualification determine which other tools are supported; this revision does not claim complete
+connector coverage.
 
 The reference emitter bounds the encoded frame by the live broker maximum and the positive
 `max_msg_size` and `max_bytes` limits of the payload stream, which requires one replica. If a frame
@@ -7826,6 +7837,11 @@ listing and, after it, MUST check again that the handle is still held, still cla
 and not expired, so two requests at once never both resolve it and a listing that ends after the
 120 s refuses. A listing that failed releases a claim the same request made. Every refusal is
 `failed-precondition`, `not-executed`, and MUST NOT fall back to reading the value as a session id.
+For an admitted handle, the Manager passes the resolved native id and host-only `resumeFromHandle`
+to the connector. The connector can refuse launch options that would select a different store or
+source or bypass the fork. The flag is neither a wire argument nor a persisted launch field.
+If the connector supports side-effect-free launch validation, the Manager validates the resolved
+handle launch before provisioning the seat.
 The resolved id forks as any `resume` does: the source session is not written. A Manager that
 restarts holds no handle. A `resume` that does not start with `ncs1_` is unchanged.
 

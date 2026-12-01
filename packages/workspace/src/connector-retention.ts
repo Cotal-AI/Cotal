@@ -129,7 +129,7 @@ function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holde
     const path = join(sets, name);
     let reason: string | undefined;
     try {
-      reason = (rollbackSet && sameConfigPath(rollbackSet, path)) ? "an update can still roll back to it"
+      reason = (rollbackSet && sameConfigPath(rollbackSet, path)) ? ROLLBACK_KEPT
         : holders?.includes(name) ? "a running process reported this version"
         : holders?.some(version => version === undefined || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) ? "a running process did not report a valid version"
         : retainedSetReason(id, path, processHolds.forSet(path), processHolds.legacy);
@@ -138,11 +138,14 @@ function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holde
   }
 }
 
-/** Reclaim older sets only after selecting this installation's reconciled connector graph. */
+const ROLLBACK_KEPT = "an update can still roll back to it";
+
+/** Reclaim older sets only after selecting this installation's reconciled connector graph. The set an update
+ *  can still roll back to is kept on purpose while that update runs, so it is not reported. */
 export function pruneRetainedConnectorConfig(holders?: readonly (string | undefined)[], report = false): void {
   const kept = report ? new Map<string, string>() : undefined;
   pruneConnectorSets(holders, kept);
-  for (const [path, reason] of kept ?? []) console.error(keptSetLine(path, reason));
+  for (const [path, reason] of kept ?? []) if (reason !== ROLLBACK_KEPT) console.error(keptSetLine(path, reason));
 }
 
 function pruneConnectorSets(holders?: readonly (string | undefined)[], kept?: Map<string, string>): boolean {

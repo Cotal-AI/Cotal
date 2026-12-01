@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 59 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 60 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -18,7 +18,8 @@ import * as auth from "../../auth/dist/index.js";
 //  - a fresh handle forks: the connector receives the native id, the seat joins, and the source
 //    session's bytes are unchanged;
 //  - a seat mode the connector does not offer, or one the seat's runtime cannot run, is refused;
-//  - revision 58's commands keep their digests, and a plain `resume` still reaches the connector as
+//  - revision 58's commands keep their digests except for the revision 60 slot-limit status and
+//    preservation input, and a plain `resume` still reaches the connector as
 //    the value it names.
 const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
 const { createServer } = await import("node:http");
@@ -33,6 +34,7 @@ const { startAuthService, grantActor, loadOwnerSecret, deriveOwnerForIdpSubject 
 const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-fixture.js");
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const { nativeRemoteManager } = await import("./_native-remote-manager.js");
+const { claudeSavedSessionFixture } = await import("./_claude-saved-session-fixture.js");
 const { remoteManagerClient, managerClusterArtifacts } = await import("../dist/index.js");
 const managerClusterDocument = () => managerClusterArtifacts().document;
 await import("../../runtime/dist/index.js");
@@ -62,6 +64,7 @@ const root = join(fx.dir, "participant"), controlRoot = join(fx.dir, "control"),
 const project = join(fx.dir, "project"), elsewhere = join(fx.dir, "elsewhere"), store = join(fx.dir, "native-store");
 for (const dir of [join(root, ".cotal", "agents"), controlRoot, join(otherRoot, ".cotal", "agents"), project, elsewhere, store]) mkdirSync(dir, { recursive: true });
 const cwd = realpathSync(project);
+const claudeFork = "claude_fork", claudeFresh = "claude_fresh";
 writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\nagent: sessions-probe\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
@@ -86,7 +89,7 @@ let lists = 0;
 // it, and a rejection or `supported: false` reason that names a native path.
 let storeId = "fixture-store-a", listGate: Promise<void> | undefined, listWaiters = 0, listFailure: string | undefined, listReason: string | undefined;
 const holdListings = () => { let open!: () => void; listWaiters = 0; listGate = new Promise<void>((r) => { open = r; }); return () => { listGate = undefined; open(); }; };
-const launches: { resume?: string; launchOptions?: Record<string, unknown> }[] = [];
+const launches: { resume?: string; resumeFromHandle?: true; launchOptions?: Record<string, unknown> }[] = [];
 const ready = join(fx.dir, "ready"), sink = join(fx.dir, "sink"); writeFileSync(sink, "");
 const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: process.execPath, args: [resolve("implementations/manager/smoke/native-participant-child.mjs")], env: {
   PATH: process.env.PATH!, HOME: process.env.HOME!, TMPDIR: process.env.TMPDIR!, COTAL_HOME: process.env.COTAL_HOME!,
@@ -96,6 +99,7 @@ const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: proc
 } });
 const probe: import("@cotal-ai/core").Connector = {
   kind: "connector", name: "sessions-probe", requires: ["node"], supportsResume: true,
+  supportsLaunchValidation: true,
   seatModes: () => [{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }],
   sessions: { list: async ({ cwd: dir }) => {
     lists++;
@@ -105,7 +109,11 @@ const probe: import("@cotal-ai/core").Connector = {
     return { supported: true, store: storeId, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt, revision }) => ({ id, title, updatedAt, revision, state: "saved" as const })) };
   } },
   buildLaunch: (o) => {
-    launches.push({ resume: o.resume, launchOptions: o.launchOptions });
+    if (o.validateOnly) {
+      if (o.resumeFromHandle && o.launchOptions?.resume !== undefined) throw new Error("saved-session fork source cannot be overridden");
+      return { command: "", args: [] };
+    }
+    launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, launchOptions: o.launchOptions });
     // A fork reads its source and writes only its own new session, as `--resume <id> --fork-session` does.
     if (o.resume !== undefined) writeFileSync(join(store, `fork-of-${o.resume}.jsonl`), readFileSync(transcript(o.resume)));
     return childLaunch(o);
@@ -113,7 +121,7 @@ const probe: import("@cotal-ai/core").Connector = {
 };
 // A connector without saved sessions or a seat-mode selector, whose launch records a plain resume.
 const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-plain", requires: ["node"], supportsResume: true,
-  buildLaunch: (o) => { launches.push({ resume: o.resume, launchOptions: o.launchOptions }); return childLaunch(o); } };
+  buildLaunch: (o) => { launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, launchOptions: o.launchOptions }); return childLaunch(o); } };
 registry.register(probe); registry.register(plain);
 // A runtime that runs seats on this host but not as the pty runtime's local child.
 let paneSpawns = 0;
@@ -136,8 +144,15 @@ let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
 let participant: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let other: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let control: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
+let nativeClaude: Awaited<ReturnType<typeof claudeSavedSessionFixture>> | undefined;
 const callers: Awaited<ReturnType<typeof connect>>[] = [];
 try {
+  const claudeBin = process.env.COTAL_SMOKE_CLAUDE_SAVED_SESSIONS;
+  if (claudeBin) {
+    await import("@cotal-ai/connector-claude-code");
+    nativeClaude = await claudeSavedSessionFixture(claudeBin, fx.dir, cwd);
+    writeFileSync(join(root, ".cotal", "agents", `${claudeFork}.md`), `---\nname: ${claudeFork}\nagent: claude\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
+  }
   await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space: a.space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false }, platformControl: { observeAssignment: async () => assignment } });
@@ -193,8 +208,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 59 under manager.sessions.read",
-    managerClusterDocument().revision === 59 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 60 under manager.sessions.read",
+    managerClusterDocument().revision === 60 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const listed = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
   const items = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
@@ -286,11 +301,17 @@ try {
   saved[1]!.updatedAt = "2026-11-30T12:00:00.000Z";
   await refusedSpawn("stale handle: a session written since it was listed is refused before provisioning", launcher, { resume: items[1]?.handle ?? "ncs1_missing-listing-row-000000000" }, /changed or is gone since it was listed/);
   cell("handles: no refused spawn launched anything or listed without revalidating", launches.length === before.launches && lists > before.sessions, { launches: launches.length, lists });
+  const guarded = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
+  const guardedHandle = guarded.kind === "answered" ? guarded.data.sessions.items[0]?.handle : undefined;
+  cell("handles: the guard fixture lists a real handle", typeof guardedHandle === "string");
+  await refusedSpawn("handles: a native override is refused before provisioning", launcher,
+    { resume: guardedHandle ?? "ncs1_missing-listing-row-000000000", launchOptions: { resume: "another-session" } }, /saved-session fork source cannot be overridden/);
+  cell("handles: no child was built for the refused override", launches.length === before.launches);
 
   // ---- a fork ----------------------------------------------------------------------------------------
   const forked = await call(launcher, "spawn", { name: "forker", cwd: project, events: false, resume: items[0]?.handle ?? "ncs1_missing-listing-row-000000000" }, 60000);
   cell("fork: a fresh handle is accepted", forked.kind === "answered" && forked.data.name === "forker", forked);
-  cell("fork: the connector received the native id, never the handle", launches.at(-1)?.resume === "native-session-alpha", launches.at(-1));
+  cell("fork: the connector received the native id with host-only provenance, never the handle", launches.at(-1)?.resume === "native-session-alpha" && launches.at(-1)?.resumeFromHandle === true, launches.at(-1));
   cell("fork: the seat joined the mesh", await until(() => existsSync(ready)));
   cell("fork: the source session's bytes are unchanged and the fork wrote its own file",
     sha(transcript("native-session-alpha")) === sourceHash && existsSync(join(store, "fork-of-native-session-alpha.jsonl")));
@@ -387,21 +408,83 @@ try {
 
   // ---- old clients -----------------------------------------------------------------------------------
   const r58 = JSON.parse(readFileSync(new URL("./fixtures/manager-r58-digests.json", import.meta.url), "utf8")) as { commands: Record<string, { input: string; output: string; capability: string }> };
-  const now59 = new Map(managerClusterDocument().commands.map((c: any) => [c.name, c]));
-  const drifted = Object.entries(r58.commands).filter(([name, d]) => { const c = now59.get(name) as any; return !c || c.inputDigest !== d.input || c.outputDigest !== d.output || c.capability !== d.capability; }).map(([name]) => name);
-  cell("old clients: every revision-58 command keeps its input and output digests and capability", drifted.length === 0 && now59.size === Object.keys(r58.commands).length + 1, drifted);
+  const now60 = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
+  const drifted = Object.entries(r58.commands).filter(([name, d]) => {
+    const c = now60.get(name);
+    return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation")
+      || (c.outputDigest !== d.output) !== (name === "status") || c.capability !== d.capability;
+  }).map(([name]) => name);
+  cell("old clients: only the preservation input and status output digests change, and capabilities stay stable",
+    drifted.length === 0 && now60.size === Object.keys(r58.commands).length + 1, drifted);
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
-  cell("old clients: a plain resume still reaches the connector as the value it names", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id", { legacy, last: launches.at(-1) });
+  cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });
   if (legacySeat.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "plainer", lifecycleUid: legacySeat.data.lifecycleUid } }).catch(() => undefined);
   const noMode = launches.filter((l) => l.launchOptions?.["seat-mode"] === undefined).length;
   cell("old clients: a launch without seat-mode keeps the connector's default", noMode >= 2, launches);
+  if (nativeClaude) {
+    const fixture = nativeClaude;
+    const requests = fixture.requestCount();
+    const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
+    const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
+    const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
+    const body = JSON.stringify(listed);
+    cell("Claude owner: one opaque row without native id, path or transcript text", rows.length === 1 && /^ncs1_[A-Za-z0-9_-]{24,96}$/.test(rows[0]?.handle)
+      && Object.keys(rows[0]).sort().join(",") === "handle,state,title,updatedAt"
+      && ![fixture.source, fixture.profile, fixture.sourceToken, cwd].some((secret) => body.includes(secret)));
+    cell("Claude owner: another folder is empty, and listing makes no provider request", wrongFolder.kind === "answered"
+      && wrongFolder.data.sessions.supported && wrongFolder.data.sessions.items.length === 0 && fixture.requestCount() === requests);
+    const handle = rows[0]?.handle;
+    assert.equal(typeof handle, "string", "Claude did not issue a saved-session handle");
+    const launch = { name: claudeFork, cwd, model: fixture.model, events: false, resume: handle };
+    await refusedSpawn("Claude owner: a different caller cannot use the handle", second, launch, /issued to another caller/);
+    await refusedSpawn("Claude owner: a different folder cannot use the handle", launcher, { ...launch, cwd: elsewhere }, /listed for another directory/);
+    await refusedSpawn("Claude owner: an unknown handle cannot start a seat", launcher,
+      { ...launch, resume: `ncs1_${"B".repeat(32)}` }, /expired|not issued/i);
+    await fixture.withOtherProfile(async () => {
+      const otherList = await call(launcher, "harness-sessions", { agent: "claude", cwd });
+      const otherRows = otherList.kind === "answered" && otherList.data.sessions.supported ? otherList.data.sessions.items : [];
+      cell("Claude owner: the other launch profile independently lists the matching native record", otherRows.length === 1
+        && otherRows[0]?.updatedAt === rows[0]?.updatedAt && otherRows[0]?.handle !== handle);
+      await refusedSpawn("Claude owner: an identical native ID and mtime in another store cannot redeem the handle", launcher, launch, /store|profile/i);
+    });
+    const relist = async (): Promise<string> => {
+      const result = await call(launcher, "harness-sessions", { agent: "claude", cwd });
+      const freshHandle = result.kind === "answered" && result.data.sessions.supported && result.data.sessions.items[0]?.handle;
+      assert.equal(typeof freshHandle, "string", "Claude did not issue a fresh saved-session handle");
+      return freshHandle;
+    };
+    const revisionHandle = await relist();
+    await fixture.replaceSourceAtSameMtime();
+    await refusedSpawn("Claude owner: replacing the record at the same mtime invalidates the handle", launcher,
+      { ...launch, resume: revisionHandle }, /changed or is gone since it was listed/);
+    await refusedSpawn("Claude owner: a raw native flag cannot redirect a handle fork", launcher,
+      { ...launch, resume: await relist(), launchOptions: { resume: "another-session" } }, /raw native launch options/);
+    await refusedSpawn("Claude owner: a saved handle cannot start a structured seat", launcher,
+      { ...launch, resume: await relist(), launchOptions: { "seat-mode": "structured" } }, /requires an interactive seat/);
+    cell("Claude owner: refused spawns made no provider requests", fixture.requestCount() === requests);
+    cell("Claude owner: refused spawns created no fork and left both originals unchanged", await fixture.onlyOriginals());
+    const fork = await call(launcher, "spawn", { ...launch, resume: await relist(), prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
+    cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === claudeFork, fork.kind);
+    cell("Claude owner: the distinct fork has both assistant replies in order", fork.kind === "answered" && await until(() => fixture.hasFork(), 450));
+    cell("Claude owner: the fork's model request carries the saved prefix", fixture.providerSawPrefix(fixture.forkToken, true));
+    cell("Claude owner: the source transcript is byte-for-byte unchanged", await fixture.sourceUnchanged());
+    const fresh = await call(launcher, "spawn", { name: claudeFork, identity: claudeFresh, cwd, model: fixture.model, events: false,
+      prompt: `Reply with ${fixture.freshToken}. ECHO:${fixture.freshToken}` }, 90_000);
+    cell("Claude owner: a fresh launch answers without inheriting the saved prefix", fresh.kind === "answered"
+      && await until(() => fixture.hasFreshSession(), 450) && fixture.providerSawPrefix(fixture.freshToken, false) && await fixture.sourceUnchanged());
+  }
 } catch (error) {
   failed++; console.log(`FAIL fixture: ${(error as Error).stack}`);
 } finally {
   for (const nc of callers) await nc.close().catch(() => {});
-  await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
-  try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
+  try {
+    await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
+  } finally {
+    try { await nativeClaude?.close(); } finally {
+      try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
+    }
+  }
 }
 console.log(`harness sessions: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });

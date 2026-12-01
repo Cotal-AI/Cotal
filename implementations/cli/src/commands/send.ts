@@ -114,7 +114,7 @@ export function sendArguments(args: ParsedArgs): SendInput {
   // Body recovery copies the recipient, so refuse a pasted roster label before offering it.
   if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target))
     throw new CommandFailure("refused", "USAGE_INVALID", "use an agent name or full instance id, not a roster label", {
-      remedy: "list participants with `cotal who --all` using the original space, server, and credential options. Replace only the recipient in the original send with the intended name or full identity",
+      remedy: "run `cotal who --all --json` using the original space, server, and credential options. Find the intended participant in result.items and use its id as the recipient in the original send",
       selfContained: true,
     });
   if (destination.mode === "ask" && values["reply-to"] !== undefined)

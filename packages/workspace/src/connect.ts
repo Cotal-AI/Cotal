@@ -1204,13 +1204,15 @@ export async function preflightOrThrow(target: MeshTarget, probeCreds?: string, 
     throw workspaceRefusal({ kind: "preflight", failure: "unreachable", target, pruned: false }, { kind: "transient", code: "TARGET_UNAVAILABLE" });
   }
   const r = await preflightTarget(target, probeCreds, (path, error, code) => {
-    if (code === "EISDIR") throw error;
-    const parts = {
+    const parts = code === "EISDIR" ? {
+      message: `the local broker PID file path is a directory: ${path}`,
+      remedy: "inspect the directory at that path before retrying; no broker process state was inferred",
+    } : {
       message: `cannot read the local broker PID file at ${path}`,
       remedy: "check that this account can read the PID file and enter its parent directories, then retry",
     };
     throw new ConnectRefusal(`✗ ${parts.message}`, `  ${parts.remedy}`, {
-      code: "PERMISSION_DENIED", cause: error, native: { code }, parts, target: { space: target.space, root: target.root },
+      code: code === "EISDIR" ? "CONFLICT" : "PERMISSION_DENIED", cause: error, native: { code }, parts, target: { space: target.space, root: target.root },
     });
   });
   if (r.ok) return;

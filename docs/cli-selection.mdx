@@ -531,8 +531,9 @@ while a space is selected. Both the listing and the optional clear command keep 
 automatically. When the selection differs from the folder's space, `use` names both, even if
 the folder's space is prepared and has not started. With an explicit selection, the hint names
 `--space <name>` and `cotal use --clear`. In `use --json`, `folder` identifies the local folder's
-space without changing the selection. `cotal space` and `cotal status` mark the folder as the target
-only when no explicit selection overrides it.
+space without changing the selection. If a folder only holds legacy broker records for multiple
+space accounts, `use` saves the selection and reports `folder: null` in JSON. `cotal space` and
+`cotal status` mark the folder as the target only when no explicit selection overrides it.
 If `use <space>` cannot list the prepared spaces folder, it keeps the saved selection. A permission denial exits 2 with `PERMISSION_DENIED`. A file where the directory belongs exits 1 with `SCHEMA_INVALID`.
 A selection that names a space no longer registered is reported with a
 `SELECTION_NOT_REGISTERED` warning by `use` and `space`, and stays until `use` changes it.
@@ -541,7 +542,8 @@ If a directory occupies a saved selection file's path, either repair moves the d
 `use --clear` removes the selection, so a command targets its folder's space again. Its receipt
 names the space that was selected, and `--json` gives `current: null` with that `previous`. With
 nothing selected it is a `no-op`, exit 0. In both cases, `folder` identifies the local folder's
-space or is null when none is recorded. If the folder's space cannot be read, the command still
+space or is null when the folder names no single space, including when it holds several legacy
+accounts. If the folder's space cannot be read, the command still
 succeeds, reports a warning, and sets `folder` to null in JSON. `use --clear` takes no space name.
 A space stays selected through its `cotal down`: `use` then reports it as stopped, with its last
 operation, such as `` `cotal down`, completed ``, and names `cotal up` in its root. This also applies
@@ -1388,7 +1390,7 @@ The JSON `spaceStreams.root` and `spaceStreams.stack` fields are `null` in that 
 When permission to read a selected local space's broker PID file is denied, `status` keeps the
 rest of the report and exits `4`. The warning names the unreadable record, and Next says which
 permissions to restore. A roster read that needs the same file refuses with `PERMISSION_DENIED`.
-Check that your account can read the file and enter its parent directories. The registration is kept.
+Check that your account can read the file and enter its parent directories. If `ps` or `history` finds a directory at the broker PID file path, it refuses with `CONFLICT` (exit 2) and names the path to inspect. The directory and registration are left untouched.
 A failed connection does not establish that the broker process stopped.
 
 
@@ -1509,6 +1511,8 @@ That exit replaces the report's own, so a partial report followed by a clean pas
   failure in its facts, even if that URL is reachable.
   For a locally owned stack, a missing or dead broker process is `absent`, not `not-serving`.
   A cleanly stopped controller target reports `absent` and exits `1` without dialing another space.
+  If the check cannot enter a prepared project's directory, it reports `refused` and exits `3`.
+  Restore access and repeat the check to learn the stack's state.
   If the home records for a broker-only open stack are missing and the project journal verifies
   its broker process is running, the component check reports `target refused` and exits `3`.
   It names the running process and points to `cotal down --dry-run` in the project because it

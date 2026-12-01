@@ -956,9 +956,13 @@ connector uses the same recovery. A pending frame that the broker stored before 
 was lost is settled as published when the broker's two-minute duplicate window still holds its id,
 or when the seat may read its own event channel and that frame is the newest one there. Otherwise
 the plane halts, because nothing proves the frame at the tip is that frame.
-Before a new thread publishes, it also settles pending frames in earlier thread logs under the
-same principal and state root. Their frozen ids and expectations are preserved. A new thread
-does not discard an ended session's pending frame or publish against its stale subject record.
+Before a new thread publishes, it also settles pending frames in readable, valid earlier thread
+logs under the same principal and state root. It preserves their frozen ids and expectations.
+When the shared subject record is already available, the connector can skip an earlier thread's
+malformed log or invalid pending frame. It logs the skip, leaves the file intact, and still
+refuses to resume that thread from the same file.
+A symlinked thread directory, a linked or non-regular log file, or a read error such as
+permission denied still blocks startup for new threads.
 A local unacknowledged frame lets startup reach that recovery even when no acknowledgement has
 yet been recorded. A state root with no such frame and no acknowledged frontier still refuses
 when the broker retains this principal's events.

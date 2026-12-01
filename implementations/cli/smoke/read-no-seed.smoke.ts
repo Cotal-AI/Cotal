@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { resolveComspec, resolveOnPath } from "@cotal-ai/workspace";
+import { recoveryProcessStartToken, resolveComspec, resolveOnPath } from "@cotal-ai/workspace";
 import { displayCmd } from "../src/lib/self-exec.js";
 import { shellWord } from "../src/lib/endpoint-errors.js";
 
@@ -68,6 +68,21 @@ function sandbox() {
   writeFileSync(receipt, "null");
   const cleared = json();
   check("a cleared recovery receipt is a complete read", cleared.status === 0 && cleared.doc.outcome === "ok" && cleared.doc.result.reconciliation.kind === "none");
+
+  const manifest = join(home, ".config", "cotal", "extensions", "extensions.json");
+  mkdirSync(dirname(manifest), { recursive: true });
+  writeFileSync(manifest, "{}");
+  const inventoryOnly = json().doc.error.remedy;
+  const owner = { pid: process.pid, start: recoveryProcessStartToken(process.pid), nonce: "fixture" };
+  const active = { v: 1, phase: "replacing", previous: "1.0.0", installed: "2.0.0", target: "2.0.0", recordedAt: new Date().toISOString(), reason: "fixture", owner };
+  for (const [label, body] of [["active", JSON.stringify(active)], ["unreadable", "{}"]] as const) {
+    writeFileSync(receipt, body);
+    const { status, doc } = json();
+    const first = doc.result.reconciliation.instruction;
+    check(`version gives ${label} recovery before extension repair`, status === 4 && first.includes(label === "active" ? "Wait for it to finish" : "update --self")
+      && inventoryOnly.includes("ext seed --repair") && doc.error.remedy === `${first} If the inventory is still unreadable after update recovery: ${inventoryOnly}`
+      && readFileSync(receipt, "utf8") === body && readFileSync(manifest, "utf8") === "{}");
+  }
 }
 
 if (process.platform === "win32") {
