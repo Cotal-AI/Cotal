@@ -189,7 +189,9 @@ work is not delivery. A notice not yet sent and a brief not yet handed over are 
 they are released, for the recorded initiator of the turn, which for a run is the run's actor
 with its inherited forbids, and the exact target. A pull by the target
 does not turn the brief into a reply to that pull (`implementations/manager/src/turn-relay.ts:411-459`).
-What was already handed over is not recalled.
+What was already handed over is not recalled. What is refused at release is settled for whoever
+started it through the outcome that work already has, with a generic reason and nothing about the
+target or the rule. It does not wait for a deadline, and it wakes nobody.
 
 A mention in a post on a channel is two things. The post is ambient content for everyone who reads
 the channel, the target included. The wake is directed. In a space that mediates messages a client
@@ -506,9 +508,12 @@ each.
 | No other agent reaches my agent at all | 1: forbid `discover` on the agent, `who` all agents `except` my own. Hidden means no message, no role request released to it, no call addressed to it. A `message` forbid alone leaves the agent visible |
 | The same for one endpoint I own | 1 more per endpoint. An `owner` selector takes every endpoint of that service owner, which is wider than the endpoints one agent serves |
 | Keep Ana out of `payroll` | 1: forbid `read` on the channel. Add a `post` forbid to stop her posting, and `discover` to hide the name |
+| I may not act on my own agents, except these | 1: forbid `message` on my agents for myself, `except` those. It covers agents I launch later, so my session's credential lists the agents I may act on and is issued again at each launch before the new agent is reachable |
 
 An exception shapes the forbid and grants nothing. In a closed space the excepted team still needs a
-grant. One worked example with names, rules and the resulting rows goes into the SPEC text.
+grant. Rules and tags stay with a channel's name, so deleting a channel deletes its messages and its
+memberships and none of its rules. A client says so where a person deletes one. One worked example with
+names, rules and the resulting rows goes into the SPEC text.
 
 ## Enforcement
 
@@ -528,6 +533,12 @@ Each action is enforced in one of two ways, declared per kind and action.
 | A command on the principal route (§13.21) | Compiled | Broker |
 | `template` `launch`, `tags`, `access` | Mediated | Authority |
 
+An agent's event channel has two rails on main: its posts on the chat rail and its payloads on a rail
+of their own, which the agent may publish to whatever its channel grants say
+(`packages/core/src/provision-permissions.ts:747-757`). `read` and `post` on an event channel each cover
+both rails. A `post` forbid takes away the agent's publish row on both, and a `read` decision covers the
+payload read with the channel read.
+
 Seven rules hold for every row:
 
 1. **One evaluator.** Compiled rows, a mediator's check, a listing, a preview and an explanation all
@@ -535,36 +546,36 @@ Seven rules hold for every row:
    a list (SpiceDB CVE-2022-21646, OpenFGA PR 3350). Every list path gets a test with "everyone except
    one".
 2. **Size.** A change with no compiled effect is never refused for size. A compiled path keeps the
-   precommit refusal of §15.5: when the rows a rule needs would not fit the credential, the write is
-   refused, nothing is stored, and the writer is told why. A compiled set is lowered as the smaller of
-   an allow list and a wildcard with deny rows, which §15.4 permits when every bound is kept. One bound
-   is about later members: a wildcard is kept only where a target that appears later would be allowed by
-   the rules as they stand. A loss of access that nobody wrote, such as a retirement or a lapse, has no
-   write to refuse and is never left in force. Where its exact rows would not fit, the authority issues
-   a credential that fits and allows nothing the decision forbids, by leaving out the whole row being
-   narrowed. That principal then holds less than its rules allow. Its credential is fenced and usable.
-   It is recorded as reduced, which is a different state from a change whose enforcement is not
-   confirmed (§15.5), and shown to its owner and the space owner until someone makes room. A hide is the
-   exception: it is lowered by omission wherever the allowed set can be listed, as "Hidden and absent at
-   the broker" says, even when deny rows would be smaller. Instance admission may narrow a broker route
-   the ceiling already holds. It cannot create a missing route or widen the ceiling. Denial, omission of
-   a row and mediation are three different things and the SPEC text keeps them apart. How many rows fit
-   was measured on main for Cotal issue 11670. A managed agent with no explicit grant already carries a
-   signed credential of 14,781 B. The 16,384 B of §13.9 is a reference figure that the callout path does
-   not check: a credential of 16,385 B was issued and its client connected. What refuses today is the
-   sealed callout response at 263,168 B by default and the broker's `max_payload`, and the static mint
-   path at 65,024 B. Above the baseline, 16,384 B leaves room for 9 exact posts, or 3 complete channel
-   reads, or 5 exact DM recipients, or 2 held roles, or 2 endpoint commands of three rows. A bound of
-   65,024 B on the signed credential leaves room for 296 exact posts, or 151 complete channel reads, or
-   180 exact DM recipients, or 92 held roles, or 68 such endpoint commands. The 263,168 B limit leaves
-   room for about 1,074 exact posts, 551 complete channel reads, 335 held roles or 249 such endpoint
-   commands. An idle connected client added about 0.25 MiB to the broker's memory with a credential of
-   16,384 B, 0.6 MiB at 65,024 B and 1.6 MiB at the transport limit, measured over 64 clients as growth
-   of the whole process. On the measurement's closed set of channels, 12 exact post allows do not fit
-   under 16,384 B even once, while a wildcard with one deny that admits the same set fits 4 times. That
-   compares sizes on a fixed catalogue. The two forms are not interchangeable for a rule over names,
-   because a wildcard also covers names created later. Which bound the size rule enforces is decision
-   13.
+   precommit refusal of §15.5, against the bound that decision 13 records for the space: when the rows a
+   rule needs would not fit the credential, the write is refused, nothing is stored, and the writer is
+   told why. A compiled set is lowered as the smaller of an allow list and a wildcard with deny rows,
+   which §15.4 permits when every bound is kept. One bound is about later members: a wildcard is kept
+   only where a target that appears later would be allowed by the rules as they stand. A loss of access
+   that nobody wrote, such as a retirement or a lapse, has no write to refuse and is never left in
+   force. Where its exact rows would not fit, the authority issues a credential that fits and allows
+   nothing the decision forbids, by leaving out the whole row being narrowed. That principal then holds
+   less than its rules allow. Its credential is fenced and usable. It is recorded as reduced, which is a
+   different state from a change whose enforcement is not confirmed (§15.5), and shown to its owner and
+   the space owner until someone makes room. A hide is the exception: it is lowered by omission wherever
+   the allowed set can be listed, as "Hidden and absent at the broker" says, even when deny rows would
+   be smaller. Instance admission may narrow a broker route the ceiling already holds. It cannot create
+   a missing route or widen the ceiling. Denial, omission of a row and mediation are three different
+   things and the SPEC text keeps them apart. How many rows fit was measured on main for Cotal issue
+   11670. A managed agent with no explicit grant already carries a signed credential of 14,781 B. The
+   16,384 B of §13.9 is a reference figure that the callout path does not check: a credential of 16,385
+   B was issued and its client connected. What refuses today is the sealed callout response at 263,168 B
+   by default and the broker's `max_payload`, and the static mint path at 65,024 B. Above the baseline,
+   16,384 B leaves room for 9 exact posts, or 3 complete channel reads, or 5 exact DM recipients, or 2
+   held roles, or 2 endpoint commands of three rows. A bound of 65,024 B on the signed credential leaves
+   room for 296 exact posts, or 151 complete channel reads, or 180 exact DM recipients, or 92 held
+   roles, or 68 such endpoint commands. The 263,168 B limit leaves room for about 1,074 exact posts, 551
+   complete channel reads, 335 held roles or 249 such endpoint commands. An idle connected client added
+   about 0.25 MiB to the broker's memory with a credential of 16,384 B, 0.6 MiB at 65,024 B and 1.6 MiB
+   at the transport limit, measured over 64 clients as growth of the whole process. On the measurement's
+   closed set of channels, 12 exact post allows do not fit under 16,384 B even once, while a wildcard
+   with one deny that admits the same set fits 4 times. That compares sizes on a fixed catalogue. The
+   two forms are not interchangeable for a rule over names, because a wildcard also covers names created
+   later. Which bound the size rule enforces is decision 13.
 3. **Who is reissued.** Reissue follows the paths a change touches, not the rule's action. A change
    whose whole effect lies on mediated paths reissues nobody. The whole effect includes what the change
    implies through "hidden means unreachable", through inheritance from a launcher and through tags. A
@@ -887,12 +898,15 @@ from one of its callers removes that caller's `call` and `describe` rows, under 
   is the target. Each `owner` and `grant` row a caller holds is narrowed by the decision for that
   command: `message` for a command that acts on its target, visibility for one that only reads. A
   `grant` row names one target and its lifecycle, and a narrowing keeps that pin or leaves the row
-  out. An `owner` row spans every agent of the caller's owner. On main only a person's own session
-  holds one, or the owner's caller on a static space (`provision-permissions.ts:174-181`, §13.21). A
-  person always discovers their own agents, so an `owner` row is never narrowed for a hide. It is
-  narrowed only where that person may not `message` some of their agents, in one of two ways. Where
-  the rules as they stand would allow every agent launched later, the `owner` row stays and each
-  forbidden agent gets a deny row for its actor on each acting command. The deny names the actor and
+  out. An `owner` row spans every principal of the caller's owner that serves the route: the owner's
+  agents, and the person's other sessions, which serve it too (`provision-permissions.ts:168-180`).
+  On main only a person's own session holds one, or the owner's caller on a static space (§13.21). A
+  person always discovers their own agents and themselves, so an `owner` row is never narrowed for a
+  hide. It is narrowed only where that person may not `message` some of those targets, in one of two
+  ways. A session of a person is decided as `message` to that person, so a rule that keeps a person
+  from messaging themselves takes their other sessions out of the row. Where
+  the rules as they stand would allow every target that appears later, the `owner` row stays and each
+  forbidden target gets a deny row for its actor on each acting command. The deny names the actor and
   every lifecycle, so it holds across the agent's restarts and reissues nobody when another agent
   restarts. It is taken off under the alias fence of §15.5 when the alias is released. Otherwise a
   wildcard would reach a new agent before any rule allowed it. That is so when a forbid covers agents
