@@ -127,6 +127,15 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("mcp: needs-auth, connecting, and an unreported status reads unknown with no enabled flag",
     ab.oauth?.connection === "needs-auth" && ab.starting?.connection === "connecting" && ab.gone?.connection === "unknown" && ab.gone.origin === "configured" && !("enabled" in ab.gone) && !("tools" in ab.gone), a.items);
   check("mcp: a server the config does not name is profile scope, and no origin URL is shown", ab.oauth?.scope === "profile" && !JSON.stringify(a).includes("example.com"), ab.oauth);
+  // A server the config names, from a layer Codex reports no origin for or one this seat cannot place, is left out, not guessed.
+  const unplaced = new FakeHost({ ...base(), "config/read": () => {
+    const c = structuredClone(fixtures["config/read"]) as { origins: Record<string, { name: { type: string } }> };
+    for (const k of Object.keys(c.origins)) if (k.startsWith("mcp_servers.web.")) delete c.origins[k];
+    for (const [k, v] of Object.entries(c.origins)) if (k.startsWith("mcp_servers.broken.")) v.name.type = "someFutureLayer";
+    return c;
+  } });
+  const placed = (await page(laneFor(unplaced), "mcp")).items.map((r) => r.title);
+  check("mcp: a configured server whose layer is unreported or unknown is left out", JSON.stringify(placed) === JSON.stringify(["fixture"]), placed);
 }
 
 // ---- extensions -------------------------------------------------------------------------------------
@@ -222,6 +231,14 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   const hooks = await page(laneFor(new FakeHost(base())), "hooks");
   check("hooks: the session-start hook names its event, handler kind and trust, not its command, path or hash",
     hooks.items.length === 1 && hooks.items[0]?.event === "sessionStart" && hooks.items[0].scope === "session" && hooks.items[0].editable === false && hooks.items[0].enabled === true && hooks.items[0].description === "Runs a command, not trusted" && leaks(hooks).length === 0, hooks.items);
+  const sources = new FakeHost({ ...base(), "hooks/list": () => {
+    const h = structuredClone(fixtures["hooks/list"]) as { data: { hooks: Record<string, unknown>[] }[] };
+    const one = h.data[0]!.hooks[0]!;
+    h.data[0]!.hooks = [{ ...one, key: "k-mdm", source: "mdm" }, { ...one, key: "k-unknown", source: "unknown" }, { ...one, key: "k-managed", source: "user", isManaged: true }];
+    return h;
+  } });
+  const scoped = (await page(laneFor(sources), "hooks")).items.map((r) => r.scope);
+  check("hooks: a managed source is managed, a source the seat cannot place is left out", JSON.stringify(scoped) === JSON.stringify(["managed", "managed"]), scoped);
 }
 
 // ---- failures, staleness, and the driver's read gate --------------------------------------------

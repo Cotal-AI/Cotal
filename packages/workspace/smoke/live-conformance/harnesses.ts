@@ -405,6 +405,7 @@ export function claudeStructured(provider: MockProvider | undefined): Harness {
         projects: { [dirs.cwd]: { hasTrustDialogAccepted: true } },
         mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
       });
+      if (route() === "mock") mkdirSync(join(dirs.home, ".claude", "projects"), { recursive: true });
       return { ...setup, env: { ...setup.env, ...(route() === "mock" ? { ENABLE_TOOL_SEARCH: "false" } : {}) }, launchOptions: { ...setup.launchOptions, "seat-mode": "structured" } };
     },
   };

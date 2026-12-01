@@ -50,6 +50,8 @@ import { loadSysPair, observerTenancyProblem, repairAdvice, tornRotationProblem,
 export interface ScanTarget {
   /** The mesh root resolved ONCE at daemon start — never re-resolved per request. */
   root: string;
+  /** Whether each connection opened for the scan or kick must require TLS. */
+  tls: boolean;
   /** The operator named {@link root} with `--root`, so no cwd walk chose it and there is no walk to
    *  re-check it against per request. */
   named?: boolean;
@@ -199,12 +201,13 @@ export async function executeEvictions(server: string, target: ScanTarget, princ
   const sys = await loadCheckedSys(target, verb, "observer");
   return evictDeniedPrincipalsWithCreds({
     servers: server,
+    tls: target.tls,
     observerCreds: sys.observer,
     accountId,
     principals,
     ...(connections !== undefined ? { options: { connections } } : {}),
     ...(authority !== undefined
-      ? { kick: (t: KickTarget) => authority.kick({ accountId, observerCreds: sys.observer, target: t }) }
+      ? { kick: (t: KickTarget) => authority.kick({ accountId, observerCreds: sys.observer, target: t, tls: target.tls }) }
       : { openEvictor: async () => (await loadCheckedSys(target, verb, "both")).evictor as string }),
   });
 }
@@ -233,6 +236,7 @@ export async function executePlaneLiveness(server: string, target: ScanTarget, q
   const sys = await loadCheckedSys(target, "planeConnLiveness", "observer");
   return observePlaneLivenessWithCreds({
     servers: server,
+    tls: target.tls,
     observerCreds: sys.observer,
     accountId,
     query: { ledger: q.ledger, records: q.records },
@@ -268,6 +272,7 @@ export async function executePrincipalLiveness(server: string, target: ScanTarge
   const sys = await loadCheckedSys(target, "principalLiveness", "observer");
   return observePrincipalLivenessWithCreds({
     servers: server,
+    tls: target.tls,
     observerCreds: sys.observer,
     accountId,
     principal: wanted,

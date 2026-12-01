@@ -848,7 +848,7 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   for (const name of ["plain.yaml", "my team.yaml"]) writeFileSync(join(work, name), "");
   const env = { ...HOST_ENV, HOME: s.home, XDG_CONFIG_HOME: s.xdg, COTAL_HOME: join(s.home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", PATH: `${bin}:${process.env.PATH ?? ""}` };
   const drive = (shell: string, script: string) => spawnSync(shell, shell === "bash" ? ["--norc", "--noprofile", "-c", script] : ["-f", "-c", script], { cwd: work, env, encoding: "utf8", timeout: 60_000 });
-  const bash = (words: string, fnArgs = "") => drive("bash", `source <(cotal completion script bash); COMP_WORDS=(${words}); COMP_CWORD=$(( \${#COMP_WORDS[@]} - 1 )); _cotal_complete ${fnArgs}; printf '%s\\n' "\${COMPREPLY[@]}"`);
+  const bash = (words: string, fnArgs = "", line = "") => drive("bash", `source <(cotal completion script bash); COMP_WORDS=(${words}); COMP_CWORD=$(( \${#COMP_WORDS[@]} - 1 )); COMP_LINE=${JSON.stringify(line)}; COMP_POINT=\${#COMP_LINE}; _cotal_complete ${fnArgs}; printf '%s\\n' "\${COMPREPLY[@]}"`);
   const files = bash(`cotal team check ""`);
   check("bash completes file names where the value takes a path, one per file", files.status === 0 && files.stdout.split("\n").filter(Boolean).sort().join("|") === "my team.yaml|plain.yaml", { status: files.status, stdout: files.stdout, stderr: files.stderr.slice(0, 300) });
   const prefix = bash("cotal team check pl");
@@ -863,6 +863,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("bash does not offer paths for the daemon's provider URL", idp.status === 0 && idp.stdout.trim() === "", { status: idp.status, stdout: idp.stdout });
   const prepared = s.run(["space", "create", "completion-check", "--root", work]);
   check("fixture: prepare a space for bash persona completion", prepared.status === 0, shown(prepared));
+  const role = "cotal send --space completion-check --role";
+  for (const suffix of ["", "d"]) {
+    const attached = bash(`${role} = ${suffix}`, "", `${role}=${suffix}`);
+    check(`bash returns only the role suffix for an attached value '${suffix}'`, attached.status === 0 && attached.stdout === "default\n", shown(attached));
+  }
+  const spaced = bash(`${role} = d`, "", `${role} = d`);
+  check("bash does not join a separate equals sign to a role", spaced.status === 0 && !spaced.stdout.includes("default"), shown(spaced));
   writeFileSync(join(work, ".cotal", "agents", "two words.md"), "---\nname: release-check\n---\nReview the release.\n");
   const persona = bash("cotal persona show --space completion-check tw");
   check("bash completes a persona selector with spaces as one candidate", persona.status === 0 && persona.stdout === "two words\n", shown(persona));

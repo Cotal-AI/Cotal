@@ -38,7 +38,7 @@ childlessRuntime((manager as unknown as { runtime: Runtime }).runtime, join(root
   (spec) => spec.command === process.execPath && JSON.stringify(spec.args) === JSON.stringify([...delay.args, stub, space]));
 (manager as unknown as { staticLifecycleEvict?: (principal: string) => Promise<EvictionResult> }).staticLifecycleEvict =
   (principal) => evictDeniedPrincipalWithCreds({
-    servers,
+    servers, tls: false,
     observerCreds: process.env.REPRO_OBSERVER_CREDS!,
     evictorCreds: process.env.REPRO_EVICTOR_CREDS!,
     accountId: process.env.REPRO_ACCOUNT_ID!,

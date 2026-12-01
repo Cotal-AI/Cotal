@@ -204,6 +204,12 @@ A Claude saved-session handle starts an interactive fork. It cannot start a stru
 combined with raw native launch options. Claude gives the fork a new session and leaves the source
 unchanged.
 
+A running structured Claude Code 2.1.332 seat on Linux can offer read-only `sessions` and `history`
+in `native-controls` when its local profile already has a session store at launch. These owner reads
+use the seat's exact working directory and profile. Session rows have generic titles and opaque IDs.
+Read `sessions` first, then pass a row's ID as the `resourceId` for `history`. History shows bounded
+user and assistant text, not tool payloads or reasoning. These reads do not resume or change a session.
+
 `spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
 provisioned. It also refuses any value but the default on a runtime that does not run the seat as
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved

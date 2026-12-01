@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import {
   MeshAgent, briefing, configFromEnv, controlFromEnv, eventPlaneArmed, scrubLaunchMaterial, startControlServer,
   type AgentCommand, type AgentTurn, type CommandDispatcher, type NativeDispatcher,
@@ -12,6 +12,7 @@ import { StructuredEvents } from "./structured-events.js";
 import { structuredNative } from "./structured-native.js";
 import { StructuredPrompts } from "./structured-prompts.js";
 import { StructuredSeat } from "./structured-seat.js";
+import { bindStructuredSessionReads } from "./structured-session-reads.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
 
 function diagnostic(message: string): void {
@@ -70,11 +71,14 @@ async function runStructuredHost(): Promise<void> {
   scrubLaunchMaterial();
   let seat: StructuredSeat | undefined;
   const threadId = randomUUID();
+  const childEnv = structuredChildEnv(plan);
+  const sessions = await bindStructuredSessionReads(process.cwd(), childEnv,
+    join(import.meta.dirname, "structured-session-reader.mjs"), threadId).catch(() => undefined);
   let transport: ClaudeStructuredTransport | undefined;
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
-  }, () => seat?.options.permissionMode);
+  }, () => seat?.options.permissionMode, sessions);
   const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native);
   const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true });
   let events: StructuredEvents | undefined;
@@ -114,7 +118,7 @@ async function runStructuredHost(): Promise<void> {
     await once(controlServer, "listening");
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }
-    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, "--session-id", threadId, "--mcp-config", tools.path], structuredChildEnv(plan),
+    transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, "--session-id", threadId, "--mcp-config", tools.path], childEnv,
       (frame) => seat?.frame(frame), (error) => close(error.message));
     const reply = await transport.ask({ subtype: "initialize", appendSystemPrompt: briefing(config, "claude-code") });
     checkInitialization(reply, plan);
