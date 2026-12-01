@@ -3,7 +3,9 @@
  *
  * A released Claude or Codex plugin runs `cotal app-identity reap --space <space>` from its own CLI
  * when it connects, over the same `app-identities` folder this version writes. This cell writes one
- * record of each kept shape with the current CLI, lets each consumer exit, runs the released reap,
+ * record of each kept shape with the current CLI (proof, proofless with and without an account, a
+ * proofless record whose raw secret this version discarded, and a pending request), lets each
+ * consumer exit, runs the released reap,
  * and then requires that a record and its grant end together: a record the released CLI cannot read
  * keeps its grant and its files, a record it retires is gone only after the authority reports the
  * exact lifecycle terminal, and the current CLI can still retire everything that stays.
@@ -32,9 +34,10 @@ interface LegacyReapContext {
   check(name: string, condition: unknown, detail?: unknown): void;
 }
 
-type Saved = { requestId: string; token: string; proof?: unknown; accountKey?: string; remote: { material?: { actor: string; lifecycleUid: string } } };
+type Saved = { requestId: string; token: string; proof?: unknown; accountKey?: string; tokenHashOnly?: true; remote: { material?: { actor: string; lifecycleUid: string } } };
 
 const shapes = [
+  { session: "legacy-reap-released", name: "legacy_reap_released", login: "subject", resume: false, released: true },
   { session: "legacy-reap-proof", name: "legacy_reap_proof", login: "subject", resume: true },
   { session: "legacy-reap-account", name: "legacy_reap_account", login: "subject", resume: false },
   { session: "legacy-reap-no-subject", name: "legacy_reap_no_subject", login: "none", resume: false },
@@ -74,6 +77,15 @@ export async function observeLegacyReap(o: LegacyReapContext): Promise<void> {
       authority.availability.resume = true;
       saveIdpSession(o.home, o.idpUrl, login);
     }
+    // The current CLI's own reap keeps a dead proofless consumer's approval and discards its raw
+    // secret. It runs before the other shapes exist, so it changes only this one.
+    if ("released" in shape) {
+      const kept = record(shape.session)!;
+      await o.cliVia(["reap", "--space", o.space]);
+      o.check("the current reap keeps a stopped proofless approval and discards its raw secret", record(shape.session)?.requestId === kept.requestId &&
+        record(shape.session)?.tokenHashOnly === true && !existsSync(join(o.recordDir(shape.session), "actor.token")) &&
+        await o.granted(kept.remote.material!.actor), record(shape.session));
+    }
   }
 
   const before = new Map<string, Saved | undefined>(shapes.map((shape) => [shape.session, record(shape.session)]));
@@ -105,7 +117,7 @@ export async function observeLegacyReap(o: LegacyReapContext): Promise<void> {
     if (after) {
       o.check(`${session}: a record the released reap kept still holds its grant and unchanged files`,
         grant && o.footprint(actor) === "live" && JSON.stringify(after) === JSON.stringify(r) &&
-        existsSync(join(o.recordDir(session), "actor.token")) && existsSync(join(o.recordDir(session), "sentinel.creds")), { after, grant });
+        (!!after.tokenHashOnly || existsSync(join(o.recordDir(session), "actor.token"))) && existsSync(join(o.recordDir(session), "sentinel.creds")), { after, grant });
     } else {
       o.check(`${session}: a record the released reap removed has its exact lifecycle retired at the authority`,
         !grant && o.footprint(actor) === "terminal" && !existsSync(o.recordDir(session)), { grant, phase: o.footprint(actor) });
