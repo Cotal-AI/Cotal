@@ -72,6 +72,7 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
   let state: ServiceEndpointRenewalState = { state: "idle" };
   let sentinelCreds: string | undefined;
   let inflight: Promise<Shared> | undefined;
+  let possessionRetryAt = 0;
   let closed = false;
   const abort = new AbortController();
 
@@ -95,6 +96,9 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
     state = { state: "unavailable", ...(cause ? { cause } : {}), ...(reason ? { reason } : {}) };
     throw new Error(sentence);
   };
+  const possessionWait = () => Object.assign(new Error("the space could not verify the computer assertion; the next pull retries it"), {
+    retryAfterSeconds: Math.max(0, possessionRetryAt - Date.now()) / 1000,
+  });
 
   /** The stored record, with any store or parse failure reported as fixed text. */
   async function readRecord(): Promise<RenewalRecord> {
@@ -125,6 +129,11 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
     }
     const r = answer!.result;
     if (r.state === "denied") {
+      if (computerAssertion && r.reason === "computer-possession-invalid") {
+        possessionRetryAt = Date.now() + 30_000;
+        state = { state: "unavailable", reason: r.reason };
+        throw possessionWait();
+      }
       if (computerAssertion && Object.hasOwn(computerAssertionRefusals, r.reason))
         outage("the space could not verify the computer assertion; the next pull retries it", undefined, r.reason);
       if (TRANSIENT.has(r.reason)) outage(`service renewal is unavailable (${r.reason}); the next pull replays the same request`);
@@ -146,6 +155,7 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
   const shared = (): Promise<Shared> => {
     if (closed) return Promise.reject(new Error("service renewal is closed"));
     if (state.state === "ended") return Promise.reject(new Error(`service renewal ended (${state.reason}); nothing more will be requested for this registration`));
+    if (Date.now() < possessionRetryAt) return Promise.reject(possessionWait());
     inflight ??= pull().finally(() => { inflight = undefined; });
     return inflight;
   };

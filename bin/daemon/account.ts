@@ -27,7 +27,7 @@ async function refreshComputerAssertions(owners: ReadonlySet<string>, contexts: 
     if (!context || context.state.mode !== "account") return;
     await context.work;
     context.lastHeartbeat = 0;
-    context.lastAssertionAttempt = 0;
+    delete context.assertionRetryAt;
     context.retryAt = 0;
     await settle(owner);
   }));

@@ -13,6 +13,8 @@ const ACCOUNT_RETRY_EARLY_WINDOW_MS = 600_000;
 const ACCOUNT_RETRY_CEILING_MS = 300_000;
 /** A Cloud problem stays quiet for the first minute, then names itself. */
 export const ACCOUNT_CLOUD_QUIET_MS = 60_000;
+const ASSERTION_REFRESH_MS = 5000;
+const ASSERTION_MISS_RETRY_MS = 30_000;
 
 export type AccountCloudReason = "refused" | "unreachable" | "rate-limited";
 
@@ -91,7 +93,7 @@ export interface AccountPollContext {
   etag?: string;
   lastHeartbeat: number;
   assertionSupport?: boolean;
-  lastAssertionAttempt?: number;
+  assertionRetryAt?: number;
   assertionKeyWarning?: string;
   sentHosting?: string;
   sentAck?: string;
@@ -113,11 +115,10 @@ interface AccountPollHooks {
 function prepareAssertion(assertion: ReturnType<typeof machineAssertionHeartbeat>, context: AccountPollContext) {
   try {
     const prepared = assertion?.prepare();
-    if (prepared) { context.lastAssertionAttempt = Date.now(); delete context.assertionKeyWarning; }
+    if (prepared) delete context.assertionKeyWarning;
     return prepared;
   } catch (error) {
     if (!(error instanceof ComputerDeviceKeyError)) throw error;
-    context.lastAssertionAttempt = Date.now();
     context.assertionKeyWarning = error.message;
     return undefined;
   }
@@ -165,7 +166,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   // A new repair ack goes out on this poll, not at the next minute's heartbeat.
   const assertion = machineAssertionHeartbeat(home, account, machineId, spaces.map(row => row.slug), context.assertionSupport === true);
   if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)
-    || (assertion?.refresh && Date.now() - (context.lastAssertionAttempt ?? 0) >= 5000)) {
+    || (assertion?.refresh && Date.now() >= (context.assertionRetryAt ?? 0))) {
     context.abort.signal.throwIfAborted();
     const sentName = name;
     const prepared = prepareAssertion(assertion, context);
@@ -178,7 +179,10 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
     context.assertionSupport = result.computerAssertion === "v1";
     context.abort.signal.throwIfAborted();
-    if (context.assertionSupport) assertion?.accept(body, prepared?.key);
+    if (assertion?.requested) {
+      const refreshed = context.assertionSupport && assertion.accept(body, prepared?.key);
+      context.assertionRetryAt = Date.now() + (refreshed ? ASSERTION_REFRESH_MS : ASSERTION_MISS_RETRY_MS);
+    }
     context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();

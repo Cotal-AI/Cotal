@@ -99,6 +99,7 @@ export function machineAssertionHeartbeat(home: string, account: Account, machin
   const spaces = identities.map(({ space, instanceId }) => ({ space, instanceId }));
   const owner = account.ownerKey, current = assertions.get(home);
   return {
+    requested: spaces.length > 0,
     refresh: spaces.some(({ space, instanceId }) => {
       const row = current?.get(space);
       return row?.owner !== owner || row.instanceId !== instanceId || row.refreshAt <= now();
@@ -110,8 +111,9 @@ export function machineAssertionHeartbeat(home: string, account: Account, machin
     },
     accept(body: unknown, key: KeyObject | undefined) {
       const response = body as { computerAssertions?: unknown } | undefined;
-      if (!key || !Array.isArray(response?.computerAssertions)) return;
+      if (!key || !Array.isArray(response?.computerAssertions)) return false;
       const rows = new Map(assertions.get(home));
+      const refreshed = new Set<string>();
       for (const raw of response.computerAssertions.slice(0, spaces.length)) {
         if (!raw || typeof raw.space !== "string" || typeof raw.token !== "string" || raw.token.length > 4096) continue;
         const identity = identities.find(row => row.space === raw.space);
@@ -121,11 +123,16 @@ export function machineAssertionHeartbeat(home: string, account: Account, machin
           if (p.computer_id !== machineId || p.space !== identity.space || p.sub !== account.sub || p.idp_iss !== account.issuer || p.account_public_key !== identity.accountPublicKey || p.instance_id !== identity.instanceId
             || typeof p.iat !== "number" || typeof p.exp !== "number" || !Number.isSafeInteger(p.iat) || !Number.isSafeInteger(p.exp) || p.exp <= now()
             || p.exp <= p.iat || p.exp - p.iat > 300) continue;
+          const previous = rows.get(identity.space);
+          if (previous?.owner === owner && previous.instanceId === identity.instanceId && previous.expiresAt > now()
+            && (p.iat < previous.issuedAt || (p.iat === previous.issuedAt && p.exp <= previous.expiresAt))) continue;
+          refreshed.add(identity.space);
           rows.set(identity.space, { owner, instanceId: identity.instanceId, token: raw.token,
             issuedAt: p.iat, expiresAt: p.exp, refreshAt: p.iat + Math.floor((p.exp - p.iat) / 2), key });
         } catch { /* The authority accepts only a verifiable assertion. */ }
       }
       assertions.set(home, rows);
+      return refreshed.size === spaces.length;
     },
   };
 }

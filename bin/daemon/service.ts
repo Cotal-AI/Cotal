@@ -412,10 +412,11 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     cancelRetry(space);
     const r = await connectOnce(space);
     if (!closed && !disconnecting.has(space) && r.state === "unavailable") {
+      const wait = r.reason === "computer-possession-invalid" ? 30_000 : delay;
       const timer = setTimeout(() => {
         retries.delete(space);
         void serial(space, () => connectRemembered(space, fastRetries > 1 ? 1000 : Math.min(delay * 2, 30_000), Math.max(0, fastRetries - 1)));
-      }, delay);
+      }, wait);
       timer.unref();
       retries.set(space, timer);
     }

@@ -1984,13 +1984,18 @@ continues to advertise the same address in the discovery bundle.
 
 The background service keeps the device key in `computer-device-key.json` in its protected local
 account records. If that file exists but cannot be used, restore the original key or repair its
-permissions at the reported path. The daemon does not overwrite the file. It obtains
+permissions at the path reported in command-line status. The app does not show this key warning.
+The daemon does not overwrite the file. It obtains
 assertions through the account heartbeat at sign-in and after restart, normally once a minute, and
 starts refreshing at half the assertion's lifetime if an ordinary heartbeat has not refreshed it.
-A lease lasts at most five minutes.
+A due early refresh can run every five seconds when the host returns fresh assertions. A heartbeat
+that cannot refresh a requested assertion waits at least 30 seconds before another assertion-only
+attempt. Ordinary heartbeats and hosting updates still run on their own schedules. A lease lasts
+at most five minutes.
 An unchanged assertion follows the ordinary 30-second registration retry delay after a refusal.
-An assertion issued after the refusal can be tried immediately. An older client receives a
-plain refusal if it tries to claim an asserted instance without proof.
+An assertion issued after the refusal can be tried immediately. Hosting checks for a closed legacy
+proposal also wait 30 seconds between attempts, without resubmitting the proposal. An older client
+receives a plain refusal if it tries to claim an asserted instance without proof.
 Removing a computer or its space access stops issuance, and its status connection expires within
 that window. The daemon never prints the assertion or the device key. Acquiring or renewing an
 assertion does not stop or restart a running Manager or agent.

@@ -24,7 +24,8 @@ function nextRetry(registration = false, assertionIssuedAt = 0): AccountRetry {
 
 function holdClosedProposal(retryAt: Map<string, AccountRetry>, refusals: Map<string, string>, space: string, reason: string): void {
   refusals.set(space, reason);
-  if (retryAt.get(space)?.registrationAt === undefined) retryAt.set(space, nextRetry(true));
+  const registrationAt = retryAt.get(space)?.registrationAt ?? Math.floor(Date.now() / 1000);
+  retryAt.set(space, { ...nextRetry(), registrationAt });
 }
 interface Managers {
   status(space: string): HostedManager;
