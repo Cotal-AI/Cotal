@@ -20,7 +20,7 @@ import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, installedG
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
-import { readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
+import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
 import { lostConnection } from "./lost-connection.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup } from "./manager-cleanup.js";
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
@@ -50,6 +50,19 @@ const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const controlClient = { versionSkew: (detail: string) => detail, roster: async () => [] };
 export class HostedManagerRefusal extends Error {
   constructor(readonly code: "SEATS_ACTIVE" | "GENERATION_PENDING" | "MANAGER_UNAVAILABLE", message: string, readonly remedy: string) { super(message); }
+}
+
+/** An authoritative positive count blocks generation replacement even if details do not fit.
+ * `generationCall` reports no count only for an already exited child. A live IPC failure rejects. */
+export async function assertHostedGenerationEmpty(seats: number | undefined, space: string, remedy: string, inventory: () => ReturnType<typeof readHostedAgents>): Promise<void> {
+  if (seats === undefined || seats === 0) return;
+  let detail = "";
+  try {
+    const agents = await inventory();
+    const names = agents.slice(0, 8).map(agent => agent.name).join(", ");
+    if (names) detail = `: ${names}${agents.length > 8 ? ", …" : ""}`;
+  } catch { detail = ". Its detailed inventory could not be read."; }
+  throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${seats} active seat(s)${detail}`, remedy);
 }
 export interface ProbeSession {
   readonly child: ChildProcess;
@@ -1047,7 +1060,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       let bytes = 0;
       return observations.map(row => {
         bytes += Buffer.byteLength(JSON.stringify(row));
-        return bytes <= 24 * 1024 ? row : { space: row.space, observedAt: row.observedAt, state: "unreadable" as const, message: "Could not read agents within the local response limit." };
+        return bytes <= HOSTED_AGENT_INVENTORY_BYTES ? row : { space: row.space, observedAt: row.observedAt, state: "unreadable" as const, message: "Could not read agents within the local response limit." };
       });
     },
     async preparedGenerationEvidence(): Promise<{ prepared: boolean; managers: { space: string; seats: number; fenced: boolean }[] }> {
@@ -1087,11 +1100,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         await Promise.all([...live.values()].map((l) => l.starting));
         for (const l of live.values()) {
           if (!l.child) continue;
-          const seats = await generationCall(l.child, randomUUID(), "inspect");
-          if (seats !== undefined && seats > 0) {
-            const agents = await readHostedAgents(l.child);
-            throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${l.view.space} holds ${seats} active seat(s): ${agents.map(agent => agent.name).join(", ")}`, command(`stop the seats through Manager ${l.view.instanceId} in space ${l.view.space}, then run \`cotal daemon setup --space ${l.view.space}\``));
-          }
+          const child = l.child;
+          const seats = await generationCall(child, randomUUID(), "inspect");
+          await assertHostedGenerationEmpty(seats, l.view.space,
+            command(`check the seats through Manager ${l.view.instanceId} in space ${l.view.space}, then run \`cotal daemon setup --space ${l.view.space}\``), () => readHostedAgents(child));
         }
         const readinessDeadline = Date.now() + 15_000;
         for (const l of live.values()) {

@@ -364,8 +364,10 @@ const release=claimUpdateClosureAccess();
 try {
   const rollbackRecord={previous:'0.165.4',target:'0.165.5',installed:'0.165.5',phase:'verified-ready',owner:updateClosureOwner(),reason:'final verification pending'};
   writeUpdateRecovery({...rollbackRecord,snapshot:rollback});
-  pruneRetainedConnectorConfig([]);
+  const reported=[];const writeError=console.error;console.error=(...line)=>reported.push(line.join(' '));
+  try { pruneRetainedConnectorConfig([],true); } finally { console.error=writeError; }
   assert(fs.existsSync(rollback),'collection must keep the rollback snapshot until final verification');
+  assert(!reported.some(line=>line.includes('roll back')),'a set kept for the running update prints no cleanup instruction: '+reported.join(' | '));
   assert.equal(fs.existsSync(idle),unreadableProcessEvidence(idle),'collect an unrelated idle set only with local process evidence');
   const retryRoot=join(dirname(selected),'cotal-0123456789abcdef');
   mkdirSync(retryRoot,{mode:0o700});

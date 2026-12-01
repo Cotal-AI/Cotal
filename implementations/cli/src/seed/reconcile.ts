@@ -21,6 +21,7 @@ import {
   pruneRetainedConnectorConfig,
   pruneRetainedConnectorNotes,
   isBundledDesktopRuntime,
+  isCommandFailure,
   loadExtensionsManifest,
   logicalExecutionEntry,
   provenance,
@@ -761,9 +762,9 @@ async function installVerifiedSet(
   const { installExtensionSet } = await import("../commands/ext.js");
   for (const { pkg } of operators) console.error(c.dim(`Reconciling extension ${pkg}@${generation}`));
   try {
-    await installExtensionSet([...builtIns, ...operators]);
+    await installExtensionSet([...builtIns, ...operators], console.error, { verifyOfflineReleases: true });
   } catch (error) {
-    if (builtIns.length || !operators.length || !(error instanceof Error)) throw error;
+    if (builtIns.length || !operators.length || !(error instanceof Error) || isCommandFailure(error)) throw error;
     throw new Error(`${operators.map(({ pkg }) => pkg).join(", ")}: ${error.message}`, { cause: error });
   }
 }

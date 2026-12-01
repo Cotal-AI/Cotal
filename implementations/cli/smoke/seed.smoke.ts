@@ -165,9 +165,9 @@ try {
     process.exitCode = 1;
   } else {
     const passed = unit.passed + result.results.reduce((sum, row) => sum + row.cells, 0);
-    // The manifest-repair and store-cleanup permission cells run only for a non-root user.
-    const permissionChecks = process.getuid && process.getuid() !== 0 ? 5 : 0;
-    const expected = (process.platform === "win32" ? 139 : process.platform === "linux" ? 237 : 231) + permissionChecks;
+    // Manifest repair, partial-tear repair, and store cleanup test permissions only as non-root.
+    const permissionChecks = process.getuid && process.getuid() !== 0 ? 6 : 0;
+    const expected = (process.platform === "win32" ? 139 : process.platform === "linux" ? 236 : 230) + permissionChecks;
     if (passed !== expected) throw new Error(`seed smoke: expected ${expected} checks, observed ${passed}`);
     console.log(`seed smoke: ${passed} passed, 0 failed`);
     emitSentinel({ passed, failed: 0 });

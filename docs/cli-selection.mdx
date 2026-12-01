@@ -641,6 +641,8 @@ refuse `TARGET_UNAVAILABLE` rather than report a missing seed. Both name moving 
 `cotal space forget <space>`. Run with `--space` from the folder it was renamed to, `send` and
 `history` give the refusal they give there without `--space`, which names the move and the way back.
 If a file blocks the registered path to a static-auth project, restore the original directory at that path. The CLI leaves the file and registration in place.
+When the project exists but its static seed is missing, `who` and `ps` return `DEPENDENCY_UNAVAILABLE`. In JSON, `error.remedy` names the project’s `.cotal/auth` directory for restoring the missing material from a matching backup.
+If the registered space still has its account record but the broker trust is missing, the CLI refuses the read and keeps the registration. Restore the matching broker trust from backup, then retry.
 
 With nothing selected, a command run in a project targets the space registered for that project's
 root. If the root has several registrations, a noninteractive `cotal who` refuses with
@@ -725,7 +727,9 @@ else the selected space, else the space of the project the command runs in, else
 project whose root has one space other than the selection, it is that space. A command never picks the only running space for a credential. A space not registered here is refused with
 `TARGET_NOT_FOUND`, exit 2, before anything is dialed. The refusal says whether it is the selected
 space, this folder's space or the default space, and a space other than the default is also under
-`target`. The default address is never assumed for a credential.
+`target`. The default address is never assumed for a credential. If the broker does not answer,
+check the address and whether the broker is running on that host. When `--space` and `--server`
+are both supplied and the address is unreachable, the JSON refusal keeps the requested space in `target.space`.
 The file is read and checked with the NATS client's own parser before anything is dialed, and the
 refusal names the file. A missing file is `TARGET_NOT_FOUND`, exit 2. A directory, an empty file and
 a file the client cannot parse are `SCHEMA_INVALID`, exit 1, with the cause: no complete JWT block,
@@ -1383,7 +1387,9 @@ The JSON `spaceStreams.root` and `spaceStreams.stack` fields are `null` in that 
 
 When permission to read a selected local space's broker PID file is denied, `status` keeps the
 rest of the report and exits `4`. The warning names the unreadable record, and Next says which
-permissions to restore. A failed connection does not establish that the broker process stopped.
+permissions to restore. A roster read that needs the same file refuses with `PERMISSION_DENIED`.
+Check that your account can read the file and enter its parent directories. If `ps` or `history` finds a directory at the broker PID file path, it refuses with `CONFLICT` (exit 2) and names the path to inspect. The directory and registration are left untouched.
+A failed connection does not establish that the broker process stopped.
 
 
 ### Local records
@@ -1503,6 +1509,8 @@ That exit replaces the report's own, so a partial report followed by a clean pas
   failure in its facts, even if that URL is reachable.
   For a locally owned stack, a missing or dead broker process is `absent`, not `not-serving`.
   A cleanly stopped controller target reports `absent` and exits `1` without dialing another space.
+  If the check cannot enter a prepared project's directory, it reports `refused` and exits `3`.
+  Restore access and repeat the check to learn the stack's state.
   If the home records for a broker-only open stack are missing and the project journal verifies
   its broker process is running, the component check reports `target refused` and exits `3`.
   It names the running process and points to `cotal down --dry-run` in the project because it

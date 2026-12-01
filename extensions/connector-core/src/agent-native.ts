@@ -28,6 +28,8 @@ export function nativeLaneFor(runtimeId: string, o: { warn(m: string): void }): 
 
 const caller = (ctx: EpPrincipalServeContext): NativeCaller => ({
   self: ctx.caller.owner === ctx.principal.owner && ctx.caller.actor === ctx.principal.actor,
+  // The caller triple comes from the request subject the broker authorized, never from the envelope.
+  caller: `${ctx.caller.owner}.${ctx.caller.actor}.${ctx.caller.uid}`,
   envelopeId: ctx.request.id,
   runtimeId: ctx.principal.runtimeId,
   fits: (data) => ctx.replyFits(data, AGENT_NATIVE_REPLY_MAX_BYTES),

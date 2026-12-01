@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
+import { OPENCODE_NATIVE_CELLS } from "./native-opencode.js";
 
 export type Verdict = "pass" | "fail" | "not-served" | "no-evidence";
 /** The fields of an `options` entry the suite reads. */
@@ -36,8 +37,8 @@ export interface SeatProbe {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const token = (tag: string) => `${tag}-${randomBytes(4).toString("hex")}`;
 /** A steer key: 16 to 64 of [A-Za-z0-9_-], as the steer row's schema takes. */
-const steerKey = () => `steer-${randomBytes(12).toString("hex")}`;
-async function until<T>(read: () => T | undefined | false, ms: number): Promise<T | undefined> {
+export const steerKey = () => `steer-${randomBytes(12).toString("hex")}`;
+export async function until<T>(read: () => T | undefined | false, ms: number): Promise<T | undefined> {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(150)) {
     const v = read();
     if (v) return v;
@@ -75,7 +76,7 @@ export function redPng(): string {
 const failCode = (e: unknown): string | undefined => (e instanceof AgentCallFailed ? e.code : undefined);
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e)).slice(0, 300);
 /** Call an agent command; undefined plus the refusal when the seat refused. */
-async function call<T>(p: SeatProbe, command: string, args: Record<string, unknown> = {}): Promise<{ ok: true; data: T } | { ok: false; code?: string; error: string }> {
+export async function call<T>(p: SeatProbe, command: string, args: Record<string, unknown> = {}): Promise<{ ok: true; data: T } | { ok: false; code?: string; error: string }> {
   try {
     return { ok: true, data: (await p.mesh.agentCall(p.seat, command, args)) as T };
   } catch (e) {
@@ -95,10 +96,10 @@ function runTexts(p: SeatProbe, since = 0): Map<string, string> {
 const anyRunHas = (p: SeatProbe, since: number, needle: string) => [...runTexts(p, since).values()].some((t) => t.includes(needle));
 const runStarts = (p: SeatProbe, since: number) => p.frames().slice(since).filter((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_STARTED")).map((f) => f.runId);
 const runFinished = (p: SeatProbe, since: number) => p.frames().slice(since).some((f) => f.plane === "events" && f.events.some((e) => e.type === "RUN_FINISHED" || e.type === "RUN_ERROR"));
-const idle = (p: SeatProbe) => p.mesh.presence(p.seat)?.status === "idle";
+export const idle = (p: SeatProbe) => p.mesh.presence(p.seat)?.status === "idle";
 
 /** Send an owner turn and wait for a reply carrying `needle`. */
-async function turnFor(p: SeatProbe, text: string, needle: string, ms: number, images?: { mimeType: "image/png"; data: string }[]) {
+export async function turnFor(p: SeatProbe, text: string, needle: string, ms: number, images?: { mimeType: "image/png"; data: string }[]) {
   const at = p.frames().length;
   const sent = await call<{ id: string }>(p, "turn", { text, ...(images ? { images } : {}) });
   if (!sent.ok) return { sent, replied: false, at };
@@ -106,12 +107,13 @@ async function turnFor(p: SeatProbe, text: string, needle: string, ms: number, i
   return { sent, replied, at };
 }
 
-const cell = (n: number, name: string, verdict: Verdict, detail: string): CellResult => ({ n, cell: name, verdict, detail: detail.replace(/\s+/g, " ").slice(0, 400) });
-const notServed = (n: number, name: string, why: string) => cell(n, name, "not-served", why);
+export const cell = (n: number, name: string, verdict: Verdict, detail: string): CellResult => ({ n, cell: name, verdict, detail: detail.replace(/\s+/g, " ").slice(0, 400) });
+export const notServed = (n: number, name: string, why: string) => cell(n, name, "not-served", why);
 
-type Cell = (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>;
+export type Cell = (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>;
 export interface RunCtx {
   readonly turnMs: number;
+  readonly nativeExpected: boolean | undefined;
   /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
   readonly otherModel?: string;
   /** The first turn's token and reply text, for history replay (cell 9). */
@@ -451,10 +453,10 @@ export const CELLS: [number, string, Cell][] = [
   }],
 ];
 
-type PiReadKind = "catalog" | NativeKind;
-type PiRead<K extends PiReadKind> = Extract<NativeControlsOutput, { kind: K }>;
+export type PiReadKind = "catalog" | NativeKind;
+export type PiRead<K extends PiReadKind> = Extract<NativeControlsOutput, { kind: K }>;
 
-function nativeRead<K extends PiReadKind>(p: SeatProbe, kind: K, args: Record<string, unknown> = {}) {
+export function nativeRead<K extends PiReadKind>(p: SeatProbe, kind: K, args: Record<string, unknown> = {}) {
   const runtimeId = p.mesh.optionsCounter?.(p.seat)?.runtime ?? p.mesh.promptCounter(p.seat)?.runtime ?? "unknown";
   return call<PiRead<K>>(p, "native-controls", { runtimeId, kind, ...args });
 }
@@ -534,7 +536,7 @@ async function piRenameResult(target: SeatProbe, other: SeatProbe, args: Record<
   return cell(24, "native rename", ok ? "pass" : "fail", `applied ${applied}, repeat refused ${repeat}; one native journal entry ${entry?.name === title}; other journals unchanged ${unchanged}; second owner read-back ${latest.ok && latest.data.items[0]?.title === title}; title private ${privateTitle}`);
 }
 
-function nativeUnavailable(n: number, name: string, refusal: { code?: string; error: string }): CellResult {
+export function nativeUnavailable(n: number, name: string, refusal: { code?: string; error: string }): CellResult {
   return refusal.code === "unimplemented" && process.env.COTAL_LIVE_STATIC_AUTH !== "1"
     ? notServed(n, name, refusal.error)
     : cell(n, name, "fail", `${refusal.code}: ${refusal.error}`);
@@ -679,9 +681,14 @@ async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellRes
  *  cell's leftover turn is not charged to the next. */
 export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<number>): Promise<CellResult[]> {
   const out: CellResult[] = [];
-  for (const [n, name, run] of CELLS) {
-    if (n === 16 && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
-    if (n >= 17 && n <= 24 && p.harness.name !== "pi") continue;
+  const opencode = p.harness.name === "opencode";
+  const cells = opencode ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...OPENCODE_NATIVE_CELLS].sort(([a], [b]) => a - b) : CELLS;
+  for (const [n, listed, listedRun] of cells) {
+    // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones.
+    const own = n >= 16 && n <= 24 ? p.harness.nativeCells?.[n] : undefined;
+    if (n === 16 && !own && !opencode && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
+    if (n >= 17 && n <= 24 && !own && !opencode && p.harness.name !== "pi") continue;
+    const [name, run] = own ?? [listed, listedRun];
     if (n === 25 && !p.harness.structured && !only?.has(n)) continue;
     if (only && !only.has(n)) continue;
     try {
