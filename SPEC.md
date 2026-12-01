@@ -4497,8 +4497,9 @@ refs) or referencing other contract-store artifacts **by digest** only. `$id`/`$
 MUST NOT occur. Contract identity is the **closure digest** (above): the digest of the
 manifest naming the complete resolved closure, not of the root document alone. Registration-time bounds (loud `contract-invalid`, distinct from
 invocation-time `bad-request`): document ≤ 256 KiB, closure ≤ 1 MiB, nesting ≤ 32, ref chain
-≤ 32, bounded pattern complexity, compile/validation time budgets, and a bounded compiled-schema cache (reference: 256-entry LRU) (§13.8). Runtime
-validation at the serving boundary is mandatory: args before any effect, replies against the
+≤ 32, bounded pattern complexity, compile/validation time budgets, and a bounded compiled-schema cache (reference: 256-entry LRU) (§13.8).
+Explicit repetition counts in schema patterns MUST NOT exceed 100,000.
+Runtime validation at the serving boundary is mandatory: args before any effect, replies against the
 output schema. Authoring tooling is free (the reference implementation authors in Zod); the
 wire artifact and validation semantics are the JSON Schema documents themselves.
 **Every command declares BOTH an input and an output schema**: a side with no payload

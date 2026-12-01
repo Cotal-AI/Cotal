@@ -6,7 +6,8 @@
  * exponential all the same). This module instead ADMITS a demonstrably-safe subset and refuses
  * everything it cannot prove, at registration time (`contract-invalid` at the caller):
  *
- *  - parse refusals: backreferences, lookarounds, and anything outside the subset grammar;
+ *  - parse refusals: backreferences, lookarounds, explicit repetition counts above 100,000, and
+ *    anything outside the subset grammar;
  *  - a variable repetition (`*`, `+`, `{m,}`, `{m,n}` with n>m>0, `{m}` with m>1 over variable
  *    content) REFUSES a body that is itself variable (nested repetition, `(a+)+`), nullable
  *    (`(a?)*`), or ambiguous (an alternation anywhere inside with overlapping or multiply

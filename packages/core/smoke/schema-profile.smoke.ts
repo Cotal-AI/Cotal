@@ -93,27 +93,27 @@ refuses("patternProperties key bomb refused", () =>
   compileContractSchema({ root: { type: "object", patternProperties: { ["x".repeat(SCHEMA_PROFILE.maxPatternChars + 1)]: { type: "string" } } } }), "complexity bound");
 
 {
-  const coreModule = fileURLToPath(new URL("../src/index.js", import.meta.url));
-  const schemaProfileModule = fileURLToPath(new URL("../src/schema-profile.js", import.meta.url));
+  const patternModule = new URL("../src/safe-pattern.ts", import.meta.url).href;
+  const schemaProfileModule = new URL("../src/schema-profile.ts", import.meta.url).href;
   const script = `
     import assert from "node:assert/strict";
-    import { assertSafePattern } from ${JSON.stringify(coreModule)};
+    import { assertSafePattern } from ${JSON.stringify(patternModule)};
     import { compileContract, ContractInvalidError, SCHEMA_PROFILE } from ${JSON.stringify(schemaProfileModule)};
     const analyze = (pattern) => assertSafePattern(pattern, SCHEMA_PROFILE.maxPatternChars);
     const compile = (pattern) => compileContract({ root: { type: "string", pattern } });
-    for (const pattern of ["^a{3}$", "^a{1,8}$", "^a{999}$", "^a{100000}$", "^a{100000,}$"]) {
+    for (const pattern of ["^a{3}$", "^a{1,8}$", "^a{999}$", "^a{0,}$", "^a{100000}$", "^a{100000,}$", "^a{000100000}$"]) {
       assert.doesNotThrow(() => analyze(pattern));
       assert.doesNotThrow(() => compile(pattern));
     }
     const reason = /quantifier count exceeds the profile bound/;
-    for (const pattern of ["^a{100001}$", "^a{1,100001}$", "^a{100001,}$"]) {
+    for (const pattern of ["^a{100001}$", "^a{1,100001}$", "^a{100001,}$", "^a{000100001}$"]) {
       assert.throws(() => analyze(pattern), reason);
       assert.throws(() => compile(pattern), (error) =>
         error instanceof ContractInvalidError && reason.test(error.message));
     }
   `;
-  const child = spawnSync(process.execPath, ["--import", "tsx", "-e", script], {
-    encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL",
+  const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+    encoding: "utf8", timeout: 15_000, killSignal: "SIGKILL",
   });
   ok("explicit quantifier counts respect the profile bound in analysis and contract compilation",
     child.status === 0, child.error?.message ?? child.stderr);
