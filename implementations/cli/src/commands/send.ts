@@ -179,13 +179,15 @@ function sendAgain(destination: Pick<SendInput, "mode" | "target">, values: Valu
 
 /** How a refused message file is reported: with the mesh the send was aimed at, as a refusal after
  *  connecting names it, and a remedy that replaces the file with a quoted body. */
-interface FileRefusal { target(file: string): { space?: string; file: string }; instead: string }
+type FileRefusal = (file: string) => { target: { space?: string; file: string }; instead: string };
 
 function fileRefusal(input: SendInput, values: Values): FileRefusal {
-  const output = values.json ? "--json " : values.plain ? "--plain " : "";
-  return {
-    target: (file) => { const space = values.space || connectSpace(values); return { ...(space === undefined ? {} : { space }), file }; },
-    instead: `or ${sendAgain(input, values, `${output}"<message>"`)}`,
+  return (file) => {
+    const space = values.space || connectSpace(values);
+    // Adding --space to an explicit broker or credential can select a different connection path.
+    const options = values.server === undefined && values.creds === undefined ? { ...values, space } : values;
+    const output = values.json ? "--json " : values.plain ? "--plain " : "";
+    return { target: { file, ...(space === undefined ? {} : { space }) }, instead: `or ${sendAgain(input, options, `${output}"<message>"`)}` };
   };
 }
 
@@ -280,27 +282,30 @@ async function fill(fd: number, bytes: Buffer, at: number): Promise<number> {
   return at;
 }
 
-function readFailure(error: unknown, file: string | undefined, { target, instead }: FileRefusal): Error {
+function readFailure(error: unknown, file: string | undefined, refusal: FileRefusal): Error {
   const code = (error as NodeJS.ErrnoException).code;
   if (file === undefined) return new CommandFailure("refused", "USAGE_INVALID", "the message on stdin could not be read");
+  const { target, instead } = refusal(file);
   if (code === "ENOENT")
-    return new CommandFailure("refused", "TARGET_NOT_FOUND", `the message file ${JSON.stringify(file)} does not exist`, { target: target(file), remedy: `check the path, ${instead}` });
+    return new CommandFailure("refused", "TARGET_NOT_FOUND", `the message file ${JSON.stringify(file)} does not exist`, { target, remedy: `check the path, ${instead}` });
   if (code === "EACCES" || code === "EPERM")
-    return new CommandFailure("refused", "PERMISSION_DENIED", `the message file ${JSON.stringify(file)} could not be read`, { target: target(file), remedy: `make it readable by this user, ${instead}` });
-  if (code === "EISDIR") return new UnusableFile(`the message file ${JSON.stringify(file)} is a directory; --file reads one file`, target(file), `give --file one file in it, ${instead}`);
-  return new UnusableFile(`the message file ${JSON.stringify(file)} could not be read (${code ?? "no error code"})`, target(file), `check the file, ${instead}`);
+    return new CommandFailure("refused", "PERMISSION_DENIED", `the message file ${JSON.stringify(file)} could not be read`, { target, remedy: `make it readable by this user, ${instead}` });
+  if (code === "EISDIR") return new UnusableFile(`the message file ${JSON.stringify(file)} is a directory; --file reads one file`, target, `give --file one file in it, ${instead}`);
+  return new UnusableFile(`the message file ${JSON.stringify(file)} could not be read (${code ?? "no error code"})`, target, `check the file, ${instead}`);
 }
 
-function decoded(bytes: Buffer, file: string | undefined, { target, instead }: FileRefusal): string {
+function decoded(bytes: Buffer, file: string | undefined, refusal: FileRefusal): string {
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch {
-    if (file !== undefined) throw new UnusableFile(`the message file ${JSON.stringify(file)} is not valid UTF-8`, target(file), `save it as UTF-8 text, ${instead}`);
-    throw new CommandFailure("refused", "USAGE_INVALID", "the message input is not valid UTF-8");
+    if (file === undefined) throw new CommandFailure("refused", "USAGE_INVALID", "the message input is not valid UTF-8");
+    const { target, instead } = refusal(file);
+    throw new UnusableFile(`the message file ${JSON.stringify(file)} is not valid UTF-8`, target, `save it as UTF-8 text, ${instead}`);
   }
   if (!text.trim()) {
-    if (file !== undefined) throw new UnusableFile(`the message file ${JSON.stringify(file)} is empty or contains only whitespace`, target(file), `write a nonempty message in the file, ${instead}`);
-    throw new CommandFailure("refused", "USAGE_INVALID", "the explicit message input is empty");
+    if (file === undefined) throw new CommandFailure("refused", "USAGE_INVALID", "the explicit message input is empty");
+    const { target, instead } = refusal(file);
+    throw new UnusableFile(`the message file ${JSON.stringify(file)} is empty or contains only whitespace`, target, `write a nonempty message in the file, ${instead}`);
   }
   return text;
 }
