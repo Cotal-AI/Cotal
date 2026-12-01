@@ -76,7 +76,7 @@ export async function observeLegacyReap(o: LegacyReapContext): Promise<void> {
     }
   }
 
-  const before = new Map(shapes.map((shape) => [shape.session, record(shape.session)]));
+  const before = new Map<string, Saved | undefined>(shapes.map((shape) => [shape.session, record(shape.session)]));
   const proof = before.get("legacy-reap-proof"), account = before.get("legacy-reap-account");
   const noSubject = before.get("legacy-reap-no-subject"), pending = before.get("legacy-reap-pending");
   o.check("the current CLI wrote a proof record, a proofless record with an account, one without, and a pending request",
