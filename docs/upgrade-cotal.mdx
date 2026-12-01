@@ -316,8 +316,10 @@ In npm offline mode, a manual `cotal update --self` skips the release check but 
 damaged first-party extensions installed from npm at the running CLI's version, if npm has the
 packages cached. An unsuccessful offline repair names the affected extensions and still exits 0.
 When the registry is unreachable or npm is offline, a manual `cotal update --self` reconciles
-out-of-date built-ins from the installed CLI and first-party operator extensions from npm's cache.
-It leaves the CLI in place and tells you what to run if extensions still need reconciliation.
+out-of-date built-ins from the installed CLI and first-party operator extensions from npm's cache
+after checking Manager continuity. It leaves the CLI in place, checks cached archives against
+npm's cached integrity values, and names any extensions it could not reconcile. If it reports
+that the harness integrations and local seed generation still need reconciliation, run `cotal update`.
 On Linux and macOS, `cotal update --self` also removes abandoned extension staging copies
 from the selected connector configuration, even when the CLI is current. Both `cotal update`
 and `cotal update --self` check the previous connector configuration recorded by the selected

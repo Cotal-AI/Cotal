@@ -1,9 +1,11 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
@@ -209,7 +211,7 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
   const old = "0.0.1";
   const builtIn = "@cotal-ai/connector-claude-code", operator = "@cotal-ai/tmux";
   const requests: string[] = [];
-  let refuse = false, origin: string, archive: Uint8Array;
+  let refuse = false, origin: string, archive: Uint8Array, integrity: string | undefined;
   const registry = createServer((req, res) => {
     const path = decodeURIComponent(req.url ?? "");
     requests.push(path);
@@ -217,7 +219,7 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
     if (path === "/tmux.tgz") return res.end(archive);
     res.setHeader("content-type", "application/json");
     if (path === `/${operator}`) res.end(JSON.stringify({ name: operator, "dist-tags": { latest: current }, versions: {
-      [current]: { name: operator, version: current, dist: { tarball: `${origin}/tmux.tgz` } },
+      [current]: { name: operator, version: current, dist: { tarball: `${origin}/tmux.tgz`, integrity } },
     } }));
     else res.writeHead(404).end('{"error":"not found"}');
   });
@@ -258,7 +260,8 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
     putPackage(join(root, "new-tmux"), operator, current, tmux);
     await new Promise<void>((resolve, reject) => registry.once("error", reject).listen(0, "127.0.0.1", resolve));
     origin = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
-    for (const cell of ["bundled-offline", "bundled-refused", "cache-miss", "cache-hit"] as const) {
+    for (const cell of ["bundled-offline", "bundled-refused", "cache-miss", "cache-hit", "cache-missing-integrity",
+      "cache-mismatch", "cache-write-failure", "cache-same-version-damage", "plain-missing-integrity", "plain-cache-hit"] as const) {
       const home = join(root, cell), config = join(home, "config"), tmp = join(home, "tmp");
       for (const dir of [home, config, tmp]) mkdirSync(dir, { mode: 0o700 });
       const env = { ...clean, HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp,
@@ -267,60 +270,122 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
         npm_config_userconfig: join(home, ".npmrc"), npm_config_globalconfig: join(home, "global.npmrc"),
         npm_config_cache: join(home, "cache"), npm_config_fetch_retries: "0", npm_config_update_notifier: "false" };
       const npm = (...args: string[]) => exec("npm", args, { cwd: home, env, timeout: 30_000, shell: process.platform === "win32" });
-      const run = (args: string[], offline = false) => new Promise<{ code: number | string; stdout: string; stderr: string }>(resolve => {
-        execFile(process.execPath, [cli, ...args], { cwd: home, env: { ...env, npm_config_offline: String(offline) }, timeout: 30_000 },
+      const run = (args: string[], offline?: boolean) => new Promise<{ code: number | string; stdout: string; stderr: string }>(resolve => {
+        execFile(process.execPath, [cli, ...args], { cwd: home, env: { ...env, ...(offline === undefined ? {} : { npm_config_offline: String(offline) }) }, timeout: 30_000 },
           (error, stdout, stderr) => resolve({ code: error?.code ?? (error ? -1 : 0), stdout, stderr }));
       });
-      const hasOperator = cell.startsWith("cache-"), cacheHit = cell === "cache-hit", cacheMiss = cell === "cache-miss";
+      const plain = cell.startsWith("plain-"), hasOperator = plain || cell.startsWith("cache-");
+      const fixed = cell === "cache-hit" || cell === "cache-same-version-damage" || cell === "plain-cache-hit";
+      const initialOperator = cell === "cache-same-version-damage" ? current : old;
       const extensionRoot = join(config, "cotal", "extensions"), seed = join(config, "cotal", "seed");
       mkdirSync(extensionRoot, { recursive: true, mode: 0o700 });
       mkdirSync(seed, { mode: 0o700 });
       writeFileSync(join(extensionRoot, "package.json"), '{"name":"offline-skew-fixture","private":true}');
       const claudePath = join(root, "old-claude");
       await npm("install", "--prefix", extensionRoot, "--offline", "--install-links", "--legacy-peer-deps", "--no-audit", "--no-fund",
-        claudePath, ...(hasOperator ? [join(root, "old-tmux")] : []));
+        claudePath, ...(hasOperator ? [join(root, initialOperator === old ? "old-tmux" : "new-tmux")] : []));
       writeFileSync(join(extensionRoot, "extensions.json"), JSON.stringify({ extensions: [
         { pkg: builtIn, version: old, spec: claudePath, source: "seeded", commands: [] },
-        ...(hasOperator ? [{ pkg: operator, version: old, spec: `${operator}@${old}`, commands: [], provides: [{ kind: "runtime", name: "tmux" }] }] : []),
+        ...(hasOperator ? [{ pkg: operator, version: initialOperator, spec: `${operator}@${initialOperator}`, commands: [], provides: [{ kind: "runtime", name: "tmux" }] }] : []),
       ] }));
       writeFileSync(join(seed, "authority.json"), JSON.stringify({ everSeeded: SEED_BUILTINS }));
       writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: old }));
       writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: old }));
-      if (cacheHit) {
-        const packed = await npm("pack", "--ignore-scripts", "--json", "--pack-destination", home, join(root, "new-tmux"));
+      const harness = join(home, ".claude", "plugins", "installed_plugins.json");
+      mkdirSync(join(home, ".claude", "plugins"), { recursive: true });
+      writeFileSync(harness, JSON.stringify({ plugins: { "cotal@cotal-mesh": [{ version: old, scope: "user" }] } }));
+      const operatorDir = join(extensionRoot, "node_modules", operator);
+      if (initialOperator === current) writeFileSync(join(operatorDir, "index.mjs"), "");
+      const originalOperator = hasOperator ? readFileSync(join(operatorDir, "index.mjs"), "utf8") : "";
+      if (hasOperator) {
+        const payload = join(root, cell === "cache-write-failure" ? "failing-tmux" : "new-tmux");
+        if (cell === "cache-write-failure") {
+          putPackage(payload, operator, current, tmux);
+          const meta = join(payload, "package.json");
+          writeFileSync(meta, JSON.stringify({ ...JSON.parse(readFileSync(meta, "utf8")), scripts: { install: "node write-then-fail.cjs" } }));
+          writeFileSync(join(payload, "write-then-fail.cjs"), `require('node:fs').writeFileSync('partial-write', 'partial'); console.error('fixture failed after writing'); process.exit(1);`);
+        }
+        const packed = await npm("pack", "--ignore-scripts", "--json", "--pack-destination", home, payload);
         archive = readFileSync(join(home, JSON.parse(packed.stdout)[0].filename));
-        await npm("cache", "add", `${operator}@${current}`);
-        assert.ok(requests.includes("/tmux.tgz"));
-      } else if (cacheMiss) await npm("view", `${operator}@${current}`, "version", "--json");
+        integrity = cell.includes("missing-integrity") || cell === "cache-mismatch" ? undefined : `sha512-${createHash("sha512").update(archive).digest("base64")}`;
+        const warmStart = requests.length;
+        if (cell !== "cache-miss") {
+          await npm("cache", "add", `${operator}@${current}`);
+          assert.ok(requests.slice(warmStart).includes("/tmux.tgz"));
+        }
+        if (cell === "cache-mismatch") integrity = `sha512-${createHash("sha512").update("not these cached bytes").digest("base64")}`;
+        // Keep the packument in the same cache even when only the tarball is cold.
+        await npm("view", `${operator}@${current}`, "--prefer-online", "--json");
+      }
       const before = await run(["runtimes", "--plain"]);
-      assert.equal(before.code, hasOperator ? 4 : 0, before.stdout + before.stderr);
-      if (hasOperator) assert.match(before.stderr, /tmux: load failed: .*0\.0\.1/);
+      if (hasOperator && initialOperator === old) {
+        assert.equal(before.code, 4, before.stdout + before.stderr);
+        assert.match(before.stderr, /tmux: load failed: .*0\.0\.1/);
+      }
+      if (cell === "bundled-offline") await assertSharedManager(assert, cli, installedImplementation, extensionRoot, home, env, current, old);
       const start = requests.length;
       refuse = cell === "bundled-refused";
-      const repaired = await run(["update", "--self"], !refuse);
+      if (plain) writeFileSync(env.npm_config_userconfig, "offline=true\n");
+      const repaired = await run(plain ? ["update"] : ["update", "--self"], plain ? undefined : !refuse);
+      if (plain) {
+        assert.equal(repaired.code, fixed ? 0 : 1, repaired.stdout + repaired.stderr);
+        if (!fixed) {
+          assert.match(repaired.stderr, /metadata for @cotal-ai\/tmux@.* is incomplete or invalid/);
+          assert.match(repaired.stderr, /run `[^`]+ update` again/);
+        }
+        const selected = await run(["ext", "root"]);
+        assert.equal(selected.code, 0, selected.stderr);
+        assert.equal(JSON.parse(readFileSync(join(selected.stdout.trim(), "node_modules", operator, "package.json"), "utf8")).version, fixed ? current : old);
+        assert.deepEqual(requests.slice(start), []);
+        continue;
+      }
+      const selected = await run(["ext", "root"]);
+      assert.equal(selected.code, 0, selected.stderr);
+      const selectedRoot = selected.stdout.trim();
+      const selectedOperator = join(selectedRoot, "node_modules", operator);
       assert.equal(repaired.code, 0, repaired.stdout + repaired.stderr);
       assert.deepEqual(requests.slice(start), refuse ? ["/cotal-ai"] : []);
       assert.match(repaired.stdout, /^.*The latest-version check was skipped\./m);
       assert.match(repaired.stderr, /added @cotal-ai\/connector-claude-code@/, repaired.stdout + repaired.stderr);
-      if (cacheMiss) {
-        assert.match(repaired.stderr, /Offline extension repair for @cotal-ai\/tmux.*did not finish: .*ENOTCACHED/);
-        assert.match(repaired.stdout.trim(), /Extension reconciliation is still pending\. When npm can reach the configured registry and offline mode is off, run `[^`]+ update --self` again\.$/);
-      } else assert.doesNotMatch(repaired.stdout, /Extension reconciliation is still pending/);
+      if (hasOperator && !fixed) {
+        const detail = cell === "cache-miss" ? /ENOTCACHED/ : cell === "cache-missing-integrity" ? /metadata for .* is incomplete or invalid/
+          : cell === "cache-mismatch" ? /EINTEGRITY|does not match the cached integrity value/ : /fixture failed after writing/;
+        assert.match(repaired.stderr, /Offline extension repair for @cotal-ai\/tmux.*did not finish:/);
+        assert.match(repaired.stderr, detail);
+        assert.match(repaired.stdout, /Extension reconciliation remains for @cotal-ai\/tmux\. When npm can reach the configured registry and offline mode is off, run `[^`]+ update --self` again\./);
+        assert.equal(readFileSync(join(selectedOperator, "index.mjs"), "utf8"), originalOperator);
+        assert.equal(existsSync(join(selectedOperator, "partial-write")), false);
+        assert.equal(existsSync(join(dirname(selectedRoot), ".extensions-promotion.json")), false);
+      } else assert.doesNotMatch(repaired.stdout, /Extension reconciliation remains/);
+      assert.match(repaired.stdout, /Connector integrations in their harnesses and the local seed generation still need reconciliation\. Run `[^`]+ update` to finish\./);
+      assert.equal(JSON.parse(readFileSync(harness, "utf8")).plugins["cotal@cotal-mesh"][0].version, old);
+      assert.equal(JSON.parse(readFileSync(join(dirname(selectedRoot), "seed", "stamp.json"), "utf8")).generation, old);
       const version = await run(["--version"]);
       assert.equal(version.code, 0, version.stderr);
       assert.equal(version.stdout.match(/^\s+claude\s+(\S+)/m)?.[1], current);
-      if (hasOperator) assert.equal(version.stdout.match(/^\s+tmux\s+(\S+)/m)?.[1], cacheHit ? current : old);
+      if (hasOperator) assert.equal(version.stdout.match(/^\s+tmux\s+(\S+)/m)?.[1], fixed ? current : initialOperator);
       const after = await run(["runtimes", "--plain"]);
-      assert.equal(after.code, cacheMiss ? 4 : 0, after.stdout + after.stderr);
-      if (cacheHit) assert.match(after.stdout, /tmux\s+installed - reachable/);
+      assert.equal(after.code, hasOperator && !fixed ? 4 : 0, after.stdout + after.stderr);
+      if (fixed) {
+        assert.match(after.stdout, /tmux\s+installed - reachable/);
+        const lock = JSON.parse(readFileSync(join(selectedRoot, "package-lock.json"), "utf8"));
+        assert.equal(lock.packages[`node_modules/${operator}`].resolved, `${origin}/tmux.tgz`);
+        assert.equal(lock.packages[`node_modules/${operator}`].integrity, integrity);
+      }
       assert.deepEqual(requests.slice(start), refuse ? ["/cotal-ai"] : []);
-      if (!cacheMiss) {
+      if (!hasOperator || fixed) {
         const retryStart = requests.length;
         const retry = await run(["update", "--self"], !refuse);
         assert.equal(retry.code, 0, retry.stdout + retry.stderr);
-        assert.equal(retry.stdout, refuse ? "The registry cannot be reached; nothing was changed.\n" : "npm is in offline mode. The latest-version check was skipped.\n");
+        assert.match(retry.stdout, /Connector integrations in their harnesses and the local seed generation still need reconciliation/);
         assert.equal(retry.stderr, "");
-        assert.deepEqual(requests.slice(retryStart), refuse ? ["/cotal-ai"] : []);
+        // A completed seed makes the installation genuinely no-skew again.
+        writeFileSync(join(dirname(selectedRoot), "seed", "stamp.json"), JSON.stringify({ generation: current }));
+        const noSkew = await run(["update", "--self"], !refuse);
+        assert.equal(noSkew.code, 0, noSkew.stdout + noSkew.stderr);
+        assert.equal(noSkew.stdout, refuse ? "The registry cannot be reached; nothing was changed.\n" : "npm is in offline mode. The latest-version check was skipped.\n");
+        assert.equal(noSkew.stderr, "");
+        assert.deepEqual(requests.slice(retryStart), refuse ? ["/cotal-ai", "/cotal-ai"] : []);
       }
       refuse = false;
     }
@@ -328,6 +393,36 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
     if (registry.listening) await new Promise<void>(resolve => registry.close(() => resolve()));
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+/** Use the ordinary custody seam with an older live process and an unretained prefix. */
+async function assertSharedManager(assert: typeof strictAssert, cli: string, implementation: string, prefix: string, home: string, env: NodeJS.ProcessEnv, current: string, old: string): Promise<void> {
+  const manager = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e4)"], { cwd: home, env, stdio: "ignore" });
+  const done = new Promise<void>(resolve => manager.once("close", () => resolve()));
+  const paths = ["extensions.json", "package-lock.json", "node_modules/@cotal-ai/connector-claude-code/package.json"];
+  const bytes = () => paths.map(path => readFileSync(join(prefix, path), "utf8"));
+  const before = bytes();
+  try {
+    const child = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+      process.argv[1] = ${JSON.stringify(cli)};
+      const {executeUpdate,updateRuntime} = await import(${JSON.stringify(pathToFileURL(join(implementation, "dist/commands/update.js")).href)});
+      let reads = 0;
+      const exit = await executeUpdate(true, {...updateRuntime, version: () => ${JSON.stringify(current)},
+        npm: () => ({status:1, stdout:'{"error":{"code":"ENOTCACHED"}}', stderr:''}),
+        reportRunningManager: async () => {
+          reads++; process.kill(${manager.pid}, 0);
+          console.log('Manager still runs Cotal ${old} on the shared prefix.');
+          return 'legacy';
+        }});
+      console.log(JSON.stringify({exit, reads}));
+    `], { cwd: home, env: { ...env, npm_config_offline: "true" }, timeout: 30_000 });
+    assert.deepEqual(JSON.parse(child.stdout.trim().split("\n").at(-1)!), { exit: 0, reads: 1 });
+    assert.match(child.stdout, /Manager still runs Cotal .* on the shared prefix/);
+    assert.match(child.stdout, /Extension reconciliation remains for @cotal-ai\/connector-claude-code.*update --self/);
+    assert.match(child.stderr, /continuity or installation checks did not permit changes/);
+    assert.deepEqual(bytes(), before);
+    assert.equal(manager.exitCode, null);
+  } finally { manager.kill(); await done; }
 }
 
 const counted = countedAssert(strictAssert);

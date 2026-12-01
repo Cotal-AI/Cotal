@@ -620,11 +620,15 @@ If npm is in offline mode and the latest-version lookup misses Cotal's temporary
 access or replace the CLI. A manual run can restore missing or damaged bundled connectors from the
 shipped payloads. It can also repair first-party extensions at the running CLI's version from npm's
 existing cache. If the recorded spec is a tag or range, or is absent, a missing or empty entry file
-also qualifies for repair. The run uses the usual continuity checks, names any extensions it could
-not repair and does not stop agents or restart the daemon for this repair.
-In both modes, a manual run can reconcile version skew using bundled payloads from the installed
-CLI and first-party operator extensions already in npm's cache. If work remains, the command
-names the pending reconciliation and tells you what to run when the registry is reachable.
+also qualifies for repair.
+Whether npm is offline or the registry is unreachable, a manual self-update uses the usual
+continuity checks before reconciling version skew. It does not stop agents or restart the daemon.
+It uses the installed CLI's bundled payloads and verifies cached first-party operator archives
+against the integrity values in npm's cached metadata. Plain `cotal update` uses the same check
+when npm is offline. If an archive or its integrity value is missing, or the bytes do not match,
+the command leaves that extension unchanged and names it. For self-update, it also prints the
+retry command. If the seed generation is still old, run `cotal update` to complete seeding and
+refresh the connector copies used by your harnesses.
 Before the lookup, the updater can still recover an interrupted update or finish a pending
 extension promotion. It reports a completed promotion separately. Run the command with npm offline
 mode disabled to check for a newer release.

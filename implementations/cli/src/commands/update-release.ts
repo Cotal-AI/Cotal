@@ -5,7 +5,9 @@ import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
 import { isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
+import { releaseArchiveMetadata } from "../lib/release-archive.js";
 import { readUpdatePending } from "../lib/update-pending.js";
+import { readStamp } from "../seed/authority.js";
 import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
@@ -66,6 +68,15 @@ export function reportConnectorAccessRestored(rt: UpdateRuntime, permissionsRest
   if (permissionsRestored) rt.out(`Restored owner access to the Cotal connector configuration${offline ? "; no installed packages were replaced." : "."}`);
 }
 
+function offlineGenerationMismatch(current: string): boolean {
+  if (readUpdatePending(current).kind === "version-mismatch") return true;
+  // The package-only repair does not commit the seed or refresh harness integrations.
+  try {
+    const seed = readStamp();
+    return seed !== undefined && seed.generation !== current;
+  } catch { return false; }
+}
+
 export async function handleLatestVersionFailure(latest: LatestVersionFailure, current: string, rt: UpdateRuntime, unavailable: string, promotionRecovered: boolean, permissionsRestored = false, repair?: (skewed: boolean) => Promise<void>): Promise<number> {
   if (latest.missingNpm) {
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm availability", true);
@@ -74,7 +85,7 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
     return 1;
   }
   if (latest.offline) {
-    const skewed = repair !== undefined && readUpdatePending(current).kind === "version-mismatch";
+    const skewed = repair !== undefined && offlineGenerationMismatch(current);
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm offline mode to be disabled", true);
     rt.onOfflineVersionCheckSkipped?.();
     if (promotionRecovered) rt.out("Completed an interrupted extension promotion.");
@@ -103,7 +114,7 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
       return 0;
     }
   }
-  if (repair && readUpdatePending(current).kind === "version-mismatch") {
+  if (repair && offlineGenerationMismatch(current)) {
     rt.onOfflineVersionCheckSkipped?.();
     rt.out("The registry cannot be reached. The latest-version check was skipped.");
     await repair(true);
@@ -217,18 +228,7 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime): 
         if (result.status === "rejected") throw new Error(`metadata for ${spec} is unavailable`);
         const manifest = result.value;
         if (manifest.status !== 0) throw releaseReadError(manifest, `metadata for ${spec} is unavailable`, { metadataSpec: spec });
-        let meta: Record<string, unknown>;
-        try {
-          const payload: unknown = JSON.parse(manifest.stdout);
-          const parsed = Array.isArray(payload) && payload.length === 1 ? payload[0] : payload;
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-          meta = parsed as Record<string, unknown>;
-          if (meta.name !== name || meta.version !== version) throw new Error();
-          const dist = meta.dist as { tarball?: unknown; integrity?: unknown } | undefined;
-          if (typeof dist?.tarball !== "string" || !dist.tarball || typeof dist.integrity !== "string" || !dist.integrity) throw new Error();
-        } catch {
-          throw new Error(`metadata for ${spec} is incomplete or invalid`);
-        }
+        const meta = releaseArchiveMetadata(manifest.stdout, name, version);
         for (const field of ["dependencies", "optionalDependencies", "peerDependencies"] as const) {
           const deps = meta[field];
           if (deps === undefined) continue;

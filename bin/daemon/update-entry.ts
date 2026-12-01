@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, statSyn
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { execFileSync } from "node:child_process";
-import { registry, type Command } from "@cotal-ai/core";
+import { globalConfigDir, registry, type Command } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
@@ -19,7 +19,7 @@ import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
-import { findMesh, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
+import { connectorConfigDir, findMesh, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
@@ -175,6 +175,20 @@ function reconcileInstalledLinuxPolicy(): void {
   if (process.platform !== "linux" || process.env.COTAL_UPDATE_PARENT || process.env.COTAL_UPDATE_CLOSURE_TRANSACTION || readUpdateRecovery()) return;
   try { reconcileInstalledSystemdOomPolicy({ state: join(homeCotalDir(), "daemon") }, undefined, line => console.log(line)); }
   catch { /* Unreachable or modified units retain their existing policy without failing update. */ }
+}
+
+function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: string }, running: unknown, current: string): boolean {
+  if (connectorConfigDir() !== globalConfigDir() || running === current) return false;
+  const version = typeof running === "string" ? running : "at an unidentified version";
+  console.log(`Hosted Manager ${manager.instanceId} in ${manager.space} still runs Cotal ${version} on the shared prefix. Restart it after its agents finish their work, then run \`cotal update --self\` again.`);
+  return true;
+}
+
+function reportOfflineHostedAgents(blocked: readonly { space: string; describe: string }[]): boolean {
+  if (!blocked.length) return false;
+  const summary = blocked.map(row => `${row.space}: ${row.describe}`).join("; ");
+  console.log(`Leaving running agents on their existing Cotal version (${summary}). Retry the update once their work is finished and they have exited.`);
+  return true;
 }
 
 function refreshPinnedLauncher(): void {
@@ -629,7 +643,8 @@ const composed: Command = { ...command, async run(args) {
         return askManager({ versionSkew: (text: string) => text, roster: async () => [] }, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
       });
       if (!reply.ok) throw new Error(reply.error ?? "hosted Manager status did not answer");
-      const status = reply.data as { agentCount?: number; custody?: string };
+      const status = reply.data as { agentCount?: number; custody?: string; version?: unknown };
+      if (packageCheck === "offline" && !staged && olderHostedManagerSharesPrefix(manager, status.version, updateRuntime.version())) return "legacy";
       if (status.custody === "legacy" && status.agentCount !== 0) {
         const instanceId = manager.instanceId;
         const inventory = await withIdpSessionDir(homeCotalDir(), async () => {
@@ -684,7 +699,7 @@ const composed: Command = { ...command, async run(args) {
         if (await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
       }
     }
-    if (localVerdict === "legacy" || (packageCheck === "offline" && blockedAgents.length > 0)) return "legacy";
+    if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       let consent = flags["stop-agents"] === true && process.env.COTAL_AUTO_UPDATE !== "1";
