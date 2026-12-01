@@ -11,20 +11,33 @@ interface ServiceTask {
   workingDirectory: string;
 }
 
+interface SchedulerState {
+  enabled: boolean;
+  instances: number;
+  mutations: string[];
+  failRun?: boolean;
+  failReadAfterEnable?: boolean;
+  failedReads: number;
+}
+
 /** Record only the suite's Scheduler calls. Other native operations, including ACL reads, stay real. */
-export async function withTaskScheduler<T>(task: ServiceTask, run: (state: {
-  enabled: boolean; instances: number; mutations: string[];
-}) => T | Promise<T>, updater?: string): Promise<T> {
+export async function withTaskScheduler<T>(task: ServiceTask, run: (state: SchedulerState) => T | Promise<T>, updater?: string): Promise<T> {
   const originalSpawn = childProcess.spawnSync;
   const originalExec = childProcess.execFileSync;
-  const state = { enabled: true, instances: 1, mutations: [] as string[] };
+  const state: SchedulerState = { enabled: true, instances: 1, mutations: [], failedReads: 0 };
   let updaterPresent = true;
   const ok = (stdout = "") => ({ status: 0, stdout, stderr: "", signal: null, pid: 1, output: [] });
+  const refused = (stderr: string) => ({ ...ok(), status: 1, stderr });
   childProcess.spawnSync = ((file: string, args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
     switch (basename(file).toLowerCase()) {
       case "whoami.exe": return ok(`"fixture","${task.sid}"`);
       case "powershell.exe": {
         assert.equal(options.env?.COTAL_DAEMON_TASK, task.unit);
+        if (state.failReadAfterEnable && state.mutations.at(-1) === "/ENABLE") {
+          state.failReadAfterEnable = false;
+          state.failedReads++;
+          return refused("fixture could not read the task after enabling it");
+        }
         return ok(JSON.stringify({ present: true, enabled: state.enabled, instances: state.instances,
           state: state.instances ? "Running" : state.enabled ? "Ready" : "Disabled",
           actions: 1, execute: task.execute, arguments: task.arguments, workingDirectory: task.workingDirectory,
@@ -38,7 +51,10 @@ export async function withTaskScheduler<T>(task: ServiceTask, run: (state: {
         state.mutations.push(action);
         if (action === "/DISABLE") state.enabled = false;
         else if (action === "/ENABLE") state.enabled = true;
-        else if (action === "/Run") state.instances = 1;
+        else if (action === "/Run") {
+          if (state.failRun) return refused("fixture refused the native Run");
+          state.instances = 1;
+        }
         else if (action === "/End") throw new Error("fixture kept the old lifetime alive at Task Scheduler End");
         else assert.fail("unexpected daemon task mutation");
         return ok();

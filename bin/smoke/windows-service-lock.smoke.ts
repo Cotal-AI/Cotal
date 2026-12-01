@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mkSecretDir, writeSecretFile } from "@cotal-ai/core";
 import { connectPipe, listenPipe, windowsUserSid } from "@cotal-ai/seat";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
-import { win32ProcessBinding } from "@cotal-ai/workspace";
+import { exitCode, isCommandFailure, win32ProcessBinding } from "@cotal-ai/workspace";
 import { queryDaemon } from "../daemon/client.js";
 import { adoptPipe, daemonPaths, daemonPathsFor, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "../daemon/endpoint.js";
 import { watchDaemonGeneration } from "../daemon/generation.js";
@@ -176,6 +176,33 @@ async function stoppedServiceStaysStopped() {
   });
 }
 
+async function failedPersonStart(mode: "disabled" | "enabled" | "unreadable") {
+  const home = join(root, `start-${mode}`);
+  const paths = daemonPathsFor(home);
+  const task = serviceFixture(paths, home);
+  const marker = join(paths.state, "service-stopped-by-you");
+  writeSecretFile(marker, "stopped\n");
+  return withTaskScheduler(task, async scheduler => {
+    scheduler.enabled = mode === "enabled";
+    scheduler.instances = 0;
+    scheduler.failRun = mode !== "unreadable";
+    scheduler.failReadAfterEnable = mode === "unreadable";
+    const error: unknown = await startInstalled(paths, home, undefined, undefined, true).catch(error => error);
+    const message = error instanceof Error ? error.message : String(error);
+    return { code: isCommandFailure(error) ? error.code : undefined,
+      exit: isCommandFailure(error) ? exitCode(error.outcome, error.code) : undefined, message,
+      enabled: scheduler.enabled, instances: scheduler.instances, failedReads: scheduler.failedReads,
+      mutations: [...scheduler.mutations], marker: existsSync(marker) };
+  });
+}
+
+function preservedFailedStart(result: Awaited<ReturnType<typeof failedPersonStart>>, mutations: readonly string[], failedReads = 0) {
+  return result.code === "OPERATION_UNKNOWN" && result.exit === 3 && result.marker && !result.enabled && result.instances === 0
+    && result.message.includes("Nothing was started") && result.message.includes("Automatic start is off")
+    && result.message.includes("cotal daemon start") && result.failedReads === failedReads
+    && result.mutations.length === mutations.length && result.mutations.every((action, index) => action === mutations[index]);
+}
+
 async function watcherLeavesOldServiceRunning() {
   const events: string[] = [];
   let restarts = 0;
@@ -240,6 +267,12 @@ try {
 
   await cell("s4-2: a native pipe-open timeout leaves the live task enabled", pipeFailure,
     result => result.enabled && result.instances === 1 && result.mutations.length === 0);
+  await cell("a failed native Run of a disabled task rolls back autostart and preserves Stop", () => failedPersonStart("disabled"),
+    result => preservedFailedStart(result, ["/ENABLE", "/Run", "/DISABLE"]) && result.message.includes("fixture refused the native Run"));
+  await cell("a failed native Run of an enabled task rolls back autostart and preserves Stop", () => failedPersonStart("enabled"),
+    result => preservedFailedStart(result, ["/Run", "/DISABLE"]) && result.message.includes("fixture refused the native Run"));
+  await cell("an unreadable enablement confirmation rolls back autostart before Run and preserves Stop", () => failedPersonStart("unreadable"),
+    result => preservedFailedStart(result, ["/ENABLE", "/DISABLE"], 1) && result.message.includes("fixture could not read the task after enabling it"));
   await cell("s4-3/s5-7: Start, Restart, Uninstall and Move wait for the in-flight Stop lock", serializeWithStop, early => early.length === 0);
   await cell("s5-4: automatic activation does not ask a live daemon to stop or change its task", () => automaticActivation(home),
     result => !result.failed && result.activation !== "pending" && result.activation !== "ready" && result.stopRequests === 0
