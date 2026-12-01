@@ -1139,11 +1139,22 @@ permanent ID (`packages/core/src/endpoint-messaging.ts:326-330`). The switch alr
 event channels and payloads off every credential and fenced the consumers they created, on both rails,
 so a retirement or a reused alias changes none. In a space without scoped discovery nothing is hidden,
 and a `read` forbid on an event channel there is refused unless the reader serves the viewers it covers.
-Which agent a name belongs to has one order. A name whose owner and actor an agent holds now is that
-agent's event channel from the agent's activation, whether or not it has published, and is listed where
-that agent is visible. A record is attributed to its publisher. A name that no agent holds and under
-which no agent ever published is an ordinary channel of the space owner, since main does not reserve the
-prefix (`:93-103`).
+Main does not reserve the event prefix, so an ordinary channel can carry a name of event shape
+(`:93-103`), and a person can have posted there before any agent held that owner and actor. The two
+are told apart per record and not per name. On the chat rail a retained record under such a name is an
+agent's event when its authenticated sender is the principal the name carries, and an ordinary post of
+that channel otherwise (`packages/core/src/subject-grammar.ts:97-102`). Ordinary posts and the channel's
+configuration stay the space owner's, under the channel's own rules, whoever holds the alias. In a
+scoped space new event posts ride their own rail, where only the agent itself publishes, so from the
+switch on the name on the chat rail is an ordinary channel and the agent's event channel is the one
+on the event rail. That one belongs to the agent that holds the alias from its activation, whether or
+not it has published, and is listed where that agent is visible.
+
+The reader decides a retained event record by the viewer's `read` on the event channel of the agent
+that published it, under the committed policy and inside the viewer's own ceiling. A live deny row
+against the alias's present holder does not decide it, and neither does a native create row. So a
+viewer who may discover the old publisher and not the present holder still reads the old records, and
+the reverse holds too. Listings, counts, backfill and a copy already queued get the same answer.
 
 A grant by name on an event channel is a grant on the name, and its live rows follow the agent that
 holds the alias. When a hidden agent's alias passes to an agent the viewer may discover, the viewer's
