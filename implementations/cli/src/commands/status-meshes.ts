@@ -59,8 +59,9 @@ export async function readStatusPreflight(selected: Selected, gaps: Gaps, hints:
   const preflight = await preflightTarget(selected.target, undefined, (path, error, code) => {
     pidfileUnreadable = true;
     gaps.add("PIDFILE_UNREADABLE", `the nats pidfile could not be read: ${error.message}`, { root, space, process: "nats" });
-    if (code === "EISDIR") {
-      hints.push(`inspect ${shellPath(path)}: the broker PID file path is a directory; no process state was inferred`);
+    if (code === "EISDIR" || code === "ELOOP") {
+      const reason = code === "EISDIR" ? "the broker PID file path is a directory" : "too many symbolic links to resolve the broker PID file";
+      hints.push(`inspect ${shellPath(path)}: ${reason}; no process state was inferred`);
       return;
     }
     const folder = unsearchableFolder(path);

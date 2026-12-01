@@ -86,6 +86,7 @@ It releases its own admission fences even when the daemon still runs the target 
 The updater pins recorded local Managers on Linux, macOS and Windows and continues with a mesh-naming notice if no local instance can be identified and the exchange refuses because several Managers are live.
 From 0.167.0, an update names and leaves untouched a Manager from an unregistered home, or one this home has no credentials to read, keeping its loaded version until it is restarted from its own home; on 0.166.3 or earlier, wait for or stop the other home's Manager from its own home, then run the same update.
 A successful manual update waits for an authorized target daemon generation, not its updater's loaded version.
+Starting with 0.191.1, the installed updater exits with status 0 if the new daemon is running and both the daemon and the updater confirm that a hosted Manager's broker is unreachable. It prints `machine daemon: hosted Manager for <space> is not connected: <reason>`. The daemon keeps trying to start that Manager, and automatic updates stay enabled if they were enabled before. If either check gets a response or cannot confirm the outage, including when a proxy is configured, self-update keeps waiting and rolls back if the Manager still cannot start. An outage of the identity provider or Manager authority alone does not allow offline completion when the broker answers. The first update from an older release, including 0.190.0 and 0.191.0, still uses the older updater's checks. Once an offline update completes, a later Manager startup failure does not trigger another update warning or rollback.
 Deferred activation explains why the updater did not restart the daemon. If the updater could not check custody, it does not report the daemon or its Managers as running.
 On Linux, an update without `XDG_RUNTIME_DIR` uses `/run/user/<effective uid>` for the systemd user manager only when it is a real directory owned by that user with mode `0700`.
 If the systemd user manager does not answer during a self-update, the verified CLI and connectors stay updated. The command exits with status 1 and reports the unactivated daemon. Run `cotal update` from a session where `systemctl --user show-environment` answers to finish activation.
@@ -315,6 +316,11 @@ It reports a failed reinstall instead of declaring the installation current.
 In npm offline mode, a manual `cotal update --self` skips the release check but can still repair
 damaged first-party extensions installed from npm at the running CLI's version, if npm has the
 packages cached. An unsuccessful offline repair names the affected extensions and still exits 0.
+When the registry is unreachable or npm is offline, a manual `cotal update --self` reconciles
+out-of-date built-ins from the installed CLI and first-party operator extensions from npm's cache
+after checking Manager continuity. It leaves the CLI in place, checks cached archives against
+npm's cached integrity values, and names any extensions it could not reconcile. If it reports
+that the harness integrations and local seed generation still need reconciliation, run `cotal update` with registry access.
 On Linux and macOS, `cotal update --self` also removes abandoned extension staging copies
 from the selected connector configuration, even when the CLI is current. Both `cotal update`
 and `cotal update --self` check the previous connector configuration recorded by the selected

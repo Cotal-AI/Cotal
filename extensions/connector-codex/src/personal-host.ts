@@ -25,6 +25,7 @@ export interface ApprovalNotice { name: string; status: "approved" | "denied" | 
 interface CodexPersonalHostOptions {
   cotal: () => readonly string[];
   env: NodeJS.ProcessEnv;
+  cwd?: string;
   /** Codex's own record of a thread. */
   thread: (id: string) => Promise<CodexThreadFacts>;
   /** Tell the conversation what the person decided. */
@@ -135,7 +136,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
   const watch = o.watch ?? WATCH;
   /** The one thread this server serves: Codex starts one server per thread. */
   let served: string | undefined;
-  let lastCwd = process.cwd();
+  let lastCwd = o.cwd ?? process.cwd();
   let opening: Promise<unknown> = Promise.resolve();
   /** Every CLI provision runs alone: a replay and a `cotal_connect` share a record lock. */
   const serial = <T>(fn: () => Promise<T>): Promise<T> => {
@@ -263,9 +264,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       if (eventPlaneArmed(config, env) && !facts.path) throw new Error("this mesh requires the conversation's activity, and Codex keeps no record of this conversation");
       agent = new MeshAgent(config, env, { withholdProcessCwd: true });
       agent.on("error", () => process.stderr.write("[cotal-codex] personal connection error; inspect cotal_connection_status\n"));
-      void agent.start();
-      for (let waited = 0; !agent.connected && waited < JOIN_MS; waited += 100) await new Promise((resolve) => setTimeout(resolve, 100));
-      if (!agent.connected) throw new Error(`the conversation did not join within ${JOIN_MS / 1000} s; its identity was retained for exact cleanup`);
+      void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
+      await agent.waitUntilConnected(JOIN_MS);
       if (eventPlaneArmed(config, env)) events = startCodexPersonalEvents(agent, config, env, thread, facts.path!, start!);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
       held.set(conn.id, { conn, thread, dir, resumable: !!config.userAuth, events,

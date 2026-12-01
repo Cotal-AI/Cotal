@@ -42,6 +42,7 @@ export async function resumePublishedUpdate(rt: UpdateRuntime, record: UpdateRec
       recordUpdateCompletion(version, `updated to ${version}`, true);
       execution.complete?.();
       clearUpdateRecovery();
+      await rt.collectCompletedConnectorSets?.(version);
       rt.generationWaited = true;
       rt.out(`✓ cotal-ai@${version} in use and reconciled`);
       if (record.admission?.disposition === "deferred") rt.out(`machine daemon activation deferred: ${record.admission.reason}; software update finished`);

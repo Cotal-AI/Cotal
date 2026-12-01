@@ -364,8 +364,10 @@ const release=claimUpdateClosureAccess();
 try {
   const rollbackRecord={previous:'0.165.4',target:'0.165.5',installed:'0.165.5',phase:'verified-ready',owner:updateClosureOwner(),reason:'final verification pending'};
   writeUpdateRecovery({...rollbackRecord,snapshot:rollback});
-  pruneRetainedConnectorConfig([]);
+  const reported=[];const writeError=console.error;console.error=(...line)=>reported.push(line.join(' '));
+  try { pruneRetainedConnectorConfig([],true); } finally { console.error=writeError; }
   assert(fs.existsSync(rollback),'collection must keep the rollback snapshot until final verification');
+  assert(!reported.some(line=>line.includes('roll back')),'a set kept for the running update prints no cleanup instruction: '+reported.join(' | '));
   assert.equal(fs.existsSync(idle),unreadableProcessEvidence(idle),'collect an unrelated idle set only with local process evidence');
   const retryRoot=join(dirname(selected),'cotal-0123456789abcdef');
   mkdirSync(retryRoot,{mode:0o700});
@@ -377,8 +379,12 @@ try {
   assert.equal(readFileSync(join(selected,'extensions/node_modules/old/lazy.js'),'utf8'),'new graph\\n');
   rmSync(retryRollback,{recursive:true});
 } finally { try { clearUpdateRecovery(); } finally { release(); } }
-pruneRetainedConnectorConfig([]);
+writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.4',bin:{cotal:'./dist/cotal.js'}}));
+pruneRetainedConnectorConfig(['0.165.4'],true,'0.165.5');
+assert(fs.existsSync(selected),'post-commit cleanup preserves the generation used by a reported live holder');
+pruneRetainedConnectorConfig([],true,'0.165.5');
 assert.equal(fs.existsSync(selected),unreadableProcessEvidence(selected),'authenticated inventory still requires local process evidence');
+writeFileSync(metadata,JSON.stringify({name:'cotal-ai',version:'0.165.5',bin:{cotal:'./dist/cotal.js'}}));
 assert.equal(readFileSync(join(next,'extensions/node_modules/old/lazy.js'),'utf8'),'new graph\\n');
 assert.equal(readFileSync(join(original,'extensions/node_modules/old/lazy.js'),'utf8'),'old graph\\n');
 ` : ""}

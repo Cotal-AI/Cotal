@@ -216,6 +216,9 @@ the plugin uses the mesh a bare `cotal spawn` from the session's directory would
 [the CLI's selection rules](cli.mdx#selecting-a-space). Do not rename `.cotal` directories or add
 `COTAL_SPACE` to choose a personal conversation's target.
 
+If mesh startup fails in a personal Claude Code or Codex conversation, `cotal_connect` reports the
+failure and the plugin server stays available in that conversation.
+
 A connected conversation must call `cotal_disconnect` before choosing another name, space or grant.
 Before it connects, you can change a pending name or permissions by calling `cotal_connect` with the
 new values and no `approval_id`. You do not need to approve the unwanted request or start another
@@ -369,8 +372,10 @@ on another computer. With the default layout, a copy of the Cotal home
 includes both the proof and the device key. Anyone who also has the original computer's public OS
 machine identity can derive the actor credential and use the ordinary exchange while its grant is
 live. Protect backups of the Cotal home as credentials.
-If the authority refuses to resume, the connector keeps the original approval while asking again.
-If the authority cannot be reached, the connector keeps the saved proof for a later retry.
+If the authority refuses to resume, the connector waits 10 seconds and tries once more if the
+approving account is still signed in.
+If the authority refuses again, the connector keeps the original approval while asking for a replacement.
+If the authority cannot be reached or cannot complete the check, the connector keeps the saved proof for a later retry.
 
 An approval can last until you disconnect, sign out or revoke the identity. Disconnect conversations
 you no longer use with `cotal_disconnect`, or revoke the identity on the space's agent management
@@ -956,9 +961,13 @@ connector uses the same recovery. A pending frame that the broker stored before 
 was lost is settled as published when the broker's two-minute duplicate window still holds its id,
 or when the seat may read its own event channel and that frame is the newest one there. Otherwise
 the plane halts, because nothing proves the frame at the tip is that frame.
-Before a new thread publishes, it also settles pending frames in earlier thread logs under the
-same principal and state root. Their frozen ids and expectations are preserved. A new thread
-does not discard an ended session's pending frame or publish against its stale subject record.
+Before a new thread publishes, it also settles pending frames in readable, valid earlier thread
+logs under the same principal and state root. It preserves their frozen ids and expectations.
+When the shared subject record is already available, the connector can skip an earlier thread's
+malformed log or invalid pending frame. It logs the skip, leaves the file intact, and still
+refuses to resume that thread from the same file.
+A symlinked thread directory, a linked or non-regular log file, or a read error such as
+permission denied still blocks startup for new threads.
 A local unacknowledged frame lets startup reach that recovery even when no acknowledgement has
 yet been recorded. A state root with no such frame and no acknowledged frontier still refuses
 when the broker retains this principal's events.

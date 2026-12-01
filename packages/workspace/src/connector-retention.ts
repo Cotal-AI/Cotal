@@ -129,7 +129,7 @@ function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holde
     const path = join(sets, name);
     let reason: string | undefined;
     try {
-      reason = (rollbackSet && sameConfigPath(rollbackSet, path)) ? "an update can still roll back to it"
+      reason = (rollbackSet && sameConfigPath(rollbackSet, path)) ? ROLLBACK_KEPT
         : holders?.includes(name) ? "a running process reported this version"
         : holders?.some(version => version === undefined || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) ? "a running process did not report a valid version"
         : retainedSetReason(id, path, processHolds.forSet(path), processHolds.legacy);
@@ -138,17 +138,20 @@ function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holde
   }
 }
 
-/** Reclaim older sets only after selecting this installation's reconciled connector graph. */
-export function pruneRetainedConnectorConfig(holders?: readonly (string | undefined)[], report = false): void {
+const ROLLBACK_KEPT = "an update can still roll back to it";
+
+/** Reclaim older sets only after selecting this installation's reconciled connector graph. The set an update
+ *  can still roll back to is kept on purpose while that update runs, so it is not reported. */
+export function pruneRetainedConnectorConfig(holders?: readonly (string | undefined)[], report = false, verifiedVersion?: string): void {
   const kept = report ? new Map<string, string>() : undefined;
-  pruneConnectorSets(holders, kept);
-  for (const [path, reason] of kept ?? []) console.error(keptSetLine(path, reason));
+  pruneConnectorSets(holders, kept, verifiedVersion);
+  for (const [path, reason] of kept ?? []) if (reason !== ROLLBACK_KEPT) console.error(`Connector set ${basename(path)} kept: ${reason}.`);
 }
 
-function pruneConnectorSets(holders?: readonly (string | undefined)[], kept?: Map<string, string>): boolean {
+function pruneConnectorSets(holders?: readonly (string | undefined)[], kept?: Map<string, string>, verifiedVersion?: string): boolean {
   let inspected = false;
   try {
-    const id = identity();
+    const id = identity(verifiedVersion);
     if (!id || installationWriter()) return false;
     if (!lstatSync(id.path, { throwIfNoEntry: false })) return false;
     const release = claimUpdateClosureAccess();
@@ -280,7 +283,7 @@ function retentionEntryKey(logicalEntry: string): string {
   return logicalEntry.replace(/([/\\]pnpm[/\\]dlx[/\\][^/\\]+[/\\])[^/\\]+(?=[/\\]node_modules[/\\])/, "$1*");
 }
 const retentionKey = (entry: string) => createHash("sha256").update(retentionEntryKey(entry)).digest("hex");
-function identity(): { entry: string; version: string; path: string } | undefined {
+function identity(verifiedVersion?: string): { entry: string; version: string; path: string } | undefined {
   if (process.platform !== "linux" && process.platform !== "darwin") return;
   const execution = executionIdentity();
   if (!execution) return;
@@ -289,10 +292,11 @@ function identity(): { entry: string; version: string; path: string } | undefine
   if ([loaded, logical].some(root => basename(root) === "bin" && (existsSync(join(dirname(root), "implementations")) || existsSync(join(dirname(root), "pnpm-workspace.yaml"))))) return;
   if (existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json"))) return;
   const meta = JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")) as { version?: unknown };
-  if (typeof meta.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(meta.version)) throw new Error("connector selection has no valid loaded version");
+  const version = verifiedVersion ?? meta.version;
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
   const entry = retentionEntryKey(execution.logicalEntry);
   const key = retentionKey(execution.logicalEntry);
-  return { entry, version: meta.version, path: join(globalConfigDir(), "installs", key, "sets", meta.version) };
+  return { entry, version, path: join(globalConfigDir(), "installs", key, "sets", version) };
 }
 function ownedDirectory(path: string): void {
   const stat = lstatSync(path);

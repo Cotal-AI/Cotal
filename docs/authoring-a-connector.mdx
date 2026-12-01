@@ -119,9 +119,18 @@ The manager refuses a value the list does not hold before anything is provisione
 `buildLaunch` receives the value unchanged, consumes it and must refuse one it does not take.
 
 Implement `sessions.list({ cwd, resolvedBinaries, envAllow })` when the connector sets `supportsResume` and its harness keeps saved sessions a launch can fork.
-Return only the sessions saved for that directory, newest first, as `{ id, title, updatedAt?, state }`, or `{ supported: false, reason }`.
+Without it, `harness-sessions` answers `supported: false` for the connector.
+Return `{ supported: true, store, sessions }` with only the sessions saved for that directory, newest first, as `{ id, title, updatedAt?, revision, state }`, or `{ supported: false, reason }`.
+`store` names the native store the listing read: the same string each time the same store is read, and a different one for another profile, home or configuration directory.
+`revision` changes on any write to that saved record.
+Neither leaves the Manager's host.
+A title is shown to callers, so it must not carry the session id, a path or transcript text; the manager replaces one that shows the id, the directory, the store or the home directory.
+A rejection's text and the `reason` go to the manager's log, never to a caller.
 Start no model and change no saved state.
-The manager hands callers an opaque handle for each `id` and calls `list` again before it forks one, so a changed `updatedAt` refuses the launch.
+The manager hands callers an opaque handle for each `id` and calls `list` again before it forks one, so another store, a changed `revision` or a changed `updatedAt` refuses the launch.
+For a redeemed handle, `buildLaunch` receives the native session ID as `resume` and the host-only flag `resumeFromHandle: true`.
+Use the flag to reject options that would change the selected session or store or avoid forking.
+Do not accept it from a caller or persist it in launch state. If the connector declares `supportsLaunchValidation`, the manager checks these rules with `validateOnly` before provisioning the seat.
 See [saved sessions before launch](control-discovery.mdx#harness-sessions).
 
 ## Keep launch files private [#private-launch-files]

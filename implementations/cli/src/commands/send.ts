@@ -114,7 +114,7 @@ export function sendArguments(args: ParsedArgs): SendInput {
   // Body recovery copies the recipient, so refuse a pasted roster label before offering it.
   if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target))
     throw new CommandFailure("refused", "USAGE_INVALID", "use an agent name or full instance id, not a roster label", {
-      remedy: "list participants with `cotal who --all` using the original space, server, and credential options. Replace only the recipient in the original send with the intended name or full identity",
+      remedy: "run `cotal who --all --json` using the original space, server, and credential options. Find the intended participant in result.items and use its id as the recipient in the original send",
       selfContained: true,
     });
   if (destination.mode === "ask" && values["reply-to"] !== undefined)
@@ -163,14 +163,16 @@ function targetOptions(values: ConnectFlags): string[] {
 }
 
 /** A remedy that replaces the body without changing where or as whom the message is sent. */
-function sendAgain(destination: Pick<SendInput, "mode" | "target">, values: Values, body: string): string {
+function sendAgain(destination: Pick<SendInput, "mode">, values: Values, body: string): string {
   // Body grammar is also checked before the dispatcher validates --server. Never echo an unchecked URL.
   if (values.server !== undefined) {
     const checked = checkServer(values.server, "--server");
     if (!checked.ok) return checked.remedy ?? checked.message.replace(/^✗ /, "");
   }
   const [long, short] = destination.mode === "msg" ? ["channel", "-c"] : destination.mode === "ask" ? ["role", "-r"] : ["to", "-t"];
-  const recipient = destination.target.startsWith("-") ? option(long, destination.target) : `${short} ${shellWord(destination.target)}`;
+  // Replay the selected option as typed: parsing the retry strips its address prefix again.
+  const address = values.to ?? values.channel ?? values.role!;
+  const recipient = address.startsWith("-") ? option(long, address) : `${short} ${shellWord(address)}`;
   const options = targetOptions(values);
   options.push(...(values.mention ?? []).map((name) => option("mention", name)));
   if (values["reply-to"] !== undefined) options.push(option("reply-to", values["reply-to"]));
@@ -538,7 +540,7 @@ export async function send(args: ParsedArgs): Promise<void> {
         // One Direct Get where the credential may, as the transient endpoint reads: the default scan's
         // consumer outlives the send by five minutes (#4091). A user bearer, or a credential with no
         // Direct Get row, keeps the scan.
-        const registry = await readChannelRegistry({ servers: connection.server, space, ...(connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds } : { creds: connection.creds }), directGet: batchedRead(connection, channelBucket(space)) });
+        const registry = await readChannelRegistry({ servers: connection.server, space, tls: connection.tls, ...(connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds } : { creds: connection.creds }), directGet: batchedRead(connection, channelBucket(space)) });
         registered = Object.keys(registry.channels ?? {});
         const config = Object.hasOwn(registry.channels ?? {}, input.target) ? registry.channels![input.target] : undefined;
         policy = { registered: config !== undefined, replay: effectiveReplay(config, registry.defaults), window: config?.replayWindow ?? registry.defaults?.replayWindow ?? null, delivery: effectiveDeliveryClass(config, registry.defaults) };
@@ -619,8 +621,12 @@ export async function send(args: ParsedArgs): Promise<void> {
 export function sendComplete(argv: string[]): CompletionResult {
   const flag = completingFlagValue(argv, sendFlags);
   if (flag?.name === "file") return { items: [], directive: "default" };
-  if (flag?.name === "channel") return { items: declaredFrom(argv, listDeclaredChannels).map((value) => ({ value })), directive: "nofiles" };
-  if (flag?.name === "role") return { items: declaredFrom(argv, listDeclaredRoles).map((value) => ({ value })), directive: "nofiles" };
+  const attached = !flag && !argv.slice(0, -1).includes("--") ? /^--(channel|role)=/.exec(argv.at(-1) ?? "") : null;
+  const name = flag?.name ?? attached?.[1];
+  if (name === "channel" || name === "role") {
+    const values = declaredFrom(argv, name === "channel" ? listDeclaredChannels : listDeclaredRoles);
+    return { items: values.map(value => ({ value: `${attached?.[0] ?? ""}${value}` })), directive: "nofiles" };
+  }
   return { items: [], directive: "nofiles" };
 }
 

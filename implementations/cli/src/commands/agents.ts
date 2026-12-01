@@ -336,7 +336,9 @@ function fmtUptime(ms: number): string {
 
 /** {@link onRerun} for a verb that names an agent: the agent, then the other words as given (#7322). */
 function onRemedyVerb(verb: string, v: { name?: unknown; space?: unknown; server?: unknown }, rest: readonly string[] = []): string {
-  return onRerun(verb, v, [String(v.name), ...rest]);
+  const name = String(v.name);
+  const named = name.startsWith("-") && /^(?:cotal )?(?:attach|stop|input)$/.test(verb) ? `--name=${name}` : name;
+  return onRerun(verb, v, [named, ...rest]);
 }
 
 const stopRetryWords = (v: { force?: unknown; json?: unknown; plain?: unknown }): string[] => [
@@ -345,8 +347,9 @@ const stopRetryWords = (v: { force?: unknown; json?: unknown; plain?: unknown })
 ];
 
 /** Keep the original text, Enter behavior and receipt format on a terminal input retry. */
-const inputRetryWords = (text: string, v: Pick<FlagValues<typeof inputFlags>, "no-enter" | "json" | "plain">): string[] => [
-  text.startsWith("-") ? `--text=${text}` : text,
+const inputRetryWords = (name: string, text: string, v: Pick<FlagValues<typeof inputFlags>, "no-enter" | "json" | "plain">): string[] => [
+  // With --name, a positional text would parse as a second name.
+  name.startsWith("-") || text.startsWith("-") ? `--text=${text}` : text,
   ...(v["no-enter"] === true ? ["--no-enter"] : []),
   ...(v.json === true ? ["--json"] : v.plain === true ? ["--plain"] : []),
 ];
@@ -1149,9 +1152,15 @@ export function throwScatterFailure(
   v: FlagValues<typeof psFlags>,
 ): never {
   if (scatter.preSubmitRefusal) {
-    if (scatter.code === "failed-precondition" && scatter.targetRefusal === "TARGET_UNAVAILABLE")
+    const failure = readFailure(scatter, target);
+    if (scatter.code === "failed-precondition" && scatter.targetRefusal === "TARGET_UNAVAILABLE") {
       recordTelemetryError("the Manager registry read timed out");
-    throw readFailure(scatter, target);
+      const retry = psRerun({ ...v, space: v.server === undefined ? target.space : v.space }, command === "slots");
+      throw new CommandFailure(failure.outcome, failure.code, failure.message, {
+        target, native: failure.native, remedy: `retry ${retry} once the broker's registry responds`,
+      });
+    }
+    throw failure;
   }
   // An empty manager registry on this root's own controller stack, whose manager does not run, is
   // a known boundary with a remedy; the registry's own failure stays the cause. So is a registry
@@ -1395,7 +1404,7 @@ export function inputArguments(args: ParsedArgs): { name: string; text: string }
   const text = positionalText ?? values.text;
   if (!name?.trim() || /[\u0000-\u001f\u007f]/u.test(name)) throw new CommandFailure("refused", "USAGE_INVALID", "input needs one concrete agent name without terminal control characters");
   if (!text) throw new CommandFailure("refused", "USAGE_INVALID", "input needs nonempty text; use --text=<value> for a value beginning with a dash");
-  if (values.on !== undefined) onInstance(values.on, onRemedyVerb("cotal input", { ...values, name }, inputRetryWords(text, values)), managerRosterHint(values));
+  if (values.on !== undefined) onInstance(values.on, onRemedyVerb("cotal input", { ...values, name }, inputRetryWords(name, text, values)), managerRosterHint(values));
   return { name, text };
 }
 
@@ -1403,7 +1412,7 @@ export async function input(args: ParsedArgs): Promise<void> {
   const parsed = inputArguments(args);
   const v = { ...args.values, ...parsed } as FlagValues<typeof inputFlags> & { name: string; text: string };
   refuseControlCreds(v.creds, v.space);
-  const pin = await pinForTarget(v as never, "cotal input", inputRetryWords(v.text, v), { onRefusal: "throw" });
+  const pin = await pinForTarget(v as never, "cotal input", inputRetryWords(v.name, v.text, v), { onRefusal: "throw" });
   const on = pin.instanceId;
   // A typed pin the registry does not list is refused at once, as stop refuses it.
   if (v.on !== undefined && on !== undefined) {

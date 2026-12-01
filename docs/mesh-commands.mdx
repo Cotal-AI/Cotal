@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 59. 47 commands.
+Cluster `ai.cotal.manager`, revision 60. 47 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -212,7 +212,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:7ddc01b2950b21aa624051d4cc8f679f63a189101833422af3869171f02ad4f4"
+  "outputDigest": "sha256:82d53146f22aacb20b44a14de0a0d19e979c2fc66ef345cfa7eab19dfebd4421"
 }
 ```
 
@@ -285,6 +285,26 @@ Output schema:
     "agentCount": {
       "type": "integer",
       "minimum": 0
+    },
+    "slotLimit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxAgents",
+        "aboveLimit"
+      ],
+      "properties": {
+        "maxAgents": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "aboveLimit": {
+          "type": "boolean"
+        },
+        "warning": {
+          "type": "string"
+        }
+      }
     },
     "uptimeMs": {
       "type": "integer",
@@ -4942,7 +4962,7 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.admin",
-  "inputDigest": "sha256:b863e0912fbf9344b346a1f69179a1039254fad2a5dec27cb691fd7812617976",
+  "inputDigest": "sha256:8fa385bd124fb63223a127a3ea31457fd8a68d131d11930c4333a9fec032b212",
   "outputDigest": "sha256:241df3a8f87af62ea53beb2267ab5309af830a357180952924a0fca26e748efb"
 }
 ```
@@ -4960,6 +4980,9 @@ Input schema:
     "attemptId": {
       "type": "string",
       "minLength": 1
+    },
+    "resumeVersion": {
+      "const": 3
     }
   }
 }

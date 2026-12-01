@@ -41,8 +41,9 @@ const RID = "r".repeat(36);
 const RT = { id: RID, startedAt: 1 };
 const budget = (deadlineMs = 25_000) => ({ deadlineMs, receivedAt: performance.now() });
 let envelopes = 0;
-const caller = (extra: Partial<{ self: boolean; envelopeId: string; runtimeId: string; fits: (d: unknown) => boolean }> = {}) =>
-  ({ self: false, envelopeId: `env${++envelopes}`, runtimeId: RID, ...extra });
+const OWNER_WEB = `u_${"a".repeat(26)}.web.${"w".repeat(26)}`;
+const caller = (extra: Partial<{ self: boolean; caller: string; envelopeId: string; runtimeId: string; fits: (d: unknown) => boolean }> = {}) =>
+  ({ self: false, caller: OWNER_WEB, envelopeId: `env${++envelopes}`, runtimeId: RID, ...extra });
 const verdict = (a: NativeAnswer<unknown>) => (a.ok ? "ok" : `${a.code}/${a.outcome}`);
 const status = (a: NativeAnswer<{ state: { status: string } }>) => (a.ok ? a.data.state.status : `${a.code}/${a.outcome}`);
 const id = (s: string) => s.padEnd(16, "0");
@@ -236,7 +237,7 @@ console.log("\nflags and gates");
     [r1, r2, r3, r4].every((r) => verdict(r) === "unimplemented/not-executed"), [r1, r2, r3, r4].map(verdict));
   const cause = Object.assign(fake(), { cause: "the command mod is not running" });
   const r5 = await open(cause).l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
-  check("a connector that names a cause answers unimplemented with it", verdict(r5) === "unimplemented/not-executed" && !r5.ok && r5.message.includes("command mod"), r5);
+  check("a connector that names a cause answers unimplemented, and the cause stays with the connector", verdict(r5) === "unimplemented/not-executed" && !r5.ok && !r5.message.includes("command mod"), r5);
   const { l } = open();
   const self = await l.read({ runtimeId: RID, kind: "catalog" }, budget(), caller({ self: true }));
   const selfAct = await l.act(action("v".repeat(16), "mcp-reconnect", id("mcp0"), key(1)), budget(), caller({ self: true }));
@@ -463,6 +464,180 @@ console.log("\npresence counter");
   const again = l.attach(f, true);
   check("a re-serve of the runtime keeps the records", status(l.state({ runtimeId: RID, key: key(50) }, caller())) === "applied");
   again();
+}
+
+// ── 11. the cold read of revision 11: one cell per finding, each failing before its fix ──
+console.log("\ncold read");
+{
+  // F1: a read whose page arrives after a native change keeps nothing and answers a refusal; of two
+  // overlapping first pages, the older one never replaces the newer view; a snapshot the connector
+  // names again after a change gets a new revision.
+  const f = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+  const o = open(f);
+  const slowRead = f.read.bind(f);
+  let release!: () => void;
+  f.read = async (q) => { const page = await slowRead(q); await new Promise<void>((r) => { release = r; }); return page; };
+  const inFlight = o.l.read({ runtimeId: RID, kind: "mcp", limit: 2 }, budget(), caller());
+  await flush();
+  f.changed!();
+  release();
+  const late = await inFlight;
+  f.read = slowRead;
+  const now = await firstPage(o.l, "mcp", 2);
+  check("F1 a page that arrives after a native change is refused failed-precondition, and admission keeps the current view only",
+    verdict(late) === "failed-precondition/not-executed"
+    && status(await o.l.act(action(now.revision, "mcp-reconnect", id("mcp0"), key(60)), budget(), caller())) === "applied", [verdict(late)]);
+  const g = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+  const p = open(g);
+  const gates: (() => void)[] = [];
+  const read2 = g.read.bind(g);
+  g.read = async (q) => { const snap = g.snapshot; const page = await read2(q); await new Promise<void>((r) => gates.push(r)); return { ...page, snapshot: `s${snap}` }; };
+  const older = p.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+  await flush();
+  g.snapshot++;
+  const newer = p.l.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+  await flush();
+  gates[1]!();
+  const newerPage = await newer;
+  gates[0]!();
+  const olderPage = await older;
+  const newerRev = newerPage.ok ? (newerPage.data as { revision: string }).revision : "";
+  const olderRev = olderPage.ok ? (olderPage.data as { revision: string }).revision : "";
+  g.read = read2;
+  check("F1 of two overlapping first pages, the older one finishing last does not replace the newer admission view",
+    newerPage.ok && verdict(olderPage) === "failed-precondition/not-executed"
+    && status(await p.l.act(action(newerRev, "mcp-reconnect", id("mcp0"), key(61)), budget(), caller())) === "applied"
+    && olderRev === "", [verdict(newerPage), verdict(olderPage)]);
+  const h = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+  const q = open(h);
+  const before = await firstPage(q.l, "mcp");
+  h.changed!();
+  const after = await firstPage(q.l, "mcp");
+  check("F1 the same connector snapshot after a detected change gets a new revision, and the old one stays stale",
+    before.revision !== after.revision && verdict(await q.l.act(action(before.revision, "mcp-reconnect", id("mcp0"), key(62)), budget(), caller())) === "failed-precondition/not-executed");
+}
+{
+  // F2: the connector changes its own row object after the page was published; admission keeps the
+  // offer the owner saw.
+  const f = fake(["mcp", "settings"], ["mcp-reconnect", "mcp-disable", "setting-set"]);
+  const lockedRow = mcpRow("x");
+  f.rows.set("mcp", [lockedRow]);
+  const { l } = open(f);
+  const v = await firstPage(l, "mcp");
+  (lockedRow.actions as { action: string; availability: string; reason?: string }[])[1] = { action: "mcp-disable", availability: "enabled" };
+  const settingRow = f.rows.get("settings")![0] as { choices: unknown[] };
+  const s = await firstPage(l, "settings");
+  settingRow.choices.push("sneaky");
+  const locked = await l.act(action(v.revision, "mcp-disable", id("mcpx"), key(63)), budget(), caller());
+  const sneaky = await l.act(action(s.revision, "setting-set", id("set1"), key(64), { value: "sneaky" }), budget(), caller());
+  check("F2 a row the connector mutates after publication changes nothing admitted: locked stays locked, a new choice stays refused",
+    verdict(locked) === "failed-precondition/not-executed" && verdict(sneaky) === "bad-request/not-executed" && f.acted.length === 0, [verdict(locked), verdict(sneaky)]);
+}
+{
+  // F3: a hand-over answer after the bound does not move unknown back; a malformed expiry or preview
+  // is unknown, never a thrown continuation; a sign-in link expires on its own, moving the counter.
+  const f = fake();
+  const o = open(f);
+  const acct = await firstPage(o.l, "accounts");
+  let answerLate!: (r: NativeActResult) => void;
+  f.next = () => new Promise((r) => { answerLate = r; });
+  const pending = o.l.act(action(acct.revision, "account-sign-in", id("acct1"), key(70)), budget(), caller());
+  await tick(NATIVE_HARNESS_MS + 1);
+  await pending;
+  answerLate({ status: "authorizing", url: "https://auth.example/authorize?state=late", expiresAt: Date.now() + 60_000 });
+  await flush();
+  const after = o.l.state({ runtimeId: RID, key: key(70) }, caller());
+  check("F3 a hand-over answer that arrives after the bound leaves the action unknown and publishes no link",
+    status(after) === "unknown" && !JSON.stringify(after).includes("auth.example"), status(after));
+  const g = fake();
+  const p = open(g);
+  const acct2 = await firstPage(p.l, "accounts");
+  g.next = () => Promise.resolve({ status: "authorizing", url: "https://auth.example/a", expiresAt: Number.NaN });
+  let early = false;
+  const nanP = p.l.act(action(acct2.revision, "account-sign-in", id("acct1"), key(71)), budget(), caller()).then((a) => { early = true; return a; });
+  await flush();
+  const answeredEarly = early;
+  if (!answeredEarly) await tick(NATIVE_HARNESS_MS + 1);
+  const nan = await nanP;
+  const h = fake();
+  const q = open(h);
+  const cp = await firstPage(q.l, "checkpoints");
+  h.next = () => Promise.resolve({ status: "preview", restorable: "yes" as unknown as boolean, expiresAt: 1e300 });
+  const badPreview = await q.l.act(action(cp.revision, "checkpoint-preview", id("cp1"), key(72)), budget(), caller());
+  check("F3 an expiry that is not a time and a preview with a non-boolean restorable answer unknown, and the reply still comes",
+    answeredEarly && status(nan) === "unknown" && status(badPreview) === "unknown", [answeredEarly, status(nan), status(badPreview)]);
+  const k = fake();
+  const w = open(k);
+  const acct3 = await firstPage(w.l, "accounts");
+  k.next = () => Promise.resolve({ status: "authorizing", url: "https://auth.example/b", expiresAt: Date.now() + 30_000 });
+  await w.l.act(action(acct3.revision, "account-sign-in", id("acct1"), key(73)), budget(), caller());
+  const seqBefore = w.seqs.at(-1)!;
+  await tick(30_001);
+  check("F3 a sign-in link expires on its own: the counter moves at expiry, with no read", w.seqs.at(-1)! > seqBefore, { before: seqBefore, after: w.seqs.at(-1) });
+}
+{
+  // F4: an equal envelope id from another authenticated caller is not a second delivery.
+  const f = fake();
+  const { l } = open(f);
+  const v = await firstPage(l, "mcp");
+  await l.act(action(v.revision, "mcp-reconnect", id("mcp0"), key(80)), budget(), caller({ envelopeId: "shared-id" }));
+  const other = await l.act(action(v.revision, "mcp-reconnect", id("mcp0"), key(80)), budget(), caller({ envelopeId: "shared-id", caller: `u_${"a".repeat(26)}.term.${"t".repeat(26)}` }));
+  const same = await l.act(action(v.revision, "mcp-reconnect", id("mcp0"), key(80)), budget(), caller({ envelopeId: "shared-id" }));
+  check("F4 the same envelope id from another caller of the owner is failed-precondition; from the same caller it reads the state",
+    verdict(other) === "failed-precondition/not-executed" && status(same) === "applied" && f.acted.length === 1, [verdict(other), status(same)]);
+}
+{
+  // F5: connector words never reach a reply or a log; the agent and the wire schema accept the same links.
+  const SECRET = "SECRET-/home/someone/.claude.json";
+  const f = fake();
+  const warned: string[] = [];
+  const l = new NativeLane({ warn: (m) => warned.push(m) });
+  l.bindRuntime(RT);
+  l.attach(f, true);
+  const v = await firstPage(l, "mcp");
+  f.next = () => Promise.reject(new NativeRefused(SECRET, "failed-precondition"));
+  const refused = await l.act(action(v.revision, "mcp-reconnect", id("mcp0"), key(90)), budget(), caller());
+  f.next = () => Promise.reject(new Error(SECRET));
+  const failedRead = Object.assign(fake(), { read: () => Promise.reject(new Error(SECRET)) });
+  const l2 = new NativeLane({ warn: (m) => warned.push(m) });
+  l2.attach(failedRead, true);
+  const readFail = await l2.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+  const causeLane = new NativeLane({ warn: (m) => warned.push(m) });
+  causeLane.attach(Object.assign(fake(), { cause: SECRET }), true);
+  const causeFail = await causeLane.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+  const badRow = fake(["mcp"], ["mcp-reconnect"]);
+  badRow.rows.set("mcp", [{ ...mcpRow("y"), id: SECRET } as NativeRow]);
+  const l3 = new NativeLane({ warn: (m) => warned.push(m) });
+  l3.attach(badRow, true);
+  const rowFail = await l3.read({ runtimeId: RID, kind: "mcp" }, budget(), caller());
+  const all = JSON.stringify([refused, readFail, causeFail, rowFail]) + warned.join("\n");
+  check("F5 a refusal reason, a read error, an unsupported cause and a raw row id never reach a reply or the log",
+    !all.includes("SECRET") && !all.includes(".claude") && status(refused) === "refused", all.slice(0, 400));
+  const links = ["https://auth.example/x", "HTTPS://auth.example/x", "https://u@auth.example/x", "https://auth.example/x#f", "https://auth.example/\"x", "https://auth.example/é", `https://a.example/?q=${"x".repeat(2048)}`];
+  const agree = links.map((url) => (urlFault(url) === undefined) === validOut("native-action", { runtime: RT, key: key(1), state: { status: "authorizing", url, expiresAt: "2026-12-01T00:00:00.000Z" } }));
+  check("F5 the agent's link check and the wire schema accept and refuse exactly the same links", agree.every(Boolean), links.filter((_, i) => !agree[i]));
+}
+{
+  // F6 is the presence half: see `pnpm smoke:native-controls:auth`. F7: a page refused for size or a
+  // malformed field keeps nothing: no cursor is minted, no earlier cursor is evicted.
+  const f = fake(["mcp"], ["mcp-reconnect", "mcp-disable"]);
+  const { l } = open(f);
+  // Fill the cursor table to its bound: the oldest of 64 is the one a stray mint would evict.
+  const oldest = await firstPage(l, "mcp", 2);
+  for (let i = 1; i < 64; i++) await firstPage(l, "mcp", 2);
+  const tooBig = await l.read({ runtimeId: RID, kind: "mcp", limit: 2 }, budget(), caller({ fits: () => false }));
+  const still = await l.read({ runtimeId: RID, kind: "mcp", cursor: oldest.nextCursor! }, budget(), caller());
+  check("F7 a page refused resource-exhausted at the cursor bound mints no cursor, so the oldest cursor still pages",
+    verdict(tooBig) === "resource-exhausted/not-executed" && still.ok, [verdict(tooBig), verdict(still)]);
+  const g = fake(["settings"], ["setting-set"]);
+  g.rows.set("settings", [{ id: id("set2"), title: "Odd", scope: "profile", actions: [{ action: "setting-set", availability: "enabled" }], setting: "odd", value: "a", choices: 5, editable: true } as unknown as NativeRow]);
+  let odd: string;
+  try {
+    odd = verdict(await open(g).l.read({ runtimeId: RID, kind: "settings" }, budget(), caller()));
+  } catch (e) {
+    odd = `threw ${(e as Error).message}`;
+  }
+  check("F7 a malformed typed field is a controlled internal refusal, never a throw", odd === "internal/not-executed", odd);
 }
 
 mock.timers.reset();

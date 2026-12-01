@@ -57,7 +57,7 @@ import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import {
   AGENT_CONTRACTS, AGENT_ENDPOINT, CotalEndpoint, EpEnvelopeError, createSpaceAuth, epPrincipalCallerReplyFilter,
   epPrincipalNoRespondersSubject, epPrincipalReplySubject, epPrincipalRequestSubject, isReachable, mintCreds, mintLifecycleUid,
-  newIdentity, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
+  newIdentity, presenceBucket, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
   type CommandEntry, type CommandState, type EndpointReply, type EpPrincipal, type Presence,
 } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
@@ -165,6 +165,8 @@ const oc = createServer((req, res) => {
   req.on("end", () => {
     if (req.method === "POST" && req.url === "/api/session") return json(res, 200, { data: { id: SID } });
     if (req.method === "GET" && req.url === "/api/command") return json(res, 200, { location, data: answerList(req.url, COMMANDS) });
+    if (req.method === "GET" && req.url === "/api/mcp") return json(res, 200, { data: [] });
+    if (req.method === "GET" && req.url === "/api/config") return json(res, 500, { message: "never-forward-this-value" });
     if (req.method === "GET" && req.url === "/api/skill") {
       if (failSkills) return json(res, 500, { _tag: "UnknownError", message: "skill index unavailable" });
       return json(res, 200, { location, data: answerList(req.url, SKILLS) });
@@ -245,7 +247,8 @@ const verdict = (r: { ok: true; value: EndpointReply } | { ok: false; error: unk
 
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
-  const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
+  const provisionerIdentity = newIdentity();
+  const provisionerCreds = await mintCreds(auth, provisionerIdentity, "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
   const provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
   provisioner.on("error", () => {});
@@ -309,6 +312,7 @@ try {
     COTAL_OWNER: A, COTAL_ACTOR: "cody", COTAL_SENTINEL_CREDS: sentinelFile,
     COTAL_BEARER_CMD: JSON.stringify([process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile]),
     COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${(oc.address() as { port: number }).port}`,
+    COTAL_OPENCODE_VERSION: "opencode v2.0.20",
     OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: "smoke-secret",
   });
   dispose = await bootPlugin2(ctx);
@@ -317,7 +321,21 @@ try {
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
   check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }), row?.agentEndpoint);
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: false }), row?.agentEndpoint);
+
+  const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId! };
+  const [accounts, empty, failed, nativeSibling] = await Promise.all([
+    call(webEp, "native-controls", { ...nativeArgs, kind: "accounts" }),
+    call(webEp, "native-controls", { ...nativeArgs, kind: "mcp" }),
+    call(webEp, "native-controls", { ...nativeArgs, kind: "settings" }),
+    call(siblingEp, "native-controls", { ...nativeArgs, kind: "catalog" }),
+  ]);
+  const nativeWire = JSON.stringify([accounts, empty, failed]);
+  check("read-only native controls are owner-only, omit credentials on a shared profile, and distinguish empty from unavailable without exposing native errors",
+    verdict(accounts) === "unimplemented/not-executed" && verdict(empty) === "ok" && nativeWire.includes('"items":[]') &&
+    verdict(failed) === "unavailable/not-executed" && verdict(nativeSibling) === "permission-denied/not-executed" &&
+    !nativeWire.includes("never-forward-this-value") && calls.length === 0,
+    [verdict(accounts), verdict(empty), verdict(failed), verdict(nativeSibling)]);
 
   const listStart = Date.now();
   const listed = await call(webEp, "commands");
@@ -519,6 +537,24 @@ try {
     await ctx.sessionHooks.get("model.request")!({ model: { id: "m3", providerID: "opencode", variant: "low" }, kind: "primary", agent: "cotal" } as never);
     const shown = await until(() => card()?.meta?.model === "opencode/m3" && card()?.meta?.variant === "low");
     check("a primary model.request shows its model and its variant on the card", shown, card()?.meta);
+    const admin = await connect({ servers, authenticator: credsAuthenticator(enc(provisionerCreds)), inboxPrefix: `_INBOX_${provisionerIdentity.id}` });
+    stops.push(() => admin.close());
+    const stream = `KV_${presenceBucket(space)}`;
+    const info = (await admin.request(`$JS.API.STREAM.INFO.${stream}`, undefined, { timeout: 5000 })).json<{ config: Record<string, unknown> }>();
+    const setLimit = async (limit: unknown) => {
+      const reply = (await admin.request(`$JS.API.STREAM.UPDATE.${stream}`, enc(JSON.stringify({ ...info.config, max_msg_size: limit })),
+        { timeout: 5000 })).json<{ error?: { description: string } }>();
+      if (reply.error) throw new Error(reply.error.description);
+    };
+    await setLimit(256);
+    try {
+      const refused = await settled(Promise.resolve(ctx.sessionHooks.get("model.request")!({
+        model: m3high, kind: "primary", agent: "cotal",
+      } as never)));
+      check("a connected primary model request returns the broker's presence refusal to OpenCode",
+        !refused.ok && /message size|max message/i.test(String(refused.error)), refused);
+    } finally { await setLimit(info.config.max_msg_size); }
+    await ctx.sessionHooks.get("model.request")!({ model: { ...m3high, variant: "low" }, kind: "primary", agent: "cotal" } as never);
     const variantOnly = await switchTo({ variant: "high" });
     check("set-model with no model then switches the model model.request named: it reads GET /api/model, POSTs the session's model with the variant, and answers them",
       same(variantOnly.data, { model: "opencode/m3", variant: "high" }) && same(calls.slice(beforeSwitch), ["models", "model"]) && same(bodies.at(-1), { model: m3high }),

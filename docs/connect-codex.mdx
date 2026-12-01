@@ -161,6 +161,7 @@ See [Sandbox options](codex-connector-reference.mdx#sandbox-options) for overrid
 Its JSON receipt lists created or content-changed marketplace, configuration, and installed plugin files. Replacing a file with identical bytes adds no receipt entry.
 If Codex already has a `cotal-mesh` marketplace from another source, for example after `codex plugin marketplace add Cotal-AI/Cotal`, setup removes that registration and adds Cotal's own. A local directory that the old registration named stays in place.
 Upgrades refresh Cotal's marketplace files and the installed plugin cache, then verify the version Codex lists. Cotal also repairs missing or changed files in a writable cache when Codex already lists the current version. An unchanged marketplace registration needs no write to `config.toml`. The plugin keeps its existing enabled or disabled preference.
+Running conversation servers keep the plugin version they started with and can still disconnect after an update.
 If you move the Cotal home, move its `codex-plugin` directory with it. When the registered directory is gone and the replacement is complete, `cotal update` repoints only the `cotal-mesh` marketplace before refreshing the plugin. If Cotal cannot safely repoint a missing registration, it leaves the plugin cache unchanged, tells you how to restore the marketplace, and continues the update.
 If Cotal needs to move the marketplace registration and `config.toml` is read-only, the update leaves the file and its permissions unchanged. It names the registration it could not change and refreshes the cache only if Codex can still list the installed plugin. Make the file writable and run `cotal update` to finish. A computer without the plugin needs no Codex executable.
 If Codex has been uninstalled, upgrades leave its cached plugin unchanged and report that Codex is not installed.
@@ -187,6 +188,7 @@ same call when it returns. Local meshes do not use the saved signed-in approval.
 Codex starts the plugin's server once for each conversation.
 The server binds to the conversation Codex names in each tool call's request metadata, not to a tool argument, and reads that conversation's record from Codex itself.
 If the local Codex queue helper fails to initialize, retry `cotal_connect` in the same conversation. The retry starts a fresh helper.
+If the mesh refuses startup, `cotal_connect` reports why and the plugin's tools stay available. Resolve the cause and retry in the same conversation.
 After you decide on a signed-in request, Codex starts a short turn in the idle conversation that reports your decision, and the conversation finishes its own connection.
 If the space then refuses the request, the plugin stops polling and queues a separate refusal notice.
 The conversation reads the saved reason without making another request.

@@ -29,9 +29,10 @@ from gateway.platforms.base import (
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
 
-from . import approvals, clarify, hooks, journal, model_switch, models, replies, streams
+from . import approvals, clarify, hooks, journal, model_switch, models, native, replies, streams
 from .bridge_client import get_client
 from .commands import operator_commands
+from .permissions import widening_turn
 from .resume import seed_chat
 from .framing import format_injection, shown_sender
 
@@ -334,6 +335,10 @@ class CotalAdapter(BasePlatformAdapter):
         # the seat busy for good.
         if not self._message_handler:
             raise RuntimeError("the gateway has not finished starting")
+        # The launch fixed how this seat asks before a command; the owner's turn does not widen it.
+        widening = widening_turn(text)
+        if widening:
+            raise RuntimeError(f"{widening} widens the approvals this seat's launch set, so the seat does not run it")
         # The gateway's own image cache checks each image's size and bytes, and refuses before the
         # turn starts.
         paths = [cache_image_from_bytes(base64.b64decode(i["data"], validate=True), IMAGE_EXTENSIONS[i["mimeType"]]) for i in images]
@@ -358,8 +363,8 @@ class CotalAdapter(BasePlatformAdapter):
             raise
 
     def _on_request(self, frame: dict) -> None:
-        """A request from the sidecar (reader thread): ``interrupt``, ``usage``, ``commands`` or ``model``,
-        answered once it ran on the gateway loop."""
+        """A request from the sidecar (reader thread): ``interrupt``, ``usage``, ``commands``, ``model``,
+        ``native`` or ``native_act``, answered once it ran on the gateway loop."""
         request_id = str(frame.get("id") or "")
         if os.name == "nt" and frame.get("t") == "shutdown":
             if self._loop is not None and self.gateway_runner is not None:
@@ -368,6 +373,8 @@ class CotalAdapter(BasePlatformAdapter):
         work = {"interrupt": self._interrupt, "usage": self._usage, "commands": self._commands}.get(str(frame.get("t")))
         if frame.get("t") == "model":
             work = lambda: self._switch_model(frame)  # noqa: E731
+        elif frame.get("t") in ("native", "native_act"):
+            work = lambda: self._native(frame)  # noqa: E731
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
@@ -428,6 +435,15 @@ class CotalAdapter(BasePlatformAdapter):
         # The provider's model list is a network read, so it runs off the loop. The write runs on it.
         listed = await asyncio.to_thread(models.catalog) if model is not None else {}
         return model_switch.switch(runner, model, variant, catalog=lambda: listed)
+
+    async def _native(self, frame: dict) -> dict:
+        """A native read or session write (native.py). The database calls block, so they run off the
+        loop; the gateway's session database serializes its own writes."""
+        runner = self.gateway_runner
+        if runner is None:
+            raise RuntimeError("the gateway gave the cotal adapter no runner, so its native controls cannot be read")
+        call = native.act if frame.get("t") == "native_act" else native.read
+        return await asyncio.to_thread(call, runner, self._operator_source(), frame)
 
     def _maybe_ack(self, msg: dict, fut: Any) -> None:
         """Ack a message on the mesh stream once it has been surfaced into a turn.
@@ -536,4 +552,5 @@ def _outcome(fut: Any) -> tuple[Optional[dict], Optional[str], Optional[str]]:
     exc = fut.exception()
     if exc is None:
         return fut.result(), None, None
-    return None, str(exc) or type(exc).__name__, exc.code if isinstance(exc, model_switch.SwitchRefused) else None
+    code = exc.code if isinstance(exc, (model_switch.SwitchRefused, native.NativeRefused)) else None
+    return None, str(exc) or type(exc).__name__, code

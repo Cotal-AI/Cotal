@@ -93,7 +93,7 @@ const startDaemon = async () => {
   ep.serveControl(CONTROL_DELIVERY_ADMIN, async (req): Promise<ControlReply> => {
     const principal = String((req.args as { principal?: unknown })?.principal ?? "");
     if (req.op === "principalLiveness") {
-      return { ok: true, data: await observePrincipalLivenessWithCreds({ servers: SERVERS, observerCreds, accountId: auth.account.pub, principal }) };
+      return { ok: true, data: await observePrincipalLivenessWithCreds({ servers: SERVERS, tls: false, observerCreds, accountId: auth.account.pub, principal }) };
     }
     if (req.op === "evictPrincipals") {
       evictionCalls++;
@@ -103,7 +103,7 @@ const startDaemon = async () => {
         await wait(7_000);
       }
       const principals = (req.args as { principals: string[] }).principals;
-      return { ok: true, data: await evictDeniedPrincipalsWithCreds({ servers: SERVERS, observerCreds, evictorCreds, accountId: auth.account.pub, principals }) };
+      return { ok: true, data: await evictDeniedPrincipalsWithCreds({ servers: SERVERS, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principals }) };
     }
     if (req.op === "reloadStoreIdentity") {
       let holds = false;

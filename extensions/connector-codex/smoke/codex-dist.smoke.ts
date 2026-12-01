@@ -16,7 +16,9 @@
  */
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -75,9 +77,10 @@ check("bundle reaches our code and fails on ITS terms (codex not on PATH)", /cod
 check("bundle exits nonzero on the fatal preflight", exitCode !== 0 && exitCode !== "timeout", exitCode);
 
 const personal = new Client({ name: "codex-dist-smoke", version: "1" });
+const codexHome = mkdtempSync(join(tmpdir(), "cotal-codex-dist-"));
 try {
   await personal.connect(new StdioClientTransport({ command: process.execPath,
-    args: [fileURLToPath(new URL("../dist/personal.js", import.meta.url))], stderr: "pipe" }), { timeout: 10_000 });
+    args: [fileURLToPath(new URL("../dist/personal.js", import.meta.url))], env: { CODEX_HOME: codexHome }, stderr: "pipe" }), { timeout: 10_000 });
   const lead = personal.getInstructions()?.slice(0, 512) ?? "";
   check("the personal instruction lead explains which tools to use and when",
     /never the `cotal` command line\..*`cotal_connect` first.*show the approval link.*Never approve for them.*`cotal_overview`.*`cotal_roster`.*`cotal_wait` only when asked to listen\./.test(lead), lead);
@@ -89,6 +92,7 @@ try {
   }
 } finally {
   await personal.close();
+  rmSync(codexHome, { recursive: true, force: true });
 }
 
 console.log(`\nCODEX DIST SMOKE PASSED ✅  (${pass} checks)`);

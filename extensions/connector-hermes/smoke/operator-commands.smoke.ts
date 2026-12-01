@@ -44,6 +44,8 @@ check("without the gateway's runner the request fails, never an empty list", out
 check("gateway commands are listed, a CLI-only one only when its config gate is on", names(out.open, "command") === "status,model,verbose,deploy", names(out.open, "command"));
 check("a command carries its description and argument hint", JSON.stringify(out.open.find((e) => e.name === "model")) === JSON.stringify({ name: "model", target: "command", description: "Switch model", inputHint: "[model]" }), out.open);
 check("a plugin command is listed with its hint", out.open.find((e) => e.name === "deploy")?.inputHint === "<env>", out.open);
+check("/yolo, and a plugin command named after its alias, are never listed, with or without slash access",
+  [...out.open, ...out.gated].every((e) => e.name !== "yolo" && e.name !== "unsafe"), [...out.open, ...out.gated].map((e) => e.name));
 check("each skill command is a skill, named without its slash", names(out.open, "skill") === "blank,release-notes" && out.open.find((e) => e.name === "release-notes")?.description === "Write release notes", out.open);
 check("with slash access on, only the known commands the operator may run stay", names(out.gated, "command") === "status,deploy", names(out.gated, "command"));
 check("slash access does not remove skills, as the gateway does not check it for them", names(out.gated, "skill") === "blank,release-notes", names(out.gated, "skill"));

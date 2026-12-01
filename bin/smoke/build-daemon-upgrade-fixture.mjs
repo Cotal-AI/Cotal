@@ -14,6 +14,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { restampRetainedWorkerVersion } from './fixtures/retained-worker-version.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const versions = ['0.151.2', '0.151.3'];
@@ -156,6 +157,7 @@ function copyPackage(src, dst, version, isRoot = false, nested = []) {
     delete meta.bundleDependencies;
   }
   writeJson(join(dst, 'package.json'), meta);
+  if (local && meta.name === '@cotal-ai/lang') restampRetainedWorkerVersion(dst, meta.version);
 }
 const artifacts = [];
 for (const version of versions) {

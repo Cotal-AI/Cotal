@@ -259,6 +259,7 @@ export async function handleExchange(req: IncomingMessage, res: ServerResponse, 
       if (view !== undefined || ttlSec !== undefined) return send(res, 400, { error: "conversation resume cannot mint a bearer" });
       const answer = await checkConversationResumeExchange(ctx.dir, owner, actor, actorToken, conversationResume, readRouting);
       if (answer.status === 401) return refuseExchange(res, ctx, policy, peer, peerThrottled, "refused an agent exchange: conversation resume was refused", 401, answer.body);
+      if (answer.status === 503) console.error("auth-service: could not complete a verified conversation resume check");
       return send(res, answer.status, answer.body);
     }
     try {

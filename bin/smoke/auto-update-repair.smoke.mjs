@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { mock } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { restampRetainedWorkerVersion } from './fixtures/retained-worker-version.mjs';
 for (const key of Object.keys(process.env)) if (key.startsWith('COTAL_')) delete process.env[key];
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const previous = JSON.parse(readFileSync(join(repo, 'bin/package.json'), 'utf8')).version;
@@ -60,6 +61,7 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
        for (const k of Object.keys(m[field] ?? {})) if (k.startsWith('@cotal-ai/')) m[field][k] = ver;
       }
       writeFileSync(mf, JSON.stringify(m, null, 2) + '\n');
+      if (m.name === '@cotal-ai/lang') restampRetainedWorkerVersion(pkgRoot, ver);
      }
      if (existsSync(join(pkgRoot, 'node_modules'))) walkFirstParty(join(pkgRoot, 'node_modules'));
     }
