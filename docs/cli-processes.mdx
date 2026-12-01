@@ -1720,6 +1720,7 @@ in File Explorer. Give your account an explicit **Full control** grant. Choose *
 inheritance** and remove inherited permissions. Remove any remaining grants except those for
 your account, SYSTEM and Administrators, and verify the owner.
 
+For the default daemon, omit `--daemon-home` and its value. Passing the shared Cotal home does not select it.
 A relative path or the Cotal home refuses `USAGE_INVALID`, a missing
 directory `TARGET_NOT_FOUND`, and a symlinked, foreign or loose one `PERMISSION_DENIED`. Nothing is
 created or repaired. Bash and Zsh completion offer file paths for `--daemon-home`, including
