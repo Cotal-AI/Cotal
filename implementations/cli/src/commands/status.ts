@@ -168,7 +168,9 @@ export function validateStatusArguments(args: ParsedArgs): void {
   const values = args.values as FlagValues<typeof statusFlags>;
   if (!args.positionals.length && values.components && (values.json || values.plain || values.all))
     throw new CommandFailure("refused", "USAGE_INVALID", "--components checks the selected mesh and writes its own records - it takes no --json, --plain or --all", {
-      remedy: `run ${values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server ? "the same command" : codeSpan(onRerun(`${displayCmd()} status --components`, values, [...(values.wide ? ["--wide"] : []), ...(values.verbose ? ["--verbose"] : [])]))} without --json, --plain or --all`,
+      remedy: values.on !== undefined || values.creds !== undefined
+        ? "remove --json, --plain or --all from the original command without changing its target options. The component check also does not support --on or --creds"
+        : `run ${values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server ? "the same command" : codeSpan(onRerun(`${displayCmd()} status --components`, values, [...(values.wide ? ["--wide"] : []), ...(values.verbose ? ["--verbose"] : [])]))} without --json, --plain or --all`,
     });
   const presentation = presentationOf(values);
   if (args.positionals.length > 1 || args.positionals.length && !args.positionals[0]?.trim())
