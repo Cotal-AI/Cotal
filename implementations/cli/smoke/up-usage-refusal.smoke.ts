@@ -328,6 +328,20 @@ for (const flag of ["--file", "-f", "--run"]) {
   }
 }
 
+{
+  const project = realpathSync(mkdtempSync(join(tmpdir(), "cotal-down-store-options-")));
+  roots.push(project);
+  sandbox(project);
+  for (const flag of ["--store-dir", "--session-store"]) {
+    for (const mode of ["--json", "--plain"]) {
+      const r = run(["down", flag, "fixture-store", mode], project);
+      const message = mode === "--json" ? r.envelope?.error?.message : r.stderr;
+      check(`down ${flag} without preservation reports its usage error in ${mode}`, r.status === 1 && message?.includes(`${flag} is only valid with down --preserve-state`) === true && (mode !== "--json" || r.envelope?.error?.code === "USAGE_INVALID"), shown(r));
+    }
+  }
+  check("invalid store selection writes no cut or store", readdirSync(join(project, ".cotal")).length === 0 && !existsSync(join(project, "fixture-store")));
+}
+
 const prepared = mkdtempSync(join(tmpdir(), "cotal-up-usage-prepared-"));
 process.on("exit", () => rmSync(prepared, { recursive: true, force: true }));
 const created = run(["space", "create", "upusage", "--root", prepared, "--json"]);
