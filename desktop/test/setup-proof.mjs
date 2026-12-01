@@ -441,6 +441,9 @@ async function runUpdateModeSetup(installerPath, appChild) {
 }
 // What setup recorded as held when it stopped partway (code 25), for the run that just returned.
 const heldRecord = () => existsSync(join(setupHome, 'stopped-partway.txt')) ? readText(join(setupHome, 'stopped-partway.txt')).trim() : null;
+// A child that has not exited yet. One ended by a signal keeps exitCode null, so a check on exitCode alone
+// would wait again for an exit that already happened, and the proof would never finish.
+const running = child => Boolean(child) && child.exitCode === null && child.signalCode === null;
 // The app's own bridge: the status watch the app starts on the installed Node, which on the lab machine
 // outlived the app by 18-44 s and held a runtime file while setup replaced it. Wait for the app to start
 // it, then poll that process until it is gone, so the cell records when it ended against the copy.
@@ -788,7 +791,7 @@ try {
       result = await runUpdateModeSetup(candidate, app);
       // Setup has returned: release the held file, and record when, so the cell's checks and any later run
       // see the installation free.
-      if (holder?.exitCode === null) {
+      if (running(holder)) {
         const ended = new Promise(resolve => holder.once('exit', resolve));
         holder.kill();
         await ended;
@@ -890,7 +893,7 @@ try {
         const open = existsSync(join(setupHome, 'service-update.json')) ? JSON.parse(readText(join(setupHome, 'service-update.json'))) : null;
         check('The handover stays open for a later run to finish', open?.phase === 'copying');
         check('The unrelated program was left running', again.exitCode === null);
-      } finally { if (again.exitCode === null) { const ended = new Promise(resolve => again.once('exit', resolve)); again.kill(); await ended; } }
+      } finally { if (running(again)) { const ended = new Promise(resolve => again.once('exit', resolve)); again.kill(); await ended; } }
     } else if (holdCells.includes(cell)) {
       // Checked above: code 25, no window left waiting, the app opened, the handover open, the service off.
     } else if (['occupied', 'occupied-ui', 'locker', 'locker-filtered', 'locker-short', 'early', 'cannot-start'].includes(cell)) {
@@ -1050,15 +1053,15 @@ finally {
     if (path && existsSync(path)) writeFileSync(join(output, name), readFileSync(path));
   }
   if (seat && !seatStopped) { await seat.stop(report.manager.instanceId).catch(error => { report.seatCleanupFailure = error.message; process.exitCode = 1; }); }
-  if (app?.exitCode === null) { const ended = new Promise(resolve => app.once('exit', resolve)); app.kill(); await ended; }
+  if (running(app)) { const ended = new Promise(resolve => app.once('exit', resolve)); app.kill(); await ended; }
   if (bridgeTimer) clearInterval(bridgeTimer);
-  if (unrelated?.exitCode === null) { const ended = new Promise(resolve => unrelated.once('exit', resolve)); unrelated.kill(); await ended; }
-  if (holder?.exitCode === null) { const ended = new Promise(resolve => holder.once('exit', resolve)); holder.kill(); await ended; }
-  if (reopened?.exitCode === null) { const ended = new Promise(resolve => reopened.once('exit', resolve)); reopened.kill(); await ended; }
+  if (running(unrelated)) { const ended = new Promise(resolve => unrelated.once('exit', resolve)); unrelated.kill(); await ended; }
+  if (running(holder)) { const ended = new Promise(resolve => holder.once('exit', resolve)); holder.kill(); await ended; }
+  if (running(reopened)) { const ended = new Promise(resolve => reopened.once('exit', resolve)); reopened.kill(); await ended; }
   if (updateMode) {
     await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "Name = 'cotal-desktop.exe'" | Where-Object { $_.CommandLine -notlike '*--daemon*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`], 15_000);
   }
-  if (locker?.exitCode === null) { const ended = new Promise(resolve => locker.once('exit', resolve)); locker.kill(); await ended; }
+  if (running(locker)) { const ended = new Promise(resolve => locker.once('exit', resolve)); locker.kill(); await ended; }
   if (serviceInstalled) {
     const runtimePkgPath = report.foreignCli
       ? join(process.env.RUNNER_TEMP, 'cli-service', 'node_modules', 'cotal-ai', 'package.json')
