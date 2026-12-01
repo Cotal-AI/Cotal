@@ -1,7 +1,7 @@
 import { localDiagnostic } from "../telemetry.js";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
-import { connectorServers, loadCotalConfig, parseAgentFileSource, parseShareSelection, ProjectConfigTrustError, spawnEnvAllow, token, type AgentDef, type Connector, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
+import { connectorServers, loadCotalConfig, modelPolicyRefusal, parseAgentFileSource, parseShareSelection, ProjectConfigTrustError, spawnEnvAllow, token, type AgentDef, type Connector, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { CommandFailure, findMesh, isCommandFailure, recordOperationSpace, brokerAddressForDisplay, cachedPreferences, isWorkspaceTargetError, previewPersonaReader, projectTrustForPreview, personaDir, PersonaSourceError, presentationOf, pruneStaleMeshes, resolveAgentType, resolveMeshTarget, resolvePreference, resolveReadsLiveness, targetErrorCode, workspaceErrorParts, writeResult, type MeshTarget, type OutputWarning, type Report } from "@cotal-ai/workspace";
 import { mergeLaunchOptions, parseLaunchModes, parseLaunchOptions } from "@cotal-ai/workspace";
 import { extensionNames, materializeExtension, preflightRuntime } from "../ext-loader.js";
@@ -140,6 +140,11 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
   if (personaRefusal) throw new CommandFailure("refused", "PERMISSION_DENIED", personaRefusal, { target: { ...target, path } });
   spawnReadAcl(channels.subscribe ?? definition.subscribe ?? [], channels["allow-subscribe"] ?? definition.allowSubscribe);
   const config = readPreviewConfig(root, { ...target, path }, trusted);
+  const role = values.role ?? definition.role, model = values.model ?? definition.model, variant = values.variant ?? definition.variant;
+  const launchOptions = mergeLaunchOptions(definition.launchOptions, parseLaunchOptions(values.opt));
+  const refusal = modelPolicyRefusal(config, { persona: `persona "${ref}" (${path})`, role, model, variant, launchOptions,
+    modelFlag: values.model !== undefined, variantFlag: values.variant !== undefined });
+  if (refusal) throw localDiagnostic(new CommandFailure("refused", "USAGE_INVALID", refusal, { target: { ...target, path } }));
   const cwd = directSpawnCwd(values.cwd ?? ".", space);
   const harness = resolveAgentType({ flag: values.agent, pin: definition.agent, callerDefault: callerHarness(space) });
   try { checkHarness(harness); }
@@ -149,7 +154,6 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
   }
   const requestedName = values.name ?? definition.name;
   refuseDirectSpawnName(requestedName, targetMode === "user", path, values, args.positionals, { ...target, path });
-  const variant = values.variant ?? definition.variant;
   let connectorArgumentsChecked = false;
   if (extensionNames("connector").includes(harness)) {
     let connector: Connector;
@@ -161,10 +165,8 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
       try {
         const shareTools = parseShareSelection(values["share-tools"]);
         connector.buildLaunch({
-          validateOnly: true, space, name: requestedName, role: values.role ?? definition.role,
-          configPath: personaWrite === "none" && !blockedDefault ? path : undefined,
-          model: values.model ?? definition.model, variant, modes: parseLaunchModes(values.mode),
-          launchOptions: mergeLaunchOptions(definition.launchOptions, parseLaunchOptions(values.opt)),
+          validateOnly: true, space, name: requestedName, role, model, variant, launchOptions,
+          configPath: personaWrite === "none" && !blockedDefault ? path : undefined, modes: parseLaunchModes(values.mode),
           prompt: values.prompt, resume: values.resume, events: values.events || (!values["no-events"] && !!connector.eventChannel),
           mcpServers: connectorServers(config, harness, shareTools), mcpServersExclusive: shareTools !== undefined,
           envAllow: spawnEnvAllow(config), workspaceRoot: root,
@@ -178,7 +180,7 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
       }
     }
   }
-  const result = { kind: "direct-launch-preview", dryRun: true, space, executionHost: hostname(), persona: { path, source: requested.source, write: personaWrite as "none" | "shipped-default" }, requestedName, harness, cwd, role: values.role ?? definition.role ?? null, model: values.model ?? definition.model ?? null, variant: variant ?? null, promptProvided: values.prompt !== undefined, enrollment: "not-read-or-redeemed", connectorAvailability: "not-checked", connectorArgumentValidation: connectorArgumentsChecked ? "checked" : "not-checked", authorization: "not-checked", allocated: false, launched: false };
+  const result = { kind: "direct-launch-preview", dryRun: true, space, executionHost: hostname(), persona: { path, source: requested.source, write: personaWrite as "none" | "shipped-default" }, requestedName, harness, cwd, role: role ?? null, model: model ?? null, variant: variant ?? null, promptProvided: values.prompt !== undefined, enrollment: "not-read-or-redeemed", connectorAvailability: "not-checked", connectorArgumentValidation: connectorArgumentsChecked ? "checked" : "not-checked", authorization: "not-checked", allocated: false, launched: false };
   const warnings = blockedDefault ? [{ code: blockedDefault.code, target: blockedDefault.target, message: `${blockedDefault.message}. To launch, ${blockedDefault.remedy}.` }] : [];
   writeResult(presentationOf(values), { command: "spawn", target, result, warnings }, (data): Report => ({ sections: [
     { title: "Direct launch preview", blocks: [{ kind: "fields", rows: [["Space", data.space], ["Execution host", data.executionHost], ["Persona file", data.persona.write === "shipped-default" ? `${data.persona.path} (the launch writes the shipped default persona here; the preview wrote nothing)` : data.persona.path], ["Source", sourceText(data.persona.source)], ["Requested name", data.requestedName], ["Harness", data.harness], ["Working directory", data.cwd], ["Role", data.role ?? "not declared"], ["Model", data.model ?? "application default; not checked"], ["Variant", data.variant ?? "not declared"], ["Connector arguments", connectorArgumentsChecked ? "checked" : "not checked"], ["Enrollment", "not read or redeemed"], ["Binary/login/authority checks", "not performed"]] }, { kind: "lines", lines: ["No broker connection, provisioning, identity allocation or launch occurred. Native foreground execution is not a detachable Cotal view."] }] },
