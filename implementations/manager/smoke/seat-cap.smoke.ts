@@ -48,6 +48,7 @@ import {
 import {
   authDir, parseSeatCapFlag, readManagerSeatCap, recordManagerSeatCap, recordMesh, saveSpaceAuth,
   SEAT_CAP_UNLIMITED, isCommandFailure,
+  canonicalLocalProcessPath, MANAGER_MAX_AGENTS_RECORD, parseManagerMaxAgentsFlag, readManagerMaxAgents, recordManagerMaxAgents,
 } from "@cotal-ai/workspace";
 import { launchEnv } from "@cotal-ai/connector-core";
 // Dev-only smoke import of the sibling package's source, as the auth suites do: the tool spec
@@ -91,7 +92,7 @@ const UNCAPPED = ["u1", "u2", "u3"];
 const CAPPED = ["c1", "c2", "c3", "c4", "c5"];
 const BURST = ["b1", "b2", "b3"];
 const ROOMY = ["r1", "r2", "r3"];
-const PERSONAS = [...UNCAPPED, ...CAPPED, ...BURST, ...ROOMY, "cli1"];
+const PERSONAS = [...UNCAPPED, ...CAPPED, ...BURST, ...ROOMY, "cli1", "host1", "host2", "host3"];
 /** One workspace root per manager. Two managers of one space sharing a root re-register the same
  *  logical instance, and the second one's startup then tries to verify-evict the first's serve
  *  family through a delivery daemon this suite does not run. Separate roots keep each manager its
@@ -179,8 +180,8 @@ type MgrPriv = {
   };
 };
 const managers: InstanceType<typeof Manager>[] = [];
-async function bootManager(workspaceRoot: string, seatCap?: number | typeof SEAT_CAP_UNLIMITED): Promise<InstanceType<typeof Manager>> {
-  const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot, ...(seatCap !== undefined ? { seatCap } : {}) });
+async function bootManager(workspaceRoot: string, seatCap?: number | typeof SEAT_CAP_UNLIMITED, maxAgents?: number | typeof SEAT_CAP_UNLIMITED): Promise<InstanceType<typeof Manager>> {
+  const mgr = new Manager({ space, servers: SERVERS, runtime: "pty", workspaceRoot, seatCap, maxAgents });
   await mgr.start();
   managers.push(mgr);
   return mgr;
@@ -342,6 +343,24 @@ try {
     check(`--seat-cap ${JSON.stringify(bad)} is a usage refusal, never a silent ceiling`,
       isCommandFailure(refusal) && refusal.code === "USAGE_INVALID", refusal);
   }
+  const hostMax = priv(await bootManager(mkRoot("host-max"), undefined, 1));
+  const firstHostSeat = await hostMax.startAgent({ name: "host1", agent: "joiner", events: false });
+  const full = await hostMax.startAgent({ name: "host2", agent: "joiner", events: false });
+  check("configured host ceiling refuses the next live spawn with its own remedy", firstHostSeat.ok && !full.ok
+    && full.error?.includes("1 of 1 slots: 1 managed, 0 reserved, 0 cooling") === true
+    && full.error.includes("--max-agents") && hostMax.agents.size === 1, full);
+  const unlimited = priv(await bootManager(mkRoot("host-unlimited"), 1, SEAT_CAP_UNLIMITED));
+  check("unlimited host ceiling keeps the separate per-owner limit", (await unlimited.startAgent({ name: "host2", agent: "joiner", events: false })).ok
+    && !(await unlimited.startAgent({ name: "host3", agent: "joiner", events: false })).ok && unlimited.agents.size === 1);
+  check("host setting uses a separate root record", readManagerMaxAgents(ctx) === undefined);
+  recordManagerMaxAgents(ctx, 200);
+  check("the protected host record round-trips independently of the per-owner record", readManagerMaxAgents(ctx) === 200 && readManagerSeatCap(ctx) === SEAT_CAP_UNLIMITED);
+  recordManagerMaxAgents(ctx, SEAT_CAP_UNLIMITED);
+  check("unlimited is explicit in the flag and on disk", parseManagerMaxAgentsFlag("unlimited") === SEAT_CAP_UNLIMITED && readManagerMaxAgents(ctx) === SEAT_CAP_UNLIMITED);
+  writeFileSync(canonicalLocalProcessPath(MANAGER_MAX_AGENTS_RECORD, ctx), "{broken", { mode: 0o600 });
+  let corrupt: unknown;
+  try { readManagerMaxAgents(ctx); } catch (error) { corrupt = error; }
+  check("corrupt host record refuses instead of falling back", isCommandFailure(corrupt) && corrupt.code === "SCHEMA_INVALID" && corrupt.message.includes("max-agents.json"));
 } finally {
   for (const m of managers) { try { await m.stop(); } catch { /* teardown */ } }
   releaseBroker();

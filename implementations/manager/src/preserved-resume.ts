@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { sameStrings } from "./credential-renewal.js";
 import { launchSpecForRun } from "./launch.js";
 import type { Manager, FreeSlotCause, ManagerResumeAgent, ManagerResumeIdentity, ManagerResumeInventory, ManagerResumeResult, SupervisedRestart } from "./manager.js";
-import { checkSeatRecordLaunch, HeldSeatRecordError, MAX_AGENTS, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord } from "./resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, parseResumeCommitArgs, parseResumeControlArgs, parseResumeFinalizeArgs, reportHeldSeatRecord } from "./resume.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { CustodialRuntime } from "./runtime/index.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -568,7 +568,7 @@ export class PreservedResume {
       const roster = this.ep.getRoster();
       const liveRoster = roster.filter((presence) => presence.status !== "offline" && presence.status !== "asleep");
       const occupancy = this.occupancy();
-      if (occupancy.used + entries.length > MAX_AGENTS)
+      if (this.parts.namesCapacity.exceedsCapacity(occupancy, entries.length))
         return { ok: false, agents: [], error: `resume inventory of ${entries.length} would exceed manager capacity (${this.parts.namesCapacity.occupancyText(occupancy)})` };
       for (const { name } of original) {
         if (duplicates.has(name)) return { ok: false, agents: [], error: `resume inventory contains duplicate agent name "${name}"` };
@@ -941,7 +941,7 @@ export class PreservedResume {
       if (this.agents.has(entry.name) || (!batchReserved && this.namesCapacity.isReserved(entry.name)))
         return { ok: false, error: `retained agent "${entry.name}" is already managed or reserved; same-principal resume never auto-numbers` };
       const occupancy = batchReserved ? undefined : this.occupancy();
-      if (occupancy && occupancy.used >= MAX_AGENTS)
+      if (occupancy && this.namesCapacity.exceedsCapacity(occupancy))
         return { ok: false, error: `${this.parts.namesCapacity.capacityRefusal(occupancy)}; same-principal resume refused` };
       const cached = prepared?.get(entry.name);
       if (!preflightOnly && cached) {

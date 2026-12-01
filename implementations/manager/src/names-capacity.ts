@@ -1,7 +1,6 @@
 import { rmSync } from "node:fs";
 import { DEV_OWNER, firstFreeName, managedRetirementOpId, parsePrincipalKey, rejectionText, seatCapRefused, spawnNameError, type EpEnvelopeError, type Presence } from "@cotal-ai/core";
 import { SEAT_CAP_UNLIMITED } from "@cotal-ai/workspace";
-import { MAX_AGENTS } from "./resume.js";
 import type { ManagedAgent, FreeSlotCause, StartAgentOpts } from "./manager.js";
 import type { RetirementHold, TeardownTarget } from "./retirement.js";
 import type { AttachEndReason } from "./session/index.js";
@@ -291,7 +290,11 @@ export class NamesCapacity {
   }
 
   occupancyText(o: Occupancy): string {
-    return `${o.used} of ${MAX_AGENTS} slots: ${o.managed} managed, ${o.reserved} reserved, ${o.cooling} cooling`;
+    return `${o.used} of ${this.config.maxAgents} slots: ${o.managed} managed, ${o.reserved} reserved, ${o.cooling} cooling`;
+  }
+
+  exceedsCapacity(o: Occupancy, additional = 1): boolean {
+    return this.config.maxAgents !== SEAT_CAP_UNLIMITED && o.used + additional > this.config.maxAgents;
   }
 
   /** The capacity refusal states the split it enforces and whether waiting can free a slot: a
@@ -303,7 +306,7 @@ export class NamesCapacity {
       : o.launching
         ? `waiting frees a slot only if an unsettled launch fails (${o.launching} pending); otherwise despawn one`
         : "waiting frees no slot; despawn one";
-    return `at capacity (${this.occupancyText(o)}); ${remedy}`;
+    return `at capacity (${this.occupancyText(o)}); ${remedy}. The operator can raise the limit with \`--max-agents\` at Manager startup`;
   }
 
   /**

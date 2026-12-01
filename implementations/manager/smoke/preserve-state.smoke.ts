@@ -1077,6 +1077,16 @@ let openInventory: ManagerResumeAgent;
   const large = await control(largeManager, "admin", "resumePreserved", { attemptId: "large", inventory: largeInventory });
   check("wire inventory enforces the payload byte bound", !large.ok && /exceed/.test(large.error ?? ""), large.error);
   check("oversized inventory launches nothing", spawns === 0, spawns);
+
+  const entries = Array.from({ length: 80 }, (_, i) => ({ ...openInventory, name: `seat${i}` }));
+  const parsed = parseResumeControlArgs({ attemptId: "larger-list", inventory: inventoryOf(...entries) });
+  check("resume wire accepts the entire 80-seat list within the byte limit", parsed.inventory.agents.length === 80);
+  const legacyCut = managerWith((name) => { spawns++; return fakeHandle(name); });
+  const held = (legacyCut as unknown as { agents: Map<string, unknown> }).agents;
+  for (const entry of entries) held.set(entry.name, entry);
+  const cut = await control(legacyCut, "admin", "preparePreservation", { attemptId: "larger-list" });
+  check("an older reader would reject the cut, so all 80 seats stay recorded", !cut.ok
+    && /older Manager, which reads at most 50/.test(cut.error ?? "") && held.size === 80 && spawns === 0, cut.error);
 }
 
 // The whole inventory is preflighted before the first child launch.

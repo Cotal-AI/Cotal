@@ -1240,7 +1240,7 @@ stderr. See [Deprecated daemon entries](#deprecated-daemon-entries). `cotal mana
 supported yet, and refuses. In a unit that you write yourself, run
 `cotal manager start --foreground --space <space>`. A unit that runs `supervise` keeps working.
 
-`--execution`, `--spawn`, `--seat-cap`, and the resume flags have no `manager start` form yet. A
+`--execution`, `--spawn`, `--seat-cap`, `--max-agents`, and the resume flags have no `manager start` form yet. A
 `supervise` run that names one of them says so, instead of naming `manager start`. Keep `supervise`
 for such a run.
 
@@ -1830,7 +1830,7 @@ always comes from a unit, script, or container that you can change.
 
 `supervise` was deprecated with them in 0.91.0. It was not deprecated from 0.101.3, and it is
 deprecated again after 0.105.0, now with `cotal manager start` as its replacement. `manager start`
-has no `--execution`, `--spawn`, `--seat-cap`, or resume flags yet. A `supervise` run that names one
+has no `--execution`, `--spawn`, `--seat-cap`, `--max-agents`, or resume flags yet. A `supervise` run that names one
 of them says that `manager start` lacks the flag, instead of naming the replacement. Those callers
 keep `supervise` until `manager start` has the flags. `cotal manager start` uses a registered space,
 so a container that ran `supervise --server <url>` first runs

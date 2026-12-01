@@ -33,15 +33,14 @@ import {
   readManagerName,
   readManagerSeatCap, DEFAULT_SEAT_CAP,
   parseSeatCapFlag,
-  seatCapText,
+  seatCapText, managerMaxAgentsFlag,
   CommandFailure,
   codeSpan,
   failureEnvelope,
   writeEnvelope,
   isCommandFailure,
   protectedLocalDirectory,
-  jsonFlag,
-  plainFlag,
+  jsonFlag, plainFlag,
   renderReport,
   assertSingleSpaceBroker,
   authDir,
@@ -170,7 +169,7 @@ import {
 } from "./up-stores.js";
 import { brokerVersion, writeOpenBrokerConf, authSetup, provisionWebCreds } from "./up-broker-auth.js";
 import {
-  validateUpArguments,
+  validateUpArguments, resolveUpMaxAgents,
   freshFolderRoot,
   folderNamedSpace,
   recordsNameNoSpace,
@@ -304,7 +303,7 @@ export const upFlags: FlagSpec[] = [
   { name: "runtime", type: "string", value: "<name>", description: "agent runtime for the mesh manager (default pty; extension runtimes are explicit-only, see `cotal runtimes`); with -f overrides the manifest's runtime" },
   { name: "max-sessions", type: "string", value: "<n>", description: "live-session ceiling for the mesh manager (default 64; one session per console pane, so size for agents × panes). Recorded and reused by later manager launches" },
   { name: "manager-name", type: "string", value: "<name>", description: "name this root's manager for who --all, the manager choice and --on; kept for later starts" },
-  { name: "seat-cap", type: "string", value: "<n|unlimited>", description: "live seats this root's manager admits per owner (default unlimited); kept for later starts" },
+  { name: "seat-cap", type: "string", value: "<n|unlimited>", description: "live seats this root's manager admits per owner (default unlimited); kept for later starts" }, managerMaxAgentsFlag,
   { name: "no-manager", type: "boolean", description: "broker-only boot: start the broker and, in auth mode, the delivery daemon, and no local manager (refuses on a mesh whose manager is live)" },
   { name: "serve", type: "string", value: "<endpoints>", description: "auth mode: the delivery daemon also serves these endpoints (comma-separated, for example artifacts); each is registered and bound before up reports success, and kept for later starts" },
   { name: "file", type: "string", short: "f", value: "<cotal.yaml>", description: "launch a whole mesh from a manifest" },
@@ -516,7 +515,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     "tls-cert"?: string; "tls-key"?: string;
     "max-sessions"?: string;
     "manager-name"?: string;
-    "seat-cap"?: string;
+    "seat-cap"?: string; "max-agents"?: string;
     "no-manager"?: boolean;
     serve?: string;
     json?: boolean; plain?: boolean;
@@ -1041,6 +1040,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   }
   // The manager records this cap once it serves. A running manager keeps the cap it started with.
   const managerSeatCap = parseSeatCapFlag("--seat-cap", values["seat-cap"]);
+  const managerMaxAgents = resolveUpMaxAgents(values["max-agents"], cotalRoot(), values.space ?? folderSpace(), noManager || Boolean(values.file));
   if (managerSeatCap !== undefined) {
     const capped = { root: cotalRoot(), space: values.space ?? folderSpace() };
     if ((readManagerSeatCap(capped) ?? DEFAULT_SEAT_CAP) !== managerSeatCap && managerRecordState(capped.space, capped.root).state === "alive")
@@ -1128,7 +1128,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       const prepare = async () => {
         try {
           const stackServer = values.server ?? readStackJournal(meshRoot)?.journal.server ?? localMeshesForRoot(meshRoot).find((m) => m.space === stackSpace)?.server ?? await unrecordedStackServer(meshRoot, stackSpace, values.host);
-          return await stackUp({ maintenanceLock: stackLock, root: meshRoot, space: stackSpace, server: stackServer, transport, runtime: values.runtime ?? "pty", noManager, managerSeatCap, ...(stackMode ? { mode: stackMode } : {}), ...(values.idp ? { idp: values.idp } : {}), ...(values.host ? { host: values.host } : {}), ...(values["store-dir"] ? { storeDir: values["store-dir"] } : {}), ...(values["rotate-sys"] ? { rotateSys: true } : {}), ...(values["recreate-membership-store"] ? { recreateMembershipStore: true } : {}), ...(values["recreate-issued-stores"] !== undefined ? { recreateIssuedStores: resolve(values["recreate-issued-stores"]) } : {}), ...(maxFileStore !== undefined ? { maxFileStore } : {}), ...(logFile !== undefined ? { logFile } : {}), ...(logfileSizeLimit !== undefined ? { logfileSizeLimit } : {}), ...(logfileMaxNum !== undefined ? { logfileMaxNum } : {}), ...(authTimeout !== undefined ? { authTimeout } : {}), ...(maxPayload !== undefined ? { maxPayload } : {}), ...(accountResolver !== undefined ? { accountResolver } : {}), ...(maxSessions !== undefined ? { maxSessions } : {}), ...(serve ? { serve } : {}), ...(values.channels ? { channels: values.channels } : {}), ...(values.__invokedRoot ? { invokedRoot: values.__invokedRoot } : {}), foreground: values.foreground === true, presentation,
+          return await stackUp({ maintenanceLock: stackLock, root: meshRoot, space: stackSpace, server: stackServer, transport, runtime: values.runtime ?? "pty", noManager, managerSeatCap, managerMaxAgents, ...(stackMode ? { mode: stackMode } : {}), ...(values.idp ? { idp: values.idp } : {}), ...(values.host ? { host: values.host } : {}), ...(values["store-dir"] ? { storeDir: values["store-dir"] } : {}), ...(values["rotate-sys"] ? { rotateSys: true } : {}), ...(values["recreate-membership-store"] ? { recreateMembershipStore: true } : {}), ...(values["recreate-issued-stores"] !== undefined ? { recreateIssuedStores: resolve(values["recreate-issued-stores"]) } : {}), ...(maxFileStore !== undefined ? { maxFileStore } : {}), ...(logFile !== undefined ? { logFile } : {}), ...(logfileSizeLimit !== undefined ? { logfileSizeLimit } : {}), ...(logfileMaxNum !== undefined ? { logfileMaxNum } : {}), ...(authTimeout !== undefined ? { authTimeout } : {}), ...(maxPayload !== undefined ? { maxPayload } : {}), ...(accountResolver !== undefined ? { accountResolver } : {}), ...(maxSessions !== undefined ? { maxSessions } : {}), ...(serve ? { serve } : {}), ...(values.channels ? { channels: values.channels } : {}), ...(values.__invokedRoot ? { invokedRoot: values.__invokedRoot } : {}), foreground: values.foreground === true, presentation,
             simpleTargetedStartup: Object.entries(args.values).every(([key, value]) => value === undefined ||
               ["space", "root", "detach", "foreground", "no-manager", "plain", "json", "__invokedRoot", "__folderNamed"].includes(key)),
             managerName, retryAtRecordedAddress: () => retryRecordedStackAddress(args.raw, invokedFrom), retryAtAnotherAddress: (host) => retryStackAddress(args.raw, invokedFrom, stackServer, host),
@@ -1738,7 +1738,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         maxSessions: maxSessionsFor(held.space, maxSessions),
         ...(serveFor(held.space, serve) ? { serve: serveFor(held.space, serve) } : {}),
         managerName,
-        managerSeatCap,
+        managerSeatCap, managerMaxAgents,
         noManager,
       }, startAuth);
       if (!controlPlane) process.exitCode = 1;
@@ -1868,7 +1868,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       maxSessions,
       ...(serve ? { serve } : {}),
       managerName,
-      managerSeatCap,
+      managerSeatCap, managerMaxAgents,
       noManager,
       resumeAttempt,
       resumeCommit: commitTokenHandoff(cotalRoot(), (restored?.managerCommit ?? ordinaryAttempt?.managerCommit) !== undefined, startupLock),
@@ -2023,7 +2023,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       maxSessions,
       ...(serve ? { serve } : {}),
       managerName,
-      managerSeatCap,
+      managerSeatCap, managerMaxAgents,
       maxFileStore,
       publicExchange,
       resumeAttempt,

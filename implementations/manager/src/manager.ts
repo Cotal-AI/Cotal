@@ -69,7 +69,7 @@ import { readEndpointGateGeneration, deregisterServiceInstance, type ServiceDere
 import { MANAGER_ENDPOINT, type ManagerStaticReconciliationStatus, type ManagerStopImpact } from "./manager-service-contract.js";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
-import type { ManagerConfig } from "./manager-config.js";
+import { normalizeManagerMaxAgents, type ManagerConfig } from "./manager-config.js";
 
 /** The bound on one {@link Connector.retireAfterExit} call. An expired bound is not proof: the debt
  *  stays and the turn sweep asks again. */
@@ -174,15 +174,9 @@ export interface ManagerOptions {
    *  `cotal up --max-sessions` (recorded on the mesh so a repair does not silently drop to 64).
    *  {@link ManagerSessionPlaneDeps.maxSessions} carries the per-caller-scoping residual. */
   maxSessions?: number;
-  /** The ceiling on live seats this manager supervises for ONE owner. Defaults to
-   *  {@link DEFAULT_SEAT_CAP}, under which {@link MAX_AGENTS} stays the only bound, so a
-   *  single-owner mesh keeps every slot it had. An operator hosting several owners on one manager
-   *  sets a number with `cotal supervise --seat-cap <n>`, so one owner cannot take the whole host;
-   *  the value is recorded for the root, so a restart keeps it. A launch over the ceiling refuses
-   *  `resource-exhausted` before the reserve, carrying the owner's count and the cap.
-   *
-   *  It is deliberately NOT the global ceiling in another spelling: {@link MAX_AGENTS} bounds the
-   *  host, this bounds one tenant's share of it, and the two refusals name different remedies. */
+  /** Total managed, reserved and cooling slots. Defaults to 50. */
+  maxAgents?: SeatCap;
+  /** Live seats for one owner, independent of the host ceiling. Defaults to unlimited. */
   seatCap?: SeatCap;
   /** Stop once the manager has been idle for `afterMs`: it holds no seat, no spawn or control call
    *  is in flight, it drives no hosted workflow run, and no preservation or resume is open. The
@@ -819,6 +813,7 @@ export class Manager {
     config.eventPayloadsWithheld = opts.eventPayloadsWithheld === true;
     config.maxSessions = opts.maxSessions;
     config.seatCap = opts.seatCap ?? DEFAULT_SEAT_CAP;
+    config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents);
     this.idleExit = opts.idleExit && new IdleExit(opts.idleExit, () => this.agents.size === 0 && Object.values(this.pendingWork()).every((n) => n === 0) &&
       this.maintenanceState === "active" && !this.resumeRequired && !this.leaseStopping && (this.runHosting?.liveCount ?? 0) === 0, () => this.stop());
     config.remoteAuthority = opts.remoteAuthority;

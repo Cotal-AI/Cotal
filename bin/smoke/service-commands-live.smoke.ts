@@ -31,7 +31,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { readManagerSeatCap, spaceKey } from "@cotal-ai/workspace";
+import { readManagerMaxAgents, readManagerSeatCap, spaceKey } from "@cotal-ai/workspace";
 import { inOwnScope } from "../../implementations/cli/src/lib/service-scope.js";
 
 const WT = join(import.meta.dirname, "..", "..");
@@ -542,7 +542,7 @@ try {
     }
 
     // ---- The manager a plain cotal up starts: logs reads it, stop and install still refuse -------
-    const plainUp = upCotal(["up", "--detach", "--open", "--space", UP_SPACE, "--server", UP_SERVER, "--seat-cap", "3"]);
+    const plainUp = upCotal(["up", "--detach", "--open", "--space", UP_SPACE, "--server", UP_SERVER, "--seat-cap", "3", "--max-agents", "80"]);
     upStackUp = plainUp.status === 0;
     check("a plain cotal up starts a stack with its manager", upStackUp, out(plainUp));
     const unpinned = upCotal(["manager", "status", "--plain"]);
@@ -567,6 +567,7 @@ try {
       upLogs.status === 0 && out(upLogs).includes("Manager log tail") && out(upLogs).includes("manager up") && !out(upLogs).includes("UNSUPPORTED"), out(upLogs));
     const cap = readManagerSeatCap({ root: upProject, space: UP_SPACE });
     check("the retained launcher records the cap after its manager starts", cap === 3, cap);
+    check("the retained launcher records the host limit after its Manager starts", readManagerMaxAgents({ root: upProject, space: UP_SPACE }) === 80);
     type LogsEnvelope = { outcome?: string; result?: { kind?: string; lines?: string[]; path?: string; recordedProcess?: { savedService?: boolean; state?: string } } };
     const envelope = (run: ReturnType<typeof cotal>): LogsEnvelope => { try { return JSON.parse(run.stdout) as LogsEnvelope; } catch { return {}; } };
     const json = envelope(upCotal(["manager", "logs", "--json", "--tail", "5"]));
@@ -709,8 +710,13 @@ try {
     controllerAt = { root: controllerRoot, env, anchor: recordSmokeSandbox({ root: controllerRoot, cotalHome: join(home, ".cotal"), xdgConfigHome: xdg }) };
     const controller = (args: string[]) => cotal(args, 180_000, controllerAt);
     const controllerServer = `nats://127.0.0.1:${await freePort()}`;
-    const controllerUp = controller(["up", "--open", "--space", controllerSpace, "--server", controllerServer, "--seat-cap", "2", "--max-sessions", "3"]);
+    const controllerUp = controller(["up", "--open", "--space", controllerSpace, "--server", controllerServer, "--seat-cap", "2", "--max-sessions", "3", "--max-agents", "unlimited"]);
     check("the controller control starts its broker and manager", controllerUp.status === 0, out(controllerUp));
+    const hostLimit = () => readManagerMaxAgents({ root: controllerRoot, space: controllerSpace });
+    check("the controller launcher records an unlimited host limit", hostLimit() === "unlimited");
+    const liveLimit = controller(["up", "--space", controllerSpace, "--max-agents", "80", "--json"]);
+    check("changing the live controller's host limit refuses without a record change", liveLimit.status === 2
+      && JSON.parse(liveLimit.stdout).error?.code === "LIFECYCLE_BLOCKED" && hostLimit() === "unlimited", out(liveLimit));
     checkControllerBrokerRestart(controller, controllerRoot, controllerSpace);
     const controllerDown = controller(["down", "--yes"]);
     check("the controller control stops its whole stack", controllerDown.status === 0, out(controllerDown));

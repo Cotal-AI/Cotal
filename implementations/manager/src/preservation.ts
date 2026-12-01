@@ -1,5 +1,6 @@
 import { EpEnvelopeError, principalKey, rejectionText, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CotalEndpoint } from "@cotal-ai/core";
+import { legacyManagerResumeRefusal } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
@@ -181,6 +182,8 @@ export class Preservation {
       return Promise.resolve({ ok: true, attemptId, state: "preserved", inventory: this.preservationInventory, failures: [] });
     if (this.preparationTask) return this.preparationTask;
     if (this.maintenanceState === "active") {
+      const refusal = legacyManagerResumeRefusal(this.agents.size);
+      if (refusal) return Promise.reject(new Error(refusal));
       // The fence lands before any await. Accepted work has already incremented lifecycleInFlight.
       this.maintenanceState = "preserving";
       this.preservationAttemptId = attemptId;
@@ -222,6 +225,10 @@ export class Preservation {
       agents: [...this.agents.values()].map((a) => this.resumeEntry(a, backfillFloor)),
     } satisfies ManagerResumeInventory;
     const failures: ManagerPreserveFailure[] = [];
+    // A cut does not pin the release that resumes it. Keep every seat live if an older reader
+    // could reject the whole inventory.
+    const refusal = legacyManagerResumeRefusal(inventory.agents.length);
+    if (refusal) failures.push({ name: "<inventory>", id: attemptId, error: refusal });
     for (const entry of inventory.agents) {
       const error = this.inventoryReferenceError(entry);
       if (error) failures.push({

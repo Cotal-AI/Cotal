@@ -183,6 +183,7 @@ export interface StackUpRequest {
   serve?: string[];
   managerName?: string;
   managerSeatCap?: SeatCap;
+  managerMaxAgents?: SeatCap;
   channels?: string;
   foreground: boolean;
   presentation: ReturnType<typeof presentationOf>;
@@ -298,10 +299,11 @@ const MODE_NAME: Record<StackMode, string> = { auth: "static auth", open: "open"
 function stackLoginRetry(request: StackUpRequest): string {
   const bare = "run bare `cotal up` again";
   if (request.manifest) return bare;
-  const { root, space, runtime, managerName, managerSeatCap, maxSessions, foreground, presentation } = request;
+  const { root, space, runtime, managerName, managerSeatCap, managerMaxAgents, maxSessions, foreground, presentation } = request;
   const options = [
     ...(runtime !== "pty" ? ["--runtime", shellWord(runtime)] : []), ...(managerName ? ["--manager-name", shellWord(managerName)] : []),
     ...(managerSeatCap !== undefined ? ["--seat-cap", String(managerSeatCap)] : []), ...(maxSessions !== undefined ? ["--max-sessions", String(maxSessions)] : []),
+    ...(managerMaxAgents !== undefined ? ["--max-agents", String(managerMaxAgents)] : []),
     ...(foreground ? ["--foreground"] : []), ...(presentation === "rich" ? [] : [`--${presentation}`]),
   ];
   if (!options.length && (!request.invokedRoot || request.invokedRoot === root)) return bare;
@@ -1132,6 +1134,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
     const started = await startProcessService(definition, {
       ...(replacement ? { replacement: { instanceId: replacement.instanceId, launchRequestId: replacement.launchRequestId } } : current[0] ? { instance: current[0].name } : {}),
       ...(role === "manager" && request.managerSeatCap !== undefined ? { managerSeatCap: request.managerSeatCap } : {}),
+      ...(role === "manager" && request.managerMaxAgents !== undefined ? { managerMaxAgents: request.managerMaxAgents } : {}),
     });
     mark(role, { instanceId: started.instance.name, state: started.noOp ? "reused" : "started", replacement: undefined, process: started.instance.record.value.process });
     if (!started.noOp) changed.push(instanceProjection(started.instance));

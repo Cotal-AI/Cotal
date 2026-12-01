@@ -360,6 +360,7 @@ export type ManagerStartOpts = {
   maxSessions?: number;
   managerName?: string;
   managerSeatCap?: SeatCap;
+  managerMaxAgents?: SeatCap;
 };
 
 export function startManagerDetached(
@@ -407,6 +408,7 @@ export function startManagerDetached(
     ...(o.wsPort !== undefined ? ["--ws-port", String(o.wsPort)] : []),
     ...(o.maxSessions !== undefined ? ["--max-sessions", String(o.maxSessions)] : []),
     ...(o.managerSeatCap !== undefined ? ["--seat-cap", seatCapText(o.managerSeatCap)] : []),
+    ...(o.managerMaxAgents !== undefined ? ["--max-agents", String(o.managerMaxAgents)] : []),
   ];
   // This is an INTERNAL child re-exec: the `up`/`spawn` that reached here already ran the first-run
   // connector seed, so the manager skips it on boot (a direct `cotal supervise` still seeds).
