@@ -1,5 +1,34 @@
 # @cotal-ai/workspace
 
+## 0.192.0
+
+### Patch Changes
+
+- f9d2250: Preserve option-like space names in the suggested read and selection commands. Choosing a registration named `--clear` now selects it instead of clearing the saved selection.
+- 7656b13: When a broker override fails, make the suggested space option usable for legacy registrations whose names start with a hyphen.
+- 8279621: Keep the selected mesh in the status advice when a static chat cannot reach its registered Manager before admission.
+- 80e3722: Add an opt-in structured Claude Code seat with session turns, images, approvals and events, while keeping the interactive terminal as the default.
+- 7503f8c: When an explicit broker accepts the connection but its handshake times out, suggest retrying instead of starting a local broker.
+- 2adf323: When links to the extensions directory form a loop, tell the operator to correct the link instead of repairing the manifest inside it.
+- f1c71d7: When chat, managed spawn or models finds no live manager registration, report that fact without claiming the manager process has stopped.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+- 425276a: A web page or terminal client can now read an agent's session from the new public package `@cotal-ai/owner-session`: `openSession` over a transport the host provides gives one state with the agent's ordered transcript, its prompts under the agent endpoint's reader rules, and what the owner sent, followed to a final state, with no Node code. Three existing readers take some of its helpers and keep their own state: the ACP bridge checks prompts with its `promptRefusal`, `plainOptions` and `neutralise`, so a prompt whose options share an id is no longer offered; `@cotal-ai/workspace/owner-session` reads frames with its `decodeFrame` and pairs history with its `companionOf`; and the `cotal console` tool-call view uses the same decoder, so it drops a frame another sender put on an agent's event channel and shows tool arguments and results only from the payload rail. The ACP bridge also no longer offers a prompt whose full read names another prompt or is already sent or closed.
+- 2338abf: Reclaim unused older connector sets after seeding and explain why other sets remain on disk.
+- b094ade: Keep the status report available when a directory occupies the legacy broker PID file path. Identify the unreadable process record without suggesting a permissions change.
+- 8953706: Report an unavailable linked extensions folder instead of listing an empty inventory or suggesting a manifest repair. A link to a working directory still loads normally.
+- 40024db: When a registered broker does not answer, the optional forget command treats a legacy name beginning with a hyphen as a space name rather than an option.
+- 8100f4f: Reject a malformed telemetry install ID before sending an event. Keep the saved settings unchanged rather than generating a replacement identity.
+- Updated dependencies [514ac83]
+- Updated dependencies [80e3722]
+- Updated dependencies [e71774a]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [425276a]
+- Updated dependencies [1e4eac7]
+- Updated dependencies [1686957]
+- Updated dependencies [9affd39]
+  - @cotal-ai/core@0.192.0
+  - @cotal-ai/owner-session@0.192.0
+
 ## 0.191.0
 
 ### Patch Changes

@@ -1,0 +1,19 @@
+# @cotal-ai/owner-session
+
+## 0.192.0
+
+### Minor Changes
+
+- 514ac83: An agent's owner can read its harness's native controls (MCP servers, extensions, saved sessions and their history, checkpoints, tasks, accounts, rate limits, permission rules, hooks and settings) as typed rows with `native-controls`, act on an offered row with `native-action`, and read how far an action got with `native-action-state`. One action runs at a time per seat, and an action whose outcome is not known stays `unknown` until the harness settles it. No connector serves them yet; presence shows `nativeControls` and `nativeActions` flags and a `nativeControls` counter when one does.
+
+### Patch Changes
+
+- 425276a: A web page or terminal client can now read an agent's session from the new public package `@cotal-ai/owner-session`: `openSession` over a transport the host provides gives one state with the agent's ordered transcript, its prompts under the agent endpoint's reader rules, and what the owner sent, followed to a final state, with no Node code. Three existing readers take some of its helpers and keep their own state: the ACP bridge checks prompts with its `promptRefusal`, `plainOptions` and `neutralise`, so a prompt whose options share an id is no longer offered; `@cotal-ai/workspace/owner-session` reads frames with its `decodeFrame` and pairs history with its `companionOf`; and the `cotal console` tool-call view uses the same decoder, so it drops a frame another sender put on an agent's event channel and shows tool arguments and results only from the payload rail. The ACP bridge also no longer offers a prompt whose full read names another prompt or is already sent or closed.
+- 1e4eac7: Agent prompts stay correct across a short presence gap: a prompt already known closed is not shown open again, an ACP client still gets every prompt whose reads straddled the gap, U+061C is shown visibly in prompt text, and an ACP form is offered only when accepting it can mean exactly one option.
+- Updated dependencies [514ac83]
+- Updated dependencies [80e3722]
+- Updated dependencies [e71774a]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [1686957]
+- Updated dependencies [9affd39]
+  - @cotal-ai/core@0.192.0

@@ -1,5 +1,11 @@
 # @cotal-ai/pi
 
+## 0.192.0
+
+### Minor Changes
+
+- ffc4fbd: Let owners of managed pi seats read available skills and extensions, session history, and conversation checkpoints, and rename a newly saved session.
+
 ## 0.191.0
 
 ### Minor Changes

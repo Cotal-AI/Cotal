@@ -1,5 +1,88 @@
 # @cotal-ai/cli
 
+## 0.192.0
+
+### Patch Changes
+
+- 1c96e58: Report missing Manager registration when a targeted agent command cannot locate its Manager. Do not claim the process stopped when it may still be starting.
+- 14502cd: Preserve existing space names that begin with a dash in the commands suggested for an ambiguous target, including positional `space show` reads.
+- 8279621: Keep the selected mesh in the status advice when a static chat cannot reach its registered Manager before admission.
+- 9721582: Record when chat exits 4 after a confirmed connection close and an unconfirmed retirement request. Keep the Manager's reason and session details in the local close report.
+- 44d02ee: Preserve the signal exit code when chat is interrupted during a broker check that subsequently fails. No session is opened.
+- 1b6502f: Classify confirmed chat session loss in telemetry without sending the local close report or changing exit 5.
+- 19165fa: Offer registered and prepared spaces when the completion cursor is in an attached `--space=` value.
+- 3d1075c: Complete watch view names in attached `--view=` values and stop offering watch options after `--`.
+- d200437: When component health exits because a component is absent, regular telemetry records its fixed component label without process or target details.
+- 32eb7a8: Show the reason when `cotal_connect` fails during CLI startup or the account service rejects the computer's sign-in.
+- b15fe88: Make a foreground spawn preview refuse a model, variant or launch option that the local role policy would refuse at launch.
+- 6da97ba: Refuse unsupported connector modes in a direct spawn preview instead of reporting that the arguments passed validation.
+- 0e15cf7: Refuse an initial prompt in a validated direct spawn preview when the connector cannot deliver it.
+- f982d37: Keep the listed space in the endpoint inventory's suggested commands to add or show a saved reference, even when another space is selected.
+- 7503f8c: When an explicit broker accepts the connection but its handshake times out, suggest retrying instead of starting a local broker.
+- c8cbff9: Classify a foreground launch rejected by local model policy as a refusal in telemetry. Keep the specific policy and persona details in the local diagnostic.
+- 9e13b96: Record which signal interrupted a foreground service command. Keep service details local and preserve the existing shutdown behavior and exit status.
+- 329e3a8: Keep newly started foreground stack members in their owning systemd service so the unit can stop and restart the stack together.
+- 84ec4cf: Distinguish a history read that times out after connecting from a broker connection timeout. Keep exit 5 for the failed read and show what to check before retrying.
+- 06bfe89: Report SIGINT and SIGTERM in foreground startup telemetry after the retained launcher completes shutdown. Keep the existing exit status and cleanup behavior.
+- 1ea630a: When a Manager start cannot read local sign-in state, direct the operator to check the local records before retrying. A missing or rejected sign-in still gets login instructions.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+- 5658322: When a native service is gone without a confirmed stop, direct the operator to its recorded instance. Do not claim a stop request was retained when none was found.
+- 425276a: A web page or terminal client can now read an agent's session from the new public package `@cotal-ai/owner-session`: `openSession` over a transport the host provides gives one state with the agent's ordered transcript, its prompts under the agent endpoint's reader rules, and what the owner sent, followed to a final state, with no Node code. Three existing readers take some of its helpers and keep their own state: the ACP bridge checks prompts with its `promptRefusal`, `plainOptions` and `neutralise`, so a prompt whose options share an id is no longer offered; `@cotal-ai/workspace/owner-session` reads frames with its `decodeFrame` and pairs history with its `companionOf`; and the `cotal console` tool-call view uses the same decoder, so it drops a frame another sender put on an agent's event channel and shows tool arguments and results only from the payload rail. The ACP bridge also no longer offers a prompt whose full read names another prompt or is already sent or closed.
+- d6da33c: Record when `ps` returns an incomplete Manager roster, including with `--slots`. Keep Manager details and recovery advice local.
+- ae174d4: Keep the workspace and its preservation journal in place when a saved seat's working directory contains the workspace.
+- 47e51ec: Use a fixed telemetry diagnostic when a workflow answer target is not found. Keep run, step, and Manager details in the local refusal.
+- e0c4169: Use a fixed telemetry message when a second daemon start is refused by the lifetime lock. Keep the local lock path and holder details out of the event.
+- 2338abf: Reclaim unused older connector sets after seeding and explain why other sets remain on disk.
+- 9affd39: Honor explicit ports in join links and keep credentials out of invalid link errors.
+- abd791b: Keep legacy space names that begin with a hyphen usable in suggested roster and component status commands.
+- 922cda4: Keep the requested space in send file errors even when the space is not registered locally.
+- 19f81c7: Keep the locally selected space in the suggested send command after a message file cannot be read, even if the active selection changes before retry.
+- a86e989: Reject invalid explicit mention names before connecting or suggesting a message body retry.
+- a40999b: Keep the original credential file in the suggested roster command after a missing send recipient or mention, even when the command is run from another folder.
+- f85951d: Report invalid mention and reply options before suggesting a replacement message body. A send retry no longer repeats those invalid options.
+- a022eb6: Keep the local Manager PID and resume instructions out of telemetry when the stack Manager does not answer a roster read.
+- 0fa2ddd: Let `space add` verify and register an existing broker even when an unrelated connector installation needs repair. Keep broker and trust checks unchanged.
+- b70d42d: When infrastructure status reads a different broker, report that broker's ready Delivery lease without comparing it to the local Delivery holder or process records.
+- 96a3832: When status inspects a different broker, report missing space streams without attributing them to the local stack or advising a local restart.
+- b094ade: Keep the status report available when a directory occupies the legacy broker PID file path. Identify the unreadable process record without suggesting a permissions change.
+- 8092167: Show why the broker health check refused a malformed local PID record.
+- 85e283e: Use the same broker connection check throughout a component status report on open and static-auth meshes. A listener that stops accepting connections after a handshake timeout no longer gets two different diagnoses in one report.
+- fb87db0: When status inspects a different broker, keep its stored-byte count separate from the local broker's storage cap and logs.
+- 11522a1: Identify non-serving components and refused component probes in regular status telemetry without sending local probe details.
+- 5cd2165: When `status --server` checks a different broker, leave the local controller Manager's endpoint unchecked and do not recommend signalling that Manager based on the other broker's response.
+- 827d79f: When `status --server` finds no bound Delivery responder on a different broker, report that finding without blaming the local Delivery process or recommending a local restart.
+- 1bcee65: Keep the project folder's live Manager and Delivery process rows independent of another selected mesh. Leave their service and responder health unchecked when the broker being inspected cannot establish it.
+- 3b8da91: Return the expected error and end records when local telemetry configuration refuses a JSON watch or follow request before the stream opens.
+- 65dab77: Record when component health checks find a suspended broker. Keep the PID and recovery instructions in the local report.
+- ea43722: Show the Manager's sign-in refusal in the partial startup summary. A local login read failure no longer says the login or grant is missing.
+- 50055c0: Record when `cotal version` cannot list the installed extensions. Keep the inventory path and reason in the local report and preserve exit 4 in text and JSON.
+- e44830c: Mark the JSON version report partial when its update recovery record cannot be read. Keep the running version and readable extension list in the result.
+- b1ca6b5: Distinguish two partial identity reports in regular telemetry: the space is not registered at the requested broker, or its registered mode has not been verified. Target details stay local.
+- Updated dependencies [514ac83]
+- Updated dependencies [f9d2250]
+- Updated dependencies [7656b13]
+- Updated dependencies [8279621]
+- Updated dependencies [80e3722]
+- Updated dependencies [7503f8c]
+- Updated dependencies [2adf323]
+- Updated dependencies [f1c71d7]
+- Updated dependencies [e71774a]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [425276a]
+- Updated dependencies [1e4eac7]
+- Updated dependencies [1686957]
+- Updated dependencies [2338abf]
+- Updated dependencies [9affd39]
+- Updated dependencies [1cc5c76]
+- Updated dependencies [b094ade]
+- Updated dependencies [8953706]
+- Updated dependencies [40024db]
+- Updated dependencies [8100f4f]
+  - @cotal-ai/core@0.192.0
+  - @cotal-ai/owner-session@0.192.0
+  - @cotal-ai/workspace@0.192.0
+  - @cotal-ai/seat@0.192.0
+
 ## 0.191.0
 
 ### Patch Changes
