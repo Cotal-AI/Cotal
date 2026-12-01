@@ -484,9 +484,16 @@ Seven rules hold for every row:
    "Hidden and absent at the broker" says, even when deny rows would be smaller. Instance
    admission may narrow a broker route the ceiling already holds. It cannot create a missing route or
    widen the ceiling. Denial, omission of a row and mediation are three different things and the SPEC
-   text keeps them apart. How many rows fit is open: an agent credential is close to the 16 KiB gate
-   before any rule (Cotal issue 11670), and no channel, role or call rule is practical until that is
-   measured and the bound decided.
+   text keeps them apart. How many rows fit was measured on main for Cotal issue 11670. A managed agent
+   with no explicit grant already carries a signed credential of 14,781 B. The 16,384 B of §13.9 is
+   a reference figure that the callout path does not check: a credential of 16,385 B was issued and
+   its client connected. What refuses today is the sealed callout response at 263,168 B by default
+   and the broker's `max_payload`, and the static mint path at 65,024 B. Above the baseline, 16,384 B
+   leaves room for 9 exact posts, or 3 complete channel reads, or 5 exact DM recipients, or 2 held
+   roles, or 2 endpoint commands of three rows. The 263,168 B limit leaves room for about 1,074
+   exact posts, 551 complete channel reads, 335 held roles or 249 such endpoint commands. One rule
+   lowered as 12 exact post allows does not fit under 16,384 B even once, and fits 4 times as a
+   wildcard with one deny. Which bound the size rule enforces is decision 13.
 3. **Who is reissued.** Reissue follows the paths a change touches, not the rule's action. A change
    whose whole effect lies on mediated paths reissues nobody. The whole effect includes what the change
    implies through "hidden means unreachable", through inheritance from a launcher and through tags. A
@@ -986,12 +993,11 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
    4. **Turning scoped discovery on.** Two sessions of one person of which one declared support, a
       sleeping principal and an open bulk connection, in a space large enough to exceed one eviction
       call. Pass: preview counts match, nothing is reported applied before revocation, a failure
-      recovers, and turning it off is refused while a rule needs it. Then a hide that removes a
-      compiled read, with the principals reissued counted and not assumed. The size of a credential
-      with no rule is read before and after the switch, because the registry rows that replace the
-      bulk reads are computed to be larger and the credential is already near the gate (issue
-      11670). The run is repeated
-      with message mediation off, where a role holder still binds its queue.
+      recovers, and turning it off is refused while a rule needs it. Then a hide that removes a compiled
+      read, with the principals reissued counted and not assumed. The size of a credential with no rule
+      is read before and after the switch, because the registry rows that replace the bulk reads are
+      computed to be larger and a credential with no rule is already 14,781 B (issue 11670). The run is
+      repeated with message mediation off, where a role holder still binds its queue.
    5. **Compatibility gates.** An issuer on an unrelated path that understands only base §15, in a
       space where a writer tries to store a `message` forbid. Pass: the write is refused and that
       issuer keeps renewing. Then a child launched before the release whose parent alias has since
@@ -1008,7 +1014,8 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
    One more case runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a
    credential budget or stops halfway. Pass: either nothing is stored, or it is stored, fenced and
    reported as not confirmed, with one audit record and a safe recovery (§15.5, §15.6).
-   The size of a rule-derived credential is measured under Cotal issue 11670.
+   The size of a credential was measured under Cotal issue 11670. Memory per credential on the
+   broker and the acceptance of a rule write at the bound are not measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry
@@ -1102,14 +1109,18 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     reveals past relationships and needs its own retention. The audit trail is one log for the
     space, so a member's view needs its own index. Recommendation: yes, for records that cover their
     own entities, projected.
-13. **The size of a credential, and who may spend it.** How many compiled rows one credential and one
-    callout response may carry decides how many channel, role and call rules a principal can be under,
-    and what happens to a write that does not fit: refused, as this design says, or carried another way,
-    which would be its own enforcement path with its own cost. The same numbers set the share of a
-    credential kept for the subject's owner and how often one member's writes may reissue another
-    member's agents (rule 7 under "Enforcement"). What many members together do to one member's
-    credentials is bounded by neither and is a risk the owner accepts or asks to have bounded. It waits
-    for the measurement in issue 11670 and goes to the owner with those numbers. No recommendation yet.
+13. **The size of a credential, and who may spend it.** How many compiled rows one credential may carry
+    decides how many channel, role and call rules a principal can be under. Issue 11670 measured it,
+    with the figures under rule 2 of "Enforcement". The choices are to enforce the 16,384 B that §13.9
+    names, under which three channel rules fill a credential; to enforce 65,024 B, which the static mint
+    path already checks; or to let the transport limit of 263,168 B be the bound. A larger credential
+    costs memory on the broker for every connection, which is not measured. Recommendation: enforce
+    65,024 B on every mint path and reword §13.9 to say so, with the precommit refusal of §15.5 for a
+    write that does not fit. Carrying such a write another way would be its own enforcement path with
+    its own cost and is not proposed. The chosen bound also sets the share of a credential kept for the
+    subject's owner and how often one member's writes may reissue another member's agents (rule 7 under
+    "Enforcement"). What many members together do to one member's credentials is bounded by neither and
+    is a risk the owner accepts or asks to have bounded.
 
 ## Not in this design
 
