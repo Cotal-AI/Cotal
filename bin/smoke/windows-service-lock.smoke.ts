@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import type { Socket } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { mkSecretDir, writeSecretFile } from "@cotal-ai/core";
+import { connectPipe, listenPipe, windowsUserSid } from "@cotal-ai/seat";
+import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
+import { win32ProcessBinding } from "@cotal-ai/workspace";
+import { queryDaemon } from "../daemon/client.js";
+import { adoptPipe, daemonPaths, daemonPathsFor, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "../daemon/endpoint.js";
+import { applyMove, applyUninstall, daemonServeArgv, restartInstalled } from "../daemon/install.js";
+import { renderScheduledTask, scheduledTaskName } from "../daemon/install-win32.js";
+import { holdLifetime } from "../daemon/lifetime.js";
+import { startInstalled, stopInstalled } from "../daemon/service-stop.js";
+import { cleanWindowsUpdate, renderWindowsUpdateTask } from "../daemon/update-windows.js";
+import { captureWindowsAutomaticActivation } from "../daemon/update-windows-activation.js";
+import { withTaskScheduler } from "./fixtures/windows-service-scheduler.js";
+
+if (process.platform !== "win32") skipSuite("Windows native named pipes and locks are required");
+if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted")
+  skipSuite("requires a disposable GitHub-hosted runner for the default Windows pipe");
+
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "cotal-service-lock-")));
+const { check, finish } = createSuite();
+const sid = windowsUserSid();
+const sourceVersion = "0.0.1";
+const targetVersion = "0.0.2";
+const activationRecord = (home: string) => join(home, "update-windows-activation.json");
+const readActivation = (home: string) => JSON.parse(readFileSync(activationRecord(home), "utf8")) as { target: string; activation: string };
+
+function serviceFixture(paths: DaemonPaths, home?: string) {
+  mkSecretDir(paths.state);
+  const workingDirectory = homedir();
+  const rendered = renderScheduledTask({ sid, argv: daemonServeArgv(home), workingDirectory });
+  const unit = scheduledTaskName(home, sid);
+  const unitPath = join(paths.state, "service-task.xml");
+  writeSecretFile(unitPath, rendered.bytes);
+  writeSecretFile(join(paths.state, "service-unit.json"), JSON.stringify({
+    v: 1, mechanism: "scheduled-task", unit, unitPath, unitSha256: rendered.sha256,
+    installedAt: new Date().toISOString(), ...(home ? { daemonHome: home } : {}),
+  }));
+  return { unit, sid, workingDirectory, execute: rendered.command, arguments: rendered.arguments };
+}
+
+async function pipeFailure() {
+  const home = join(root, "start");
+  const paths = daemonPathsFor(home);
+  const task = serviceFixture(paths, home);
+  const holder = holdLifetime(paths.lock);
+  const listener = listenPipe(paths.socket);
+  try {
+    // Occupy the waiting pipe instance without accepting it. No status request is made.
+    const busy = await connectPipe(paths.socket, 1000);
+    try {
+      await assert.rejects(connectPipe(paths.socket, 100), { code: "ETIMEDOUT" });
+      return await withTaskScheduler(task, async scheduler => {
+        const error: unknown = await startInstalled(paths, home, undefined, undefined, true).catch(error => error);
+        assert.ok(error instanceof Error && error.message.includes("timed out connecting"), "Start must reach native pipe-open timeout");
+        return { enabled: scheduler.enabled, instances: scheduler.instances, mutations: [...scheduler.mutations] };
+      });
+    } finally { closeSync(busy.fd); }
+  } finally { listener.close(); holder.release(); }
+}
+
+async function serializeWithStop() {
+  const home = join(root, "stop-lock");
+  mkSecretDir(home);
+  const paths = daemonPathsFor(home);
+  let confirmEntered!: () => void;
+  const entered = new Promise<void>(resolve => { confirmEntered = resolve; });
+  let releaseStop!: () => void;
+  const release = new Promise<undefined>(resolve => { releaseStop = () => resolve(undefined); });
+  // Stop holds its real advisory lock while rechecking consent; refuse consent before any mutation.
+  const stop = stopInstalled(paths, home, [], async () => { confirmEntered(); return release; });
+  const stopRefused = assert.rejects(stop, { code: "TARGET_UNAVAILABLE" });
+  await Promise.race([entered, stopRefused]);
+  const early: string[] = [];
+  let released = false;
+  const mark = (verb: string) => { if (!released) early.push(verb); };
+  const attempts = [
+    ["start", startInstalled(paths, home, undefined, undefined, true)],
+    ["restart", restartInstalled(paths, home)],
+    ["uninstall", applyUninstall(paths, home)],
+    ["move", applyMove(paths, home, { from: "previous fixture", version: targetVersion })],
+  ] as const;
+  const settled = Promise.all(attempts.map(([verb, attempt]) => assert.rejects(attempt.finally(() => mark(verb)), { code: "TARGET_NOT_FOUND" })));
+  // Main reaches the missing receipt immediately; a contender must wait beyond one lock poll.
+  await delay(350);
+  released = true;
+  releaseStop();
+  await Promise.all([stopRefused, settled]);
+  return early;
+}
+
+function fixtureDaemon(paths: DaemonPaths, requests: string[]) {
+  const holder = holdLifetime(paths.lock);
+  const listener = listenPipe(paths.socket);
+  const peers = new Set<Socket>();
+  let closed = false;
+  const serve = async () => {
+    while (!closed) {
+      const peer = await listener.accept();
+      if ("refused" in peer) throw new Error("fixture rejected its own client");
+      const socket = adoptPipe(peer.fd);
+      peers.add(socket);
+      socket.on("error", () => {});
+      socket.once("close", () => peers.delete(socket));
+      let input = "";
+      socket.setEncoding("utf8").on("data", (text: string) => {
+        input += text;
+        for (let nl; (nl = input.indexOf("\n")) !== -1;) {
+          const { id, op } = JSON.parse(input.slice(0, nl)) as { id: string; op: string };
+          input = input.slice(nl + 1);
+          requests.push(op);
+          socket.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id, ok: true, result: {
+            state: "ready", protocol: DAEMON_PROTOCOL_VERSION, version: sourceVersion, pid: process.pid,
+            startedAt: "fixture", uptimeMs: 1, managers: [], agents: [],
+          } })}\n`);
+        }
+      });
+    }
+  };
+  const running = serve().catch(error => {
+    if (!closed || (error as NodeJS.ErrnoException).code !== "ECANCELED") return { error };
+    return {};
+  });
+  return async () => {
+    closed = true;
+    listener.close();
+    for (const socket of peers) socket.destroy();
+    holder.release();
+    const result = await running;
+    if ("error" in result) throw result.error;
+  };
+}
+
+async function automaticActivation(home: string) {
+  const paths = daemonPaths();
+  const task = serviceFixture(paths);
+  const requests: string[] = [];
+  const close = fixtureDaemon(paths, requests);
+  try {
+    return await withTaskScheduler(task, async scheduler => {
+      const activation = await captureWindowsAutomaticActivation(randomBytes(16).toString("hex"));
+      try {
+        const error: unknown = await activation.activate().catch(error => error);
+        const current = await queryDaemon({ paths });
+        assert.ok(current.ok && current.result.pid === process.pid, "the fixture old daemon must still answer");
+        const record = readActivation(home);
+        assert.equal(record.target, targetVersion, "activation must observe the newly installed release");
+        return { failed: error instanceof Error, activation: record.activation, stopRequests: requests.filter(op => op === "daemon-stop").length,
+          enabled: scheduler.enabled, instances: scheduler.instances, mutations: [...scheduler.mutations] };
+      } finally { activation.close(); }
+    });
+  } finally { await close(); }
+}
+
+async function interruptedActivation(home: string) {
+  const nonce = randomBytes(16).toString("hex"), name = `cotal-update-${nonce}`;
+  const source = join(home, `${name}.xml`);
+  const argv = [process.execPath, join(home, "unused-helper.js"), nonce, home];
+  const bytes = renderWindowsUpdateTask(sid, argv, home);
+  const bootId = win32ProcessBinding().bootId();
+  const now = Date.now();
+  // The staged install finished and drained; the captured owner lifetime is no longer live.
+  writeSecretFile(source, bytes);
+  const receipt = join(home, "update-windows.json");
+  writeSecretFile(receipt, JSON.stringify({ v: 1, nonce, name, source, argv, bootId, failures: 0,
+    sha256: createHash("sha256").update(bytes).digest("hex"), revoked: true, env: {},
+    owner: { pid: process.pid, start: "0", bootId }, drained: true, done: true }));
+  writeSecretFile(join(home, "update-attempt.json"), JSON.stringify({ version: targetVersion, failures: 0, result: "updated", next: now }));
+  const activation = activationRecord(home);
+  writeSecretFile(activation, JSON.stringify({ v: 1, nonce, install: "verified", source: sourceVersion, target: sourceVersion,
+    old: { pid: process.pid, start: "0" }, startedAt: now, deadline: now + 240_000, timeoutMs: 240_000,
+    activation: "pending", observedAt: now }));
+  const task = serviceFixture(daemonPaths());
+  return await withTaskScheduler(task, scheduler => {
+    scheduler.enabled = false;
+    scheduler.instances = 0;
+    const custody = cleanWindowsUpdate();
+    assert.ok(!existsSync(receipt) && !existsSync(source), "cleanup must retire its own updater task files");
+    return { custody, activation: readActivation(home).activation, mutations: [...scheduler.mutations] };
+  }, name);
+}
+
+async function cell<T>(name: string, run: () => Promise<T>, verify: (result: T) => boolean) {
+  try { const result = await run(); check(name, verify(result), result); }
+  catch (error) { check(`${name} (fixture/setup error)`, false, error instanceof Error ? error.message : String(error)); }
+}
+
+const oldHome = process.env.COTAL_HOME;
+const oldEntry = process.argv[1];
+const oldExec = process.execArgv;
+try {
+  const home = join(root, "user-state");
+  mkSecretDir(home);
+  process.env.COTAL_HOME = home;
+  const installed = join(root, "node_modules", "cotal-ai");
+  mkdirSync(join(installed, "dist"), { recursive: true });
+  writeFileSync(join(installed, "package.json"), JSON.stringify({ name: "cotal-ai", version: targetVersion, bin: { cotal: "./dist/cotal.js" } }));
+  process.argv[1] = join(installed, "dist", "cotal.js");
+  process.execArgv = [];
+  writeFileSync(process.argv[1], "");
+  writeFileSync(join(installed, "dist", "daemon-native.js"), "");
+  Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), {
+    configurable: true, value: Object.freeze({ logicalEntry: process.argv[1], loadedEntry: process.argv[1] }),
+  });
+
+  await cell("s4-2: a native pipe-open timeout leaves the live task enabled", pipeFailure,
+    result => result.enabled && result.instances === 1 && result.mutations.length === 0);
+  await cell("s4-3/s5-7: Start, Restart, Uninstall and Move wait for the in-flight Stop lock", serializeWithStop, early => early.length === 0);
+  await cell("s5-4: automatic activation does not ask a live daemon to stop or change its task", () => automaticActivation(home),
+    result => !result.failed && result.activation !== "pending" && result.activation !== "ready" && result.stopRequests === 0
+      && result.enabled && result.instances === 1 && result.mutations.length === 0);
+  await cell("s5-9: cleanup resolves a dead helper's activation without enabling an ambiguous disabled task", () => interruptedActivation(home),
+    result => result.custody === "completed" && result.activation !== "pending" && result.mutations.length === 0);
+} finally {
+  Reflect.deleteProperty(globalThis, Symbol.for("cotal.execution.identity"));
+  if (oldHome === undefined) delete process.env.COTAL_HOME;
+  else process.env.COTAL_HOME = oldHome;
+  process.argv[1] = oldEntry!;
+  process.execArgv = oldExec;
+  rmSync(root, { recursive: true, force: true });
+}
+finish();
