@@ -284,10 +284,13 @@ The managed endpoint renews around half-life with a small randomized offset. It 
 requests before moving the connection onto fresh credentials. On HTTP 401 and 403 exchange error
 bodies, the client reads the optional `refusal` field (`"definitive"` or `"transient"`) when
 present and falls back to matching the `error` text when `refusal` is absent or holds another
-value (this release reads `refusal` without emitting it). A definitive exchange refusal
-closes the existing connection immediately. An unreachable or restarting authority, or
+value (this release reads `refusal` without emitting it). Either recognized value applies even
+without an `error` field. A definitive exchange refusal closes the existing connection immediately.
+If the exchange only says "unknown agent or wrong secret", the seat waits for the next normal
+retry and closes only if it gets the same answer again. An unreachable or restarting authority, or
 `refusal: "transient"`, does not close it. While renewal fails it retries with growing, randomized
-waits of up to a minute, and the broker closes the connection when its credential expires.
+waits of up to a minute, and the broker closes the connection when its credential expires. If the
+broker connection drops sooner, the seat cannot reconnect until the authority is available.
 If the exchange says a spawner's grant is gone, the seat reports the refusal in its presence and
 retries every two to four minutes while that refusal continues. After the seat loses its mesh
 connection, its presence shows only what it last reported, while `cotal ps` shows its latest

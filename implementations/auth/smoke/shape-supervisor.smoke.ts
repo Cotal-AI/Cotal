@@ -99,9 +99,10 @@ try {
       !connectReaderDefinitiveRefusal(new TimeoutError()) &&
       !connectReaderDefinitiveRefusal(new EpEnvelopeError("unavailable", "the connect-credential reader is not currently bound + shape-proved")) &&
       !connectReaderDefinitiveRefusal(new Error("unexpected runtime error")));
-    check("404/10059 StreamNotFound JetStreamApiError, RequestError wrapping StreamNotFound, and non-transient definitive EpEnvelopeError ARE definitive refusals",
-      connectReaderDefinitiveRefusal(js10059) &&
-      connectReaderDefinitiveRefusal(new RequestError("$JS.API.STREAM.INFO.KV_x", { cause: js10059 })) &&
+    check("an unproved 404/10059 is retryable even through rebind's wrapper; positively proved drift, revoke and corruption are definitive",
+      !connectReaderDefinitiveRefusal(js10059) &&
+      !connectReaderDefinitiveRefusal(new RequestError("$JS.API.STREAM.INFO.KV_x", { cause: js10059 })) &&
+      connectReaderUnreachable(Object.assign(new EpEnvelopeError("failed-precondition", "rebind could not prove the store"), { cause: js10059 })) &&
       !connectReaderDefinitiveRefusal(js400) &&
       connectReaderDefinitiveRefusal(new EpEnvelopeError("failed-precondition", "drifted shape")) &&
       connectReaderDefinitiveRefusal(new EpEnvelopeError("permission-denied", "revoked")) &&

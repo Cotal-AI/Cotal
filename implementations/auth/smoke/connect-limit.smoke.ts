@@ -203,25 +203,39 @@ try {
     const stubTokenFile = join(a.stateDir, "refusal-probe-token");
     writeFileSync(stubTokenFile, "probe-secret", { mode: 0o600 });
     const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
-    const probeExchangeRefusal = async (httpStatus: number, body: Record<string, unknown>) => {
+    type RefusalError = Error & { bearerRefused?: boolean; bearerRefusalNeedsConfirmation?: boolean };
+    const probeExchangeFailure = async (httpStatus: number, body: Record<string, unknown>) => {
       stubStatus = httpStatus;
       stubBody = body;
-      return (await runAgentBearer([
+      return await runAgentBearer([
         process.execPath, "--import", join(repoRoot, "node_modules/tsx/dist/loader.mjs"), join(repoRoot, "bin/cotal.ts"),
         "agent-bearer", "--exchange-url", stubOrigin, "--space", a.space, "--owner", ownerOf("refusal-probe"),
         "--actor", "seat", "--token-file", stubTokenFile,
-      ]).then(() => undefined, (e: Error & { bearerRefused?: boolean }) => e))?.bearerRefused === true;
+      ]).then(() => undefined, (e: RefusalError) => e);
     };
+    const probeExchangeRefusal = async (status: number, body: Record<string, unknown>) => (await probeExchangeFailure(status, body))?.bearerRefused === true;
     const hasStderrRefusal = async (text: string) => (await runAgentBearer([
       process.execPath, "-e", `console.error(${JSON.stringify(text)}); process.exit(1)`,
     ]).then(() => undefined, (e: Error & { bearerRefused?: boolean }) => e))?.bearerRefused === true;
     try {
-      const definitiveProse = "agent exchange refused: unknown agent or wrong secret";
+      const definitiveProse = 'actor "seat" has no lifecycleUid on its ledger row';
+      const ambiguousProse = "agent exchange refused: unknown agent or wrong secret";
       const restartProse = "the auth service is momentarily unavailable (it detected a fault and is restarting); retry shortly";
       const unrecognisedProse = "future definitive wording not matched by the fallback regex";
       check("the same identity refusal is definitive on HTTP 401 and 403",
         await probeExchangeRefusal(401, { error: definitiveProse }) &&
         await probeExchangeRefusal(403, { error: definitiveProse }));
+      const ambiguous = await probeExchangeFailure(401, { error: ambiguousProse });
+      check("the legacy pre-secret 401 requires confirmation instead of ordering an immediate close",
+        ambiguous?.bearerRefusalNeedsConfirmation === true && ambiguous.bearerRefused === undefined);
+      for (const status of [401, 403]) {
+        const definitive = await probeExchangeFailure(status, { refusal: "definitive" });
+        const transient = await probeExchangeFailure(status, { refusal: "transient" });
+        check(`exchange ${status} honours both refusal values without an error field`,
+          definitive?.bearerRefused === true && definitive.bearerRefusalNeedsConfirmation === undefined &&
+          transient?.message === `agent-bearer: exchange refused: HTTP ${status}` &&
+          transient.bearerRefused === undefined && transient.bearerRefusalNeedsConfirmation === undefined);
+      }
       check("a restart response, a 5xx, or no exchange response is not a definitive identity refusal",
         !(await probeExchangeRefusal(401, { error: restartProse })) &&
         !(await probeExchangeRefusal(503, { error: definitiveProse })) &&
@@ -258,7 +272,6 @@ try {
       'agent "seat": spawner "u_owner.cli" (an ancestor) is no longer granted. Renewal requires that spawner\'s grant.',
       'agent "seat": spawner "u_owner.cli" is no longer granted. Renewal requires that spawner\'s grant.',
       'agent "u_owner.mid" cannot be delegated by spawner "u_owner.cli" of a different owner - cross-owner spawns are operator (admin) launches only',
-      "agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant",
       'lifecycle "u_owner/seat" is active at uid uid00000000000000000000002, not this grant\'s uid00000000000000000000001; retiring a live predecessor is the takeover barrier\'s job and production issuance does not run it (R1) - despawn/retire the predecessor first, or grant a fresh actor name (SPEC 13.1)',
       'lifecycle "u_owner/seat" is retiring (op op000000000000000000000002); a retiring alias is not replaceable until its barrier completes (SPEC 13.1)',
       "lifecycle head cred.uid.cid carries service custody; ordinary lifecycle operations are refused",
@@ -272,18 +285,22 @@ try {
       'uid uid00000000000000000000001 is reserved by "u_other/other", not "u_owner/seat"; a grant\'s uid is never adopted across aliases (SPEC 13.1)',
       'uid uid00000000000000000000001 is reserved by an unreadable reservation, not "u_owner/seat"; a grant\'s uid is never adopted across aliases (SPEC 13.1)',
     ].sort();
+    const expectedAmbiguous = "agent exchange refused: unknown agent or wrong secret - if this agent should exist, respawn it (`cotal spawn`) to rotate its grant";
+    let ambiguousCount = 0;
     const expectedDefinitiveSet = new Set(expectedDefinitive);
     const actualDefinitive: string[] = [];
     const actualRetryable: string[] = [];
-    const mismatched: Array<{ sentence: string; expected: boolean; actual401: boolean; actual403: boolean }> = [];
+    const mismatched: Array<{ sentence: string; expected: string; actual: string }> = [];
     for (const text of sentences) {
       const expected = expectedDefinitiveSet.has(text);
+      const ambiguous = text === expectedAmbiguous;
       if (expected) actualDefinitive.push(text);
+      else if (ambiguous) ambiguousCount++;
       else actualRetryable.push(text);
-      const err401 = bearerCommandFailure({ name: "Error", message: "exit 1", code: 1 } as never, `agent-bearer: exchange refused: ${text}\n`, 15_000) as Error & { bearerRefused?: boolean };
-      const err403 = bearerCommandFailure({ name: "Error", message: "exit 1", code: 1 } as never, `agent-bearer: exchange refused: ${text}\n`, 15_000) as Error & { bearerRefused?: boolean };
-      if ((err401.bearerRefused === true) !== expected || (err403.bearerRefused === true) !== expected)
-        mismatched.push({ sentence: text, expected, actual401: err401.bearerRefused === true, actual403: err403.bearerRefused === true });
+      const err = bearerCommandFailure({ name: "Error", message: "exit 1", code: 1 } as never, `agent-bearer: exchange refused: ${text}\n`, 15_000) as Error & { bearerRefused?: boolean; bearerRefusalNeedsConfirmation?: boolean };
+      const expectedClass = expected ? "definitive" : ambiguous ? "confirmation" : "retryable";
+      const actual = err.bearerRefused === true ? "definitive" : err.bearerRefusalNeedsConfirmation === true ? "confirmation" : "retryable";
+      if (actual !== expectedClass) mismatched.push({ sentence: text, expected: expectedClass, actual });
     }
     const expectedRetryable = [
       "/tmp/ledger/u_owner.seat.json: actor grant is missing explicit scope/allowSubscribe/allowPublish lists",
@@ -399,9 +416,9 @@ try {
     const missingRetryable = expectedRetryable.filter((s) => !actualRetryable.includes(s));
     const unexpectedRetryable = actualRetryable.filter((s) => !expectedRetryable.includes(s));
     check("source-scraped exchange refusal inventory renders every reachable throw and 401/403 send with zero unrendered expressions",
-      unrendered.length === 0 && sentences.length === expectedDefinitive.length + expectedRetryable.length,
+      unrendered.length === 0 && ambiguousCount === 1 && sentences.length === expectedDefinitive.length + expectedRetryable.length + 1,
       { unrendered, scrapedCount: sentences.length, visitedCount: visitedFunctions.length });
-    check("source-scraped exchange refusal inventory matches the exact definitive and retryable sentence sets and bearerCommandFailure verdicts",
+    check("source-scraped exchange refusal inventory matches definitive, retryable and pre-secret confirmation classes",
       mismatched.length === 0 && missingDefinitive.length === 0 && unexpectedDefinitive.length === 0 &&
       missingRetryable.length === 0 && unexpectedRetryable.length === 0,
       { mismatched, missingDefinitive, unexpectedDefinitive, missingRetryable, unexpectedRetryable });
@@ -507,6 +524,15 @@ try {
       allowPublish: ["general"], parent: `${human}.cli`, tokenHash: faultSecret.tokenHash, lifecycleUid: mintLifecycleUid() });
     const cliRow = join(actorLedgerDir(a.stateDir), ledgerRowFilename(human, "cli"));
     const seatRow = join(managedActorLedgerDir(a.stateDir), ledgerRowFilename(human, "fault_seat"));
+    const folder = managedActorLedgerDir(a.stateDir);
+    chmodSync(folder, 0);
+    try {
+      const replies = await Promise.all(["fault_seat", "absent_seat"].map((actor) =>
+        exchange({ owner: human, actor, actorToken: "wrong-secret" })));
+      check("public row-space faults return the same sanitized 503 for existing and absent actors",
+        replies.every(({ status, retryAfter, body }) => status === 503 && retryAfter === "5" &&
+          JSON.stringify(body) === JSON.stringify({ error: "the authority could not read its grant store; retry shortly" })), replies);
+    } finally { chmodSync(folder, 0o700); }
     chmodSync(cliRow, 0);
     try {
       const wrongOnSpawnerFault = await exchange({ owner: human, actor: "fault_seat", actorToken: "wrong-secret" });
@@ -531,7 +557,7 @@ try {
       let statusAt30 = 0;
       for (let n = 6; n <= 30; n++) statusAt30 = (await exchange({ owner: human, actor: "fault_seat", actorToken: "wrong-secret" })).status;
       const at31 = await exchange({ owner: human, actor: "fault_seat", actorToken: "wrong-secret" });
-      check("row-level faults before the secret check charge the 30/min peer budget once per refusal, and 503 charges zero",
+      check("pre-secret row faults charge once, but row-space and post-secret 503s charge zero against the 30/min peer budget",
         statusAt30 === 401 && at31.status === 429 && at31.retryAfter === "60" &&
         at31.body.error === "too many refused exchanges - wait a minute and retry", { statusAt30, at31 });
     } finally { chmodSync(seatRow, 0o600); }

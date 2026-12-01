@@ -21,7 +21,7 @@
  * passes execute fresh reads; no observation is reused across signing or connections.
  */
 import { ClosedConnectionError, ConnectionError, DrainingConnectionError, NoRespondersError, RequestError, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
-import { JetStreamApiCodes, JetStreamApiError, JetStreamError, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { JetStreamError, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { EpEnvelopeError, assertInboxConnId, epAuthBucket, recordsBucket, readRecordLeader, assertOrdinaryNativeMutation } from "@cotal-ai/core";
 import { assertAuthorityStreamShape, openLifecycleMappingReader, readLifecycleMappingLeader, type LifecycleMappingReader } from "./lifecycle-registry.js";
 import { credRowKey, parseLedgerRow, type CredentialLedgerRow } from "./credential-ledger.js";
@@ -81,8 +81,8 @@ export function connectReaderDefinitiveRefusal(error: unknown): boolean {
       error instanceof ConnectionError || error instanceof NoRespondersError)
     return false;
   if (error instanceof RequestError) return !error.isNoResponders() && connectReaderDefinitiveRefusal(error.cause);
-  if (error instanceof JetStreamApiError)
-    return error.status !== 503 && error.apiError().code !== 503 && error.code === JetStreamApiCodes.StreamNotFound;
+  // STREAM.INFO and MSG.GET can report stream-not-found while a cluster is recovering.
+  // An unproved store denies a new connect, but that reply alone must not evict live seats.
   if (error instanceof JetStreamError) return false;
   if (error instanceof EpEnvelopeError) {
     if (error.cause !== undefined) return connectReaderDefinitiveRefusal(error.cause);

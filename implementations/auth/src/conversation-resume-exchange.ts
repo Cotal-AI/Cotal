@@ -14,7 +14,8 @@ export async function checkConversationResumeExchange(dir: string, owner: string
   try { live = await ledgerAuthorizeAgentExchange(dir, owner, actor, actorToken, readRouting); }
   catch (e) {
     if (isDefinitiveLedgerRefusal(e) || (e instanceof EpEnvelopeError && e.cause === undefined && e.code !== "unavailable")) return refused;
-    return { status: 503, body: { error: `authority row store unavailable: ${e instanceof Error ? e.message : String(e)}` } };
+    console.error(`auth-service: conversation resume grant store unavailable: ${e instanceof Error ? e.message : String(e)}`);
+    return { status: 503, body: { error: "the authority could not read its grant store; retry shortly" } };
   }
   if (live.lifecycleUid !== lifecycleUid || canonicalJson(resume.grant) !== canonicalJson({
     scope: live.scope, role: live.role ?? null, allowSubscribe: live.allowSubscribe, allowPublish: live.allowPublish, subscribe: [], endpoints: [],

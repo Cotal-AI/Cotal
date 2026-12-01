@@ -371,7 +371,7 @@ function sendExchangeError(
   if (e instanceof ConnectRateLimited) return sendRateLimited(res, e);
   if (isLocalFilesystemFault(e)) {
     console.error(`auth-service: ${label} (authority row store fault): ${reason}`);
-    return send(res, 503, { error: reason }, { "retry-after": "5" });
+    return send(res, 503, { error: "the authority could not read its grant store; retry shortly" }, { "retry-after": "5" });
   }
   if (e instanceof ManagerSelectionRefusal) {
     console.error(`auth-service: ${label}: ${reason}`);

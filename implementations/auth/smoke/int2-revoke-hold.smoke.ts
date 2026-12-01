@@ -138,10 +138,10 @@ const {
   createSpaceAuth, isReachable, mintCreds, newIdentity, serverConfig, setupSpaceStreams,
   principalKey, registry, dmStream, dlvStream, openAclRegistry,
   createEndpointStreams, connzRequestSubject, MEMBERSHIP_INBOX_PREFIX, mintMembershipObserverCreds,
-  epAuthBucket, credRowKey, lifecycleHeadKey, livenessSubject, userInboxConnId, dmDurable, unicastSubject, recordsBucket, uidReservationKey, mintLifecycleUid,
+  epAuthBucket, credRowKey, lifecycleHeadKey, livenessSubject, userInboxConnId, dmDurable, unicastSubject, recordsBucket, uidReservationKey, mintLifecycleUid, EpEnvelopeError,
 } = await import("@cotal-ai/core");
 const { connect, credsAuthenticator, tokenAuthenticator, NoRespondersError, RequestError } = await import("@nats-io/transport-node");
-const { JetStreamApiError, jetstream, jetstreamManager } = await import("@nats-io/jetstream");
+const { JetStreamApiCodes, JetStreamApiError, jetstream, jetstreamManager } = await import("@nats-io/jetstream");
 const { startManagedConnectionSweep } = await import("../src/managed-connections.js");
 const { Kvm } = await import("@nats-io/kv");
 const { encodeUser, fmtCreds } = await import("@nats-io/jwt");
@@ -237,7 +237,9 @@ const e2eCon: Connector = {
       // its lifecycle against its dm_ durable before presence, SPEC 13.1 fail-before-presence).
       ...(o.lifecycleUid ? { COTAL_LIFECYCLE_UID: o.lifecycleUid } : {}),
       FSB_READY: join(root, "child-connected"),
-      ...(connectionCase === "renewal-row-fault" && o.userAuth?.actor === AGENT ? { FSB_BEARER_LOG: join(root, "renewal-attempts") } : {}),
+      ...((connectionCase === "renewal-row-fault" && o.userAuth?.actor === AGENT) ||
+        (connectionCase === "revocation" && (o.userAuth?.actor === "unrevoked" || o.userAuth?.actor === "narrowed_renew"))
+        ? { FSB_BEARER_LOG: join(root, `renewal-attempts-${o.userAuth!.actor}`) } : {}),
       ...(connectionCase === "continuity" && o.userAuth?.actor === AGENT ? { FSB_REQUEST: join(root, "renewal-request") } : {}),
     },
   }),
@@ -433,6 +435,7 @@ async function verifyRefusalWithoutEviction(
   await da.stop();
   delivery = undefined;
   const actorToken = readFileSync(agentLifecycleSecretFilePaths(root, SPACE, actor, lifecycleUid).actorToken, "utf8").trim();
+  const deniedAfter = Date.now();
   assert(await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid }));
   assert.equal((await agentExchange(actor, actorToken, owner)).status, 401);
   // Narrow the direct non-admin parent (`cli`) while delivery is stopped so eviction cannot kick `narrowed_renew`:
@@ -448,14 +451,22 @@ async function verifyRefusalWithoutEviction(
   const age = Date.parse(closed.stop) - Date.parse(victim.start);
   assert(age >= connectionSec * 500 - 2000 && age < maxRenewalMs, `client must close at renewal, not at expiry: ${age}ms`);
   assert.equal(closed.reason, "Client Closed");
+  const removed = bearerAttempts(actor).filter(({ at, error }) => at >= deniedAfter && error?.includes("unknown agent or wrong secret"));
+  const removalClose = Date.parse(closed.stop);
+  assert(removed[0] && removed[1] && removed[0].error === removed[1].error && removed[1].at - removed[0].at >= 2_500 &&
+    removalClose >= removed[1].at && removalClose - removed[1].at < 2_000,
+  `a removed seat must close on the second spaced matching refusal: ${JSON.stringify({ removed, removalClose })}`);
   const childClosed = await untilObserved(maxRenewalMs, async () => (await read(true)).find(({ cid }) => cid === directChild.cid));
   assert(childClosed?.stop, "direct child whose non-admin parent was narrowed while delivery was down must self-close at renewal");
   const childAge = Date.parse(childClosed.stop) - Date.parse(directChild.start);
   assert(childAge >= connectionSec * 500 - 2000 && childAge < maxRenewalMs, `narrowed direct child must close at renewal, not at expiry: ${childAge}ms`);
   assert.equal(childClosed.reason, "Client Closed");
+  const [proven] = bearerAttempts("narrowed_renew").filter(({ at, error }) => at >= deniedAfter && error?.includes("exceeds its spawner's CURRENT grant"));
+  assert(proven && Date.parse(childClosed.stop) >= proven.at && Date.parse(childClosed.stop) - proven.at < 2_000,
+    "the proven delegation refusal must close on its first failed renewal, without waiting for a retry");
   assert.equal(evictionWarnings.filter((line) => line.includes(`/${victim.cid}:`)).length, 1,
     "failed exact eviction must log once per resident socket even across retries");
-  console.log(`definitive renewal refusals closed revoked (${age}ms) and direct-parent-narrowed (${childAge}ms) sockets with delivery down`);
+  console.log(`removed seat closed on the second refusal (${removed[1].at - removed[0].at}ms apart); narrowed seat closed on the first (${Date.parse(childClosed.stop) - proven.at}ms after refusal)`);
 }
 
 type ReadSeats = (closed: boolean) => Promise<BrokerSeat[]>;
@@ -545,6 +556,9 @@ async function verifyDamagedAuthority(owner: string, signingSeed: string, read: 
       const jsm = await jetstreamManager(nc);
       const readerErrors: Error[] = [
         new JetStreamApiError({ code: 503, err_code: 10077 as never, description: "meta leader unavailable" }),
+        Object.assign(new EpEnvelopeError("failed-precondition", "reader rebind could not prove the auth store"), {
+          cause: new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: "stream not found during rebind" }),
+        }),
         new RequestError("$JS.API.STREAM.MSG.GET.KV_ep", { cause: new NoRespondersError("$JS.API.STREAM.MSG.GET.KV_ep") }),
         new Error("unexpected synthetic reader failure"),
       ];
@@ -576,7 +590,7 @@ async function verifyDamagedAuthority(owner: string, signingSeed: string, read: 
         } finally { await stopSweep(); }
       }
     } finally { await witness.close(); }
-    console.log("reader 503 JetStreamApiError, no-responders RequestError, and unknown Error kept healthy seat connected with 0 evictions");
+    console.log("reader 503, rebind 404/10059, no responders, and unknown errors kept healthy seat connected with zero evictions");
   }
   await damage("linked managed row space", async () => {
     const target = `${dirPath}.fixture`;
@@ -679,25 +693,28 @@ async function verifyHalfLifeRenewal(owner: string, original: BrokerSeat[], read
   console.log("durable DM pull retained its consumer and ack floor across the reconnect");
 }
 
+function bearerAttempts(actor: string): Array<{ at: number; error: string | null }> {
+  const log = join(root, `renewal-attempts-${actor}`);
+  return readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+}
+
 async function verifyRenewalRowFault(owner: string, original: BrokerSeat, read: ReadSeats): Promise<void> {
   if (typeof process.getuid !== "function" || process.getuid() === 0) {
     console.warn("SKIP: live renewal row fault needs an unprivileged user for EACCES");
     return;
   }
   const path = managedRowPath(owner);
-  const log = join(root, "renewal-attempts");
-  const attempts = (): Array<{ at: number; error: string | null }> => readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   const start = Date.parse(original.start);
   await wait(Math.max(0, start + connectionSec * 500 - Date.now() - 3_000));
   const armed = Date.now();
   const failed = await (async () => {
     chmodSync(path, 0);
     try {
-      return await untilObserved(13_000, async () => attempts().find(({ at, error }) => at >= armed && error?.includes("unknown agent or wrong secret")));
+      return await untilObserved(13_000, async () => bearerAttempts(AGENT).find(({ at, error }) => at >= armed && error?.includes("unknown agent or wrong secret")));
     } finally { chmodSync(path, 0o600); }
   })();
   assert(failed, "the real agent-bearer renewal must get the indistinguishable 401 while the row is unreadable");
-  const success = await untilObserved(12_000, async () => attempts().find(({ at, error }) => at > failed.at && error === null));
+  const success = await untilObserved(12_000, async () => bearerAttempts(AGENT).find(({ at, error }) => at > failed.at && error === null));
   assert(success, "the real bearer renewal must succeed after the row is readable again");
   const closed = await untilObserved(9_000, async () => (await read(true)).find(({ cid }) => cid === original.cid));
   const closeAt = Date.parse(closed?.stop ?? "");

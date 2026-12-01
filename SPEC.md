@@ -1503,13 +1503,16 @@ short bearer and draining requests before reconnect. HTTP 401 and 403 JSON error
 exchange routes MAY carry an optional `refusal` field with value `"definitive"` or `"transient"`.
 The client reads `refusal` when it is `"definitive"` or `"transient"` and falls back to matching
 the `error` text when `refusal` is absent or holds any other value. Issuers do not emit `refusal`
-in this revision. An HTTP 401 or 403 classified as a definitive refusal of the seat's identity,
+in this revision. Either recognized value applies even when there is no `error` field. A fallback
+refusal of "unknown agent or wrong secret" retains the connection until the next attempt after
+the normal retry interval receives the same answer. An HTTP 401 or 403 classified as a definitive refusal of the seat's identity,
 whether by `refusal: "definitive"` or by a removed grant, narrowed delegation, or retired
 lifecycle in `error`, makes a cooperating endpoint discard its bearer and close the resident
 connection immediately. An HTTP 401 or 403 with `refusal: "transient"`, or a transport failure,
 timeout, 5xx, rate limit, or authority restart reply, retains the live connection and retries with
 backoff. A broker closes the connection at its issued deadline even if the authority is
-unreachable.
+unreachable. A seat that loses its broker socket during an authority outage cannot reconnect until
+the authority can authorize a new connection.
 
 The authority records authenticated evidence of the exact broker server and connection IDs, the
 actor lifecycle and root credential, the grant digest and the issued deadline before releasing a
@@ -1523,7 +1526,9 @@ with up to four concurrent evictions in flight). An unreachable reader, local ro
 unclassified store error retains the receipt and retries without an eviction decision. Row-level
 read faults before secret verification on `/exchange` refuse with the same 401 and peer-budget
 charge as an absent grant. Row-space or post-secret row-read faults on `/exchange` answer 503 with
-an integer-seconds `Retry-After` header rather than a definitive 401 refusal.
+an integer-seconds `Retry-After` header and a fixed error sentence rather than a definitive 401
+refusal. Filesystem paths and errno details remain in the authority log. A stream-not-found
+response alone does not prove a live connection lost its authority.
 The authority requests verified native eviction through delivery-admin for the exact broker
 connection. An unanswered target broker does not verify absence. Lifecycle retirement also evicts
 through its existing barrier. If eviction cannot complete, the authority cannot read the row or the

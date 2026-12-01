@@ -44,6 +44,7 @@ export class EndpointCredentials {
   private credsTxn: Promise<unknown> = Promise.resolve();
   private credsTimer?: NodeJS.Timeout;
   private brokerBearerExpiryMs?: number;
+  private pendingBearerRefusal?: { connection: NatsConnection; reason: string; retryAt: number };
   private missingSpawner = false;
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly lifecycle: Readonly<LifecycleState>, private readonly cred: CredentialState, private readonly deps: EndpointCredentialsDeps, private readonly parts: Pick<EndpointParts, "reconnection" | "presence">) {}
@@ -69,6 +70,7 @@ export class EndpointCredentials {
   async refreshBearer(initial = false): Promise<void> {
     try {
       const bearer = await this.identity.bearerSource!();
+      this.pendingBearerRefusal = undefined;
       const claims = decodeBearerPrincipal(bearer);
       if (claims.owner !== this.identity.owner || claims.actor !== this.identity.actor)
         throw new Error(`bearer source returned principal ${claims.owner}.${claims.actor}, expected ${this.identity.owner}.${this.identity.actor}`);
@@ -127,11 +129,20 @@ export class EndpointCredentials {
         this.cred.bearerRenewalFailures = 0;
         this.parts.presence.setBearerCondition(undefined);
       }
-      if (this.brokerBearerExpiryMs !== undefined && (e as { bearerRefused?: unknown } | null)?.bearerRefused === true) {
+      const refusal = e as { bearerRefused?: unknown; bearerRefusalNeedsConfirmation?: unknown } | null;
+      const pending = this.pendingBearerRefusal;
+      const connection = this.conn.nc;
+      this.pendingBearerRefusal = undefined;
+      const ambiguous = refusal?.bearerRefusalNeedsConfirmation === true && connection && !connection.isClosed();
+      if (this.brokerBearerExpiryMs !== undefined && (refusal?.bearerRefused === true ||
+          (ambiguous && pending?.connection === connection && pending.reason === reason && Date.now() >= pending.retryAt))) {
         await this.closeRefusedBearer(e, this.missingSpawner);
         if (!this.missingSpawner) return;
       }
-      this.retryBearer(e, reason);
+      const retryAt = this.retryBearer(e, reason);
+      if (ambiguous && this.brokerBearerExpiryMs !== undefined) {
+        this.pendingBearerRefusal = { connection, reason, retryAt };
+      }
     }
   }
 
@@ -152,7 +163,7 @@ export class EndpointCredentials {
     await this.closeWithoutLibraryReconnect(nc);
   }
 
-  private retryBearer(error: unknown, reason = error instanceof Error ? error.message : String(error)): void {
+  private retryBearer(error: unknown, reason = error instanceof Error ? error.message : String(error)): number {
     if (this.cred.bearerRenewalFailures === 0 && !this.missingSpawner)
       this.emitRecoverable(new Error(`bearer refresh failed (${reason}) - retrying with backoff; the broker closes this connection when its credential expires`));
     // Never retry inside a wait the source named, or shorten the slow retry for a missing grant.
@@ -160,9 +171,11 @@ export class EndpointCredentials {
     const slow = EndpointCredentials.MISSING_SPAWNER_RETRY_MS;
     const delay = this.missingSpawner ? Math.max(named, jitteredBackoffMs(0, slow, slow)) : this.bearerRetryDelay(named);
     this.cred.bearerRenewalFailures++;
+    const retryAt = Date.now() + delay;
     const timer = setTimeout(() => void this.renewBearerOnTimer(), delay);
     timer.unref?.();
     this.armBearerTimer(() => clearTimeout(timer));
+    return retryAt;
   }
 
   /** The accepted row uses the presented bearer's key but names the broker credential's horizon. */

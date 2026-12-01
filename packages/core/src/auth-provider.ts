@@ -606,7 +606,8 @@ export interface ManagerInstanceListing {
  *  Empty stderr means the child never reached its handler, and Node's `Command failed` message
  *  would repeat the whole argv, with its exchange URL, principal and file paths, while hiding
  *  whether the child timed out, was killed or exited. A `retry-after <seconds>` line on stdout rides
- *  the error as `retryAfterSeconds`. */
+ *  the error as `retryAfterSeconds`. An ambiguous pre-secret refusal carries
+ *  `bearerRefusalNeedsConfirmation` instead of `bearerRefused`. */
 export function bearerCommandFailure(err: ExecFileException, stderr: string, timeoutMs: number, stdout = ""): Error {
   const said = stderr.trim();
   const out = stdout.trim();
@@ -615,9 +616,9 @@ export function bearerCommandFailure(err: ExecFileException, stderr: string, tim
     const exchange = /^agent-bearer: exchange refused: (.*)$/s.exec(said);
     const codedRefusal = exchange ? /^refusal (definitive|transient)$/m.exec(out)?.[1] : undefined;
     const reason = codedRefusal === undefined ? exchange?.[1] : undefined;
+    const ambiguous = reason !== undefined && /^agent exchange refused: unknown agent or wrong secret\b/.test(reason);
     const denied = codedRefusal === "definitive" || (reason !== undefined && (
-      /^agent exchange refused: unknown agent or wrong secret\b/.test(reason)
-      || /^agent "[^"]+"(?:: (?:spawner .* is no longer granted|its delegation chain contains a cycle|its ancestor "[^"]+" exceeds its spawner's CURRENT grant)| exceeds its spawner's CURRENT grant| cannot be delegated by spawner )/.test(reason)
+      /^agent "[^"]+"(?:: (?:spawner .* is no longer granted|its delegation chain contains a cycle|its ancestor "[^"]+" exceeds its spawner's CURRENT grant)| exceeds its spawner's CURRENT grant| cannot be delegated by spawner )/.test(reason)
       || /^actor "[^"]+" has no lifecycleUid on its ledger row\b/.test(reason)
       || /^[Tt]he root credential for .* (?:is \S+; rotating a root credential|expired at\b)/.test(reason)
       || /^the credential row \S+ carries a \S+ marker;/.test(reason)
@@ -625,7 +626,8 @@ export function bearerCommandFailure(err: ExecFileException, stderr: string, tim
       || /^lifecycle (?:"[^"]+" is (?:retiring \(op |active at uid )|\S+ has immutable service custody\b)/.test(reason)
       || /^lifecycle head \S+ carries service custody\b/.test(reason)
     ));
-    return Object.assign(new Error(said), retryAfter ? { retryAfterSeconds: Number(retryAfter[1]) } : {}, denied ? { bearerRefused: true } : {});
+    return Object.assign(new Error(said), retryAfter ? { retryAfterSeconds: Number(retryAfter[1]) } : {},
+      denied ? { bearerRefused: true } : ambiguous ? { bearerRefusalNeedsConfirmation: true } : {});
   }
   // execFile marks an exit error `killed` only when its own timeout killed the child.
   if (err.killed) return new Error(`the bearer command timed out after ${timeoutMs}ms`);
