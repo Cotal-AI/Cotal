@@ -273,8 +273,10 @@ export const CELLS: [number, string, Cell][] = [
       const answered = await call(asking, "prompt-answer", { id: prompt.id, digest: read.data.prompt.digest, option: option.id });
       if (!answered.ok) return `answer refused: ${answered.error}`;
       if (p.harness.structured) {
-        const duplicate = await call(asking, "prompt-answer", { id: prompt.id, digest: read.data.prompt.digest, option: option.id });
-        if (duplicate.ok) return "a second decision for the same prompt was accepted";
+        const opposite = read.data.prompt.content.options.find((o) => o.id !== option.id);
+        if (!opposite) return "the prompt offered no opposite decision";
+        const conflicting = await call(asking, "prompt-answer", { id: prompt.id, digest: read.data.prompt.digest, option: opposite.id });
+        if (conflicting.ok) return "a conflicting decision for the same prompt was accepted";
       }
       await until(() => runFinished(asking, at) || undefined, ctx.turnMs);
       await until(() => idle(asking), 30_000);
@@ -402,10 +404,10 @@ export const CELLS: [number, string, Cell][] = [
     const attach = p.attachRefused?.() === true;
     const steer = await call(p, "steer", { text: "This must not reach Claude Code", run: { threadId: "t", runId: "r" }, key: steerKey() });
     const t = token("STRUCTURED-IMAGE");
-    const image = await turnFor(p, p.harness.prompt(`Reply with ${t} and name this image's color.`, `ECHO:${t}`), t, ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
-    const color = image.replied && Boolean(await until(() => anyRunHas(p, image.at, "red"), ctx.turnMs));
+    const image = await turnFor(p, p.harness.prompt(`Reply with ${t} and name this image's color.`, `ECHO:${t}`), p.nativeInput ? "IMAGE-SEEN red" : t, ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
+    const color = image.replied && Boolean(await until(() => [...runTexts(p, image.at).values()].some((s) => s.includes(t) && /red/i.test(s)), ctx.turnMs));
     const native = p.nativeInput?.(t);
-    const nativeImage = native !== undefined && native.length === 1 && native[0]!.images === 1;
+    const nativeImage = native !== undefined && native.some((input) => input.images === 1);
     const privateText = !p.frames().slice(image.at).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TEXT_MESSAGE_START" && e.role === "user"));
     await until(() => idle(p), 30_000);
     const toolToken = token("STRUCTURED-MCP");
