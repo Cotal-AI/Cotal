@@ -1,0 +1,1420 @@
+{
+  "commands": [
+    {
+      "mapsTo": "Channel patterns on the chat rail",
+      "items": [
+        "delivery:readHistory"
+      ]
+    },
+    {
+      "mapsTo": "Daemon's boot and single-channel membership answer",
+      "items": [
+        "delivery:durableJoin",
+        "delivery:durableLeave",
+        "delivery:listMemberships"
+      ]
+    },
+    {
+      "mapsTo": "Durable channel members, by channel or family",
+      "items": [
+        "delivery-admin:lifecycleMemberships"
+      ]
+    },
+    {
+      "mapsTo": "Holder list, request status and take notice",
+      "items": [
+        "delivery:anycastCancel",
+        "delivery:anycastStatus",
+        "delivery:anycastTakes"
+      ]
+    },
+    {
+      "mapsTo": "Manager `ps`, `inspect` and agent-targeted commands",
+      "items": [
+        "manager:harness-sessions",
+        "manager:inspect",
+        "manager:ps",
+        "manager:turn-participate"
+      ]
+    },
+    {
+      "mapsTo": "Manager `status`, agent count and stop impact",
+      "items": [
+        "manager:slots",
+        "manager:status",
+        "manager:stop"
+      ]
+    },
+    {
+      "mapsTo": "Manager run list, `run-status` and journal",
+      "items": [
+        "manager:run-ps",
+        "manager:run-status",
+        "manager:run-submission-status"
+      ]
+    },
+    {
+      "mapsTo": "Preview, explanation and refusal records (pending owner decision 9)",
+      "items": [
+        "auth:retire-lifecycle",
+        "delivery-admin:evictPrincipal",
+        "delivery-admin:evictPrincipals",
+        "delivery-admin:evictSessionConnections",
+        "delivery-admin:planeConnLiveness",
+        "delivery-admin:principalLiveness",
+        "delivery-admin:reloadCreds",
+        "delivery-admin:reloadStoreIdentity"
+      ]
+    },
+    {
+      "mapsTo": "Wildcard endpoint `describe`",
+      "items": [
+        "agent:describe",
+        "ai.cotal.linear:describe",
+        "ai.cotal.machine:describe",
+        "artifacts:describe",
+        "auth:describe",
+        "manager:describe",
+        "registry:describe",
+        "registry:endpoints"
+      ]
+    },
+    {
+      "mapsTo": "message: Manager attachment",
+      "items": [
+        "manager:attach"
+      ]
+    },
+    {
+      "mapsTo": "message: Manager terminal input",
+      "items": [
+        "manager:input",
+        "manager:interrupt"
+      ]
+    },
+    {
+      "mapsTo": "message: acting command on the principal route",
+      "items": [
+        "agent:command",
+        "agent:command-cancel",
+        "agent:interrupt",
+        "agent:native-action",
+        "agent:prompt-answer",
+        "agent:set-label",
+        "agent:set-model",
+        "agent:set-name",
+        "agent:set-option",
+        "agent:steer",
+        "agent:turn"
+      ]
+    },
+    {
+      "mapsTo": "message: correlated reply or trusted notice",
+      "items": [
+        "agent:prompt",
+        "agent:prompts",
+        "delivery:take",
+        "manager:goal-result",
+        "manager:turn-unconfirmed"
+      ]
+    },
+    {
+      "mapsTo": "message: direct send",
+      "items": [
+        "connector:cotal_dm"
+      ]
+    },
+    {
+      "mapsTo": "message: mention's directed copy or wake",
+      "items": [
+        "connector:cotal_send"
+      ]
+    },
+    {
+      "mapsTo": "message: run turn",
+      "items": [
+        "manager:cancel",
+        "manager:run-answer",
+        "manager:run-cancel",
+        "manager:run-resume",
+        "manager:run-start",
+        "manager:run-start-keyed",
+        "manager:turn",
+        "manager:turn-pending",
+        "manager:turn-yield"
+      ]
+    },
+    {
+      "mapsTo": "message: trusted relay",
+      "items": [
+        "connector:cotal_anycast",
+        "manager:commit-resume",
+        "manager:despawn",
+        "manager:launch",
+        "manager:spawn"
+      ]
+    },
+    {
+      "mapsTo": "none: Liveness replies carry no mesh identity.",
+      "items": [
+        "ai.cotal.machine:machine-status",
+        "liveness:delivery",
+        "liveness:manager"
+      ]
+    },
+    {
+      "mapsTo": "none: Reports machine, workspace or harness metadata, not a Cotal agent, channel or endpoint record.",
+      "items": [
+        "manager:harness-commands",
+        "manager:list-dir",
+        "manager:models",
+        "manager:resolve-agent",
+        "manager:resolve-cwd",
+        "manager:vitals"
+      ]
+    },
+    {
+      "mapsTo": "none: Stages an object for this manager and does not deliver it to a seat.",
+      "items": [
+        "manager:transcript-receive"
+      ]
+    },
+    {
+      "mapsTo": "none: Stages bytes and reports object metadata, not a channel or addressed principal.",
+      "items": [
+        "artifacts:put-begin",
+        "artifacts:put-chunk",
+        "artifacts:put-commit"
+      ]
+    },
+    {
+      "mapsTo": "none: The command forwards upstream data rather than a Cotal mesh record.",
+      "items": [
+        "ai.cotal.linear:call-tool",
+        "ai.cotal.linear:complete",
+        "ai.cotal.linear:get-prompt",
+        "ai.cotal.linear:read-resource"
+      ]
+    },
+    {
+      "mapsTo": "observation: server answers: nested references, totals, cursors, errors and before and after results",
+      "items": [
+        "agent:command-state",
+        "agent:commands",
+        "agent:native-action-state",
+        "agent:native-controls",
+        "agent:options",
+        "agent:sent",
+        "agent:sent-item",
+        "agent:usage",
+        "ai.cotal.linear:inventory",
+        "artifacts:confirm-attach",
+        "artifacts:fetch-begin",
+        "artifacts:fetch-chunk",
+        "artifacts:list",
+        "artifacts:pin",
+        "delivery-admin:adoptEndpointCreds",
+        "delivery-admin:serveState",
+        "manager:abort-preservation",
+        "manager:chat-session-open",
+        "manager:chat-session-retire",
+        "manager:commit-preservation",
+        "manager:define-persona",
+        "manager:finalize-resume",
+        "manager:list-personas",
+        "manager:prepare-preservation",
+        "manager:purge",
+        "manager:remove-persona",
+        "manager:resume-preserved",
+        "manager:show-persona"
+      ]
+    }
+  ],
+  "delivers": [
+    {
+      "mapsTo": "message: Manager attachment",
+      "items": [
+        "manager:attach"
+      ]
+    },
+    {
+      "mapsTo": "message: Manager terminal input",
+      "items": [
+        "manager:input",
+        "manager:interrupt"
+      ]
+    },
+    {
+      "mapsTo": "message: acting command on the principal route",
+      "items": [
+        "agent:command",
+        "agent:command-cancel",
+        "agent:interrupt",
+        "agent:native-action",
+        "agent:prompt-answer",
+        "agent:set-label",
+        "agent:set-model",
+        "agent:set-name",
+        "agent:set-option",
+        "agent:steer",
+        "agent:turn"
+      ]
+    },
+    {
+      "mapsTo": "message: correlated reply or trusted notice",
+      "items": [
+        "delivery:take"
+      ]
+    },
+    {
+      "mapsTo": "message: direct send",
+      "items": [
+        "connector:cotal_dm"
+      ]
+    },
+    {
+      "mapsTo": "message: mention's directed copy or wake",
+      "items": [
+        "connector:cotal_send"
+      ]
+    },
+    {
+      "mapsTo": "message: run turn",
+      "items": [
+        "manager:cancel",
+        "manager:run-answer",
+        "manager:run-cancel",
+        "manager:run-resume",
+        "manager:run-start",
+        "manager:run-start-keyed",
+        "manager:turn",
+        "manager:turn-pending",
+        "manager:turn-yield"
+      ]
+    },
+    {
+      "mapsTo": "message: trusted relay",
+      "items": [
+        "connector:cotal_anycast",
+        "manager:commit-resume",
+        "manager:despawn",
+        "manager:launch",
+        "manager:spawn"
+      ]
+    }
+  ],
+  "fields": [
+    {
+      "mapsTo": "Manager `ps`, `inspect` and agent-targeted commands",
+      "items": [
+        "manager:inspect.id",
+        "manager:inspect.instanceId",
+        "manager:inspect.lifecycleUid",
+        "manager:inspect.name",
+        "manager:inspect.spawner",
+        "manager:ps[].id",
+        "manager:ps[].instanceId",
+        "manager:ps[].lifecycleUid",
+        "manager:ps[].name",
+        "manager:ps[].spawner",
+        "manager:slots[].actor",
+        "manager:slots[].headLifecycleUid",
+        "manager:slots[].managerInstanceId",
+        "manager:slots[].name",
+        "manager:slots[].owner",
+        "manager:slots[].slotLifecycleUid",
+        "manager:turn-participate.actor",
+        "manager:turn-participate.lifecycleUid",
+        "manager:turn-participate.managerInstanceId",
+        "manager:turn-participate.name",
+        "manager:turn-participate.owner"
+      ]
+    },
+    {
+      "mapsTo": "Manager `status`, agent count and stop impact",
+      "items": [
+        "manager:status.instanceId",
+        "manager:status.lifecycleUid",
+        "manager:status.slotLimit.maxAgents",
+        "manager:status.staticReconciliation.failures[].actor",
+        "manager:status.staticReconciliation.failures[].alias",
+        "manager:status.staticReconciliation.failures[].lifecycleUid",
+        "manager:status.stopImpact.agents",
+        "manager:status.stopImpact.agents[].id",
+        "manager:status.stopImpact.agents[].lifecycleUid",
+        "manager:status.stopImpact.agents[].name"
+      ]
+    },
+    {
+      "mapsTo": "Manager run list, `run-status` and journal",
+      "items": [
+        "manager:run-cancel.observed.holder",
+        "manager:run-cancel.revocation.by",
+        "manager:run-ps.endpointFilter",
+        "manager:run-ps.items[].endpoint",
+        "manager:run-ps.items[].status.holder",
+        "manager:run-ps.responder.instanceId",
+        "manager:run-ps[].endpoint",
+        "manager:run-ps[].holder",
+        "manager:run-ps[].revoked.by",
+        "manager:run-start-keyed.instanceId",
+        "manager:run-status.endpoint",
+        "manager:run-status.journal[].addressee",
+        "manager:run-status.journal[].amendments[].by",
+        "manager:run-status.journal[].answer.by",
+        "manager:run-status.journal[].holder",
+        "manager:run-status.revoked.by",
+        "manager:run-submission-status.instanceId"
+      ]
+    },
+    {
+      "mapsTo": "Preview, explanation and refusal records (pending owner decision 9)",
+      "items": [
+        "auth:retire-lifecycle.evictedPrincipals",
+        "auth:retire-lifecycle.lifecycleUid"
+      ]
+    },
+    {
+      "mapsTo": "Wildcard endpoint `describe`",
+      "items": [
+        "agent:describe.descriptor.endpoint",
+        "agent:describe.descriptor.owner",
+        "ai.cotal.linear:describe.descriptor.endpoint",
+        "ai.cotal.linear:describe.descriptor.owner",
+        "ai.cotal.machine:describe.descriptor.endpoint",
+        "ai.cotal.machine:describe.descriptor.owner",
+        "artifacts:describe.descriptor.endpoint",
+        "artifacts:describe.descriptor.owner",
+        "auth:describe.descriptor.endpoint",
+        "auth:describe.descriptor.owner",
+        "manager:describe.descriptor.endpoint",
+        "manager:describe.descriptor.owner",
+        "registry:describe.descriptor.endpoint",
+        "registry:describe.descriptor.owner",
+        "registry:endpoints.next",
+        "registry:endpoints.rows[].commands[].forms[].covered",
+        "registry:endpoints.rows[].commands[].forms[].literals",
+        "registry:endpoints.rows[].commands[].instances",
+        "registry:endpoints.rows[].endpoint",
+        "registry:endpoints.rows[].instances",
+        "registry:endpoints.rows[].instances[].instanceId"
+      ]
+    },
+    {
+      "mapsTo": "message: acting command on the principal route",
+      "items": [
+        "agent:set-name.name"
+      ]
+    },
+    {
+      "mapsTo": "message: correlated reply or trusted notice",
+      "items": [
+        "agent:prompt-answer.state.answer.by",
+        "agent:prompt-answer.state.answer.by.id",
+        "agent:prompt-answer.state.answer.by.uid",
+        "agent:prompt-answer.state.outcome.answer.by",
+        "agent:prompt-answer.state.outcome.answer.by.id",
+        "agent:prompt-answer.state.outcome.answer.by.uid",
+        "agent:prompt-answer.state.outcome.late.by.id",
+        "agent:prompt-answer.state.outcome.late.by.uid",
+        "agent:prompt.prompt.state.answer.by",
+        "agent:prompt.prompt.state.answer.by.id",
+        "agent:prompt.prompt.state.answer.by.uid",
+        "agent:prompts.closed[].state.outcome.answer.by",
+        "agent:prompts.closed[].state.outcome.answer.by.id",
+        "agent:prompts.closed[].state.outcome.answer.by.uid",
+        "agent:prompts.closed[].state.outcome.late.by.id",
+        "agent:prompts.closed[].state.outcome.late.by.uid",
+        "agent:prompts.open[].state.answer.by",
+        "agent:prompts.open[].state.answer.by.id",
+        "agent:prompts.open[].state.answer.by.uid"
+      ]
+    },
+    {
+      "mapsTo": "observation: server answers: nested references, totals, cursors, errors and before and after results",
+      "items": [
+        "ai.cotal.linear:inventory.summary.endpoint",
+        "manager:chat-session-open.actor",
+        "manager:chat-session-open.alias",
+        "manager:chat-session-open.lifecycleUid",
+        "manager:despawn.name",
+        "manager:input.name",
+        "manager:interrupt.name",
+        "manager:launch.actor",
+        "manager:launch.executor.lifecycleUid",
+        "manager:launch.name",
+        "manager:launch.owner",
+        "manager:launch.uid",
+        "manager:list-personas.personas[].name",
+        "manager:list-personas.personas[].owner",
+        "manager:show-persona.name",
+        "manager:show-persona.owner",
+        "manager:spawn.actor",
+        "manager:spawn.executor.lifecycleUid",
+        "manager:spawn.name",
+        "manager:spawn.owner",
+        "manager:spawn.uid",
+        "manager:stop.name",
+        "manager:turn.actor",
+        "manager:turn.executor.lifecycleUid",
+        "manager:turn.name",
+        "manager:turn.owner",
+        "manager:turn.uid"
+      ]
+    }
+  ],
+  "grants": [
+    {
+      "mapsTo": "Channel patterns on the chat rail",
+      "items": [
+        "pub.allow $JS.ACK.CHAT_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.CHAT_<space>",
+        "pub.allow $JS.API.CONSUMER.CREATE.CHAT_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.CHAT_<space>.chathist_<owner>-<actor>-<lifecycle>.cotal.<space>.chat.*.*.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.chathist_<owner>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<connection>_0",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<connection>_1",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<connection>_2",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<connection>_3",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<connection>_4",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<connection>_5",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<connection>_6",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<connection>_7",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<reader>_1_0",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<reader>_1_1",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<reader>_1_2",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<reader>_1_3",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<reader>_1_4",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<reader>_1_5",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<reader>_1_6",
+        "pub.allow $JS.API.CONSUMER.DELETE.CHAT_<space>.hist_<reader>_1_7",
+        "pub.allow $JS.API.CONSUMER.DURABLE.CREATE.CHAT_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.CHAT_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.CHAT_<space>.chathist_<owner>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.INFO.CHAT_<space>.fanout",
+        "pub.allow $JS.API.CONSUMER.LIST.CHAT_<space>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.CHAT_<space>.>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.CHAT_<space>.chathist_<owner>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.STREAM.CREATE.CHAT_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.CHAT_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.CHAT_<space>",
+        "pub.allow $JS.API.STREAM.PURGE.CHAT_<space>",
+        "pub.allow $JS.API.STREAM.RESTORE.CHAT_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.CHAT_<space>",
+        "pub.allow cotal.<space>.chat.<owner>.<actor>.>",
+        "sub.allow cotal.<space>.chat.*.*.>",
+        "sub.allow cotal.<space>.chat.>"
+      ]
+    },
+    {
+      "mapsTo": "Chat `STREAM.INFO`",
+      "items": [
+        "pub.allow $JS.API.STREAM.INFO.CHAT_<space>"
+      ]
+    },
+    {
+      "mapsTo": "Daemon's boot and single-channel membership answer",
+      "items": [
+        "pub.allow $JS.ACK.DLV_<space>.dlv_<owner>-<actor>-<lifecycle>.>",
+        "pub.allow $JS.ACK.INBOX_<space>.reader.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.DLV_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.INBOX_<space>.reader.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.DLV_<space>.dlv_<owner>-<worker>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.DELETE.INBOX_<space>.reader",
+        "pub.allow $JS.API.CONSUMER.DURABLE.CREATE.DLV_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DURABLE.CREATE.INBOX_<space>.reader",
+        "pub.allow $JS.API.CONSUMER.INFO.DLV_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.DLV_<space>.dlv_<owner>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.INFO.DLV_<space>.dlv_<owner>-<worker>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.INFO.INBOX_<space>.reader",
+        "pub.allow $JS.API.CONSUMER.LIST.DLV_<space>",
+        "pub.allow $JS.API.CONSUMER.LIST.INBOX_<space>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.DLV_<space>.dlv_<owner>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.INBOX_<space>.reader",
+        "pub.allow $JS.API.STREAM.CREATE.DLV_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.INBOX_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.DLV_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.INBOX_<space>",
+        "pub.allow $JS.API.STREAM.INFO.DLV_<space>",
+        "pub.allow $JS.API.STREAM.INFO.INBOX_<space>",
+        "pub.allow $JS.API.STREAM.MSG.DELETE.INBOX_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.DLV_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.INBOX_<space>",
+        "pub.allow cotal.<space>.ctl.delivery.*.*.reply.>",
+        "pub.allow cotal.<space>.ctl.delivery.<owner>.<actor>",
+        "pub.allow cotal.<space>.ep.one.delivery.join.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.delivery.leave.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.delivery.list.<owner>.<actor>.<lifecycle>.*",
+        "pub.deny $JS.API.CONSUMER.CREATE.DLV_<space>",
+        "pub.deny $JS.API.CONSUMER.CREATE.DLV_<space>.>",
+        "pub.deny $JS.API.CONSUMER.DURABLE.CREATE.DLV_<space>.>",
+        "sub.allow cotal.<space>.ctl.delivery.*.*",
+        "sub.allow cotal.<space>.ctl.delivery.<owner>.<actor>.>"
+      ]
+    },
+    {
+      "mapsTo": "Durable channel members, by channel or family",
+      "items": [
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_members_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_members_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_members_<space>.>",
+        "pub.allow $JS.API.CONSUMER.LIST.KV_cotal_members_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_members_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_members_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_members_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_members_<space>",
+        "pub.allow $KV.cotal_members_<space>.>"
+      ]
+    },
+    {
+      "mapsTo": "Event payload `STREAM.INFO`",
+      "items": [
+        "pub.allow $JS.API.STREAM.INFO.EVP_<space>"
+      ]
+    },
+    {
+      "mapsTo": "Holder list, request status and take notice",
+      "items": [
+        "pub.allow $JS.ACK.TASK_<space>.svc_<worker>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_anycast_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.TASK_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_anycast_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DURABLE.CREATE.TASK_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_anycast_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.TASK_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.TASK_<space>.svc_<worker>",
+        "pub.allow $JS.API.CONSUMER.LIST.TASK_<space>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.TASK_<space>.svc_<worker>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_anycast_<space>.>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_anycast_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.TASK_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_anycast_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.TASK_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_anycast_<space>",
+        "pub.allow $JS.API.STREAM.MSG.DELETE.TASK_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_anycast_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.TASK_<space>",
+        "pub.allow $KV.cotal_anycast_<space>.>",
+        "pub.allow cotal.<space>.take.*.*.*.reply.>",
+        "pub.allow cotal.<space>.take.<worker>.<owner>.<actor>",
+        "pub.deny $JS.API.CONSUMER.CREATE.TASK_<space>",
+        "pub.deny $JS.API.CONSUMER.CREATE.TASK_<space>.>",
+        "pub.deny $JS.API.CONSUMER.DURABLE.CREATE.TASK_<space>.>",
+        "sub.allow cotal.<space>.take.*.*.*",
+        "sub.allow cotal.<space>.take.<worker>.<owner>.<actor>.>"
+      ]
+    },
+    {
+      "mapsTo": "Host reading for a run's actor",
+      "items": [
+        "pub.allow $JS.API.CONSUMER.LIST.KV_cotal_admission_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_admission_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_admission_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_admission_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_admission_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.KV_cotal_admission_<space>",
+        "pub.allow $KV.cotal_admission_<space>.admission.v1.manager.<run>",
+        "pub.allow $KV.cotal_admission_<space>.revoked.v1.manager.<run>"
+      ]
+    },
+    {
+      "mapsTo": "Manager `ps`, `inspect` and agent-targeted commands",
+      "items": [
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.lifecycle.<owner>.<worker>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.lifecycle.<owner>.<worker>.<lifecycle>.spec",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.mgrslot.<owner>.<worker>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.mgrslot.>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.uid.<lifecycle>",
+        "pub.allow $KV.cotal_records_<space>.lifecycle.<owner>.<worker>",
+        "pub.allow $KV.cotal_records_<space>.lifecycle.<owner>.<worker>.<lifecycle>.spec",
+        "pub.allow $KV.cotal_records_<space>.mgrslot.<owner>.<worker>",
+        "pub.allow $KV.cotal_records_<space>.uid.<lifecycle>",
+        "pub.allow cotal.<space>.ep.all.manager.ps.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.all.manager.ps.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.all.manager.slots.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.all.manager.slots.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.inspect.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.inspect.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.ps.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.ps.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.slots.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.slots.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.inspect.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.inspect.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.inspect.<owner>.<run-actor>.<run-lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.ps.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.ps.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.slots.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.slots.<owner>.<actor>.<lifecycle>.*",
+        "sub.allow cotal.<space>.ep.all.manager.ps.>",
+        "sub.allow cotal.<space>.ep.inst.manager.<instance>.ps.>",
+        "sub.allow cotal.<space>.ep.one.manager.ps.> manager",
+        "sub.allow cotal.<space>.ep.v1.all.manager.ps.>",
+        "sub.allow cotal.<space>.ep.v1.inst.manager.<instance>.ps.>",
+        "sub.allow cotal.<space>.ep.v1.one.manager.ps.> manager"
+      ]
+    },
+    {
+      "mapsTo": "Manager `status`, agent count and stop impact",
+      "items": [
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_manager_<space>.>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_manager_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_manager_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_manager_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_manager_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.KV_cotal_manager_<space>",
+        "pub.allow $KV.cotal_manager_<space>._cotal_ttl_reconcile",
+        "pub.allow $KV.cotal_manager_<space>.lease.*",
+        "pub.allow $KV.cotal_manager_<space>.lease.<instance>",
+        "pub.allow $KV.cotal_manager_<space>.renewal",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.status.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.status.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.stop.self.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.stop.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.status.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.status.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.stop.self.<owner>.<actor>.<lifecycle>.*"
+      ]
+    },
+    {
+      "mapsTo": "Manager run list, `run-status` and journal",
+      "items": [
+        "pub.allow $JS.ACK.EPT_REQ_<space>.timerw_<space>.>",
+        "pub.allow $JS.ACK.WFJ_<space>.wfj_<run>_<takeover>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EPT_REQ_<space>.timerw_<space>.cotal.<space>.ept.*.*.*.*.schedule",
+        "pub.allow $JS.API.CONSUMER.CREATE.WFJ_<space>.wfj_<run>_<takeover>.cotal.<space>.wfj.<run>",
+        "pub.allow $JS.API.CONSUMER.DELETE.WFJ_<space>.wfj_<run>_<takeover>",
+        "pub.allow $JS.API.CONSUMER.DURABLE.CREATE.EPT_REQ_<space>.timerw_<space>",
+        "pub.allow $JS.API.CONSUMER.INFO.EPT_REQ_<space>.timerw_<space>",
+        "pub.allow $JS.API.CONSUMER.INFO.WFJ_<space>.wfj_<run>_<takeover>",
+        "pub.allow $JS.API.CONSUMER.LIST.WFJ_<space>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EPT_REQ_<space>.timerw_<space>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.WFJ_<space>.wfj_<run>_<takeover>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.run.*.*.status",
+        "pub.allow $JS.API.STREAM.CREATE.EPT_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.EPT_REQ_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.WFJ_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EPT_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EPT_REQ_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.WFJ_<space>",
+        "pub.allow $JS.API.STREAM.INFO.EPT_<space>",
+        "pub.allow $JS.API.STREAM.INFO.EPT_REQ_<space>",
+        "pub.allow $JS.API.STREAM.INFO.WFJ_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.EPT_<space>",
+        "pub.allow $KV.cotal_records_<space>.migration.manager.<run>.>",
+        "pub.allow $KV.cotal_records_<space>.notice.manager.<run>.>",
+        "pub.allow $KV.cotal_records_<space>.program.manager.<run>",
+        "pub.allow $KV.cotal_records_<space>.run.manager.<run>.>",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-answer.self.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-answer.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-cancel.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-cancel.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-ps.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-ps.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-resume.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-resume.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-start-keyed.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-start-keyed.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-start.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-start.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-status.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-status.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-submission-status.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.run-submission-status.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-answer.self.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-answer.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-cancel.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-cancel.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-ps.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-ps.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-resume.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-resume.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-start-keyed.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-start-keyed.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-start.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-start.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-status.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-status.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-submission-status.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.run-submission-status.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ept.*.*.*.*.armed",
+        "pub.allow cotal.<space>.ept.manager.<instance>.1.*.schedule",
+        "pub.allow cotal.<space>.wfj.<run>",
+        "sub.allow cotal.<space>.ep.all.manager.run-resume.>",
+        "sub.allow cotal.<space>.ep.all.manager.run-start.>",
+        "sub.allow cotal.<space>.ep.inst.manager.<instance>.run-resume.>",
+        "sub.allow cotal.<space>.ep.inst.manager.<instance>.run-start.>",
+        "sub.allow cotal.<space>.ep.one.manager.run-resume.> manager",
+        "sub.allow cotal.<space>.ep.one.manager.run-start.> manager",
+        "sub.allow cotal.<space>.ep.v1.all.manager.run-resume.>",
+        "sub.allow cotal.<space>.ep.v1.all.manager.run-start.>",
+        "sub.allow cotal.<space>.ep.v1.inst.manager.<instance>.run-resume.>",
+        "sub.allow cotal.<space>.ep.v1.inst.manager.<instance>.run-start.>",
+        "sub.allow cotal.<space>.ep.v1.one.manager.run-resume.> manager",
+        "sub.allow cotal.<space>.ep.v1.one.manager.run-start.> manager",
+        "sub.allow cotal.<space>.ept.manager.<instance>.1.*.fire"
+      ]
+    },
+    {
+      "mapsTo": "Mention resolution, notice, wake and copy",
+      "items": [
+        "pub.allow cotal.<space>.dinbox.*.*.*",
+        "pub.allow cotal.<space>.dlv.*.*.*"
+      ]
+    },
+    {
+      "mapsTo": "Observer and admin channel membership feed",
+      "items": [
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_membership_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_membership_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_membership_<space>.>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_membership_<space>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_membership_<space>.>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_membership_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_membership_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_membership_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_membership_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.KV_cotal_membership_<space>",
+        "pub.allow $KV.cotal_membership_<space>.>"
+      ]
+    },
+    {
+      "mapsTo": "Own-owner and concrete event channel and payload reads",
+      "items": [
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_0.cotal.<space>.evp.<owner>.*",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_0.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_1.cotal.<space>.evp.<owner>.*",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_1.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_2.cotal.<space>.evp.<owner>.*",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_2.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_3.cotal.<space>.evp.<owner>.*",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_3.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_4.cotal.<space>.evp.<owner>.*",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_4.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_5.cotal.<space>.evp.<owner>.*",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_5.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_6.cotal.<space>.evp.<owner>.*",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_6.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_7.cotal.<space>.evp.<owner>.*",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<connection>_7.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<reader>_1_0.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<reader>_1_1.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<reader>_1_2.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<reader>_1_3.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<reader>_1_4.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<reader>_1_5.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<reader>_1_6.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.EVP_<space>.hist_<reader>_1_7.cotal.<space>.evp.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<connection>_0",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<connection>_1",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<connection>_2",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<connection>_3",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<connection>_4",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<connection>_5",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<connection>_6",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<connection>_7",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<reader>_1_0",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<reader>_1_1",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<reader>_1_2",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<reader>_1_3",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<reader>_1_4",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<reader>_1_5",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<reader>_1_6",
+        "pub.allow $JS.API.CONSUMER.DELETE.EVP_<space>.hist_<reader>_1_7",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<connection>_0",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<connection>_1",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<connection>_2",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<connection>_3",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<connection>_4",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<connection>_5",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<connection>_6",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<connection>_7",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<reader>_1_0",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<reader>_1_1",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<reader>_1_2",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<reader>_1_3",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<reader>_1_4",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<reader>_1_5",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<reader>_1_6",
+        "pub.allow $JS.API.CONSUMER.INFO.EVP_<space>.hist_<reader>_1_7",
+        "pub.allow $JS.API.CONSUMER.LIST.EVP_<space>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<connection>_0",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<connection>_1",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<connection>_2",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<connection>_3",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<connection>_4",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<connection>_5",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<connection>_6",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<connection>_7",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<reader>_1_0",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<reader>_1_1",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<reader>_1_2",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<reader>_1_3",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<reader>_1_4",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<reader>_1_5",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<reader>_1_6",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EVP_<space>.hist_<reader>_1_7",
+        "pub.allow $JS.API.STREAM.CREATE.EVP_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EVP_<space>",
+        "pub.allow cotal.<space>.evp.<owner>.<actor>",
+        "sub.allow cotal.<space>.evp.<owner>.*",
+        "sub.allow cotal.<space>.evp.>"
+      ]
+    },
+    {
+      "mapsTo": "Presence Direct Get, watch creation and consumer info",
+      "items": [
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_presence_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_presence_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_presence_<space>.>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_presence_<space>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_presence_<space>.>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_presence_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_presence_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_presence_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.KV_cotal_presence_<space>"
+      ]
+    },
+    {
+      "mapsTo": "Presence and registry `STREAM.INFO` by subject filter",
+      "items": [
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_channels_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_presence_<space>"
+      ]
+    },
+    {
+      "mapsTo": "Preview, explanation and refusal records (pending owner decision 9)",
+      "items": [
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_acl_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_auth_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_issued_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_acl_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_auth_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_issued_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_acl_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_auth_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_issued_<space>.>",
+        "pub.allow $JS.API.CONSUMER.LIST.KV_cotal_acl_<space>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_acl_<space>.$KV.cotal_acl_<space>.<owner>.<worker>.<lifecycle>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_acl_<space>.>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_accepted_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_acl_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_auth_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_issued_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_accepted_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_acl_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_auth_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_issued_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_accepted_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_acl_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_auth_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_issued_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_acl_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_issued_<space>",
+        "pub.allow $JS.API.STREAM.SNAPSHOT.KV_cotal_accepted_<space>",
+        "pub.allow $JS.API.STREAM.SNAPSHOT.KV_cotal_issued_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.KV_cotal_accepted_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.KV_cotal_issued_<space>",
+        "pub.allow $JS.SNAPSHOT.ACK.KV_cotal_accepted_<space>.>",
+        "pub.allow $JS.SNAPSHOT.ACK.KV_cotal_issued_<space>.>",
+        "pub.allow $KV.cotal_accepted_<space>.>",
+        "pub.allow $KV.cotal_acl_<space>.<owner>.<worker>.<lifecycle>",
+        "pub.allow $KV.cotal_acl_<space>.>",
+        "pub.allow $KV.cotal_auth_<space>.cred.<lifecycle>.>",
+        "pub.allow $KV.cotal_auth_<space>.epcred.manager.<instance>.>",
+        "pub.allow $KV.cotal_auth_<space>.epgate.manager.<instance>",
+        "pub.allow $KV.cotal_auth_<space>.eprepair.manager.<instance>",
+        "pub.allow $KV.cotal_auth_<space>.gate.<lifecycle>",
+        "pub.allow $KV.cotal_issued_<space>.>",
+        "pub.allow $SYS.REQ.USER.INFO",
+        "pub.allow cotal.<space>.ctl.delivery-admin.*.*.reply.>",
+        "pub.allow cotal.<space>.ctl.delivery-admin.<owner>.<actor>",
+        "pub.allow cotal.<space>.ep.one.auth.retire-lifecycle.exact.<owner>.<worker>.<lifecycle>.<owner>.<actor>.<lifecycle>.*",
+        "sub.allow cotal.<space>.ctl.delivery-admin.*.*",
+        "sub.allow cotal.<space>.ctl.delivery-admin.<owner>.<actor>.>",
+        "sub.allow cotal.<space>.ctl.delivery-admin.<owner>.<actor>.reply.>"
+      ]
+    },
+    {
+      "mapsTo": "Registry `STREAM.MSG.GET`, Direct Get, watch creation and consumer info",
+      "items": [
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_channels_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_channels_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_channels_<space>.>",
+        "pub.allow $JS.API.CONSUMER.LIST.KV_cotal_channels_<space>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_channels_<space>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_channels_<space>.>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_channels_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_channels_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_channels_<space>",
+        "pub.allow $KV.cotal_channels_<space>.>"
+      ]
+    },
+    {
+      "mapsTo": "Role holder's task `STREAM.INFO`",
+      "items": [
+        "pub.allow $JS.API.STREAM.INFO.TASK_<space>"
+      ]
+    },
+    {
+      "mapsTo": "Wildcard endpoint `describe`",
+      "items": [
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.svc.*.*.spec",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.svc.*.*.status",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.svc.>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.svc.manager.<instance>.spec",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.svc.manager.<instance>.status",
+        "pub.allow $KV.cotal_records_<space>.svc.manager.<instance>.spec",
+        "pub.allow $KV.cotal_records_<space>.svc.manager.<instance>.status",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.describe.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.describe.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.test_example_environment.<instance>.describe.<owner-id>.manager_bootstrap_<instance>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.test_example_environment.<instance>.describe.<owner-id>.manager_exec_<instance>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.*.describe.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.*.describe.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.*.describe.<owner>.<run-actor>.<run-lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.command-state.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.commands.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.describe.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.native-action-state.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.native-controls.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.options.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.prompt.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.prompts.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.sent-item.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.sent.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.usage.owner.<owner>.<actor>.<lifecycle>.*",
+        "sub.allow cotal.<space>.ep.all.manager.describe.>",
+        "sub.allow cotal.<space>.ep.inst.manager.<instance>.describe.>",
+        "sub.allow cotal.<space>.ep.one.manager.describe.> manager",
+        "sub.allow cotal.<space>.ep.v1.all.manager.describe.>",
+        "sub.allow cotal.<space>.ep.v1.inst.manager.<instance>.describe.>",
+        "sub.allow cotal.<space>.ep.v1.one.manager.describe.> manager"
+      ]
+    },
+    {
+      "mapsTo": "message: Manager attachment",
+      "items": [
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.attach.any.*.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.attach.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.attach.owner.<owner-id>.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.attach.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.attach.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.attach.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.eps.manager.<session>.1.in",
+        "pub.allow cotal.<space>.eps.manager.<session>.1.out",
+        "sub.allow cotal.<space>.eps.manager.<session>.1.in",
+        "sub.allow cotal.<space>.eps.manager.<session>.1.out"
+      ]
+    },
+    {
+      "mapsTo": "message: Manager terminal input",
+      "items": [
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.input.any.*.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.input.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.input.owner.<owner-id>.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.input.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.interrupt.any.*.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.interrupt.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.interrupt.owner.<owner-id>.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.interrupt.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.input.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.input.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.interrupt.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.interrupt.owner.<owner>.<owner>.<actor>.<lifecycle>.*"
+      ]
+    },
+    {
+      "mapsTo": "message: acting command on the principal route",
+      "items": [
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.command-cancel.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.command.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.interrupt.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.native-action.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.prompt-answer.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.set-label.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.set-model.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.set-name.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.set-option.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.steer.owner.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin.agent.<owner>.*.*.*.turn.owner.<owner>.<actor>.<lifecycle>.*"
+      ]
+    },
+    {
+      "mapsTo": "message: correlated reply or trusted notice",
+      "items": [
+        "pub.allow $JS.API.STREAM.CREATE.EPE_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EPE_<space>",
+        "pub.allow $JS.API.STREAM.INFO.EPE_<space>",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.goal-result.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.goal-result.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn-participate.self.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn-participate.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn-unconfirmed.self.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn-unconfirmed.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.goal-result.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.goal-result.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.turn-participate.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.turn-unconfirmed.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.prin-reply.agent.<owner>.<actor>.<lifecycle>.*.*.*.*.*",
+        "pub.allow cotal.<space>.epe.manager.<instance>.1.>",
+        "pub.allow cotal.<space>.epf.manager.goal.*.*.*.*.bind",
+        "pub.allow cotal.<space>.epf.manager.goal.*.*.*.*.result",
+        "sub.allow cotal.<space>.ep.prin-reply.*.*.*.*.*.<owner>.<actor>.<lifecycle>.*",
+        "sub.allow cotal.<space>.epe.manager.*.*.goal.<owner-id>.<actor>.<lifecycle>.>",
+        "sub.allow cotal.<space>.epe.manager.*.*.goal.<owner>.<actor>.<lifecycle>.>"
+      ]
+    },
+    {
+      "mapsTo": "message: direct send",
+      "items": [
+        "pub.allow $JS.ACK.DM_<space>.>",
+        "pub.allow $JS.ACK.DM_<space>.dm_<owner-id>-<actor>-<lifecycle>.>",
+        "pub.allow $JS.ACK.DM_<space>.dm_<owner>-<actor>-<lifecycle>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.DM_<space>",
+        "pub.allow $JS.API.CONSUMER.CREATE.DM_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.dm_<owner>-<worker>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<connection>_0",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<connection>_1",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<connection>_2",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<connection>_3",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<connection>_4",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<connection>_5",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<connection>_6",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<connection>_7",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<reader>_1_0",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<reader>_1_1",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<reader>_1_2",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<reader>_1_3",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<reader>_1_4",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<reader>_1_5",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<reader>_1_6",
+        "pub.allow $JS.API.CONSUMER.DELETE.DM_<space>.hist_<reader>_1_7",
+        "pub.allow $JS.API.CONSUMER.DURABLE.CREATE.DM_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.DM_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.DM_<space>.dm_<owner-id>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.INFO.DM_<space>.dm_<owner>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.INFO.DM_<space>.dm_<owner>-<worker>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.LIST.DM_<space>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.DM_<space>.>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.DM_<space>.dm_<owner-id>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.DM_<space>.dm_<owner>-<actor>-<lifecycle>",
+        "pub.allow $JS.API.STREAM.CREATE.DM_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.DM_<space>",
+        "pub.allow $JS.API.STREAM.INFO.DM_<space>",
+        "pub.allow $JS.API.STREAM.PURGE.DM_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.DM_<space>",
+        "pub.allow cotal.<space>.inst.*.*.<owner>.<actor>",
+        "pub.deny $JS.API.CONSUMER.CREATE.DM_<space>",
+        "pub.deny $JS.API.CONSUMER.CREATE.DM_<space>.>",
+        "pub.deny $JS.API.CONSUMER.DURABLE.CREATE.DM_<space>.>",
+        "sub.allow cotal.<space>.inst.>"
+      ]
+    },
+    {
+      "mapsTo": "message: run turn",
+      "items": [
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn-pending.self.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn-pending.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn-yield.self.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn-yield.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn.any.*.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn.owner.<owner-id>.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.turn.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.cancel.<owner>.<run-actor>.<run-lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.turn-pending.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.turn-yield.self.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.turn.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.turn.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.turn.owner.<owner>.<owner>.<run-actor>.<run-lifecycle>.*"
+      ]
+    },
+    {
+      "mapsTo": "message: trusted relay",
+      "items": [
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.commit-resume.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.commit-resume.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.despawn.any.*.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.despawn.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.despawn.owner.<owner-id>.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.despawn.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.launch.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.launch.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.spawn.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.spawn.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.commit-resume.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.despawn.any.*.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.despawn.owner.<owner>.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.despawn.owner.<owner>.<owner>.<run-actor>.<run-lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.launch.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.launch.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.spawn.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.spawn.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.spawn.<owner>.<run-actor>.<run-lifecycle>.*",
+        "pub.allow cotal.<space>.svc.*.<owner>.<actor>",
+        "sub.allow cotal.<space>.svc.>"
+      ]
+    },
+    {
+      "mapsTo": "none: Flow control does not read or deliver a mesh entity.",
+      "items": [
+        "pub.allow $JS.FC.>",
+        "pub.allow $JS.FC.KV_cotal_auth_<space>.>",
+        "pub.allow $JS.FC.OBJ_cotal_xfer_<space>_<instance>.>"
+      ]
+    },
+    {
+      "mapsTo": "none: Only responder availability and an opaque bind token are returned.",
+      "items": [
+        "pub.allow cotal.<space>.live.delivery.*.*.reply.>",
+        "pub.allow cotal.<space>.live.delivery.<owner>.<actor>",
+        "pub.allow cotal.<space>.live.manager.*.*.reply.>",
+        "pub.allow cotal.<space>.live.manager.<owner>.<actor>",
+        "sub.allow cotal.<space>.live.delivery.*.*",
+        "sub.allow cotal.<space>.live.delivery.<owner>.<actor>.>",
+        "sub.allow cotal.<space>.live.manager.*.*",
+        "sub.allow cotal.<space>.live.manager.<owner>.<actor>.>"
+      ]
+    },
+    {
+      "mapsTo": "none: Subscription is to this connection's own request replies.",
+      "items": [
+        "sub.allow _INBOX_<connection>.>",
+        "sub.allow _INBOX_<instance>.>"
+      ]
+    },
+    {
+      "mapsTo": "none: The transfer store moves a staged transcript object, not a message to a target.",
+      "items": [
+        "pub.allow $JS.API.CONSUMER.CREATE.OBJ_cotal_xfer_<space>_<instance>",
+        "pub.allow $JS.API.CONSUMER.CREATE.OBJ_cotal_xfer_<space>_<instance>.>",
+        "pub.allow $JS.API.DIRECT.GET.OBJ_cotal_xfer_<space>_<instance>.$O.cotal_xfer_<space>_<instance>.C.<object-digest>",
+        "pub.allow $JS.API.DIRECT.GET.OBJ_cotal_xfer_<space>_<instance>.$O.cotal_xfer_<space>_<instance>.M.<object-key>",
+        "pub.allow $JS.API.STREAM.CREATE.OBJ_cotal_xfer_<space>_<instance>",
+        "pub.allow $JS.API.STREAM.INFO.OBJ_cotal_xfer_<space>_<instance>",
+        "pub.allow $JS.API.STREAM.MSG.GET.OBJ_cotal_xfer_<space>_<instance>",
+        "pub.allow $JS.API.STREAM.PURGE.OBJ_cotal_xfer_<space>_<instance>",
+        "pub.allow $O.cotal_xfer_<space>_<instance>.C.<object-digest>",
+        "pub.allow $O.cotal_xfer_<space>_<instance>.M.<object-key>",
+        "pub.allow $O.cotal_xfer_<space>_<instance>.M.>"
+      ]
+    },
+    {
+      "mapsTo": "none: This deny closes the profile to any publish rather than naming a mesh entity.",
+      "items": [
+        "pub.deny >"
+      ]
+    },
+    {
+      "mapsTo": "observation: a class refusal names the answering instance and epoch in its reply subject",
+      "items": [
+        "pub.allow cotal.<space>.ep.reply.manager.<instance>.1.*.*.*.*",
+        "pub.allow cotal.<space>.ep.v1.reply.manager.<instance>.1.*.*.*.*.*",
+        "sub.allow cotal.<space>.ep.reply.*.*.*.<owner-id>.<actor>.<lifecycle>.*",
+        "sub.allow cotal.<space>.ep.reply.*.*.*.<owner-id>.manager_bootstrap_<instance>.<lifecycle>.*",
+        "sub.allow cotal.<space>.ep.reply.*.*.*.<owner-id>.manager_exec_<instance>.<lifecycle>.*",
+        "sub.allow cotal.<space>.ep.reply.*.*.*.<owner>.<actor>.<lifecycle>.*",
+        "sub.allow cotal.<space>.ep.reply.*.*.*.<owner>.<run-actor>.<run-lifecycle>.*"
+      ]
+    },
+    {
+      "mapsTo": "observation: contention for one broker account's resources",
+      "items": [
+        "pub.allow $JS.API.INFO",
+        "pub.allow $JS.API.STREAM.NAMES"
+      ]
+    },
+    {
+      "mapsTo": "observation: server answers: nested references, totals, cursors, errors and before and after results",
+      "items": [
+        "pub.allow $JS.ACK.EPF_<space>.eff_manager.>",
+        "pub.allow $JS.ACK.EPW_<space>.pool_manager_work.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_artattach_<space>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_artattach_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_artpossess_<space>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_artpossess_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_artreserve_<space>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_artreserve_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_delivery_<space>.>",
+        "pub.allow $JS.API.CONSUMER.CREATE.KV_cotal_records_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_artattach_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_artpossess_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_artreserve_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_delivery_<space>.>",
+        "pub.allow $JS.API.CONSUMER.DELETE.KV_cotal_records_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.EPF_<space>.eff_manager",
+        "pub.allow $JS.API.CONSUMER.INFO.EPW_<space>.pool_manager_work",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_artattach_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_artpossess_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_artreserve_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_delivery_<space>.>",
+        "pub.allow $JS.API.CONSUMER.INFO.KV_cotal_records_<space>.>",
+        "pub.allow $JS.API.CONSUMER.LIST.EPF_<space>",
+        "pub.allow $JS.API.CONSUMER.LIST.EPJ_<space>",
+        "pub.allow $JS.API.CONSUMER.LIST.EPR_<space>",
+        "pub.allow $JS.API.CONSUMER.LIST.EPW_<space>",
+        "pub.allow $JS.API.CONSUMER.LIST.KV_cotal_records_<space>",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EPF_<space>.eff_manager",
+        "pub.allow $JS.API.CONSUMER.MSG.NEXT.EPW_<space>.pool_manager_work",
+        "pub.allow $JS.API.DIRECT.GET.EPC_<space>",
+        "pub.allow $JS.API.DIRECT.GET.EPC_<space>.cotal.<space>.epc.>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_delivery_<space>.>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>",
+        "pub.allow $JS.API.DIRECT.GET.KV_cotal_records_<space>.$KV.cotal_records_<space>.govern.manager",
+        "pub.allow $JS.API.DIRECT.GET.OBJ_cotal_artifacts_<space>.$O.cotal_artifacts_<space>.>",
+        "pub.allow $JS.API.STREAM.CREATE.EPC_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.EPF_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.EPJ_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.EPR_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.EPW_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_artattach_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_artpossess_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_artreserve_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_delivery_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_records_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.KV_cotal_sessions_<space>",
+        "pub.allow $JS.API.STREAM.CREATE.OBJ_cotal_artifacts_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EPC_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EPF_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EPJ_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EPR_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.EPW_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_artattach_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_artpossess_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_artreserve_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_delivery_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_records_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.KV_cotal_sessions_<space>",
+        "pub.allow $JS.API.STREAM.DELETE.OBJ_cotal_artifacts_<space>",
+        "pub.allow $JS.API.STREAM.INFO.EPC_<space>",
+        "pub.allow $JS.API.STREAM.INFO.EPF_<space>",
+        "pub.allow $JS.API.STREAM.INFO.EPJ_<space>",
+        "pub.allow $JS.API.STREAM.INFO.EPR_<space>",
+        "pub.allow $JS.API.STREAM.INFO.EPW_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_artattach_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_artpossess_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_artreserve_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_delivery_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_records_<space>",
+        "pub.allow $JS.API.STREAM.INFO.KV_cotal_sessions_<space>",
+        "pub.allow $JS.API.STREAM.INFO.OBJ_cotal_artifacts_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.EPF_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_artattach_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_artpossess_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_artreserve_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_delivery_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_records_<space>",
+        "pub.allow $JS.API.STREAM.MSG.GET.KV_cotal_sessions_<space>",
+        "pub.allow $JS.API.STREAM.PURGE.OBJ_cotal_artifacts_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.KV_cotal_delivery_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.KV_cotal_records_<space>",
+        "pub.allow $JS.API.STREAM.UPDATE.OBJ_cotal_artifacts_<space>",
+        "pub.allow $KV.cotal_artattach_<space>.>",
+        "pub.allow $KV.cotal_artpossess_<space>.>",
+        "pub.allow $KV.cotal_artreserve_<space>.>",
+        "pub.allow $KV.cotal_delivery_<space>._cotal_ttl_reconcile",
+        "pub.allow $KV.cotal_delivery_<space>.lease.*",
+        "pub.allow $KV.cotal_presence_<space>.<owner-id>.manager_<instance>",
+        "pub.allow $KV.cotal_presence_<space>.<owner>.<actor>",
+        "pub.allow $KV.cotal_presence_<space>.<owner>.manager_<instance>",
+        "pub.allow $KV.cotal_presence_<space>.<owner>.manager_exec_<instance>",
+        "pub.allow $KV.cotal_presence_<space>._cotal_ttl_reconcile",
+        "pub.allow $KV.cotal_records_<space>.cp.manager.>",
+        "pub.allow $KV.cotal_records_<space>.epmig.manager",
+        "pub.allow $KV.cotal_records_<space>.epname.manager.>",
+        "pub.allow $KV.cotal_records_<space>.goal.manager.>",
+        "pub.allow $KV.cotal_records_<space>.goaleff.manager.>",
+        "pub.allow $KV.cotal_records_<space>.goalidx.manager.>",
+        "pub.allow $KV.cotal_records_<space>.govern.manager",
+        "pub.allow $KV.cotal_records_<space>.lease.manager.>",
+        "pub.allow $KV.cotal_sessions_<space>.session.*",
+        "pub.allow $O.cotal_artifacts_<space>.C.>",
+        "pub.allow $O.cotal_artifacts_<space>.M.>",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.abort-preservation.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.abort-preservation.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.chat-session-open.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.chat-session-open.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.chat-session-retire.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.chat-session-retire.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.commit-preservation.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.commit-preservation.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.define-persona.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.define-persona.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.finalize-resume.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.finalize-resume.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.harness-commands.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.harness-commands.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.list-dir.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.list-dir.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.list-personas.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.list-personas.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.models.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.models.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.prepare-preservation.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.prepare-preservation.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.purge.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.purge.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.remove-persona.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.remove-persona.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.resolve-agent.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.resolve-agent.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.resolve-cwd.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.resolve-cwd.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.resume-preserved.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.resume-preserved.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.show-persona.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.show-persona.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.transcript-receive.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.manager.<instance>.transcript-receive.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.test_example_environment.<instance>.authority.<owner-id>.manager_exec_<instance>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.test_example_environment.<instance>.bootstrap-status.<owner-id>.manager_bootstrap_<instance>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.inst.test_example_environment.<instance>.bootstrap.<owner-id>.manager_bootstrap_<instance>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.abort-preservation.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.chat-session-open.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.chat-session-open.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.chat-session-retire.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.chat-session-retire.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.commit-preservation.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.define-persona.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.define-persona.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.finalize-resume.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.harness-commands.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.harness-commands.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.list-dir.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.list-dir.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.list-personas.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.list-personas.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.models.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.models.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.prepare-preservation.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.purge.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.remove-persona.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.remove-persona.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.resolve-agent.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.resolve-agent.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.resolve-cwd.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.resolve-cwd.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.resume-preserved.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.show-persona.<owner-id>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.show-persona.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.ep.one.manager.transcript-receive.<owner>.<actor>.<lifecycle>.*",
+        "pub.allow cotal.<space>.epc.*",
+        "pub.allow cotal.<space>.epf.manager.cp.>",
+        "pub.allow cotal.<space>.epf.manager.eff.>",
+        "pub.allow cotal.<space>.epf.manager.receipt.>",
+        "pub.allow cotal.<space>.epf.manager.wrk.>",
+        "pub.allow cotal.<space>.epr.manager.<instance>.1.>"
+      ]
+    },
+    {
+      "mapsTo": "observation: withdrawing a row tells its former holder the grant changed",
+      "items": [
+        "sub.allow cotal.<space>.ep.prin.agent.<owner>.<actor>.<lifecycle>.*.*.*.*.*.*.*"
+      ]
+    }
+  ]
+}
