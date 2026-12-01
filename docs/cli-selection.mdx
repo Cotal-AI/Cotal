@@ -641,6 +641,7 @@ refuse `TARGET_UNAVAILABLE` rather than report a missing seed. Both name moving 
 `cotal space forget <space>`. Run with `--space` from the folder it was renamed to, `send` and
 `history` give the refusal they give there without `--space`, which names the move and the way back.
 If a file blocks the registered path to a static-auth project, restore the original directory at that path. The CLI leaves the file and registration in place.
+When the project exists but its static seed is missing, `who` and `ps` return `DEPENDENCY_UNAVAILABLE`. In JSON, `error.remedy` names the project’s `.cotal/auth` directory for restoring the missing material from a matching backup.
 If the registered space still has its account record but the broker trust is missing, the CLI refuses the read and keeps the registration. Restore the matching broker trust from backup, then retry.
 
 With nothing selected, a command run in a project targets the space registered for that project's

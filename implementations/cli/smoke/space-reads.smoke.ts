@@ -746,8 +746,12 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
     check("the read preserves the blocking file and registration", readFileSync(root, "utf8") === "fixture-blocker" && findMesh(space)?.root === root);
     renameSync(root, `${root}-blocker`);
     mkdirSync(root);
-    const restored = read();
-    check("an accessible project directory without its seed still refuses under static auth", restored.status === 2 && restored.env?.error?.code === "DEPENDENCY_UNAVAILABLE" && restored.env.error.message.includes("seed"), shown(restored));
+    for (const command of ["who", "ps"]) {
+      const restored = json([command, "--space", space]), error = restored.env?.error;
+      check(`${command} reports a missing static seed with a separate recovery for this project`, restored.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
+        error.message.includes("seed") && !/restore/i.test(error.message) && error.remedy?.includes(join(root, ".cotal", "auth")) && /restore/i.test(error.remedy) &&
+        restored.env?.target?.space === space && restored.env.target.root === root, shown(restored));
+    }
   } finally { removeMesh(space); }
 }
 
