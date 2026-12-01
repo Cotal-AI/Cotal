@@ -1,15 +1,15 @@
 # Access rules for every entity
 
-Status: design draft, revision 22, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 23, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
 Code citations are at main 5cd2165efe, those added since revision 7 at 5b7297cb8b and those added in
-revisions 12 to 18 at cfecdb5af9 and those added in revisions 19 to 22 at ec42adcf98. The owner asked
+revisions 12 to 18 at cfecdb5af9 and those added in revisions 19 to 23 at ec42adcf98. The owner asked
 for a general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have
 entities and we have access, and somehow it needs to be general."
 
-Revision 22 answers the twenty-first review round. The earlier revisions are in the pull request's
+Revision 23 answers the twenty-second review round. The earlier revisions are in the pull request's
 history. What happens when a space turns scoped discovery on, in short: an agent's event posts move to a
 rail of their own that no channel pattern covers, retained reads under a channel pattern and of event
 channels go through the trusted history reader, and the size bound is on before any change that alters a
@@ -676,23 +676,24 @@ Seven rules hold for every row:
    event channel, and that viewer is reissued. So a member's hide or forbid on their own thing is never
    refused for someone else's share or size. One case adds a row without a write: a grant by name on an
    event channel follows the agent that holds the alias, as "Aliases" says. A launch is never refused
-   for it. The change of holder counts under the rate as a change by the alias's owner. The share holds
-   at the activation fence too, counted with the successor's support. The rows that one activation newly
-   charges to others on a credential, new or already held, are one group, such as an event-post row and
-   a payload row for the same alias. They stay or come in together when all of them fit the share, and
-   otherwise all of them are left out. A row already charged to others before the activation is not
-   newly charged by it and is left alone. A held row counts as raised when its bytes stay the same and
-   its only support becomes someone else's, as when the successor is visible to the viewer only through
-   a third member's admission. The launch goes ahead, a held row is withdrawn under the fence before the
-   successor activates, and the row comes back as rule 2 brings back what was left out. The half that
-   takes rows away is always applied. Above the rate the half that brings rows back waits: the launch
-   goes ahead and the viewers are recorded with reduced access. A row that waits stays out of every
-   credential issued because that alias changed holder, a replacement still pending from a withdrawal
-   included. It comes back at the viewer's own scheduled renewal and not before. A row waits under the
-   rate whether or not the share would also keep it out, so an unrelated reissue after room opens in the
-   share does not bring it back. A viewer whose row is out is not among those the next withdrawal
-   evicts, so cycling an alias cannot make another member's agents reconnect more often than the rate
-   and their own renewals allow.
+   for it. The change of holder counts under the rate as a change by the alias's owner. The bound and
+   the share both hold at the activation fence, the share counted with the successor's support. The rows
+   that one activation adds to a credential or newly charges to others there, such as an event-post row
+   and a payload row for the same alias, are one group. They stay or come in together when all of them
+   fit the bound and, for those someone else causes, the share. Otherwise all of them are left out, and
+   nothing else on the credential is left out to make room for them. A row already charged to others
+   before the activation is not newly charged by it and is left alone. A held row counts as raised when
+   its bytes stay the same and its only support becomes someone else's, as when the successor is visible
+   to the viewer only through a third member's admission. The launch goes ahead, a held row is withdrawn
+   under the fence before the successor activates, and the row comes back as rule 2 brings back what was
+   left out. The half that takes rows away is always applied. Above the rate the half that brings rows
+   back waits: the launch goes ahead and the viewers are recorded with reduced access. A row that waits
+   stays out of every credential issued because that alias changed holder, a replacement still pending
+   from a withdrawal included. It comes back at the viewer's own scheduled renewal and not before. A row
+   waits under the rate whether or not the share would also keep it out, so an unrelated reissue after
+   room opens in the share does not bring it back. A viewer whose row is out is not among those the next
+   withdrawal evicts, so cycling an alias cannot make another member's agents reconnect more often than
+   the rate and their own renewals allow.
 
    A loss of access that nobody wrote, such as a retirement, a lapse or the end of a lifecycle, is the
    authority's own change. It is charged to no member, and no used-up budget keeps a lapsed grant alive
@@ -1371,10 +1372,10 @@ under the alias fence of §15.5, and rule 7 under "Enforcement" counts it agains
 says when a row that comes back must wait. Only the viewers whose rows change are reissued. For a name
 granted to a whole space, a change to a hidden holder still reissues once, under the fence, each member
 whose live rows change, and a member whose row is already out is not reissued again. Measurement 4 times
-that for a large space. Where a row that comes back does not fit the bound, or would raise the bytes
-others cause above their part, it is left out and the viewer is recorded with reduced access as rules 2
-and 7 under "Enforcement" say. A held row whose only support becomes someone else's at the activation
-is checked the same way and withdrawn under the fence when it does not fit the share.
+that for a large space. The rows that one activation brings back or newly charges to others on a
+credential are one group under rule 7 under "Enforcement": where they do not all fit the bound and the
+share, all of them are left out, a held one withdrawn under the fence, and the viewer is recorded with
+reduced access as rule 2 says.
 
 ## Change records
 
@@ -1493,8 +1494,9 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       commits and leaves that row out. A successor visible to a viewer only through a third member's
       admission, where the viewer's held row was supported by its own owner before, on a credential
       whose share for others is full, activates with the viewer's held row withdrawn first and a new row
-      not issued, and the launch goes ahead. With room in the share for one of that alias's two rows and
-      not both, both are left out. A row kept out by both a full share and the alias owner's spent rate
+      not issued, and the launch goes ahead. With room in the share, or under the
+      bound, for one of that alias's two rows and not both, both are left out and no other row is
+      displaced. A row kept out by both a full share and the alias owner's spent rate
       stays out through an unrelated reissue after room opens in the share and comes back at the
       viewer's scheduled renewal, and a protective write that fits only without the kept pins is
       refused. A viewer issued before an alias fell free keeps its row through the vacancy and reaches
@@ -1567,29 +1569,32 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       (`packages/workspace/src/owner-session/live-mesh.ts:700-725`), whose merged view and its reason
       for unread payloads are projected apart from its two reads; the web dashboard's aggregate history
       page (`implementations/web/src/web.ts:687-710`), whose final page is projected for the governed
-      person as well as both reads behind it; the rest of its routes, the feed's opening snapshot and
-      live taps (`:498-568`, `:625-652`), the roster, membership and channel lists (`:657-686`) and send
-      (`:841-844`), which resolves a DM recipient from the roster; its single-channel history page
-      (`:738-763`), whose answer, timeout and refusal are projected; its live agent-frame watch
-      (`:543-549`, `:765-782`), whose feed is decided at delivery for each viewer, so a viewer that
-      loses the live read stops getting frames while the watch stays up for another; its per-agent
-      events page (`:784-797`), which reads the chat and payload rails directly and returns a payload
-      status and a grant hint naming the agent's owner; the CLI's merged channel and DM history on an
-      elevated profile (`implementations/cli/src/commands/history.ts:448-484`); the `transfer-writer`
-      exchange view and profile, which writes one transcript object; the Manager's transcript staging
-      through the `transfer-reader` profile and `transcript-receive`, a trusted read into that Manager's
-      own staging area that returns a claim and is mapped apart from delivery to a launched seat; the
-      Manager's `slots`, `chat-session-open` and `chat-session-retire`, which main already refuses in
-      user and open mode; the history reader's read of the oldest retained record and a writer's read of
-      the last payload after a lost acknowledgement; and an event writer's own use of the chat stream's
-      state, which a scoped client loses at the switch and measurement 4 must cover with a writer as
-      well as a joiner. The rules above already say what each must do. One more case runs with 3, 4 and
-      7: a change with compiled and mediated effects that exceeds a credential budget or stops halfway.
-      Pass: either nothing is stored, or it is stored, fenced and reported as not confirmed, with one
-      audit record and a safe recovery (§15.5, §15.6). The size of a credential was measured under Cotal
-      issue 11670 for a managed agent. Memory on the broker was measured there for idle clients only. A
-      person's session, which also carries the principal route's `owner` rows, memory under
-      subscriptions and traffic, and the acceptance of a rule write at the bound are not measured yet.
+      person as well as both reads behind it; the rest of its routes, the readiness answer, which can
+      carry the operator's ID (`:282-287`, `:653-656`), the channel-delete result and refusal
+      (`:805-837`), which carries the purge count and whether the registry entry was removed, the feed's
+      opening snapshot and live taps (`:498-568`, `:625-652`), the roster, membership and channel lists
+      (`:657-686`) and send (`:841-844`), which resolves a DM recipient from the roster; its
+      single-channel history page (`:738-763`), whose answer, timeout and refusal are projected; its
+      live agent-frame watch (`:543-549`, `:765-782`), whose feed is decided at delivery for each
+      viewer, so a viewer that loses the live read stops getting frames while the watch stays up for
+      another; its per-agent events page (`:784-797`), which reads the chat and payload rails directly
+      and returns a payload status and a grant hint naming the agent's owner; the CLI's merged channel
+      and DM history on an elevated profile (`implementations/cli/src/commands/history.ts:448-484`); the
+      `transfer-writer` exchange view and profile, which writes one transcript object; the Manager's
+      transcript staging through the `transfer-reader` profile and `transcript-receive`, a trusted read
+      into that Manager's own staging area that returns a claim and is mapped apart from delivery to a
+      launched seat; the Manager's `slots`, `chat-session-open` and `chat-session-retire`, which main
+      already refuses in user and open mode; the history reader's read of the oldest retained record and
+      a writer's read of the last payload after a lost acknowledgement; and an event writer's own use of
+      the chat stream's state, which a scoped client loses at the switch and measurement 4 must cover
+      with a writer as well as a joiner. The rules above already say what each must do. One more case
+      runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a credential budget
+      or stops halfway. Pass: either nothing is stored, or it is stored, fenced and reported as not
+      confirmed, with one audit record and a safe recovery (§15.5, §15.6). The size of a credential was
+      measured under Cotal issue 11670 for a managed agent. Memory on the broker was measured there for
+      idle clients only. A person's session, which also carries the principal route's `owner` rows,
+      memory under subscriptions and traffic, and the acceptance of a rule write at the bound are not
+      measured yet.
 3. Evaluator serving today's access, with preview and explanation behind their own authorization and
    projection. No writer and no policy write.
 4. Mediators and readers, dormant: the daemon's message check and role release, the registry questions
