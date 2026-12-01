@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import {
   acquireLock, assertLifecycleToken, canonicalJson, checkConversationApprovalDecision, checkConversationApprovalPending, checkConversationPendingAnswer,
   checkConversationSelection, conversationApprovalRefusal, conversationGrant, deprovisionAgent, isReachable, mintCreds, mkSecretDir, newIdentity,
@@ -519,6 +520,7 @@ async function prepareReadyApproval(dir: string, previous: SavedIdentity, author
 }
 
 const FRESH_CONVERSATION = " If the problem persists, use a new conversation to request fresh approval without replacing this saved approval.";
+const RESUME_RETRY_MS = 10_000;
 const RESUME_UNAVAILABLE = `The space does not currently offer resume at the saved authority and trust pins. The saved identity was retained.${FRESH_CONVERSATION}`;
 
 function savedApprovalDescription(record: SavedIdentity): string | undefined {
@@ -607,11 +609,17 @@ async function resumeSavedIdentity(record: SavedIdentity, discovered: Conversati
   const material = checkedSavedMaterial(record, requireResumeAuthority(record, discovered), "connect");
   const token = record.proof && resumeToken({ ...record, proof: record.proof });
   if (!token || !material.approval) return false;
-  try { return await confirmConversationResume(material, token); }
-  catch (error) {
-    if (error instanceof ConversationRequestError) throw new ConversationRequestError(`${error.message}${FRESH_CONVERSATION}`, error.retryable);
-    throw new ConversationRequestError(`The conversation resume exchange could not be reached. The saved identity was retained. Wait before trying again.${FRESH_CONVERSATION}`, true);
-  }
+  const probe = async () => {
+    try { return await confirmConversationResume(material, token); }
+    catch (error) {
+      if (error instanceof ConversationRequestError) throw new ConversationRequestError(`${error.message}${FRESH_CONVERSATION}`, error.retryable);
+      throw new ConversationRequestError(`The conversation resume exchange could not be reached. The saved identity was retained. Wait before trying again.${FRESH_CONVERSATION}`, true);
+    }
+  };
+  if (await probe()) return true;
+  await wait(RESUME_RETRY_MS);
+  requireResumeLogin(record);
+  return probe();
 }
 
 /** Remove a creation record the authority refused before writing anything. */
