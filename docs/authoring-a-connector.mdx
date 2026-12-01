@@ -128,6 +128,9 @@ A title is shown to callers, so it must not carry the session id, a path or tran
 A rejection's text and the `reason` go to the manager's log, never to a caller.
 Start no model and change no saved state.
 The manager hands callers an opaque handle for each `id` and calls `list` again before it forks one, so another store, a changed `revision` or a changed `updatedAt` refuses the launch.
+For a redeemed handle, `buildLaunch` receives the native session ID as `resume` and the host-only flag `resumeFromHandle: true`.
+Use the flag to reject options that would change the selected session or store or avoid forking.
+Do not accept it from a caller or persist it in launch state. If the connector declares `supportsLaunchValidation`, the manager checks these rules with `validateOnly` before provisioning the seat.
 See [saved sessions before launch](control-discovery.mdx#harness-sessions).
 
 ## Keep launch files private [#private-launch-files]
