@@ -574,6 +574,7 @@ try {
   for (const [label, opts, message] of [
     ["mention on a direct send", ["-t", "bob", "--mention", "carol"], "native mention hints belong to channel publications"],
     ["invalid channel mention", ["-c", "general", "--mention", "bob/reviewer"], "each --mention names one agent"],
+    ["overlong mention", ["-c", "general", "--mention", "@" + "n".repeat(129)], "each --mention names one agent"],
     ["empty reply reference", ["-c", "general", "--reply-to="], "--reply-to takes a message identifier"],
   ] as const) {
     const r = await run(["send", ...opts, "--json"]);
@@ -581,6 +582,9 @@ try {
     check(`a missing body does not offer a retry with ${label}`, r.code === 1 && error?.code === "USAGE_INVALID"
       && error.message.includes(message) && !error.remedy?.includes("cotal send"));
   }
+  const invalidMention = await run(["send", "-c", "general", "--mention", "bad\\name", "hello", "--json"]);
+  check("a reserved backslash in a mention is a local usage error even with a body", invalidMention.code === 1
+    && JSON.parse(invalidMention.stdout).error?.message.includes("each --mention names one agent"));
   const validMention = await run(["send", "-c", "general", "--mention", "carol", "--json"]);
   const mentionError = JSON.parse(validMention.stdout).error;
   check("body recovery still keeps a valid channel mention", validMention.code === 1 && mentionError?.code === "USAGE_INVALID"
