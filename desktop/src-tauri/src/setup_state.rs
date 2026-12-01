@@ -4,6 +4,8 @@ use std::path::Path;
 /// `Local\CotalDesktopSetup` at its start and keeps its handle until it exits (hooks.nsh, created unowned),
 /// so the mutex exists exactly while a setup runs. Opening it never creates it. A window opened while setup
 /// runs sees the handover open too, but that is an update in progress, not an interrupted one.
+/// The `windows` crate comes with the `desktop` feature, and only desktop code calls this.
+#[cfg(feature = "desktop")]
 pub fn running() -> bool {
     #[cfg(not(windows))]
     { false }
