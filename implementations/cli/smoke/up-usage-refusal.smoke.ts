@@ -443,6 +443,7 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
 // Port 1 cannot be bound, so a regression here starts no usable broker.
 const homeUp = run(["up", "--server", "nats://127.0.0.1:1", "--json"], home);
 check("up in the home folder is one CONFLICT refusal, exit 2, naming a project folder", homeUp.status === 2 && homeUp.envelope?.error?.code === "CONFLICT" && /is your home folder/.test(homeUp.envelope.error.message ?? "") && /space create <space> --root <dir>/.test(homeUp.stdout), shown(homeUp));
+check("the home refusal keeps the startup options and the invoking folder", homeUp.envelope?.error?.remedy?.includes("repeat your original startup command from here with `--root <dir>`") === true && !homeUp.envelope.error.remedy.includes("run `cotal up` there"), shown(homeUp));
 check("it wrote no persona, pidfile or store in the home's .cotal", !existsSync(join(home, ".cotal", "agents")) && !existsSync(join(home, ".cotal", "nats.pid")) && !existsSync(join(home, ".cotal", "nats")), existsSync(join(home, ".cotal")) ? readdirSync(join(home, ".cotal")) : []);
 // With no stack there and none started or registered on this machine, down and its preview say
 // there is nothing to stop or preview, and name `cotal up` in a project as status does.
@@ -465,6 +466,8 @@ if (process.platform !== "win32") {
   check("a bare up in a fresh folder under the home makes the folder's own .cotal and reaches its own checks", runtimeUp.status === 2 && /Code:\s+DEPENDENCY_UNAVAILABLE/.test(runtimeUp.stderr) && runtimeUp.stderr.includes(`made ${nestedRecords} for this folder's records; the machine's home .cotal was not used`), shown(runtimeUp));
   check("that refused up removed the .cotal it made and wrote nothing in the home's", !existsSync(nestedRecords) && homeWrites().length === 0, homeWrites());
   const inherited = "this folder inherits the machine's home .cotal; up did not start a stack in that home root";
+  const restoreUp = run(["up", "--restore", "fixture-cut", "--json"], nested);
+  check("up --restore under the home keeps the restore after preparation", restoreUp.status === 2 && restoreUp.envelope?.error?.message === inherited && restoreUp.envelope.error.remedy === "prepare this folder with `cotal space create <space> --root .`, then repeat your restore command from this folder" && !existsSync(nestedRecords), shown(restoreUp));
   const prepare = "prepare this folder with `cotal space create <space> --root .`, then repeat your manifest command from this folder";
   for (const flag of ["", "--plain", "--json"]) {
     const manifestUp = run(["up", "-f", "cotal.yaml", ...(flag ? [flag] : [])], nested);

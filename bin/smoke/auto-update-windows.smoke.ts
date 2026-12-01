@@ -24,6 +24,7 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
   const source = `
     import { readFileSync, realpathSync } from 'node:fs';
     import { join } from 'node:path';
+    import { mock } from 'node:test';
     import { setTimeout as delay } from 'node:timers/promises';
     const { automaticUpdates } = await import(${JSON.stringify(pathToFileURL(join(updaterRoot, "dist/daemon/auto-update.js")).href)});
     const entry = realpathSync.native(${JSON.stringify(join(packageRoot, "dist/cotal.js"))});
@@ -31,23 +32,26 @@ async function registrySelection({ desktop, packageRoot, updaterRoot, path, vers
     Object.defineProperty(process, 'execPath', { value: ${JSON.stringify(node)} });
     ${windows ? "Object.defineProperty(process, 'platform', { value: 'win32' });" : ""}
     const reports = [];
+    const read = name => JSON.parse(readFileSync(join(process.env.COTAL_HOME, name), 'utf8'));
+    mock.timers.enable({ apis: ['setInterval'] });
     const updater = automaticUpdates({ version: '1.0.0', eligible: () => true, prepare: async () => { throw new Error('unexpected update'); }, abort: async () => {}, report: line => reports.push(line) });
     try {
-      await delay(32_000);
-      const read = name => JSON.parse(readFileSync(join(process.env.COTAL_HOME, name), 'utf8'));
+      mock.timers.tick(30_000);
+      const deadline = Date.now() + 60_000;
+      while (read('update-attempt.json').next === 0 && reports.length === 0 && Date.now() < deadline) await delay(25);
       const attempt = read('update-attempt.json');
       const cached = read('update-check.json');
       const status = await updater.check();
       console.log(JSON.stringify({ attempt, cached, status, reports }));
-    } finally { await updater.close(); }
+    } finally { await updater.close(); mock.timers.reset(); }
   `;
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key.toLowerCase() !== "path")), COTAL_HOME: settings, PATH: path ?? empty, DO_NOT_TRACK: "1", npm_config_registry: "http://127.0.0.1:1" };
-  const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: settings, env, timeout: 45_000, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, ["--input-type=module", "-e", source], { cwd: settings, env, timeout: 90_000, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", chunk => { out += chunk; });
   child.stderr.on("data", chunk => { err += chunk; });
-  const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
-  assert.equal(code, 0, err || out);
+  const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => { child.once("error", reject); child.once("close", (code, signal) => resolve({ code, signal })); });
+  assert.equal(code, 0, `registry fixture (desktop=${desktop}, registry version=${version ?? "none"}, signal=${signal ?? "none"}): ${err || out}`);
   const { attempt, cached, status, reports } = JSON.parse(out);
   assert.deepEqual(reports, []);
   assert.equal(status.channel, desktop ? "desktop" : "npm");
@@ -222,13 +226,11 @@ try {
   writeRegistryNpm(join(nodePrefix, "lib/node_modules/npm"), "1.0.0");
   const binRoot = fileURLToPath(new URL("../", import.meta.url));
   writeFileSync(join(packageRoot, "package.json"), '{"name":"cotal-ai","bin":{"cotal":"./dist/cotal.js"}}');
-  await Promise.all([
-    registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, version: "1.0.0" }),
-    registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, path, version: "0.9.0" }),
-    registrySelection({ desktop: true, packageRoot: desktopRoot, updaterRoot: desktopRoot, node: nodeWithoutNpm }),
-    registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node: nodeWithoutNpm }),
-    registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node, windows: false, version: "1.0.0" }),
-  ]);
+  await registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, version: "1.0.0" });
+  await registrySelection({ desktop: true, packageRoot: bundled, updaterRoot: desktopRoot, node: nodeWithoutNpm, path, version: "0.9.0" });
+  await registrySelection({ desktop: true, packageRoot: desktopRoot, updaterRoot: desktopRoot, node: nodeWithoutNpm });
+  await registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node: nodeWithoutNpm });
+  await registrySelection({ desktop: false, packageRoot, updaterRoot: binRoot, node, windows: false, version: "1.0.0" });
   rmSync(join(desktopRoot, "desktop-runtime.json"));
   const noMarkerOutcome = runRelocatedStart();
   assert.equal(noMarkerOutcome.refused, true);

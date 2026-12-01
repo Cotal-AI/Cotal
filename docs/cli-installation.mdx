@@ -215,6 +215,9 @@ that daemon.
 An answering daemon without an active automatic schedule is reported separately, including one
 paused by an unreadable update-attempt record with no next attempt. The preference stays saved;
 the command installs and starts nothing.
+After a failed installation, automatic updates wait before trying again. After two failures
+for the same release, automatic installation waits for a newer release or a manual update.
+`cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
 `cotal update --notify off` silences notices independently, and `--notify on` enables them.
 Both preferences can be read or changed even if the extension manifest is corrupt.
 Both `--auto` and `--notify` refuse `--on`, even with an empty value, without changing preferences.
@@ -841,6 +844,7 @@ prints its usage without posting the line to the channel.
 With terminal input and redirected stdout, `join` writes the transcript to stdout and keeps the
 prompt on stderr if stderr is a terminal. Without terminal input or a terminal output stream, it
 holds presence without reading stdin.
+Incoming messages in the transcript keep tabs and newlines and omit other terminal control characters.
 
 A bare join on a static-auth mesh provisions its own inboxes and read grant for the landing
 channel. It establishes durable membership when the channel's delivery policy is durable, even
@@ -1124,10 +1128,10 @@ This includes a Cotal process running under another account. On macOS, Cotal kee
 older sets because it cannot make those checks. This cleanup does not run on Windows or in the
 desktop app. Cotal does not stop any process or remove sets from separate installations.
 `cotal ext seed` and `cotal status` explain why older sets stay, with the disk size when it can
-be measured within a short scan. When `cotal update` checks for older sets, it reports which
-sets from this installation it keeps. If Linux cannot finish the process check in time, Cotal
-keeps the sets. Run `cotal ext seed` again when the processes using the sets have exited or the
-system is less busy.
+be measured within a short scan. `cotal update` protects the previous set while rollback is
+possible. After committing the new version and removing the recovery snapshot, it checks for
+unused sets. It reports why sets stay without asking you to run another command. If Linux
+cannot finish the process check in time, Cotal keeps the sets.
 
 Pass at most one maintenance flag. Flags may precede `seed`: `cotal ext --repair seed` is
 equivalent to `cotal ext seed --repair`. When seed records are corrupt, repair keeps built-in

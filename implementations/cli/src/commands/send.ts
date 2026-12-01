@@ -163,14 +163,16 @@ function targetOptions(values: ConnectFlags): string[] {
 }
 
 /** A remedy that replaces the body without changing where or as whom the message is sent. */
-function sendAgain(destination: Pick<SendInput, "mode" | "target">, values: Values, body: string): string {
+function sendAgain(destination: Pick<SendInput, "mode">, values: Values, body: string): string {
   // Body grammar is also checked before the dispatcher validates --server. Never echo an unchecked URL.
   if (values.server !== undefined) {
     const checked = checkServer(values.server, "--server");
     if (!checked.ok) return checked.remedy ?? checked.message.replace(/^✗ /, "");
   }
   const [long, short] = destination.mode === "msg" ? ["channel", "-c"] : destination.mode === "ask" ? ["role", "-r"] : ["to", "-t"];
-  const recipient = destination.target.startsWith("-") ? option(long, destination.target) : `${short} ${shellWord(destination.target)}`;
+  // Replay the selected option as typed: parsing the retry strips its address prefix again.
+  const address = values.to ?? values.channel ?? values.role!;
+  const recipient = address.startsWith("-") ? option(long, address) : `${short} ${shellWord(address)}`;
   const options = targetOptions(values);
   options.push(...(values.mention ?? []).map((name) => option("mention", name)));
   if (values["reply-to"] !== undefined) options.push(option("reply-to", values["reply-to"]));
@@ -538,7 +540,7 @@ export async function send(args: ParsedArgs): Promise<void> {
         // One Direct Get where the credential may, as the transient endpoint reads: the default scan's
         // consumer outlives the send by five minutes (#4091). A user bearer, or a credential with no
         // Direct Get row, keeps the scan.
-        const registry = await readChannelRegistry({ servers: connection.server, space, ...(connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds } : { creds: connection.creds }), directGet: batchedRead(connection, channelBucket(space)) });
+        const registry = await readChannelRegistry({ servers: connection.server, space, tls: connection.tls, ...(connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds } : { creds: connection.creds }), directGet: batchedRead(connection, channelBucket(space)) });
         registered = Object.keys(registry.channels ?? {});
         const config = Object.hasOwn(registry.channels ?? {}, input.target) ? registry.channels![input.target] : undefined;
         policy = { registered: config !== undefined, replay: effectiveReplay(config, registry.defaults), window: config?.replayWindow ?? registry.defaults?.replayWindow ?? null, delivery: effectiveDeliveryClass(config, registry.defaults) };

@@ -376,6 +376,14 @@ if (process.platform === "linux" || process.platform === "darwin") {
       && r.env.error.message.includes(path) && r.env.error.remedy?.includes("inspect"), shown(r));
   }
   check("refusal preserves the directory and registration", readFileSync(join(path, "keep"), "utf8") === "fixture" && JSON.stringify(registryFiles()) === JSON.stringify(saved));
+  renameSync(path, `${path}.aside`);
+  symlinkSync("nats.pid", path);
+  for (const command of ["ps", "history"]) {
+    const r = json([command, "--space", space]);
+    check(`${command} identifies an unresolvable broker PID link`, r.status === 2 && r.env?.error?.code === "CONFLICT" && r.env.error.cause?.code === "ELOOP" && r.env.error.message.includes(path) && r.env.error.remedy?.includes("inspect"), shown(r));
+  }
+  const report = json(["status", "--space", space]);
+  check("status retains partial results and the PID link inspection step", report.status === 4 && report.env?.warnings?.some((w: { code: string }) => w.code === "PIDFILE_UNREADABLE") && report.env.result?.hints.some((h: string) => h.includes("inspect") && h.includes(path)), shown(report));
   removeMesh(space);
 }
 
@@ -442,6 +450,19 @@ for (let i = 0; i < 50; i++) {
   await new Promise((r) => setTimeout(r, 100));
 }
 checkConfigScope(LIVE);
+
+if (process.platform === "linux" || process.platform === "darwin") {
+  const space = "pid-override", root = mkdtempSync(join(home, "pid-override-")), path = join(root, ".cotal", "nats.pid");
+  mkdirSync(path, { recursive: true });
+  recordMesh({ space, root, server: DEAD, mode: "open", origin: "up", ts: new Date().toISOString() });
+  const registered = json(["ps", "--space", space, "--server", `${DEAD}/`]);
+  check("an equivalent recorded address keeps its broker PID conflict", registered.status === 2 && registered.env?.error?.cause?.code === "EISDIR", shown(registered));
+  for (const command of ["ps", "history"]) {
+    const r = json([command, "--space", space, "--server", LIVE]);
+    check(`${command} checks the override's JetStream capability despite the recorded broker PID conflict`, r.status === 2 && r.env?.error?.message.includes(LIVE) && r.env.error.message.includes("does not have JetStream enabled"), shown(r));
+  }
+  removeMesh(space);
+}
 
 // This broker answers NATS connections but does not run JetStream. Use the real watch CLI and
 // keep the loopback collector responsive while the command exits.

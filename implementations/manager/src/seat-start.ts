@@ -233,7 +233,8 @@ export class SeatStart {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", connectorLaunchRestriction, undefined, "not-executed");
       return { ok: false, error: connectorLaunchRestriction };
     }
-    // Read here, beside the connector, so the capacity check and the reserve below take no new await.
+    // Resolve the run binding before launch preflight. The host checks here are fail-fast;
+    // the check beside the reservation is binding.
     const run = await this.spawnRun(authenticatedCaller, opts.runId);
     if (run !== undefined && "refused" in run) return { ok: false, error: `spawn: ${run.refused}` };
     const bound = await this.staticSpawnBound(authenticatedCaller, run);
@@ -254,9 +255,8 @@ export class SeatStart {
       if (this.namesCapacity.exceedsCapacity(occupancy)) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     }
 
-    // Harness preflight before reserving a slot or minting — a missing `claude`/`opencode` binary
-    // fails here with a clear name, not obscurely at process spawn. No fallback. All synchronous, so
-    // the reserve gate stays atomic. (The connector itself was resolved up top, before the capacity gate.)
+    // Check the harness before reserving a slot or minting. A missing `claude` or `opencode`
+    // binary is named here rather than discovered at process spawn. There is no fallback.
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return { ok: false, error: this.harnessUnavailableError(harness.refusal, opts.route) };
     // Resume is a connector capability: reject an unsupported resume HERE, before the reserve/mint, so
@@ -650,12 +650,10 @@ export class SeatStart {
     // collision, a manifest name and a `--name` override all meet it, and before the reservation.
     if (name.startsWith(CHAT_ALIAS_PREFIX))
       return { ok: false, error: `the name "${name}" starts with "${CHAT_ALIAS_PREFIX}", which is reserved for chat sessions; pick another name` };
-    // THE PER-OWNER CEILING, read in the same synchronous window as the reserve below rather than
-    // beside the host capacity gate higher up: the count it takes must be the one the reservation
-    // lands against, or a burst of concurrent launches for one owner each reads a count taken
-    // before any of the others reserved, and they all pass. Nothing between here and the reserve
-    // awaits. It refuses BEFORE `onEffect`, so the launch states `not-executed` and leaves no
-    // name, no mint and no footprint behind.
+    // Read both limits after the preflight awaits and in the same synchronous window as the
+    // reservation. Refuse before `onEffect` so the launch leaves no name or provisioned state.
+    occupancy = this.namesCapacity.occupancy();
+    if (this.namesCapacity.exceedsCapacity(occupancy)) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     const overCap = this.parts.namesCapacity.seatCapRefusal(owner);
     if (overCap) return { ok: false, code: overCap.code, error: overCap.message, ...(overCap.details ? { details: overCap.details } : {}) };
     // Set once the agent's footprint (durables + creds, or the user-mode grant + secret files)

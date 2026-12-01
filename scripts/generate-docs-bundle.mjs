@@ -101,17 +101,18 @@ const corpus = Buffer.concat(members);
 const index = gzipSync(encodeIndex(bundle));
 writeFileSync(join(dirname(out), CORPUS_FILE), corpus);
 writeFileSync(join(dirname(out), INDEX_FILE), index);
-/** The refusal when a data file is not the one built with the module. The files are read lazily, so a
- *  session that loaded the module and was then updated in place reads the new release's files: the
- *  refusal is right, and it tells the agent that a restart loads the matching pair. */
-const mismatch = file =>
-  JSON.stringify(`docs data file ${file} beside this module is not the one built with it for Cotal ${version}: ` +
-    "it changed after this process loaded, usually because Cotal was updated under a running session. " +
-    "Restart the session to read the docs of the installed version");
+/** Pinned reads report a startup mismatch. Lazy reads can encounter a different installed release. */
+const mismatch = file => {
+  const message = `docs data file ${file} beside this module is not the one built with it for Cotal ${version}: `;
+  const pinned = "the file read at startup did not match this server. Run `cotal setup` again, then start a new Codex conversation";
+  const lazy = "it changed after this process loaded, usually because Cotal was updated under a running session. " +
+    "Restart the session to read the docs of the installed version";
+  return `${JSON.stringify(message)} + (pinDocAssets ? ${JSON.stringify(pinned)} : ${JSON.stringify(lazy)})`;
+};
 /** The loader text that reads one of them. */
 const loader = (name, file, packed, returns, body) =>
   `export function ${name}(): ${returns} {\n` +
-  `  const packed = readFileSync(join(import.meta.dirname, ${JSON.stringify(file)}));\n` +
+  `  const packed = ${file === INDEX_FILE ? "readIndexData" : "readCorpusData"}();\n` +
   `  if (packed.length !== ${packed.length} || createHash("sha256").update(packed).digest("hex") !== ${JSON.stringify(createHash("sha256").update(packed).digest("hex"))})\n` +
   `    throw new Error(${mismatch(file)});\n` +
   `  return ${body};\n}\n`;
@@ -135,6 +136,17 @@ writeFileSync(
     'import { readFileSync } from "node:fs";\n' +
     'import { join } from "node:path";\n' +
     'import { gunzipSync } from "node:zlib";\n\n' +
+    "declare const __pinCodexPersonalDocs: boolean;\n\n" +
+    'const pinDocAssets = typeof __pinCodexPersonalDocs !== "undefined" && __pinCodexPersonalDocs;\n\n' +
+    "/** Each personal Codex conversation keeps about 2 MB of compressed docs buffers from startup. */\n" +
+    "function assetReader(file: string): () => Buffer {\n" +
+    "  const read = () => readFileSync(join(import.meta.dirname, file));\n" +
+    "  if (!pinDocAssets) return read;\n" +
+    "  try { const packed = read(); return () => packed; }\n" +
+    "  catch (error) { return () => { throw error; }; }\n" +
+    "}\n" +
+    `const readCorpusData = assetReader(${JSON.stringify(CORPUS_FILE)});\n` +
+    `const readIndexData = assetReader(${JSON.stringify(INDEX_FILE)});\n\n` +
     "/** The installed Cotal version, for stamping the orientation card and other surfaces. */\n" +
     `export const DOCS_VERSION = ${JSON.stringify(version)};\n\n` +
     `export function loadDocsMetadata(): DocsMetadata {\n  return ${JSON.stringify(metadata, null, 2)};\n}\n\n` +
@@ -142,7 +154,7 @@ writeFileSync(
     "let corpusPacked: Buffer | undefined;\n" +
     "function corpusData(): Buffer {\n" +
     "  if (corpusPacked) return corpusPacked;\n" +
-    `  const packed = readFileSync(join(import.meta.dirname, ${JSON.stringify(CORPUS_FILE)}));\n` +
+    "  const packed = readCorpusData();\n" +
     `  if (packed.length !== ${corpus.length} || createHash("sha256").update(packed).digest("hex") !== ${JSON.stringify(createHash("sha256").update(corpus).digest("hex"))})\n` +
     `    throw new Error(${mismatch(CORPUS_FILE)});\n` +
     "  return (corpusPacked = packed);\n}\n\n" +

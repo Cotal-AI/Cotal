@@ -36,13 +36,13 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
   if (!store) return { supported: false as const, reason: "Claude Code does not have a qualified local saved-session store here" };
   try {
     const { stdout: version } = await exec(bin, ["--version"], {
-      cwd: opts.cwd, env: { ...storeEnv, PATH: env.PATH }, timeout: READ_TIMEOUT_MS, maxBuffer: 4096,
+      cwd: opts.cwd, env: { ...storeEnv, PATH: env.PATH }, timeout: READ_TIMEOUT_MS, maxBuffer: 4096, windowsHide: true,
     });
     if (!QUALIFIED_VERSION.test(version.trim()))
       return { supported: false as const, reason: "This Claude Code version is not qualified for saved sessions" };
     const sessions = await listClaudeSavedSessions(opts.cwd, store, async ({ dir, limit }) => {
       const { stdout } = await exec(process.execPath, [reader, dir, String(limit)], {
-        cwd: dir, env: storeEnv, timeout: READ_TIMEOUT_MS, maxBuffer: MAX_READER_BYTES,
+        cwd: dir, env: storeEnv, timeout: READ_TIMEOUT_MS, maxBuffer: MAX_READER_BYTES, windowsHide: true,
       });
       return JSON.parse(stdout);
     });

@@ -192,10 +192,13 @@ try {
           fileExists: (file) => existsSync(join(cwd, file)),
           fileText: (file) => { try { return readFileSync(join(cwd, file), "utf8"); } catch { return undefined; } },
           connectOwner,
+          seatTmp: sandbox.TMPDIR,
+          space,
           ...(staticAuth ? { nativeObserverRefused: (seat, runtimeId) => nativeObserverRefused(seat, runtimeId) } : {}),
           ...(h.name === "pi" && provider ? {
             piJournals: () => piJournals(HOME),
           } : {}),
+          ...(h.name === "codex" ? { codexSessionIndex: () => codexSessionIndex(sandbox.ROOT) } : {}),
           respawn: ({ name, ...extra }) => launch(name, extra),
         };
         result.cells = await runCells(probe, ctx, onlyCells);
@@ -227,7 +230,7 @@ try {
   console.log(`\nresults: ${join(OUT, "results.md")}`);
   if (process.env.COTAL_LIVE_KEEP !== "1") for (const dir of new Set([scratch, SEAT_TMP])) rmSync(dir, { recursive: true, force: true });
 }
-const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && (r.harness === "pi" || r.harness === "opencode" || r.harness === "jcode")))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
+const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harness === "claude-structured" || (staticAuth && (r.harness === "pi" || r.harness === "opencode" || r.harness === "jcode" || r.harness === "hermes")))) || results.some((r) => r.cells.some((c) => c.verdict === "fail"));
 process.exit(failed ? 1 : 0);
 
 /** Use the sandbox's ordinary observer grant, which is not the owner caller. */
@@ -256,6 +259,17 @@ async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "li
     await new Promise<void>((done) => setImmediate(done));
     return denied;
   } finally { await nc.close(); await watch; }
+}
+
+/** Read every Codex seat's session index under the Manager's workspace
+ *  (`.cotal/codex/<seat>/session_index.jsonl`), where Codex keeps each thread's name, independently
+ *  of the connector and mesh. Keyed by seat folder. */
+function codexSessionIndex(root: string): Map<string, string> {
+  const dir = join(root, ".cotal", "codex");
+  if (!existsSync(dir)) return new Map();
+  return new Map(readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, "session_index.jsonl")))
+    .map((entry) => [entry.name, readFileSync(join(dir, entry.name, "session_index.jsonl"), "utf8")]));
 }
 
 /** Read the disposable mock profile's native entries, independently of the connector and mesh. */

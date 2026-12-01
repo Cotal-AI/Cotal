@@ -973,7 +973,8 @@ only saved refusals with a recognized code can supply a report before another at
 list clears previous failures. A missing field means the failure state is unknown. Neither an
 empty nor an absent list means that every Manager is running.
 The heartbeat includes `vitals`: its sampling time, logical CPU count, CPU utilisation over a
-short observation interval, memory bytes, home-volume capacity and free bytes, and system uptime.
+short observation interval, memory bytes, home-volume capacity and the free bytes this account
+can write, and system uptime.
 Linux and macOS also include 1, 5 and 15 minute load averages. Windows omits load averages.
 CPU utilisation uses the same busy-time percentage on all three platforms. Linux available
 memory includes reclaimable memory through MemAvailable; macOS and Windows report free memory.
@@ -1476,8 +1477,17 @@ linger enabled, because other user services may rely on it. The unit and its rec
 before enabling linger. If linger cannot be enabled, the unit stays recorded for `uninstall` and
 is not enabled or started.
 
-On Linux and Windows, each service launch writes up to 64 KiB of output to a fresh `daemon.log`
-in the daemon's state directory. It saves the preceding launch in `daemon.previous.log`. The
+On Linux and Windows, each service launch writes its output to a fresh `daemon.log` in the
+daemon's state directory. When the log would pass 64 KiB, it is replaced by the newest 32 KiB of
+output, so a replacement happens at most once per 32 KiB of new output. The kept output starts at a
+whole line unless that would keep less than 16 KiB, in which case it starts inside a line. A log
+write that fails, for example on a full disk, never interrupts the daemon. A failed replacement
+leaves the saved log as it was, the daemon keeps appending to it up to 96 KiB, and it tries again
+only after another 32 KiB of output. A short append can leave a partial line at the end of the log.
+Only one replacement runs at a time. On Windows it first gets the same private access as the launch
+log, in the background while the daemon keeps answering requests and appending to the log. If that
+takes longer than 5 seconds the replacement fails and the saved log stays. It saves the preceding
+launch in `daemon.previous.log`. The
 Background service log in Settings shows up to 8 KiB from each launch, with the current launch last.
 
 On macOS it is a LaunchAgent. It writes a plist to `~/Library/LaunchAgents`, then loads it into the

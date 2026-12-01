@@ -138,7 +138,7 @@ export function channelDisclosure(channel: string, registered: boolean | undefin
 async function discloseChannel(target: MeshTarget, channel: string): Promise<string> {
   const connection = await connectTargetOrThrow(target, "operator");
   try {
-    const registry = await readChannelRegistry({ servers: connection.server, space: target.space, ...(connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds } : { creds: connection.creds }) });
+    const registry = await readChannelRegistry({ servers: connection.server, space: target.space, tls: connection.tls, ...(connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds } : { creds: connection.creds }) });
     return channelDisclosure(channel, Object.hasOwn(registry.channels ?? {}, channel));
   } catch {
     return channelDisclosure(channel, undefined);

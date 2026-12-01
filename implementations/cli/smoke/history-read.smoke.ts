@@ -1060,6 +1060,23 @@ try {
       && longPlain.stdout.includes(`${long.length - 500} text code units not shown; --json carries the whole text`) && texts(longJson)[0] === long,
     { plain: longPlain.stdout.slice(-300), json: texts(longJson)[0]?.length });
 
+  const controlText = "history-fixture\rnext\tline\nend";
+  await bob.multicast("", { channel: "ops", parts: [{
+    kind: "ag-ui.frame", protocol: "ag-ui/0.0.57", threadId: "thread", runId: "run", epoch: "epoch", seq: 1,
+    events: [
+      { type: "TEXT_MESSAGE_START", messageId: "text", role: "assistant" },
+      { type: "TEXT_MESSAGE_CONTENT", messageId: "text", delta: controlText },
+      { type: "TEXT_MESSAGE_END", messageId: "text" },
+    ],
+  }] });
+  const controlPlain = await run(["history", "ops", "--limit", "1", "--plain"]);
+  const controlJson = await run(["history", "ops", "--limit", "1", "--json"]);
+  check("history plain drops carriage returns from a frame and displays tabs and line breaks as escapes",
+    controlPlain.status === 0 && controlPlain.stdout.includes("history-fixturenext\\u0009line\\u000a") && !controlPlain.stdout.includes("\r"));
+  const renderedControlText = "» history-fixture\rnext\tline\n» end";
+  check("history JSON preserves rendered frame text and escapes controls in serialization",
+    controlJson.status === 0 && texts(controlJson)[0] === renderedControlText && controlJson.stdout.includes(JSON.stringify(renderedControlText)));
+
   // Payload times can disagree with broker arrival order across publishers.
   {
     const nc = await connect({ servers: openServers });

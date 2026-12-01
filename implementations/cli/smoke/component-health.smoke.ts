@@ -668,6 +668,24 @@ try {
   for (let i = 0; i < 100 && !(await portOpen(port)); i++) await sleep(50);
   check("fixture broker started", await portOpen(port));
 
+  // The reachable broker has no manager. Only the recorded address owns the unreadable journal.
+  {
+    const fixture = mkdtempSync(join(home, "journal-override-")), space = "journal-override";
+    const recorded = `nats://127.0.0.1:${await freePort()}`;
+    const isolated = { ...env, COTAL_HOME: join(fixture, "home") };
+    const run = (args: string[]) => cliIn(fixture, args, 30_000, isolated);
+    check("register the fixture's original broker", run(["meshes", "add", space, "--server", recorded, "--root", fixture, "--mode", "open", "--force"]).status === 0);
+    mkdirSync(join(fixture, ".cotal"), { recursive: true });
+    const journal = join(fixture, ".cotal", "stack-controller.json");
+    writeFileSync(journal, "{bad", { flag: "wx" });
+    const health = (address: string) => run(["status", "--components", "--space", space, "--server", address]);
+    const original = health(`${recorded}/`), alternate = health(server);
+    const rows = alternate.stdout.split("Component Health")[1] ?? "";
+    check("the original address still reports its unreadable broker journal", original.status === 3 && /broker\s+refused/.test(original.stdout));
+    check("the alternate broker serves without a manager despite the original journal", alternate.status === 1 && /broker\s+serving/.test(rows) && /manager\s+absent/.test(rows));
+    check("the component check leaves the original journal untouched", readFileSync(journal, "utf8") === "{bad");
+  }
+
   // Make the broker serve the space before registering it. The lease holder below does not serve a manager endpoint.
   const nc = await connect({ servers: server });
   try {

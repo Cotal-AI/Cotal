@@ -46,6 +46,7 @@ on its own line.
 ### Control credentials
 
 When a named agent command refuses an invalid `--on`, its suggested roster lookup keeps the selected space, broker and JSON or plain output. A `ps` retry also keeps `--wide` or `--slots` if you supplied it.
+`status` without an agent name checks infrastructure. It refuses `--on` with any value, including an empty one.
 If `stop` or `attach` refuses multiple agent names, keep just one name in your original command so its space and Manager selector stay the same.
 If `stop`, `attach`, `input` or named `status` refuses an empty pin or a roster principal ID, look up
 the manager in the space and on the broker you selected. The refusal identifies that roster.
@@ -282,7 +283,7 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
 **The verdict is scoped to the endpoint rail the request rode.** An issued caller rides the
 versioned `ep.v1` rail, a separate subject space from the legacy `ep` rail, and an endpoint serves
 both (SPEC 13.15). A manager older than the versioned rail serves `ep` alone, so it can be running,
-registered and answering while an issued caller's request reaches nobody. Silence on `ep.v1` is
+registered and answering while an issued caller's request reaches nobody. An unanswered initial endpoint read on `ep.v1` is
 reported as `no manager answered on the <rail> rail` with `ep.v1` as the rail, and names both causes
 it is consistent with: no manager running, or one older than the rail. The CLI cannot tell them
 apart, because the service registry records no package version, so check whether a manager is
@@ -292,6 +293,9 @@ names the caller as its answerer. A hosted verb that no manager answered refuses
 `TARGET_UNAVAILABLE`, exit 2, leading with `the manager registered for this space did not answer`,
 and its Next is `cotal status`, which names a stack manager that runs but does not answer, with its
 pid.
+
+If a published command misses its reply deadline, the CLI reports which reply was missing.
+For a chat open, the manager may already have admitted the session. The CLI does not submit it again.
 
 If the manager's initial endpoint read does not answer before `stop` or `input`, the CLI
 refuses with `TARGET_UNAVAILABLE` without sending the action. Its recovery points to a roster
@@ -579,7 +583,7 @@ cotal input --name reviewer --text=--verbose          # dash-leading text: use -
 Enter is pressed by default, since a command typed but never submitted has not been delivered.
 `--no-enter` types the text and leaves it sitting at the prompt, which is how you stage a line and
 send it later. If a manager selection refusal prints a retry command, it keeps `--no-enter` and the
-receipt format you selected with `--json` or `--plain`.
+receipt format you selected with `--json` or `--plain`. For an agent name beginning with a dash, the retry uses `--name=<name>` and `--text=<text>` so neither value is parsed as an option.
 
 At a Claude selection menu, including `AskUserQuestion`, text input is refused before any bytes
 are written. Pasting a number or an answer there can otherwise confirm the highlighted option

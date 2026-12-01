@@ -405,10 +405,38 @@ export function claudeStructured(provider: MockProvider | undefined): Harness {
         projects: { [dirs.cwd]: { hasTrustDialogAccepted: true } },
         mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
       });
-      if (route() === "mock") mkdirSync(join(dirs.home, ".claude", "projects"), { recursive: true });
+      if (route() === "mock") {
+        mkdirSync(join(dirs.home, ".claude", "projects"), { recursive: true });
+        claudePluginFixture(dirs.home);
+      }
       return { ...setup, env: { ...setup.env, ...(route() === "mock" ? { ENABLE_TOOL_SEARCH: "false" } : {}) }, launchOptions: { ...setup.launchOptions, "seat-mode": "structured" } };
     },
   };
+}
+
+function claudePluginFixture(home: string): void {
+  const config = join(home, ".claude");
+  const plugins = join(config, "plugins");
+  const market = join(home, "private-plugin-fixture-market");
+  const name = "live-claude-init-plugin", id = `${name}@fixture-market`, version = "1.2.3";
+  const off = "live-claude-disabled-plugin", offId = `${off}@fixture-market`, offPath = join(market, "off");
+  const path = join(market, "plugin");
+  const manifest = { name, version };
+  const records = [{ scope: "user", installPath: path, version, installedAt: "2026-01-01T00:00:00.000Z", lastUpdated: "2026-01-01T00:00:00.000Z" }];
+  writeJson(join(market, ".claude-plugin", "marketplace.json"), { name: "fixture-market", owner: { name: "Fixture" },
+    plugins: [{ ...manifest, source: "./plugin" }, { name: off, version, source: "./off" }] });
+  writeJson(join(path, ".claude-plugin", "plugin.json"), manifest);
+  writeJson(join(offPath, ".claude-plugin", "plugin.json"), { name: off, version });
+  const skill = join(path, "skills", "proof");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), "---\nname: proof\ndescription: Check the passive session init view\n---\nFixture only.\n");
+  writeJson(join(plugins, "installed_plugins.json"), { version: 2, plugins: { [id]: records, [offId]: [{ ...records[0], installPath: offPath }] } });
+  writeJson(join(plugins, "known_marketplaces.json"), { "fixture-market": { source: { source: "directory", path: market }, installLocation: market, lastUpdated: "2026-01-01T00:00:00.000Z" } });
+  writeJson(join(config, "settings.json"), {
+    skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false },
+    permissions: { deny: ["Read(./private-claude-policy-fixture)"] },
+    hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
+  });
 }
 
 /** Every harness the suite knows, by connector name. */

@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
+import { HERMES_NATIVE_CELLS } from "./native-hermes.js";
 import { OPENCODE_NATIVE_CELLS } from "./native-opencode.js";
 
 export type Verdict = "pass" | "fail" | "not-served" | "no-evidence";
@@ -128,7 +129,13 @@ export interface RunCtx {
   fileText?(path: string): string | undefined;
   connectOwner(): Promise<Mesh>;
   piJournals?(): ReadonlyMap<string, string>;
+  /** Every Codex seat's `session_index.jsonl` under the workspace, by seat folder, read from disk. */
+  codexSessionIndex?(): ReadonlyMap<string, string>;
   nativeObserverRefused?(seat: SeatRef, runtimeId: string): Promise<boolean>;
+  /** The temp directory the seats run with, where a Hermes seat keeps its disposable profile, and the
+   *  space they run in. */
+  readonly seatTmp?: string;
+  readonly space?: string;
 }
 
 export const CELLS: [number, string, Cell][] = [
@@ -631,7 +638,7 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const catalog = await read("catalog");
   if (!catalog.ok || catalog.data.kind !== "catalog") return cell(16, "native discovery", "fail", `native catalog: ${catalog.ok ? "wrong kind" : catalog.code}`);
   const { items } = catalog.data;
-  const available = ["mcp", "settings"].every((kind) => items.some((entry) => entry.kind === kind)) && !items.some((entry) => entry.kind === "limits");
+  const available = ["mcp", "settings", "rules", "hooks"].every((kind) => items.some((entry) => entry.kind === kind)) && !items.some((entry) => entry.kind === "limits");
   const pinnedCatalog = catalog.data.runtime.id === runtimeId && /^[A-Za-z0-9_-]{16,64}$/.test(catalog.data.revision);
   const [mcp, limits, settings, stale, usage] = await Promise.all([
     read("mcp"), read("limits"), read("settings"), call(p, "native-controls", { runtimeId: "stale-runtime", kind: "catalog" }), call<UsageOutput>(p, "usage"),
@@ -639,6 +646,8 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const mcpView = mcp.ok && mcp.data.kind === "mcp" ? mcp.data : undefined;
   const server = mcpView?.items.find((row) => row.title === "cotal" && row.connection === "connected");
   const context = usage.ok && usage.data.supported && usage.data.context !== undefined && usage.data.context.size > 0;
+  const beforeExtensions = await read("extensions");
+  const unobserved = !items.some((entry) => entry.kind === "extensions") && !beforeExtensions.ok && beforeExtensions.code === "unimplemented";
   const limitsRefused = !limits.ok && limits.code === "unimplemented";
   const mode = settings.ok && settings.data.kind === "settings" && settings.data.items.some((row) => row.setting === "permission-mode" && row.value === "default" && !row.editable);
   const write = server && mcpView && await call(p, "native-action", { runtimeId, revision: mcpView.revision, key: steerKey(), action: "mcp-disable", resourceId: server.id, args: {} });
@@ -652,10 +661,52 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
       && after.data.items.some((row) => row.id === server?.id && row.connection === "connected"));
   } finally { await second.close(); }
   const staleRefused = !stale.ok && stale.code === "failed-precondition";
+  const policy = p.providerSaw ? await structuredPolicyProof(p, runtimeId) : true;
   const quiet = p.providerSaw?.(started).length === 0 || p.providerSaw === undefined;
   const saved = p.providerSaw ? await structuredSavedReadProof(p, ctx, runtimeId, items.map(({ kind }) => kind)) : { ok: true, detail: "not observed outside fixture" };
-  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && saved.ok;
-  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}; saved reads: ${saved.detail}`);
+  const extensions = p.providerSaw ? await structuredExtensionsProof(p, ctx, runtimeId) : true;
+  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && policy && saved.ok && unobserved && extensions;
+  return cell(16, "native discovery", ok ? "pass" : "fail", `owner policy reads ${p.providerSaw ? policy : "not observed"}; catalog ${available}, pinned ${pinnedCatalog}, MCP ${Boolean(server)}, context ${context}, limits refused ${limitsRefused}, mode ${mode}, write refused ${readOnly}, second owner ${sameServer}, stale refused ${staleRefused}, quiet ${p.providerSaw ? quiet : "not observed"}; saved: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
+}
+
+async function structuredPolicyProof(p: SeatProbe, runtimeId: string): Promise<boolean> {
+  const [rules, hooks] = await Promise.all(["rules", "hooks"].map((kind) =>
+    call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind })));
+  if (!rules?.ok || rules.data.kind !== "rules" || !hooks?.ok || hooks.data.kind !== "hooks") return false;
+  const rule = rules.data.items.find((row) => row.subject === "Read" && row.effect === "deny" && row.scope === "profile");
+  const launch = rules.data.items.find((row) => row.subject === "EnterPlanMode" && row.effect === "deny" && row.scope === "session");
+  const hook = hooks.data.items.find((row) => row.event === "PreCompact" && row.scope === "profile");
+  const rows = [...rules.data.items, ...hooks.data.items];
+  return Boolean(rule && launch && hook && rows.every((row) => !row.editable && !row.actions.length) &&
+    !/private-claude-(policy|hook)-fixture/.test(JSON.stringify([rules.data, hooks.data, p.mesh.presence(p.seat), p.frames()])));
+}
+
+async function structuredExtensionsProof(p: SeatProbe, ctx: RunCtx, runtimeId: string): Promise<boolean> {
+  const started = Date.now();
+  const catalog = await call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind: "catalog" });
+  if (!catalog.ok || catalog.data.kind !== "catalog" || !catalog.data.items.some((row) => row.kind === "extensions" && !row.writable)) return false;
+  const input = { runtimeId, kind: "extensions", limit: 32 };
+  const list = await call<NativeControlsOutput>(p, "native-controls", input);
+  if (!list.ok || list.data.kind !== "extensions" || list.data.runtime.id !== runtimeId) return false;
+  const { items, revision } = list.data;
+  const plugin = items.find((row) => row.category === "plugin" && row.title === "live-claude-init-plugin");
+  const skill = items.some((row) => row.category === "skill" && row.title === "live-claude-init-plugin:proof");
+  const privateRows = !JSON.stringify(p.mesh.presence(p.seat)).includes("live-claude-init-plugin") &&
+    !JSON.stringify(p.frames()).includes("private-plugin-fixture-market");
+  const namesOnly = items.every((row) => row.scope === "session" && row.description === "Reported at session initialization." && !row.actions.length && row.title !== "live-claude-disabled-plugin" &&
+    row.enabled === undefined && row.origin === undefined && row.version === undefined) && !JSON.stringify(list).includes("private-plugin-fixture-market");
+  const first = await call<NativeControlsOutput>(p, "native-controls", { ...input, limit: 1 });
+  const next = first.ok && "nextCursor" in first.data && first.data.nextCursor &&
+    await call<NativeControlsOutput>(p, "native-controls", { ...input, limit: 1, cursor: first.data.nextCursor });
+  const paged = first.ok && first.data.kind === "extensions" && first.data.items[0]?.id === items[0]?.id &&
+    next && next.ok && next.data.kind === "extensions" && next.data.items[0]?.id === items[1]?.id && next.data.revision === first.data.revision;
+  const second = await ctx.connectOwner();
+  try {
+    const same = await call<NativeControlsOutput>({ ...p, mesh: second }, "native-controls", input);
+    const write = plugin && await call(p, "native-action", { runtimeId, revision, resourceId: plugin.id, action: "extension-enable", key: steerKey(), args: {} });
+    return Boolean(plugin && skill && namesOnly && privateRows && paged && same.ok && JSON.stringify(same.data) === JSON.stringify(list.data) &&
+      write && !write.ok && write.code === "unimplemented" && p.providerSaw?.(started).length === 0);
+  } finally { await second.close(); }
 }
 
 async function structuredSavedReadProof(p: SeatProbe, ctx: RunCtx, runtimeId: string, kinds: readonly string[]): Promise<{ ok: boolean; detail: string }> {
@@ -719,12 +770,13 @@ async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellRes
 export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<number>): Promise<CellResult[]> {
   const out: CellResult[] = [];
   const opencode = p.harness.name === "opencode";
-  const cells = opencode ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...OPENCODE_NATIVE_CELLS].sort(([a], [b]) => a - b) : CELLS;
+  const dedicated = opencode ? OPENCODE_NATIVE_CELLS : p.harness.name === "hermes" ? HERMES_NATIVE_CELLS : undefined;
+  const cells = dedicated ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...dedicated].sort(([a], [b]) => a - b) : CELLS;
   for (const [n, listed, listedRun] of cells) {
     // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones.
     const own = n >= 16 && n <= 24 ? p.harness.nativeCells?.[n] : undefined;
-    if (n === 16 && !own && !opencode && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
-    if (n >= 17 && n <= 24 && !own && !opencode && p.harness.name !== "pi") continue;
+    if (n === 16 && !own && !dedicated && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
+    if (n >= 17 && n <= 24 && !own && !dedicated && p.harness.name !== "pi") continue;
     const [name, run] = own ?? [listed, listedRun];
     if (n === 25 && !p.harness.structured && !only?.has(n)) continue;
     if (only && !only.has(n)) continue;

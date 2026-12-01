@@ -135,10 +135,11 @@ export async function deprovisionAgent(opts: {
    *  `memberChannels`. */
   memberChannels?: readonly string[];
   creds?: string;
+  tls?: boolean;
 }): Promise<DeprovisionResourceAccounting> {
   const nc = await dialerFor(opts.servers)({
     servers: opts.servers,
-    ...standaloneConnectOpts({ creds: opts.creds, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }),
+    ...standaloneConnectOpts({ creds: opts.creds, tls: opts.tls === true }),
     // This is a detached, fire-and-forget teardown — it must FAIL FAST, never hang, so the caller's
     // fail-loud `.catch` is load-bearing: no reconnect loop (a wedged broker rejects promptly instead of
     // looping silently) and a bounded initial connect. Without this a broker-down deprovision would sit
