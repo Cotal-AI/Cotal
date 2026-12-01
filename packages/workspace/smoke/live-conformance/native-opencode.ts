@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
@@ -63,6 +65,26 @@ async function mcp(p: SeatProbe): Promise<CellResult> {
   const ok = rows.some((row) => row.title === "native-live-connected" && row.connection === "connected") &&
     rows.some((row) => row.title === "native-live-unavailable" && row.connection === "failed") && rows.every((row) => row.actions.length === 0);
   return result(18, "native MCP", ok ? "pass" : "fail", `${rows.length} rows, connected and failed fixtures ${ok}, no writes`);
+}
+
+async function mcpRefresh(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "OpenCode native MCP status refresh";
+  if (!ctx.openCode243) return result(26, name, "not-served", "the MCP event fixture is qualified only on 2.4.3");
+  if (route() !== "mock") return result(26, name, "no-evidence", "the operator route does not stop MCP servers");
+  const before = await read(p, "mcp", { limit: 1 });
+  if (before.kind !== "mcp" || !before.nextCursor || before.items[0]?.connection !== "connected") {
+    return result(26, name, "fail", "the fixture did not start with a connected MCP server and a cursor");
+  }
+  const seq = p.mesh.nativeCounter?.(p.seat)?.seq;
+  if (seq === undefined) return result(26, name, "fail", "the owner did not receive a native counter");
+  writeFileSync(join(ctx.cwd, "native-live-mcp.closed"), "close");
+  const changed = await until(() => (p.mesh.nativeCounter?.(p.seat)?.seq ?? -1) > seq ? true : undefined, 5_000);
+  const after = await read(p, "mcp");
+  const status = after.kind === "mcp" && after.items.find(r => r.title === "native-live-connected")?.connection;
+  const updated = status === "failed" || status === "disconnected";
+  const stale = await refused(p, "native-controls", { kind: "mcp", cursor: before.nextCursor });
+  const ok = updated && changed && stale === "failed-precondition/not-executed" && after.revision !== before.revision;
+  return result(26, name, ok ? "pass" : "fail", `native connection closed ${updated}; owner counter advanced ${Boolean(changed)}; older cursor ${stale}`);
 }
 
 async function extensions(p: SeatProbe): Promise<CellResult> {
@@ -234,4 +256,5 @@ export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
   runReadCell(22, "native settings and permissions", settings),
   runReadCell(23, "native OpenCode goal", goal),
   runReadCell(24, "native runtime and action fences", races),
+  runReadCell(26, "OpenCode native MCP status refresh", mcpRefresh),
 ];

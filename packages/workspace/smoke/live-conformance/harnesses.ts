@@ -249,6 +249,8 @@ function opencodeNativeFixtures(cwd: string): void {
   writeFileSync(join(skill, "SKILL.md"), "---\nname: native-live-skill\ndescription: A local fixture for reading the skill catalog.\n---\nFollow the user's instructions.\n");
   writeFileSync(join(cwd, "native-live-mcp.cjs"), `
 const rl = require("node:readline").createInterface({ input: process.stdin });
+const { existsSync } = require("node:fs"), { join } = require("node:path");
+setInterval(() => { if (existsSync(join(__dirname, "native-live-mcp.closed"))) process.exit(0); }, 40).unref();
 rl.on("line", line => {
   const request = JSON.parse(line);
   if (request.id === undefined) return;

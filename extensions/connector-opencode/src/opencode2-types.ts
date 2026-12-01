@@ -8,7 +8,7 @@
  * everything OpenCode 2.x may hand it.
  */
 
-/** One event off `ctx.event.subscribe`. Same shape as `GET /api/event`. */
+/** One event off `ctx.event.subscribe`. HTTP exposes the public location without `workspaceID`. */
 export interface OpenCode2Event {
   id?: string;
   type: string;
@@ -17,6 +17,7 @@ export interface OpenCode2Event {
   /** The event's position in its aggregate's durable log, on every durable event (the
    *  `session.execution.*` lifecycle included, keyed by session). */
   durable?: { aggregateID: string; seq: number };
+  location?: { directory?: unknown; workspaceID?: unknown };
   data?: Record<string, unknown>;
 }
 

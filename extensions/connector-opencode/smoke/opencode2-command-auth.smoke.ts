@@ -278,7 +278,7 @@ const oc = createServer((req, res) => {
   req.setEncoding("utf8");
   req.on("data", (d) => (raw += d));
   req.on("end", () => {
-    if (req.method === "POST" && req.url === "/api/session") return json(res, 200, { data: { id: SID } });
+    if (req.method === "POST" && req.url === "/api/session") return json(res, 200, { data: { id: SID, location } });
     if (req.method === "GET" && req.url === "/api/command") return json(res, 200, { location, data: answerList(req.url, COMMANDS) });
     if (req.method === "GET" && req.url === "/api/mcp") return json(res, 200, { data: [] });
     if (req.method === "GET" && req.url === "/api/config") return json(res, 500, { message: "never-forward-this-value" });
@@ -451,6 +451,19 @@ try {
     verdict(failed) === "unavailable/not-executed" && verdict(nativeSibling) === "permission-denied/not-executed" &&
     !nativeWire.includes("never-forward-this-value") && calls.length === 0,
     [verdict(accounts), verdict(empty), verdict(failed), verdict(nativeSibling)]);
+  const nativeHint = () => webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`)?.nativeControls;
+  const initialHint = nativeHint();
+  const mcpEvent = { type: "mcp.status.changed", data: { server: "native-name-not-for-presence" } };
+  ctx.feed({ ...mcpEvent, location: { directory: "/work/other" } });
+  ctx.feed({ ...mcpEvent, location: { ...location, workspaceID: "another-workspace" } });
+  ctx.feed(mcpEvent);
+  await sleep(250);
+  check("OpenCode MCP events outside the launch location do not advance the owner counter",
+    initialHint !== undefined && same(nativeHint(), initialHint));
+  ctx.feed({ ...mcpEvent, location });
+  const advanced = await until(() => (nativeHint()?.seq ?? -1) > (initialHint?.seq ?? -1), 5_000);
+  check("OpenCode MCP status events in the launch location publish only the owner counter",
+    advanced && same(Object.keys(nativeHint() ?? {}), ["seq"]));
 
   const listStart = Date.now();
   const listed = await call(webEp, "commands");

@@ -10,6 +10,8 @@ interface Deps {
   version?: string;
   signal: AbortSignal;
   profileOwned: boolean;
+  /** Default local directory shared by root-session creation and the MCP inventory. */
+  mcpDirectory?(): string | undefined;
   session(): string | undefined;
   sessionReady(): Promise<string | undefined>;
   running(): boolean;
@@ -66,8 +68,12 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
     },
     event(ev) {
       const session = deps.session();
-      if (!session || ev.durable?.aggregateID !== session) return;
-      if (ev.type === "session.updated" || ev.type.startsWith("session.execution.")) {
+      const sessionChanged = session && ev.durable?.aggregateID === session &&
+        (ev.type === "session.updated" || ev.type.startsWith("session.execution."));
+      const directory = deps.mcpDirectory?.();
+      const mcpChanged = version === "2.4.3" && ev.type === "mcp.status.changed" && directory !== undefined &&
+        ev.location?.directory === directory && ev.location.workspaceID === undefined;
+      if (sessionChanged || mcpChanged) {
         generation++;
         changed?.();
       }
