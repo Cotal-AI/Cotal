@@ -186,7 +186,8 @@ principal's forbids, as an agent inherits its launcher's. A turn that a run hand
 already exists is checked for the run's actor with those inherited forbids, before the notice and
 before the brief. The starter's own access gives the run's actor nothing. Accepting
 work is not delivery. A notice not yet sent and a brief not yet handed over are checked again when
-they are released, for the principal that started the work and the exact target. A pull by the target
+they are released, for the recorded initiator of the turn, which for a run is the run's actor
+with its inherited forbids, and the exact target. A pull by the target
 does not turn the brief into a reply to that pull (`implementations/manager/src/turn-relay.ts:411-459`).
 What was already handed over is not recalled.
 
@@ -536,33 +537,34 @@ Seven rules hold for every row:
 2. **Size.** A change with no compiled effect is never refused for size. A compiled path keeps the
    precommit refusal of §15.5: when the rows a rule needs would not fit the credential, the write is
    refused, nothing is stored, and the writer is told why. A compiled set is lowered as the smaller of
-   an allow list and a wildcard with deny rows, which §15.4 permits when every bound is kept. One
-   bound is about later members: a wildcard is kept only where a target that appears later would be
-   allowed by the rules as they stand. A loss of access that nobody wrote, such as a retirement or a
-   lapse, has no write to refuse and is never left in force. Where its exact rows would not fit, the
-   authority issues a credential that fits and allows nothing the decision forbids, by leaving out
-   the whole row being narrowed. That principal then holds less than its rules allow. It is recorded
-   as not confirmed (§15.5) and shown to its owner and the space owner until someone makes room. A
-   hide is the exception: it is lowered by omission wherever the allowed set can be listed, as
-   "Hidden and absent at the broker" says, even when deny rows would be smaller. Instance
-   admission may narrow a broker route the ceiling already holds. It cannot create a missing route or
-   widen the ceiling. Denial, omission of a row and mediation are three different things and the SPEC
-   text keeps them apart. How many rows fit was measured on main for Cotal issue 11670. A managed agent
-   with no explicit grant already carries a signed credential of 14,781 B. The 16,384 B of §13.9 is
-   a reference figure that the callout path does not check: a credential of 16,385 B was issued and
-   its client connected. What refuses today is the sealed callout response at 263,168 B by default
-   and the broker's `max_payload`, and the static mint path at 65,024 B. Above the baseline, 16,384 B
-   leaves room for 9 exact posts, or 3 complete channel reads, or 5 exact DM recipients, or 2 held
-   roles, or 2 endpoint commands of three rows. A bound of 65,024 B on the signed credential leaves
-   room for 296 exact posts, or 151 complete channel reads, or 180 exact DM recipients, or 92 held
-   roles, or 68 such endpoint commands. The 263,168 B limit leaves room for about 1,074 exact posts,
-   551 complete channel reads, 335 held roles or 249 such endpoint commands. An idle connected client
-   added about 0.25 MiB to the broker's memory with a credential of 16,384 B, 0.6 MiB at 65,024 B and
-   1.6 MiB at the transport limit, measured over 64 clients as growth of the whole process. On the
-   measurement's closed set of channels, 12 exact post allows do not fit under 16,384 B even once,
-   while a wildcard with one deny that admits the same set fits 4 times. That compares sizes on a
-   fixed catalogue. The two forms are not interchangeable for a rule over names, because a wildcard
-   also covers names created later. Which bound the size rule enforces is decision 13.
+   an allow list and a wildcard with deny rows, which §15.4 permits when every bound is kept. One bound
+   is about later members: a wildcard is kept only where a target that appears later would be allowed by
+   the rules as they stand. A loss of access that nobody wrote, such as a retirement or a lapse, has no
+   write to refuse and is never left in force. Where its exact rows would not fit, the authority issues
+   a credential that fits and allows nothing the decision forbids, by leaving out the whole row being
+   narrowed. That principal then holds less than its rules allow. Its credential is fenced and usable.
+   It is recorded as reduced, which is a different state from a change whose enforcement is not
+   confirmed (§15.5), and shown to its owner and the space owner until someone makes room. A hide is the
+   exception: it is lowered by omission wherever the allowed set can be listed, as "Hidden and absent at
+   the broker" says, even when deny rows would be smaller. Instance admission may narrow a broker route
+   the ceiling already holds. It cannot create a missing route or widen the ceiling. Denial, omission of
+   a row and mediation are three different things and the SPEC text keeps them apart. How many rows fit
+   was measured on main for Cotal issue 11670. A managed agent with no explicit grant already carries a
+   signed credential of 14,781 B. The 16,384 B of §13.9 is a reference figure that the callout path does
+   not check: a credential of 16,385 B was issued and its client connected. What refuses today is the
+   sealed callout response at 263,168 B by default and the broker's `max_payload`, and the static mint
+   path at 65,024 B. Above the baseline, 16,384 B leaves room for 9 exact posts, or 3 complete channel
+   reads, or 5 exact DM recipients, or 2 held roles, or 2 endpoint commands of three rows. A bound of
+   65,024 B on the signed credential leaves room for 296 exact posts, or 151 complete channel reads, or
+   180 exact DM recipients, or 92 held roles, or 68 such endpoint commands. The 263,168 B limit leaves
+   room for about 1,074 exact posts, 551 complete channel reads, 335 held roles or 249 such endpoint
+   commands. An idle connected client added about 0.25 MiB to the broker's memory with a credential of
+   16,384 B, 0.6 MiB at 65,024 B and 1.6 MiB at the transport limit, measured over 64 clients as growth
+   of the whole process. On the measurement's closed set of channels, 12 exact post allows do not fit
+   under 16,384 B even once, while a wildcard with one deny that admits the same set fits 4 times. That
+   compares sizes on a fixed catalogue. The two forms are not interchangeable for a rule over names,
+   because a wildcard also covers names created later. Which bound the size rule enforces is decision
+   13.
 3. **Who is reissued.** Reissue follows the paths a change touches, not the rule's action. A change
    whose whole effect lies on mediated paths reissues nobody. The whole effect includes what the change
    implies through "hidden means unreachable", through inheritance from a launcher and through tags. A
@@ -605,11 +607,13 @@ Seven rules hold for every row:
      The measure is the bytes that rows caused by anyone else occupy on that credential after the
      write. A row counts as caused by someone else only when it would not be on the credential
      under the rules of the subject's owner and the space owner alone. A row that both sides support
-     is the owner's. A write by someone else that would push those bytes past their part is refused.
+     is the owner's. A write by someone else is refused when it would raise those bytes above their part,
+     or raise them at all while they are already above it.
      A change that only frees bytes is never refused for the share, and neither is any change by the
      subject's owner or the space owner. Where such a change leaves a row supported by someone else
-     alone, the credential is unchanged, nobody is reissued, and the next write by someone else is
-     measured against the new count.
+     alone, the credential is unchanged, nobody is reissued, and those bytes can then stand above
+     their part until someone frees them. A later write by someone else that does not raise them
+     passes.
    - **A rate.** The measure is the number of credentials outside the member's reach that the
      member's changes reissue in a window, each credential counted once per change. Above the rate a
      change that adds access is refused. A change that only takes access away is counted and still
@@ -890,9 +894,10 @@ from one of its callers removes that caller's `call` and `describe` rows, under 
   the rules as they stand would allow every agent launched later, the `owner` row stays and each
   forbidden agent gets a deny row for its actor on each acting command. The deny names the actor and
   every lifecycle, so it holds across the agent's restarts and reissues nobody when another agent
-  restarts. It is taken off under the alias fence of §15.5 when the alias is released. Where a forbid
-  covers agents not launched yet, as one written over `owner`, `all` or a tag can, a wildcard would
-  reach a new agent before anyone narrowed it. The `owner` row for the acting commands is then
+  restarts. It is taken off under the alias fence of §15.5 when the alias is released. Otherwise a
+  wildcard would reach a new agent before any rule allowed it. That is so when a forbid covers agents
+  not launched yet, as one written over `owner`, `all` or a tag can, and when a closed baseline admits
+  the person to agents one by one. The `owner` row for the acting commands is then
   replaced by rows that name the allowed agents with their lifecycle, and a new agent is reached only
   after the person's credential is issued again. Such a row changes when its target's lifecycle or
   the allowed set changes. A supervised restart keeps the lifecycle (§13.21) and changes nothing. A
@@ -918,11 +923,12 @@ listing of the hidden target stay hidden.
 An endpoint reached by a class row is a third case. The class address carries no owner, so one owner's
 instances cannot be left out of it. A hide or a `call` forbid that a service owner writes on their own
 instances is enforced at those instances' admission, as base §15.4 allows, and the caller keeps its
-class row. A class request can still land on such an instance and be refused there. `describe` on the
-class and scatter rails is refused the same way and before any descriptor is built, because main answers
-it for anyone (`packages/core/src/endpoint-serve.ts:625-638`) and a descriptor names the instance's
-owner. What the caller can observe is a refusal, whose reply
-subject names the answering instance and its epoch (§13.2, §13.3), and never a descriptor.
+class row. A class request can still land on such an instance and be refused there. An instance hidden
+from the caller refuses `describe` on the class and scatter rails too, before any descriptor is built,
+because main answers it for anyone (`packages/core/src/endpoint-serve.ts:625-638`) and a descriptor
+names the instance's owner. On a visible instance `describe` is decided by itself: a forbid on one
+command leaves it answered while the caller may call another. What the caller can observe is a refusal,
+whose reply subject names the answering instance and its epoch (§13.2, §13.3), and never a descriptor.
 
 So the promise of this section holds for a name the viewer holds no row on, and for a target the
 viewer reaches by name and never held. A viewer that held a row on a name and loses it to a hide
@@ -1066,11 +1072,15 @@ principal route's `grant` form does name one target and its lifecycle (§13.21),
 
 An agent's event channel and its retained payloads are keyed by owner and actor, so two agents that
 held one alias in turn share a channel name and a read key (`packages/core/src/event-channel.ts:39-42`,
-`:71-73`). The listing of the channel follows the agent that holds the alias now. A retained record
+`:71-73`). A retained record
 belongs to the agent whose lifecycle published it, resolved by the committed link for the record's
-stream incarnation and sequence, as for a message. Where an alias has had more than one holder, its
-retained records are read through the trusted history reader, which decides each record for the agent
-that published it, and a record that cannot be attributed is not served. A channel whose name has the
+stream incarnation and sequence, as for a message. Whenever a record's publisher is not the present
+holder of the alias, which includes the time when nobody holds it, the record is read through the
+trusted history reader, which decides each record for the agent that published it. A record that
+cannot be attributed is not served. The listing follows the same rule. While an agent holds the alias
+the channel is listed where that agent is visible. While nobody holds it, the channel exists for a
+viewer only through records that viewer may read, and its counts, its watermark and its history are
+computed over those records alone. A channel whose name has the
 shape of an event channel and no agent behind it is an ordinary channel of the space owner, since main
 does not reserve the prefix (`:93-103`).
 
@@ -1318,25 +1328,24 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     names, under which three channel rules fill a credential; to enforce 65,024 B, which the static mint
     path already checks; or to set no bound on the signed credential beyond what each mint path and the
     transport already refuse, which on the callout path is the sealed response at 263,168 B by default.
-    A larger credential
-    costs memory on the broker for every connection: about 0.25 MiB for an idle client at 16,384 B,
-    0.6 MiB at 65,024 B and 1.6 MiB at the transport limit, so a space of 2,000 connected agents at
-    the middle bound adds about 1.2 GiB if every credential is full. That is measured without
-    subscriptions or traffic.
-    Recommendation: enforce 65,024 B on every mint path and reword §13.9 to say so, with the precommit
-    refusal of §15.5 for a write that does not fit. Carrying such a write another way would be its own
-    enforcement path with its own cost and is not proposed. A bound is switched on per space after a
-    census of the credentials already above it, and no unchanged renewal is refused before that. Until
-    then a write that changes rows is checked against the gate base §15.4 already names, the 16,384 B of
-    §13.9. The bound also has a price in availability: a loss of access that cannot be lowered within it
-    costs the affected principal a whole row, more than the rules take, until someone makes room (rule
-    2). What the switch does with a credential above the bound is part of this decision: refuse the
-    switch until that access is narrowed, which is the recommendation, or stop that credential. The
-    chosen bound also sets the share of a credential kept for the subject's owner and how often one
-    member's writes may reissue another member's agents (rule 7 under "Enforcement"). The space that
-    others can occupy on one credential is bounded for all of them together. How often many members
-    together make one member's agents reconnect is not, and is a risk the owner accepts or asks to have
-    bounded.
+    A larger credential costs memory on the broker for every connection: about 0.25 MiB for an idle
+    client at 16,384 B, 0.6 MiB at 65,024 B and 1.6 MiB at the transport limit, so a space of 2,000
+    connected agents at the middle bound adds about 1.2 GiB if every credential is full. That is
+    measured without subscriptions or traffic. Recommendation: enforce 65,024 B on every mint path and
+    reword §13.9 to say so, with the precommit refusal of §15.5 for a write that does not fit. Carrying
+    such a write another way would be its own enforcement path with its own cost and is not proposed. A
+    bound is switched on per space after a census of the credentials already above it, and no unchanged
+    renewal is refused before that. Until then a write that changes rows is checked against the gate
+    base §15.4 already names, the 16,384 B of §13.9. The bound also has a price in availability: a loss
+    of access that cannot be lowered within it costs the affected principal a whole row, more than the
+    rules take, until someone makes room (rule 2). What the switch does with a credential above the
+    bound is part of this decision: refuse the switch until that access is narrowed, which is the
+    recommendation, or stop that credential. The chosen bound also sets the share of a credential kept
+    for the subject's owner and how often one member's writes may reissue another member's agents (rule
+    7 under "Enforcement"). The space that others can occupy on one credential is bounded for all of
+    them together, except that the owner's own change can leave more of it to them than their part,
+    since an owner's change is never refused for the share. How often many members together make one
+    member's agents reconnect is not, and is a risk the owner accepts or asks to have bounded.
 
 ## Not in this design
 
