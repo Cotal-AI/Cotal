@@ -1054,6 +1054,14 @@ export function disableFailedPersonStart(task: { prepareStop(receipt: UnitReceip
   catch { return false; }
 }
 
+/** A pre-start refusal does not own any Scheduler mutation to roll back. */
+export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare"): unknown {
+  if (!attempted) return error;
+  const disabled = rollback();
+  const native = error instanceof CommandFailure ? error.native : undefined;
+  return new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained`, { native, cause: disabled ? "disabled" : "enabled" });
+}
+
 /** Run only while the caller holds the service lock. */
 export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, resume = false): Promise<UninstallPlan> {
   const recorded = () => recordedUnit(paths, daemonHome, nativeRun, false, false, startOnly ? () => new CommandFailure("refused", "TARGET_NOT_FOUND", "no scheduled task installation is recorded for this daemon", { remedy: windowsDaemonFirstStart(daemonHome) }) : undefined);
@@ -1172,11 +1180,10 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       }
     }
   } catch (error) {
-    if (startOnly && !startAttempted) throw error;
-    const stoppedAgain = startOnly && disableFailedPersonStart(task, receipt);
-    let recovery = startOnly ? "the start was not proven" : "ownership is ambiguous; the task was not enabled";
+    if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase);
+    let recovery = "ownership is ambiguous; the task was not enabled";
     try {
-      if (!pauseAttempted) throw new Error(startOnly ? "a start does not pause the task" : "no task pause was attempted");
+      if (!pauseAttempted) throw new Error("no task pause was attempted");
       task.inspect(receipt);
       recovery = await recoverPausedTask({
         pendingEnd: task.pendingEnd,
@@ -1200,7 +1207,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       });
     } catch (recoveryError) { recovery += ` (${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)})`; }
     const restartRemedy = "inspect `cotal daemon status` and the recorded task in Task Scheduler, then run setup again. Do not clear a restart fence through a replacement connection";
-    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; ${recovery}; the generation fence, source and receipt were retained`, { ...(error instanceof CommandFailure && error.native ? { native: error.native } : {}), remedy: startOnly ? undefined : restartRemedy, cause: startOnly ? (stoppedAgain ? "disabled" : "enabled") : undefined });
+    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; ${recovery}; the generation fence, source and receipt were retained`, { ...(error instanceof CommandFailure && error.native ? { native: error.native } : {}), remedy: restartRemedy });
   } finally { clearInterval(heartbeat); socket?.destroy(); exclusion?.release(); if (startGate !== undefined) closeSync(startGate); }
 }
 

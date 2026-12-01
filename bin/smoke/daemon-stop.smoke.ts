@@ -382,31 +382,52 @@ if (process.platform === "linux") {
   handshake = undefined;
   const preStart = new Error("timed out connecting to the fixture pipe");
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
-  const { startInstalled } = await import("../daemon/install.js");
+  const { startInstalled, disableFailedPersonStart, windowsPersonStartFailure } = await import("../daemon/install.js");
+  const receipt = { v: 1 as const, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" };
+  let preStartRollbacks = 0;
   let failed: unknown;
-  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: preStart }); }
+  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: windowsPersonStartFailure(preStart, false, () => { preStartRollbacks++; return true; }) }); }
   catch (error) { failed = error; }
-  check("a Windows pipe-open failure is returned unchanged and keeps the stop marker", failed === preStart && existsSync(marker));
-  const { disableFailedPersonStart } = await import("../daemon/install.js");
+  check("a Windows pipe-open failure is returned unchanged without disabling the task and keeps the stop marker", failed === preStart && preStartRollbacks === 0 && existsSync(marker));
+  const missingAction = new Error("the replacement does not have one enabled native task instance");
+  const attemptedStart = async (initiallyEnabled: boolean, problem: Error, refuseRollback = false) => {
+    const state = { on: initiallyEnabled, rollbacks: 0 };
+    // The real adapter calls the attempt marker after ownership checks, then may enable and Run.
+    state.on = true;
+    const failure = windowsPersonStartFailure(problem, true, () => disableFailedPersonStart({ prepareStop() {
+      state.rollbacks++;
+      if (state.rollbacks !== 1) throw new Error("the outer disable must not repeat rollback");
+      if (refuseRollback) throw new Error("disable refused");
+      state.on = false;
+    } }, receipt));
+    try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: failure }); }
+    catch (error) {
+      return { ...state, code: error instanceof CommandFailure ? error.code : "", message: error instanceof Error ? error.message : String(error), remedy: error instanceof CommandFailure ? error.remedy ?? "" : "" };
+    }
+    throw new Error("failed-Start fixture unexpectedly returned success");
+  };
+  const stoppedAfterFailure = (result: Awaited<ReturnType<typeof attemptedStart>>) => result.code === "OPERATION_UNKNOWN"
+    && result.message.includes("Nothing was started") && result.message.includes("Automatic start is off") && result.message.includes("cotal daemon start")
+    && !result.message.includes("the task was not enabled") && !result.message.includes("Automatic start is on again") && existsSync(marker) && !result.on && result.rollbacks === 1;
+  const disabledTask = await attemptedStart(false, missingAction);
+  check("a failed start of a disabled task ends disabled, keeps the marker, exits 3, and names another start", stoppedAfterFailure(disabledTask), disabledTask);
+  const enabledTask = await attemptedStart(true, missingAction);
+  check("a failed start of a task that was already enabled ends disabled, keeps the marker, and exits 3", stoppedAfterFailure(enabledTask), enabledTask);
+  const unreadableStart = await attemptedStart(false, new Error("the started task's readiness could not be read"));
+  check("an unreadable Windows start of a stopped task ends disabled, keeps the marker, and exits 3", stoppedAfterFailure(unreadableStart), unreadableStart);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   let prepared = false;
-  const disabled = disableFailedPersonStart({ prepareStop() { prepared = true; } }, { v: 1, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" });
+  const disabled = disableFailedPersonStart({ prepareStop() { prepared = true; } }, receipt);
   check("the real failed-start disable turns the task off and keeps the marker", disabled === true && prepared && existsSync(marker), { disabled, prepared });
   const blocked: { on: boolean } = { on: true };
-  const kept = disableFailedPersonStart({ prepareStop() { blocked.on = false; throw new Error("disable refused"); } }, { v: 1, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" });
+  const kept = disableFailedPersonStart({ prepareStop() { blocked.on = false; throw new Error("disable refused"); } }, receipt);
   check("a failed start whose disable fails keeps the marker", kept === false && blocked.on === false && existsSync(marker), { kept, blocked: blocked.on });
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const once = (text: string, sentence: string) => text.split(sentence).length - 1 === 1;
-  const innerFailure = (cause: "disabled" | "enabled") => new CommandFailure("unknown", "OPERATION_UNKNOWN", "Windows daemon restart failed during prepare: the replacement does not have one enabled native task instance; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained", { cause });
-  let commonRead = "";
-  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: innerFailure("disabled") }); }
-  catch (error) { commonRead = error instanceof Error ? error.message : String(error); }
-  check("a failed Windows start whose disable worked says automatic start is off exactly once", once(commonRead, "Automatic start is off") && once(commonRead, "cotal daemon start") && !commonRead.includes("cotal daemon stop") && existsSync(marker), { commonRead });
-  let refusedRead = "";
-  let refusedRemedy = "";
-  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: innerFailure("enabled") }); }
-  catch (error) { refusedRead = error instanceof Error ? error.message : String(error); refusedRemedy = error instanceof CommandFailure ? error.remedy ?? "" : ""; }
-  check("a failed Windows start whose disable failed says automatic start is on exactly once and names stop and start", once(refusedRead, "Automatic start is on") && once(refusedRead, "cotal daemon stop") && once(refusedRead, "cotal daemon start") && refusedRemedy.includes("cotal daemon stop") && refusedRemedy.includes("cotal daemon start") && existsSync(marker), { refusedRead, refusedRemedy });
+  const commonRead = disabledTask.message;
+  check("a failed Windows start whose disable worked says automatic start is off exactly once", once(commonRead, "Automatic start is off") && once(commonRead, "cotal daemon start") && !commonRead.includes("cotal daemon stop") && existsSync(marker) && disabledTask.rollbacks === 1, disabledTask);
+  const rollbackRefused = await attemptedStart(true, missingAction, true);
+  check("a failed Windows start whose disable failed says automatic start is on exactly once and names stop and start", once(rollbackRefused.message, "Automatic start is on") && once(rollbackRefused.message, "cotal daemon stop") && once(rollbackRefused.message, "cotal daemon start") && rollbackRefused.remedy.includes("cotal daemon stop") && rollbackRefused.remedy.includes("cotal daemon start") && existsSync(marker) && rollbackRefused.on && rollbackRefused.rollbacks === 1, rollbackRefused);
   const bare = mkdtempSync(join(tmpdir(), "daemon-stop-absent-"));
   chmodSync(bare, 0o700);
   const barePaths = daemonPathsFor(bare, process.env);
@@ -414,14 +435,16 @@ if (process.platform === "linux") {
   let bareCode = "";
   let bareRead = "";
   let bareRemedy = "";
+  let bareCalled = false;
   try {
     await startInstalled(barePaths, bare, undefined, undefined, true, { windows: true });
   } catch (error) {
-    bareRead = error instanceof Error ? error.message : String(error);
-    bareCode = error instanceof CommandFailure ? error.code : "";
-    bareRemedy = error instanceof CommandFailure ? error.remedy ?? "" : "";
+    const failure = windowsPersonStartFailure(error, false, () => { bareCalled = true; throw new Error("a start that was not attempted must not be disabled"); });
+    bareRead = failure instanceof Error ? failure.message : String(failure);
+    bareCode = failure instanceof CommandFailure ? failure.code : "";
+    bareRemedy = failure instanceof CommandFailure ? failure.remedy ?? "" : "";
   }
-  check("a start with nothing installed keeps the not-installed refusal", bareCode === "TARGET_NOT_FOUND" && bareRead === "no scheduled task installation is recorded for this daemon" && !bareRead.includes("Automatic start") && bareRemedy.includes("cotal daemon install") && bareRemedy.includes("cotal daemon serve") && !bareRemedy.includes("cotal daemon stop"), { bareCode, bareRead, bareRemedy });
+  check("a start with nothing installed keeps the not-installed refusal", bareCode === "TARGET_NOT_FOUND" && bareRead === "no scheduled task installation is recorded for this daemon" && !bareRead.includes("Automatic start") && bareRemedy.includes("cotal daemon install") && bareRemedy.includes("cotal daemon serve") && !bareRemedy.includes("cotal daemon stop") && !bareCalled, { bareCode, bareRead, bareRemedy, bareCalled });
   const missingUnit = join(bare, process.platform === "win32" ? "service-task.xml" : "missing-unit.service");
   const mechanism = process.platform === "win32" ? "scheduled-task" : process.platform === "darwin" ? "launchd-agent" : "systemd-user";
   writeFileSync(join(bare, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism, daemonHome: bare, unit: "fixture", unitPath: missingUnit, unitSha256: "0".repeat(64), installedAt: "2026-11-25T00:00:00Z" })}\n`);
