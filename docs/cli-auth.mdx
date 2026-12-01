@@ -347,9 +347,9 @@ Signing in as a different account at the same provider removes the previous acco
 spaces and deletes their sentinel credential files even if those files are still under an earlier
 owner key. A file another registration still uses stays. Manual registrations and their files stay. A
 file that cannot be deleted is named, and the login exits 4 (`OPERATION_PARTIAL`) after signing in.
-The previous account's resumable conversation approvals stay active at their space authorities until
-that account signs in again and runs `cotal logout` or revokes them there, and `cotal login` prints
-how many remain.
+Conversation approvals for the previous account stay active at their space authorities until that
+account signs in again and runs `cotal logout` or revokes them there. `cotal login` counts those
+approvals and approvals at the same provider whose account was not recorded.
 After a login, every command on that mesh works under your identity: each connect takes a fresh IdP
 proof, exchanges it locally for a short-lived bearer, and is authorized against the actor
 ledger at connect time. A rate-limited `/token` read retries once when the IdP supplies a valid
@@ -628,7 +628,8 @@ flow requires approval and refuses `--no-input` before requesting a device sessi
 Bare `logout` chooses among cached providers. A single cached provider is unambiguous; scripts
 with multiple providers must select one with `--idp`. `logout --json` and `--plain` report the
 same result. No cached session is a local no-op, not proof that all provider sessions are gone.
-Sign-out first attempts to retire resumable conversations at their spaces. Provider revocation
+Sign-out first attempts to retire saved conversations at their spaces, including older approvals
+without a resume proof or a recorded account. Provider revocation
 must return before local login and registry cleanup. If revocation is unconfirmed the login is retained
 for retry, and the refusal names `--local`; a later cleanup failure is partial and keeps the
 confirmed server outcome. `logout --local` clears this machine's cached login and that account's
@@ -763,15 +764,17 @@ layout a backup of the Cotal home includes the proof and key. Together with the 
 machine identity, those files can derive the actor credential for the ordinary exchange until it
 is revoked. Protect the backup as a credential. Disconnect conversations you no longer use. An
 approval can last until disconnect, sign-out or revocation, with no idle expiry on the client.
-`cotal logout` attempts to retire the account's resumable conversations before clearing its login
-and registrations. It names any retirement it cannot confirm. Resume requires an unexpired local
+`cotal logout` attempts to retire saved conversations for that account and provider, including records
+without a known account, before clearing its login and registrations. It names any retirement it cannot confirm. Resume requires an unexpired local
 sign-in for the account that requested the approval. `cotal meshes rm` and `cotal space forget`
 leave the resumable identities live at their authorities.
 
-`cotal app-identity reap` retires the selected mesh's saved conversations whose server process no
-longer exists, except when they hold an approval the space supports resuming. The connector runs it
-after each signed-in connection, so a connection never waits for that cleanup. Like `agent-bearer`,
-it skips the connector-seed boot gate.
+`cotal app-identity reap` checks saved records for the selected mesh whose server process no longer
+exists. It clears unclaimed requests after exact recovery and leaves issued approvals in force.
+For issued approvals without a resume proof, it discards the raw exchange secret while keeping
+the material needed for exact retirement. Clean plugin shutdown also discards that raw secret.
+The connector runs the check after each signed-in connection, so a connection never waits for it.
+Like `agent-bearer`, it skips the connector-seed boot gate.
 
 
 ## auth revoke-credential [#auth-revoke-credential]

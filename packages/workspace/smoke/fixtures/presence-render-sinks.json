@@ -6374,7 +6374,7 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote))",
+      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote), \"retire\")",
       "class": "non-render/control",
       "rationale": "Revalidates recovered credentials, request binding, selection and approval against the retirement authority; no presence or progress text is produced."
     },

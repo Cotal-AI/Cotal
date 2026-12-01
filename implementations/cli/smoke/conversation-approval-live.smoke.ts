@@ -219,7 +219,8 @@ try {
   const saved = JSON.parse(readFileSync(join(home, "app-identities", dir!, "identity.json"), "utf8"));
   await check("a new request answers pending through the CLI with no credential, secret or path, and nothing is issued", () => {
     assert.equal(first.code, 1);
-    assert.deepEqual(Object.keys(first.reply).sort(), ["approval", "ok", "pending", "proposed", "requestId"]);
+    assert.deepEqual(Object.keys(first.reply).sort(), ["approval", "ok", "pending", "proposed", "requestId", "watchOnly"]);
+    assert.equal(first.reply.watchOnly, true);
     assert.equal(first.reply.pending, true);
     assert.equal(first.reply.requestId, saved.requestId);
     assert.equal(first.reply.approval.url, `${base}/approve/${first.reply.approval.id}`);
@@ -570,7 +571,7 @@ try {
     const refused = await cli({ name: "HELD-NAME", space: SPACE, session: "session-name-replacement", events: true });
     const body = posts.at(-1)!;
     assert.equal(refused.reply.refused, "refused");
-    assert.match(refused.reply.error, /name is already held/);
+    assert.match(refused.reply.error, /name is in use, and the earlier conversation still holds it/);
     assert.equal(savedFor(body.requestId), undefined);
     assert(!refused.out.includes("server-secret-canary"));
     const command = ["app-identity", "provision", "--require-approval", "--space", SPACE,
@@ -604,7 +605,7 @@ try {
       const refused = await cli({ name: `held-${state}`, space: SPACE, session, events: true });
       const oldRequest = posts.at(-1)!.requestId;
       assert.equal(refused.reply.refused, undefined);
-      assert.match(refused.reply.error, /name is already held/);
+      assert.match(refused.reply.error, /name is in use, and the earlier conversation still holds it/);
       assert(!refused.out.includes("server-secret-canary") && !refused.out.includes("foreign.example"));
       assert(savedFor(oldRequest));
       if (state === "retiring") {
@@ -768,11 +769,12 @@ try {
     writeFileSync(join(unreadable, "identity.json"), "not JSON", { mode: 0o600 });
     const refused = await cli({ name: "moved", space: SPACE, session, events: true });
     assert.equal(refused.code, 1);
-    assert.equal(refused.reply.refused, "refused");
-    assert.match(refused.reply.error, /name is already held/);
+    assert.equal(refused.reply.refused, "refused", refused.out);
+    assert.match(refused.reply.error, /name is in use, and the earlier conversation still holds it/);
     assert.equal(deletes, before, "no retirement credential goes to the replacement");
     const preserved = join(home, "app-identities", `unconfirmed-${record.requestId}`, "identity.json");
     assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), record);
+    assert.equal(readFileSync(join(dirname(preserved), "actor.token"), "utf8"), record.token);
     const nextTarget = await resolveTargetOrThrow({ space: SPACE });
     const next = await pendingOf(provisionUserApp(nextTarget, "another-name", session, true));
     decide(next.requestId, { approve: EMPTY });

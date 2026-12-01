@@ -51,7 +51,7 @@ export interface ConversationSignOut extends Extension {
    *  Return one entry per candidate whose exact retirement could not be confirmed. An empty
    *  list means the scan found no unconfirmed retirements, not that other identities were stopped. */
   retire(opts: { dir: string; idp: string; accountKey?: string }): Promise<readonly UnconfirmedConversation[]>;
-  /** Count saved resumable conversation approvals bound to `accountKey` at `idp`. */
+  /** Count issued conversations at `idp` bound to `accountKey` or without a recorded account. */
   count?(opts: { dir: string; idp: string; accountKey: string }): number;
 }
 
