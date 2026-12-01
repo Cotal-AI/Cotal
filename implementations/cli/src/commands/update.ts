@@ -23,6 +23,7 @@ import {
   UPDATE_HOUR_MS,
   recordOperationContext,
   recordUpdateCompletion,
+  clearUpdateRefusal,
   recordUpdateDeferral,
   recordUpdateReleaseHold,
   recordUpdateRefusal,
@@ -678,7 +679,8 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
     }
     reportConnectorAccessRestored(rt, permissionsRestored);
     if (await reportWithoutConnectorReconciliation(current, rt, target, hadUpdateRecovery || promotionRecovered)) {
-      recordUpdateCompletion(current, "up to date", true);
+      if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(current, "up to date", true);
+      else if (rt.isCurrent?.()) clearUpdateRefusal(current, "up to date");
       reportVersion(current, latest.version, rt, false);
       return 0;
     }
@@ -690,9 +692,9 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
           recordUpdateReplacement(current);
           recordUpdateCompletion(current, `reconciliation failed at ${current}`, false);
         }
-      } else if (reconciled) {
+      } else if (reconciled && rt === updateRuntime) {
         recordUpdateCompletion(current, `updated to ${current}`, true);
-      }
+      } else if (reconciled) clearUpdateRefusal(current, `updated to ${current}`);
       reportVersion(current, latest.version, rt, reconciled);
       return reconciled ? 0 : 1;
     }, true);

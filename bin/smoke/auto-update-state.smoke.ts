@@ -3,7 +3,7 @@ import strictAssert from "node:assert/strict";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { automaticUpdates } from "../daemon/auto-update.js";
@@ -74,18 +74,37 @@ try {
  } finally { Object.defineProperty(process, "platform", platform); }
 } finally { await updater.close(); rmSync(home, { recursive: true, force: true }); }
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
- const fresh = mkdtempSync(join(tmpdir(), "autoupd-fresh-"));
- process.env.COTAL_HOME = fresh;
  process.env.npm_config_registry = "http://127.0.0.1:1";
- chmodSync(fresh, 0o500);
- const reports: string[] = [];
- const unsaved = automaticUpdates({ version: "1.0.0", eligible: () => false, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
+ const fresh = (label: string) => {
+  const home = mkdtempSync(join(tmpdir(), `autoupd-${label}-`));
+  process.env.COTAL_HOME = home;
+  chmodSync(home, 0o500);
+  const reports: string[] = [];
+  const updater = automaticUpdates({ version: "1.0.0", eligible: () => false, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
+  assert.match(reports.join("\n"), /automatic updates paused/, `${label}: the first attempt write failed`);
+  return { home, updater, attempt: join(home, "update-attempt.json") };
+ };
+ const tick = () => new Promise(resolve => setTimeout(resolve, 31_000));
+ const blocked = fresh("blocked");
+ const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
  try {
-  assert.match(reports.join("\n"), /automatic updates paused/, "the first attempt write failed");
-  chmodSync(fresh, 0o700);
-  await new Promise(resolve => setTimeout(resolve, 31_000));
-  assert.equal(existsSync(join(fresh, "update-attempt.json")), true, "the scheduler saves its attempt record once the home accepts writes");
-  assert.ok(unsaved.status().nextAttempt, "a failed first attempt write does not pause automatic updates until a restart");
- } finally { await unsaved.close(); chmodSync(fresh, 0o700); rmSync(fresh, { recursive: true, force: true }); }
+  // A read-only home also blocks the registry lock, so native custody is the observation this cell can see.
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  try { await tick(); } finally { Object.defineProperty(process, "platform", platform); }
+  assert.match(blocked.updater.status().lastResult, /launchd automatic update custody unresolved/, "custody is still observed while the record cannot be saved");
+  assert.equal(existsSync(blocked.attempt), false);
+  chmodSync(blocked.home, 0o700);
+  await tick();
+  assert.equal(existsSync(blocked.attempt), true, "the scheduler saves its attempt record once the home accepts writes");
+  assert.ok(blocked.updater.status().nextAttempt, "a failed first attempt write does not pause automatic updates until a restart");
+ } finally { await blocked.updater.close(); chmodSync(blocked.home, 0o700); rmSync(blocked.home, { recursive: true, force: true }); }
+ const raced = fresh("raced");
+ try {
+  chmodSync(raced.home, 0o700);
+  const published = `${JSON.stringify({ version: "2.0.0", failures: 1, result: "published by another writer", next: Date.now() + 3600_000 })}\n`;
+  writeFileSync(raced.attempt, published);
+  await tick();
+  assert.equal(readFileSync(raced.attempt, "utf8"), published, "a record another writer published is never replaced");
+ } finally { await raced.updater.close(); rmSync(raced.home, { recursive: true, force: true }); }
 }
 emitSentinel({ passed: counted.cells(), failed: 0 });

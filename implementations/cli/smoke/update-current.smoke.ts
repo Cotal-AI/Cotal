@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
-import { claimGlobalNpmUpdateLock, processGroupMembers, processStartToken, readProcessCommand, recoveryProcessStartToken, withWindowsUpdateIdentity } from "@cotal-ai/workspace";
+import { claimGlobalNpmUpdateLock, processGroupMembers, processStartToken, readProcessCommand, recordUpdateRefusal, recoveryProcessStartToken, withWindowsUpdateIdentity } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { executeUpdate, updateRuntime, type UpdateRuntime } from "../src/commands/update.js";
 import { collectUpdateCaches } from "../src/commands/update-caches.js";
@@ -99,13 +99,37 @@ const rt: UpdateRuntime = {
 assert.equal(await executeUpdate(true, rt), 0, "current package closure with no newer release succeeds");
 assert.deepEqual(effects, []);
 assert.ok(output.some(line => line.includes("installed package closure is current")) && !output.some(line => line.includes("Run `cotal update` to repair connector integrations")), "a current no-op reports its observed current package closure without inventing connector repair work");
-for (const closure of ["current", "reconciled"] as const) {
-  const attempt = join(process.env.COTAL_HOME!, "update-attempt.json");
-  writeFileSync(attempt, JSON.stringify({ version: "0.13.1", failures: 0, result: "This installation cannot update itself from this account", next: Number.MAX_SAFE_INTEGER }));
-  const manual: UpdateRuntime = { ...rt, isCurrent: () => closure === "current", reportRunningManager: async () => "none", reconcile: async () => {},
-    refreshConnectors: async () => {}, refreshClients: async () => [], extensions: () => [], claimUpdatePass: () => () => {}, out: () => {}, err: () => {} };
-  assert.equal(await executeUpdate(true, manual), 0, closure);
-  assert.ok(JSON.parse(readFileSync(attempt, "utf8")).next < Number.MAX_SAFE_INTEGER, `a manual --self with a ${closure} closure ends the automatic-update pause`);
+{
+  const home = process.env.COTAL_HOME!, attempt = join(home, "update-attempt.json");
+  const refusal = "This installation cannot update itself from this account: EACCES; no changes were made";
+  const windowsPause = "The last automatic update was interrupted. Restart the computer or run `cotal update` to clear it.";
+  const manual = (closure: "current" | "reconciled" | "deferred"): UpdateRuntime => ({ ...rt, isCurrent: () => closure === "current",
+    canDeferConnectorBootstrap: () => closure === "deferred", reportRunningManager: async () => "none", reconcile: async () => {},
+    refreshConnectors: async () => {}, refreshClients: async () => [], extensions: () => [], claimUpdatePass: () => () => {}, out: () => {}, err: () => {} });
+  const refuse = () => { process.env.COTAL_AUTO_UPDATE = "1"; try { recordUpdateRefusal("0.13.1", refusal); } finally { delete process.env.COTAL_AUTO_UPDATE; } };
+  for (const closure of ["current", "reconciled"] as const) {
+    refuse();
+    assert.equal(await executeUpdate(true, manual(closure)), 0, closure);
+    assert.ok(JSON.parse(readFileSync(attempt, "utf8")).next < Number.MAX_SAFE_INTEGER, `a manual --self with a ${closure} closure ends the refusal pause`);
+  }
+  refuse();
+  const paused = readFileSync(attempt, "utf8");
+  assert.equal(await executeUpdate(true, manual("deferred")), 0);
+  assert.equal(readFileSync(attempt, "utf8"), paused, "a deferred connector bootstrap is not a verified completion");
+  const custody = JSON.stringify({ version: "0.13.1", failures: 0, result: windowsPause, next: Number.MAX_SAFE_INTEGER });
+  writeFileSync(attempt, custody);
+  writeFileSync(join(home, "update-windows.json"), JSON.stringify({ nonce: "a".repeat(32) }));
+  assert.equal(await executeUpdate(true, manual("current")), 0);
+  assert.equal(readFileSync(attempt, "utf8"), custody, "a Windows interruption pause is left to its own custody");
+  assert.equal(existsSync(join(home, "update-windows-clear.json")), false, "no Windows clearance is issued");
+  rmSync(join(home, "update-windows.json"));
+  rmSync(attempt);
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    chmodSync(home, 0o500);
+    try { assert.equal(await executeUpdate(true, manual("current")), 0, "an ordinary current no-op needs no write to the Cotal home"); }
+    finally { chmodSync(home, 0o700); }
+  } else assert.equal(await executeUpdate(true, manual("current")), 0);
+  assert.equal(existsSync(attempt), false, "an ordinary current no-op writes no attempt record");
 }
 for (const [label, env, target, recovering] of [
   ["fresh", {}, {}, false], ["recovery", {}, {}, true], ["automatic", { COTAL_AUTO_UPDATE: "1" }, {}, false],

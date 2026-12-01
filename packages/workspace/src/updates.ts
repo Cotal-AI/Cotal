@@ -168,11 +168,19 @@ export function recordUpdateReleaseHold(version: string, next: number): void {
   save("update-attempt.json", { version, failures: previous?.version === version ? previous.failures ?? 0 : 0, result: "waiting for release hold", next });
 }
 
-/** Record an automatic attempt this account cannot make. No retry is scheduled until a successful manual update records a new result. */
+/** Record an automatic attempt this account cannot make. No retry is scheduled until a successful manual update clears it. */
 export function recordUpdateRefusal(version: string, reason: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
   const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
-  save("update-attempt.json", { version, failures: previous?.failures ?? 0, result: reason, next: Number.MAX_SAFE_INTEGER });
+  save("update-attempt.json", { version, failures: previous?.failures ?? 0, result: reason, refused: reason, next: Number.MAX_SAFE_INTEGER });
+}
+
+/** A verified manual update ends a refusal pause it recorded itself. Any other attempt record, readable or not, is left as it is. */
+export function clearUpdateRefusal(version: string, result: string): void {
+  let previous: { refused?: unknown; result?: unknown; next?: unknown } | undefined;
+  try { previous = readRecord("update-attempt.json") as typeof previous; } catch { return; }
+  if (typeof previous?.refused !== "string" || previous.result !== previous.refused || previous.next !== Number.MAX_SAFE_INTEGER) return;
+  save("update-attempt.json", { version, failures: 0, result, next: Date.now() + 86400_000 });
 }
 
 /** Keep a tombstone so completion is an atomic write, rather than an unlink race. */
