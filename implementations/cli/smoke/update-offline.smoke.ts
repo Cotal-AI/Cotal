@@ -217,7 +217,8 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
     requests.push(path);
     if (refuse) return req.socket.destroy();
     if (path === "/tmux.tgz") return res.end(archive);
-    res.setHeader("content-type", "application/json");
+    res.setHeader("content-type", req.headers.accept?.includes("install-v1") ? "application/vnd.npm.install-v1+json" : "application/json");
+    res.setHeader("vary", "Accept");
     if (path === `/${operator}`) res.end(JSON.stringify({ name: operator, "dist-tags": { latest: current }, versions: {
       [current]: { name: operator, version: current, dist: { tarball: `${origin}/tmux.tgz`, integrity } },
     } }));
@@ -261,7 +262,7 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
     await new Promise<void>((resolve, reject) => registry.once("error", reject).listen(0, "127.0.0.1", resolve));
     origin = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
     for (const cell of ["bundled-offline", "bundled-refused", "cache-miss", "cache-hit", "cache-missing-integrity",
-      "cache-mismatch", "cache-write-failure", "cache-same-version-damage", "plain-missing-integrity", "plain-mismatch", "plain-cache-hit"] as const) {
+      "cache-mismatch", "cache-write-failure", "cache-same-version-damage", "cache-install-only", "plain-missing-integrity", "plain-mismatch", "plain-cache-hit", "plain-install-only"] as const) {
       const home = join(root, cell), config = join(home, "config"), tmp = join(home, "tmp");
       for (const dir of [home, config, tmp]) mkdirSync(dir, { mode: 0o700 });
       const env = { ...clean, HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp,
@@ -276,7 +277,8 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
       });
       const plain = cell.startsWith("plain-"), hasOperator = plain || cell.startsWith("cache-");
       const mismatch = cell.endsWith("-mismatch");
-      const fixed = cell === "cache-hit" || cell === "cache-same-version-damage" || cell === "plain-cache-hit";
+      const installOnly = cell.endsWith("-install-only");
+      const fixed = installOnly || cell === "cache-hit" || cell === "cache-same-version-damage" || cell === "plain-cache-hit";
       const initialOperator = cell === "cache-same-version-damage" ? current : old;
       const extensionRoot = join(config, "cotal", "extensions"), seed = join(config, "cotal", "seed");
       mkdirSync(extensionRoot, { recursive: true, mode: 0o700 });
@@ -313,7 +315,13 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
         integrity = cell.includes("missing-integrity") ? undefined : `sha512-${digest.toString("base64")}`;
         const warmStart = requests.length;
         if (cell !== "cache-miss") {
-          await npm("cache", "add", `${operator}@${current}`);
+          if (installOnly) {
+            const warm = join(home, "warm");
+            mkdirSync(warm);
+            writeFileSync(join(warm, "package.json"), '{"name":"warm","private":true}');
+            await npm("install", "--prefix", warm, "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund", `${operator}@${current}`);
+          } else await npm("cache", "add", `${operator}@${current}`);
+          assert.ok(requests.slice(warmStart).includes(`/${operator}`));
           assert.ok(requests.slice(warmStart).includes("/tmux.tgz"));
         }
         if (mismatch || cell === "cache-miss") {
@@ -326,7 +334,7 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
           } else assert.equal(existsSync(content), false);
         }
         // Keep the packument in the same cache even when only the tarball is cold.
-        await npm("view", `${operator}@${current}`, "--prefer-online", "--json");
+        if (!installOnly) await npm("view", `${operator}@${current}`, "--prefer-online", "--json");
       }
       const before = await run(["runtimes", "--plain"]);
       if (hasOperator && initialOperator === old) {
@@ -369,7 +377,7 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
         assert.equal(existsSync(join(selectedOperator, "partial-write")), false);
         assert.equal(existsSync(join(dirname(selectedRoot), ".extensions-promotion.json")), false);
       } else assert.doesNotMatch(repaired.stdout, /Extension reconciliation remains/);
-      assert.match(repaired.stdout, /Connector integrations in their harnesses and the local seed generation still need reconciliation\. Run `[^`]+ update` to finish\./);
+      assert.match(repaired.stdout, /Connector integrations in their harnesses and the local seed generation still need reconciliation\. Run `[^`]+ update` with registry access to finish\./);
       assert.equal(JSON.parse(readFileSync(harness, "utf8")).plugins["cotal@cotal-mesh"][0].version, old);
       assert.equal(JSON.parse(readFileSync(join(dirname(selectedRoot), "seed", "stamp.json"), "utf8")).generation, old);
       const version = await run(["--version"]);

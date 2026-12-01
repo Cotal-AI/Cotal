@@ -18,7 +18,7 @@ export function releaseArchiveMetadata(json: string, name: string, version: stri
   }
 }
 
-/** Use npm's strongest supported SRI digest, never a weaker digest in a multi-hash value. */
+/** Use npm's strongest supported SRI digest (SHA-1 is the legacy last choice), never a weaker digest in a multi-hash value. */
 export function archiveDigests(integrity: string): { algorithm: string; digest: string }[] {
   const hashes = integrity.trim().split(/\s+/).flatMap(value => {
     const match = /^(sha512|sha384|sha256|sha1)-([A-Za-z0-9+/]+={0,2})(?:\?\S*)?$/.exec(value);

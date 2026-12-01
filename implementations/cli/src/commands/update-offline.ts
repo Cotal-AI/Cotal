@@ -108,7 +108,7 @@ export async function reconcileOfflineSkew(current: string, rt: UpdateRuntime, a
   let generation: string | undefined;
   try { generation = readStamp()?.generation; }
   catch { /* An unreadable stamp cannot establish a completed seed. */ }
-  if (generation !== current) rt.out(displayRemedy("Connector integrations in their harnesses and the local seed generation still need reconciliation. Run `cotal update` to finish."));
+  if (generation !== current) rt.out(displayRemedy("Connector integrations in their harnesses and the local seed generation still need reconciliation. Run `cotal update` with registry access to finish."));
 }
 
 /** Repair damaged bundled connectors and first-party npm packages without activating a new generation. */

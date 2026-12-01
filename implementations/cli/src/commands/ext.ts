@@ -292,12 +292,17 @@ export interface ExtensionInstallRequest {
 }
 
 const cacheOnly = ["--offline", "--update-notifier=false"];
+const cacheMetadataFlags = [...cacheOnly, "--json", "--logs-max=0"];
 
-/** npm also stores tarballs by integrity without keeping an HTTP response for their URL. */
-function copyCachedArchive(path: string, digests: ReturnType<typeof archiveDigests>): boolean {
+function configuredNpmCache(): string | undefined {
   const config = runNpm(["config", "get", "cache", "--json=false", "--logs-max=0", ...cacheOnly]);
   const cache = config.stdout.replace(/\r?\n$/, "");
-  if (config.status !== 0 || !isAbsolute(cache) || /[\r\n\0]/.test(cache)) return false;
+  if (config.status === 0 && isAbsolute(cache) && !/[\r\n\0]/.test(cache)) return cache;
+}
+
+/** npm also stores tarballs by integrity without keeping an HTTP response for their URL. */
+function copyCachedArchive(path: string, cache: string | undefined, digests: ReturnType<typeof archiveDigests>): boolean {
+  if (!cache) return false;
   for (const { algorithm, digest } of digests) {
     const hex = Buffer.from(digest, "base64").toString("hex");
     if (hex.length < 6) continue;
@@ -310,20 +315,45 @@ function copyCachedArchive(path: string, digests: ReturnType<typeof archiveDiges
   return false;
 }
 
-/** npm resolves metadata and bytes from its configured cache. Install only the private file we checked. */
-async function verifiedCachedArchive(stage: string, pkg: string, version: string) {
+/** Resolve the cached install packument without unpacking archives or running scripts. */
+async function cachedInstallMetadata(stage: string, pkg: string, version: string) {
+  const dir = mkdtempSync(join(stage, "metadata-"));
   const spec = `${pkg}@${version}`;
-  const flags = [...cacheOnly, "--json", "--logs-max=0"];
-  const view = await runNpmAsync(["view", spec, ...flags]);
-  if (view.status !== 0) throw new Error(`metadata for ${spec} is unavailable: ${npmInstallFailure(view.error ?? view.stderr, view.scrub)}`);
-  const { dist } = releaseArchiveMetadata(view.stdout, pkg, version);
+  try {
+    writeFileSync(join(dir, "package.json"), '{"name":"cotal-extension-resolution","private":true}\n');
+    const result = await runNpmAsync(["install", spec, "--prefix", dir, "--package-lock-only", "--package-lock=true", "--lockfile-version=3",
+      "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", "--dry-run=false", ...cacheMetadataFlags]);
+    if (result.status !== 0) {
+      const code = /^npm (?:error|ERR!) code ([A-Z0-9_]+)\b/m.exec(result.stderr)?.[1];
+      throw new Error(`metadata for ${spec} is unavailable${code ? `: npm ${code}` : ""}`);
+    }
+    try {
+      const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8")) as {
+        packages?: Record<string, { name?: unknown; version?: unknown; resolved?: unknown; integrity?: unknown; link?: unknown }>;
+      };
+      const entry = lock.packages?.[`node_modules/${pkg}`];
+      if (entry && !entry.link && (entry.name === undefined || entry.name === pkg) && entry.version === version &&
+          typeof entry.resolved === "string" && typeof entry.integrity === "string")
+        return { tarball: entry.resolved, integrity: entry.integrity };
+    } catch { /* Missing or unreadable resolution is not trustworthy metadata. */ }
+    throw new Error(`metadata for ${spec} is incomplete or invalid`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/** npm resolves metadata and bytes from its configured cache. Install only the private file we checked. */
+async function verifiedCachedArchive(stage: string, cache: string | undefined, pkg: string, version: string) {
+  const spec = `${pkg}@${version}`;
+  const view = await runNpmAsync(["view", spec, ...cacheMetadataFlags]);
+  if (view.status !== 0 && !/\bENOTCACHED\b/.test(view.stdout + view.stderr))
+    throw new Error(`metadata for ${spec} is unavailable: ${npmInstallFailure(view.error ?? view.stderr, view.scrub)}`);
+  const dist = view.status === 0 ? releaseArchiveMetadata(view.stdout, pkg, version).dist : await cachedInstallMetadata(stage, pkg, version);
   const digests = archiveDigests(dist.integrity);
   if (!/^https?:\/\//i.test(dist.tarball) || !digests.length) throw new Error(`metadata for ${spec} is incomplete or invalid`);
   const dir = mkdtempSync(join(stage, "archive-"));
   const local = join(dir, `${pkg.slice(1).replace("/", "-")}-${version}.tgz`);
-  if (!copyCachedArchive(local, digests)) {
+  if (!copyCachedArchive(local, cache, digests)) {
     // Read the cached HTTP response without asking npm for a second packument representation.
-    const packed = await runNpmAsync(["pack", dist.tarball, "--ignore-scripts", "--dry-run=false", "--pack-destination", dir, ...flags]);
+    const packed = await runNpmAsync(["pack", dist.tarball, "--ignore-scripts", "--dry-run=false", "--pack-destination", dir, ...cacheMetadataFlags]);
     if (packed.status !== 0) {
       const code = /^npm (?:error|ERR!) code ([A-Z0-9_]+)\b/m.exec(packed.stderr)?.[1];
       throw new Error(`archive for ${spec} could not be verified${code ? `: npm ${code}` : ""}`);
@@ -344,8 +374,9 @@ async function cachedUpdateArchives(stage: string, requests: readonly ExtensionI
   const offline = forced || (update && releases.length > 0 && process.env.COTAL_AUTO_UPDATE !== "1"
     && runNpm(["config", "get", "offline", "--json=false", "--logs-max=0", "--update-notifier=false"]).stdout.trim() === "true");
   const archives = new Map<string, CachedArchive>();
+  const cache = offline && releases.length > 0 ? configuredNpmCache() : undefined;
   if (offline) for (const { pkg, spec } of releases) {
-    try { archives.set(pkg, await verifiedCachedArchive(stage, pkg, spec.slice(pkg.length + 1))); }
+    try { archives.set(pkg, await verifiedCachedArchive(stage, cache, pkg, spec.slice(pkg.length + 1))); }
     catch (error) {
       const detail = `extension set npm install failed: ${oneLine((error as Error).message)}`;
       if (forced) throw new Error(detail);
@@ -360,12 +391,14 @@ async function cachedUpdateArchives(stage: string, requests: readonly ExtensionI
 function recordRegistryArchives(prefix: string, archives: ReadonlyMap<string, CachedArchive>): void {
   if (!archives.size) return;
   const manifestPath = join(prefix, "package.json"), lockPath = join(prefix, "package-lock.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { dependencies: Record<string, string> };
-  const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages: Record<string, { dependencies?: Record<string, string>; integrity?: string; resolved?: string }> };
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { dependencies?: Record<string, string> };
+  const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages?: Record<string, { dependencies?: Record<string, string>; integrity?: string; resolved?: string }> };
   for (const [pkg, archive] of archives) {
     // Keep the installed dependency and lock registry-based, not bound to a deleted staging file.
-    manifest.dependencies[pkg] = lock.packages[""]!.dependencies![pkg] = archive.version;
-    const entry = lock.packages[`node_modules/${pkg}`]!;
+    const root = lock.packages?.[""]?.dependencies;
+    const entry = lock.packages?.[`node_modules/${pkg}`];
+    if (!manifest.dependencies || !root || !entry) throw new Error(`staged extension lock is missing ${pkg}`);
+    manifest.dependencies[pkg] = root[pkg] = archive.version;
     entry.resolved = archive.tarball;
     entry.integrity = archive.integrity;
   }

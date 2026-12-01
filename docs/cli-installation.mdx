@@ -627,7 +627,7 @@ It uses the installed CLI's bundled payloads and verifies cached first-party ope
 against the integrity values in npm's cached metadata. Plain `cotal update` uses the same check
 when npm is offline. If an archive or its integrity value is missing, or the bytes do not match,
 the command leaves that extension unchanged and names it. For self-update, it also prints the
-retry command. If the seed generation is still old, run `cotal update` to complete seeding and
+retry command. If the seed generation is still old, run `cotal update` with registry access to complete seeding and
 refresh the connector copies used by your harnesses.
 Before the lookup, the updater can still recover an interrupted update or finish a pending
 extension promotion. It reports a completed promotion separately. Run the command with npm offline
