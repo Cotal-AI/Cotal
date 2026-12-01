@@ -565,12 +565,12 @@ Seven rules hold for every row:
    once the loss itself is confirmed as §15.5 requires, with the old credential revoked, its connections
    evicted and its consumers fenced. Until then nothing is issued. After that the principal is recorded
    as confirmed with reduced access, which is a different state from not confirmed, and what it lost is
-   shown to its owner and the space owner until someone makes room. A hide is the exception: it is
-   lowered by omission wherever the allowed set can be listed, as "Hidden and absent at the broker"
-   says, even when deny rows would be smaller. Instance admission may narrow a broker route the ceiling
-   already holds. It cannot create a missing route or widen the ceiling. Denial, omission of a row and
-   mediation are three different things and the SPEC text keeps them apart. How many rows fit was
-   measured on main for Cotal issue
+   shown to its owner and the space owner, projected like any other answer, until someone makes room. A
+   hide is the exception: it is lowered by omission wherever the allowed set can be listed, as "Hidden
+   and absent at the broker" says, even when deny rows would be smaller. Instance admission may narrow a
+   broker route the ceiling already holds. It cannot create a missing route or widen the ceiling.
+   Denial, omission of a row and mediation are three different things and the SPEC text keeps them
+   apart. How many rows fit was measured on main for Cotal issue
    11670. A managed agent with no explicit grant already carries a signed credential of 14,781 B. The
    16,384 B of §13.9 is a reference figure that the callout path does not check: a credential of 16,385
    B was issued and its client connected. What refuses today is the sealed callout response at 263,168 B
@@ -915,31 +915,31 @@ caller's `call` and `describe` rows, under §15.4 and §15.5.
   policy allow. It is not a promise that a call succeeds, because instance admission can still refuse. A
   caller keeps a `describe` row only beside a `call` row for the same endpoint, as main already issues
   it for a pinned instance.
-- The principal route (§13.21) is compiled. It has no versioned form, and the process that serves it
-  is the target. Each `owner` and `grant` row a caller holds is narrowed by the decision for that
-  command: `message` for a command that acts on its target, visibility for one that only reads. A
-  `grant` row names one target and its lifecycle, and a narrowing keeps that pin or leaves the row
-  out. An `owner` row spans every principal of the caller's owner that serves the route: the owner's
-  agents, and the person's other sessions, which serve it too (`provision-permissions.ts:168-180`).
-  On main only a person's own session holds one, or the owner's caller on a static space (§13.21). A
-  person always discovers their own agents and themselves, so an `owner` row is never narrowed for a
-  hide. It is narrowed only where that person may not `message` some of those targets, in one of two
-  ways. A session of a person is decided as `message` to that person, so a rule that keeps a person
-  from messaging themselves takes their other sessions out of the row. Where
-  the rules as they stand would allow every target that appears later, the `owner` row stays and each
-  forbidden target gets a deny row for its actor on each acting command. The deny names the actor and
-  every lifecycle, so it holds across the agent's restarts and reissues nobody when another agent
-  restarts. It is taken off under the alias fence of §15.5 when the alias is released. Otherwise a
-  wildcard would reach a new agent before any rule allowed it. That is so when a forbid covers agents
-  not launched yet, as one written over `owner`, `all` or a tag can, and when a closed baseline admits
-  the person to agents one by one. The `owner` row for the acting commands is then
-  replaced by rows that name every allowed target with its lifecycle, the person's other sessions
-  among them, each with the `owner` word it had. A new target is reached only after the person's
-  credential is issued again. Such a row changes when its target's lifecycle or
-  the allowed set changes. A supervised restart keeps the lifecycle (§13.21) and changes nothing. A
-  launch is never refused for this list. Where a new agent's rows do not fit, it is left out, and the
-  person is recorded with reduced access as rule 2 says. A
-  change to any of these rows reissues its caller, under the size rule.
+- The principal route (§13.21) is compiled. It has no versioned form, and the process that serves it is
+  the target. Each `owner` and `grant` row a caller holds is narrowed by the decision for that command:
+  `message` for a command that acts on its target, visibility for one that only reads. A `grant` row
+  names one target and its lifecycle, and a narrowing keeps that pin or leaves the row out. An `owner`
+  row spans every principal of the caller's owner that serves the route: the owner's agents, and the
+  person's other sessions, which serve it too (`provision-permissions.ts:168-180`). On main only a
+  person's own session holds one, or the owner's caller on a static space (§13.21). A person always
+  discovers their own agents and themselves, so an `owner` row is never narrowed for a hide. It is
+  narrowed only where that person may not `message` some of those targets, in one of two ways. A session
+  of a person is decided as `message` to that person, so a rule that keeps a person from messaging
+  themselves takes their other sessions out of the row. Where the rules as they stand would allow every
+  target that appears later, the `owner` row stays and each forbidden target gets a deny row for its
+  actor on each acting command. The deny names the actor and every lifecycle, so it holds across the
+  agent's restarts and reissues nobody when another agent restarts. It is taken off under the alias
+  fence of §15.5 when the alias is released. Otherwise a wildcard would reach a new agent before any
+  rule allowed it. That is so when a forbid covers agents not launched yet, as one written over `owner`,
+  `all` or a tag can, and when a closed baseline admits the person to agents one by one. The `owner` row
+  for the acting commands is then replaced by rows that name every allowed target with its lifecycle,
+  the person's other sessions among them, each with the `owner` word it had. A row with the `owner` word
+  and one target pinned is a new form, which the SPEC text adds. It does not make an owner-only command
+  one that a `grant` row can carry. A new target is reached only after the person's credential is issued
+  again. Such a row changes when its target's lifecycle or the allowed set changes. A supervised restart
+  keeps the lifecycle (§13.21) and changes nothing. A launch is never refused for this list. Where a new
+  agent's rows do not fit, it is left out, and the person is recorded with reduced access as rule 2
+  says. A change to any of these rows reissues its caller, under the size rule.
 
 **Hidden and absent at the broker.** The broker answers too. A publish with no row is refused, and a
 publish that a row allows and nobody serves gets "no responders" (§13.21). So on a compiled rail a
@@ -1294,7 +1294,10 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       `goal-result`, launch results and `run-submission-status`; the Manager's `interrupt`, `despawn`
       and `turn`; liveness probes; the Direct Get of contract artifacts; the Manager's persona
       catalogue, whose answers carry an owner; a privileged caller's read of registration records for a
-      scatter call; the notices the Manager sends on cancellation, expiry and retry of a turn; the
+      scatter call; the notices the Manager sends on cancellation, expiry
+      and retry of a turn, and the wakes it sends after its own restart; a connector's read of the
+      whole chat frontier at focus and recall; the fetch of a channel's artifacts; the account's
+      storage totals; the
       history reader's read of the oldest retained record and a writer's read of the last payload after
       a lost acknowledgement; and an event writer's own use of the chat stream's state, which a scoped
       client loses at the switch and measurement 4 must cover with a writer as well as a joiner. The
@@ -1421,22 +1424,23 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     reword §13.9 to say so, with the precommit refusal of §15.5 for a write that does not fit. Carrying
     such a write another way would be its own enforcement path with its own cost and is not proposed. A
     bound is switched on per space after a census of the credentials already above it, and no unchanged
-    renewal is refused before that. Until then a write that changes rows is checked against the gate
-    base §15.4 already names, the 16,384 B of §13.9. A person's session carries more rows than an
-    agent's and may be above that with no rule at all, in which case every rule that changes a person's
-    rows would be refused. So the census and the switch belong to the moment policy writes are first
-    enabled for a space. The bound also has a price in availability: a loss of access that cannot be
-    lowered within it costs the affected principal a whole row, more than the rules take, until someone
-    makes room (rule 2). The design issues that reduced credential once the loss is confirmed. The
-    alternative is to issue nothing until there is room, which stops that principal altogether. What the
-    switch does with a credential above the bound is part of this decision: refuse the switch until that
-    access is narrowed, which is the recommendation, or stop that credential. The chosen bound also sets
-    the share of a credential kept for the subject's owner and how often one member's writes may reissue
-    another member's agents (rule 7 under "Enforcement"). The space that others can occupy on one
-    credential is bounded for all of them together, except that the owner's own change can leave more of
-    it to them than their part, since an owner's change is never refused for the share. How often many
-    members together make one member's agents reconnect is not, and is a risk the owner accepts or asks
-    to have bounded.
+    renewal is refused before that. The switch comes first: no rule that changes a compiled row is
+    storable in a space before its bound is on. So no write is ever checked against two bounds, a write
+    that only shrinks a credential is never caught above an older gate, and what rule 7 promises a
+    member holds from the first rule. Base §15.4 would otherwise check such writes against the 16,384 B
+    of §13.9, which a person's session, with more rows than an agent's, may exceed with no rule at all.
+    The bound also has a price in availability: a loss of access that cannot be lowered within it costs
+    the affected principal a whole row, more than the rules take, until someone makes room (rule 2). The
+    design issues that reduced credential once the loss is confirmed. The alternative is to issue
+    nothing until there is room, which stops that principal altogether. What the switch does with a
+    credential above the bound is part of this decision: refuse the switch until that access is
+    narrowed, which is the recommendation, or stop that credential. The chosen bound also sets the share
+    of a credential kept for the subject's owner and how often one member's writes may reissue another
+    member's agents (rule 7 under "Enforcement"). The space that others can occupy on one credential is
+    bounded for all of them together, except that the owner's own change can leave more of it to them
+    than their part, since an owner's change is never refused for the share. How often many members
+    together make one member's agents reconnect is not, and is a risk the owner accepts or asks to have
+    bounded.
 
 ## Not in this design
 
