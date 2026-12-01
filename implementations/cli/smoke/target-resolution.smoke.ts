@@ -110,6 +110,23 @@ async function until(done: () => boolean, ms = 60_000): Promise<boolean> {
 }
 const QUESTION = "Which one?";
 
+{
+  const legacy = "--help", sharedRoot = join(home, "alpha");
+  recordMesh({ space: legacy, server: A, root: sharedRoot, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
+  try {
+    for (const [command, args, cwd] of [["who", ["who", "--all", "--server", A, "--json"], work], ["space", ["space", "show", "--json"], sharedRoot]] as const) {
+      const refused = run([...args], cwd), error = envelope(refused)?.error;
+      const choices = Array.from(String(error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+      check(`${command} offers two reads for the shared target`, refused.status === 2 && error?.code === "TARGET_AMBIGUOUS" && choices.length === 2, { status: refused.status, code: error?.code });
+      for (const space of [legacy, "alpha"]) {
+        const choice = choices.find(words => words.some(word => word === space || word === `--space=${space}`));
+        const result = choice ? run(choice.slice(choice.indexOf(command)), cwd) : undefined;
+        check(`the printed ${command} choice for ${space} reads it without changing selection`, result?.status === 0 && envelope(result)?.target?.space === space && getCurrent() === undefined, { status: result?.status, readTarget: result && envelope(result)?.target?.space });
+      }
+    }
+  } finally { removeMesh(legacy); }
+}
+
 // ── A script, --json and --no-input refuse an ambiguous target ─────────────────────────────────────────
 {
   const script = run(["who", "--json"]);
