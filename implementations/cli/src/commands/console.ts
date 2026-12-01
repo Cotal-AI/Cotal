@@ -101,7 +101,7 @@ export async function console_(args: ParsedArgs): Promise<void> {
     process.exit(143);
   });
 
-  const { waitUntilExit } = render(createElement(Root, { server, auth: observerAuth, space, canWrite, canControl, controlCtx, name: operator }), {
+  const { waitUntilExit } = render(createElement(Root, { server, mesh: resolvedSpace, tls: conn.tls, auth: observerAuth, space, canWrite, canControl, controlCtx, name: operator }), {
     exitOnCtrlC: true,
     maxFps: 30,
     incrementalRendering: true,

@@ -1,6 +1,6 @@
 import { assertValidName, clearGoalIndex, clearSpaceHistory, commitGoalResult, DEFAULT_SERVER, deprovisionTargetPrincipal, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, fenceLifecycleAcl, isChannelFamily, isConcreteChannel, managedRetirementOpId, mintCreds, newIdentity, parsePrincipalKey, principalKey, rejectionText, transitionGoal } from "@cotal-ai/core";
 import type { CleanupFailure, ControlReply, Presence } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, findMesh } from "@cotal-ai/workspace";
 import { controlShutdown } from "./control-shutdown.js";
 import { removeInlineSnapshot } from "./launch.js";
 import { noteModelSet } from "./seat-model.js";
@@ -615,9 +615,12 @@ export class SeatStop {
     const includeDms = args.includeDms === true;
     try {
       const creds = this.auth ? await mintCreds(this.auth, newIdentity(), "purger") : undefined;
+      const servers = this.config.servers ?? DEFAULT_SERVER;
+      const mesh = findMesh(this.config.space);
       const result = await clearSpaceHistory({
-        servers: this.config.servers ?? DEFAULT_SERVER,
+        servers,
         space: this.config.space,
+        tls: mesh?.server === servers && mesh.tlsRequired === true,
         creds,
         includeDms,
       });

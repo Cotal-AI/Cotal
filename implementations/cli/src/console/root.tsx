@@ -34,6 +34,8 @@ export function makeParticipant(observer: CotalEndpoint, server: string): CotalE
  */
 export function Root({
   server,
+  mesh,
+  tls,
   auth,
   space,
   canWrite,
@@ -42,6 +44,8 @@ export function Root({
   name = "console",
 }: {
   server: string;
+  mesh?: string;
+  tls?: boolean;
   auth: ObserverAuth;
   space?: string;
   canWrite?: boolean;
@@ -60,7 +64,7 @@ export function Root({
   );
 
   if (selected === undefined || ep === null)
-    return <SpacePicker server={server} creds={auth.creds} canWrite={canWrite} onSelect={setSelected} />;
+    return <SpacePicker server={server} mesh={mesh} tls={tls} creds={auth.creds} canWrite={canWrite} onSelect={setSelected} />;
 
   return (
     <App

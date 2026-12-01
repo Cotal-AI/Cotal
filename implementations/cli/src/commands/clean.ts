@@ -383,7 +383,7 @@ function checkCleanStorePath(root: string, requested: string): void {
   });
 }
 
-/** The live-purge half, shared with the `cotal history clear` alias. Resolves the running mesh (from
+/** The live-purge half of `cotal clean history`. Resolves the running mesh (from
  *  any dir) + a least-privilege PURGER cred - `--creds` is a raw off-registry connect. Purge-only and
  *  destructive, so it mints exactly the purge grant (STREAM.PURGE on CHAT + DM), not the broad
  *  operator cred. In USER MODE the purge rides a one-shot "purger" VIEW bearer, exchange-gated on
@@ -396,6 +396,7 @@ export async function purgeHistory(values: { server?: string; space?: string; cr
   const result = await clearSpaceHistory({
     servers: server,
     space,
+    tls: conn.tls,
     ...(user ? { bearer: user.bearer, sentinelCreds: user.sentinelCreds } : { creds }),
     includeDms: values.dms,
   });
