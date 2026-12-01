@@ -58,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 128 : 130;
+const EXPECTED = process.platform === "win32" ? 129 : 131;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -615,11 +615,25 @@ try {
   const fileError = JSON.parse(unknownFile.stdout);
   check("a local file refusal keeps the explicitly requested unregistered space", unknownFile.code === 2
     && fileError.error?.code === "TARGET_NOT_FOUND" && fileError.target?.space === "not-registered" && fileError.target.file === absentFile);
+  const localFile = await run(["send", "-c", "general", "--file", absentFile, "--json"]);
+  const fileReceipt = JSON.parse(localFile.stdout);
+  const fileCommand = /or run `cotal (.+)`$/.exec(fileReceipt.error?.remedy ?? "")?.[1];
+  const otherSpace = `${space}-stopped`;
+  if ((await run(["space", "create", otherSpace, "--root", join(tmp, "other-selected")])).code !== 0 || (await run(["use", otherSpace])).code !== 0)
+    throw new Error("could not select the stopped fixture space");
+  try {
+    const retry = fileCommand ? await run(execWords(fileCommand.replace("<message>", "file-retry-fixture"))) : undefined;
+    const receipt = retry?.stdout.startsWith("{") ? JSON.parse(retry.stdout) : undefined;
+    check("the printed message-file retry still stores in the original space after selection changes", localFile.code === 2 && fileReceipt.target?.space === space && retry?.code === 0 && receipt?.target?.space === space && receipt.result?.stored === true && receipt.result.destination === "general", { retryExit: retry?.code, originalTarget: receipt?.target?.space === space });
+  } finally {
+    if ((await run(["use", space])).code !== 0) throw new Error("could not restore the fixture selection");
+  }
+  const quotedRetry = `or run \`cotal send -c general --space ${space} "<message>"\``;
   // Each block begins with the mesh and ends with a Next that keeps the destination, as a refusal after connecting does.
   check("a missing, directory or non-UTF-8 --file is each refused in one classified block naming the path and the mesh, with a Next and without the usage block",
-    noFile.code === 2 && /Code: +TARGET_NOT_FOUND/.test(noFile.stderr) && noFile.stderr.includes(`"${absentFile}" does not exist`) && noFile.stderr.includes('check the path, or run `cotal send -c general "<message>"`')
-      && dirBody.code === 1 && /Code: +USAGE_INVALID/.test(dirBody.stderr) && dirBody.stderr.includes(`"${dirFile}" is a directory; --file reads one file`) && dirBody.stderr.includes('give --file one file in it, or run `cotal send -c general "<message>"`')
-      && badBody.code === 1 && /Code: +USAGE_INVALID/.test(badBody.stderr) && badBody.stderr.includes(`"${notUtf8}" is not valid UTF-8`) && badBody.stderr.includes('save it as UTF-8 text, or run `cotal send -c general "<message>"`')
+    noFile.code === 2 && /Code: +TARGET_NOT_FOUND/.test(noFile.stderr) && noFile.stderr.includes(`"${absentFile}" does not exist`) && noFile.stderr.includes(`check the path, ${quotedRetry}`)
+      && dirBody.code === 1 && /Code: +USAGE_INVALID/.test(dirBody.stderr) && dirBody.stderr.includes(`"${dirFile}" is a directory; --file reads one file`) && dirBody.stderr.includes(`give --file one file in it, ${quotedRetry}`)
+      && badBody.code === 1 && /Code: +USAGE_INVALID/.test(badBody.stderr) && badBody.stderr.includes(`"${notUtf8}" is not valid UTF-8`) && badBody.stderr.includes(`save it as UTF-8 text, ${quotedRetry}`)
       && [noFile, dirBody, badBody].every((r) => r.stderr.startsWith(`Mesh: ${space}\n`) && r.stderr.includes("Request refused") && /\nNext\n/.test(r.stderr) && !r.stderr.includes("Usage")), { noFile, dirBody, badBody });
 
   // The broker's default limit is 1 MiB. A body over it used to report a possibly stored message.

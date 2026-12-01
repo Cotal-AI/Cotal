@@ -2,10 +2,17 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, join, posix, win32 } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { serviceAgentAppBinDirs } from "./desktop-agent-apps.js";
-import { pinnedPath } from "./install.js";
+
+/** The invocation's own `PATH`, pinned absolute. A relative or empty entry would resolve against
+ *  whichever directory the unit happens to start in, so it refuses instead. */
+export function pinnedPath(value = process.env.PATH ?? "", grammar: Pick<typeof posix, "delimiter" | "isAbsolute"> = { delimiter, isAbsolute }): string {
+  const entries = value.split(grammar.delimiter).filter((entry) => entry !== "");
+  if (!entries.length || entries.some((entry) => !grammar.isAbsolute(entry))) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs an absolute, pinned PATH; a relative or empty entry was not inherited");
+  return entries.join(grammar.delimiter);
+}
 
 /** The last few lines a failed PATH read printed to stderr, bounded and with tokens and control characters removed.
  *  Its own quote marks become ’ so the caller's quotes hold the whole tail: telemetry masks quoted values. */

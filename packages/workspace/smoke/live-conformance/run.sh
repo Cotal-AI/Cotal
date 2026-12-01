@@ -13,6 +13,7 @@
 #   COTAL_LIVE_HARNESSES=codex,pi   COTAL_LIVE_CELLS=1,3,15   pick harnesses and cells.
 #   COTAL_LIVE_SKIP_BUILD=1   use the tree as built.
 #   COTAL_LIVE_STATIC_AUTH=1  use a private static-auth mesh for native control cells.
+#   COTAL_LIVE_OPEN_MESH=1    verify refusals on an open mesh instead of using static auth.
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 
