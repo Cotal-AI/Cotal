@@ -898,6 +898,9 @@ mention of a hidden target is not made. Text a member writes in a post is out of
 
 Scoped discovery withdraws or replaces every read that can return a hidden record. The SPEC text MUST
 carry this closed list with a test per row, and a later server view joins the list before it ships.
+Review rounds built the list by reading main, and each round found a read the one before had missed.
+Reading will not show it complete. Measurement 8 does that mechanically, for this list, for the paths
+under `message` and for the commands of the principal route and the Manager.
 The second column is what makes one switch necessary:
 
 | Read on main | Shows | Scoped discovery |
@@ -1129,6 +1132,12 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       compiled and mediated results, with same-tag agents that differ in launcher, tag writer, exact
       grant or call ceiling. It includes a lone `post`, two grants that support only each other, a
       discovery forbid, role entry and a hidden channel behind a wildcard read.
+   8. **Inventory census.** A check over main that enumerates every broker grant a profile is issued,
+      every field of an answer written by a server component that carries a principal, a channel or
+      an endpoint, and every command that makes something arrive at a target. Pass: each one maps to
+      a row of the closed list of reads, to a path under `message` or to a limit that decision 2
+      names, and one that maps to nothing fails the check. The check then stays in the gate, so a
+      later read cannot ship unlisted.
    One more case runs with 3, 4 and 7: a change with compiled and mediated effects that exceeds a
    credential budget or stops halfway. Pass: either nothing is stored, or it is stored, fenced and
    reported as not confirmed, with one audit record and a safe recovery (§15.5, §15.6).
