@@ -67,6 +67,10 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     return {
       model, profile, source, sourceToken, forkToken, freshToken, close,
       requestCount: () => provider.requests().length,
+      providerSawPrefix(turn: string, includeSource: boolean) {
+        const requests = provider.requests().filter((request) => request.last.includes(`ECHO:${turn}`));
+        return requests.length > 0 && requests.every((request) => request.text.includes(sourceToken) === includeSource);
+      },
       sourceUnchanged: async () => await hash() === before,
       async withOtherProfile<T>(run: () => Promise<T>): Promise<T> {
         process.env.CLAUDE_CONFIG_DIR = otherProfile;

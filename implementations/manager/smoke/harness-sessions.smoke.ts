@@ -422,7 +422,8 @@ try {
     const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
     const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
     const body = JSON.stringify(listed);
-    cell("Claude owner: one opaque row without native id, path or transcript text", rows.length === 1 && /^ncs1_/.test(rows[0]?.handle)
+    cell("Claude owner: one opaque row without native id, path or transcript text", rows.length === 1 && /^ncs1_[A-Za-z0-9_-]{24,96}$/.test(rows[0]?.handle)
+      && Object.keys(rows[0]).sort().join(",") === "handle,state,title,updatedAt"
       && ![fixture.source, fixture.profile, fixture.sourceToken, cwd].some((secret) => body.includes(secret)));
     cell("Claude owner: another folder is empty, and listing makes no provider request", wrongFolder.kind === "answered"
       && wrongFolder.data.sessions.supported && wrongFolder.data.sessions.items.length === 0 && fixture.requestCount() === requests);
@@ -456,11 +457,12 @@ try {
     const fork = await call(launcher, "spawn", { ...launch, resume: await relist(), prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
     cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === "claude-fork", fork.kind);
     cell("Claude owner: the distinct fork has both assistant replies in order", fork.kind === "answered" && await until(() => fixture.hasFork(), 450));
+    cell("Claude owner: the fork's model request carries the saved prefix", fixture.providerSawPrefix(fixture.forkToken, true));
     cell("Claude owner: the source transcript is byte-for-byte unchanged", await fixture.sourceUnchanged());
     const fresh = await call(launcher, "spawn", { name: "claude-fork", identity: "claude-fresh", cwd, model: fixture.model, events: false,
       prompt: `Reply with ${fixture.freshToken}. ECHO:${fixture.freshToken}` }, 90_000);
     cell("Claude owner: a fresh launch answers without inheriting the saved prefix", fresh.kind === "answered"
-      && await until(() => fixture.hasFreshSession(), 450) && await fixture.sourceUnchanged());
+      && await until(() => fixture.hasFreshSession(), 450) && fixture.providerSawPrefix(fixture.freshToken, false) && await fixture.sourceUnchanged());
   }
 } catch (error) {
   failed++; console.log(`FAIL fixture: ${(error as Error).stack}`);
