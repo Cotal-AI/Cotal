@@ -152,6 +152,7 @@ export interface ServiceConnections {
   connect(space: string): Promise<ServiceConnectionResult>;
   disconnect(space: string): Promise<ServiceConnectionResult>;
   status(space: string): ServiceConnectionResult;
+  retryingComputerPossession?(space: string): boolean;
   /** Connect every space with a recorded intent. Resolves with the spaces that reached `connected`. */
   resume(): Promise<readonly string[]>;
   /** Cancel retries and close every connection, source and endpoint. Used at daemon shutdown. */
@@ -256,6 +257,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       return;
     }
     if (answer.state === "ready") {
+      delete l.reason;
       if (l.brokerUp && l.endpoint && l.serving.values().next().value === flush) l.state = "connected";
       else if (l.state !== "unavailable") l.state = "connecting";
       return;
@@ -315,7 +317,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     signal.throwIfAborted();
     if ("outcome" in w) {
       l.state = fromRegister(w); l.remedy = "remedy" in w ? w.remedy : undefined;
-      if ("reason" in w && closedProposalReason(w.reason)) l.reason = w.reason;
+      if ("reason" in w && w.reason === "computer-possession-invalid") { l.state = "unavailable"; l.reason = w.reason; }
+      else if ("reason" in w && closedProposalReason(w.reason)) l.reason = w.reason;
       return result(space);
     }
     const witness = w.witness;
@@ -476,6 +479,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
       });
     },
     status: (space) => result(space),
+    retryingComputerPossession: (space) => Boolean((live.get(space)?.endpoint || retries.has(space)) && result(space).reason === "computer-possession-invalid"),
     async resume() {
       let entries: string[];
       try { entries = readdirSync(join(home, "daemon")); } catch { return []; }

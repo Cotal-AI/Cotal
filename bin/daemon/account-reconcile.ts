@@ -310,6 +310,8 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
         catch { refusals.set(row.slug, "local removal could not stop the space; inspect daemon status"); }
         continue;
       }
+      // A living connection or remembered resume already owns the retry for rejected possession.
+      if (services.retryingComputerPossession?.(row.slug)) continue;
       const retry = retryAt.get(row.slug), issueTime = machineAssertionIssueTime(home, row.slug, account.ownerKey);
       const newer = retry?.registrationAt !== undefined && (issueTime ?? 0) > retry.registrationAt;
       if (retry && Date.now() < retry.at && !newer) continue;

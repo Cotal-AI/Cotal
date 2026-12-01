@@ -389,7 +389,7 @@ async function fixtureComputerAssertions(raw: unknown, proof: string | undefined
     const exp = now + (shortComputerAssertions ? 2 : assertedBackoff && !repairAssertion ? 150 : 24);
     const token = await new SignJWT({ idp_iss: idpOrigin, computer_id: machineId, registration_id: 1, space, account_public_key: computerAccountKey,
       endpoint: "ai.cotal.machine", instance_id: instanceId, cnf: { jkt } }).setProtectedHeader({ alg: "EdDSA", typ: "cotal-computer-assertion+jwt", kid: "fixture-computer" })
-      .setIssuer(`${idpOrigin}/computer-assertion`).setAudience("ai.cotal.machine").setSubject("machine-owner").setIssuedAt(now).setExpirationTime(exp).setJti(randomUUID()).sign(shortComputerAssertions || (assertedBackoff && !proxyBackoff && !repairAssertion) ? key.privateKey : computerSigner.privateKey);
+      .setIssuer(`${idpOrigin}/computer-assertion`).setAudience("ai.cotal.machine").setSubject("machine-owner").setIssuedAt(now).setExpirationTime(exp).setJti(randomUUID()).sign(assertedBackoff && !proxyBackoff && !repairAssertion ? key.privateKey : computerSigner.privateKey);
     if (assertedBackoff && !repairAssertion) refusedAssertion = { space, token };
     lastFixtureAssertion = token;
     rows.push({ space, token }); assertedHeartbeats++; assertedHeartbeatExp = exp;
@@ -408,15 +408,16 @@ function setComputerAssertionPin(stateDir: string, authorityUrl?: string): void 
 async function observeProxyRenewalPacing(reconnect: () => void): Promise<void> {
   for (let i = 0; i < 180 && proxyActivationRefusals.length === 0; i++) await sleep(250);
   assert.ok(proxyActivationRefusals.length > 0, "automatic renewal reaches the proxy and refuses the unlisted URL");
-  const first = proxyActivationRefusals.length, poll = accountPolls;
+  const first = proxyActivationRefusals.length, poll = accountPolls, registers = accountRegisters.length;
   reconnect();
   await sleep(60_000);
   const deadlines = proxyActivationRefusals.slice(first - 1);
   const intervals = deadlines.slice(1).map((at, i) => at - deadlines[i]!);
-  const result = { seconds: 60, polls: accountPolls - poll, refusals: deadlines.length - 1, intervals };
+  const result = { seconds: 60, polls: accountPolls - poll, refusals: deadlines.length - 1, registerRequests: accountRegisters.length - registers, intervals };
   console.log("  proxy renewal pacing observation", JSON.stringify(result));
   check("automatic renewal and broker reconnect wait 30 seconds between proxy possession refusals", result.polls >= 8 && result.refusals >= 1
     && result.refusals <= 2 && intervals.every(interval => interval >= 30_000), result);
+  check("reconnect leaves proxy refusal retries with the renewal source", result.registerRequests === 0, result);
 }
 
 async function observeRefusedAssertionRetries() {
@@ -3291,10 +3292,13 @@ process.stdin.once('data', () => {
                     { retryAfterMs: firstRepairedRegisterAt - lastAssertionRefusalAt });
                   if (proxyBackoff) {
                     setComputerAssertionPin(pinState);
-                    await observeProxyRenewalPacing(() => { for (const socket of pathSockets) socket.destroy(); });
+                    await observeProxyRenewalPacing(() => {
+                      assert.ok(pathSockets.size > 0, "the daemon has an open connection through the broker relay");
+                      for (const socket of pathSockets) socket.destroy();
+                    });
                     const expiry = assertedCredentialExp;
                     setComputerAssertionPin(pinState, proxyAuthority);
-                    const recovered = await waitAccount(s => assertedCredentialExp > expiry && liveComputer(s), "proxy renewal recovers after pin hot reload", detail);
+                    const recovered = await waitAccount(s => assertedCredentialExp > expiry && liveComputer(s) && accountRow(s)?.lastRefusal === undefined, "proxy renewal recovers and clears the refusal after pin hot reload", detail);
                     check("the same Manager answers after proxy renewal recovers", !!managerRow(pending)?.pid && managerRow(recovered)?.pid === managerRow(pending)?.pid && managerRow(recovered)?.state === "answering");
                   }
                   return;
