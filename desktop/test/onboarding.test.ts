@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[]; generation?: Record<string, unknown>; agents?: unknown[]; serviceLines?: { id: string; label: string; kind: string }[]; liveLines?: () => { id: string; label: string; kind: string }[]; serviceVersion?: string } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -152,7 +152,7 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
         return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
       }
       if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP) } } : {}) } } : {}) } } satisfies Frame;
-      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : connected ? [manager] : [] });
+      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.serviceVersion ?? (options.mismatch ? "old" : (options.appVersion ?? "test")), ...(options.generation ? { generation: options.generation } : {}), ...(options.agents ? { agents: options.agents } : {}), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : connected ? [manager] : [] });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: "NOT_ANSWERING", message: "The service did not answer." } };
@@ -182,10 +182,13 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
       if (r.op === "spaces") return ok({ ...((options.otherProviderFailed || options.ownProviderFailed || options.oldDaemon) && r.refresh ? { refresh: "partial", ...(options.oldDaemon ? {} : { failedProviders: [options.ownProviderFailed ? COTAL_CLOUD_IDP : "https://hack.cotal.ai/api/auth"] }) } : {}), spaces: Array.from({ length: options.count ?? 1 }, (_, i) => ({ space: i ? "other" : "team", catalogId: i ? "sp_other" : "sp_team", label: i ? "Other team" : options.label ?? "My team", kind: !i && options.kind !== undefined ? options.kind : options.personal && !i ? "personal" : "team", role: "owner", mode: "user", idp: options.provider ?? COTAL_CLOUD_IDP })) });
       if (r.op === "name") return ok({ computer: r.name ?? "My computer" });
       if (r.op === "service-status") return ok({ state: options.serviceState ?? "disconnected" });
-      if (options.account?.spaces && Array.isArray(options.account.spaces) && options.account.spaces.some(row => row.windowsActivationDeferred === true)) {
-        const line = { id: "agent-reviewer", label: "reviewer", kind: "agent" };
-        if (r.op === "service") return ok({ availability: "running", version: "test", kind: "app", own: true, identityKnown: true, agents: [line.label], lines: [line] });
-        if (r.op === "restart") return ok(r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [line.label], lines: [line] });
+      const deferred = options.account?.spaces && Array.isArray(options.account.spaces) && options.account.spaces.some(row => row.windowsActivationDeferred === true);
+      const lines = options.liveLines?.() ?? options.serviceLines ?? (deferred ? [{ id: "agent-reviewer", label: "reviewer", kind: "agent" }] : undefined);
+      if (lines) {
+        // The service's own rule: a bare restart restarts when the live list is empty, otherwise it lists it.
+        const agents = lines.map(line => line.label), ids = JSON.stringify(lines.map(line => line.id));
+        if (r.op === "service") return ok({ availability: "running", version: "test", kind: "app", own: true, identityKnown: true, agents, lines });
+        if (r.op === "restart") return ok((r.confirm === true ? JSON.stringify(r.agents) === ids : !lines.length) ? { state: "restarted" } : { state: "needs-confirm", agents, lines });
       }
       if (r.op === "service-disconnect") { connected = false; return ok({ state: "disconnected" }); }
       if (r.op === "login") {
@@ -1447,6 +1450,104 @@ test("deferred Windows space Restart uses the existing agent confirmation", asyn
     assert.equal(a.calls.some(r => r.op === "restart" && r.confirm === true), false);
     await a.click("service-manage-confirm");
     assert.equal(JSON.stringify(a.calls.filter(r => r.op === "restart" && r.confirm === true)), JSON.stringify([{ op: "restart", confirm: true, agents: ["agent-reviewer"] }]));
+  } finally { a.dom.window.close(); }
+});
+
+const heldAgent = (name: string, state = "running") => ({ name, application: "claude-code", cwd: "/projects/cotal", startedAt: "2026-12-01T12:00:00.000Z", state });
+const heldRelease = (generation: Record<string, unknown>, extra: Parameters<typeof app>[0] = {}) => app({ installed: true, connected: true, count: 2, mismatch: true, serviceVersion: "0.190.0", appVersion: "0.191.0",
+  appReceipt: { schema: 1, from: "0.190.0", target: "0.191.0", phase: "installed", reopen: true },
+  generation: { installed: "0.191.0", running: "0.190.0", waiting: "waiting for 2 seat(s) on team, sp_raw", ...generation },
+  agents: [{ space: "team", state: "read", agents: [heldAgent("reviewer")] }, { space: "sp_raw", state: "read", agents: [heldAgent("writer")] }],
+  serviceLines: [{ id: "agent:team:reviewer", label: "reviewer in My team", kind: "agent" }, { id: "agent:sp_raw:writer", label: "writer in sp_raw", kind: "agent" }], ...extra });
+const restarts = (a: Awaited<ReturnType<typeof app>>) => a.calls.filter(r => r.op === "restart");
+const confirmationLines = (a: Awaited<ReturnType<typeof app>>) => [...a.node("service-manage-agents").children].map(item => item.textContent);
+
+test("a verified held release says when it takes effect, and Restart sends nothing before Confirm", async () => {
+  const a = await heldRelease({ heldByAgents: true });
+  try {
+    const line = a.node("applied-update").textContent!;
+    assert.doesNotMatch(line, /seat|activation|sp_raw/);
+    assert.equal(line, "Cotal 0.191.0 is installed. It takes effect when the background service restarts. 2 agents are running in My team and another space.");
+    const restart = a.node<HTMLButtonElement>("applied-update-restart");
+    assert.equal(restart.hidden, false, "the held release offers one in-app action");
+    assert.equal(restart.textContent, "Restart background service");
+    restart.click(); await settle();
+    assert.equal(a.node("settings-panel").hidden, false);
+    assert.equal(a.node("service-manage-confirmation").hidden, false);
+    assert.deepEqual(confirmationLines(a), ["reviewer in My team", "writer in another space"], "every agent is listed and no space id is shown");
+    assert.equal(restarts(a).length, 0, "the first click only reads");
+    await a.click("service-manage-cancel");
+    assert.equal(a.node("service-manage-confirmation").hidden, true);
+    assert.equal(restarts(a).length, 0, "Cancel sends nothing");
+    restart.click(); await settle();
+    await a.click("service-manage-confirm");
+    assert.equal(JSON.stringify(restarts(a)), JSON.stringify([{ op: "restart", confirm: true, agents: ["agent:team:reviewer", "agent:sp_raw:writer"] }]));
+  } finally { a.dom.window.close(); }
+});
+
+test("Restart from a held release asks again when the agents change, an empty list included", async () => {
+  let live = [{ id: "agent:team:reviewer", label: "reviewer in My team", kind: "agent" }];
+  const a = await heldRelease({ heldByAgents: true }, { liveLines: () => live });
+  try {
+    a.node("applied-update-restart").click(); await settle();
+    assert.deepEqual(confirmationLines(a), ["reviewer in My team"]);
+    live = [];
+    await a.click("service-manage-confirm");
+    assert.equal(a.node("service-manage-confirmation").hidden, false, "a changed list is asked again");
+    assert.equal(a.node("service-manage-copy").textContent, "No agents are running now, so none stop. The background service stops and starts again.");
+    assert.equal(JSON.stringify(restarts(a)), JSON.stringify([{ op: "restart", confirm: true, agents: ["agent:team:reviewer"] }]), "only the confirmed list was sent, and the service refused it");
+    await a.click("service-manage-cancel");
+    assert.equal(restarts(a).length, 1, "Cancel sends nothing");
+  } finally { a.dom.window.close(); }
+});
+
+test("a held release with no agents left still opens the confirmation before any restart", async () => {
+  const a = await heldRelease({ heldByAgents: true }, { liveLines: () => [] });
+  try {
+    a.node("applied-update-restart").click(); await settle();
+    assert.equal(a.node("service-manage-confirmation").hidden, false);
+    assert.equal(a.node("service-manage-copy").textContent, "No agents are running now, so none stop. The background service stops and starts again.");
+    assert.equal(restarts(a).length, 0, "an empty live list is not a restart before Confirm");
+    await a.click("service-manage-confirm");
+    assert.equal(JSON.stringify(restarts(a)), JSON.stringify([{ op: "restart" }]), "the confirmed empty list is the bare request");
+  } finally { a.dom.window.close(); }
+});
+
+for (const [name, generation] of [
+  ["a service without the held field", {}],
+  ["a release still being verified", { waiting: "verifying the installed entry" }],
+  ["a failed verification", { waiting: "entry verification did not confirm its version (exit 1)" }],
+  ["a hold for another release", { installed: "0.192.0", heldByAgents: true }],
+] as const) {
+  test(`${name} shows the running version in plain words and no Restart`, async () => {
+    const a = await heldRelease(generation);
+    try {
+      assert.equal(a.node("applied-update").textContent, "Cotal 0.191.0 is installed. The background service is still running Cotal 0.190.0.");
+      assert.equal(a.node("applied-update-restart").hidden, true);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("a Windows deferred row keeps the one Restart; the held line offers none beside it", async () => {
+  const a = await heldRelease({ heldByAgents: true }, { platform: "win32", account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "refused", lastRefusal: "private diagnostic", windowsActivationDeferred: true },
+  ] } });
+  try {
+    assert.equal(a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button')?.textContent, "Restart background service");
+    assert.equal(a.node("applied-update-restart").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("the deferred Windows row Restart sends nothing before Confirm when no agents run", async () => {
+  const a = await app({ installed: true, platform: "win32", liveLines: () => [], account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "refused", lastRefusal: "private diagnostic", windowsActivationDeferred: true },
+  ] } });
+  try {
+    a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button')!.click(); await settle();
+    assert.equal(restarts(a).length, 0, "the row's first click only reads");
+    assert.equal(a.node("service-manage-confirmation").hidden, false);
+    await a.click("service-manage-cancel");
+    assert.equal(restarts(a).length, 0, "Cancel sends nothing");
   } finally { a.dom.window.close(); }
 });
 

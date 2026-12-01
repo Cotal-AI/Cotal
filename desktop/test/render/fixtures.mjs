@@ -2159,6 +2159,9 @@ export const scenarios = [
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
     await page.click("#restart-service");
     await page.click("#service-manage-confirm");
+    await page.waitForFunction(() => document.querySelector("#service-manage-copy")?.textContent === "No agents are running now, so none stop. The background service stops and starts again.");
+    assert.equal(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart").length), 1, "an emptied list is asked again, not restarted");
+    await page.click("#service-manage-confirm");
     await page.waitForFunction(() => window.__renderState.serviceRequests?.filter(request => request.op === "restart").length === 2 && document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
   }, expect: async page => {
     assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [
@@ -2443,6 +2446,36 @@ export const scenarios = [
     assert.match(await row.textContent(), /The installed release takes effect the next time the background service starts\./);
     assert.equal(await row.locator("button").count(), 1);
     assert.equal(await row.getByRole("button", { name: /Restart background service/ }).isVisible(), true);
+  } },
+  { name: "held-release-restart", state: { installed: true, signedIn: true, connected: true, multiple: true, version: "0.155.0",
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+    generation: { installed: "0.156.0", running: "0.155.0", waiting: "waiting for 2 seat(s) on acme-team, research", heldByAgents: true },
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }, { space: "research", desired: true, observed: "connected" }] },
+    agents: [["acme-team", "writer-1"], ["research", "reviewer-1"]].map(([space, name]) => ({ space, state: "read", agents: [{ name, application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" }] })),
+    servicePortrait: { availability: "running", version: "0.155.0", kind: "app", own: true, agents: ["writer-1 in Acme team", "reviewer-1 in Research"], lines: [{ id: "agent-writer", label: "writer-1 in Acme team", kind: "agent" }, { id: "agent-reviewer", label: "reviewer-1 in Research", kind: "agent" }] },
+  }, expect: async page => {
+    const line = page.locator("#applied-update");
+    await page.waitForFunction(() => document.querySelector("#applied-update")?.textContent?.includes("2 agents"));
+    assert.equal(await line.textContent(), "Cotal 0.156.0 is installed. It takes effect when the background service restarts. 2 agents are running in Acme team and Research.");
+    const restart = page.getByRole("button", { name: "Restart background service", exact: true });
+    assert.equal(await restart.isVisible(), true);
+    await restart.click();
+    await page.locator("#service-manage-confirmation").waitFor();
+    assert.deepEqual(await page.locator("#service-manage-agents li").allTextContents(), ["writer-1 in Acme team", "reviewer-1 in Research"]);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [], "the first click only reads");
+    await page.locator("#service-manage-confirm").click();
+    await page.waitForFunction(() => window.__renderState.serviceRequests.some(request => request.op === "restart" && request.confirm === true));
+    assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart" && request.confirm === true)), [{ op: "restart", confirm: true, agents: ["agent-writer", "agent-reviewer"] }]);
+  } },
+  { name: "held-release-old-service", state: { installed: true, signedIn: true, connected: true, multiple: true, version: "0.155.0",
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+    generation: { installed: "0.156.0", running: "0.155.0", waiting: "waiting for 2 seat(s) on acme-team, research" },
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
+    agents: [{ space: "acme-team", state: "read", agents: [{ name: "writer-1", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" }] }],
+  }, expect: async page => {
+    await page.waitForFunction(() => document.querySelector("#applied-update")?.textContent?.includes("still running"));
+    assert.equal(await page.locator("#applied-update").textContent(), "Cotal 0.156.0 is installed. The background service is still running Cotal 0.155.0.");
+    assert.equal(await page.locator("#applied-update-restart").isVisible(), false);
   } },
   { name: "welcome", state: {} },
   { name: "four-steps", state: {}, expect: async page => assert.equal(await page.locator('#connection-view #journey li').count(), 4) },

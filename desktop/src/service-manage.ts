@@ -47,11 +47,25 @@ function shownLabel(value: unknown): value is string {
 
 /** What Restart says. An agent host starts again with the service. An agent does not. */
 export function restartAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
+  if (!lines.length) return "No agents are running now, so none stop. The background service stops and starts again.";
   const hosts = lines.some(line => line.kind === "host");
   const agents = lines.some(line => line.kind !== "host");
   if (hosts && agents) return "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:";
   if (hosts) return "These agent hosts stop, and they start again with the background service:";
   return "These agents stop, and you'll need to start them again:";
+}
+
+/** A service that could not name a space writes its id into the label. The id (`agent:<space>:…`, `host:<space>`)
+ *  says which space, so the app names it from its own labels, or says another space. The id itself never changes. */
+export function relabelLine(line: ServiceLine, spaceName: (space: string) => string | undefined): ServiceLine {
+  const [kind, raw] = line.id.split(":");
+  const space = raw?.replace(/#\d+$/, "");
+  if (!space || !/^[A-Za-z0-9_-]{1,64}$/.test(space)) return line;
+  const name = spaceName(space);
+  if (kind === "host" && line.label === `${space}'s agent host`) return { ...line, label: name ? `${name}'s agent host` : "An agent host in another space" };
+  const suffix = ` in ${space}`;
+  if (kind === "agent" && line.label.endsWith(suffix)) return { ...line, label: `${line.label.slice(0, -suffix.length)} in ${name ?? "another space"}` };
+  return line;
 }
 
 /** The first unreadable-agent press checks again. The same result then offers Repair. */
@@ -124,6 +138,8 @@ type Deps = {
   clearStop: () => void;
   /** Drop the spaces this computer was using. Remove does not reconnect them. */
   disconnected: () => void;
+  /** The app's own name for a space, or undefined when it has none. */
+  spaceName: (space: string) => string | undefined;
 };
 
 let deps: Deps | undefined;
@@ -154,8 +170,10 @@ function paint(): void {
   node("service-portrait").textContent = outcome?.sentence || copy.line;
   node("service-agents").textContent = outcome || review ? "" : copy.agents ?? "";
   node("service-agents").hidden = !node("service-agents").textContent;
+  const shownLabel = (line: ServiceLine) => deps ? relabelLine(line, deps.spaceName).label : line.label;
   const names = node("service-agent-names");
-  names.replaceChildren(...(outcome || review ? [] : copy.names).map((name) => Object.assign(document.createElement("li"), { textContent: name })));
+  const listedNames = portrait?.lines && copy.names.length ? portrait.lines.map(shownLabel) : copy.names;
+  names.replaceChildren(...(outcome || review ? [] : listedNames).map((name) => Object.assign(document.createElement("li"), { textContent: name })));
   const asking = review !== undefined && !outcome;
   node("service-manage-confirmation").hidden = !asking;
   if (review) {
@@ -164,7 +182,7 @@ function paint(): void {
     node("service-manage-copy").textContent = review.op === "restart" ? restartAsk(review.lines) : ask.copy;
     node("service-manage-confirm").textContent = ask.confirm;
     const listed = node("service-manage-agents");
-    listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: line.label })));
+    listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: shownLabel(line) })));
   }
   const busy = deps?.busy() === true;
   node<HTMLButtonElement>("restart-service").hidden = asking || fix !== null;
@@ -230,41 +248,30 @@ async function perform(fix: ServiceFix): Promise<void> {
   if (fix !== "repair") await load();
 }
 
-async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[]): Promise<void> {
+async function submit(op: "restart" | "remove-service", lines: readonly ServiceLine[]): Promise<void> {
   if (!deps) return;
   deps.clearStop();
   await deps.action(async () => {
-    let pending: Request | undefined = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
-    let retriedEmpty = false;
-    let result: Record<string, unknown> | undefined;
-    while (pending) {
-      const body = pending;
-      pending = undefined;
-      try { result = await deps!.request(body); }
-      catch (error) {
-        const native = error instanceof DaemonRefusal ? error.native ?? error.code : undefined;
-        const fix = serviceFix(native);
-        outcome = { sentence: serviceSentence(error, op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), ...fix };
-        review = undefined;
-        paint();
-        return;
-      }
-      const next = acceptedLines(result);
-      if (next && !next.length && op === "restart" && !retriedEmpty) {
-        retriedEmpty = true;
-        review = undefined;
-        outcome = undefined;
-        paint();
-        pending = { op: "restart" };
-        continue;
-      }
-      if (next?.length) {
-        review = { op, lines: next };
-        outcome = undefined;
-        paint();
-        node("service-manage-title").focus();
-        return;
-      }
+    // The protocol confirms an empty restart census with the bare request.
+    const body: Request = lines.length || op === "remove-service" ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
+    let result: Record<string, unknown>;
+    try { result = await deps!.request(body); }
+    catch (error) {
+      const native = error instanceof DaemonRefusal ? error.native ?? error.code : undefined;
+      const fix = serviceFix(native);
+      outcome = { sentence: serviceSentence(error, op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), ...fix };
+      review = undefined;
+      paint();
+      return;
+    }
+    // A changed census, empty included, is asked again. Nothing is sent until that is confirmed.
+    const next = acceptedLines(result);
+    if (next) {
+      review = { op, lines: next };
+      outcome = undefined;
+      paint();
+      node("service-manage-title").focus();
+      return;
     }
     review = undefined;
     if (op === "remove-service" && (result?.state === "removed" || result?.state === "absent")) {
@@ -290,10 +297,24 @@ export function renderServiceManagement(settingsOpen: boolean): void {
   if (!shown && !loading) void load();
 }
 
-/** A space row has no agent census of its own. Ask the service to name the current agents. */
+/** Restart from outside Settings (a space row, a held release). Only the read-only portrait is requested here:
+ *  the confirmation always opens, even for no agents, and nothing that can restart is sent before Confirm. */
 export function restartServiceFromSpace(): void {
   if (!deps || deps.busy()) return;
-  void submit("restart");
+  const current = deps;
+  current.clearStop();
+  void current.action(async () => {
+    try { portrait = readPortrait(await current.request({ op: "service" })); shown = true; outcome = undefined; }
+    catch (error) {
+      portrait = undefined;
+      outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
+      paint();
+      return;
+    }
+    review = portraitFix(servicePortraitCopy(portrait), agentRechecked) === null ? { op: "restart", lines: shownLines(portrait) } : undefined;
+    paint();
+    if (review) node("service-manage-title").focus();
+  });
 }
 
 export function bindServiceManagement(next: Deps): void {
@@ -301,7 +322,7 @@ export function bindServiceManagement(next: Deps): void {
   node("restart-service").addEventListener("click", () => {
     const lines = portrait ? shownLines(portrait) : [];
     if (lines.length) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); return; }
-    void submit("restart");
+    void submit("restart", []);
   });
   node("remove-service").addEventListener("click", () => {
     const lines = portrait ? shownLines(portrait) : [];

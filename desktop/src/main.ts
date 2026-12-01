@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, releaseHeld, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -317,9 +317,13 @@ function renderSettings(): void {
   el("update-banner").hidden = !configured || settingsOpen || !latest;
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
-  const applied = appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
-  el("applied-update").hidden = !applied;
+  const applied = appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, labelledSpace);
+  el("applied-update-row").hidden = !applied;
   text("applied-update", applied ?? "");
+  // One action per condition: a deferred Windows space row already offers this restart.
+  const rowOffersRestart = [...computerRows.values()].some(row => row.windowsActivationDeferred === true);
+  el("applied-update-restart").hidden = rowOffersRestart || !releaseHeld(appliedUpdate, appVersion, serviceStatus);
+  el<HTMLButtonElement>("applied-update-restart").disabled = busy;
   const checking = manualCheckRunning || (appCheckRunning && acknowledgedCheck);
   const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
@@ -868,7 +872,7 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
     if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
     else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (fix?.action === "apps") openApps();
-    else if (fix?.action === "restart-service") { openSettings(); restartServiceFromSpace(); }
+    else if (fix?.action === "restart-service") restartService();
     else if (fix?.action === "check") void action(refresh);
     else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
     else void rowAction(space, restore);
@@ -1700,6 +1704,13 @@ function openApps(): void {
 function openSettings(): void {
   selectView("view-settings"); el("settings-title").focus({ preventScroll: true });
 }
+/** A release the running service holds, from a space row or the update line: Settings asks the service which agents stop. */
+function restartService(): void { openSettings(); restartServiceFromSpace(); }
+/** A space's name from the account catalog, or undefined. Never its id. */
+function labelledSpace(space: string): string | undefined {
+  const label = accountSpaces.get(space)?.label?.trim();
+  return label && label !== space ? label : undefined;
+}
 const viewTabs = ["view-connection", "view-apps", "view-settings"] as const;
 function syncViewTabs(): void {
   const current = appsOpen ? "view-apps" : settingsOpen ? "view-settings" : "view-connection";
@@ -1774,7 +1785,7 @@ bindServiceManagement({
   request, action, busy: () => busy || loginActive || setupActive || appApplyRunning,
   start: startStoppedService,
   setup: startService, repair: async () => { selectView("view-connection"); await openRepair(); }, clearStop: clearStopReview,
-  disconnected: markServiceRemoved,
+  disconnected: markServiceRemoved, spaceName: labelledSpace,
 });
 el("service-confirm").addEventListener("click", () => { if (settingsOpen && stopNames) void stopBackgroundService(stopNames); });
 el("service-cancel").addEventListener("click", () => {
@@ -1863,6 +1874,7 @@ async function moveForUpdate(button: string): Promise<void> {
   finally { appMoveRunning = false; bannerMoving = false; renderSettings(); }
 }
 el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
+el("applied-update-restart").addEventListener("click", restartService);
 el("update-restart").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-restart").disabled) void applyAppUpdate(true); });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));

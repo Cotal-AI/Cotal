@@ -133,7 +133,7 @@ export interface RunningDaemon {
   status(): DaemonStatus;
   readonly observeDiskFull: ObserveWrite;
   generationSeats(): Promise<{ space: string; seats: number }[]>;
-  generationPending(installed: string | undefined, waiting?: string): void;
+  generationPending(installed: string | undefined, waiting?: string, heldByAgents?: true): void;
   prepareGenerationRestart(): Promise<void>;
   abortGenerationRestart(): Promise<void>;
   close(): Promise<void>;
@@ -673,7 +673,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
 
   return { paths, counters, dirOutcome, status, close, stopped, observeDiskFull,
     generationSeats: () => managers.generationSeats(),
-    generationPending(installed, waiting = "preparing activation") { generation = installed ? { installed, running: opts.version, waiting } : undefined; notifyStatusWatchers(); },
+    generationPending(installed, waiting = "preparing activation", heldByAgents) { generation = installed ? { installed, running: opts.version, waiting, ...(heldByAgents ? { heldByAgents } : {}) } : undefined; notifyStatusWatchers(); },
     async prepareGenerationRestart() { await resumed; await managers.prepareGenerationRestart(daemonRestartOwner); notifyStatusWatchers(); }, abortGenerationRestart: () => managers.abortGenerationRestart(daemonRestartOwner).finally(() => notifyStatusWatchers()) };
 }
 

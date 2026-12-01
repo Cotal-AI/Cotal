@@ -35,7 +35,7 @@ if (!["linux", "darwin"].includes(process.platform)) {
   Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), {
     value: Object.freeze({ logicalEntry: entry, launchEntry: entry, loadedEntry: entry }),
   });
-  const { installedGenerationVersion, watchDaemonGeneration, reconcileHostedConnectors } = await import(pathToFileURL(join(root, "dist/daemon/generation.js")).href) as typeof import("../daemon/generation.js");
+  const { installedGenerationVersion, watchDaemonGeneration, reconcileHostedConnectors, ActivationHeldByAgents } = await import(pathToFileURL(join(root, "dist/daemon/generation.js")).href) as typeof import("../daemon/generation.js");
   assert.equal(installedGenerationVersion(), "0.2.0");
   const read = fs.readFileSync, readdir = fs.readdirSync, open = fs.openSync;
   const reads: string[] = [], walks: string[] = [], opens: string[] = [];
@@ -78,13 +78,21 @@ if (!["linux", "darwin"].includes(process.platform)) {
     assert.equal(observeExecutionVersion(root), "0.3.0", "observation is metadata, not execution authority");
     assert.throws(() => selectExecutionProgram(root), /inventory differs/);
     assert.throws(() => installedGenerationVersion(), /inventory differs/, "hosted Manager admission still verifies contents");
-    const reports: string[] = [], activations: string[] = [];
-    stop = watchDaemonGeneration("0.2.0", async version => { activations.push(version); }, line => reports.push(line));
+    const reports: string[] = [], activations: string[] = [], corruptHolds: (true | undefined)[] = [];
+    stop = watchDaemonGeneration("0.2.0", async version => { activations.push(version); }, line => reports.push(line), (_next, _reason, held) => corruptHolds.push(held));
     await until(() => reports.some(line => line.includes("entry verification did not confirm")));
     assert.equal(activations.length, 0, "a corrupt replacement cannot activate through the real bootstrap");
+    assert.ok(corruptHolds.length > 0 && corruptHolds.every(held => held === undefined), "an unverified or failed entry is never reported as held by agents");
     stop();
 
     fs.writeFileSync(program, bytes);
+    const holds: { next?: string; held?: true }[] = [];
+    stop = watchDaemonGeneration("0.2.0", async () => { throw new ActivationHeldByAgents("waiting for 1 seat(s) on team"); }, () => {}, (next, _reason, held) => holds.push({ next, held }));
+    await until(() => holds.some(row => row.held === true));
+    const firstHeld = holds.findIndex(row => row.held === true);
+    assert.ok(holds.slice(0, firstHeld).every(row => row.held === undefined), "verifying is never reported as held");
+    assert.equal(holds[firstHeld]!.next, "0.3.0", "the hold names the verified installed release");
+    stop();
     stop = watchDaemonGeneration("0.2.0", async version => { activations.push(version); }, () => {});
     await until(() => activations.length === 1);
     assert.deepEqual(activations, ["0.3.0"], "a valid descriptor replacement activates after full bootstrap verification");
@@ -130,7 +138,7 @@ if (!["linux", "darwin"].includes(process.platform)) {
       fs.writeFileSync(join(root, "dist/cotal-program.js"), 'process.stderr.write("reconciling fixture\\n"); setInterval(() => {}, 1000);');
       await assert.rejects(reconcileHostedConnectors("0.1.0"), /timed out after 600000ms, signal SIGKILL/);
     }
-    console.log("daemon generation poll: idle metadata reads, corrupt refusal, unmarked observation, slow entry retry and one-line child failure causes passed");
+    console.log("daemon generation poll: idle metadata reads, corrupt refusal, held-by-agents only after verification, unmarked observation, slow entry retry and one-line child failure causes passed");
   } finally {
     stop();
     fs.readFileSync = read;

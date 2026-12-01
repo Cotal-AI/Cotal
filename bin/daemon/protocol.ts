@@ -137,7 +137,8 @@ export interface DaemonStatus {
   /** Optional for older daemon clients. Shared with desktop status readers. */
   readonly update?: DaemonUpdateStatus;
   readonly account?: AccountComputerStatus;
-  readonly generation?: { readonly installed: string; readonly running: string; readonly waiting: string };
+  /** `heldByAgents` is present only when the installed entry passed verification and activation waits for running agents. */
+  readonly generation?: { readonly installed: string; readonly running: string; readonly waiting: string; readonly heldByAgents?: true };
   readonly managers?: readonly HostedManager[];
   readonly agents?: readonly HostedAgents[];
   /** The local control listener is bound and verified. It does NOT mean connected to a mesh or Cloud. */

@@ -21,13 +21,25 @@ export interface AppUpdateReceipt {
   reason?: string;
 }
 
+type Generation = { installed?: unknown; running?: unknown; waiting?: unknown; heldByAgents?: unknown; reason?: string };
+
+/** The service verified the installed release and holds it only for running agents. Only that structured field,
+ *  sent from the first service release that has it, proves a restart loads it. Prose and versions alone never do. */
+export function releaseHeld(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined): boolean {
+  const generation = status?.generation as Generation | undefined;
+  return receipt?.phase === "installed" && appVersion === receipt.target && generation?.heldByAgents === true
+    && generation.installed === receipt.target && typeof generation.running === "string" && generation.running === status!.version && generation.running !== receipt.target;
+}
+
 /** Installed app bytes alone do not prove that the service has activated the target. */
-export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined): string | undefined {
+export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, spaceName: (space: string) => string | undefined = () => undefined): string | undefined {
   if (!receipt) return undefined;
   if (receipt.phase === "failed") return `Desktop update failed: ${receipt.reason ?? "Installation did not complete"}. Run the installer or try again.`;
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Run the installer or check again.`;
-  const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
-  if (generation?.waiting) return /^The new Cotal version is waiting for /.test(generation.waiting) ? generation.waiting : `Cotal ${receipt.target} is installed. Background service activation: ${generation.waiting}`;
+  const generation = status?.generation as Generation | undefined;
+  if (releaseHeld(receipt, appVersion, status)) return `Cotal ${receipt.target} is installed. It takes effect when the background service restarts.${waitedFor(status!, spaceName)}`;
+  if (typeof generation?.waiting === "string" && /^The new Cotal version is waiting for /.test(generation.waiting)) return generation.waiting;
+  if (typeof generation?.running === "string" && /^\d+\.\d+\.\d+$/.test(generation.running) && generation.running !== receipt.target) return `Cotal ${receipt.target} is installed. The background service is still running Cotal ${generation.running}.`;
   if (generation?.reason) return `Cotal ${receipt.target} is installed. Background service activation is unavailable: ${generation.reason}`;
   if (!status || status.state !== "ready" || status.version !== receipt.target) return `Cotal ${receipt.target} is installed. Waiting for the background service at this version.`;
   const inventory = agentInventory(status);
@@ -35,6 +47,23 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (inventory.agents.some(agent => !Array.isArray(status.managers) || !status.managers.some(manager => manager?.space === agent.space && launchReady(manager)))) return `Cotal ${receipt.target} is installed. Waiting for its agent Managers to be ready.`;
   if (!Array.isArray(status.managers) || !status.managers.every(launchReady)) return `Cotal ${receipt.target} is installed. Waiting for agent applications to be ready.`;
   return `Updated to Cotal ${receipt.target}.`;
+}
+
+/** The agents the service waits for: every agent row is one seat, a finished one included until it is reaped.
+ *  Spaces are named only from the app's own labels; a space without one is "another space", never its id. */
+function waitedFor(status: Record<string, unknown>, spaceName: (space: string) => string | undefined): string {
+  const { agents, available, unreadable } = agentInventory(status);
+  if (!available) return "";
+  const running = agents.filter(agent => agent.state === "running").length, finished = agents.length - running;
+  const list = (items: string[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(items);
+  const places = (spaces: string[]) => {
+    const named = [...new Set(spaces.map(spaceName).filter((name): name is string => Boolean(name)))].sort((a, b) => a.localeCompare(b));
+    const others = new Set(spaces.filter(space => !spaceName(space))).size;
+    return list([...named, ...(others ? [others === 1 && named.length ? "another space" : others === 1 ? "one space" : `${others} other spaces`] : [])]);
+  };
+  const counts = [running && `${running} ${running === 1 ? "agent is" : "agents are"} running`, finished && `${finished} ${finished === 1 ? "agent has" : "agents have"} finished`].filter(Boolean) as string[];
+  const held = agents.length ? ` ${list(counts)} in ${places(agents.map(agent => agent.space))}.` : "";
+  return held + (unreadable.length ? ` The agents in ${places(unreadable)} could not be read.` : "");
 }
 
 export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;

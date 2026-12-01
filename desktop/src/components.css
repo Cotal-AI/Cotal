@@ -92,6 +92,9 @@
 .update-banner, #notice, .apps-message, .apps-callout { padding: 8px 12px; margin: 0 0 12px; border: 1px solid var(--rule); border-radius: 8px; background: var(--card); overflow-wrap: anywhere; }
 .update-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .update-banner > span { flex: 1 1 180px; }
+.applied-update { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0 0 12px; }
+.applied-update[hidden] { display: none; }
+.applied-update > p { flex: 1 1 240px; margin: 0; overflow-wrap: anywhere; }
 #notice.error, .apps-message.error { color: var(--red); }
 .approval p { margin: 0 0 8px; font-size: 12px; }
 .waiting-line { display: flex; align-items: center; gap: 6px; color: var(--amber); font-weight: 600; }

@@ -101,8 +101,11 @@ async function runInstalledSeed(flags: readonly string[], failure: string): Prom
   });
 }
 
+/** Activation refused only because agents still run. The installed entry has already passed verification. */
+export class ActivationHeldByAgents extends Error {}
+
 /** Poll cheap package metadata. Expensive validation and activation attempts back off on failure. */
-export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string) => void = () => {}, activate = true, workflowWait?: () => Promise<string | undefined>): () => void {
+export function watchDaemonGeneration(version: string, changed: (version: string) => Promise<void>, report: (line: string) => void, pending: (version: string | undefined, reason?: string, heldByAgents?: true) => void = () => {}, activate = true, workflowWait?: () => Promise<string | undefined>): () => void {
   const file = packageFile();
   const entry = join(dirname(file), "dist", "cotal.js");
   const initialProbeMs = 5000, maxProbeMs = 60_000;
@@ -111,8 +114,8 @@ export function watchDaemonGeneration(version: string, changed: (version: string
   let probeMs = initialProbeMs;
   let nextWorkflowRead = 0;
   const announce = (line: string) => { if (line !== lastReport) { lastReport = line; report(line); } };
-  const failed = (next: string, reason: string) => {
-    pending(next, reason);
+  const failed = (next: string, reason: string, heldByAgents?: true) => {
+    pending(next, reason, heldByAgents);
     announce(isWorkflowUpdateWait(reason) ? reason : `daemon: installed CLI ${next} activation pending: ${reason}; current generation remains loaded and will retry automatically`);
     retryAt = Date.now() + (isWorkflowUpdateWait(reason) ? 5_000 : delay);
     if (!isWorkflowUpdateWait(reason)) delay = Math.min(300_000, delay * 2);
@@ -183,7 +186,7 @@ export function watchDaemonGeneration(version: string, changed: (version: string
         const deferred = deferral(next);
         if (updateActivationBlocked() || deferred && (!isWorkflowUpdateWait(deferred) || installationWriter())) { busy = false; return; }
       } catch { busy = false; return; }
-      void changed(next).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : "the replacement could not be activated"); });
+      void changed(next).catch((error: unknown) => { if (!closed) failed(next, error instanceof Error ? error.message : "the replacement could not be activated", error instanceof ActivationHeldByAgents ? true : undefined); });
     });
   }, 1000);
   timer.unref();

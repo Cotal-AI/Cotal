@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DaemonRefusal } from "../src/model.ts";
-import { nextAgentFix, portraitFix, restartAsk, serviceFix, servicePortraitCopy, serviceSentence, type ServicePortrait } from "../src/service-manage.ts";
+import { nextAgentFix, portraitFix, relabelLine, restartAsk, serviceFix, servicePortraitCopy, serviceSentence, type ServicePortrait } from "../src/service-manage.ts";
 
 const own = (over: Partial<ServicePortrait> = {}): ServicePortrait => ({ availability: "running", version: "0.185.3", kind: "app", own: true, agents: [], ...over });
 
@@ -101,4 +101,18 @@ test("a plain refusal is shown and a command or path is not", () => {
   const command = new DaemonRefusal("CONFLICT", "run `cotal daemon uninstall` from /tmp/service");
   assert.equal(serviceSentence(command, "The background service could not be removed."), "The background service could not be removed.");
   assert.equal(serviceSentence(new Error("socket"), "The background service could not be read."), "The background service could not be read.");
+});
+
+test("an empty restart says nothing stops, and an id the service fell back to is named by the app or not at all", () => {
+  assert.equal(restartAsk([]), "No agents are running now, so none stop. The background service stops and starts again.");
+  const names: Record<string, string> = { team: "My team" };
+  const named = (space: string) => names[space];
+  assert.deepEqual(relabelLine({ id: "agent:team:uid-1", label: "ada in team", kind: "agent" }, named), { id: "agent:team:uid-1", label: "ada in My team", kind: "agent" });
+  assert.deepEqual(relabelLine({ id: "agent:sp_raw:uid-2#2", label: "ada in sp_raw", kind: "agent" }, named), { id: "agent:sp_raw:uid-2#2", label: "ada in another space", kind: "agent" });
+  assert.deepEqual(relabelLine({ id: "host:sp_raw", label: "sp_raw's agent host", kind: "host" }, named), { id: "host:sp_raw", label: "An agent host in another space", kind: "host" });
+  assert.deepEqual(relabelLine({ id: "host:team", label: "team's agent host", kind: "host" }, named), { id: "host:team", label: "My team's agent host", kind: "host" });
+  const recorded = { id: "agent:team:uid-3", label: "ada in Recorded name", kind: "agent" as const };
+  assert.equal(relabelLine(recorded, named), recorded, "a name the service recorded stays");
+  const legacy = { id: "ada", label: "ada", kind: "agent" as const };
+  assert.equal(relabelLine(legacy, named), legacy, "an older service's plain label stays");
 });

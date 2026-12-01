@@ -41,7 +41,7 @@ import { applyRepair, planRepair, REPAIR_CONSENTS } from "./repair.js";
 import { daemonCommandCopy, daemonEndpointFailure, daemonServiceRequirement, missingSpaceRemedy, otherRuntimeRefusal, serviceHomeMismatch, unhostedManagerStatusRefusal, windowsDaemonFirstStart, windowsDaemonHomeAccess, windowsDaemonRemedy } from "./guidance.js";
 import { forgetHostedManagerIntents } from "./manager.js";
 import { automaticUpdates } from "./auto-update.js";
-import { watchDaemonGeneration } from "./generation.js";
+import { ActivationHeldByAgents, watchDaemonGeneration } from "./generation.js";
 import { isDaemonSpaceName, SPACE_PATTERN } from "./protocol.js";
 import { nativeDaemonLog } from "./native-log.js";
 import { readReceipt, unitReceiptFile } from "./install-receipt.js";
@@ -820,7 +820,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         planUninstall(paths, home);
         const seats = await running.generationSeats();
         const occupied = seats.filter((row) => row.seats > 0);
-        if (occupied.length) throw new Error(`waiting for ${occupied.reduce((sum, row) => sum + row.seats, 0)} seat(s) on ${occupied.map((row) => row.space).join(", ")}`);
+        if (occupied.length) throw new ActivationHeldByAgents(`waiting for ${occupied.reduce((sum, row) => sum + row.seats, 0)} seat(s) on ${occupied.map((row) => row.space).join(", ")}`);
         await running.prepareGenerationRestart();
         // The new daemon reconciles before it launches any Manager. The old generation never
         // mutates the shared connector store or reopens admission over a partial replacement.
@@ -829,7 +829,7 @@ async function serve(args: ParsedArgs): Promise<void> {
         await updates?.close();
         await running.close();
         resolve();
-      }, (line) => process.stderr.write(`${line}\n`), (version, reason) => running.generationPending(version, reason), verified, workflowWait);
+      }, (line) => process.stderr.write(`${line}\n`), (version, reason, heldByAgents) => running.generationPending(version, reason, heldByAgents), verified, workflowWait);
     });
     const stop = () => { closed = true; clearInterval(recoveryTimer); provenance.abort(); stopWatching(); void updates!.close().then(() => running.close()).then(resolve, reject); };
     void running.stopped.then(stop, reject);
