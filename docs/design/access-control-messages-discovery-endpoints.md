@@ -1229,7 +1229,9 @@ events, a `post` grant on the name lets nobody publish as Blue, and the payload 
 under its own owner gives no read of event posts. Hiding X does not hide the name. It takes X's part out
 of what that viewer gets, so a viewer who may read only the ordinary side gets the bytes it would get if
 nobody held the name. The table is the decision, in a scoped space and in one that is not. The live
-rows, the trusted history reader, a preview and an explanation all follow it.
+rows, the trusted history reader, a preview and an explanation all follow it. The one exception is a
+forbid stored before install in a space without scoped discovery, which keeps the enforcement
+"Earlier holders" describes, and a preview and an explanation report it that way.
 
 **Which record is which.** On the payload stream every record is an event payload of its publisher. On
 the event rail of a scoped space only the principal itself publishes, so the same holds there. The chat
@@ -1394,8 +1396,10 @@ history of their own entities is an owner decision (12).
 
 Each step is its own pull request. Each new name or SPEC sentence goes to the owner as a draft.
 
-1. Draft SPEC text for the model: selectors, actions, decision, sources of a grant, the baseline and
-   the enforcement table, as a follow-up to draft 11280. It stays a draft until step 2 reports.
+1. Draft SPEC text for the model: selectors, actions, decision, sources of a grant, the baseline and the
+   enforcement table, as a follow-up to draft 11280. It adds the change of an alias's holder (§13.1) to
+   the events §15.5 fences, which the base text does not name yet. It stays a draft until step 2
+   reports.
 2. Measurements, before any of that text becomes binding. The first two test whether a mechanism
    exists at all. None of them can settle a question of authority.
    1. **Moving intake.** A deployed bind-only reader with an outstanding pull and a backlog of allowed
