@@ -12,9 +12,7 @@
  *
  * On Linux it starts at login, restarts on its own when it dies, and keeps running after the
  * operator logs out, which on a headless box is what linger provides. The unit is written to the
- * user manager's own configuration directory and registered through the same bounded
- * `systemctl --user` steps the rest of this CLI uses for its owned units; nothing here is a second
- * supervision mechanism.
+ * user manager's configuration directory and registered through bounded `systemctl --user` calls.
  *
  * Linger is required, not worked around. Without it the user manager stops at logout and takes the
  * daemon with it, which is the opposite of a persistent service, so `install` enables it and
@@ -502,10 +500,10 @@ function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: st
 }
 
 export function planServiceReceiptRecovery(paths: DaemonPaths, home: string | undefined, applicationPath?: string): UnitReceipt | undefined {
-  if (process.platform !== "linux") return undefined;
+  if (process.platform !== "linux" && process.platform !== "win32") return undefined;
   return damagedReceiptRecovery(paths, () => checkDir(paths.state), () => {
     assertNoServiceRepair(paths);
-    return recoveredLinuxUnit(home, applicationPath);
+    return process.platform === "win32" ? scheduledTaskService(nativeRun).recoverReceipt(paths, home, daemonServeArgv(home)) : recoveredLinuxUnit(home, applicationPath);
   });
 }
 

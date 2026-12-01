@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-Restore missing or damaged Linux background service records without interrupting the service or its agents.
+Restore missing Linux background service records and repair damaged Linux and Windows records without interrupting the service or its agents.
