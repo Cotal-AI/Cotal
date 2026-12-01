@@ -468,6 +468,44 @@ export function nativeRead<K extends PiReadKind>(p: SeatProbe, kind: K, args: Re
   return call<PiRead<K>>(p, "native-controls", { runtimeId, kind, ...args });
 }
 
+const taskSeq = (p: SeatProbe): number => p.mesh.nativeCounter?.(p.seat)?.seq ?? -1;
+
+async function taskViewAfter(p: SeatProbe, seq: number, live: boolean): Promise<{ seq: number; view: PiRead<"tasks"> } | undefined> {
+  const end = Date.now() + 15_000;
+  while (Date.now() < end) {
+    const next = await until(() => taskSeq(p) > seq ? taskSeq(p) : false, Math.max(0, end - Date.now()));
+    if (next === undefined) return undefined;
+    seq = next;
+    const view = await nativeRead(p, "tasks");
+    if (view.ok && (view.data.items.length > 0) === live) return { seq, view: view.data };
+  }
+  return undefined;
+}
+
+export async function claudeTasksProof(p: SeatProbe): Promise<CellResult> {
+  const name = "Claude live background tasks";
+  if (!p.providerSaw) return cell(23, name, "no-evidence", "the background task fixture requires the scripted provider");
+  const now = Date.now();
+  const seq = taskSeq(p);
+  const [discovery, before] = await Promise.all([nativeRead(p, "catalog"), nativeRead(p, "tasks")]);
+  const quiet = p.providerSaw(now).length === 0;
+  if (seq < 0 || !discovery.ok || !discovery.data.items.some((r) => r.kind === "tasks" && !r.writable) || !before.ok || before.data.items.length) {
+    return cell(23, name, "fail", "the fresh seat did not serve an empty read-only task view");
+  }
+  const marker = "private-claude-task-fixture-description";
+  const args = { command: "sleep 8", description: marker, run_in_background: true, timeout: 15_000 };
+  const turn = await call(p, "turn", { text: p.harness.prompt("Start the background fixture.", `TOOL:Bash:${JSON.stringify(args)} ECHO:TASK-FIXTURE`) });
+  if (!turn.ok) return cell(23, name, "fail", "the background fixture turn was refused");
+  const live = await taskViewAfter(p, seq, true);
+  if (!live) return cell(23, name, "fail", "no live background task reached the owner");
+  const empty = await taskViewAfter(p, live.seq, false);
+  const rows = live.view.items;
+  const safe = rows.length === 1 && rows[0]?.taskType === "background" && rows[0].state === "running" && !rows[0].actions.length &&
+    !JSON.stringify([live.view, p.mesh.presence(p.seat)]).includes(marker);
+  const revisions = live.view.revision !== before.data.revision && empty && empty.view.revision !== live.view.revision;
+  return cell(23, name, safe && quiet && revisions ? "pass" : "fail", `one read-only running task ${safe}; completion cleared it ${Boolean(empty)}; changed revisions ${Boolean(revisions)}; discovery quiet ${quiet}`);
+}
+
 async function piRenameProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "native rename";
   if (!ctx.piJournals) return cell(24, name, "no-evidence", "the real provider route does not inspect the operator's session store");
