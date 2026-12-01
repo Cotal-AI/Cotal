@@ -398,13 +398,21 @@ export const CELLS: [number, string, Cell][] = [
     }
     return cell(15, "options", ok ? "pass" : "fail", `${shown}; ${effects.join("; ")}`);
   }],
-  [25, "Claude Code structured launch, native images and terminal refusal", async (p, ctx) => {
-    if (!p.harness.structured) return notServed(25, "structured launch", "this seat did not select structured Claude Code");
+  [25, "Claude Code structured launch, native images and terminal refusal", async (parent, ctx) => {
+    if (!parent.harness.structured) return notServed(25, "structured launch", "this seat did not select structured Claude Code");
+    const p = await ctx.respawn({ name: "claude-structured-proof" });
+    try { return await structuredLaunchProof(p, ctx); }
+    finally { await p.mesh.despawn(p.seat).catch(() => {}); }
+  }],
+];
+
+async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     const refused = await p.mesh.input(p.seat, "This must not reach Claude Code").then(() => false, (error: unknown) => failCode(error) === "unimplemented");
     const attach = p.attachRefused?.() === true;
     const steer = await call(p, "steer", { text: "This must not reach Claude Code", run: { threadId: "t", runId: "r" }, key: steerKey() });
     const t = token("STRUCTURED-IMAGE");
     const image = await turnFor(p, p.harness.prompt(`Reply with ${t} and name this image's color.`, `ECHO:${t}`), p.nativeInput ? "IMAGE-SEEN red" : t, ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
+    if (!image.sent.ok) return cell(25, "structured launch", "fail", `image turn refused: ${image.sent.code}: ${image.sent.error}`);
     const color = image.replied && Boolean(await until(() => [...runTexts(p, image.at).values()].some((s) => s.includes(t) && /red/i.test(s)), ctx.turnMs));
     const native = p.nativeInput?.(t);
     const nativeImage = native !== undefined && native.some((input) => input.images === 1);
@@ -414,9 +422,8 @@ export const CELLS: [number, string, Cell][] = [
     const tool = await turnFor(p, p.harness.prompt(`Call the cotal_orientation tool, then reply with ${toolToken}.`, `ECHO:${toolToken}`), toolToken, ctx.turnMs);
     const meshTool = tool.replied && Boolean(await until(() => p.frames().slice(tool.at).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TOOL_CALL_START" && String(e.toolCallName).endsWith("cotal_orientation"))), ctx.turnMs));
     const ok = refused && attach && !steer.ok && steer.code === "unimplemented" && color && privateText && meshTool && p.discoveryQuiet !== false && (native === undefined || nativeImage);
-    return cell(25, "structured launch", ok ? "pass" : "fail", `input refused ${refused}, attach refused ${attach}, steer ${steer.ok ? "accepted" : steer.code}, assistant token and color ${color}, image in native input ${native === undefined ? "not observed" : nativeImage}, Cotal tool ${meshTool}, private user text ${privateText}, quiet discovery ${p.discoveryQuiet ?? "not observed"}`);
-  }],
-];
+    return cell(25, "structured launch", ok ? "pass" : "fail", `input refused ${refused}, attach refused ${attach}, steer ${steer.ok ? "accepted" : steer.code}, assistant token and color ${color}, native image ${native === undefined ? "not observed" : nativeImage}, Cotal tool ${meshTool}, private user text ${privateText}, quiet discovery ${p.discoveryQuiet ?? "not observed"}${!color ? `; matching native requests ${native?.length ?? 0}, assistant text ${JSON.stringify([...runTexts(p, image.at).values()][0]?.slice(0, 80) ?? "")}` : ""}`);
+}
 
 /** Run every cell in order, one at a time; a cell that throws is a fail naming the error. Between
  *  cells the seat is brought back to idle, by an interrupt if a cell left a turn running, so one
