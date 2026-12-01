@@ -10,7 +10,7 @@
  *   120 s on the reader's monotonic clock leaves the view to be read again from its first page.
  * - Every reply must come from the runtime it was pinned to and carry rows that pass the row rules.
  *   Another runtime in presence drops every view, and the actions sent to the old one become `gone`:
- *   their state can no longer be read, and one not settled reads `unknown`.
+ *   their state is not read again, and one not settled reads `unknown`.
  * - An action's state is typed. A settled one (`applied`, `refused`, `preview`) never changes again.
  *   A sign-in link stays in this object's memory only until its expiry, and then the state reads
  *   `unknown`. {@link NativeView.state} never carries the link. A preview past its expiry is marked
@@ -52,7 +52,7 @@ export interface NativeCatalog {
 export type NativeActionShown = Exclude<NativeActionState, { status: "authorizing" }> | { readonly status: "authorizing"; readonly expiresAt: string };
 
 /** One action the owner sent from this session. `gone` says the process that took it was replaced,
- *  so its state can no longer be read; `expired` says a preview can no longer be restored from. */
+ *  so its state is not read again; `expired` says a preview is past its expiry and restores nothing. */
 export interface NativeActionItem {
   readonly key: string;
   readonly action: NativeActionName;
@@ -269,7 +269,7 @@ export class NativeView {
       if (held) held.stale = `the agent's page was refused: ${defect}`;
       return `the agent's page was refused: ${defect}`;
     }
-    if (!this.holds(at.runtime)) return "the page came from a process that is no longer the agent's";
+    if (!this.holds(at.runtime)) return "the page came from a process presence has replaced";
     if ((this.reads.get(at.kind) ?? 0) !== at.generation) return "a newer read of this view started";
     const items = page.items as NativeRows[NativeKind][];
     if (at.after === undefined) {
@@ -320,7 +320,7 @@ export class NativeView {
       if (this.catalog) this.catalog.stale = `the agent's catalog was refused: ${defect}`;
       return `the agent's catalog was refused: ${defect}`;
     }
-    if (!this.holds(runtime)) return "the catalog came from a process that is no longer the agent's";
+    if (!this.holds(runtime)) return "the catalog came from a process presence has replaced";
     this.catalog = { runtime, revision: page.revision, items: [...(page.items as NativeCatalogItem[])] };
     return undefined;
   }
