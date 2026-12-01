@@ -192,13 +192,14 @@ function rawCall(s: Seat, to: Who, command: string, args: Record<string, unknown
 // ── a fake native harness ──
 const rid = (s: string) => s.padEnd(16, "0");
 const SECRET = "SECRET-NATIVE-CONFIG-/home/someone/.claude.json";
-interface Fake extends NativeDispatcher { acted: NativeActRequest[]; changed?: () => void; snapshot: number; next?: (r: NativeActRequest, settle: (o: NativeSettlement) => void) => Promise<NativeActResult>; history: NativeRow[] }
+interface Fake extends NativeDispatcher { acted: NativeActRequest[]; changed?: () => void; cause?: string; snapshot: number; next?: (r: NativeActRequest, settle: (o: NativeSettlement) => void) => Promise<NativeActResult>; history: NativeRow[] }
 function fakeNative(): Fake {
   const mcp = (n: number): NativeRow => ({ id: rid(`mcp${n}`), title: `server ${n}`, scope: "project", origin: "configured", transport: "stdio", connection: n === 0 ? "connecting" : "connected",
     actions: [{ action: "mcp-reconnect", availability: "enabled" }, { action: "mcp-disable", availability: "locked", reason: "the launcher manages this server" }] } as NativeRow);
   const f: Fake = {
     kinds: new Set<NativeKind>(["mcp", "sessions", "history"]), actions: new Set<NativeActionName>(["mcp-reconnect", "mcp-disable"]),
     acted: [], snapshot: 1, history: [],
+    unsupported: () => f.cause,
     watchNative(changed) { f.changed = changed; },
     async read(q: NativeReadQuery) {
       if (q.kind === "sessions") return { snapshot: `s${f.snapshot}`, items: [{ id: rid("sess1"), title: "Refactor", scope: "session", state: "saved", actions: [] } as NativeRow] };
@@ -290,6 +291,32 @@ try {
   check("a request pinned to another runtime is failed-precondition, not-executed", verdict(otherRuntime) === "failed-precondition/not-executed", verdict(otherRuntime));
   const badArgs = await settled(call(webEp, W.coder, "native-action", { runtimeId: RID, revision: fresh.revision, key: "n".repeat(20), action: "mcp-reconnect", resourceId: rid("mcp1"), args: { command: "rm -rf /" } }));
   check("an action with args its closed variant does not take is bad-request at the schema, not-executed", verdict(badArgs) === "bad-request/not-executed", verdict(badArgs));
+
+  // Every presence revision the seat writes while native support goes away and comes back carries the
+  // flag and the counter together: no record with a true flag and no counter, or a counter beside a
+  // false flag (SPEC §6).
+  {
+    const rawPresence: { nativeControls?: unknown; flag?: unknown }[] = [];
+    // Every record the seat hands its presence bucket, exactly as written: a reader's roster would
+    // already have folded consecutive records together.
+    const conn = (coderEp as unknown as { conn: { kv: { put(k: string, v: string): Promise<unknown> } } }).conn;
+    const put = conn.kv.put.bind(conn.kv);
+    conn.kv.put = (k: string, v: string) => {
+      const rec = JSON.parse(v) as { nativeControls?: unknown; agentEndpoint?: { nativeControls?: unknown } };
+      if (rec.agentEndpoint) rawPresence.push({ nativeControls: rec.nativeControls, flag: rec.agentEndpoint.nativeControls });
+      return put(k, v);
+    };
+    for (const cause of ["paused for the cell", undefined, "paused again", undefined]) {
+      harness.cause = cause;
+      harness.changed!();
+      await until(() => rosterOf(W.coder)?.agentEndpoint?.nativeControls === (cause === undefined));
+    }
+    await wait(300);
+    conn.kv.put = put;
+    const torn = rawPresence.filter((r) => (r.flag === true) !== (r.nativeControls !== undefined));
+    check(`every one of ${rawPresence.length} presence revisions written across support changes carries the native flag and counter together`,
+      rawPresence.length >= 4 && torn.length === 0, { revisions: rawPresence.length, torn });
+  }
 
   // ── a lost reply ──
   console.log("\nan action whose reply is lost");

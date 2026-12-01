@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { hostname, userInfo } from "node:os";
+import { isAbsolute, resolve } from "node:path";
 import { closeSync, fstatSync, openSync, read } from "node:fs";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -113,7 +114,7 @@ export function sendArguments(args: ParsedArgs): SendInput {
   // Body recovery copies the recipient, so refuse a pasted roster label before offering it.
   if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target))
     throw new CommandFailure("refused", "USAGE_INVALID", "use an agent name or full instance id, not a roster label", {
-      remedy: "list participants with `cotal who --all` using the original space, server, and credential options. Replace only the recipient in the original send with the intended name or full identity",
+      remedy: "run `cotal who --all --json` using the original space, server, and credential options. Find the intended participant in result.items and use its id as the recipient in the original send",
       selfContained: true,
     });
   if (destination.mode === "ask" && values["reply-to"] !== undefined)
@@ -179,13 +180,15 @@ function sendAgain(destination: Pick<SendInput, "mode" | "target">, values: Valu
 
 /** How a refused message file is reported: with the mesh the send was aimed at, as a refusal after
  *  connecting names it, and a remedy that replaces the file with a quoted body. */
-interface FileRefusal { target(file: string): { space?: string; file: string }; instead: string }
+type FileRefusal = (file: string) => { target: { space?: string; file: string }; instead: string };
 
 function fileRefusal(input: SendInput, values: Values): FileRefusal {
-  const output = values.json ? "--json " : values.plain ? "--plain " : "";
-  return {
-    target: (file) => { const space = values.space || connectSpace(values); return { ...(space === undefined ? {} : { space }), file }; },
-    instead: `or ${sendAgain(input, values, `${output}"<message>"`)}`,
+  return (file) => {
+    const space = values.space || connectSpace(values);
+    // Adding --space to an explicit broker or credential can select a different connection path.
+    const options = values.server === undefined && values.creds === undefined ? { ...values, space } : values;
+    const output = values.json ? "--json " : values.plain ? "--plain " : "";
+    return { target: { file, ...(space === undefined ? {} : { space }) }, instead: `or ${sendAgain(input, options, `${output}"<message>"`)}` };
   };
 }
 
@@ -280,27 +283,30 @@ async function fill(fd: number, bytes: Buffer, at: number): Promise<number> {
   return at;
 }
 
-function readFailure(error: unknown, file: string | undefined, { target, instead }: FileRefusal): Error {
+function readFailure(error: unknown, file: string | undefined, refusal: FileRefusal): Error {
   const code = (error as NodeJS.ErrnoException).code;
   if (file === undefined) return new CommandFailure("refused", "USAGE_INVALID", "the message on stdin could not be read");
+  const { target, instead } = refusal(file);
   if (code === "ENOENT")
-    return new CommandFailure("refused", "TARGET_NOT_FOUND", `the message file ${JSON.stringify(file)} does not exist`, { target: target(file), remedy: `check the path, ${instead}` });
+    return new CommandFailure("refused", "TARGET_NOT_FOUND", `the message file ${JSON.stringify(file)} does not exist`, { target, remedy: `check the path, ${instead}` });
   if (code === "EACCES" || code === "EPERM")
-    return new CommandFailure("refused", "PERMISSION_DENIED", `the message file ${JSON.stringify(file)} could not be read`, { target: target(file), remedy: `make it readable by this user, ${instead}` });
-  if (code === "EISDIR") return new UnusableFile(`the message file ${JSON.stringify(file)} is a directory; --file reads one file`, target(file), `give --file one file in it, ${instead}`);
-  return new UnusableFile(`the message file ${JSON.stringify(file)} could not be read (${code ?? "no error code"})`, target(file), `check the file, ${instead}`);
+    return new CommandFailure("refused", "PERMISSION_DENIED", `the message file ${JSON.stringify(file)} could not be read`, { target, remedy: `make it readable by this user, ${instead}` });
+  if (code === "EISDIR") return new UnusableFile(`the message file ${JSON.stringify(file)} is a directory; --file reads one file`, target, `give --file one file in it, ${instead}`);
+  return new UnusableFile(`the message file ${JSON.stringify(file)} could not be read (${code ?? "no error code"})`, target, `check the file, ${instead}`);
 }
 
-function decoded(bytes: Buffer, file: string | undefined, { target, instead }: FileRefusal): string {
+function decoded(bytes: Buffer, file: string | undefined, refusal: FileRefusal): string {
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch {
-    if (file !== undefined) throw new UnusableFile(`the message file ${JSON.stringify(file)} is not valid UTF-8`, target(file), `save it as UTF-8 text, ${instead}`);
-    throw new CommandFailure("refused", "USAGE_INVALID", "the message input is not valid UTF-8");
+    if (file === undefined) throw new CommandFailure("refused", "USAGE_INVALID", "the message input is not valid UTF-8");
+    const { target, instead } = refusal(file);
+    throw new UnusableFile(`the message file ${JSON.stringify(file)} is not valid UTF-8`, target, `save it as UTF-8 text, ${instead}`);
   }
   if (!text.trim()) {
-    if (file !== undefined) throw new UnusableFile(`the message file ${JSON.stringify(file)} is empty or contains only whitespace`, target(file), `write a nonempty message in the file, ${instead}`);
-    throw new CommandFailure("refused", "USAGE_INVALID", "the explicit message input is empty");
+    if (file === undefined) throw new CommandFailure("refused", "USAGE_INVALID", "the explicit message input is empty");
+    const { target, instead } = refusal(file);
+    throw new UnusableFile(`the message file ${JSON.stringify(file)} is empty or contains only whitespace`, target, `write a nonempty message in the file, ${instead}`);
   }
   return text;
 }
@@ -336,7 +342,10 @@ async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof ope
     }
   }
   const output = presentationOf(values);
-  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
+  // Preserve the POSIX path walk: collapsing `..` across a symlink can select a different file.
+  const file = values.creds;
+  const creds = file === undefined ? undefined : process.platform === "win32" ? resolve(file) : isAbsolute(file) ? file : `${process.cwd()}/${file}`;
+  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space, creds }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
   if (!readOnce) {
     const { state } = ep.presenceView();
     if (state !== "current") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the live participant list is ${state}, so the recipient could not be confirmed; nothing was sent`, { target: { space, name }, remedy: `check the participant list with ${codeSpan(roster)}, then retry when it is current` });
@@ -610,8 +619,12 @@ export async function send(args: ParsedArgs): Promise<void> {
 export function sendComplete(argv: string[]): CompletionResult {
   const flag = completingFlagValue(argv, sendFlags);
   if (flag?.name === "file") return { items: [], directive: "default" };
-  if (flag?.name === "channel") return { items: declaredFrom(argv, listDeclaredChannels).map((value) => ({ value })), directive: "nofiles" };
-  if (flag?.name === "role") return { items: declaredFrom(argv, listDeclaredRoles).map((value) => ({ value })), directive: "nofiles" };
+  const attached = !flag && !argv.slice(0, -1).includes("--") ? /^--(channel|role)=/.exec(argv.at(-1) ?? "") : null;
+  const name = flag?.name ?? attached?.[1];
+  if (name === "channel" || name === "role") {
+    const values = declaredFrom(argv, name === "channel" ? listDeclaredChannels : listDeclaredRoles);
+    return { items: values.map(value => ({ value: `${attached?.[0] ?? ""}${value}` })), directive: "nofiles" };
+  }
   return { items: [], directive: "nofiles" };
 }
 

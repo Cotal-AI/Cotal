@@ -657,7 +657,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   for (const entry of operators) console.error(c.dim(`Reconciling extension ${entry.pkg}@${generation}`));
   if (mode === "verify") {
     const { installExtensionSet } = await import("../commands/ext.js");
-    await installExtensionSet([...staged, ...operators]);
+    await installExtensionSet([...staged, ...operators], console.error, { verifyOfflineReleases: true });
     for (const entry of staged) verifyInstalled(entry.name, generation);
     for (const entry of operators) verifyOperatorInstalled(entry.pkg, generation);
   } else if (operators.length) {

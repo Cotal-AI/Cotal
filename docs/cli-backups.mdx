@@ -240,6 +240,8 @@ cleanup already ran.
 
 ## Restore receipts
 
+On the retained launcher, `up --restore <dir> --json` refuses before staging a restore. Its `target` names the project root and the preserved space, even when you omit `--space`.
+
 `backup restore <dir>` is the canonical restore. It runs the same guarded restore as
 `up --restore <dir>`, with the same lock, claim, trust and space proofs and the same resume, and
 returns one `backup restore` receipt: the restore attempt, space, root, selection, store, broker
@@ -302,7 +304,8 @@ already exists, whose parent does not resolve to an existing directory, or that 
 symbolic-link loop or exceeds filesystem path limits refuses `USAGE_INVALID` (exit 1) before
 anything is staged. A store path that overlaps the backup artifact or sits inside the preserved
 store also refuses `USAGE_INVALID` (exit 1) before the restore starts. Choose an absent path outside
-both the backup artifact and the preserved store. If access
+both the backup artifact and the preserved store. On a controller root, a restore to another store
+changes the store path in the broker configuration and keeps its JetStream limits. If access
 is denied while checking `--store-dir`, both restore forms refuse `PERMISSION_DENIED` (exit 2), name
 the blocking directory when it can be identified and leave the preserved cut unchanged. Restore
 search access there or choose a new store path under a parent this account can search and write.

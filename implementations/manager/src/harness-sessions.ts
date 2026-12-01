@@ -9,6 +9,7 @@
  * the saved source is never written.
  */
 import { randomBytes } from "node:crypto";
+import { homedir } from "node:os";
 import { EpEnvelopeError, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type Connector, type EpCaller, type SavedSessionInfo, type SeatModeInfo } from "@cotal-ai/core";
 import { isCommandFailure, isTrustedProject } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
@@ -21,9 +22,16 @@ export const SESSION_HANDLE_TTL_MS = 120_000;
 /** The most rows one reply carries, and the default page. */
 export const SESSION_LIST_MAX = 32;
 export const SESSION_LIST_DEFAULT = 20;
-/** The most handles this Manager keeps at once. A listing past it drops the oldest, which then
- *  refuses as expired. */
-const HANDLE_TABLE_MAX = 4096;
+/** The most live handles, and the most live cursors, this Manager keeps at once. A listing is
+ *  admitted only when a handle for every row it may hand out, on this page and on the pages its cursor
+ *  serves later, fits beside those already held; one that does not is refused `resource-exhausted` and
+ *  issues nothing. So a live handle or cursor is never dropped before its 120 seconds end, and a
+ *  cursor's next page always fits. */
+export const HANDLE_TABLE_MAX = 4096;
+/** The longest store identity and record revision a connector may name. */
+const NATIVE_KEY_MAX = 512;
+/** The title a row shows when the connector's own title would show its id, a path or its store. */
+const NEUTRAL_TITLE = "Untitled session";
 const TITLE_MAX = 120;
 const SEAT_MODES_MAX = 8;
 const SEAT_MODE_ID = /^[a-z0-9-]{1,32}$/;
@@ -43,13 +51,17 @@ interface HandleBinding {
   caller: EpCaller;
   connector: string;
   cwd: string;
+  /** The native store the listing read, as the connector names it. */
+  store: string;
   sessionId: string;
-  /** The listing the handle came from: the session's `updatedAt` as listed, so a session that
-   *  changed since refuses as stale. */
+  /** The record's revision in that store as listed. */
+  revision: string;
+  /** The session's `updatedAt` as listed, or empty when it gave none. */
   snapshot: string;
   expiresAt: number;
   /** The spawn request that took the handle, so a retry of that same request resolves it again and
-   *  no other request does. */
+   *  no other request does. It is set before the native record is read again, so two requests
+   *  checking the same handle at once cannot both take it. */
   boundTo?: string;
 }
 
@@ -59,6 +71,7 @@ interface Page {
   caller: EpCaller;
   connector: string;
   cwd: string;
+  store: string;
   rest: SavedSessionInfo[];
   limit: number;
   expiresAt: number;
@@ -66,6 +79,12 @@ interface Page {
 
 const sameCaller = (a: EpCaller, b: EpCaller): boolean => a.owner === b.owner && a.actor === b.actor && a.uid === b.uid;
 const token = (bytes: number): string => randomBytes(bytes).toString("base64url");
+const nativeKey = (value: unknown): value is string => typeof value === "string" && value.length >= 1 && value.length <= NATIVE_KEY_MAX;
+/** A connector's own words (a rejection or a `supported: false` reason) stay on this host: they can
+ *  name a native path or session, and no reply carries one. */
+const logLocal = (agent: string, what: string, detail: unknown): void => {
+  console.error(`! harness-sessions ${agent}: ${what}: ${rejectionText(detail)}`);
+};
 
 /** Code points, not UTF-16 units, so a cut never splits a surrogate pair. Control characters are
  *  dropped: a title is shown as text. */
@@ -121,6 +140,8 @@ export function seatModeRefusal(connector: Connector, runtime: Pick<Runtime, "ki
 export class HarnessSessions {
   private readonly handles = new Map<string, HandleBinding>();
   private readonly pages = new Map<string, Page>();
+  /** The handle slots the kept cursors hold for the rows they have still to hand out. */
+  private reserved = 0;
 
   constructor(
     private readonly parts: Pick<ManagerParts, "connectorInventory" | "harnessResolution">,
@@ -140,7 +161,19 @@ export class HarnessSessions {
   private sweep(): void {
     const now = this.now();
     for (const [k, v] of this.handles) if (v.expiresAt <= now) this.handles.delete(k);
-    for (const [k, v] of this.pages) if (v.expiresAt <= now) this.pages.delete(k);
+    for (const [k, v] of this.pages) if (v.expiresAt <= now) { this.pages.delete(k); this.reserved -= v.rest.length; }
+  }
+
+  /** The listing's directory, resolved as `resolve-cwd` does. A refusal names only the value the
+   *  caller sent; the filesystem's own diagnostic stays in this host's log. */
+  private cwdOf(agent: string, value: unknown): string {
+    try {
+      return this.host.resolveSpawnCwd(value).cwd;
+    } catch (e) {
+      if (!(e instanceof EpEnvelopeError) || e.code !== "failed-precondition") throw e;
+      logLocal(agent, "cwd", e);
+      throw new EpEnvelopeError("failed-precondition", `cwd does not resolve on this host as an absolute, searchable directory: ${JSON.stringify(String(value))} (harness-sessions)`, e.details, "not-executed");
+    }
   }
 
   /** The owner check: the caller must be the person this Manager runs for, on a runtime that runs
@@ -162,7 +195,7 @@ export class HarnessSessions {
     this.admit(caller);
     this.sweep();
     if (args.cursor !== undefined) return this.nextPage(String(args.cursor), args, caller);
-    const { cwd } = this.host.resolveSpawnCwd(args.cwd);
+    const cwd = this.cwdOf(String(args.agent), args.cwd);
     let connector: Connector;
     try {
       connector = await this.parts.harnessResolution.resolveConnector(String(args.agent));
@@ -175,7 +208,9 @@ export class HarnessSessions {
     if ("refusal" in harness) throw new EpEnvelopeError("failed-precondition", harness.refusal, undefined, "not-executed");
     const modes = this.launchModes(connector, harness.binaries);
     const limit = typeof args.limit === "number" ? args.limit : SESSION_LIST_DEFAULT;
-    if (!connector.sessions || !connector.supportsResume)
+    if (!connector.sessions)
+      return { ...modes, sessions: { supported: false, reason: `the ${agent} connector does not list saved sessions` } };
+    if (!connector.supportsResume)
       return { ...modes, sessions: { supported: false, reason: `${agent} seats do not fork a saved session` } };
     let envAllow: ReturnType<typeof spawnEnvAllow>;
     try { envAllow = spawnEnvAllow(loadCotalConfig(this.host.workspaceRoot(), isTrustedProject)); }
@@ -187,11 +222,17 @@ export class HarnessSessions {
     try {
       listed = await connector.sessions.list({ cwd, resolvedBinaries: harness.binaries, ...(envAllow ? { envAllow } : {}) });
     } catch (e) {
-      throw new EpEnvelopeError("unavailable", `${agent} did not list its saved sessions: ${rejectionText(e)}`, undefined, "not-executed");
+      logLocal(agent, "listing failed", e);
+      throw new EpEnvelopeError("unavailable", `${agent} did not list its saved sessions; the reason is in this Manager's log (harness-sessions)`, undefined, "not-executed");
     }
-    if (!listed.supported) return { ...modes, sessions: { supported: false, reason: displayTitle(listed.reason) ?? `${agent} keeps no saved sessions here` } };
-    const rows = this.fit(agent, listed.sessions);
-    return { ...modes, ...this.page({ caller, connector: agent, cwd, rest: rows, limit, expiresAt: 0 }) };
+    if (!listed.supported) {
+      logLocal(agent, "lists no saved sessions", listed.reason);
+      return { ...modes, sessions: { supported: false, reason: `${agent} lists no saved sessions for this directory on this host` } };
+    }
+    if (!nativeKey(listed.store))
+      throw new EpEnvelopeError("internal", `${agent} listed saved sessions without naming the store it read, so no handle can be bound to it`, undefined, "not-executed");
+    const rows = this.fit(agent, listed.sessions, { cwd, store: listed.store });
+    return { ...modes, ...this.page({ caller, connector: agent, cwd, store: listed.store, rest: rows, limit, expiresAt: 0 }) };
   }
 
   /** The seat modes this launch catalog offers, or nothing for a connector without a selector. A
@@ -203,55 +244,81 @@ export class HarnessSessions {
     return { modes: runtime.kind === "pty" && !runtime.spawnDelegated ? modes : modes.slice(0, 1) };
   }
 
-  /** The connector's rows, checked: a row with no usable id, title or state is the connector's
-   *  fault. A title is cut to 120 characters; a time that is not RFC 3339 UTC is left out. */
-  private fit(agent: string, sessions: unknown): SavedSessionInfo[] {
+  /** The connector's rows, checked: a row with no usable id, title, revision or state is the
+   *  connector's fault. A title is cut to 120 characters, and one that shows the session's id, the
+   *  directory, the store or this host's home directory is replaced with a neutral title. A time that
+   *  is not RFC 3339 UTC is left out. */
+  private fit(agent: string, sessions: unknown, where: { cwd: string; store: string }): SavedSessionInfo[] {
     if (!Array.isArray(sessions)) throw new EpEnvelopeError("internal", `${agent} listed saved sessions that are not an array`, undefined, "not-executed");
+    const home = homedir();
     return sessions.map((s: Partial<SavedSessionInfo>) => {
-      const title = displayTitle(s?.title);
-      if (typeof s?.id !== "string" || s.id === "" || title === undefined || !SESSION_STATES.has(String(s.state)))
-        throw new EpEnvelopeError("internal", `${agent} listed a saved session without an id, a title or a known state`, undefined, "not-executed");
-      return { id: s.id, title, state: s.state!, ...(typeof s.updatedAt === "string" && RFC3339_UTC_MS.test(s.updatedAt) ? { updatedAt: s.updatedAt } : {}) };
+      const shown = displayTitle(s?.title);
+      if (typeof s?.id !== "string" || s.id === "" || shown === undefined || !nativeKey(s.revision) || !SESSION_STATES.has(String(s.state)))
+        throw new EpEnvelopeError("internal", `${agent} listed a saved session without an id, a title, a revision or a known state`, undefined, "not-executed");
+      const raw = String(s.title);
+      const leaks = [s.id, where.cwd, where.store, ...(home.length > 1 ? [home] : [])].some((secret) => raw.includes(secret) || shown.includes(secret));
+      return { id: s.id, title: leaks ? NEUTRAL_TITLE : shown, revision: s.revision!, state: s.state!, ...(typeof s.updatedAt === "string" && RFC3339_UTC_MS.test(s.updatedAt) ? { updatedAt: s.updatedAt } : {}) };
     });
   }
 
-  /** One page of `listing`, issuing a handle per row, and the cursor to the rest when any is left. */
-  private page(listing: Page): Pick<HarnessSessionsOutput, "sessions" | "nextCursor"> {
-    const expiresAt = this.now() + SESSION_HANDLE_TTL_MS;
+  /** One page of `listing`, issuing a handle per row, and the cursor to the rest when any is left.
+   *  `spent` is the cursor this page continues: its reserved slots pay for this page and the next. */
+  private page(listing: Page, spent?: string): Pick<HarnessSessionsOutput, "sessions" | "nextCursor"> {
     const shown = listing.rest.slice(0, listing.limit);
     const rest = listing.rest.slice(listing.limit);
+    const freed = spent === undefined ? 0 : this.pages.get(spent)?.rest.length ?? 0;
+    const handlesAfter = this.handles.size + this.reserved - freed + shown.length + rest.length;
+    const cursorsAfter = this.pages.size - (spent === undefined ? 0 : 1) + (rest.length > 0 ? 1 : 0);
+    if (handlesAfter > HANDLE_TABLE_MAX || cursorsAfter > HANDLE_TABLE_MAX)
+      throw new EpEnvelopeError("resource-exhausted", `this Manager holds the ${HANDLE_TABLE_MAX} saved-session handles and cursors it keeps at once; each expires 120 seconds after its listing, so list again then (harness-sessions)`, undefined, "not-executed");
+    if (spent !== undefined) { this.pages.delete(spent); this.reserved -= freed; }
+    const expiresAt = this.now() + SESSION_HANDLE_TTL_MS;
     const items = shown.map((s) => {
       const handle = `${SESSION_HANDLE_PREFIX}${token(24)}`;
-      this.handles.set(handle, { caller: listing.caller, connector: listing.connector, cwd: listing.cwd, sessionId: s.id, snapshot: s.updatedAt ?? "", expiresAt });
+      this.handles.set(handle, { caller: listing.caller, connector: listing.connector, cwd: listing.cwd, store: listing.store, sessionId: s.id, revision: s.revision, snapshot: s.updatedAt ?? "", expiresAt });
       return { handle, title: s.title, state: s.state, ...(s.updatedAt ? { updatedAt: s.updatedAt } : {}) };
     });
-    while (this.handles.size > HANDLE_TABLE_MAX) this.handles.delete(this.handles.keys().next().value!);
     if (rest.length === 0) return { sessions: { supported: true, items } };
     const cursor = token(24);
     this.pages.set(cursor, { ...listing, rest, expiresAt });
-    while (this.pages.size > HANDLE_TABLE_MAX) this.pages.delete(this.pages.keys().next().value!);
+    this.reserved += rest.length;
     return { sessions: { supported: true, items }, nextCursor: cursor };
   }
 
+  /** The next page of a kept listing. The cursor, its caller and its agent are checked before any
+   *  directory work, and a `cwd` that does not resolve, or resolves elsewhere, is `not-found` like
+   *  any other use the cursor was not issued for. */
   private nextPage(cursor: string, args: Record<string, unknown>, caller: EpCaller): Pick<HarnessSessionsOutput, "sessions" | "nextCursor"> {
     const kept = CURSOR.test(cursor) ? this.pages.get(cursor) : undefined;
-    const { cwd } = this.host.resolveSpawnCwd(args.cwd);
-    if (!kept || !sameCaller(kept.caller, caller) || kept.connector !== String(args.agent) || kept.cwd !== cwd)
-      throw new EpEnvelopeError("not-found", "the cursor has expired or names another listing; list again without a cursor (harness-sessions)", undefined, "not-executed");
-    this.pages.delete(cursor);
+    const notFound = () => new EpEnvelopeError("not-found", "the cursor has expired or names another listing; list again without a cursor (harness-sessions)", undefined, "not-executed");
+    if (!kept || !sameCaller(kept.caller, caller) || kept.connector !== String(args.agent)) throw notFound();
+    let cwd: string;
+    try {
+      cwd = this.cwdOf(kept.connector, args.cwd);
+    } catch (e) {
+      if (e instanceof EpEnvelopeError && e.code === "failed-precondition") throw notFound();
+      throw e;
+    }
+    if (kept.cwd !== cwd) throw notFound();
     const limit = typeof args.limit === "number" ? args.limit : kept.limit;
-    return this.page({ ...kept, limit });
+    return this.page({ ...kept, limit }, cursor);
   }
 
   /** Resolve a spawn's handle to the session id it stands for, before anything is provisioned. The
    *  handle must have been issued by this Manager process to this exact caller for this connector and
-   *  directory, within the last 120 seconds, and the session must still be listed unchanged. The
-   *  request id binds it: a retry of the same request resolves it again, and any other request is
-   *  refused. A refusal never falls back to reading the value as a session id. */
+   *  directory, within the last 120 seconds, and the session must still be listed unchanged from the
+   *  same native store. The request id binds it: a retry of the same request resolves it again, and
+   *  any other request is refused. The request claims the handle before the native record is read
+   *  again, and the claim, the handle and its expiry are checked once more after that read, so two
+   *  requests at once never both take it and a read that ends after the 120 seconds refuses. A read
+   *  that failed releases a claim this request made, so a later request may try again; a record that
+   *  changed, left or moved store revokes the handle. A refusal never falls back to reading the value
+   *  as a session id. */
   async resolve(handle: string, opts: { caller: EpCaller | undefined; connector: Connector; cwd: string; requestId: string | undefined; resolvedBinaries?: Readonly<Record<string, string>>; envAllow?: readonly string[] }): Promise<{ sessionId: string } | { refusal: string }> {
     this.sweep();
     const bound = this.handles.get(handle);
     const stale = "resume: the saved-session handle has expired or was not issued by this Manager; list the saved sessions again (harness-sessions)";
+    const taken = "resume: the saved-session handle was already taken by another launch; list the saved sessions again (harness-sessions)";
     if (!bound) return { refusal: stale };
     if (opts.caller === undefined || !sameCaller(bound.caller, opts.caller))
       return { refusal: "resume: the saved-session handle was issued to another caller (harness-sessions)" };
@@ -259,20 +326,34 @@ export class HarnessSessions {
       return { refusal: `resume: the saved-session handle names a ${bound.connector} session, and this launch resolves agent "${opts.connector.name}"` };
     if (bound.cwd !== opts.cwd)
       return { refusal: "resume: the saved-session handle was listed for another directory than this launch's cwd" };
-    if (opts.requestId === undefined || (bound.boundTo !== undefined && bound.boundTo !== opts.requestId))
-      return { refusal: "resume: the saved-session handle was already taken by another launch; list the saved sessions again (harness-sessions)" };
-    // Revalidate against the native record now, so a session removed or written since it was listed
-    // is refused rather than forked as it is today.
+    const requestId = opts.requestId;
+    if (requestId === undefined || (bound.boundTo !== undefined && bound.boundTo !== requestId)) return { refusal: taken };
+    const claimedNow = bound.boundTo === undefined;
+    bound.boundTo = requestId;
+    // Revalidate against the native record now, so a session removed or written since it was listed,
+    // or a listing from another store, is refused rather than forked as it is today.
     let current;
     try {
       current = await opts.connector.sessions!.list({ cwd: opts.cwd, ...(opts.resolvedBinaries ? { resolvedBinaries: opts.resolvedBinaries } : {}), ...(opts.envAllow ? { envAllow: opts.envAllow } : {}) });
     } catch (e) {
-      return { refusal: `resume: ${opts.connector.name} did not list its saved sessions to check the handle: ${rejectionText(e)}` };
+      logLocal(opts.connector.name, "listing to check a handle failed", e);
+      if (claimedNow && this.handles.get(handle) === bound && bound.boundTo === requestId) bound.boundTo = undefined;
+      return { refusal: `resume: ${opts.connector.name} did not list its saved sessions to check the handle; the reason is in this Manager's log (harness-sessions)` };
     }
-    const row = current.supported ? current.sessions.find((s) => s.id === bound.sessionId) : undefined;
-    if (!row || ((typeof row.updatedAt === "string" && RFC3339_UTC_MS.test(row.updatedAt)) ? row.updatedAt : "") !== bound.snapshot)
-      return { refusal: "resume: the saved session changed or is gone since it was listed; list the saved sessions again (harness-sessions)" };
-    bound.boundTo = opts.requestId;
+    if (this.handles.get(handle) !== bound || bound.expiresAt <= this.now()) {
+      this.handles.delete(handle);
+      return { refusal: stale };
+    }
+    if (bound.boundTo !== requestId) return { refusal: taken };
+    const rows = current.supported && nativeKey(current.store) && current.store === bound.store && Array.isArray(current.sessions) ? current.sessions : undefined;
+    if (!rows) logLocal(opts.connector.name, "listing to check a handle", current.supported ? "it names another store, or none" : current.reason);
+    const row = rows?.find((s) => s?.id === bound.sessionId);
+    if (!row || row.revision !== bound.revision || ((typeof row.updatedAt === "string" && RFC3339_UTC_MS.test(row.updatedAt)) ? row.updatedAt : "") !== bound.snapshot) {
+      this.handles.delete(handle);
+      return { refusal: rows
+        ? "resume: the saved session changed or is gone since it was listed; list the saved sessions again (harness-sessions)"
+        : "resume: the saved session can no longer be read from the store it was listed from; list the saved sessions again (harness-sessions)" };
+    }
     return { sessionId: bound.sessionId };
   }
 }

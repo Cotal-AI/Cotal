@@ -50,6 +50,11 @@ if (basename(process.argv[1]) === "loginctl") {
   }
   operation = "unit-read";
   if (!context.units.includes(unit)) process.exit(89);
+  if (context.changeSourceDuringUnitRead && args.includes("--property=FragmentPath")) {
+    context.recoveryUnitReads = (context.recoveryUnitReads ?? 0) + 1;
+    writeFileSync(process.env.DAEMON_UNIT_FIXTURE, `${JSON.stringify(context)}\n`);
+    if (context.recoveryUnitReads === 2) appendFileSync(context.changeSourceDuringUnitRead, "\n# changed during recovery verification\n");
+  }
   const fields = {
     Id: unit,
     LoadState: "loaded",
@@ -99,7 +104,6 @@ if (basename(process.argv[1]) === "loginctl") {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
   }
-  if (operation === "stop" && context.changeSourceDuringStop) appendFileSync(context.changeSourceDuringStop, "\n# changed during stop\n");
   if (operation === "start" && context.failStart) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);

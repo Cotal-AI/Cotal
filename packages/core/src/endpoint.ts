@@ -1782,11 +1782,10 @@ export class CotalEndpoint extends EventEmitter {
     return this.principalServe.nextPromptsSeq();
   }
 
-  /** Set this process's `agentEndpoint` presence field (SPEC §6): the `agent` endpoint commands it
-   *  serves now, shown under the same gate as `prompts`. Presence is written when the value changed.
-   *  Throws when the `agent` endpoint is not served, and a TypeError for a flag that is not boolean. */
-  async setAgentEndpointPresence(served: PresenceAgentEndpoint): Promise<void> {
-    return this.principalServe.setAgentEndpointPresence(served);
+  /** Set this process's `agentEndpoint` presence field (SPEC §6), and with `native` its `nativeControls` counter in the same record (`null` removes it).
+   *  Shown under the same gate as `prompts`; written when changed. Throws when the `agent` endpoint is not served, and a TypeError for a bad flag. */
+  async setAgentEndpointPresence(served: PresenceAgentEndpoint, native?: PresenceNativeControls | null): Promise<void> {
+    return this.principalServe.setAgentEndpointPresence(served, native);
   }
 
   /** Set this process's `sent` presence field (SPEC §6): how many items its read-back store holds

@@ -54,6 +54,8 @@ jobs:
           if errorlevel 1 exit /b 1
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter "cotal-ai..." build
+      - name: Stage the seeded connectors
+        run: pnpm --dir bin seeded-connectors
       - name: Build the daemon host primitives
         if: runner.os != 'Windows'
         run: pnpm --filter @cotal-ai/seat build:native

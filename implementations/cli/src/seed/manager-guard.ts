@@ -5,7 +5,12 @@ import { recordedUpdateManagers } from "../lib/update-managers.js";
 import { entryScript } from "./paths.js";
 
 /** Automatic migration cannot replace a live older Manager's home-local connector graph. */
-export async function assertAutomaticSeedManagers(generation: string): Promise<void> {
+export function assertAutomaticSeedManagers(generation: string): Promise<void> {
+  return assertSharedSeedManagers(generation, "automatic connector reconciliation");
+}
+
+/** Refuse to replace a shared connector prefix still needed by an older local Manager. */
+export async function assertSharedSeedManagers(generation: string, operation: string, retry?: string): Promise<void> {
   // The validated release selection preserves every older process's connector prefix.
   if (connectorConfigDir() !== globalConfigDir()) return;
   for (const manager of recordedUpdateManagers({}, logicalExecutionEntry() ?? entryScript())) {
@@ -23,6 +28,6 @@ export async function assertAutomaticSeedManagers(generation: string): Promise<v
       throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Manager ${manager.instanceId} in ${manager.space} could not confirm its running generation; no connectors were changed`);
     const version = (reply.data as { version?: unknown } | undefined)?.version;
     if (version !== generation)
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Manager ${manager.instanceId} in ${manager.space} still runs Cotal ${typeof version === "string" ? version : "an unidentified version"}; automatic connector reconciliation left this home's extensions unchanged`);
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `Manager ${manager.instanceId} in ${manager.space} still runs Cotal ${typeof version === "string" ? version : "an unidentified version"}; ${operation} left this home's extensions unchanged${retry ? `. ${retry}` : ""}`);
   }
 }
