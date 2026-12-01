@@ -136,6 +136,8 @@ export interface HookRelayOptions {
    *  deadline still bounds the dial and the server's proof of a held event, and ends once its request
    *  was sent to a proven server, so only the runtime's own hook timeout bounds the wait for the reply. */
   readonly holds?: (event: unknown) => boolean;
+  /** Add host-local hook output without changing the connector's reply or delivery receipt. */
+  readonly decorate?: (event: unknown, reply: string) => string;
 }
 
 /** Relay one hook event from stdin to the connector's control socket and print the reply. `answer`
@@ -154,15 +156,19 @@ export async function runHookRelay(
   } catch {
     /* malformed — relay an empty event under a valid token */
   }
+  const output = (reply: string): string => {
+    try { return opts.decorate?.(event, reply) ?? reply; }
+    catch { return reply; }
+  };
   let local: Record<string, unknown> | undefined;
   try {
     local = answer?.(event, { managed });
   } catch {
     /* an answer that throws must not block the session; relay the event instead */
   }
-  if (local) return done(JSON.stringify(local));
+  if (local) return done(output(JSON.stringify(local)));
   try { await observe?.(event, { managed }); } catch { /* observation cannot block a native hook */ }
-  if (!managed) return done(""); // plain session, not a managed one — no connector to relay to
+  if (!managed) return done(output("")); // plain session, not a managed one — no connector to relay to
   // The socket path comes from the launch env; the key and version come from the launch-material
   // file that env points at (the same file the in-agent server reads), never recomputed from public
   // identity. A malformed or missing material file, or a version this build does not speak, THROWS
@@ -178,12 +184,12 @@ export async function runHookRelay(
         "Lifecycle relays are disabled for this session, so presence will not advance and queued peer " +
         "messages will not be injected. Check COTAL_LAUNCH_MATERIAL and COTAL_CONTROL_SOCKET.",
     );
-    return done("");
+    return done(output(""));
   }
   // No control endpoint AT ALL is not warned about: the MCP server refuses that session at startup
   // and names the missing pair, and warning here would repeat it on every hook and teach the
   // operator to ignore the channel.
-  if (!control) return done("");
+  if (!control) return done(output(""));
   const endpoint = control;
   let held = false;
   try {
@@ -212,7 +218,7 @@ export async function runHookRelay(
   const finish = (out: string): void => {
     if (!settle()) return;
     drop();
-    done(out);
+    done(output(out));
   };
   /** Got a proven reply: keep the socket until stdout has flushed, then send its receipt (a MAC over
    *  this connection's nonces and the reply) down it. Anything that kills us first (the 1s backstop,
@@ -220,7 +226,7 @@ export async function runHookRelay(
    *  the connector needs to NOT commit the batch. */
   const finishWithReceipt = (out: string, receipt: string, candidate: ReturnType<typeof connect>): void => {
     if (!settle()) return;
-    done(out, (then) => {
+    done(output(out), (then) => {
       try {
         candidate.write(receipt, () => {
           drop(candidate);

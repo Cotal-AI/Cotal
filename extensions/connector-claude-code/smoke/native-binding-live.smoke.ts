@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -19,15 +19,17 @@ const event = (session: string, hook_event_name: string) => ({
   hook_event_name, session_id: session, transcript_path: join(root, `${session}.jsonl`),
   prompt: "PRIVATE_PROMPT", tool_input: { secret: "PRIVATE_INPUT" }, tool_response: "PRIVATE_RESPONSE",
 });
-const hook = (value: unknown) => new Promise<void>((resolveHook, reject) => {
+const hook = (value: unknown, pluginRoot?: string) => new Promise<string>((resolveHook, reject) => {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "CLAUDE_PLUGIN_DATA"));
+  if (pluginRoot) env.CLAUDE_PLUGIN_ROOT = pluginRoot;
+  else delete env.CLAUDE_PLUGIN_ROOT;
   const child = spawn(process.execPath, [resolve(import.meta.dirname, "../dist/hook.cjs")], { env, stdio: ["pipe", "pipe", "pipe"] });
   let stdout = "", stderr = "";
   child.stdout.on("data", (piece: Buffer) => { stdout += piece.toString(); });
   child.stderr.on("data", (piece: Buffer) => { stderr += piece.toString(); });
   child.on("error", reject);
   child.on("close", (code) => {
-    try { assert.equal(code, 0); assert.equal(stdout, ""); assert.equal(stderr, ""); resolveHook(); }
+    try { assert.equal(code, 0); if (!pluginRoot) assert.equal(stdout, ""); assert.equal(stderr, ""); resolveHook(stdout); }
     catch (error) { reject(error); }
   });
   child.stdin.end(JSON.stringify(value));
@@ -62,6 +64,30 @@ try {
   assert(!existsSync(join(state, `${a}.json`)) && !existsSync(join(state, `${a}.json.host`)));
   assert.equal(readPersonalBinding(b).session_id, b);
   console.log("  ✓ native session end clears only its metadata after confirmed lifecycle handoff");
+
+  const pluginRoot = join(root, "installed");
+  mkdirSync(join(pluginRoot, ".claude-plugin"), { recursive: true });
+  const install = (version: string) => writeFileSync(join(pluginRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ version }));
+  const c = randomUUID(), fresh = randomUUID();
+  install("0.191.0+123456789abc");
+  assert.equal(await hook(event(c, "SessionStart"), pluginRoot), "");
+  install("0.191.0+abcdef123456");
+  assert.equal(await hook(event(c, "UserPromptSubmit"), pluginRoot), "");
+  install("0.190.0+abcdef123456");
+  assert.equal(await hook(event(c, "UserPromptSubmit"), pluginRoot), "");
+  install("0.192.0+abcdef123456");
+  assert.equal(await hook({ ...event(c, "UserPromptSubmit"), agent_id: "child" }, pluginRoot), "");
+  const outputs = await Promise.all([hook(event(c, "UserPromptSubmit"), pluginRoot), hook(event(c, "UserPromptSubmit"), pluginRoot)]);
+  const notices = outputs.filter(Boolean);
+  assert.equal(notices.length, 1);
+  const text = "This conversation is running Cotal plugin 0.191.0. Restart this conversation to load the installed version 0.192.0.";
+  assert.deepEqual(JSON.parse(notices[0]!), { systemMessage: text, hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: text } });
+  assert.equal(await hook(event(c, "UserPromptSubmit"), pluginRoot), "");
+  assert.equal(await hook(event(fresh, "SessionStart"), pluginRoot), "");
+  assert.equal(await hook(event(fresh, "UserPromptSubmit"), pluginRoot), "");
+  await hook(event(c, "SessionEnd"), pluginRoot);
+  await hook(event(fresh, "SessionEnd"), pluginRoot);
+  console.log("  ✓ the installed command hook tells the person and agent once without blocking the prompt");
 } finally {
   feed.close();
   if (original === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = original;
