@@ -66,6 +66,8 @@ export class PromptFollower {
    *  `seq` of the list that named it. */
   private readonly held = new Map<string, { prompt: AgentPrompt; runtime: string; seq: number }>();
   private reading = false;
+  /** How many times presence was seen with no counter: a list read during which this moved spans a gap. */
+  private gaps = 0;
   private asking = 0;
   private readonly timer: NodeJS.Timeout;
 
@@ -125,10 +127,11 @@ export class PromptFollower {
       else if (h.runtime === out.runtime.id) h.seq = Math.max(h.seq, out.seq);
     }
     const fresh = open.filter((summary) => !this.asked.has(summary.id) && !this.held.has(summary.id));
+    const gaps = this.gaps;
     const read = await Promise.all(fresh.map((summary) => this.fetch(summary.id, out.runtime.id, out.seq)));
-    // The list counts as read only while presence still shows its runtime: one that went away during
-    // the reads (a gap, or another process) leaves nothing that marks the list read.
-    if (read.every(Boolean) && this.current(out.runtime.id)) this.read = { runtime: out.runtime.id, seq: out.seq };
+    // The list counts as read only while presence still shows its runtime and showed it all along: a
+    // gap during the reads, even one that passed, leaves nothing that marks the list read.
+    if (read.every(Boolean) && this.current(out.runtime.id) && gaps === this.gaps) this.read = { runtime: out.runtime.id, seq: out.seq };
     this.release();
   }
 
@@ -163,10 +166,11 @@ export class PromptFollower {
       this.log(`${this.seat.name}: prompt ${id} dropped: ${refused}`);
       return true;
     }
-    // Presence may have moved to another process while the read was out: its reply is not asked.
+    // Presence may have moved to another process, or shown none, while the read was out: its reply is
+    // not asked, and the read counts as incomplete, so the list is read again when the process shows.
     if (!this.current(runtime)) {
-      this.log(`${this.seat.name}: prompt ${id} not asked: it came from a process presence no longer shows`);
-      return true;
+      this.log(`${this.seat.name}: prompt ${id} not asked: it came from a process presence does not show now`);
+      return false;
     }
     this.held.set(id, { prompt, runtime, seq });
     if (!this.inTurn()) this.log(`${this.seat.name}: prompt ${id} waits for the thread's next turn, since a client takes a permission request only within one`);
@@ -185,8 +189,12 @@ export class PromptFollower {
       this.log(`${this.seat.name}: prompt ${id} not asked: its process is no longer the seat's`);
     }
     // With no counter, the gap may pass with the same process at the same counter (SPEC 13.22), and
-    // what was dropped must then be read again: the list read is forgotten along with what it held.
-    if (runtime === undefined) this.read = undefined;
+    // what was dropped must then be read again: the list read is forgotten along with what it held,
+    // and a list read that spans the gap does not count.
+    if (runtime === undefined) {
+      this.read = undefined;
+      this.gaps++;
+    }
   }
 
   /** Ask each held prompt while a turn runs, without waiting for the answers. Presence is read again
