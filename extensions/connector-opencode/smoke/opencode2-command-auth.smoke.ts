@@ -63,9 +63,29 @@ import {
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { opencodeConnector } from "../src/extension.js";
+import { openCodeHistoryRows } from "../src/native-history2.js";
+import { nativeHeaders } from "../src/native-rows2.js";
 import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
+const historyPaths: string[] = [];
+const historyRows = await openCodeHistoryRows(async (path) => {
+  historyPaths.push(path);
+  return historyPaths.length === 1 ? { cursor: { next: "next-fixture" }, data: [
+    { id: "private-idle-id", type: "idle" },
+    { id: "private-assistant-id", type: "assistant", time: { created: 3 }, content: [
+      { type: "reasoning", text: "private-thought" }, { type: "tool", state: { output: "private-tool-result" } },
+      { type: "text", text: "settled\u001b[0m" },
+    ] },
+    { id: "private-user-id", type: "user", time: { created: 1 }, text: "🟢".repeat(4097), metadata: "private-native-metadata" },
+  ] } : { cursor: {}, data: [] };
+}, "ses-history-fixture", nativeHeaders());
+check("OpenCode history projects only bounded text and uses the native cursor", historyRows.length === 2 &&
+  historyRows[0]?.role === "assistant" && historyRows[0]?.text === "settled [0m" &&
+  historyRows[1]?.role === "user" && historyRows[1]?.cut === true && [...historyRows[1].text].length === 4096 &&
+  historyRows.every((row) => row.actions.length === 0) && !JSON.stringify(historyRows).includes("private-") &&
+  historyPaths.length === 2 && historyPaths[0]?.includes("order=desc") === true && historyPaths[1]?.endsWith("cursor=next-fixture") === true &&
+  AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "history", revision: "test-revision-1234", items: historyRows }));
 const enc = (s: string) => new TextEncoder().encode(s);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const until = async (read: () => boolean, ms = 8000): Promise<boolean> => {

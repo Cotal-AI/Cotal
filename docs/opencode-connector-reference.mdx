@@ -18,11 +18,12 @@ On OpenCode 2.0.20, an authenticated owner can read these kinds through `native-
 | `mcp` | Configured servers and their native connection state. No endpoints, commands, headers or authentication details. |
 | `extensions` | Plugins loaded by the private server and its discovered skills, kept separate. No install catalog or plugin source paths. |
 | `sessions` | The current seat's own OpenCode session with an opaque ID and a generic title. The seat does not enumerate earlier launches, unrelated sessions or other worktrees. |
+| `history` | Text messages from the listed current session, newest first. It omits tool payloads, reasoning and native IDs. Read `sessions` first and pass its row ID as `resourceId`. The read refuses a running session or a view over the connector's 1,024-record bound. |
 | `accounts` | On a local static-auth seat, credential presence without identity or values. User-auth seats do not serve this kind because the execution host can share one credential profile across owners. An empty inventory does not establish that every provider is signed out. |
 | `rules` | Rules on the current session, without raw matchers or project-wide saved permissions. |
 | `settings` | The configured auto-update setting when the returned documents agree. No provider, agent or permission config is returned. |
 
-This dispatcher does not serve history, checkpoints, tasks, limits or hooks. It offers no actions.
+This dispatcher does not serve checkpoints, tasks, limits or hooks. It offers no actions.
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 

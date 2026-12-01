@@ -1,7 +1,8 @@
 import type { NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
-import type { NativeDispatcher } from "@cotal-ai/connector-core";
+import type { NativeDispatcher, NativeReadQuery } from "@cotal-ai/connector-core";
 import type { OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
+import { openCodeHistoryRows } from "./native-history2.js";
 import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
 
 interface Deps {
@@ -32,8 +33,11 @@ const MAX_JSON_BYTES = 2 * 1024 * 1024;
 
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
   const qualified = QUALIFIED_VERSION.test(deps.version?.trim() ?? "");
-  const readers = nativeReaders(deps);
+  const header = nativeHeaders();
+  const readers = nativeReaders(deps, header);
   const kinds = new Set<NativeKind>(qualified ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
+  if (qualified) kinds.add("history");
+  let generation = 0;
   let changed: (() => void) | undefined;
   return {
     dispatcher: {
@@ -47,21 +51,24 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
           try { return await deps.api(path, { method: "GET", redirect: "error", signal }, READ_MS, MAX_JSON_BYTES); }
           catch { throw new Error("OpenCode could not read this native view"); }
         };
+        if (query.kind === "history") return historyPage(deps, header, get, query, () => generation);
         return page(await readers[query.kind as Kind](get), query);
       },
     },
     event(ev) {
       const session = deps.session();
       if (!session || ev.durable?.aggregateID !== session) return;
-      if (ev.type === "session.updated" || ev.type.startsWith("session.execution.")) changed?.();
+      if (ev.type === "session.updated" || ev.type.startsWith("session.execution.")) {
+        generation++;
+        changed?.();
+      }
     },
   };
 }
 
 type Get = (path: string) => Promise<unknown>;
 
-function nativeReaders(deps: Deps): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
-  const header = nativeHeaders();
+function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
     mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
     extensions: async (get) => {
@@ -119,10 +126,30 @@ async function sessionRows(header: Header, deps: Deps, get: Get): Promise<Native
   const clock = object(row.time);
   const updatedAt = time(clock.updated);
   return [{
-    ...header("sessions", identity(row.id), "Current session", "session"), current: true,
+    ...sessionHeader(header, identity(row.id)), current: true,
     state: time(clock.archived) !== undefined ? "archived" : deps.running() ? "active" : "saved",
     ...(updatedAt !== undefined && { updatedAt }),
   }];
+}
+
+function sessionHeader(header: Header, id: string) {
+  return header("sessions", id, "Current session", "session");
+}
+
+async function historyPage(deps: Deps, header: Header, get: Get, query: NativeReadQuery, generation: () => number) {
+  const observed = generation();
+  if (deps.running()) throw new Error("OpenCode cannot snapshot a running session's history");
+  const before = await ownedSession(deps, get, ROUTES.sessions[0]);
+  const id = identity(before.id);
+  if (query.resourceId !== sessionHeader(header, id).id) throw new Error("OpenCode only reads the seat's listed session");
+  const updatedAt = time(object(before.time).updated);
+  if (updatedAt === undefined) throw new Error("OpenCode has not confirmed the session history revision");
+  const rows = await openCodeHistoryRows(get, id, header);
+  const after = await ownedSession(deps, get, ROUTES.sessions[0]);
+  if (after.id !== id || deps.running() || generation() !== observed || time(object(after.time).updated) !== updatedAt) {
+    throw new Error("OpenCode history changed during the read");
+  }
+  return page(rows, query);
 }
 
 async function ownedSession(deps: Deps, get: Get, route: string) {
