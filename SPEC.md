@@ -8438,8 +8438,8 @@ write. The authority MUST derive it from the authenticated identity and MUST NOT
 one assignment for the same tag. Separate owners' assignments do not use each other's quota.
 A repeated add under the same owner MUST leave the record unchanged, except when the recorded
 writer is retired and the new writer is live. In that case the authority MUST check the add as
-specified in §15.2 and replace `addedBy` without changing the owner key. It MUST preserve `addedAt`, the time
-the assignment was created, and audit the replacement (§15.6). A tag remains on the object while
+specified in §15.2 and replace `addedBy` without changing the owner key. It MUST preserve
+`addedAt`, the time the assignment was created, and audit the replacement (§15.6). A tag remains on the object while
 any of its assignments remains, subject to the visibility rule in §15.2.
 
 A legacy assignment with no stored `writerOwner` keeps its recorded writer and timestamp. A
@@ -8577,8 +8577,8 @@ Before adding or removing a tag assignment, the authority MUST check every store
 reads or would read that assignment, regardless of which side wrote the rule. The rule must
 reference that tag on the edited object kind, and the assignment owner must satisfy the tag trust
 rule in §15.3. An assignment a rule cannot read is not subject to that rule's edit check. The
-authority MUST check the same delegation authority to write each such rule as if the editor were its author,
-including `access`, reach, and any additional action-specific restriction. The check MUST cover
+authority MUST check the same delegation authority to write each such rule as if the editor were
+its author, including `access`, reach, and any additional action-specific restriction. The check MUST cover
 the full scope of the existing rule within its recorded reach, including eligible subjects that
 could match later, not a copy whose reach is narrowed to the editor's. For example, an ordinary
 member cannot edit an assignment that an owner-wide rule reads. The check applies to both effects
@@ -8596,8 +8596,8 @@ can see the tag and can request removal, but the authority refuses because Red's
 cannot write the rule on Blue. The assignment can stay on Red even if its controller wants to
 remove it. The rule narrows only access to Blue, and the space owner can remove the assignment
 under the same edit check. A `banned` assignment from another owner does not count toward the rule
-or trigger its edit check unless that owner is the space owner. This example does not define or
-enable a message rule in this revision.
+or trigger its edit check unless that owner is the space owner and could write the rule. This
+example does not define or enable a message rule in this revision.
 
 If the space owner grants agents tagged `team:eng` read access to a channel, the rule does not
 read a member's `team:eng` assignment on their own agent. That rule neither grants access from
@@ -8629,8 +8629,11 @@ space. A direct grant is the `may` form with exact `who` and `which` and goes th
 policy decision. Access given at launch is also a grant input, not an exception.
 
 For every rule, regardless of which side wrote it, the evaluator MUST read a tag only from an
-assignment whose `writerOwner` is the rule author's owner or the space owner. A person author
-is their own owner for this test. The authority MUST retain the verified owner identity at the
+assignment whose `writerOwner` is the rule author's owner, or the space owner if the space owner
+could write that rule. A person author is their own owner for this test. Space ownership alone
+does not supply the proof of service-instance ownership required for a `call` rule (§15.2).
+A service owner's `call` rule therefore reads assignments of the rule author's owner, not a
+space owner's assignments solely by virtue of space ownership. The authority MUST retain the verified owner identity at the
 time of the rule write as part of the rule's recorded delegation. This test applies to `who`,
 `which`, and any tag-based exceptions a later revision defines. Other assignments remain labels
 for discovery but neither satisfy the rule nor trigger its tag edit check. The test is independent
