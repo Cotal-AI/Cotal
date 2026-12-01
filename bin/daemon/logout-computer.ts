@@ -1426,6 +1426,7 @@ export async function runStoppedDaemonLogout(opts: {
         if (mapped !== error && mapped instanceof EndpointRefusal) {
           return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: mapped.message, ...(mapped.remedy ? { remedy: mapped.remedy } : {}) } };
         }
+        if (deleteDamagedSession && !(error instanceof EndpointRefusal && error.code === "LOCK_HELD")) return stoppedLocalOnlyLockFailure(paths.lock, true);
         return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "the background service is starting or stopping; sign-out stopped before changing anything", remedy: `wait a moment, then retry \`${retryCmd}\`` } };
       }
       stateDirReady = false;
@@ -1449,6 +1450,7 @@ export async function runStoppedDaemonLogout(opts: {
           if (mapped !== error && mapped instanceof EndpointRefusal) {
             return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: mapped.message, ...(mapped.remedy ? { remedy: mapped.remedy } : {}) } };
           }
+          if (deleteDamagedSession && !(error instanceof EndpointRefusal && error.code === "LOCK_HELD")) return stoppedLocalOnlyLockFailure(paths.lock, true);
           return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "the background service is starting or stopping; sign-out stopped before changing anything", remedy: `wait a moment, then retry \`${retryCmd}\`` } };
         }
         const recheckErr = await verifyStoppedDaemonQuiescence(paths, daemonHome, retryCmd);
