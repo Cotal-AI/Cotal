@@ -14,6 +14,8 @@ Release and Discord announcement lead with that sentence; put the mechanism afte
 
 Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow opens
 or updates the version PR and packs its head with all native binaries. That pack is the release.
+Runs take turns in push order. A run whose commit is no longer the head of `main` when its turn
+comes leaves the version PR alone and packs nothing, because the run for the newer commit follows it.
 
 Unchanged native inputs can reuse a complete, unexpired artifact set from a successful `main` push
 of this repository's Changesets workflow. Source files, SDK pins, build scripts, install inputs and
