@@ -130,6 +130,11 @@ or maintenance cut never restarts the seat.
 A manifest agent declared `continuity: exact` is reopened with `pi --session <id>`, which
 fails when Pi no longer has that session instead of creating an empty one under the same id.
 
+Pi is not available in Cotal's saved-session launch picker. Pi 1.7.0's native list reads full
+transcripts, can create a session directory, and can return sessions from another working directory
+when Pi maps both directories to the same store. Forking by ID can also search outside the current
+project. The explicit `cotal spawn --resume` option still uses Pi's native lookup and fork behavior.
+
 ## Agent commands [#agent-commands]
 
 On a per-user mesh, Pi 0.84.2 or later runs [agent commands](connector-runtime-reference.mdx#agent-commands)
