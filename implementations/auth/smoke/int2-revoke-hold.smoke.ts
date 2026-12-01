@@ -361,9 +361,9 @@ async function verifyManagedRetirement(owner: string, actor: string, read: (clos
 }
 
 async function verifyManagedRevoke(owner: string, victim: BrokerSeat, control: BrokerSeat, read: (closed: boolean) => Promise<BrokerSeat[]>, nc: import("@nats-io/transport-node").NatsConnection): Promise<void> {
-  const spawn = async (actor: string) => {
+  const spawn = async (actor: string, direct = true) => {
     writeFileSync(join(root, ".cotal", "agents", `${actor}.md`), `---\nname: ${actor}\nrole: worker\nsubscribe: [general]\nallowPublish: [general]\n---\nProbe seat.\n`);
-    const result = await manager!.startAgent({ name: actor, agent: "e2e", events: false, allowSubscribe: ["general"], allowPublish: ["general"] }, `${owner}.cli`);
+    const result = await manager!.startAgent({ name: actor, agent: "e2e", owner, events: false, allowSubscribe: ["general"], allowPublish: ["general"] }, direct ? `${owner}.cli` : undefined);
     assert(result.ok, result.error);
     const connected = await untilObserved(15_000, async () => (await read(false)).find(({ authorized_user }) => authorized_user === principalKey(owner, actor).name));
     assert(connected, `${actor} must bind before its grant changes`);
@@ -403,7 +403,7 @@ async function verifyManagedRevoke(owner: string, victim: BrokerSeat, control: B
   // Restore parent grant and spawn a fresh direct child to test narrowing while delivery is stopped:
   grantActor(dir, parent);
   const directChild = await spawn("narrowed_renew");
-  const revoked = await spawn("revoked_renew");
+  const revoked = await spawn("revoked_renew", false);
   // The four revocations and seat starts can span the healthy control's own half-life renewal.
   const liveControl = await untilObserved(10_000, async () =>
     (await read(false)).find(({ authorized_user }) => authorized_user === control.authorized_user));

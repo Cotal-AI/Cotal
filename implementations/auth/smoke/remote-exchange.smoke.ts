@@ -91,7 +91,7 @@ if (SUBCOMMAND === "auth-service") {
 type ChildProcess = import("node:child_process").ChildProcess;
 
 const { execFile, spawn } = await import("node:child_process");
-const { mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+const { chmodSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
 const { tmpdir } = await import("node:os");
 const { join } = await import("node:path");
 const { createServer } = await import("node:http");
@@ -123,7 +123,7 @@ const { connect } = await import("@nats-io/transport-node");
 const { authDir, createManagerInstanceIdentity, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
 const {
   cotalAuthProvider, establishIdpSession, grantActor, grantManagedActor, revokeManagedActor,
-  loadAuthServiceInfo, loadCalloutAuth, newActorToken,
+  loadAuthServiceInfo, loadCalloutAuth, managedActorLedgerDir, newActorToken,
 } = await import("@cotal-ai/auth");
 const { createLocalJWKSet, decodeJwt, jwtVerify } = await import("jose");
 type DeviceLoginPrompt = import("@cotal-ai/auth").DeviceLoginPrompt;
@@ -461,6 +461,19 @@ try {
   const unknownAgent = await post(`${PUBLIC}/exchange`, { owner: OWNER, actor: "ghost", actorToken: secret.actorToken });
   check("an unknown agent is refused with the SAME sentence (no existence oracle)",
     unknownAgent.status === 401 && unknownAgent.body.error === wrongSecret.body.error, { unknownAgent: unknownAgent.body, wrongSecret: wrongSecret.body });
+  if (typeof process.getuid !== "function" || process.getuid() === 0) {
+    console.warn("SKIP: public exchange row-space EACCES needs an unprivileged user");
+  } else {
+    const folder = managedActorLedgerDir(dir);
+    chmodSync(folder, 0);
+    try {
+      const unproven = { ...agentBody, actorToken: "wrong-secret" };
+      const replies = await Promise.all([unproven, { ...unproven, actor: "ghost" }].map((body) => post(`${PUBLIC}/exchange`, body)));
+      check("capless row-space faults return the same fixed 503 for existing and absent actors",
+        replies.every(({ status, headers, body }) => status === 503 && headers.get("retry-after") === "5" &&
+          JSON.stringify(body) === JSON.stringify({ error: "the authority could not read its grant store; retry shortly" })), replies);
+    } finally { chmodSync(folder, 0o700); }
+  }
   check("revoking the row takes effect with no restart", revokeManagedActor(dir, OWNER, AGENT));
   const afterRevoke = await post(`${PUBLIC}/exchange`, agentBody);
   check("a revoked row's actorToken is refused at the NEXT public exchange", afterRevoke.status === 401, afterRevoke.body);

@@ -530,7 +530,7 @@ try {
     try {
       const replies = await Promise.all(["fault_seat", "absent_seat"].map((actor) =>
         exchange({ owner: human, actor, actorToken: "wrong-secret" })));
-      check("public row-space faults return the same sanitized 503 for existing and absent actors",
+      check("row-space faults return the same sanitized 503 for existing and absent actors",
         replies.every(({ status, retryAfter, body }) => status === 503 && retryAfter === "5" &&
           JSON.stringify(body) === JSON.stringify(sanitized503)), replies);
     } finally { chmodSync(folder, 0o700); }
