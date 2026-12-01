@@ -931,8 +931,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("docs offers the pages, the spec among them", pages.status === 0 && pages.directive === ":nofiles" && ["architecture", "cli", "spec", "lang", "schema"].every((page) => pages.values.includes(page)), shown(pages));
   const afterPage = offered(["docs", "architecture"]);
   check("docs offers nothing after a page", exactly(afterPage, []), shown(afterPage));
+  const publicViews = ["feed", "events", "messages", "roster", "channels", "waiting", "dms", "topology"];
   const views = offered(["watch", "--view"]);
-  check("watch --view offers its views", exactly(views, ["feed", "events", "messages", "roster", "channels", "waiting", "dms", "topology"]), shown(views));
+  check("watch --view offers its views", exactly(views, publicViews), shown(views));
+  const attachedView = offered(["watch"], "--view=ro");
+  check("attached watch views keep their option prefix", exactly(attachedView, publicViews.map(view => `--view=${view}`)), shown(attachedView));
+  const endedWatch = offered(["watch", "--"], "--view=ro");
+  check("watch takes no positional completions after the option separator", exactly(endedWatch, []), shown(endedWatch));
   const modes = offered(["space", "add", "x", "--mode"]);
   check("space add --mode offers its modes", exactly(modes, ["auth", "open", "user"]), shown(modes));
   const history = offered(["history", "--space", "rr"]);
