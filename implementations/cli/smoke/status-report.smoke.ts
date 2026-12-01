@@ -17,7 +17,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { connect } from "node:net";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join, sep } from "node:path";
@@ -218,6 +218,19 @@ if (!brokerDisplayOnly) {
   check("the refused broker row identifies a malformed PID record and leaves it unchanged", malformedBroker.status === 3
     && /broker\s+refused.*unattributable pidfile/.test(component(malformedBroker, "broker")) && readFileSync(brokerPid, "utf8") === "not-a-pid", component(malformedBroker, "broker"));
   rmSync(brokerPid);
+  mkdirSync(brokerPid, { mode: 0o700 });
+  const blocked = run(["status", "--space", space, "--json"]);
+  const report = blocked.envelope;
+  check("a directory at the legacy broker PID path preserves the partial JSON report", blocked.status === 4
+    && report?.completeness === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.selected?.space === space
+    && !!report.result.machine.nats && report.warnings.filter(w => w.code === "PIDFILE_UNREADABLE" && w.message.includes(brokerPid)).length === 1);
+  check("status identifies the directory without suggesting chmod", report?.result?.folder.processes?.some(row => row.name === "nats" && row.state === "unreadable") === true
+    && report.result.hints.some(hint => hint.includes("the broker PID file path is a directory")) && !report.result.hints.some(hint => hint.includes("chmod") && hint.includes(brokerPid)));
+  const blockedComponents = run(args, { NO_COLOR: "1" });
+  check("component status reports the unreadable broker record alongside the other rows", blockedComponents.status === 3
+    && /broker\s+refused.*pidfile unreadable/.test(component(blockedComponents, "broker")) && !!component(blockedComponents, "web") && !!component(blockedComponents, "manager"));
+  check("both reads leave the PID directory unchanged", statSync(brokerPid).isDirectory() && (process.platform === "win32" || (statSync(brokerPid).mode & 0o777) === 0o700));
+  rmdirSync(brokerPid);
   writeFileSync(webPid, "not-a-pid");
   const malformed = run(args, { NO_COLOR: "1" });
   check("component control: a malformed web pidfile is refused, not absent",
