@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { execFile } from "node:child_process";
 import { connect } from "@nats-io/transport-node";
 import { jetstream } from "@nats-io/jetstream";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
@@ -16,6 +15,7 @@ import {
 } from "@cotal-ai/core";
 import { cotalToolSpecs } from "../../../extensions/connector-core/src/tool-specs.js";
 import { MeshAgent } from "../../../extensions/connector-core/src/agent.js";
+import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
 const exec = promisify(execFile);
@@ -23,13 +23,14 @@ const version = execFileSync("nats-server", ["--version"], { encoding: "utf8" })
 assert(version === "2.14.0" || version === "2.12.12", `expected a repository pin, got ${version}`);
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
-const dir = mkdtempSync(join(tmpdir(), "dm-publish-"));
+const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const space = "dm-publish";
 const auth = await createSpaceAuth(space);
 const config = join(dir, "nats.conf");
 writeFileSync(config, serverConfig(auth, [auth], { port, host: "127.0.0.1", storeDir: join(dir, "js"), brokerVersion: version, transport: { kind: "plaintext" } }));
 const proc = spawn("nats-server", ["-c", config], { stdio: ["ignore", "ignore", "inherit"] });
 const exited = new Promise(resolve => proc.once("exit", resolve));
+const releaseBroker = teardownOnSignal(proc, dir);
 const cleanup: Array<() => Promise<unknown>> = [];
 const enc = new TextEncoder(), dec = new TextDecoder();
 
@@ -127,5 +128,6 @@ try {
   for (const release of cleanup.reverse()) await release().catch(e => console.error(String(e)));
   proc.kill("SIGTERM");
   await exited;
+  releaseBroker();
   rmSync(dir, { recursive: true, force: true });
 }

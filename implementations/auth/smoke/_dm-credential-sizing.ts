@@ -16,6 +16,7 @@ import {
 import { calloutPermissions } from "../src/permissions.js";
 import { CALLOUT_RESPONSE_MAX_BYTES, createCalloutAuth, startAuthCallout } from "../src/callout.js";
 import { USER_TOKEN_VER } from "../src/token.js";
+import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
 type Shape = "recipient-allow" | "owner-allow" | "recipient-deny";
@@ -101,12 +102,13 @@ console.log(JSON.stringify({ kind: "setup", node: process.version, version, spac
 async function liveStack(expandedLimit: boolean) {
   const port = await pickFreePort();
   const servers = `nats://127.0.0.1:${port}`;
-  const dir = mkdtempSync(join(tmpdir(), "dm-size-"));
+  const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
   const conf = join(dir, "nats.conf");
   writeFileSync(conf, serverConfig(auth, [auth], { port, host: "127.0.0.1", storeDir: join(dir, "js"), brokerVersion: version,
     transport: { kind: "plaintext" }, extraAccounts: [callout.account] }));
   const proc = spawn("nats-server", ["-c", conf], { stdio: ["ignore", "ignore", "inherit"] });
   const exited = new Promise(resolve => proc.once("exit", resolve));
+  const release = teardownOnSignal(proc, dir);
   let service: NatsConnection | undefined;
   let sample: Sample = { shape: "recipient-allow", n: 0 };
   let response = 0;
@@ -197,6 +199,7 @@ async function liveStack(expandedLimit: boolean) {
     await service?.close();
     proc.kill("SIGTERM");
     await exited;
+    release();
     rmSync(dir, { recursive: true, force: true });
   }
 }
