@@ -670,6 +670,8 @@ cotal daemon service-status --space <s> [--daemon-home <dir>] [--json|--plain]
 
 `cotal daemon stop` turns automatic start off and then stops the recorded service. The service, its sign-in and its spaces stay in place. `cotal daemon start`, setup and the app's Start turn automatic start back on and start it. A fresh `cotal daemon install` does the same. Install on a service that is already installed leaves it as it is, including a stop you made. While agents are running, or a Manager is still starting, stop names the agents and names a starting Manager as `Manager for <space>`, asks first, then reads the list again and stops only when it is unchanged. `--yes` confirms whatever is running. Without a terminal, it changes nothing unless `--yes` is given, and with names it prints that list to stderr before the stop. A declined answer says nothing was stopped. When `cotal daemon status` reports that you stopped the service, it names `cotal daemon start`. On Linux, if the systemd user manager does not answer, it points you to a logged-in session instead. `--dry-run` changes nothing.
 
+After a start request, the CLI prints a status command to check readiness. If you passed `--daemon-home`, the status command keeps that home.
+
 On Windows, `cotal daemon stop --json` reports four scheduled-task failures under `error.cause.code`. The outer error remains `OPERATION_UNKNOWN` and the command exits 3.
 
 | Native code | What happened |
@@ -1686,7 +1688,8 @@ sign-in session, its per-space identity, register request and service store, all
 below with `<dir>` in place of `<COTAL_HOME>`. Spaces are still read from the shared Cotal home's
 mesh registry, which this daemon never writes. `spaces --refresh` updates only the separate
 home's catalog cache; it does not add or remove shared registrations, write shared sentinel files,
-or clear the default selected space. Its space list still shows the shared registry. Use
+or clear the default selected space. If this daemon is signed out, the refresh prints a login command
+that keeps its `--daemon-home`. Its space list still shows the shared registry. Use
 `cotal sync` from the shared Cotal home to apply that home's signed-in catalogs there. Its socket is
 `$XDG_RUNTIME_DIR/cotal/home-<16 hex>/daemon.sock` (on macOS the same name under the cache
 directory, on Windows the pipe `\\.\pipe\cotal-daemon-<SID>-home-<16 hex>`), derived from the

@@ -106,7 +106,9 @@ if (process.platform === "linux") {
   check("status says the service was stopped and names cotal daemon start, not systemctl",
     status.status === 2 && message.includes("You stopped the background service") && remedy.includes("cotal daemon start") && !remedy.includes("systemctl") && !message.includes("systemctl"),
     status.doc?.error);
-  const resumed = run("start");
+  const resumed = spawnSync(process.execPath, [daemon, "daemon", "start", "--daemon-home", home, "--plain"], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+  const { daemonCommandCopy } = await import("../daemon/guidance.js");
+  check("start directs the readiness check to the service it started", resumed.status === 0 && resumed.stdout.includes(`\`${daemonCommandCopy("status", resolvedHome)}\``));
   const resumedOps = operations().slice(stoppedOps.length + before);
   const resumedMarker = join(resolvedHome, "service-stopped-by-you");
   check("start turns automatic start back on and then starts", resumed.status === 0
