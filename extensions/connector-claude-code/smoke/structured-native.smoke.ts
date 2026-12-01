@@ -6,6 +6,7 @@ import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type N
 import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "../src/saved-session-record.js";
 import { claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
+import { structuredExtensions } from "../src/structured-extensions.js";
 
 const hidden = "fixture-secret-value";
 const accountKey = { apiKey: hidden };
@@ -74,6 +75,36 @@ await assert.rejects(native.read({ kind: "settings", limit: 20 }), /Native read 
 await assert.rejects(native.read({ kind: "history", resourceId: "foreign-private-session", limit: 20 }), /does not serve/);
 await assert.rejects(native.read({ kind: "limits", limit: 20 }), /does not serve/);
 assert.ok(called.every((name) => ["get_settings", "mcp_status"].includes(name)));
+
+const init = { type: "system", subtype: "init", session_id: "target", cwd: "/workspace", claude_code_version: "2.1.332" };
+const extensionSnapshot = structuredExtensions("target", "/workspace");
+const passive = structuredNative(async () => { throw new Error("Reads must not call native control"); }, () => "default", undefined, extensionSnapshot);
+let changes = 0;
+passive.watchNative?.(() => { changes++; });
+const extensions = () => passive.read({ kind: "extensions", limit: 10 });
+for (const frame of [{ ...init, plugins: [] }, { ...init, cwd: "/sibling", plugins: [], skills: [] },
+  { ...init, session_id: "other", plugins: [], skills: [] }, { ...init, parent_tool_use_id: "subagent", plugins: [], skills: [] },
+  { ...init, plugins: [], skills: Array(257).fill("skill") }, { ...init, plugins: [{ name: "/private/path" }], skills: [] }]) {
+  extensionSnapshot.observe(frame);
+  assert.ok(!passive.kinds.has("extensions"));
+  await assert.rejects(extensions(), /has not reported/);
+}
+extensionSnapshot.observe({ ...init, plugins: [{ name: "plugin", path: "/private/path", version: hidden }, { name: "plugin" }, { name: "https://bad.test" }],
+  skills: ["plugin:greet", "greet", "bad\n", "/private/skill"], slash_commands: ["not-a-skill"], plugin_errors: [{ message: hidden }] });
+assert.ok(passive.kinds.has("extensions"));
+const observed = await extensions();
+checkRows("extensions", observed.items);
+assert.deepEqual(observed.items.map((row) => row.title), ["greet", "plugin", "plugin:greet"]);
+assert.doesNotMatch(JSON.stringify(observed), /fixture-secret|private\/|not-a-skill|https:/);
+assert.ok(observed.items.every((row) => row.scope === "session" && !row.actions.length && !("enabled" in row) && !("version" in row) && !("origin" in row)));
+extensionSnapshot.observe({ ...init, plugins: [], skills: [] });
+assert.deepEqual(await extensions(), observed);
+assert.equal(changes, 1);
+const emptySnapshot = structuredExtensions("target", "/workspace");
+emptySnapshot.observe({ ...init, plugins: [], skills: [] });
+const emptyNative = structuredNative(async () => { throw new Error("No native call"); }, () => "default", undefined, emptySnapshot);
+assert.ok(emptyNative.kinds.has("extensions"));
+assert.deepEqual((await emptyNative.read({ kind: "extensions", limit: 10 })).items, []);
 
 const sessionId = "aade6c98-ea3f-4f4d-8d37-2b7c0e76a4a8";
 const messageId = "d59fd1fb-b8b5-48ef-b31d-cd76daef67a4";
