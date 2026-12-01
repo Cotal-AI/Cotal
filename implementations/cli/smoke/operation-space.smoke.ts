@@ -275,6 +275,20 @@ for (const [verb, ...args] of [["stop", "target"], ["attach", "target"], ["statu
 const namedStatusPin = cotal("status", "target", "--space", "elsewhere", "--plain", "--on", "bad");
 check("named status keeps plain output on the manager lookup", namedStatusPin.status === 1 &&
   namedStatusPin.stderr.includes("`cotal ps --plain --space elsewhere`"), shown(namedStatusPin));
+const statusBroker = "nats://127.0.0.1:39200";
+const brokerUser = "demo-user", brokerPassword = "demo-pass";
+const brokerWithUserinfo = `nats://${brokerUser}:${brokerPassword}@127.0.0.1:39200`;
+for (const [server, source] of [[brokerWithUserinfo, "with user info"], [statusBroker, "without user info"]] as const) {
+  for (const [flags, retry] of [[[], "status"], [["target", "--json"], "status target --json"]] as const) {
+    const refused = cotal("status", ...flags, "--on", "", "--server", server);
+    const output = refused.stdout + refused.stderr;
+    const message = refused.envelope?.error?.message ?? refused.stderr;
+    check(`an empty status pin on a broker ${source} keeps the broker in the ${flags.length ? "JSON" : "terminal"} retry without user info`,
+      refused.status === 1 && (!flags.length || refused.envelope?.error?.code === "USAGE_INVALID") &&
+      ["cotal", "pnpm cotal"].some(cli => message.includes(`\`${cli} ${retry} --server ${statusBroker} --on <instance>\``)) &&
+      !output.includes(brokerUser) && !output.includes(brokerPassword), { status: refused.status, code: refused.envelope?.error?.code });
+  }
+}
 const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--server", "nats://127.0.0.1:39200", "--json");
 check("persona create with a malformed pin tells JSON callers to replace only the original --on value",
   createPin.status === 1 && createPin.envelope?.error?.code === "USAGE_INVALID" &&
