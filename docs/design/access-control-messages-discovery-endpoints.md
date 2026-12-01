@@ -1,19 +1,24 @@
 # Access rules for every entity
 
-Status: design draft, revision 7, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 8, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 85f9c67663 (SPEC §15, "Tags and access rules"), which already
 has the management actions `tags` and `access`, a person as a rule target and the audit trail (§15.6),
 together with eight changes to it that its plan author confirmed on 1 Dec and that are listed under
-"Whose tags a rule reads". Code citations are at main 5cd2165efe. The owner asked for a general
-model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities and we
-have access, and somehow it needs to be general."
+"Whose tags a rule reads". Code citations are at main 5cd2165efe, and those added since revision 7 at
+5b7297cb8b. The owner asked for a general model on 1 Dec 2026: "I want everything to be able to be
+scoped access. Like we have entities and we have access, and somehow it needs to be general."
 
-Revision 7 answers the sixth review round, in which the usability lens found the design ready and
-architecture and security asked for narrower corrections. It gives a controller an independent
-grant to see what is theirs, keeps the cap on the writer of each tag, lowers a hide by omission so
-the broker answers a hidden name like an unused one, classifies each principal-route command, says
-what a reply, a run's turn and a mention's wake are under `message`, and charges changes to another
-member's credentials to the member who caused them. Revision 6 said which paths count as a message,
+Revision 8 answers the seventh review round. It states one rule for everyone who contributes to a
+grant, names the three patterns and the class address under which a hide cannot be lowered by
+omission, classifies every principal-route command by whether it reads or acts, covers terminal
+attachments, a run's journal and an agent's own membership answer, gives the two bounds on another
+member's writes one unit each, and says what a sleeping agent on an old client meets when scoped
+discovery is turned on. Revision 7 answered the sixth round, in which the usability lens found the
+design ready. It gave a controller an independent
+grant to see what is theirs, kept the cap on the writer of each tag, lowered a hide by omission so
+the broker answers a hidden name like an unused one, said what a reply, a run's turn and a mention's
+wake are under `message`, and charged changes to another member's credentials to the member who
+caused them. Revision 6 said which paths count as a message,
 who may enforce a decision and how stored content is kept from being redirected.
 
 ## Why
@@ -136,20 +141,39 @@ holder.
 
 `message` covers every path on which one principal makes content or a wake arrive at one addressed
 principal: a direct message, the wake and copy a mention produces for its target, a command on the
-principal route that hands input to its target (§13.21), and a relay that a trusted component makes for an
-initiator, such as a hook relay or a run's brief to an agent that already exists. On each path the
-check is on the principal that started it and on the target, before anything is handed to the target.
-A path that cannot make that check is closed in a space that mediates messages. A post that reaches a
-reader because both may use the channel is `read` and `post` and never `message`. What a person does
-by hand in their own terminal is outside the model. A principal-route command that only reads about
-its target is not a message. It needs the target to be visible to the caller. Each command of that
-route is declared as one or the other.
+principal route that acts on its target (§13.21), input to an agent's terminal through its Manager, and
+a relay that a trusted component makes for an initiator, such as a hook relay or a run's brief to an
+agent that already exists. On each path the check is on the principal that started it and on the target,
+before anything is handed to the target. A path that cannot make that check is closed in a space that
+mediates messages. A post that reaches a reader because both may use the channel is `read` and `post`
+and never `message`. What a person does by hand in their own terminal is outside the model. A
+principal-route command that only reads about its target is not a message. It needs the target to be
+visible to the caller. The contract already separates the two. A command whose capability ends in
+`.read`, and `describe`, reads. Every other command acts on its target whether or not it carries a body,
+so `interrupt` and `command-cancel` are decided as `message` like `turn` (§13.22). A later command
+states which it is in the contract.
+
+An attachment to an agent's terminal through its Manager is an open path in both directions with a
+lifetime of its own (§13.6). Its input is a `message` path and its output is a read of the agent. A
+change that takes either away closes the attachment and refuses its pending redemptions before the
+change is reported as applied. Narrowing one direction of an open attachment is not attempted. The
+Manager's `input` command is decided as `message`
+(`implementations/manager/src/command-dispatch.ts:436-449`). Neither is the terminal a person uses by
+hand.
 
 A record that belongs to an exchange already allowed is not a new message. That is a reply
 correlated to a request by its caller and nonce, a take notice, a status and the daemon's outcome.
 If Kim may call Pat and Pat may not message Kim, Pat's reply to Kim's call is delivered, because Kim
-asked for it. A reply to a request that was allowed when it was made is still delivered after a
-later change. A record on a reply path that matches no open request has no sender and is dropped.
+asked for it. A reply to a request that was allowed when it was made stays authorized after a
+later change, under the request's own deadline and the transport's guarantees. A reissue can still
+lose a reply in flight (§15.5).
+
+A record on a reply path is accepted in two cases. A reply matches an open request by responder or
+holder, caller, nonce and request identity, as its contract already requires (§13.21). A notice from a
+trusted component is one of a closed set, each bound to the work that caused it and to the recipient's
+lifecycle: the daemon's outcome and take notice, a status, and the turn notice that a run's host
+sends, first or repeated, for a turn that passed the check in the next paragraph (§14). Anything else
+on a reply path is dropped. A new direct message that names an earlier one in `replyTo` is a message.
 
 For a relay the principal that started it is the one recorded when the work was admitted, not the
 host that carries it. A run's actor (§14) is started by whoever started the run and inherits that
@@ -163,8 +187,10 @@ wakes on a mention only from the daemon's notice, which the daemon sends after i
 sender against the target. The sender gets the ordinary outcome for the directed part when it is
 refused, while the post itself stands. Live posts are not mediated, so this is enforced at the
 receiving client, which is the side it protects. A target whose session runs a client that still
-wakes on the mention field of a raw post keeps doing so. The explanation and the preview name such
-targets to whoever controls them. It is not a reason to stop a session.
+wakes on the mention field of a raw post keeps doing so. For such a target the rule is reported as
+pending for mention wakes, and as applied for everything else, until its sessions run a client that
+wakes only on the daemon's notice. The explanation and the preview name such targets to whoever
+controls them, who is the one able to update them. It is not a reason to stop a session.
 
 The management actions stay as §15.1 and §15.2 define them, with one extension. `tags` is checked on
 the object being tagged. `access` is checked on the side a rule governs: on `who` for a rule written
@@ -194,7 +220,10 @@ request-form ceiling.
    Nothing else is exempt: the space owner's messages, calls and listings are decided like anyone's. A
    second exception is part of this step: no `discover` forbid covers an entity's own controller, acting
    as a person, on that entity. That is the owner of an agent, a person on themselves, the proved
-   service owner of an endpoint and the space owner on a channel. The controller also holds `discover`
+   service owner of an endpoint and the space owner on a channel. An agent's event channel is not
+   among the space owner's channels for this purpose. It is visible only to a viewer that may
+   discover its agent, the space owner included, so hiding an agent hides its event channel from the
+   same viewers. The controller also holds `discover`
    on that entity as an independent grant that no baseline withholds, so the exception has something to
    protect in a closed space. Nobody is hidden from what is theirs, and a mistaken hide never leaves an
    endpoint that neither its service owner nor the space owner can repair. The exception is for the
@@ -232,17 +261,26 @@ There are three sources.
   credential that cannot publish gains no `message` from it. Membership grants stay independent as
   today, and launch and caller grants keep their existing authority limits (§15.3).
 - **Delegation.** A writer whose reach covers `who` (§15.2) passes on access the writer holds. The
-  caps of §15.3 apply: the author, the writer of each matching tag and the subject's owner must each
-  be allowed the concrete action. Those caps apply to a delegated grant and to no other source.
+  caps of §15.3 apply: the author, the recorded writer of each tag the rule requires and the
+  subject's owner must each be allowed the concrete action.
 - **Admission.** A writer who controls the object admits subjects to it. The table under "Actions"
   names each kind's controller and what an admission to it can originate. An admission grant
-  originates access to that object. The delegation caps do not apply to it, because the writer is not
-  passing on something held elsewhere. Main already works this way for endpoints: a service owner
-  grants a caller without asking the caller's owner. An admission that an agent wrote has one cap of
-  its own, from confirmed base change 5: it holds only while its author is allowed `access` on the
-  object, checked at each evaluation, and gives nothing once the author is retired, until someone
-  with that authority writes it again. The admitted action is not capped by the author. An agent
-  that may manage Blue and may not message Blue itself can still admit Pat.
+  originates access to that object. It is not capped by the action, because nobody is passing on
+  something held elsewhere. Main already works this way for endpoints: a service owner grants a
+  caller without asking the caller's owner. What an admission needs is the authority to admit, which
+  is `access` on the object. A person who controls the object holds it. An agent that wrote the
+  admission must be allowed `access` on the object at each evaluation, from confirmed base change 5,
+  and the admission gives nothing once that agent is retired, until someone with that authority
+  writes it again. An agent that may manage Blue and may not message Blue itself can still admit Pat.
+
+One rule covers everyone who contributes to a grant. The tags plan's author confirmed it on 1 Dec.
+Whoever contributes, as the rule's author or as the recorded writer of a tag the rule requires, must
+hold what that kind of grant requires of its author, checked at every evaluation. For a delegation
+that is the action. For an admission it is `access` on the object, because tagging someone into an
+admission is admitting them. Each required tag needs its own eligible record, so a rule that requires
+two tags needs one for each, and the author's authority never stands in for a tag writer's. An
+exception works the other way. It takes subjects out by the trust rule of "Whose tags a rule reads"
+alone and needs no such witness, so a tag whose writer lost that authority still excludes.
 
 **The check on each write.** A write states which side it relies on, and the authority records the
 side and the writer's scope on it. A rule is never both.
@@ -259,16 +297,19 @@ side and the writer's scope on it. A rule is never both.
     endpoints nobody's.
   - A tag selector is checked over the objects that match at the write. An object joins later through a
     tag write, which is checked as an edit to this rule, below. That check runs on the rule as it would
-    stand after the edit, so the editor must hold `access` on the object being tagged too. One other
-    event adds one: a channel keeps its tags by name while it is absent (§15.1), so creating it again
-    can bring it under a rule written in the meantime. That creation is a policy change. It is evaluated
-    and fenced like a tag write, and refused under the size rule if a credential it changes would not
-    fit. Nothing else adds an object: not a later gain of `access`, and not a new object under the same
-    controller. An object never changes controller under one ID. An endpoint's owner is part of its ID,
-    an agent's permanent ID belongs to one owner, and channels, roles and templates are the space
-    owner's. A feature that moved an agent between owners would have to say what happens to its rules
-    before it ships, under the rule for later kinds. An object that leaves the controller leaves the
-    rule.
+    stand after the edit, so the editor must hold `access` on the object being tagged too. A channel
+    keeps its tags by name while it is absent (§15.1). On main a channel exists again as soon as a
+    holder of a `post` pattern over its name posts there, with no write the authority could fence
+    (`packages/core/src/endpoint-subscriptions.ts:315-343`). So a channel name that keeps tags stays a
+    member of every tag selector those tags satisfy while the channel is absent, for the write check and
+    for compiled rows. Its return changes no decision and reissues nobody. An absent channel is still
+    listed nowhere. This narrows the sentence of §15.1 under which an absent object matches nothing, and
+    the tags plan's author is asked to carry it. Nothing else adds an object: not a later gain of
+    `access`, and not a new object under the same controller. An object never changes controller under
+    one ID. An endpoint's owner is part of its ID, an agent's permanent ID belongs to one owner, and
+    channels, roles and templates are the space owner's. A feature that moved an agent between owners
+    would have to say what happens to its rules before it ships, under the rule for later kinds. An
+    object that leaves the controller leaves the rule.
 
   A member whose `access` on Blue was withdrawn cannot write a rule on Blue because they still hold
   it on Green. A refused write says why in its preview. Base §15.2 tests reach on `who` only, so
@@ -317,14 +358,13 @@ tagged first. The confirmed changes are:
    reads, so a tag is no longer frozen by name across the space.
 7. A refused edit names the blocking rule's ID only when the editor may read that rule. Otherwise it
    carries no ID and says that a rule the editor cannot see uses the tag.
-8. The trust rule above holds for every rule, whichever side wrote it. It decides which assignments
-   a rule reads at all. The cap of §15.3 on the writer of each tag stays: a grant through an
-   assignment gives at most what the rule's author and that assignment's recorded writer both hold,
-   checked at every evaluation. That binds when one of an owner's agents wrote the tag. A forbid
-   through a tag has no cap. One assignment that is read and whose writer's cap allows the grant is
-   enough. A repeated add by a live writer under the same owner replaces a recorded writer who is
-   retired, which changes the sentence of §15.1 that keeps the first writer. The audit trail keeps
-   both events.
+8. The trust rule above holds for every rule, whichever side wrote it. It decides which assignments a
+   rule reads at all. The cap of §15.3 on the recorded writer of each tag stays, in the form "Where a
+   grant comes from" gives for every contributor: the action for a delegation, `access` on the object
+   for an admission, checked at every evaluation. A forbid through a tag has no cap, and neither has an
+   exception. For each required tag, one assignment that is read and whose writer passes is enough. A
+   repeated add by a live writer under the same owner replaces a recorded writer who is retired, which
+   changes the sentence of §15.1 that keeps the first writer. The audit trail keeps both events.
 
 Reading and editing are therefore two checks. Whose assignment a rule reads is the identity test above.
 Whether an edit may happen is the editor's authority: whoever adds or removes an assignment that a
@@ -495,9 +535,11 @@ Seven rules hold for every row:
    and the broker's `max_payload`, and the static mint path at 65,024 B. Above the baseline, 16,384 B
    leaves room for 9 exact posts, or 3 complete channel reads, or 5 exact DM recipients, or 2 held
    roles, or 2 endpoint commands of three rows. The 263,168 B limit leaves room for about 1,074
-   exact posts, 551 complete channel reads, 335 held roles or 249 such endpoint commands. One rule
-   lowered as 12 exact post allows does not fit under 16,384 B even once, and fits 4 times as a
-   wildcard with one deny. Which bound the size rule enforces is decision 13.
+   exact posts, 551 complete channel reads, 335 held roles or 249 such endpoint commands. On the
+   measurement's closed set of channels, 12 exact post allows do not fit under 16,384 B even once,
+   while a wildcard with one deny that admits the same set fits 4 times. That compares sizes on a
+   fixed catalogue. The two forms are not interchangeable for a rule over names, because a wildcard
+   also covers names created later. Which bound the size rule enforces is decision 13.
 3. **Who is reissued.** Reissue follows the paths a change touches, not the rule's action. A change
    whose whole effect lies on mediated paths reissues nobody. The whole effect includes what the change
    implies through "hidden means unreachable", through inheritance from a launcher and through tags. A
@@ -511,7 +553,10 @@ Seven rules hold for every row:
    a rule reads" says, when its editor could not write a rule that reads the assignment. A reissue it
    causes is the authority's own act, under the fences of the rule that read the tag.
 4. **An upgrade stops nothing.** Installing a release that carries this design changes no credential
-   and no path. Each mode below starts at an explicit policy write.
+   and no path. Each mode below starts at an explicit policy write. The
+   size bound of rule 2 is no different: a credential that renewed before the release keeps renewing
+   unchanged until the bound is switched on for the space, after a census of the credentials above
+   it.
 5. **Who may enforce.** A decision is enforced by the broker, by a trusted component of the space
    (the authority, the delivery daemon, the registry, the history reader) or by the side it
    protects. An endpoint host is trusted for its service owner's rules and for nothing else. So a
@@ -529,15 +574,26 @@ Seven rules hold for every row:
    and 2 check the whole inventory at the cutover.
 7. **Another member's valid writes.** One member's rule can change another member's credential: an
    admission adds rows, and a forbid can add a deny row against a broad allowance. Two bounds keep that
-   from being turned against the subject. Both count the compiled rows a change adds or removes on
-   credentials outside the initiating member's own reach, whatever kind of write caused it, and both
-   charge the member the writer acts for, so several agents of one member share one budget. A change
-   with only mediated effects costs nothing. First, a share of each credential's row budget is kept for
-   the subject's owner and the space owner, and a change by anyone else that would use it is refused.
-   Second, changes that reissue principals outside the member's reach are counted, by credentials
-   reissued, and refused above a rate. A forbid that protects the writer's own thing is charged like any
-   other change when it adds a row to someone else's credential. Neither bound limits what many members
-   together do to one subject. That remainder is named in decision 13. Both numbers belong to decision
+   from being turned against the subject. Both look only at compiled rows on credentials outside the
+   initiating member's own reach, whatever kind of write caused the change, and both charge the member
+   the writer acts for, so several agents of one member share one budget. A change with only mediated
+   effects costs nothing.
+   - **A share.** Part of each credential's size is kept for the subject's owner and the space owner.
+     The measure is the bytes that rows caused by anyone else occupy on that credential after the
+     write. A write that would push those bytes past their part is refused. A change that only frees
+     bytes is never refused for the share.
+   - **A rate.** The measure is the number of credentials outside the member's reach that the
+     member's changes reissue in a window, each credential counted once per change. Above the rate a
+     change that adds access is refused. A change that only takes access away is counted and still
+     applied, so the rate never stops a member from protecting what is theirs, and a forbid added and
+     removed in turn is bounded by its removing half.
+
+   A loss of access that nobody wrote, such as a retirement, a lapse or the end of a lifecycle, is the
+   authority's own change. It is charged to no member, and no used-up budget keeps a lapsed grant
+   alive (§15.5). The first hide that turns scoped discovery on is two changes committed together:
+   the switch, charged to the authority as it would be with the policy unchanged, and the hide,
+   charged to the member for what it adds in a space that is already scoped. Neither bound limits
+   what many members together do to one subject. That remainder and both numbers belong to decision
    13. A write refused for either bound stores nothing and gives a generic reason, with no principal,
    rule or count the writer may not see.
 
@@ -713,18 +769,22 @@ stop another member's session. Whether it may make every principal reconnect onc
   a space whose owner never turns it on withholds a decided right. Whether new spaces start with it on,
   and what an existing space does, is decision 7. If the owner chooses that a member's first hide turns
   the setting on, that hide is one composite change: the authority checks that the switch would stop no
-  session, then commits the switch and the hide together or neither. The sweep is then the space's own
-  change, run under the authority's budget, and is not charged to the member under rule 7. When a
-  session would be stopped the hide is refused. The member is told that hiding is not yet available in
-  this space and that the space owner has been asked, and sees none of the space owner's counts. The
-  request appears in the space owner's access state.
-- Turning it on reissues every principal in batches, under the authority's own budget. It is reported
-  as applied only after every credential that still carried a bulk read is revoked and its connection
-  evicted (§15.5). Main evicts at most 256 principals per call under an admin credential that lives
-  60 seconds (`packages/core/src/evict.ts:286`, `implementations/auth/src/delivery-admin.ts:19`). A
-  space of thousands needs a sweep that can be resumed and a session that renews. That is a
-  prerequisite and part of measurement 4. The same sweep serves any other change that reissues many
-  compiled credentials.
+  session and that no admitted principal, asleep or offline, last connected on a client that has not
+  declared scoped discovery or whose support is unknown, then commits the switch and the hide together
+  or neither. The sweep is then the space's own change, run under the authority's budget, and is not
+  charged to the member under rule 7. When either check fails the hide is refused. The member is told
+  that hiding is not yet available in this space and that the space owner has been asked, and sees none
+  of the space owner's counts. The request appears in the space owner's access state.
+- Turning it on reissues every principal in batches, under the authority's own budget. It is reported as
+  applied only after every credential that still carried a bulk read is revoked and its connection
+  evicted (§15.5), and every consumer those reads left on the broker is removed or shown to deliver to
+  no destination a client still holds. Main's presence and registry watches create consumers that
+  outlive their connection and that their borrower cannot delete (`provision-permissions.ts:593-617`),
+  and §15.5 names only history and handoff consumers. Main evicts at most 256 principals per call under
+  an admin credential that lives 60 seconds (`packages/core/src/evict.ts:286`,
+  `implementations/auth/src/delivery-admin.ts:19`). A space of thousands needs a sweep that can be
+  resumed and a session that renews. That is a prerequisite and part of measurement 4. The same sweep
+  serves any other change that reissues many compiled credentials.
 - It stays on. Turning it off is refused while any rule or baseline still needs it. Where nothing
   needs it, turning it off gives every principal its bulk reads back. That is a change with a
   security effect, so it has a preview and an audit record like turning it on.
@@ -780,9 +840,14 @@ under §15.4 and §15.5.
   owner]` (§15.1), while main groups an answer by bare name before it reads instances and declarations
   (`implementations/registry/src/answer.ts:85-118`). The scoped answer filters by `[name, owner]` first,
   so one owner's hidden instances never show through another owner's row in instance IDs, literals or
-  paging. A listed form is what the ceiling and the policy allow. It is not a promise that a call
-  succeeds, because instance admission can still refuse. A caller keeps a `describe` row only beside a
-  `call` row for the same endpoint, as main already issues it for a pinned instance.
+  paging. The literals and target positions of a form, and the marker for a command too large to
+  project, are computed on main from the whole recorded ceiling
+  (`packages/core/src/endpoint-coverage.ts:178-235`), which can name an instance or an agent the caller
+  may not discover. So the instances and targets the caller may discover are fixed first, and coverage,
+  literals and that marker are computed inside that set. A listed form is what the ceiling and the
+  policy allow. It is not a promise that a call succeeds, because instance admission can still refuse. A
+  caller keeps a `describe` row only beside a `call` row for the same endpoint, as main already issues
+  it for a pinned instance.
 - The principal route (§13.21) is compiled. It has no versioned form, and the process that serves it
   is the target. Each `owner` and `grant` row a caller holds is narrowed by the decision for that
   command: `message` for a command that hands over input, visibility for one that only reads. A
@@ -799,12 +864,27 @@ under §15.4 and §15.5.
 publish that a row allows and nobody serves gets "no responders" (§13.21). So on a compiled rail a
 hide is lowered by leaving the target out of a list of allowed targets, never as a deny row under a
 wildcard. A hidden target and an unused name are then both refused the same way. That is possible
-wherever the allowed set can be listed: principal-route targets, endpoints and channels granted by
-name. A read granted by a channel pattern cannot be listed, because it covers channels that do not
-exist yet, and the own-owner event pattern covers agents not launched yet. A channel or an event
-channel hidden from a principal inside a pattern it holds is lowered as a deny row, and
-that principal can tell the hidden name from an unused one by the broker's refusal. Its content and
-its listing stay hidden. The preview of such a hide says so, and decision 2 lists it as not hidden.
+wherever the allowed set can be listed: the principal route's `grant` rows, endpoints reached by
+instance and channels granted by name.
+
+Three grants on main are patterns that cover names not in use yet, so they cannot be listed: a `read`
+or a `post` granted by a channel pattern (`provision-permissions.ts:526-531`), the own-owner event
+pattern, and the principal route's `owner` word, which spans every agent of the caller's owner. A
+pattern is kept, because a list in its place would take away the names it covers later. A target
+hidden from a principal inside a pattern it holds is lowered as a deny row, or for the `owner` word as
+the rows that "How a scoped principal reads" describes. That principal can tell the hidden name from
+an unused one by the broker's refusal, and its credential has a different shape from one with nothing
+hidden. The content and the listing of the hidden target stay hidden.
+
+An endpoint reached by a class row is a fourth case. The class address carries no owner, so one
+owner's instances cannot be left out of it. A hide or a `call` forbid that a service owner writes on
+their own instances is enforced at those instances' admission, as base §15.4 allows, and the caller
+keeps its class row. A class request can still land on such an instance and be refused there.
+
+So the promise of this section holds for a viewer that reaches a target by name. The owner's decision
+on hiding is about other people's agents, and no member holds a pattern over another member's agents.
+The preview of a hide that falls under one of the four cases says what it does not hide, and decision
+2 lists them.
 
 **Projection.** Every answer the server writes is the same whether a hidden entity exists or not.
 That covers names, nested references (a presence record's channel modes, a request's holder),
@@ -829,11 +909,13 @@ The second column is what makes one switch necessary:
 | Event payload `STREAM.INFO` (`:752`) | Every publishing agent | Withdrawn |
 | Event channels and payload reads, of agents under the reader's own owner (`:748-768`) or by a concrete grant | Agents | Decided as `read` on that event channel. A hidden agent's event channel is hidden with it. A row that names it is left out. Inside the own-owner pattern the live read gets a deny row and retained payloads move to the trusted history reader |
 | Channel membership feed read by the observer and admin profiles (SPEC §8) | Channels, agents | Projected for a governed person, or the profile is not issued |
+| The delivery daemon's answer to an agent about its own memberships, at boot and for one channel (`packages/core/src/endpoint-boot-memberships.ts:35-48`) | Channels | Projected before rows return. The daemon ends a membership in a channel hidden from that agent. The agent is not asked to |
+| Manager `run-status` and the run list, with a run's journal (`implementations/manager/src/command-dispatch.ts:550-551`, `implementations/runtime/src/run-host.ts:101-147`) | Agents and people: whom a held step asks and who answered it | An identity the caller may not discover is written as the fixed value for an unknown principal, before counts and paging. That the step was answered stays visible |
 | Task `STREAM.INFO` for role holders (`:639`) | Who asked | Withdrawn |
 | Mention notice, wake and copy for a target that may not read the channel | Agents | A hidden target is treated as an unresolved name |
 | Holder list, request status and take notice | Agents | Projected |
 | `describe` with a wildcard endpoint (`endpoint-grants.ts:350-351`) | Endpoints | Withdrawn. Registry `endpoints` |
-| Manager `ps` and `inspect`, and Manager commands that target an agent (§13.21) | Agents | Projected, and checked against the target |
+| Manager `ps` and `inspect`, and Manager commands that target an agent (§13.21) | Agents | Projected, and checked against the target. An open attachment is closed when its target is hidden from its holder or its input is forbidden |
 | Manager `status`, with its agent count and stop impact (`implementations/manager/src/status-and-models.ts:216-238`) | Agents | Projected: it counts only agents the caller may discover |
 | A run's host acting for a run's actor (§14) | Whatever the actor reads | Decided for the actor like any agent |
 | Preview, explanation and the refusal record | Any kind | Projected |
@@ -849,7 +931,8 @@ the cost for a 200-agent and a 2,000-agent roster is to be measured.
 ### Endpoint calls
 
 A `call` rule selects among the commands that verified instance declarations declare. It is then
-limited by its recorded source: a delegated grant by the caps of §15.3, an admission by none of those.
+limited by its recorded source, as "Where a grant comes from" says for each contributor: a delegated
+grant by the action, an admission by `access` on the endpoint.
 Either is limited by the proved service owner's authority and by the existing request-form ceiling:
 rail, route, target mode and instance. So when service owner Ana admits Bo's agent to a form that
 exists, the answer is yes although Bo holds no such call, and Bo's forbid still wins. A rule never
@@ -870,10 +953,14 @@ Four limits follow from main and bind the lowering:
   or to one row per registered instance, never to a new row shape.
 - A targeted command carries a mode and target tokens. One untargeted row does not cover it. `"*"`
   expands per declared command and mode.
-- A registered service has two rails (§13.2). On a space with a permission system the registry reads a
+- A registered service has two request rails (§13.2), and a journaled command has a third form, a
+  journal submission (`epj`, §13.20). A journal submission has no instance position, and main refuses
+  a grant that pins an instance for a journaled command (`packages/core/src/endpoint-handle.ts:292-305`).
+  So a rule pinned to one instance is refused for a journaled command and is never widened to the
+  class. On a space with a permission system the registry reads a
   recorded ceiling per generation for its listing, while an agent's ordinary request can still ride
   the legacy rail (§13.15, §13.20). A `call` rule is lowered over every form the caller holds, on
-  either rail, and a rule change produces a new listing generation like any other ceiling change.
+  any of the three, and a rule change produces a new listing generation like any other ceiling change.
 
 A new instance of an endpoint that callers already reach through class rows changes no caller's rows.
 When the rows of a `call` rule would not fit the caller's credential, the decision is enforced at
@@ -973,7 +1060,12 @@ history of their own entities is an owner decision (12).
   session is offered and never restores a bulk read, and one upgraded session says nothing about a
   person's other sessions. In a space with the setting on, a session that has not declared it gets
   no credential, and the refusal names the update. The space owner sees the counts before turning
-  the setting on, which is where the interruption is chosen (decision 7).
+  the setting on, which is where the interruption is chosen (decision 7). A principal that is asleep
+  at the switch and wakes on an old client is refused the same way. Base §15.5 says a policy change
+  alone must not make a wake refuse. The space owner's explicit switch is an exception to that
+  sentence, counted in the preview apart from stopped sessions and put to the owner in decision 7.
+  The switch that a member's first hide causes makes no such exception. It waits until no such
+  principal is left.
 - **Launch edges.** Recording a parent's permanent ID starts dormant, as "A forbid on a launcher"
   says. Installing the release refuses no running child.
 - **Running agents.** Reissue follows "Who is reissued" under "Enforcement". Channel and `call` rules
@@ -994,7 +1086,9 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       a lifecycle interval. The daemon is stopped before and after its acknowledgement, the intake
       stream is created again under a live sender, and peak storage is read, also at a configured
       outage bound. A reader tries to have stored bytes delivered to a destination it names, and
-      fails (rule 6). Also latency, daemon load and what an old sender observes.
+      fails (rule 6), and so does a consumer created before the cutover. One subject holds originals
+      from two lifecycles of which one loses reach, and the allowed copy and its acknowledgement
+      state survive. Also latency, daemon load and what an old sender observes.
    2. **Role release.** No holder, a new holder the sender may not reach, a holder that loses reach
       while a request waits, failover, cancel and redelivery, with a holder on an old client and a
       pull still pending on the old shared consumer at the cutover. Pass: one status per request
@@ -1012,11 +1106,14 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
    4. **Turning scoped discovery on.** Two sessions of one person of which one declared support, a
       sleeping principal and an open bulk connection, in a space large enough to exceed one eviction
       call. Pass: preview counts match, nothing is reported applied before revocation, a failure
-      recovers, and turning it off is refused while a rule needs it. Then a hide that removes a compiled
-      read, with the principals reissued counted and not assumed. The size of a credential with no rule
-      is read before and after the switch, because the registry rows that replace the bulk reads are
-      computed to be larger and a credential with no rule is already 14,781 B (issue 11670). The run is
-      repeated with message mediation off, where a role holder still binds its queue.
+      recovers, no consumer created under a withdrawn read still delivers, a principal asleep on an old
+      client is counted apart from a stopped session, and turning it off is refused while a rule needs
+      it. A member close to the rate of rule 7 writes the first hide in a compatible space. Then a hide
+      that removes a compiled read, with the principals reissued counted and not assumed. The size of a
+      credential with no rule is read before and after the switch, because the registry rows that
+      replace the bulk reads are computed to be larger and a credential with no rule is already 14,781 B
+      (issue 11670). The run is repeated with message mediation off, where a role holder still binds its
+      queue.
    5. **Compatibility gates.** An issuer on an unrelated path that understands only base §15, in a
       space where a writer tries to store a `message` forbid. Pass: the write is refused and that
       issuer keeps renewing. Then a child launched before the release whose parent alias has since
@@ -1025,7 +1122,9 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
    6. **Registry listing** at 200 and 2,000 agents with sparse visibility and policy changing between
       pages. Two answers that differ only in hidden rows, with none hidden and with one, are compared
       byte for byte, counts, cursors, nested references and errors included. It includes an endpoint
-      the caller may discover and not call, and the membership feed of an observer profile.
+      the caller may discover and not call, a single-label endpoint served by two owners of whom one
+      is hidden, a visible endpoint whose ceiling names a hidden target, an agent's own membership
+      answer, a run's journal and the membership feed of an observer profile.
    7. **Reference decision against a shared one**, for checks, lists, previews, explanations and the
       compiled and mediated results, with same-tag agents that differ in launcher, tag writer, exact
       grant or call ceiling. It includes a lone `post`, two grants that support only each other, a
@@ -1082,8 +1181,11 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
    (issue 11670). Recommendation: allow it, with the preview naming what it covers now.
 2. **A rule inside a space as a security boundary.** The promise would cover content and the records the
    server writes. It would not cover anonymity, the sender ID on a post in a channel both sides read,
-   positions in the streams the space shares, the fact that a name is taken for a channel or an event
-   channel hidden inside a pattern its viewer holds, a mention's wake at a target on an old client, or
+   positions in the streams the space shares, the fact that a name is taken for a target hidden inside a
+   pattern its viewer holds (a channel pattern for reading or posting and, between agents of one owner,
+   the event pattern and the principal route's `owner` word), a refusal by one owner's instance of an
+   endpoint that several owners serve under one class address, the fact that someone the viewer cannot
+   discover took part in a run the viewer may read, a mention's wake at a target on an old client, or
    contention for the resources one broker account shares. It would not match a separate space. It holds
    only for the read paths in the closed list. Recommendation: yes, once every row of that list applies
    it, with the product saying what is not yet hidden.
@@ -1109,9 +1211,11 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
      reconnects once because of one member's write, while one session on an old client keeps every
      member's hide refused until the space owner acts. Recommendation: every space, on those terms.
    - In an existing space where old clients are still in use, turning it on stops their sessions,
-     counted in the preview, and reissues every credential once. How long that takes in a large
-     space is not measured. The alternative is to refuse turning it on while any old client is in
-     use. Recommendation: let the space owner choose with the counts shown.
+     counted in the preview, and reissues every credential once. It also refuses the wake of a sleeping
+     agent whose client is old, which base §15.5 rules out for a policy change and which this design
+     would allow for this one switch when the space owner makes it. How long that takes in a large space
+     is not measured. The alternative is to refuse turning it on while any old client is in use.
+     Recommendation: let the space owner choose with the counts shown.
 
    The session's declaration is one new field on the exchange request in either case.
 9. **The refusal record.** Should refusals be recorded for the recipient's owner at all? A record
@@ -1138,10 +1242,13 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     costs memory on the broker for every connection, which is not measured. Recommendation: enforce
     65,024 B on every mint path and reword §13.9 to say so, with the precommit refusal of §15.5 for a
     write that does not fit. Carrying such a write another way would be its own enforcement path with
-    its own cost and is not proposed. The chosen bound also sets the share of a credential kept for the
-    subject's owner and how often one member's writes may reissue another member's agents (rule 7 under
-    "Enforcement"). What many members together do to one member's credentials is bounded by neither and
-    is a risk the owner accepts or asks to have bounded.
+    its own cost and is not proposed. A bound is switched on per space after a census of the credentials
+    already above it, and no unchanged renewal is refused before that. What the switch does with a
+    credential above the bound is part of this decision: refuse the switch until that access is
+    narrowed, which is the recommendation, or stop that credential. The chosen bound also sets the share
+    of a credential kept for the subject's owner and how often one member's writes may reissue another
+    member's agents (rule 7 under "Enforcement"). What many members together do to one member's
+    credentials is bounded by neither and is a risk the owner accepts or asks to have bounded.
 
 ## Not in this design
 
