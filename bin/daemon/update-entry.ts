@@ -38,6 +38,13 @@ export function currentParentWaits(env: NodeJS.ProcessEnv, parentPid: number, jo
   return env.COTAL_UPDATE_PARENT_WAITS === "1" && parent !== undefined && /^\d+$/.test(parent) && Number(parent) === parentPid && journaled;
 }
 
+function generationWaitOwnership(journaled: boolean) {
+  const currentParent = currentParentWaits(process.env, process.ppid, journaled);
+  const linuxAutomaticChild = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" &&
+    process.env.COTAL_UPDATE_PARENT === String(process.ppid) && journaled;
+  return { currentParent, parentConfirmsBroker: currentParent || linuxAutomaticChild };
+}
+
 async function posixGenerationLifecycle(paths: DaemonPaths, quiet = false): Promise<{ poll(): Promise<boolean | void>; close(): void }> {
   const initial = readLifetimeRecord(paths.lock);
   let observedLive = Boolean(initial?.start && processBirth(initial.pid) === initial.start);
@@ -545,8 +552,7 @@ const composed: Command = { ...command, async run(args) {
     // A current parent waits after this child and prints the line. An older parent prints nothing,
     // so this child keeps the line. The wait itself runs either way.
     const recovery = readUpdateRecovery();
-    const currentParent = currentParentWaits(process.env, process.ppid, recovery !== undefined);
-    const parentConfirmsBroker = currentParent || (process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && recovery !== undefined);
+    const { currentParent, parentConfirmsBroker } = generationWaitOwnership(recovery !== undefined);
     const restartPrepared = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE !== "1" &&
       process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_TARGET_VERSION === version &&
       recovery?.phase === "verified-ready" && recovery.installed === version && recovery.preparedRestart === true &&
