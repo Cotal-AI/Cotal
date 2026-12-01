@@ -10,7 +10,8 @@ import * as auth from "../../auth/dist/index.js";
 //  - a fresh handle forks: the connector receives the native id, the seat joins, and the source
 //    session's bytes are unchanged;
 //  - a seat mode the connector does not offer, or one the seat's runtime cannot run, is refused;
-//  - revision 58's commands keep their digests, and a plain `resume` still reaches the connector as
+//  - revision 58's commands keep their digests except for the revision 60 slot-limit status and
+//    preservation input, and a plain `resume` still reaches the connector as
 //    the value it names.
 const assert: typeof import("node:assert/strict") = (await import("node:assert/strict")).default;
 const { createServer } = await import("node:http");
@@ -257,9 +258,14 @@ try {
 
   // ---- old clients -----------------------------------------------------------------------------------
   const r58 = JSON.parse(readFileSync(new URL("./fixtures/manager-r58-digests.json", import.meta.url), "utf8")) as { commands: Record<string, { input: string; output: string; capability: string }> };
-  const now59 = new Map(managerClusterDocument().commands.map((c: any) => [c.name, c]));
-  const drifted = Object.entries(r58.commands).filter(([name, d]) => { const c = now59.get(name) as any; return !c || c.inputDigest !== d.input || c.outputDigest !== d.output || c.capability !== d.capability; }).map(([name]) => name);
-  cell("old clients: every revision-58 command keeps its input and output digests and capability", drifted.length === 0 && now59.size === Object.keys(r58.commands).length + 1, drifted);
+  const now60 = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
+  const drifted = Object.entries(r58.commands).filter(([name, d]) => {
+    const c = now60.get(name);
+    return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation")
+      || (c.outputDigest !== d.output) !== (name === "status") || c.capability !== d.capability;
+  }).map(([name]) => name);
+  cell("old clients: only the preservation input and status output digests change, and capabilities stay stable",
+    drifted.length === 0 && now60.size === Object.keys(r58.commands).length + 1, drifted);
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector as the value it names", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id", { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });
