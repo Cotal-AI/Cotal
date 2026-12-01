@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
 import { idle, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
@@ -40,7 +41,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     return result(16, "native discovery", ok ? "not-served" : "fail", `catalog ${answer}, reads ${!!flags?.nativeControls}, writes ${!!flags?.nativeActions}`);
   }
   const catalog = await read(p, "catalog");
-  const expected = [...kinds, "history"].sort().join(",");
+  const expected = [...kinds, "history", ...(ctx.openCodeGoalExpected ? ["tasks"] : [])].sort().join(",");
   const actual = catalog.kind === "catalog" && catalog.items.every((r) => !r.writable) ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or writable";
   const pages = await Promise.all(kinds.map((kind) => read(p, kind)));
   const declined = await refused(p, "native-controls", { kind: "limits" });
@@ -118,7 +119,30 @@ async function settings(p: SeatProbe): Promise<CellResult> {
   return result(22, "native settings and permissions", ok ? "pass" : "fail", `account rows ${accounts.items.length}; session rules ${rules.items.length}; settings ${settings.items.length}; readonly fixture ${ok}`);
 }
 
-function missingKind(n: number, name: string, kind: "checkpoints" | "tasks"): NativeCell {
+async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "native OpenCode goal";
+  if (!ctx.openCodeGoalExpected) {
+    const answer = await refused(p, "native-controls", { kind: "tasks" });
+    return result(23, name, answer === absent ? "not-served" : "fail", `tasks ${answer}`);
+  }
+  if (route() !== "mock") return result(23, name, "no-evidence", "the operator route has no disposable goal fixture");
+  const before = await read(p, "tasks");
+  if (before.kind !== "tasks" || before.items.length !== 0) return result(23, name, "fail", "a fresh session did not report an empty goal");
+  const marker = token("PRIVATE-OPENCODE-GOAL");
+  ctx.delayNextMockReply?.(10_000);
+  await p.mesh.agentCall(p.seat, "command", { target: "command", name: "goal", args: `Report ${marker} without using tools.` });
+  for (const end = Date.now() + ctx.turnMs; Date.now() < end; await sleep(250)) {
+    const page = await read(p, "tasks");
+    if (page.kind !== "tasks" || page.items.length === 0) continue;
+    const row = page.items[0];
+    const ok = page.items.length === 1 && row?.taskType === "goal" && row.state === "running" && row.scope === "session" &&
+      row.title === "Goal" && !row.actions.length && !row.description && !JSON.stringify(page).includes(marker) && page.revision !== before.revision;
+    return result(23, name, ok ? "pass" : "fail", `empty then running goal ${ok}; no objective, reason or action offered`);
+  }
+  return result(23, name, "fail", "the fixture command did not produce a readable goal");
+}
+
+function missingKind(n: number, name: string, kind: "checkpoints"): NativeCell {
   return runReadCell(n, name, async (p) => {
     const answer = await refused(p, "native-controls", { kind });
     return result(n, name, answer === absent ? "not-served" : "fail", `${kind} ${answer}`);
@@ -157,6 +181,6 @@ export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
   runReadCell(20, "native sessions", session),
   missingKind(21, "native checkpoints", "checkpoints"),
   runReadCell(22, "native settings and permissions", settings),
-  missingKind(23, "native tasks", "tasks"),
+  runReadCell(23, "native OpenCode goal", goal),
   runReadCell(24, "native runtime and action fences", races),
 ];

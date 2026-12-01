@@ -115,6 +115,7 @@ export type Cell = (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>;
 export interface RunCtx {
   readonly turnMs: number;
   readonly nativeExpected: boolean | undefined;
+  readonly openCodeGoalExpected?: boolean;
   readonly piSettingsExpected?: boolean;
   /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
   readonly otherModel?: string;

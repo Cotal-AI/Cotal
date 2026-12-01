@@ -27,32 +27,41 @@ const ROUTES = {
 type Kind = keyof typeof ROUTES;
 type Header = ReturnType<typeof nativeHeaders>;
 
-const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(?:2\.0\.20|2\.4\.3)$/i;
+const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
+const GOAL_STATUS = "/api/rpc/opencode.goal/get";
 const READ_MS = 8500;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
-  const qualified = QUALIFIED_VERSION.test(deps.version?.trim() ?? "");
+  const version = QUALIFIED_VERSION.exec(deps.version?.trim() ?? "")?.[1];
   const header = nativeHeaders();
   const readers = nativeReaders(deps, header);
-  const kinds = new Set<NativeKind>(qualified ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
-  if (qualified) kinds.add("history");
+  const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
+  if (version) kinds.add("history");
+  if (version === "2.4.3") kinds.add("tasks");
   let generation = 0;
   let changed: (() => void) | undefined;
   return {
     dispatcher: {
       kinds,
-      unsupported: () => qualified ? undefined : "OpenCode native controls require a qualified OpenCode 2.x build",
+      unsupported: () => version ? undefined : "OpenCode native controls require a qualified OpenCode 2.x build",
       watchNative: (watch) => { changed = watch; },
       async read(query) {
         if (!kinds.has(query.kind)) throw new Error("OpenCode does not serve this native view");
         const signal = AbortSignal.any([deps.signal, AbortSignal.timeout(READ_MS)]);
-        const get = async (path: string): Promise<unknown> => {
-          try { return await deps.api(path, { method: "GET", redirect: "error", signal }, READ_MS, MAX_JSON_BYTES); }
+        const readNative = async (path: string, init: RequestInit = { method: "GET" }): Promise<unknown> => {
+          try { return await deps.api(path, { ...init, redirect: "error", signal }, READ_MS, MAX_JSON_BYTES); }
           catch { throw new Error("OpenCode could not read this native view"); }
         };
-        if (query.kind === "history") return historyPage(deps, header, get, query, () => generation);
-        return page(await readers[query.kind as Kind](get), query);
+        if (query.kind === "history") return historyPage(deps, header, readNative, query, () => generation);
+        if (query.kind === "tasks") {
+          const sessionID = identity((await ownedSession(deps, readNative, ROUTES.sessions[0])).id);
+          // OpenCode's plugin RPC uses POST for reads. Neither method nor session comes from the caller.
+          const reply = await readNative(GOAL_STATUS, { method: "POST", body: JSON.stringify({ input: { sessionID } }) });
+          if (deps.session() !== sessionID) throw new Error("the OpenCode session changed during the goal read");
+          return page(goalRows(header, sessionID, reply), query);
+        }
+        return page(await readers[query.kind as Kind](readNative), query);
       },
     },
     event(ev) {
@@ -80,6 +89,15 @@ function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => P
     settings: async (get) => settings(header, await get(ROUTES.settings[0])),
     accounts: async (get) => accounts(header, await get(ROUTES.accounts[0])),
   };
+}
+
+function goalRows(header: Header, sessionId: string, value: unknown): NativeRows["tasks"][] {
+  const output = object(value).output;
+  if (output === null) return [];
+  const goal = object(output);
+  const state = goal.status === "active" ? "running" : goal.status === "paused" ? "stopped" : goal.status === "complete" ? "completed" : undefined;
+  if (!state) throw new Error("OpenCode did not report a valid goal state");
+  return [{ ...header("tasks", JSON.stringify([sessionId, identity(goal.id)]), "Goal", "session"), taskType: "goal", state }];
 }
 
 function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
