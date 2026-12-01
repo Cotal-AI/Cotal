@@ -32,6 +32,7 @@ import { basename, join, win32 } from "node:path";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
 import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local-observation";
 import { xmlText } from "./install-xml.js";
+import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
@@ -151,6 +152,7 @@ const READ_TASK = [
 
 /** Windows refresh pauses the owned task without deleting its installation. */
 interface WindowsTaskService extends NativeService {
+  recoverReceipt(paths: DaemonPaths, daemonHome: string | undefined, argv: readonly string[]): UnitReceipt | undefined;
   pause(receipt: UnitReceipt): Promise<void>;
   resume(receipt: UnitReceipt): void;
   inspect(receipt: UnitReceipt): { present: boolean; enabled?: boolean; instances?: number };
@@ -158,6 +160,7 @@ interface WindowsTaskService extends NativeService {
   readonly pendingEnd: boolean;
   /** Start only an enabled idle task, never overriding an operator disable. */
   startEnabled(receipt: UnitReceipt): void;
+  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: () => void): void;
   prepareStop(receipt: UnitReceipt): void;
   finishStop(receipt: UnitReceipt): Promise<void>;
 }
@@ -209,14 +212,16 @@ function personTaskControls(
   pending: { current: boolean },
 ): Pick<WindowsTaskService, "start" | "stop" | "prepareStop" | "finishStop" | "restart"> {
   return {
-    start(receipt, resume = false) {
+    start(receipt, resume = false, beforeMutation) {
       const task = owned(receipt, true);
       if (!task.present) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the recorded scheduled task is absent; no replacement task was created");
       // Only the person's start asks to resume. A plain start never enables a task they stopped.
       // A disabled task that still has an instance is refused either way: ending one is not what a start does.
       if (!task.enabled && !(resume && task.instances === 0)) throw new CommandFailure("refused", "CONFLICT", resume ? "the disabled owned task still has native instances; startup was refused" : "the owned task is disabled; startup did not enable it");
+      if (task.instances !== 0) return;
+      beforeMutation?.();
       if (resume && !task.enabled) enable(receipt);
-      if (task.instances === 0) step(["/Run", "/TN", receipt.unit]);
+      step(["/Run", "/TN", receipt.unit]);
     },
     async stop(receipt) {
       disableOwned(receipt, owned, step);
@@ -286,6 +291,18 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
   };
   return {
     mechanism: "scheduled-task",
+    recoverReceipt(paths, daemonHome, argv) {
+      const user = sid();
+      const unitPath = join(paths.state, "service-task.xml");
+      const file = lstatSync(unitPath, { throwIfNoEntry: false });
+      if (!file?.isFile()) return undefined;
+      const { sha256 } = renderScheduledTask({ sid: user, argv, workingDirectory: homedir() });
+      const receipt: UnitReceipt = { v: 1, mechanism: "scheduled-task", unit: scheduledTaskName(daemonHome, user), unitPath, unitSha256: sha256, installedAt: file.birthtime.toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}) };
+      if (!owned(receipt).present) return undefined;
+      const source = readLocalRecordSource(unitPath, SOURCE_LIMIT, true);
+      if (!source || createHash("sha256").update(source).digest("hex") !== sha256) throw new CommandFailure("refused", "CONFLICT", "The background service definition changed during inspection. Nothing was changed.");
+      return receipt;
+    },
     stopped(receipt) {
       const task = owned(receipt, true);
       return !task.present || (task.instances === 0 && (task.state === "Ready" || task.state === "Disabled"));

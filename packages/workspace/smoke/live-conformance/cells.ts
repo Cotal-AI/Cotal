@@ -5,9 +5,10 @@
  */
 import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
-import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
+import { OPENCODE_NATIVE_CELLS } from "./native-opencode.js";
 
 export type Verdict = "pass" | "fail" | "not-served" | "no-evidence";
 /** The fields of an `options` entry the suite reads. */
@@ -112,6 +113,7 @@ const notServed = (n: number, name: string, why: string) => cell(n, name, "not-s
 type Cell = (p: SeatProbe, ctx: RunCtx) => Promise<CellResult>;
 export interface RunCtx {
   readonly turnMs: number;
+  readonly nativeExpected: boolean | undefined;
   /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
   readonly otherModel?: string;
   /** The first turn's token and reply text, for history replay (cell 9). */
@@ -401,7 +403,8 @@ export const CELLS: [number, string, Cell][] = [
     }
     return cell(15, "options", ok ? "pass" : "fail", `${shown}; ${effects.join("; ")}`);
   }],
-  [16, "pi native discovery and second owner connection", async (p, ctx) => {
+  [16, "native discovery and second owner connection", async (p, ctx) => {
+    if (p.harness.name === "claude" || p.harness.structured) return claudeNativeDiscovery(p, ctx);
     const catalog = await nativeRead(p, "catalog");
     if (!catalog.ok) return nativeUnavailable(16, "native discovery", catalog);
     const kinds = catalog.data.items.map((row) => row.kind).join(",");
@@ -604,6 +607,56 @@ async function piOptionProof(ctx: RunCtx): Promise<CellResult> {
   } finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
 
+async function claudeNativeDiscovery(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  if (!parent.harness.structured) {
+    const sent = await call<SentOutput>(parent, "sent");
+    if (!sent.ok) return cell(16, "native discovery", "fail", "the interactive seat did not return a runtime pin");
+    const read = await call(parent, "native-controls", { runtimeId: sent.data.runtime.id, kind: "catalog" });
+    const hidden = parent.mesh.served(parent.seat)?.nativeControls !== true;
+    const refused = !read.ok && read.code === "unimplemented";
+    return cell(16, "native discovery", refused && hidden ? "pass" : "fail",
+      `interactive native controls ${read.ok ? "answered" : read.code}; presence did not advertise reads: ${hidden}`);
+  }
+  const p = await ctx.respawn({ name: "claude-native-read-proof" });
+  try { return await structuredNativeReadProof(p, ctx); }
+  finally { await p.mesh.despawn(p.seat).catch(() => {}); }
+}
+
+async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const runtimeId = await until(() => p.mesh.optionsCounter?.(p.seat)?.runtime, 5_000);
+  if (!runtimeId) return cell(16, "native discovery", "fail", "the fresh structured seat has no runtime pin");
+  const started = Date.now();
+  const serves = p.mesh.served(p.seat);
+  const read = (kind: string) => call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind });
+  const catalog = await read("catalog");
+  if (!catalog.ok || catalog.data.kind !== "catalog") return cell(16, "native discovery", "fail", `native catalog: ${catalog.ok ? "wrong kind" : catalog.code}`);
+  const { items } = catalog.data;
+  const available = ["mcp", "settings"].every((kind) => items.some((entry) => entry.kind === kind)) && !items.some((entry) => entry.kind === "limits");
+  const pinnedCatalog = catalog.data.runtime.id === runtimeId && /^[A-Za-z0-9_-]{16,64}$/.test(catalog.data.revision);
+  const [mcp, limits, settings, stale, usage] = await Promise.all([
+    read("mcp"), read("limits"), read("settings"), call(p, "native-controls", { runtimeId: "stale-runtime", kind: "catalog" }), call<UsageOutput>(p, "usage"),
+  ]);
+  const mcpView = mcp.ok && mcp.data.kind === "mcp" ? mcp.data : undefined;
+  const server = mcpView?.items.find((row) => row.title === "cotal" && row.connection === "connected");
+  const context = usage.ok && usage.data.supported && usage.data.context !== undefined && usage.data.context.size > 0;
+  const limitsRefused = !limits.ok && limits.code === "unimplemented";
+  const mode = settings.ok && settings.data.kind === "settings" && settings.data.items.some((row) => row.setting === "permission-mode" && row.value === "default" && !row.editable);
+  const write = server && mcpView && await call(p, "native-action", { runtimeId, revision: mcpView.revision, key: steerKey(), action: "mcp-disable", resourceId: server.id, args: {} });
+  const readOnly = Boolean(write && !write.ok && write.code === "unimplemented" && items.every((entry) => !entry.writable));
+  const second = await ctx.connectOwner();
+  let sameServer = false;
+  try {
+    const pinned = await until(() => second.optionsCounter?.(p.seat)?.runtime, 5_000);
+    const after = pinned === runtimeId && await call<NativeControlsOutput>({ ...p, mesh: second }, "native-controls", { runtimeId, kind: "mcp" });
+    sameServer = Boolean(after && after.ok && after.data.kind === "mcp"
+      && after.data.items.some((row) => row.id === server?.id && row.connection === "connected"));
+  } finally { await second.close(); }
+  const staleRefused = !stale.ok && stale.code === "failed-precondition";
+  const quiet = p.providerSaw?.(started).length === 0 || p.providerSaw === undefined;
+  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet;
+  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}`);
+}
+
 async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     const refused = await p.mesh.input(p.seat, "This must not reach Claude Code").then(() => false, (error: unknown) => failCode(error) === "unimplemented");
     const attach = p.attachRefused?.() === true;
@@ -628,8 +681,11 @@ async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellRes
  *  cell's leftover turn is not charged to the next. */
 export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<number>): Promise<CellResult[]> {
   const out: CellResult[] = [];
-  for (const [n, name, run] of CELLS) {
-    if (n >= 16 && n <= 24 && p.harness.name !== "pi") continue;
+  const opencode = p.harness.name === "opencode";
+  const cells = opencode ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...OPENCODE_NATIVE_CELLS].sort(([a], [b]) => a - b) : CELLS;
+  for (const [n, name, run] of cells) {
+    if (n === 16 && !opencode && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
+    if (n >= 17 && n <= 24 && !opencode && p.harness.name !== "pi") continue;
     if (n === 25 && !p.harness.structured && !only?.has(n)) continue;
     if (only && !only.has(n)) continue;
     try {
