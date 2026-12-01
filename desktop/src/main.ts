@@ -175,6 +175,7 @@ async function readAutoUpdates(): Promise<void> {
 }
 function appUpdaterConfigured(): boolean { return appUpdate !== undefined && appUpdate.phase !== "unconfigured"; }
 function linuxPackageUpdater(): boolean { return appPlatform === "linux" && appUpdaterConfigured(); }
+function linuxManualFallback(): boolean { return linuxPackageUpdater() && (appUpdate?.phase === "unsupported" || appUpdate?.phase === "failed"); }
 async function checkAppUpdates(manual = false): Promise<void> {
   if (appCheckRunning || appApplyRunning || appMoveRunning || (!manual && (manualCheckRunning || Date.now() < nextAppCheck))) return;
   appCheckRunning = true;
@@ -187,7 +188,15 @@ async function checkAppUpdates(manual = false): Promise<void> {
     else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
     if (appUpdaterConfigured() && appUpdate.phase !== "unsupported") await readAutoUpdates();
+    if (linuxManualFallback() && !linuxRelease && !newerVersion(updateStatus?.latest, appVersion ?? "")) await linuxReleaseCheck();
   } catch (error) {
+    if (linuxPackageUpdater()) {
+      appUpdate = { phase: "failed", reason: "Cotal couldn't check for automatic updates." };
+      interval = 5_000;
+      renderSettings();
+      if (!linuxRelease && !newerVersion(updateStatus?.latest, appVersion ?? "")) await linuxReleaseCheck();
+      return;
+    }
     if (manual) throw error;
     text("settings-message", error instanceof Error ? error.message : String(error));
     return;
@@ -227,7 +236,7 @@ async function linuxReleaseCheck(): Promise<void> {
 function serviceCheckedAt(): number { const at = Date.parse(updateStatus?.lastCheck ?? ""); return Number.isFinite(at) ? at : -Infinity; }
 /** Linux without the built-in updater: the newer of the two checks wins. Check now's feed read counts while it is
  *  at least as new as the service's own check, and a later check by the service replaces it. */
-function linuxFeedCurrent(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxRelease !== undefined && linuxRelease.checkedAt >= serviceCheckedAt(); }
+function linuxFeedCurrent(): boolean { return appPlatform === "linux" && (!appUpdaterConfigured() || linuxManualFallback()) && linuxRelease !== undefined && linuxRelease.checkedAt >= serviceCheckedAt(); }
 /** A failed feed read does not hide a newer version the service has already found: that version stays offered,
  *  and the failure is said on the last-check line beside Check now. */
 function linuxFailureBesideService(): boolean { return linuxFeedCurrent() && linuxRelease!.failure !== undefined && newerVersion(updateStatus?.latest, appVersion ?? ""); }
@@ -235,7 +244,7 @@ function linuxFailureBesideService(): boolean { return linuxFeedCurrent() && lin
 function linuxOwnCheck(): boolean { return linuxFeedCurrent() && !linuxFailureBesideService(); }
 /** A Linux copy whose package format can't be told is never offered a guessed file. */
 const UNKNOWN_INSTALL = "Cotal couldn't tell how it was installed";
-function linuxFormatUnknown(): boolean { return appPlatform === "linux" && !appUpdaterConfigured() && linuxPackageRead && !linuxPackage; }
+function linuxFormatUnknown(): boolean { return appPlatform === "linux" && (!appUpdaterConfigured() || linuxManualFallback()) && linuxPackageRead && !linuxPackage; }
 async function loadRelease(version: string): Promise<void> {
   if (releaseVersion === version || releaseLoading === version) return;
   releaseLoading = version;
@@ -245,12 +254,22 @@ async function loadRelease(version: string): Promise<void> {
 }
 function offeredVersion(): string | undefined {
   if (linuxOwnCheck()) return linuxRelease!.version;
-  return appUpdaterConfigured() ? appUpdate?.version : updateStatus?.latest;
+  return appUpdaterConfigured() && !linuxManualFallback() ? appUpdate?.version : updateStatus?.latest;
 }
 async function openInstaller(): Promise<void> {
   const version = offeredVersion();
-  if (!version) return;
   try {
+    if (linuxManualFallback()) {
+      if (!version || !newerVersion(version, appVersion ?? "") || releaseFailed === version) {
+        await invoke("open_browser", { url: "https://github.com/Cotal-AI/Cotal/releases/latest" });
+        return;
+      }
+      if (releaseVersion !== version) {
+        await invoke("open_browser", { url: releaseUrl(version) });
+        return;
+      }
+    }
+    if (!version) return;
     if (releaseVersion !== version) {
       const result = await request({ op: "update-release", version });
       releaseAssets = result.assets as { name: string; url: string }[];
@@ -302,7 +321,8 @@ function renderSettings(): void {
   renderServiceControls();
   renderServiceManagement(settingsOpen);
   const ownLinux = linuxOwnCheck() && linuxRelease!.version && newerVersion(linuxRelease!.version, appVersion ?? "") && updateStatus?.notify !== false && linuxRelease!.version !== dismissedUpdate ? linuxRelease!.version : undefined;
-  const latest = appVersion ? appUpdaterConfigured() ? appUpdateNotice(appUpdate!, dismissedUpdate) : linuxOwnCheck() ? ownLinux : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
+  const manualLinux = linuxManualFallback();
+  const latest = appVersion ? appUpdaterConfigured() && !manualLinux ? appUpdateNotice(appUpdate!, dismissedUpdate) : linuxOwnCheck() ? ownLinux : updateNotice(updateStatus, appVersion, dismissedUpdate) : undefined;
   const nextTray = configured ? latest : undefined;
   if (isTauri() && nextTray !== trayUpdate) { trayUpdate = nextTray; void invoke("set_update_notice", { version: nextTray ?? null }).catch(error => notice(String(error), true)); }
   el("update-banner").hidden = !configured || settingsOpen || !latest;
@@ -323,7 +343,7 @@ function renderSettings(): void {
   // installer is offered only while the newest release is still being prepared: otherwise it is Restart to
   // update, Move to Applications for a temporary copy, or no action while the verified download is still
   // arriving. A build that cannot update itself always downloads.
-  const selfUpdating = appUpdaterConfigured() && ["darwin", "win32", "linux"].includes(appPlatform);
+  const selfUpdating = appUpdaterConfigured() && !manualLinux && ["darwin", "win32", "linux"].includes(appPlatform);
   // While the newest release is still being prepared the updater has nothing to install yet, so the banner
   // says what Settings says and offers the installer Settings offers.
   const preparing = selfUpdating && appUpdate?.phase === "preparing";
@@ -359,15 +379,16 @@ function renderSettings(): void {
   preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : updateStatus?.notify !== false;
   preference.disabled = busy || unknownPreference;
   el("update-preference-switch").hidden = unknownPreference;
-  el("check-updates").hidden = linuxPackageUpdater() && appUpdate?.phase === "unsupported";
+  el("check-updates").hidden = manualLinux;
   text("check-updates", appUpdaterConfigured() && (autoUpdates === "unreadable" || (linuxPackageUpdater() && appUpdate?.phase === "failed")) ? "Check again" : "Check now");
   const offered = offeredVersion();
   const available = appVersion && newerVersion(offered, appVersion);
   // The installer list is read only where a download button can be shown.
-  if (!linuxPackageUpdater() && available && offered && !moveRequired && !canRestart && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
-  const download = offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets, linuxPackage) : undefined;
-  for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? "Checking release…"); el<HTMLButtonElement>(id).disabled = !download; }
-  el("settings-download-row").hidden = linuxPackageUpdater() || moveRequired || !!canRestart || !available;
+  if ((!linuxPackageUpdater() || manualLinux) && available && offered && !moveRequired && !canRestart && releaseVersion !== offered && releaseLoading !== offered && releaseFailed !== offered) void loadRelease(offered);
+  const download = available && offered && releaseVersion === offered ? installerLink(offered, appPlatform, appArch, releaseAssets, linuxPackage) : undefined;
+  const latestPage = manualLinux && !download;
+  for (const id of ["update-download", "settings-download"]) { text(id, download?.label ?? (latestPage ? "Open release page" : "Checking release…")); el<HTMLButtonElement>(id).disabled = !download && !latestPage; }
+  el("settings-download-row").hidden = !manualLinux && (linuxPackageUpdater() || moveRequired || !!canRestart || !available);
   text("settings-download-copy", !available ? "" : linuxFormatUnknown() ? `${UNKNOWN_INSTALL}, so the release page lists every download.` : `Version ${offered}. Installer availability is checked when opened.`);
   // Only a reason the person needs is shown beside the button; the version is already in the row above.
   el("settings-download-copy").toggleAttribute("data-reason", Boolean(available) && linuxFormatUnknown());

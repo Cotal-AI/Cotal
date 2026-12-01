@@ -1,0 +1,20 @@
+#!/bin/sh
+# Package managers hold their own transaction lock while running this hook. Never wait for it here.
+case "$1" in remove | 0) ;; *) exit 0 ;; esac
+state=/var/lib/cotal-package-update
+[ -f /usr/lib/Cotal/package-update ] || exit 0
+install -d -m 755 "$state" || exit $?
+touch "$state/removing" || exit $?
+if [ -d /run/systemd/system ]; then
+  for mode in scheduled install check enable disable; do
+    unit=cotal-package-update@$mode.service
+    if systemctl stop "$unit" 2>/dev/null; then continue; fi
+    active=$(systemctl show --property=ActiveState --value "$unit" 2>/dev/null) || active=unknown
+    case "$active" in inactive | failed) ;; *) rm -f -- "$state/removing"; exit 1 ;; esac
+  done
+fi
+if ! flock -w 10 "$state/lock" true; then
+  rm -f -- "$state/removing"
+  exit 1
+fi
+if [ -d /run/systemd/system ]; then systemctl stop cotal-package-update.timer 2>/dev/null || :; fi

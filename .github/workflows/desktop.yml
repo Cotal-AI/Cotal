@@ -316,6 +316,7 @@ jobs:
             $args += @('--config', $adhoc)
           }
           # macOS and Windows release builds carry the app updater. Linux packages use the system package manager.
+          # Set the URL only after the signed repository is published and reachable.
           if ($env:RELEASE_BUILD -eq 'true' -and $env:RUNNER_OS -eq 'Linux' -and ($env:LINUX_REPOSITORY_URL -or $env:LINUX_REPOSITORY_PUBLIC_KEY)) {
             if (!$env:LINUX_REPOSITORY_URL -or !$env:LINUX_REPOSITORY_PUBLIC_KEY -or !$env:LINUX_REPOSITORY_URL.StartsWith('https://')) {
               throw 'Configure both the HTTPS Linux repository URL and its OpenPGP public key.'

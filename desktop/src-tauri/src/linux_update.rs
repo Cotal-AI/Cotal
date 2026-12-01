@@ -9,27 +9,44 @@ pub fn packaged() -> bool {
         && fs::read_link("/proc/self/exe").is_ok_and(|p| p == Path::new("/usr/bin/cotal-desktop") || p == Path::new("/usr/bin/cotal-desktop (deleted)"))
 }
 
-fn supported() -> bool {
-    !Path::new("/run/ostree-booted").exists() && Path::new("/run/systemd/system").is_dir()
-        && ["/usr/lib/polkit-1/polkitd", "/usr/libexec/polkitd"].iter().any(|path| Path::new(path).is_file())
-        && match fs::read_to_string("/usr/lib/Cotal/package-format").ok().as_deref().map(str::trim) {
-            Some("deb") => Path::new("/usr/bin/apt-get").is_file(),
-            Some("rpm") => Path::new("/usr/bin/dnf").is_file(),
-            _ => false,
-        }
+fn unsupported_reason() -> Option<&'static str> {
+    let format = fs::read_to_string("/usr/lib/Cotal/package-format").ok();
+    support_reason(format.as_deref().map(str::trim), |path| Path::new(path).exists())
+}
+
+fn support_reason(format: Option<&str>, exists: impl Fn(&str) -> bool) -> Option<&'static str> {
+    if exists("/run/ostree-booted") { return Some("Automatic updates aren't available on this image-based Linux system."); }
+    if !exists("/run/systemd/system") || !exists("/usr/bin/systemctl") { return Some("Automatic updates need systemd on this Linux system."); }
+    if !exists("/usr/lib/polkit-1/polkitd") && !exists("/usr/libexec/polkitd") {
+        return Some("Automatic updates need the system authorization service on this Linux system.");
+    }
+    match format {
+        Some("deb") if !exists("/usr/bin/apt-get") => Some("Automatic updates need APT on this Linux system."),
+        Some("rpm") if !exists("/usr/bin/dnf") => Some("Automatic updates need DNF on this Linux system."),
+        Some("deb" | "rpm") => None,
+        _ => Some("Automatic updates aren't available because Cotal couldn't identify its Linux package format."),
+    }
 }
 
 pub fn snapshot(current: &str) -> Result<UpdateView, String> {
     let mut view = UpdateView::disabled();
     if !packaged() { return Ok(view); }
     view.reason = None;
-    if !supported() {
+    if let Some(reason) = unsupported_reason() {
         view.phase = "unsupported";
-        view.reason = Some(UNSUPPORTED.into());
+        view.reason = Some(reason.into());
         return Ok(view);
     }
     view.phase = "idle";
-    let Some(receipt) = receipt()? else { return Ok(view); };
+    let receipt = match receipt() {
+        Ok(Some(receipt)) => receipt,
+        Ok(None) => return Ok(view),
+        Err(_) => {
+            view.phase = "failed";
+            view.reason = Some("Cotal couldn't read the automatic update result.".into());
+            return Ok(view);
+        }
+    };
     view.checked_at = fs::metadata(format!("{STATE}/receipt.json")).and_then(|m| m.modified()).ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
     let reason = receipt.reason.as_deref().unwrap_or("");
@@ -51,17 +68,17 @@ pub fn snapshot(current: &str) -> Result<UpdateView, String> {
                 view.version = Some(receipt.target);
             } else {
                 view.phase = "failed";
-                view.reason = Some("The desktop update was interrupted. Check again.".into());
+                view.reason = Some("The automatic update was interrupted.".into());
             }
         }
         _ => {
             view.phase = "failed";
             view.reason = Some(match reason {
-                "signature" => "The update signature could not be verified. No update was installed. Check again after Cotal restores the signed repository.",
-                "locked" => "Another software update is running. Wait for it to finish, then check again.",
-                "network" => "Cotal couldn't reach the update repository. Check your connection, then try again.",
+                "signature" => "The update signature could not be verified. No update was installed.",
+                "locked" => "Another software update is running.",
+                "network" => "Cotal couldn't reach the update repository.",
                 "unsupported" => UNSUPPORTED,
-                _ => "Cotal couldn't install the update. Check again.",
+                _ => "Cotal couldn't install the automatic update.",
             }.into());
         }
     }
@@ -87,7 +104,27 @@ fn available_on_disk(current: &str, installed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::available_on_disk;
+    use super::{available_on_disk, support_reason};
+
+    #[test]
+    fn reports_each_missing_package_updater_prerequisite() {
+        let files = ["/run/systemd/system", "/usr/bin/systemctl", "/usr/libexec/polkitd", "/usr/bin/apt-get", "/usr/bin/dnf"];
+        for (format, absent, expected) in [
+            (Some("deb"), "/run/systemd/system", "systemd"),
+            (Some("rpm"), "/usr/bin/systemctl", "systemd"),
+            (Some("deb"), "/usr/libexec/polkitd", "authorization service"),
+            (Some("deb"), "/usr/bin/apt-get", "APT"),
+            (Some("rpm"), "/usr/bin/dnf", "DNF"),
+            (None, "", "package format"),
+            (Some("other"), "", "package format"),
+        ] {
+            let reason = support_reason(format, |p| files.contains(&p) && p != absent).unwrap();
+            assert!(reason.contains(expected), "{reason}");
+        }
+        assert!(support_reason(Some("rpm"), |_| true).unwrap().contains("image-based"));
+        assert_eq!(support_reason(Some("deb"), |p| files.contains(&p)), None);
+        assert_eq!(support_reason(Some("rpm"), |p| files.contains(&p)), None);
+    }
 
     #[test]
     fn only_a_newer_installed_version_offers_restart() {
@@ -109,7 +146,8 @@ pub fn applied() -> Result<Option<Receipt>, String> {
 }
 
 pub async fn request(mode: &'static str) -> Result<(), String> {
-    if !packaged() || !supported() { return Err(UNSUPPORTED.into()); }
+    if !packaged() { return Err(UNSUPPORTED.into()); }
+    if let Some(reason) = unsupported_reason() { return Err(reason.into()); }
     tauri::async_runtime::spawn_blocking(move || {
         Command::new("/usr/bin/systemctl").args(["--system", "--no-ask-password", "start", &format!("cotal-package-update@{mode}.service")])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()

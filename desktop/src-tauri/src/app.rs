@@ -211,7 +211,7 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
     let mut frame = frame?;
     if frame.get("ok").and_then(Value::as_bool) == Some(true) {
         #[cfg(target_os = "linux")]
-        if operation == "about" { frame["result"]["version"] = Value::String(app.package_info().version.to_string()); }
+        if operation == "about" && crate::linux_update::packaged() { frame["result"]["version"] = Value::String(app.package_info().version.to_string()); }
         if operation == "agent-terminal" { return launch_agent_terminal(&mut frame).await; }
         if operation == "status" && !is_watch { frame["result"]["agentTerminal"] = Value::Bool(terminal_available().await); }
     }

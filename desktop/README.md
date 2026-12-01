@@ -102,15 +102,23 @@ Replacement and relaunch run together. On macOS, the background service's existi
 
 Linux deb/rpm builds configured for a signed repository check for updates on a system timer. The **Install updates automatically** switch applies to everyone who uses Cotal on the computer. Off reports a new version without installing it. **Check now** checks the repository and **Update now** installs the offered package. The package update leaves the background service, Managers and agents running. **Restart to update** reopens the app on the installed version. Linux builds without a configured repository still use the matching installer. There is no automatic rollback. The app does not update a command line installed separately through npm or the shell installer.
 
+The package enables the timer on a fresh install only. Upgrades leave administrator disables and masks in place. If you upgrade from an installer-only build, an administrator can enable and start `cotal-package-update.timer` if they want scheduled updates. If automatic updates fail or are unsupported, Settings offers the matching installer when it can verify a release asset, or opens the release page.
+
 ### Build Linux package repositories
 
 `desktop/scripts/build-linux-repository.sh` stages existing Cotal `.deb` and `.rpm` files in a new directory. Set `COTAL_LINUX_REPO_SIGNING_FINGERPRINT` to the full fingerprint of the signing key in `GNUPGHOME`. Use `apt-ftparchive`, `dpkg-deb` and GnuPG for Debian packages, and `rpm`, `rpmsign`, `createrepo_c` and GnuPG for RPM packages. Run the script with `bash`, passing the output directory and the package files.
 
 The script writes a signed `stable` apt repository under `apt/` and a signed RPM repository per architecture under `rpm/`. APT verifies `InRelease` and the package index hashes. RPM packages are signed before the metadata is generated, and `repomd.xml.asc` signs the repository metadata. The source packages are unchanged. The script does not upload anything or add a repository to the machine.
 
+APT metadata expires after 14 days. Refresh the signed metadata before it expires, even when there is no new desktop version. The updater reads `Acquire::http::Proxy` and `Acquire::https::Proxy` from APT, including host-specific overrides and `DIRECT`. It does not import proxy discovery commands, hooks, sources, trust overrides or cache settings. The updater uses its own source, key and cache.
+
+Do not set the release repository URL until the HTTPS repository is published and the signed metadata is reachable. Tagged installers point at that URL once set. The workflow stages signed files but does not publish them.
+
 To build a package that carries the updater, run `node desktop/scripts/prepare-linux-repository.mjs <repository-address> <public-key.asc>` and pass the returned configuration path to the Tauri build with `--config`. The address must use HTTPS or literal loopback HTTP for testing. The signing key stays in the repository builder. The package carries only the public key. Use a disposable system for an end-to-end test.
 
-Run `bash desktop/scripts/check-linux-repository.sh apt desktop/scripts/build-linux-repository.sh` inside a disposable Debian container. Run the same check with `rpm` inside a disposable Fedora container with `rpm-build` and DNF. Each check builds two versions of a fixture package and makes two short-lived test keys. It upgrades the fixture through the repository with the pinned key and rejects metadata signed with the other key.
+Run `bash desktop/scripts/check-linux-repository.sh apt desktop/scripts/build-linux-repository.sh` inside a disposable Debian container. Run the same check with `rpm` inside a disposable Fedora container with `rpm-build` and DNF. Each check builds two versions of a fixture package and makes two short-lived test keys. It upgrades the fixture through the repository with the pinned key and rejects metadata signed with the other key. The APT check also rejects expired metadata signed with the pinned key.
+
+In a disposable LXD systemd container with the desktop source copied in, run `bash desktop/scripts/check-linux-package-lifecycle.sh deb desktop` on Debian or `bash desktop/scripts/check-linux-package-lifecycle.sh rpm desktop` on Fedora. The check installs fixtures using the real package manager and runs the packaged worker against loopback. It checks timer state across upgrades, removal while updates run, and the Debian proxy path.
 
 ## Develop
 

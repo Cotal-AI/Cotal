@@ -75,6 +75,7 @@ async function app(options: { logoutError?: Frame["error"] | ((r: Request & Reco
       if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; return ok({ auto: autoUpdates }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
       if (r.op === "update-check") return ok({ update });
+      if (r.op === "update-latest") return ok({ failure: "The release feed could not be reached.", checkedAt: now });
       if (r.op === "update-release") return ok({ assets: [] });
       if (r.op === "about") {
         if (options.interruptedAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
@@ -478,6 +479,22 @@ test("Linux installer-only builds never request app replacement", async () => {
     await a.emit("desktop-open-settings");
     await a.emit("desktop-hidden");
     assert.equal(a.node("restart-update").hidden, true);
+    assert.equal(a.applyArgs.length, 0);
+  } finally { a.dom.window.close(); }
+});
+
+test("Linux signed builds keep a release link when automatic updates are unsupported", async () => {
+  const reason = "Automatic updates need systemd on this Linux system.";
+  const a = await app({ installed: true, connected: true, platform: "linux", appVersion: "0.164.8", appUpdate: { phase: "unsupported", reason } });
+  try {
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, reason);
+    assert.equal(a.node("restart-update").hidden, true);
+    assert.equal(a.node("check-updates").hidden, true);
+    assert.equal(a.node("settings-download-row").hidden, false);
+    assert.equal(a.node("settings-download").textContent, "Open release page");
+    await a.click("settings-download");
+    assert.equal(a.urls.at(-1), "https://github.com/Cotal-AI/Cotal/releases/latest");
     assert.equal(a.applyArgs.length, 0);
   } finally { a.dom.window.close(); }
 });

@@ -85,7 +85,7 @@ export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: 
 
 function linuxPackageSummary(state: AppUpdate): string | undefined {
   switch (state.phase) {
-    case "failed": return state.reason ?? "Cotal couldn't update. Check again.";
+    case "failed": return state.reason ?? "Cotal couldn't install the automatic update.";
     case "available": return `Version ${state.version} is available.`;
     case "ready": return `Cotal ${state.version} is installed. Restart Cotal to use it.`;
     case "installing": return `Installing Cotal ${state.version}…`;

@@ -1,12 +1,18 @@
 [Unit]
 Description=Cotal package update (%i)
 ConditionPathExists=!/run/ostree-booted
+ConditionPathExists=/var/lib/cotal-package-update
+ConditionPathExists=!/var/lib/cotal-package-update/removing
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=oneshot
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C
 ExecStart=/bin/bash /usr/lib/Cotal/package-update %i
-StateDirectory=cotal-package-update
 ProtectHome=yes
 PrivateTmp=yes
-TimeoutStartSec=infinity
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=30min
+TimeoutStopSec=15s

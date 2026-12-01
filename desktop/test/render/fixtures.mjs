@@ -1099,18 +1099,24 @@ export const scenarios = [
     },
   },
 
-  ...["unsupported", "failed"].map(phase => ({
-    name: `linux-signed-package-${phase}`,
-    state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", linuxPackage: "rpm", autoUpdates: true, update,
-      appUpdate: { phase, reason: phase === "failed" ? "Another software update is running. Wait for it to finish, then check again." : "Automatic updates aren't available on this Linux system." } },
+  ...[["unsupported", true], ["failed", true], ["failed", false]].map(([phase, asset]) => ({
+    name: `linux-signed-package-${phase}${asset ? "" : "-release-page"}`,
+    state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", linuxPackage: "rpm", autoUpdates: true, update, linuxFeedVersion: "0.161.0",
+      releaseAssets: asset ? [{ name: "Cotal-0.161.0-1.x86_64.rpm", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal-0.161.0-1.x86_64.rpm" }] : [],
+      appUpdate: { phase, reason: phase === "failed" ? "Another software update is running." : "Automatic updates need DNF on this Linux system." } },
     act: async page => { await page.click("#view-settings"); },
     expect: async page => {
       await page.waitForFunction(expected => document.querySelector("#settings-update-summary").dataset.updateState === expected, phase);
-      assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+      assert.equal(await page.locator("#settings-download-row").isVisible(), true);
       assert.equal(await page.locator("#restart-update").isVisible(), false);
-      assert.equal(await page.locator("#check-updates").isVisible(), phase === "failed");
-      if (phase === "failed") assert.equal(await page.locator("#check-updates").textContent(), "Check again");
-      assert.equal(await page.evaluate(() => window.__renderState.linuxChecks ?? 0), 0);
+      assert.equal(await page.locator("#check-updates").isVisible(), false);
+      await page.getByRole("button", { name: asset ? "Download update" : "Open release page" }).click();
+      await page.waitForFunction(() => window.__renderState.browserOpens === 1);
+      const state = await page.evaluate(() => window.__renderState);
+      assert.equal(state.openedUrls.at(-1), asset
+        ? "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal-0.161.0-1.x86_64.rpm"
+        : "https://github.com/Cotal-AI/Cotal/releases/tag/v0.161.0");
+      assert.deepEqual(state.appApplies ?? [], []);
     },
   })),
 

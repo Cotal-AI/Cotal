@@ -75,10 +75,11 @@ build_apt() (
       done
     done
   done
+  printf 'Valid-Until: %s\n' "$(date -u -d '+14 days' -R)" > Release
   apt-ftparchive -o APT::FTPArchive::Release::Origin=Cotal -o APT::FTPArchive::Release::Label=Cotal \
     -o APT::FTPArchive::Release::Suite=stable -o APT::FTPArchive::Release::Codename=stable \
     -o "APT::FTPArchive::Release::Architectures=${arches[*]}" -o APT::FTPArchive::Release::Components=main \
-    -o APT::FTPArchive::Release::Acquire-By-Hash=yes release dists/stable > Release
+    -o APT::FTPArchive::Release::Acquire-By-Hash=yes release dists/stable >> Release
   mv -- Release "$release"
   gpg --batch --local-user "$fingerprint" --output "${release%/*}/InRelease" --clearsign "$release"
   sign_detached "$release" "$release.gpg"
