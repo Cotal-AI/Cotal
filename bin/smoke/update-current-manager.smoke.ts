@@ -307,7 +307,8 @@ console.log('LEGACY_READS=' + legacyReads);
         const otherOutput = await updateAt(entry, otherHome, { ...env, COTAL_HOME: join(otherHome, "state") });
         assert.match(otherOutput, /its root is not registered in this home/);
         assert.match(otherOutput, /connectors reconciled/);
-        assert.match(otherOutput, /Connector set 0\.0\.0-other-home kept: a running process did not report a valid version\. Run `(?:pnpm )?cotal ext seed` again/);
+        assert.match(otherOutput, /Connector set 0\.0\.0-other-home kept: a running process did not report a valid version\./);
+        assert.doesNotMatch(otherOutput, /Run `(?:pnpm )?cotal ext seed`/i);
         assert.ok(existsSync(olderRoot), "same-installation Manager in another home keeps sets that could be its generation");
         console.log("another home on the same installation keeps the live Manager's possible connector sets");
 

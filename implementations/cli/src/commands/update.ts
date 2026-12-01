@@ -213,8 +213,8 @@ export interface UpdateRuntime {
   onOfflineVersionCheckSkipped?(): void;
   /** Set when a manual version-changing update has already waited for the installed generation. */
   generationWaited?: boolean;
+  collectCompletedConnectorSets?(verifiedVersion: string): Promise<void>;
 }
-
 export { installedCliVersion, repairInstallModes };
 export const updateRuntime: UpdateRuntime = {
   env: process.env,
@@ -1092,7 +1092,6 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.err(c.red(`✗ global cotal-ai@${targetVersion} install failed: ${failure(installed)}`));
     return await repairReplacement(`global install failed: ${failure(installed)}`);
   }
-
   rt.out("Verifying installed global entry");
   let entry: string;
   try {
@@ -1140,6 +1139,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.err(activationDeferred);
     return interrupted || 1;
   }
+  if (!interrupted) await rt.collectCompletedConnectorSets?.(targetVersion);
   if (stagedExecution) rt.out(c.green(`✓ cotal-ai@${targetVersion} in use and reconciled`));
   else rt.out(c.green(`✓ cotal-ai@${targetVersion} installed globally and reconciled`));
   return interrupted;

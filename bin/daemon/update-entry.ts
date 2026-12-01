@@ -39,6 +39,10 @@ export function currentParentWaits(env: NodeJS.ProcessEnv, parentPid: number, jo
   return env.COTAL_UPDATE_PARENT_WAITS === "1" && parent !== undefined && /^\d+$/.test(parent) && Number(parent) === parentPid && journaled;
 }
 
+function parentOwnsConnectorSnapshot(recovery: ReturnType<typeof readUpdateRecovery>): boolean {
+  return Boolean(recovery?.snapshot && recovery.owner?.pid === process.ppid && process.env.COTAL_UPDATE_PARENT === String(process.ppid));
+}
+
 function generationWaitOwnership(journaled: boolean) {
   const currentParent = currentParentWaits(process.env, process.ppid, journaled);
   const linuxAutomaticChild = process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" &&
@@ -128,9 +132,10 @@ async function reconcileDaemonStatus(paths: DaemonPaths, expected = false): Retu
   }
 }
 
-async function collectConnectorSets(): Promise<void> {
+async function collectConnectorSets(flags: Record<string, unknown>, verifiedVersion?: string): Promise<void> {
   let collected = false;
   try {
+    if (hasUnreadMappedUpdateManager(flags)) return;
     const entry = logicalExecutionEntry();
     if (!entry || updateRuntime.checkout()) return;
     const release = claimUpdateClosureAccess();
@@ -159,11 +164,11 @@ async function collectConnectorSets(): Promise<void> {
         holders.push(reply.result.version);
       }
       if (managers.some(manager => !manager.process || assertRecordIdentity(manager.process).kind !== "match")) return;
-      pruneRetainedConnectorConfig(holders, true);
+      pruneRetainedConnectorConfig(holders, true, verifiedVersion);
       collected = true;
     } finally { release(); }
   } catch { /* An incomplete inventory never fails the update. */ }
-  finally { if (!collected) pruneRetainedConnectorConfig(undefined, true); }
+  finally { if (!collected) pruneRetainedConnectorConfig(undefined, true, verifiedVersion); }
 }
 
 /** Keep the same-generation package proof stable through the integration refresh. */
@@ -291,6 +296,7 @@ const composed: Command = { ...command, async run(args) {
   let daemonObserved = false;
   let preparedRestart = false;
   let packageCheck: "current" | "offline" | undefined;
+  let connectorSetsCollected = false;
   let releaseCurrentReconciliation: (() => void) | undefined;
   let retainedReconciliation = false;
   let askedToStop = false;
@@ -395,6 +401,7 @@ const composed: Command = { ...command, async run(args) {
     }
   }
   const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
+    async collectCompletedConnectorSets(version: string) { connectorSetsCollected = true; await collectConnectorSets(args.values, version); },
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
       const ancestors = new Set<number>();
       const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
@@ -758,10 +765,7 @@ const composed: Command = { ...command, async run(args) {
   if (finishRollback && finishNativeStartupRollback()) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
   reconcileInstalledLinuxPolicy();
-  if (packageCheck !== "current") {
-    if (hasUnreadMappedUpdateManager(args.values)) pruneRetainedConnectorConfig(undefined, true);
-    else await collectConnectorSets();
-  }
+  if (packageCheck !== "current" && !connectorSetsCollected && !parentOwnsConnectorSnapshot(recoveryAdmission)) await collectConnectorSets(args.values);
   if (admission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring" && process.env.COTAL_UPDATE_PARENT === String(process.ppid)) refreshPinnedLauncher();
   // The daemon started this update and restarts itself once this process has exited. A restart
   // asked for from here would stop this process with the rest of the service.
