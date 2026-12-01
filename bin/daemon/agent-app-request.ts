@@ -38,7 +38,7 @@ function publicApp(app: AgentApp, writable: boolean, caller: AgentAppRequester):
   const { signIn: _, install, ...fields } = app;
   // The legacy status command proves neither the launched profile nor stored-login origin.
   const state = caller.kind === "manager" && (app.state === "signed-in" || app.state === "signed-out") ? "installed" : app.state;
-  // Desktop shows any third-party consent separately, and the host checks the same declaration again.
+  // The host checks the same third-party declaration again before running the installer.
   const canInstall = writable && app.state === "missing" && !!app.install && !app.install.needs?.length &&
     caller.kind === "native" && (!app.package || !!app.install.confirmation);
   const disclosed = caller.kind === "native" ? install : install && { source: install.source, ...(install.needs ? { needs: install.needs } : {}) };
@@ -48,7 +48,7 @@ function publicApp(app: AgentApp, writable: boolean, caller: AgentAppRequester):
 /** One instance per retained host. The transport supplies identity outside the request. */
 export function createAgentAppRequest(host: Host) {
   const operations = new AgentAppOperations<AgentAppRow, Progress, Reason, InstallDetails>();
-  // The list is a display/consent receipt only. Installation still checks ownership, declaration,
+  // The list records the declaration Desktop saw. Installation still checks ownership, declaration,
   // PATH and prerequisites under the mutation lock. One native pipe owns one latest list.
   let latest: { session: string; list: List } | undefined;
   const request = async (req: AgentAppSessionRequest, caller: AgentAppRequester, signal?: AbortSignal): Promise<AgentAppReply> => {

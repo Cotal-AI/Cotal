@@ -161,10 +161,6 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .apps-message:empty { display: none; }
 .apps-message.warning { color: var(--amber); }
 .app-list { list-style: none; margin: 0; padding: 0; }
-#app-install-confirmation { width: min(420px, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--rule); border-radius: 12px; color: var(--ink); background: var(--card); }
-#app-install-confirmation::backdrop { background: rgb(0 0 0 / 35%); }
-#app-install-title { margin: 0; }
-#app-install-source { overflow-wrap: anywhere; }
 .app-row { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: start; gap: 8px; min-height: 44px; padding: 8px 12px; }
 .app-logo { display: grid; place-items: center; flex: none; overflow: hidden; background: var(--card); border: 1px solid var(--rule); font-weight: 700; }
 .app-logo-row { width: 32px; height: 32px; border-radius: 8px; }

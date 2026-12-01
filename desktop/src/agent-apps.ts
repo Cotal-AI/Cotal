@@ -210,21 +210,9 @@ export class AgentApps {
     if (this.busy || this.readOnly) return;
     const app = this.apps?.find(app => app.name === name);
     const title = app?.title ?? name;
-    let confirmation: string | undefined;
-    if (app?.package) {
-      const disclosure = installerDisclosure(app);
-      if (!disclosure) return;
-      const dialog = document.querySelector<HTMLDialogElement>("#app-install-confirmation")!;
-      if (dialog.open) return;
-      dialog.querySelector("#app-install-title")!.textContent = `Install ${title}?`;
-      const publisher = app.maker ? `${app.maker} (declared by ${app.package})` : app.package;
-      dialog.querySelector("#app-install-source")!.textContent = `${publisher} provides this installer at ${disclosure.address}. Cotal downloads and runs it without a signature or checksum check.`;
-      dialog.returnValue = "cancel";
-      const choice = new Promise<string>(resolve => dialog.addEventListener("close", () => resolve(dialog.returnValue), { once: true }));
-      dialog.showModal();
-      if (await choice !== "install" || this.busy || this.readOnly) return;
-      confirmation = disclosure.confirmation;
-    }
+    // Echo the checked row's declaration identifier. The native host rechecks it before running anything.
+    const confirmation = app?.package ? installerDisclosure(app)?.confirmation : undefined;
+    if (app?.package && !confirmation) return;
     this.activity.set(name, { kind: "installing" }); this.message = ""; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(`Installing ${title}.`);
