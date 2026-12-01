@@ -442,6 +442,9 @@ async function checkPackageLockCellsAndUpgrade(
   for (const rel of allDirs) {
     const dst = join(cloneWs, rel);
     if (!existsSync(join(dst, "package.json"))) continue;
+    if (rel === "packages/lang") {
+      execFileSync(process.execPath, ["scripts/build-retained-worker.mjs"], { cwd: dst, env: noNpmEnv, stdio: "inherit" });
+    }
     const skip = ["packages/workspace", "packages/seat"].includes(rel) ? ["--config.ignore-scripts=true"] : [];
     const before = new Set(readdirSync(candidateOut));
     execFileSync("pnpm", ["-C", dst, "pack", ...skip, "--pack-destination", candidateOut], { env: noNpmEnv, stdio: ["ignore", "ignore", "inherit"] });
