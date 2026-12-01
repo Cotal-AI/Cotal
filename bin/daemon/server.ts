@@ -30,6 +30,7 @@ import { CommandFailure, homeCotalDir, isCommandFailure, isConnectRefusal, isDis
 import { desktopSpaces } from "./desktop-state.js";
 import { idpTimeoutMs, withIdpSessionDir } from "@cotal-ai/auth";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
+import { HostedWorkflowsActive } from "./manager-children.js";
 import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSettings } from "./disk-state.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { serviceRequest } from "./service-request.js";
@@ -407,8 +408,18 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       }
       if (req.op === "managers-prepare-restart" || req.op === "managers-abort-restart") {
         managerResult(async () => {
+          if (req.op === "managers-prepare-restart" && req.checkWorkflowsOnly) {
+            await managers.generationSeats().catch(error => {
+              if (error instanceof HostedWorkflowsActive) throw new HostedManagerRefusal("GENERATION_PENDING", error.message, error.message);
+              throw error;
+            });
+            return status();
+          }
           const owner = restartOwner();
-          if (req.op === "managers-prepare-restart") await managers.prepareGenerationRestart(owner);
+          if (req.op === "managers-prepare-restart") {
+            if (req.holdWorkflowsOnly) await resumed;
+            await managers.prepareGenerationRestart(owner, req.holdWorkflowsOnly);
+          }
           else await managers.abortGenerationRestart(owner);
           return status();
         });

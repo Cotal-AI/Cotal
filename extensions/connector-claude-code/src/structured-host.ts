@@ -14,6 +14,7 @@ import { structuredNative } from "./structured-native.js";
 import { StructuredPrompts } from "./structured-prompts.js";
 import { StructuredSeat } from "./structured-seat.js";
 import { bindStructuredSessionReads } from "./structured-session-reads.js";
+import { structuredTasks } from "./structured-tasks.js";
 import { runStructuredToolsProxy, startStructuredTools } from "./structured-tools.js";
 
 function diagnostic(message: string): void {
@@ -73,6 +74,7 @@ async function runStructuredHost(): Promise<void> {
   let seat: StructuredSeat | undefined;
   const threadId = randomUUID();
   const extensions = structuredExtensions(threadId, process.cwd());
+  const tasks = structuredTasks(threadId);
   const childEnv = structuredChildEnv(plan);
   const sessions = await bindStructuredSessionReads(process.cwd(), childEnv,
     join(import.meta.dirname, "structured-session-reader.mjs"), threadId).catch(() => undefined);
@@ -80,7 +82,7 @@ async function runStructuredHost(): Promise<void> {
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");
     return transport.ask(request);
-  }, () => seat?.options.permissionMode, sessions, extensions);
+  }, () => seat?.options.permissionMode, sessions, extensions, tasks);
   const commands = dispatcherFor(() => seat!, (config.fixedOptions?.[PERMISSION_MODE_ID]?.length ?? 0) > 1, native);
   const agent = new MeshAgent(config, undefined, { commands, withholdProcessCwd: true });
   let events: StructuredEvents | undefined;
@@ -121,14 +123,14 @@ async function runStructuredHost(): Promise<void> {
     tools = await startStructuredTools(agent, config, dirname(path), plan);
     if (stopping) { tools.close(); return; }
     transport = new ClaudeStructuredTransport(plan.bin, [...plan.args, "--session-id", threadId, "--mcp-config", tools.path], childEnv,
-      (frame) => { extensions.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
+      (frame) => { extensions.observe(frame); tasks.observe(frame); seat?.frame(frame); }, (error) => close(error.message));
     const reply = await transport.ask({ subtype: "initialize", appendSystemPrompt: briefing(config, "claude-code") });
     checkInitialization(reply, plan);
     await waitForCotalTools(transport);
     if (stopping) return;
     if (eventPlaneArmed(config)) events = new StructuredEvents(agent, config, threadId, () => diagnostic("The structured event stream could not publish its next frame."));
     const prompts = new StructuredPrompts(agent, transport, fatal);
-    seat = new StructuredSeat(agent, transport, prompts, threadId, events, fatal);
+    seat = new StructuredSeat(agent, transport, prompts, threadId, events, fatal, native.changed);
     seat.open(reply);
     void agent.start().catch(fatal);
     await agent.waitUntilConnected();

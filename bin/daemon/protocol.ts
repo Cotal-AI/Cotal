@@ -47,7 +47,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "manager-status": { required: ["space"], optional: [] },
   "manager-repair-cleanup": { required: ["space"], optional: [] },
   "managers-stop": { required: [], optional: [] },
-  "managers-prepare-restart": { required: [], optional: [] },
+  "managers-prepare-restart": { required: [], optional: ["checkWorkflowsOnly", "holdWorkflowsOnly"] },
   "managers-abort-restart": { required: [], optional: [] },
   "connectors-repair": { required: [], optional: [] },
   spaces: { required: [], optional: ["refresh"] },
@@ -94,7 +94,7 @@ export type DaemonRequest =
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-repair-cleanup"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "manager-status"; readonly space: string }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-stop" }
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-prepare-restart" }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-prepare-restart"; readonly checkWorkflowsOnly?: true; readonly holdWorkflowsOnly?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "managers-abort-restart" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "connectors-repair" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "spaces"; readonly refresh?: boolean }
@@ -359,7 +359,12 @@ export function parseRequest(line: string): ParsedRequest {
     if (obj.commit !== undefined && typeof obj.commit !== "boolean") return bad(id, "commit must be a boolean");
     return { ok: true, request: { v, id, op, ...(obj.commit !== undefined ? { commit: obj.commit } : {}) } };
   }
-  if (op === "status" || op === "status-watch" || op === "managers-stop" || op === "managers-prepare-restart" || op === "managers-abort-restart" || op === "connectors-repair") return { ok: true, request: { v, id, op } };
+  if (op === "managers-prepare-restart") {
+    if (obj.checkWorkflowsOnly !== undefined && obj.checkWorkflowsOnly !== true) return bad(id, "checkWorkflowsOnly must be true when present");
+    if (obj.holdWorkflowsOnly !== undefined && (obj.holdWorkflowsOnly !== true || obj.checkWorkflowsOnly)) return bad(id, "holdWorkflowsOnly must be true and cannot be combined with checkWorkflowsOnly");
+    return { ok: true, request: { v, id, op, ...(obj.checkWorkflowsOnly ? { checkWorkflowsOnly: true } : {}), ...(obj.holdWorkflowsOnly ? { holdWorkflowsOnly: true } : {}) } };
+  }
+  if (op === "status" || op === "status-watch" || op === "managers-stop" || op === "managers-abort-restart" || op === "connectors-repair") return { ok: true, request: { v, id, op } };
   if (op === "login-cancel") {
     if (typeof obj.attempt !== "string" || !ATTEMPT_PATTERN.test(obj.attempt)) return bad(id, "attempt must be the 22-character attempt id from login-prompt");
     return { ok: true, request: { v, id, op, attempt: obj.attempt } };

@@ -69,7 +69,7 @@ const root = join(base, "we ird $x 'q'");
 mkdirSync(root, { mode: 0o700 });
 const configDir = join(home, "xdg");
 const anchor = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
-const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USERPROFILE: home, LOCALAPPDATA: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 const { check, finish } = createSuite();
 const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -235,6 +235,7 @@ try {
   const missingPlain = cli("endpoint", "--space", "missing-space", "--plain");
   check("the plain saved inventory refusal names the space and keeps plain output in its retry", missingPlain.status === 2
     && missingPlain.stdout === "" && missingPlain.out.includes("missing-space") && missingPlain.out.includes("`cotal endpoint --space <name> --plain`"), missingPlain.out);
+  check("ordinary crash fixture commands create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
   const offline = cli("endpoint", "--space", "crash", "--json");
   const savedInventory = JSON.parse(offline.stdout);
   check("the prepared space's saved inventory is readable without live registration reads", offline.status === 0

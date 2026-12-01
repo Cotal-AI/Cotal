@@ -3,7 +3,7 @@ import { readFileSync, existsSync, closeSync, ftruncateSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { openPrivateAppend, writeSecretFileAtomic } from "@cotal-ai/core";
-import { homeCotalDir, isDiskFull, isWaitingRestore, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
+import { homeCotalDir, isDiskFull, isWaitingRestore, isWorkflowUpdateWait, loadExtensionsManifest, logicalExecutionEntry, newerUpdate, readUpdateCheck, readUpdateRecovery, readUpdateSettings, recoveryDisposition, UPDATE_DAY_MS, UPDATE_HOUR_MS, waitingRestore } from "@cotal-ai/workspace";
 import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
@@ -22,6 +22,20 @@ function reconciliationPending(version: string): boolean {
 }
 
 interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; }
+function idleAttempt(state: Attempt, error: unknown): Attempt {
+  const reason = error instanceof Error ? error.message : String(error);
+  return { ...state, result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 };
+}
+async function refreshWorkflowAttempt(state: Attempt, file: string, read?: () => Promise<string | undefined>): Promise<Attempt> {
+  if (!read || !isWorkflowUpdateWait(state.result)) return state;
+  const reason = await read();
+  if (reason === state.result) return state;
+  try {
+    const recorded = JSON.parse(readFileSync(file, "utf8"));
+    if (recorded.version === state.version && recorded.result === state.result && recorded.next === state.next) return { ...state, result: reason ?? "Hosted workflow finished. Waiting for the next update attempt." };
+  } catch { /* Leave an unreadable or removed attempt untouched. */ }
+  return state;
+}
 const failureLimit = (version: string) => `version ${version} failed twice; waiting for a newer version or manual update`;
 
 function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: number | null; output: string }, target: string): Attempt {
@@ -36,6 +50,7 @@ interface UpdateHost {
   version: string;
   eligible(): boolean | "pending";
   prepare(): Promise<void>;
+  workflowWait?(): Promise<string | undefined>;
   abort(): Promise<void>;
   report(line: string): void;
 }
@@ -45,6 +60,43 @@ export function updateHandoffRefusal(platform: "Windows" | "launchd", error: unk
   if (isDiskFull(error)) return "The automatic update could not start because the disk is full. Free up space on this computer.";
   const message = `${platform} automatic update handoff refused: ${error instanceof Error ? error.message : String(error)}`;
   return platform === "launchd" ? `${message}. Run \`cotal update --self\`` : message;
+}
+
+function automaticUpdateStatus(host: UpdateHost, state: Attempt, desktop: boolean): DaemonUpdateStatus {
+  const cached = readUpdateCheck();
+  let automatic = false, notify = false, capped = false, reason = state.result;
+  try {
+    const settings = readUpdateSettings();
+    notify = settings.notify;
+    const eligibility = host.eligible();
+    automatic = ["linux", "darwin", "win32"].includes(process.platform) && !desktop && settings.auto && process.env.COTAL_NO_UPDATE_CHECK !== "1" && eligibility !== false;
+    if (automatic && eligibility === "pending") reason = "verifying native service ownership";
+    const recovery = readUpdateRecovery();
+    const decision = recovery && recoveryDisposition(recovery);
+    if (recovery && decision) {
+      const waiting = decision.action === "restore" && isWaitingRestore(recovery);
+      const retiring = decision.action === "retire";
+      if (!retiring && !waiting) automatic = false;
+      if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
+    }
+    capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
+    if (capped && state.version) reason = failureLimit(state.version);
+    if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
+  } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
+  if (process.platform === "win32") {
+    try {
+      const activation = readWindowsActivation();
+      if (activation && activation.target === state.version && activation.target !== host.version && !readWindowsUpdatePause()) {
+        if (activation.activation === "deferred") reason = windowsActivationDeferred;
+        if (activation.activation === "failed" || activation.activation === "interrupted") reason = `The automatic update did not finish activating the background service. ${windowsActivationDeferred}`;
+      }
+    } catch (error) {
+      automatic = false; reason = `automatic activation status unreadable: ${String(error)}`;
+    }
+  }
+  if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
+  if (desktop) reason = "update the desktop app with its signed platform installer";
+  return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
 }
 
 /** Schedule only the existing updater. Manager preparation holds its native empty-seat admission fence. */
@@ -72,40 +124,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         if (recorded && Number.isInteger(recorded.failures) && typeof recorded.result === "string" && Number.isFinite(recorded.next)) state = recorded;
       } catch { /* The last validated state remains visible if a read fails. */ }
     }
-    const cached = readUpdateCheck();
-    let automatic = false, notify = false, capped = false, reason = state.result;
-    try {
-      const settings = readUpdateSettings();
-      notify = settings.notify;
-      const eligibility = host.eligible();
-      automatic = ["linux", "darwin", "win32"].includes(process.platform) && !desktop && settings.auto && process.env.COTAL_NO_UPDATE_CHECK !== "1" && eligibility !== false;
-      if (automatic && eligibility === "pending") reason = "verifying native service ownership";
-      const recovery = readUpdateRecovery();
-      const decision = recovery && recoveryDisposition(recovery);
-      if (recovery && decision) {
-        const waiting = decision.action === "restore" && isWaitingRestore(recovery);
-        const retiring = decision.action === "retire";
-        if (!retiring && !waiting) automatic = false;
-        if (!retiring || state.failures === 0) reason = waiting ? decision.instruction : `automatic updates ${retiring ? "can resume" : "paused"}: installed ${recovery.installed}; ${recovery.reason}; ${decision.instruction}`;
-      }
-      capped = automatic && state.version !== undefined && state.failures >= 2 && (!cached?.latest || cached.latest === state.version) && (!decision || decision.action === "retire");
-      if (capped && state.version) reason = failureLimit(state.version);
-      if (process.platform === "win32" && readWindowsUpdatePause()) { automatic = false; reason = WINDOWS_INTERRUPTED_UPDATE; }
-    } catch (error) { automatic = false; reason = `automatic updates paused: ${String(error)}`; }
-    if (process.platform === "win32") {
-      try {
-        const activation = readWindowsActivation();
-        if (activation && activation.target === state.version && activation.target !== host.version && !readWindowsUpdatePause()) {
-          if (activation.activation === "deferred") reason = windowsActivationDeferred;
-          if (activation.activation === "failed" || activation.activation === "interrupted") reason = `The automatic update did not finish activating the background service. ${windowsActivationDeferred}`;
-        }
-      } catch (error) {
-        automatic = false; reason = `automatic activation status unreadable: ${String(error)}`;
-      }
-    }
-    if (!["linux", "darwin", "win32"].includes(process.platform)) reason = `${reason}. Automatic installation is unavailable on ${process.platform === "win32" ? "Windows" : process.platform} in this release. Run \`cotal update --self\` here`;
-    if (desktop) reason = "update the desktop app with its signed platform installer";
-    return { channel: desktop ? "desktop" : "npm", current: host.version, latest: cached?.latest, lastCheck: cached?.checkedAt ? new Date(cached.checkedAt).toISOString() : undefined, automatic, notify, failures: state.failures, lastResult: reason, ...(!capped && state.next < Number.MAX_SAFE_INTEGER ? { nextAttempt: new Date(state.next).toISOString() } : {}) };
+    return automaticUpdateStatus(host, state, desktop);
   };
   const tick = async (): Promise<void> => {
     if (closed) return;
@@ -144,6 +163,8 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       const recorded = JSON.parse(readFileSync(file, "utf8"));
       if (recorded && Number.isInteger(recorded.failures) && recorded.failures >= 0 && typeof recorded.result === "string" && Number.isFinite(recorded.next)) state = recorded;
     } catch { /* Keep the last validated attempt state when unreadable. */ }
+    const refreshed = await refreshWorkflowAttempt(state, file, host.workflowWait);
+    if (refreshed !== state) { state = refreshed; persist(); }
     const recovery = readUpdateRecovery();
     const decision = recovery && recoveryDisposition(recovery);
     const restoring = decision?.action === "restore" && isWaitingRestore(recovery);
@@ -167,7 +188,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
     }
     try { await host.prepare(); }
-    catch (error) { state = { ...state, result: `waiting for idle Managers: ${error instanceof Error ? error.message : String(error)}`, next: Date.now() + 60_000 }; persist(); return; }
+    catch (error) { state = idleAttempt(state, error); persist(); return; }
     try {
       if (closed || host.eligible() !== true || !status().automatic) return;
       state = { ...state, deferred: undefined, result: restoring ? "finishing pending update restore" : `updating to ${latest}`, next: Date.now() + UPDATE_HOUR_MS };

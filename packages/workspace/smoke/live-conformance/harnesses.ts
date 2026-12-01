@@ -13,7 +13,7 @@
  */
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Cell, RunCtx, SeatProbe } from "./cells.js";
+import { claudeCompactProof, claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
 import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
 import type { MockProvider } from "./mock-provider.js";
@@ -122,6 +122,7 @@ export function codex(provider: MockProvider | undefined): Harness {
           model_provider: '"mock"',
           // Codex knows nothing about mock-model, so it is told the model returns reasoning summaries.
           model_supports_reasoning_summaries: "true",
+          model_verbosity: '"low"', check_for_update_on_startup: "false", web_search: '"cached"',
           "model_providers": `{ mock = { name = "mock", base_url = "${p!.url}", wire_api = "responses", supports_websockets = false } }`,
         },
       };
@@ -277,6 +278,7 @@ export function pi(provider: MockProvider | undefined): Harness {
         return { env: dir ? { PI_CODING_AGENT_DIR: dir } : {} };
       }
       const dir = agentDir(home);
+      writeJson(join(dir, "settings.json"), { compaction: { enabled: false }, retry: { enabled: true } });
       writeJson(join(dir, "models.json"), {
         providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: ["gpt-6.2-sol", ...MOCK_MODELS].map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
       });
@@ -395,6 +397,7 @@ export function claudeStructured(provider: MockProvider | undefined): Harness {
   return {
     ...interactive, name: "claude-structured", connector: "claude", structured: true,
     model: realModel("claude", "claude-opus-5-5"),
+    nativeCells: { 21: ["Claude native Compact", claudeCompactProof], 23: ["Claude live background tasks", claudeTasksProof] },
     command: (listed) => runnable(listed, ["context", "usage", "cost"]),
     writeFilePrompt: (file) => say(`Append one line containing done to ${file}, using Bash.`, `TOOL:Bash:{"command":"printf 'done\\n' >> ${file}","description":"append one sentinel line"}`),
     setup(dirs, p) {
@@ -434,7 +437,9 @@ function claudePluginFixture(home: string): void {
   writeJson(join(plugins, "known_marketplaces.json"), { "fixture-market": { source: { source: "directory", path: market }, installLocation: market, lastUpdated: "2026-01-01T00:00:00.000Z" } });
   writeJson(join(config, "settings.json"), {
     skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false },
-    permissions: { deny: ["Read(./private-claude-policy-fixture)"] },
+    autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
+    env: { NATIVE_SETTINGS_FIXTURE: "private-claude-settings-fixture" },
+    permissions: { allow: ["Bash(sleep 8)"], deny: ["Read(./private-claude-policy-fixture)"] },
     hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
   });
 }

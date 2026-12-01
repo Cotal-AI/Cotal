@@ -86,7 +86,7 @@ import {
   latestVersionCheckRemedy,
   latestVersionCheckWarning,
   handleLatestVersionFailure,
-  reportConnectorAccessRestored,
+  reportConnectorAccessRestored, reportRestartAdmission,
   checkReleaseArchives,
   ReleaseNotAvailable,
   ReleaseDateExcluded,
@@ -585,7 +585,11 @@ function checkUpdate(args: ParsedArgs, rt: UpdateRuntime): void {
       reconciliation = { kind: "unreadable", source: "seed", error: refusal(error), instruction: "Run `cotal ext seed --repair` to reconcile the connectors." };
     }
   }
-  if (reconciliation.kind === "unreadable") warnings.push({ code: "RECONCILIATION_UNREADABLE", target: null, message: `Reconciliation state could not be read: ${reconciliation.error}` });
+  if (reconciliation.kind === "unreadable") {
+    const missing = reconciliation.source === "manifest" && reconciliation.error === "the extensions inventory is missing";
+    if (missing) extensions = null;
+    warnings.push({ code: missing ? "EXTENSION_INVENTORY_UNREADABLE" : "RECONCILIATION_UNREADABLE", target: null, message: missing ? `The extension inventory could not be read: ${reconciliation.error}. It was not repaired or treated as empty.` : `Reconciliation state could not be read: ${reconciliation.error}` });
+  }
   if (reconciliation.kind === "seed") warnings.push({ code: "OPERATION_PARTIAL", target: null, message: reconciliation.instruction });
   const manifestUnreadable = reconciliation.kind === "unreadable" && reconciliation.source === "manifest";
   const result = { kind: "update-check", reconciliation, current, latest: latest.ok ? latest.version : null, updateAvailable: comparison === null ? null : comparison > 0, extensions, scope: "registry version and recorded installation versions", installationChanged: false, processesRestarted: false };
@@ -865,7 +869,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   try {
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
-    recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateDeferral(targetVersion, "waiting for agents to stop");
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }
@@ -1034,9 +1038,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   } catch (error) {
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
     if (hangup) return 129;
-    recordUpdateDeferral(targetVersion, "waiting for agents to stop");
-    rt.err(`update admission refused: ${message(error)}`);
-    return 1;
+    return reportRestartAdmission(error, targetVersion, rt);
   }
   if (hangup) { execution?.discard?.(); return 129; }
   const snapshotStarted = Date.now();

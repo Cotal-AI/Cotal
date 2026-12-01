@@ -395,6 +395,9 @@ try {
     namedAgents?.code === "USAGE_INVALID" && /named down does not accept --with-agents/.test(namedAgents.message ?? "") &&
       /cotal service stop <manager-name> --instance <full-id> --with-agents/.test(namedAgents.remedy ?? ""),
     namedAgents?.message);
+  const previewAgents = await rejection(run(["manager"], { "with-agents": true, "dry-run": true, space: "teamA", json: true }));
+  check("a named agent-stop preview keeps the dry run and its scope in the service retry",
+    previewAgents?.code === "USAGE_INVALID" && previewAgents.remedy?.includes("replace `down` with `service stop` in the original command, keeping --dry-run, --with-agents and the same selection and output options") === true, previewAgents);
   await assert.rejects(run([], { "with-agents": true, file: "cotal.yaml" }), /--with-agents is bare-whole-stack only/);
   check("--with-agents with --file is refused", true);
   await assert.rejects(run([], { "with-agents": true, run: "abc" }), /--with-agents is bare-whole-stack only/);

@@ -10,10 +10,29 @@ import {execFile} from 'node:child_process';
 import {captureDaemonDiagnostics} from './daemon-cell-diagnostics.mjs';
 import {evaluateManualDaemonState} from './daemon-manual-acceptance.mjs';
 import {matchSource16410Refusal, source16410Refusals} from './source-16410-refusal.mjs';
-import {candidateSourceIdentity, hostedManagerRestored, intermediateWholeMachine, verifyCandidateNextEvidence} from './candidate-next-evidence.mjs';
+import {candidateSourceIdentity, hostedManagerRestored, intermediateWholeMachine, manualNpmOfflineLaunchPassed, verifyCandidateNextEvidence} from './candidate-next-evidence.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const write = (path, value) => writeFileSync(path, JSON.stringify(value), {mode: 0o600});
+
+test('offline manual npm launch requires success, a stderr remedy, all seven built-ins and a stale runtime refusal', () => {
+  const previous = '1.2.2', target = '1.2.3';
+  const packages = ['connector-claude-code', 'connector-opencode', 'connector-codex', 'connector-hermes', 'connector-jcode', 'pi', 'web', 'tmux'];
+  const extensions = packages.map(name => ({pkg: `@cotal-ai/${name}`, version: name === 'tmux' ? previous : target}));
+  const command = {exit: 0, signal: null, timeout: false, stderr: `! Could not reconcile @cotal-ai/tmux@${previous} to ${target} after npm's registry attempts. Run \`cotal update\` when the registry is reachable.\n`};
+  const tmux = {name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: null, error: `@cotal-ai/tmux is ${previous} and this cotal is ${target} - run \`cotal update --self\` to reconcile this installation`};
+  const runtimes = {exit: 4, signal: null, timeout: false, stdout: JSON.stringify({result: {items: [tmux]}})};
+  const evidence = {command, runtimes, extensions, installedExtensions: extensions};
+  assert.equal(manualNpmOfflineLaunchPassed(evidence, previous, target), true);
+  for (const changed of [
+    {command: {...command, exit: 2}},
+    {command: {...command, stdout: command.stderr, stderr: ''}},
+    {command: {...command, stderr: command.stderr.replace(/Run.*/, '')}},
+    {installedExtensions: extensions.slice(1)},
+    {extensions: [{...extensions[0], version: previous}, ...extensions.slice(1)]},
+    {runtimes: {...runtimes, stdout: JSON.stringify({result: {items: [{...tmux, error: null}]}})}},
+  ]) assert.equal(manualNpmOfflineLaunchPassed({...evidence, ...changed}, previous, target), false);
+});
 
 function hostedCapture(output, stage, at, change = () => {}) {
   const evidence = {space: 'proof-space',
@@ -480,8 +499,12 @@ test('candidate evidence binds captured artifacts, public command receipts and d
       const reconciledRuntimes = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {items: [{name: 'tmux', state: 'installed', package: '@cotal-ai/tmux', reachable: true, error: null}]}}), stderr: ''};
       const bareDaemonStatus = {exit: 0, signal: null, timeout: false, stdout: JSON.stringify({result: {state: 'ready', version: '1.2.3', pid: process.pid}}), stderr: ''};
       const bareRoute = {name: 'cotal-ai', version: '1.2.3', selectedCliVersion: '1.2.3', packageManagerRecordVersion: '1.2.3', updateRoute: 'in-place'};
-      const bExtensions = [{pkg: '@cotal-ai/tmux', version: follow.candidateNext.targetVersion}, ...Array.from({length: 7}, (_, i) => ({pkg: `@cotal-ai/ext-${i}`, version: follow.candidateNext.targetVersion}))];
-      const cExtensions = [{pkg: '@cotal-ai/tmux', version: '1.2.3'}, ...Array.from({length: 7}, (_, i) => ({pkg: `@cotal-ai/ext-${i}`, version: '1.2.3'}))];
+      const builtinPkgs = ['connector-claude-code', 'connector-opencode', 'connector-codex', 'connector-hermes', 'connector-jcode', 'pi', 'web'];
+      const cExtensions = [{pkg: '@cotal-ai/tmux', version: '1.2.3'}, ...builtinPkgs.map(name => ({pkg: `@cotal-ai/${name}`, version: '1.2.3'}))];
+      const bExtensions = cExtensions.map(row => ({...row, version: follow.candidateNext.targetVersion}));
+      const offlineLaunch = {...okCall, stderr: `! Could not reconcile @cotal-ai/tmux@${follow.candidateNext.targetVersion} to 1.2.3 after npm's registry attempts. Run \`cotal update\` when the registry is reachable.\n`};
+      const offlineRuntimes = {...bareRuntimes, exit: 4};
+      const offlineExtensions = [bExtensions[0], ...cExtensions.slice(1)];
       const bareBytes = Buffer.from(JSON.stringify({
         version: bareVersion,
         daemonStatus: bareDaemonStatus,
@@ -490,13 +513,12 @@ test('candidate evidence binds captured artifacts, public command receipts and d
         recovery: null,
         extensions: bExtensions,
         installedExtensions: bExtensions,
-        launchGateRefusal: {
-          command: {exit: 2, signal: null, timeout: false, stdout: '', stderr: '✗ failed to reconcile @cotal-ai/tmux@1.2.3 - run `cotal update --self` to reconcile this installation\n'},
-          extensions: bExtensions,
-          installedExtensions: bExtensions,
+        launchGateOffline: {
+          command: offlineLaunch, runtimes: offlineRuntimes,
+          extensions: offlineExtensions, installedExtensions: offlineExtensions,
         },
         launchGateReconcile: {
-          command: {exit: 2, signal: null, timeout: false, stdout: '', stderr: ''},
+          command: okCall,
           version: reconciledVersion,
           runtimes: reconciledRuntimes,
           extensions: cExtensions,
@@ -518,6 +540,9 @@ test('candidate evidence binds captured artifacts, public command receipts and d
         {label: 'manual npm install follow-on target', argv: ['install', '-g', '--prefix', '/prefix', 'cotal-ai@1.2.3'], ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
         {label: 'bare manual npm CLI version observation', argv: [source.cli, '--version'], ...bareVersion, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
         {label: 'bare manual npm daemon status', argv: [source.cli, 'daemon', 'status', '--json'], ...bareDaemonStatus, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
+        {label: 'bare manual npm launch gate when registry unreachable', argv: [source.cli, 'space', 'forget', 'manual-npm-gate-offline'], ...offlineLaunch, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
+        {label: 'bare manual npm runtimes while registry unreachable', argv: [source.cli, 'runtimes', '--json'], ...offlineRuntimes, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
+        {label: 'bare manual npm launch gate reconciles official extensions', argv: [source.cli, 'space', 'forget', 'manual-npm-gate-online'], ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
         {label: 'reconcile manual npm follow-on target', argv: source.argv, ...okCall, startedAt: f.diagnostics.capturedAt, finishedAt: f.diagnostics.capturedAt},
       );
     } else {

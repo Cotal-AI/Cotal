@@ -24,7 +24,8 @@ try {
     let spawnError: Error | undefined;
     child.once("error", (error) => { spawnError = error; });
     const running = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
-    const deadline = Date.now() + (process.platform === "win32" ? 300_000 : 90_000);
+    // A cold seed runs npm for seven packages and may share the runner with another cold seed.
+    const deadline = Date.now() + 300_000;
     // The stamp lands after all seven extensions and the authority record are committed.
     const seeded = () => seededOnDisk() === 6 && existsSync(join(seedDir(cfg), "stamp.json"));
     try {

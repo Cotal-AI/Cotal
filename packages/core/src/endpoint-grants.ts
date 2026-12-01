@@ -251,6 +251,7 @@ export const CHAT_SESSION_COMMANDS = Object.freeze(["chat-session-open", "chat-s
 /** The actor capability that grants one pinned Manager's machine-vitals read. */
 export const MANAGER_VITALS_SCOPE = "machine-vitals" as const;
 export const MANAGER_VITALS_COMMAND = "vitals" as const;
+export const MANAGER_SET_LIMITS_COMMAND = "set-limits" as const;
 
 /** The manager endpoint's read commands (`manager.read` class). */
 export const MANAGER_READ_COMMANDS = Object.freeze(["status", "ps", "slots", "inspect", "models", "list-personas", "show-persona", "goal-result"] as const);
@@ -523,6 +524,7 @@ export function instancePinnedInstrumentCapabilities(tier: "privileged" | "admin
     assertLifecycleToken(id, "instanceId"); // fail loud at mint on a malformed id, never widen a subject
     return [
       { endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: "describe", instanceId: id },
+      ...(tier === "admin" ? instanceOnlyManagerCapabilities([{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_SET_LIMITS_COMMAND }], id) : []),
       ...tierCaps.map((cap) => ({ ...cap, instanceId: id })),
     ];
   });

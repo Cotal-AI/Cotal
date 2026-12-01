@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 60 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 61 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -210,8 +210,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 60 under manager.sessions.read",
-    managerClusterDocument().revision === 60 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 61 under manager.sessions.read",
+    managerClusterDocument().revision === 61 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const listed = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
   const items = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
@@ -410,14 +410,15 @@ try {
 
   // ---- old clients -----------------------------------------------------------------------------------
   const r58 = JSON.parse(readFileSync(new URL("./fixtures/manager-r58-digests.json", import.meta.url), "utf8")) as { commands: Record<string, { input: string; output: string; capability: string }> };
-  const now60 = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
+  const current = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
   const drifted = Object.entries(r58.commands).filter(([name, d]) => {
-    const c = now60.get(name);
+    const c = current.get(name);
     return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation")
       || (c.outputDigest !== d.output) !== (name === "status") || c.capability !== d.capability;
   }).map(([name]) => name);
-  cell("old clients: only the preservation input and status output digests change, and capabilities stay stable",
-    drifted.length === 0 && now60.size === Object.keys(r58.commands).length + 1, drifted);
+  const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
+  cell("old clients: only the preservation input and status output change, and new commands are additive",
+    drifted.length === 0 && added.join(",") === "harness-sessions,set-limits", { drifted, added });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });

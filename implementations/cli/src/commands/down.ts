@@ -148,7 +148,11 @@ export function validateDownArguments(args: ParsedArgs): void {
   }
   if (args.positionals.length) {
     for (const name of args.positionals) localRecordName(name);
-    if (args.values["with-agents"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "named down does not accept --with-agents; no flag was dropped", { remedy: "use `cotal service stop <manager-name> --instance <full-id> --with-agents` for the exact owned manager and its native impact review" });
+    if (args.values["with-agents"] !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", "named down does not accept --with-agents; no flag was dropped", {
+      remedy: args.values["dry-run"] === true
+        ? "preview one owned manager at a time: replace `down` with `service stop` in the original command, keeping --dry-run, --with-agents and the same selection and output options"
+        : "use `cotal service stop <manager-name> --instance <full-id> --with-agents` for the exact owned manager and its native impact review",
+    });
     if (args.values.instance !== undefined && args.positionals.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", "--instance qualifies one service name, never a multi-service set");
     const allowed = new Set(["space", "instance", "yes", "dry-run", "json", "plain"]);
     if (Object.keys(args.values).some((name) => !allowed.has(name))) throw new CommandFailure("refused", "USAGE_INVALID", "named down accepts only space, instance, confirmation, preview and presentation flags; no whole-stack or manifest option was ignored");

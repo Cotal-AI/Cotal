@@ -740,7 +740,7 @@ read that did not ask for direct messages, and a `--dms` read that found none st
 partial when the direct-message stream is not on the broker. Channel history is still shown. When the space's broker runs on this machine and logged
 damage in a stored file since it started, `history` warns `STORE_DAMAGE_LOGGED` with the broker's
 words, because it serves only what it can still read. The read stays complete, as it read the stream
-the broker serves. A broker whose log is not on this machine is not checked. `--limit` bounds the read, and `--since`, `--from` and `--grep` then
+the broker serves. History checks the local broker log only when the startup record matches the space and broker address it read. `--limit` bounds the read, and `--since`, `--from` and `--grep` then
 filter that window on this machine. They do not search the whole stream, and with older retained
 messages behind the window the report says that `--from` and `--grep` searched only the messages
 read. Empty or whitespace-only `--from` and `--grep` values refuse with `USAGE_INVALID`, exit 1,
@@ -772,10 +772,10 @@ sender id otherwise. `--json` keeps `from.name` as it was sent. A DM row shows i
 name when the roster carries that principal or a message in the window came from it, and that
 name is not only whitespace, and the principal otherwise. `--dms` reads the roster for those
 names, waiting up to two seconds for it. `result.items[].to` is the principal.
-A line break or other control character in a message's text shows as its `\uXXXX` escape in the
-text and `--plain` reports, so a message cannot clear the screen or start a row of its own.
+Text and `--plain` rows omit terminal control characters. Tabs and line breaks appear as
+`\uXXXX` escapes, so a message cannot start a row of its own.
 A row shows the first 500 code units of a longer message and marks the cut with the code units not
-shown. `--json` carries the text as it was sent, in `result.items[].text`. The count is code units,
+shown. `--json` carries the full message text before display filtering, in `result.items[].text`. The count is code units,
 the same measure a cut `watch` line uses.
 
 Retained history is not every message sent. The chat stream keeps a post until its sender has posted

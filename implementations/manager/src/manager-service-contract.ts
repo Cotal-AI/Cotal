@@ -37,6 +37,8 @@
  *                    run-status / run-ps ride manager.read
  */
 import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
+import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
+import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
 import { ATTEMPT_INPUT_SCHEMA, FINALIZE_INPUT_SCHEMA, PRESERVATION_PREPARE_INPUT_SCHEMA, RESUME_INPUT_SCHEMA } from "./maintenance-contract.js";
@@ -1084,6 +1086,15 @@ interface CommandRow {
   handler: keyof ManagerServiceHandlers;
 }
 
+const MAX_AGENTS_SCHEMA = { type: "integer", minimum: 1, maximum: MAX_MANAGER_MAX_AGENTS } as const;
+const SET_LIMITS_INPUT = {
+  type: "object", additionalProperties: false, required: ["maxAgents"], properties: { maxAgents: MAX_AGENTS_SCHEMA },
+} as const;
+const SET_LIMITS_OUTPUT = {
+  type: "object", additionalProperties: false, required: ["maxAgents", "occupied"],
+  properties: { maxAgents: MAX_AGENTS_SCHEMA, occupied: { type: "integer", minimum: 0 } },
+} as const;
+
 const ROWS: CommandRow[] = [
   { name: "vitals", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
   { name: "status", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
@@ -1140,6 +1151,7 @@ const ROWS: CommandRow[] = [
   { name: "list-personas", capability: "manager.read", input: VOID_SCHEMA, output: LIST_PERSONAS_OUTPUT_SCHEMA, targeted: false, handler: "listPersonas" },
   { name: "show-persona", capability: "manager.read", input: SHOW_PERSONA_INPUT_SCHEMA, output: SHOW_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "showPersona" },
   { name: "purge", capability: "manager.admin", input: PURGE_INPUT_SCHEMA, output: PURGE_OUTPUT_SCHEMA, targeted: false, handler: "purge" },
+  { name: MANAGER_SET_LIMITS_COMMAND, capability: "manager.admin", input: SET_LIMITS_INPUT, output: SET_LIMITS_OUTPUT, targeted: false, handler: "setLimits" },
   { name: "launch", capability: "manager.admin", input: LAUNCH_INPUT_SCHEMA, output: LAUNCH_OUTPUT_SCHEMA, targeted: false, handler: "launch" },
   { name: "resume-preserved", capability: "manager.admin", input: RESUME_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "resumePreserved" },
   { name: "commit-resume", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: COMMIT_RESUME_OUTPUT_SCHEMA, targeted: false, handler: "commitResume" },
@@ -1369,9 +1381,11 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *  new served command cannot fold into 58. Every earlier command keeps its schemas and digests.
  *
  *  60 = `status` reports the Manager slot limit to operators and `prepare-preservation` accepts
- *  an optional resume inventory version for wide cuts. */
+ *  an optional resume inventory version for wide cuts.
+ *
+ *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 60, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 61, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1462,6 +1476,7 @@ interface ManagerServiceHandlers {
   listPersonas(ctx: EpServeContext): unknown | Promise<unknown>;
   showPersona(ctx: EpServeContext): unknown | Promise<unknown>;
   purge(ctx: EpServeContext): unknown | Promise<unknown>;
+  setLimits(ctx: EpServeContext): unknown | Promise<unknown>;
   launch(ctx: EpServeContext): unknown | Promise<unknown>;
   resumePreserved(ctx: EpServeContext): unknown | Promise<unknown>;
   commitResume(ctx: EpServeContext): unknown | Promise<unknown>;

@@ -2,24 +2,27 @@ import { randomUUID } from "node:crypto";
 import type { CommandEntry, CommandTarget, SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
 import { StructuredOptions, setStructuredModel, structuredCommands, structuredUsage } from "./structured-commands.js";
-import { ClaudeControlRefused, ClaudeFrameTooLarge, type ClaudeStructuredTransport } from "./structured-transport.js";
+import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
 
 const ACK_MS = 8_000;
 const TERMINAL_MS = 8_000;
+const COMPACT_MS = 90_000;
 const INBOX_MAX_CHARS = 16_000;
 type Frame = Record<string, unknown>;
+type Compact = { manual: boolean; finish(output: string | undefined): void };
 type Turn = {
   uuid: string;
   sent?: string;
   event?: StructuredRunEvents;
+  compact?: Compact;
   delivered: readonly string[];
   acknowledged: boolean;
   terminal: boolean;
   interrupted: boolean;
   ack: { resolve(): void; reject(error: Error): void };
-  timer: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
   stopped?: () => void;
 };
 
@@ -39,7 +42,7 @@ export class StructuredSeat implements CommandDispatcher {
 
   constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport,
     private readonly prompts: StructuredPrompts, private readonly threadId: string,
-    private readonly events: StructuredEvents | undefined, private readonly fatal: () => void) {
+    private readonly events: StructuredEvents | undefined, private readonly fatal: () => void, private readonly nativeChanged: () => void) {
     this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions);
   }
 
@@ -60,6 +63,7 @@ export class StructuredSeat implements CommandDispatcher {
   async dispatch(command: AgentCommand): Promise<{ output: string }> {
     if (command.target !== "command" || !this.entries.some((entry) => entry.name === command.name)) throw new CommandRefused("not-found", "Claude Code does not serve that command.");
     if (command.args) throw new CommandRefused("failed-precondition", "This Claude Code command takes no arguments.");
+    if (command.name === "compact") return this.compact();
     if (command.name === "cost") {
       const result = await this.transport.ask({ subtype: "get_session_cost" });
       return { output: typeof result.text === "string" ? result.text : "Claude Code did not report its session cost." };
@@ -67,6 +71,18 @@ export class StructuredSeat implements CommandDispatcher {
     const usage = await this.usage();
     const rows = [usage.context && `Context: ${usage.context.used} of ${usage.context.size} tokens`, usage.cost && `Cost: ${usage.cost.amount} ${usage.cost.currency}`];
     return { output: rows.filter(Boolean).join("\n") || "Claude Code has not reported usage." };
+  }
+
+  private async compact(): Promise<{ output: string }> {
+    let finish!: Compact["finish"];
+    const result = new Promise<string | undefined>((resolve) => { finish = resolve; });
+    const timeout = setTimeout(() => { finish(undefined); this.fatal(); }, COMPACT_MS);
+    try {
+      await this.submit({ text: "/compact", images: [] }, [], { manual: false, finish });
+      const output = await result;
+      if (output === undefined) throw new Error("Claude Code did not confirm the Compact command.");
+      return { output };
+    } finally { clearTimeout(timeout); }
   }
 
   async setModel(model: string | undefined, variant: string | undefined): Promise<SetModelOutput> {
@@ -122,6 +138,11 @@ export class StructuredSeat implements CommandDispatcher {
     if (frame.type === "control_request") { this.prompts.request(frame, Boolean(target?.acknowledged && !target.terminal && !target.interrupted)); return; }
     if (frame.type === "control_cancel_request") { this.prompts.cancel(frame.request_id); return; }
     if (frame.session_id !== this.threadId || frame.parent_tool_use_id != null || !target) return;
+    // The pinned CLI can send this boundary before it replays the command's user UUID.
+    if (target.compact && !target.terminal && frame.type === "system" && frame.subtype === "compact_boundary" && record(frame.compact_metadata)?.trigger === "manual") {
+      target.compact.manual = true;
+      return;
+    }
     if (frame.type === "user" && frame.uuid === target.uuid && frame.isReplay === true && !target.acknowledged) {
       this.accept(target);
       return;
@@ -129,6 +150,7 @@ export class StructuredSeat implements CommandDispatcher {
     if (!target.acknowledged || target.terminal) return;
     if (frame.type === "user") this.prompts.observed(frame);
     if (frame.type !== "result") { target.event?.frame(frame, this.agent.config.reasoningEvents === true); return; }
+    if (target.compact && frame.local_command !== "compact") return;
     if (typeof frame.uuid === "string") {
       if (this.terminals.has(frame.uuid)) return;
       this.terminals.add(frame.uuid);
@@ -153,14 +175,15 @@ export class StructuredSeat implements CommandDispatcher {
     }
   }
 
-  private async submit(turn: AgentTurn, delivered: readonly string[]): Promise<void> {
+  private async submit(turn: AgentTurn, delivered: readonly string[], compact?: Compact): Promise<void> {
     if (!this.ready || this.dead || this.turnState || this.changing) throw new CommandRefused("failed-precondition", "Claude Code is not ready for a turn.");
     const uuid = randomUUID();
     let ack!: Turn["ack"];
     const accepted = new Promise<void>((resolve, reject) => { ack = { resolve, reject }; });
     void accepted.catch(() => {});
-    const timer = setTimeout(this.fatal, ACK_MS);
-    const target: Turn = { uuid, sent: turn.id, event: this.events?.track(`${this.threadId}:${uuid}`), delivered,
+    // Compact can summarize before replaying its input. Its own deadline covers both phases.
+    const timer = compact ? undefined : setTimeout(this.fatal, ACK_MS);
+    const target: Turn = { uuid, sent: turn.id, event: compact ? undefined : this.events?.track(`${this.threadId}:${uuid}`), compact, delivered,
       ack, timer, acknowledged: false, terminal: false, interrupted: false };
     this.turnState = target;
     const content = [
@@ -196,6 +219,10 @@ export class StructuredSeat implements CommandDispatcher {
     target.event?.close(outcome);
     this.agent.releaseInFlight(target.delivered);
     this.turnState = undefined;
+    if (target.compact) {
+      if (outcome === "success" && target.compact.manual) this.nativeChanged();
+      target.compact.finish(outcome !== "success" ? undefined : target.compact.manual ? "Conversation compacted." : "Claude Code did not report a compaction.");
+    }
     if (!this.dead) {
       void this.agent.setStatus("idle").catch(() => {});
       this.kick();

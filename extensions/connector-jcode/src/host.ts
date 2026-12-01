@@ -53,6 +53,7 @@ import {
   requestTimeoutOverrideMs,
   privateAgentHome,
   assertNoProjectMcpConfig,
+  inboundQueueActivity,
   writeMcpConfig,
   relayEndpoint,
   instructions,
@@ -649,9 +650,7 @@ export async function runJcodeHost(): Promise<void> {
       if (at === undefined) continue;
       if (oldest === undefined || at < oldest) oldest = at;
     }
-    const ageS = oldest === undefined ? 0 : Math.max(0, Math.round((Date.now() - oldest) / 1000));
-    const activity = `inbound: ${queued} automatic queued, oldest ${ageS}s`;
-    void agent.setStatus(sessionBusy() ? "working" : "waiting", activity).catch(() => {});
+    void agent.setStatus(sessionBusy() ? "working" : "waiting", inboundQueueActivity(queued, oldest)).catch(() => {});
   };
 
   /** Commit ids the live session already accepted when the host does not own `run()`. A Cotal-owned

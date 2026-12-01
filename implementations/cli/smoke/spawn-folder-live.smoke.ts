@@ -260,10 +260,12 @@ try {
         createRes.status === 1 && createRes.stderr.includes("--root cannot be empty") && findPreparedSpace("empty7562") === undefined,
         { status: createRes.status, stderr: createRes.stderr.slice(0, 200) });
 
-      const addRes = cli("space", "add", "emptyadd7562", "--server", SERVER, "--root", blank, "--force");
-      check(`#7562: space add --root ${JSON.stringify(blank)} refuses with exit 1 without registering a space`,
-        addRes.status === 1 && addRes.stderr.includes("--root cannot be empty") && findMesh("emptyadd7562") === undefined,
-        { status: addRes.status, stderr: addRes.stderr.slice(0, 200) });
+      for (const command of ["space", "meshes"]) {
+        const addRes = cli(command, "add", "emptyadd7562", "--server", SERVER, "--root", blank, "--force");
+        check(`#7562: ${command} add --root ${JSON.stringify(blank)} refuses with exit 1 without registering a space`,
+          addRes.status === 1 && addRes.stderr.includes("--root cannot be empty") && findMesh("emptyadd7562") === undefined,
+          { status: addRes.status, stderr: addRes.stderr.slice(0, 200) });
+      }
 
       const svcRes = cli("service", "add", "emptysvc7562", "--exec", "echo hi", "--cwd", blank, "--space", SPACE);
       check(`#7562: service add --cwd ${JSON.stringify(blank)} refuses with exit 1 without saving definition`,

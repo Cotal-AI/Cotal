@@ -66,7 +66,7 @@ export function resolveUpMaxAgents(raw: string | undefined, root: string, space:
   const { recorded, warning } = inspectManagerMaxAgents({ root, space });
   if (maxAgents === undefined && warning) console.error(`! ${warning}`);
   if (maxAgents !== undefined && (warning !== undefined || (recorded ?? DEFAULT_MANAGER_MAX_AGENTS) !== maxAgents) && managerRecordState(space, root).state === "alive")
-    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager keeps its startup slot limit. The requested limit was not applied.", { target: { root, space }, remedy: "pass `--max-agents` the next time this Manager starts" });
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager did not apply the requested startup slot limit", { target: { root, space }, remedy: "use `cotal manager set --max-agents <n>` on an authenticated space, or pass `--max-agents` the next time this Manager starts" });
   return maxAgents;
 }
 
@@ -214,13 +214,13 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
     const inheritedRoot = inheritedMachineHomeRoot();
     if (inheritedRoot) {
       if (!freshFolderRoot(args.values)) {
-        const retry = args.values.file ? `repeat your manifest command from this folder${presentation === "rich" ? "" : `, but omit --${presentation}`}` : "run `cotal up` again from this folder";
+        const retry = args.values.file ? `repeat your manifest command from this folder${presentation === "rich" ? "" : `, but omit --${presentation}`}` : "repeat your restore command from this folder";
         throw new CommandFailure("refused", "CONFLICT", "this folder inherits the machine's home .cotal; up did not start a stack in that home root", { target: { root: process.cwd(), inheritedRoot }, remedy: `prepare this folder with \`cotal space create <space> --root .\`, then ${retry}` });
       }
     } else {
       const home = machineHomeRoot();
       if (home && !homeHoldsStack(home))
-        throw new CommandFailure("refused", "CONFLICT", `${home} is your home folder, whose .cotal holds this machine's own records, so up started no stack there`, { target: { root: home }, remedy: "prepare a project folder with `cotal space create <space> --root <dir>`, then run `cotal up` there, or pass --root <dir> from here" });
+        throw new CommandFailure("refused", "CONFLICT", `${home} is your home folder, whose .cotal holds this machine's own records, so up started no stack there`, { target: { root: home }, remedy: "prepare a project folder with `cotal space create <space> --root <dir>`, then repeat your original startup command from here with `--root <dir>`" });
     }
   }
   if (args.values.restore !== undefined) refuseControllerCut(args.values.root !== undefined ? preparedUpRoot(String(args.values.root)) : cotalRoot(), "up --restore");

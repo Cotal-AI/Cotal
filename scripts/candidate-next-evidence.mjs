@@ -9,6 +9,42 @@ import {matchSource16410Refusal} from './source-16410-refusal.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 
+const cleanExit = (command, exit = 0) => command?.exit === exit && command.signal === null && command.timeout === false;
+const seededPackages = ['connector-claude-code', 'connector-opencode', 'connector-codex', 'connector-hermes', 'connector-jcode', 'pi', 'web'].map(name => `@cotal-ai/${name}`);
+const tmux = '@cotal-ai/tmux';
+
+export function manualNpmOfflineLaunchPassed(offline, previous, target) {
+  if (!cleanExit(offline?.command) || !cleanExit(offline.runtimes, 4)) return false;
+  const versionedWarning = `! Could not reconcile ${tmux}@${previous} to ${target} after npm's registry attempts.`;
+  const stderr = offline.command.stderr ?? '';
+  const warning = stderr.split(/\r?\n/).filter(line => line.includes(versionedWarning));
+  const row = JSON.parse(offline.runtimes.stdout).result?.items?.find(item => item.name === 'tmux');
+  const atVersion = (pkg, version) => [offline.extensions, offline.installedExtensions].every(entries =>
+    Array.isArray(entries) && entries.find(entry => entry.pkg === pkg)?.version === version);
+  return warning.length === 1 && /Run `(?:pnpm )?cotal update` when the registry is reachable\./.test(warning[0])
+    && seededPackages.every(pkg => atVersion(pkg, target)) && atVersion(tmux, previous)
+    && row?.state === 'installed' && row.package === tmux && row.reachable === null
+    && row.error === `${tmux} is ${previous} and this cotal is ${target} - run \`cotal update --self\` to reconcile this installation`;
+}
+
+function manualNpmLaunchCallsBound(calls, offlineLaunch, onlineLaunch) {
+  const probes = [
+    ['bare manual npm launch gate when registry unreachable', ['space', 'forget', 'manual-npm-gate-offline'], offlineLaunch?.command],
+    ['bare manual npm runtimes while registry unreachable', ['runtimes', '--json'], offlineLaunch?.runtimes],
+    ['bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-online'], onlineLaunch?.command],
+  ].map(([label, args, receipt]) => {
+    const match = calls.filter(call => call.label === label);
+    const call = match[0];
+    if (match.length !== 1 || !receipt || JSON.stringify(call.argv?.slice(-args.length)) !== JSON.stringify(args)) return undefined;
+    return ['exit', 'signal', 'timeout', 'stdout', 'stderr'].every(key => call[key] === receipt[key]) ? call : undefined;
+  });
+  const [offline, runtimes, online] = probes;
+  if (!offline || !runtimes || !online) return false;
+  const afterOffline = Date.parse(offline.finishedAt), retry = Date.parse(online.startedAt);
+  return afterOffline <= Date.parse(runtimes.startedAt) && Date.parse(runtimes.finishedAt) <= retry
+    && retry - afterOffline < 60_000;
+}
+
 /** Bind the installed candidate's actual entry and package bytes before its updater runs. */
 export function candidateSourceIdentity({pkg, cli, identity, argv}) {
   const source = identity.sourcePackages.find(row => row.name === 'cotal-ai');
@@ -427,19 +463,11 @@ export function verifyCandidateNextEvidence({report, cell, output, sourceManifes
       const bareTmuxRefusedOk = [0, 4].includes(archivedBare.runtimes?.exit) && archivedBare.runtimes?.signal === null && archivedBare.runtimes?.timeout === false
         && typeof bareRuntimesRow?.error === 'string'
         && bareRuntimesRow.error.includes(`@cotal-ai/tmux is ${pair.targetVersion} and this cotal is ${pair.followOnVersion} - run \`cotal update --self\` to reconcile this installation`);
-      const gateRefusal = archivedBare.launchGateRefusal;
-      const gateRefusalOk = gateRefusal?.command?.exit === 2
-        && gateRefusal.command.signal === null
-        && gateRefusal.command.timeout === false
-        && /run `cotal update --self` to reconcile this installation/.test(String(gateRefusal.command.stdout ?? '') + String(gateRefusal.command.stderr ?? ''))
-        && Array.isArray(gateRefusal.extensions)
-        && gateRefusal.extensions.some(entry => entry.pkg === '@cotal-ai/tmux' && entry.version === pair.targetVersion)
-        && Array.isArray(gateRefusal.installedExtensions)
-        && gateRefusal.installedExtensions.some(entry => entry.pkg === '@cotal-ai/tmux' && entry.version === pair.targetVersion);
+      const offlineLaunchOk = manualNpmOfflineLaunchPassed(archivedBare.launchGateOffline, pair.targetVersion, pair.followOnVersion);
       const gateReconcile = archivedBare.launchGateReconcile;
       const gateReconcileHeader = String(gateReconcile?.version?.stdout ?? '').trim().split(/\r?\n/, 1)[0] === `cotal-ai ${pair.followOnVersion}`;
       const gateTmuxRow = gateReconcile?.runtimes?.exit === 0 ? JSON.parse(gateReconcile.runtimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
-      const gateReconcileOk = clean(gateReconcile?.version) && gateReconcileHeader
+      const gateReconcileOk = clean(gateReconcile?.command) && clean(gateReconcile?.version) && gateReconcileHeader
         && !/Reconciliation pending/.test(String(gateReconcile?.version?.stdout ?? ''))
         && clean(gateReconcile?.runtimes)
         && gateTmuxRow?.state === 'installed' && gateTmuxRow?.package === '@cotal-ai/tmux' && gateTmuxRow?.error === null
@@ -465,8 +493,9 @@ export function verifyCandidateNextEvidence({report, cell, output, sourceManifes
         && archivedBare.recovery === null
         && bareExtensionsOk
         && bareTmuxRefusedOk
-        && gateRefusalOk
+        && offlineLaunchOk
         && gateReconcileOk
+        && manualNpmLaunchCallsBound(report.calls, archivedBare.launchGateOffline, gateReconcile)
         && scheduledOk;
       followOnSuccess = clean(hop.followOn?.npmInstall) && bareManualNpm && clean(hop.followOn?.update);
     } else {

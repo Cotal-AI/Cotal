@@ -588,6 +588,14 @@ a terminal asks before stopping them. Without a terminal or consent, the command
 running and reports that activation is waiting. To give consent without a prompt, save their work
 and run `cotal update --self --stop-agents`.
 
+A hosted Manager driving or recovering a workflow keeps activation pending, even when it has no agents.
+The update returns successfully without prompting for consent or stopping agents, including with `--stop-agents`.
+`cotal status` and `cotal daemon status` name the blocking run and space. Use the `cotal run show`
+command they print to find a checkpoint you can answer with `cotal run answer`.
+The recorded service activates an installed release when the last run finishes and the Managers are idle.
+A paused run can delay activation for days. An in-place update installs nothing while the run is busy.
+Run `cotal update --self` again after it finishes if the release was not installed.
+
 If the daemon is stopped, the update can start its enabled, recorded service as usual. If the
 running daemon is not managed by this installation or its ownership cannot be verified, the update
 reports why activation is waiting and leaves it running. An unreadable activation record is reported
@@ -836,6 +844,7 @@ prints its usage without posting the line to the channel.
 With terminal input and redirected stdout, `join` writes the transcript to stdout and keeps the
 prompt on stderr if stderr is a terminal. Without terminal input or a terminal output stream, it
 holds presence without reading stdin.
+Incoming messages in the transcript keep tabs and newlines and omit other terminal control characters.
 
 A bare join on a static-auth mesh provisions its own inboxes and read grant for the landing
 channel. It establishes durable membership when the channel's delivery policy is durable, even
@@ -1054,6 +1063,11 @@ A seed or repair that succeeds past it neither installs the package nor removes 
 A package directory that is present without a readable `package.json` still fails the step. After
 a seed that failed this way in an earlier release, `cotal ext seed --repair` finishes it, and
 `cotal ext remove` then drops the entry.
+
+In a packed install, removal of a missing optional package can finish offline with an empty npm
+cache when the retained built-ins have their required registry dependencies. If one of those
+dependencies is missing, Cotal refuses before invoking npm, leaves the installation unchanged and
+prints the command to retry online.
 
 Removing an extension reclaims a pidfile when its recorded PID is proven dead. A running process,
 unreadable or unattributable record, or unconfirmed liveness still refuses removal with its process

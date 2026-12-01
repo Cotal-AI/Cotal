@@ -186,17 +186,22 @@ try {
         result.otherModel = otherModel;
         const ctx: RunCtx = {
           turnMs: TURN_MS,
-          nativeExpected: h.name === "opencode" ? brokerAuth !== ", auth: false" && /^(?:opencode\s+)?v?2\.0\.20$/i.test(result.version) : undefined,
+          nativeExpected: h.name === "opencode" ? brokerAuth !== ", auth: false" && /^(?:opencode\s+)?v?(?:2\.0\.20|2\.4\.3)$/i.test(result.version) : undefined,
+          ...(h.name === "opencode" ? { openCodeGoalExpected: /^(?:opencode\s+)?v?2\.4\.3$/i.test(result.version) } : {}),
           otherModel,
           cwd,
           fileExists: (file) => existsSync(join(cwd, file)),
           fileText: (file) => { try { return readFileSync(join(cwd, file), "utf8"); } catch { return undefined; } },
           connectOwner,
+          ...(provider ? { delayNextMockReply: provider.delayNextReply } : {}),
           seatTmp: sandbox.TMPDIR,
           space,
           ...(staticAuth ? { nativeObserverRefused: (seat, runtimeId) => nativeObserverRefused(seat, runtimeId) } : {}),
           ...(h.name === "pi" && provider ? {
             piJournals: () => piJournals(HOME),
+          } : {}),
+          ...(h.name === "pi" && ["0.84.3", "1.5.2", "1.7.0"].includes(result.version) ? {
+            piSettingsExpected: result.version !== "0.84.3",
           } : {}),
           ...(h.name === "codex" ? { codexSessionIndex: () => codexSessionIndex(sandbox.ROOT) } : {}),
           respawn: ({ name, ...extra }) => launch(name, extra),

@@ -117,6 +117,7 @@ import {
 
 /** What the host needs from the manager: its coordinates and its trust material. */
 export interface RunHostingContext {
+  readonly canClaimInternally?: () => boolean;
   readonly space: string;
   readonly servers: string | undefined;
   /** The endpoint hosting the runs: the manager's own service name. */
@@ -222,12 +223,12 @@ export class RunHosting {
   private readonly cancellations = new Map<string, { runId: string; reason: string; observed: boolean; mayHaveDispatched: boolean }>();
   /** The launches in their activation wait, each with its run id once one is known. */
   private readonly launching = new Map<symbol, string | undefined>();
-  /** Runs whose recovery loop is already running, including one asleep between attempts. */
   private readonly recovering = new Set<string>();
   /** Runs inside a rate-limit wait. An observed cancel of one ends that wait. Any other cancel is cleared. */
   private readonly rateLimitWaits = new Set<string>();
   private reconciled = false;
   private stopping = false;
+  private workflowStartsHeld = false;
   private takeBackRetry: ReturnType<typeof setTimeout> | undefined;
 
   private readonly remote: boolean;
@@ -240,8 +241,6 @@ export class RunHosting {
     if (this.remote && ctx.auth !== undefined) throw new Error("signerless run hosting holds no space signer");
   }
 
-  /** The one registered run host. Absent means the composition root never imported the runtime,
-   *  which is a configuration error named here rather than a silent no-op surface. */
   private host(): RunHost {
     return registry.resolve<RunHost>(RUN_HOST_KIND, COTAL_LANG_RUN_HOST);
   }
@@ -745,7 +744,7 @@ export class RunHosting {
   private async resumeRun(args: { runId: string; timeout?: string }, served?: string,
     previous?: Pick<RunStatusValue, "holder" | "epoch" | "fencingToken">): Promise<{ runId: string }> {
     const host = this.host();
-    const slot = this.claim(args.runId);
+    const slot = this.claim(args.runId, [], previous !== undefined);
     let found: { status: RunStatusValue | undefined; activation: RunJournalActivation | undefined; program: RunProgramValue | undefined; admission: RunAdmissionView } | undefined;
     try {
       found = await this.withOperator({ runId: args.runId }, async (planes, kv, takeoverId) => {
@@ -933,6 +932,7 @@ export class RunHosting {
   /** Retry the inventory read, not individual launch failures. No drive is launched until the
    *  scan completes, so repeating a failed scan cannot repeat a partial set of launches. */
   private async takeBack(retrying = false): Promise<boolean> {
+    if (this.ctx.canClaimInternally?.() === false) return false;
     let inherited: { runId: string; revision: number; epoch: number; fencingToken: number; source: string; file?: string; admission: RunAdmissionView }[] = [];
     try {
       inherited = await this.withOperator({}, async (planes, kv) => {
@@ -989,11 +989,14 @@ export class RunHosting {
     let takenBack = 0;
     for (const r of inherited) {
       if (this.stopping) break;
+      if (this.ctx.canClaimInternally?.() === false) return false;
       try {
         const verdict = host.validate(r.source, r.file);
         if (!verdict.ok) throw new Error("the recorded program no longer validates on this host");
         if ((verdict.placements?.length ?? 0) > 1) throw new Error("its placed spawns name more than one manager instance");
-        await this.launch(host, { mode: "existing", runId: r.runId, source: r.source, ...(r.file !== undefined ? { file: r.file } : {}), epoch: r.epoch, fencingToken: r.fencingToken, timeout: DEFAULT_CHECKPOINT_TIMEOUT, admission: r.admission, placements: verdict.placements ?? [], ...(retrying ? { inheritedRevision: r.revision } : {}) });
+        const placements = verdict.placements ?? [];
+        const slot = this.claim(r.runId, placements, true);
+        await this.launch(host, { mode: "existing", runId: r.runId, source: r.source, ...(r.file !== undefined ? { file: r.file } : {}), epoch: r.epoch, fencingToken: r.fencingToken, timeout: DEFAULT_CHECKPOINT_TIMEOUT, admission: r.admission, placements, ...(retrying ? { inheritedRevision: r.revision } : {}) }, slot);
         takenBack++;
       } catch (e) {
         this.ctx.log(`! run ${r.runId} could not be taken back: ${rejectionText(e)}`);
@@ -1128,15 +1131,17 @@ export class RunHosting {
     return undefined;
   }
 
-  /** How many drives this incarnation holds; the status surface reads it. */
-  get liveCount(): number {
-    return this.runs.size;
+  get liveRunId(): string | undefined { return this.runs.keys().next().value ?? this.recovering.values().next().value ?? [...this.launching.values()].find(id => id !== undefined); }
+  get liveCount(): number { return this.runs.size; }
+  holdWorkflowStarts(held: boolean): boolean {
+    if (held && (this.liveRunId || this.launching.size)) return false;
+    this.workflowStartsHeld = held;
+    return true;
   }
 
-  /** Claim a run's slot SYNCHRONOUSLY: the one place the occupancy rule is decided, with no await
-   *  between the check and the set. A held slot is a conflict for every later claimant until the
-   *  attempt that holds it ends. */
-  private claim(runId: string, placements: readonly { endpoint: string; instanceId: string }[] = []): HostedRun {
+  /** Claim synchronously: a held slot excludes later claimants until the attempt ends. */
+  private claim(runId: string, placements: readonly { endpoint: string; instanceId: string }[] = [], internal = false): HostedRun {
+    if (this.workflowStartsHeld || internal && this.ctx.canClaimInternally?.() === false) throw new EpEnvelopeError("unavailable", "the Manager is preserving its generation; retry the workflow on an active Manager", undefined, "not-executed");
     this.assertNoCancel(runId);
     if (this.runs.has(runId)) throw new EpEnvelopeError("conflict", `run ${runId} is being driven by this manager already`);
     const takeoverId = newTakeoverId();
@@ -1185,10 +1190,8 @@ export class RunHosting {
     }
   }
 
-  /** Take one launching unit, or refuse while stopping or at MAX_LAUNCHING. The refusal names the
-   *  runs holding the units and is `not-executed`, because it comes before any write. The release
-   *  is idempotent. */
   private reserveLaunch(runId?: string): () => void {
+    if (this.workflowStartsHeld) throw new EpEnvelopeError("unavailable", "the Manager is preserving its generation; retry the workflow on an active Manager", undefined, "not-executed");
     if (this.stopping) throw new EpEnvelopeError("unavailable", "the manager is stopping and hosts no new drives");
     if (this.launching.size >= MAX_LAUNCHING) {
       const holding = [...this.launching.values()].filter((id): id is string => id !== undefined);
@@ -1299,6 +1302,7 @@ export class RunHosting {
       this.ctx.log(`run ${req.runId}: ${describeOutcome(out)}`);
       const recover = out.status === "released" && brokerInterrupted && holder.activated
         && !this.cancelPending(req.runId);
+      if (recover) this.recovering.add(req.runId);
       this.free(holder);
       // The activation wait reads the record over this connection; it finishes before the drain.
       await activation.catch(() => undefined);

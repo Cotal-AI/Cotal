@@ -7,6 +7,7 @@ import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "..
 import { claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
+import { structuredTasks } from "../src/structured-tasks.js";
 
 const hidden = "fixture-secret-value";
 const accountKey = { apiKey: hidden };
@@ -62,9 +63,23 @@ assert.ok(changed.items.some((row) => "connection" in row && row.connection === 
 
 const settings = await native.read({ kind: "settings", limit: 20 });
 assert.deepEqual(settings.items.map((row) => "setting" in row && row.setting), ["permission-mode", "effort"]);
-checkRows("settings", settings.items);
-assert.doesNotMatch(JSON.stringify(settings.items), new RegExp(hidden));
-assert.ok(settings.items.every((row) => "editable" in row && row.editable === false));
+const effective = { autoMemoryEnabled: false, showTurnDuration: true, spinnerTipsEnabled: false, autoUpdatesChannel: "stable",
+  customSettings: hidden, env: accountKey };
+replies.get_settings = { ...replies.get_settings, effective, sources: [{ path: `/private/${hidden}`, settings: effective }] };
+const configured = await native.read({ kind: "settings", limit: 20 });
+checkRows("settings", configured.items);
+assert.deepEqual(configured.items.map((row) => "setting" in row && [row.setting, row.value]), [
+  ["permission-mode", "default"], ["effort", "high"], ["auto-memory", false], ["show-turn-duration", true], ["spinner-tips", false], ["update-channel", "stable"],
+]);
+assert.doesNotMatch(JSON.stringify(configured.items), new RegExp(`${hidden}|/private/|customSettings`));
+assert.ok(configured.items.every((row) => "editable" in row && row.editable === false && row.actions.length === 0 && row.scope === "session"));
+replies.get_settings = { ...replies.get_settings, effective: { ...effective, autoMemoryEnabled: true, showTurnDuration: "true", autoUpdatesChannel: hidden } };
+const updated = await native.read({ kind: "settings", limit: 20 });
+assert.notEqual(updated.snapshot, configured.snapshot);
+assert.deepEqual(updated.items.map((row) => "setting" in row && [row.setting, row.value]), [
+  ["permission-mode", "default"], ["effort", "high"], ["auto-memory", true], ["spinner-tips", false],
+]);
+assert.equal(updated.items[2]?.id, configured.items[2]?.id);
 
 replies.mcp_status = { mcpServers: [] };
 assert.deepEqual((await native.read({ kind: "mcp", limit: 20 })).items, []);
@@ -150,6 +165,34 @@ const emptyNative = structuredNative(async () => { throw new Error("No native ca
 assert.ok(emptyNative.kinds.has("extensions"));
 assert.deepEqual((await emptyNative.read({ kind: "extensions", limit: 10 })).items, []);
 
+const taskSnapshot = structuredTasks("target");
+const taskNative = structuredNative(async () => { throw new Error("Task reads must not call native control"); }, () => "default", undefined, undefined, taskSnapshot);
+const tasks = () => taskNative.read({ kind: "tasks", limit: 10 });
+let taskChanges = 0;
+taskNative.watchNative?.(() => { taskChanges++; });
+assert.ok(taskNative.kinds.has("tasks"));
+assert.deepEqual((await tasks()).items, []);
+const task = { task_id: "private-native-task-id", run_id: "private-native-run-id", task_type: "local_bash", description: hidden,
+  output_file: "/private/task-output", parent_task_id: "private-parent" };
+const taskFrame = { type: "system", subtype: "background_tasks_changed", session_id: "target", tasks: [task] };
+for (const frame of [{ ...taskFrame, session_id: "other" }, { ...taskFrame, parent_tool_use_id: "subagent" }, { ...taskFrame, subtype: "task_started" }]) taskSnapshot.observe(frame);
+assert.equal(taskChanges, 0);
+taskSnapshot.observe(taskFrame);
+const runningTask = await tasks();
+checkRows("tasks", runningTask.items);
+assert.equal(runningTask.items.length, 1);
+assert.deepEqual(runningTask.items[0], { id: runningTask.items[0]?.id, title: "Background task", scope: "session", taskType: "background", state: "running", actions: [] });
+assert.doesNotMatch(JSON.stringify(runningTask), /fixture-secret|private/);
+taskSnapshot.observe({ ...taskFrame, tasks: [{ ...task, description: "changed private description" }] });
+assert.deepEqual(await tasks(), runningTask);
+assert.equal(taskChanges, 1);
+taskSnapshot.observe({ ...taskFrame, tasks: [task, task] });
+await assert.rejects(tasks(), /bounded background task view/);
+assert.equal(taskChanges, 2);
+taskSnapshot.observe({ ...taskFrame, tasks: [] });
+assert.deepEqual((await tasks()).items, []);
+assert.equal(taskChanges, 3);
+
 const sessionId = "aade6c98-ea3f-4f4d-8d37-2b7c0e76a4a8";
 const messageId = "d59fd1fb-b8b5-48ef-b31d-cd76daef67a4";
 const opaqueMessageId = "opaque-history-row-1234";
@@ -219,4 +262,4 @@ if (process.platform === "linux") {
     await rm(root, { force: true, recursive: true });
   }
 }
-console.log(`structured-native.smoke: 7 groups passed (catalog, paging and privacy, settings, refusal, policy, extensions, history projection); Linux snapshot custody ${process.platform === "linux" ? "passed" : "skipped"}`);
+console.log(`structured-native.smoke: 8 groups passed (catalog, paging and privacy, settings, refusal, policy, extensions, live task projection, history projection); Linux snapshot custody ${process.platform === "linux" ? "passed" : "skipped"}`);

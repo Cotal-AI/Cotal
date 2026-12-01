@@ -208,6 +208,8 @@ points, every folder above that, and the folder a link is in must be writable on
 before anything launches or stops. An unsafe path refuses `PERMISSION_DENIED` (exit 2), and the
 refusal names each unsafe path and one remedy such as `chmod g-w <paths>`.
 
+If `add` cannot find a declared path, correct the program in `--exec` or the directory in `--cwd`. For `--file`, edit `launch.executable` or `launch.cwd` in the input file.
+
 `add` looks a bare executable name up on its own `PATH` once and saves the absolute path it finds,
 which its receipt shows as `Executable` and `--json` as `result.executable`. Every later `start`
 runs that file, whatever its own `PATH` is. A `PATH` with a relative or empty entry refuses that

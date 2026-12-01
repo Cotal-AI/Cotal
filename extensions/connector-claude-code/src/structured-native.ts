@@ -7,6 +7,7 @@ import { readMode } from "./structured-commands.js";
 import type { structuredExtensions } from "./structured-extensions.js";
 import { claudeHookRows, claudeRuleRows } from "./structured-policy-rows.js";
 import type { StructuredSessionReads } from "./structured-session-reads.js";
+import type { structuredTasks } from "./structured-tasks.js";
 import { record } from "./structured-transport.js";
 
 const READ_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "settings", "rules", "hooks"]);
@@ -49,6 +50,12 @@ function mcpRows(reply: Record<string, unknown>, salt: Buffer): NativeRow[] {
   }).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 }
 
+const EFFECTIVE_BOOLS = [
+  ["autoMemoryEnabled", "auto-memory", "Auto memory"],
+  ["showTurnDuration", "show-turn-duration", "Show turn duration"],
+  ["spinnerTipsEnabled", "spinner-tips", "Spinner tips"],
+] as const;
+
 function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, salt: Buffer): NativeRow[] {
   const applied = record(reply.applied);
   if (!applied) throw new Error("Claude Code did not report its applied settings.");
@@ -60,6 +67,15 @@ function settingsRows(reply: Record<string, unknown>, permissionMode: unknown, s
   if (typeof effort === "string" && CLAUDE_EFFORT_LEVELS.includes(effort)) {
     items.push({ id: rowId(salt, "settings", "effort"), title: "Effort", scope: "session", actions: [], setting: "effort", value: effort, editable: false });
   }
+  // The merged values describe this session. They do not identify a writable source file.
+  const effective = record(reply.effective);
+  for (const [field, setting, title] of EFFECTIVE_BOOLS) {
+    const value = effective?.[field];
+    if (typeof value === "boolean") items.push({ id: rowId(salt, "settings", setting), title, scope: "session", actions: [], setting, value, editable: false });
+  }
+  const channel = effective?.autoUpdatesChannel;
+  if (channel === "stable" || channel === "latest") items.push({ id: rowId(salt, "settings", "update-channel"), title: "Update channel",
+    scope: "session", actions: [], setting: "update-channel", value: channel, editable: false });
   return items;
 }
 
@@ -67,7 +83,7 @@ function rowId(salt: Buffer, kind: NativeKind, key: string): string {
   return createHmac("sha256", salt).update(kind).update("\0").update(key).digest("base64url");
 }
 
-function nativePage(query: NativeReadQuery, items: NativeRow[]): NativeReadPage {
+function nativePage(query: NativeReadQuery, items: readonly NativeRow[]): NativeReadPage {
   const offset = query.position === undefined ? 0 : Number(query.position);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid Claude Code native read position.");
   const end = offset + query.limit;
@@ -77,11 +93,15 @@ function nativePage(query: NativeReadQuery, items: NativeRow[]): NativeReadPage 
 
 /** Read effective state from the running binary. This dispatcher does not offer native writes. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
-  extensions?: ReturnType<typeof structuredExtensions>): NativeDispatcher {
+  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void } {
   const salt = randomBytes(32);
-  const kinds = sessions ? new Set<NativeKind>([...READ_KINDS, "sessions", "history"]) : READ_KINDS;
+  let notify: (() => void) | undefined;
+  const kinds = new Set(READ_KINDS);
+  if (sessions) { kinds.add("sessions"); kinds.add("history"); }
+  if (tasks) kinds.add("tasks");
   return { get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
-    watchNative: extensions?.watch, async read(query) {
+    changed() { notify?.(); },
+    watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
     switch (query.kind) {
       case "mcp": items = mcpRows(await ask({ subtype: "mcp_status" }), salt); break;
@@ -94,6 +114,9 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
           .sort((a, b) => a.title < b.title ? -1 : a.title > b.title ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
         break;
       }
+      case "tasks":
+        if (!tasks?.items) throw new Error("Claude Code did not report a bounded background task view.");
+        return nativePage(query, tasks.items);
       case "sessions": case "history":
         if (sessions) return sessions.read(query);
         throw new Error("Claude Code does not serve that native read.");

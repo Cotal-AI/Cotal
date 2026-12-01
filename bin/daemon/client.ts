@@ -122,7 +122,7 @@ export interface ClientCounters {
 }
 
 /** Send a bounded machine-control request after authenticating the daemon's live process. */
-export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-prepare-restart" | "managers-abort-restart" | "connectors-repair" }): Promise<HostedManager | DaemonStatus> {
+export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-abort-restart" | "connectors-repair" } | { op: "managers-prepare-restart"; checkWorkflowsOnly?: true; holdWorkflowsOnly?: true }): Promise<HostedManager | DaemonStatus> {
   const sock = await openVerified(opts);
   try {
     const id = randomUUID().replaceAll("-", "");
@@ -136,6 +136,20 @@ export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerU
     if (reply.id !== id || "event" in reply || !("state" in reply.result)) throw new Error("invalid Manager response");
     return reply.result as HostedManager | DaemonStatus;
   } finally { sock.destroy(); }
+}
+
+/** Read the live workflow gate, or hold it for this updater while it stops consented seats. */
+export async function pendingHostedWorkflow(paths: DaemonPaths, hold = false): Promise<string | undefined> {
+  const field = hold ? "holdWorkflowsOnly" : "checkWorkflowsOnly";
+  try { await managerViaDaemon({ paths, ...(hold ? {} : { timeoutMs: 12_000 }) }, { op: "managers-prepare-restart", [field]: true }); }
+  catch (error) {
+    if (!(error instanceof CommandFailure)) throw error;
+    if (error.native?.code === "GENERATION_PENDING") return error.remedy ?? error.message;
+    // Older daemons reject the extra field before taking any action.
+    if (error.native?.code !== "UNKNOWN_FIELD" || !error.message.includes(field)) throw error;
+    if (hold) return await pendingHostedWorkflow(paths) ?? "The running daemon cannot hold workflow admission while stopping agents. Stop the agents when their work is finished, then run `cotal update --self` to activate.";
+  }
+  return undefined;
 }
 
 /** Ask the daemon to connect, disconnect or report its own service connection to `space`. */

@@ -11,7 +11,7 @@
  */
 import type {
   NativeAccountRow, NativeExtensionRow, NativeHistoryRow, NativeHookRow, NativeLimitRow, NativeMcpConnection, NativeMcpRow,
-  NativeScope, NativeSessionRow, NativeTaskRow,
+  NativeScope, NativeSessionRow, NativeSettingRow, NativeTaskRow,
 } from "@cotal-ai/core";
 
 type Json = Record<string, unknown>;
@@ -79,6 +79,26 @@ export function mcpRows(status: unknown, config: unknown, idOf: (name: string) =
     });
   }
   return rows.sort(byTitle);
+}
+
+const SETTINGS = [
+  ["model_verbosity", "response-verbosity", "Response verbosity", new Set<unknown>(["low", "medium", "high"])],
+  ["check_for_update_on_startup", "check-updates-on-startup", "Check for updates on startup", new Set<unknown>([false, true])],
+  ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"])],
+] as const;
+
+/** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump. */
+export function settingRows(answer: unknown, idOf: (setting: string) => string): NativeSettingRow[] {
+  const config = record(record(answer)?.config);
+  if (!config) throw new Error("config/read answered with no configuration");
+  const origins = record(record(answer)?.origins);
+  return SETTINGS.flatMap(([field, setting, title, allowed]) => {
+    const value = config[field];
+    const layer = record(record(origins?.[field])?.name)?.type;
+    if (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer) ||
+      (typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
+    return [{ id: idOf(setting), title, scope: LAYER_SCOPE[layer]!, actions: [], setting, value, editable: false }];
+  });
 }
 
 // ---- extensions ---------------------------------------------------------------------------------

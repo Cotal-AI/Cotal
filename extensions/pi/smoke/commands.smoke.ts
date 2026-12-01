@@ -13,12 +13,14 @@
  *
  * Run: pnpm smoke:pi-commands
  */
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CommandDispatch, MeshAgent } from "@cotal-ai/connector-core";
 import { CommandRefused, type AgentCommand, type AgentTurn } from "@cotal-ai/connector-core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { servedCommands } from "../../connector-core/dist/agent-commands.js";
 import { piCommandDispatcher, piRunsCommands, piSwitchesModels, type PiCommandHost, type PiCommandInfo, type PiSessionView } from "../src/commands.js";
 import { PiDriver, type CotalBatchDetails, type PiContextLike, type PiHost } from "../src/driver.js";
+import { piNativeControls } from "../src/native-controls.js";
 
 let passed = 0;
 let failed = 0;
@@ -33,6 +35,33 @@ const until = async (cond: () => boolean, ms = 2_000): Promise<boolean> => {
   for (let waited = 0; !cond() && waited < ms; waited += 10) await sleep(10);
   return cond();
 };
+
+async function checkNativeSettings(): Promise<void> {
+  const cwd = "/private-pi-fixture", id = "private-session";
+  const file = `${cwd}/journal.jsonl`;
+  let current = id, hasGetter = false;
+  let raw: unknown = { compaction: { enabled: false, other: "/private-value" }, retry: { enabled: true }, private: "private-value" };
+  const ctx = { cwd, sessionManager: { getCwd: () => cwd, getSessionId: () => current, getSessionFile: () => file } } as unknown as ExtensionContext;
+  const host = { getCommands: () => [], setSessionName: () => {} };
+  const native = piNativeControls({
+    host: () => hasGetter ? { ...host, getSettings: () => raw } : host,
+    context: () => ctx, custody: { id, cwd, fresh: false }, idle: () => true,
+  });
+  native.bind(ctx);
+  check("legacy pi does not advertise settings without the embedded getter", !native.kinds.has("settings"));
+  hasGetter = true;
+  const flags = await native.read({ kind: "settings", limit: 2 });
+  const rows = flags.items.map((row) => "setting" in row && [row.setting, row.value, row.scope, row.editable, row.actions]);
+  check("pi projects only the two configured boolean flags, including false, with no raw settings or writes", native.kinds.has("settings") &&
+    same(rows, [["auto-compaction", false, "session", false, []], ["auto-retry", true, "session", false, []]]) && !JSON.stringify(flags).includes("private-"));
+  raw = { compaction: { enabled: "off" } };
+  const blank = await native.read({ kind: "settings", limit: 2 });
+  check("pi omits invalid and absent preferences and changes the view snapshot", blank.items.length === 0 && blank.snapshot !== flags.snapshot);
+  current = "other-session";
+  const refused = await native.read({ kind: "settings", limit: 2 }).then(() => false, () => true);
+  check("pi refuses settings when the launch's native session is no longer open", refused);
+}
+await checkNativeSettings();
 
 const PI_COMMANDS: PiCommandInfo[] = [
   { name: "spike-cmd", source: "extension", description: "an extension command" },

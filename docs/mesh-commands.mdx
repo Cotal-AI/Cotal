@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 60. 47 commands.
+Cluster `ai.cotal.manager`, revision 61. 48 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -69,6 +69,7 @@ Cluster `ai.cotal.manager`, revision 60. 47 commands.
 | [`list-personas`](#manager-list-personas)                 | `manager.read`          | ephemeral | untargeted   |
 | [`show-persona`](#manager-show-persona)                   | `manager.read`          | ephemeral | untargeted   |
 | [`purge`](#manager-purge)                                 | `manager.admin`         | ephemeral | untargeted   |
+| [`set-limits`](#manager-set-limits)                       | `manager.admin`         | ephemeral | untargeted   |
 | [`launch`](#manager-launch)                               | `manager.admin`         | ephemeral | untargeted   |
 | [`resume-preserved`](#manager-resume-preserved)           | `manager.admin`         | ephemeral | untargeted   |
 | [`commit-resume`](#manager-commit-resume)                 | `manager.admin`         | ephemeral | untargeted   |
@@ -4670,6 +4671,64 @@ Output schema:
       "minimum": 0
     },
     "dm": {
+      "type": "integer",
+      "minimum": 0
+    }
+  }
+}
+```
+
+### manager set-limits
+
+Registered declaration:
+
+```json
+{
+  "name": "set-limits",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.admin",
+  "inputDigest": "sha256:456e21853c87363b7b88c137f807c0e2af999990954011293011c1646ebe16f0",
+  "outputDigest": "sha256:409f482ae84a4bc8fa8d9aa1696e0410866d3945f66c4140b0853a219db12ff4"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "maxAgents"
+  ],
+  "properties": {
+    "maxAgents": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "maxAgents",
+    "occupied"
+  ],
+  "properties": {
+    "maxAgents": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120
+    },
+    "occupied": {
       "type": "integer",
       "minimum": 0
     }

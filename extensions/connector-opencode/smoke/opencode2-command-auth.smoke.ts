@@ -63,9 +63,80 @@ import {
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { opencodeConnector } from "../src/extension.js";
+import { openCodeHistoryRows } from "../src/native-history2.js";
+import { nativeHeaders } from "../src/native-rows2.js";
+import { opencodeNative2 } from "../src/native2.js";
 import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
+for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
+  const { dispatcher } = opencodeNative2({
+    api: async () => { throw new Error("catalog admission must not call OpenCode"); },
+    version, signal: new AbortController().signal, profileOwned: false,
+    session: () => undefined, sessionReady: async () => undefined, running: () => false,
+  });
+  const tasks = version === "opencode v2.4.3";
+  check(`${version}: only qualified builds advertise native reads and never shared-profile accounts or writes`,
+    dispatcher.kinds.size === (qualified ? (tasks ? 7 : 6) : 0) && dispatcher.kinds.has("tasks") === tasks &&
+    !dispatcher.kinds.has("accounts") && !dispatcher.actions?.size && (dispatcher.unsupported?.() === undefined) === qualified);
+}
+
+async function checkNativeGoal(): Promise<void> {
+  const sessionId = "ses_private_native_fixture";
+  let current = sessionId, changeSession = false;
+  let output: unknown = { id: "private-native-goal", status: "active", objective: "private objective", reason: "private reason" };
+  const calls: unknown[] = [];
+  const { dispatcher } = opencodeNative2({
+    api: async <T>(path: string, init?: RequestInit): Promise<T> => {
+      calls.push([path, init?.method, init?.body]);
+      if (init?.method === "GET") return { data: { id: sessionId } } as T;
+      if (changeSession) current = "ses_other";
+      return { output } as T;
+    },
+    version: "opencode v2.4.3", signal: new AbortController().signal, profileOwned: false,
+    session: () => current, sessionReady: async () => current, running: () => false,
+  });
+  const query = { kind: "tasks", limit: 1 } as const;
+  const active = await dispatcher.read(query);
+  check("OpenCode reads the goal only through the fixed method on the launch-owned session",
+    JSON.stringify(calls) === JSON.stringify([[`/api/session/${sessionId}`, "GET", undefined],
+      ["/api/rpc/opencode.goal/get", "POST", JSON.stringify({ input: { sessionID: sessionId } })]]));
+  const row = active.items[0];
+  check("the goal row is schema-closed and contains no native goal or session data",
+    active.items.length === 1 && row !== undefined && "taskType" in row && row.taskType === "goal" && row.state === "running" && !row.actions.length &&
+    !JSON.stringify(active).includes("private") && AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "tasks", revision: "test-revision-1234", items: active.items }));
+  output = { id: "private-native-goal", status: "paused" };
+  const paused = await dispatcher.read(query);
+  const pausedRow = paused.items[0];
+  check("a paused goal retains the opaque row id but changes the view",
+    pausedRow !== undefined && "state" in pausedRow && pausedRow.state === "stopped" && pausedRow.id === row?.id && active.snapshot !== paused.snapshot);
+  output = null;
+  check("OpenCode's explicit null goal reads as an empty list", (await dispatcher.read(query)).items.length === 0);
+  output = undefined;
+  check("a missing goal envelope does not read as empty", await dispatcher.read(query).then(() => false, () => true));
+  output = null;
+  changeSession = true;
+  check("a replaced session invalidates a goal read already in flight", await dispatcher.read(query).then(() => false, () => true));
+}
+await checkNativeGoal();
+const historyPaths: string[] = [];
+const historyRows = await openCodeHistoryRows(async (path) => {
+  historyPaths.push(path);
+  return historyPaths.length === 1 ? { cursor: { next: "next-fixture" }, data: [
+    { id: "private-idle-id", type: "idle" },
+    { id: "private-assistant-id", type: "assistant", time: { created: 3 }, content: [
+      { type: "reasoning", text: "private-thought" }, { type: "tool", state: { output: "private-tool-result" } },
+      { type: "text", text: "settled\u001b[0m" },
+    ] },
+    { id: "private-user-id", type: "user", time: { created: 1 }, text: "🟢".repeat(4097), metadata: "private-native-metadata" },
+  ] } : { cursor: {}, data: [] };
+}, "ses-history-fixture", nativeHeaders());
+check("OpenCode history projects only bounded text and uses the native cursor", historyRows.length === 2 &&
+  historyRows[0]?.role === "assistant" && historyRows[0]?.text === "settled [0m" &&
+  historyRows[1]?.role === "user" && historyRows[1]?.cut === true && [...historyRows[1].text].length === 4096 &&
+  historyRows.every((row) => row.actions.length === 0) && !JSON.stringify(historyRows).includes("private-") &&
+  historyPaths.length === 2 && historyPaths[0]?.includes("order=desc") === true && historyPaths[1]?.endsWith("cursor=next-fixture") === true &&
+  AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "history", revision: "test-revision-1234", items: historyRows }));
 const enc = (s: string) => new TextEncoder().encode(s);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const until = async (read: () => boolean, ms = 8000): Promise<boolean> => {
@@ -312,7 +383,7 @@ try {
     COTAL_OWNER: A, COTAL_ACTOR: "cody", COTAL_SENTINEL_CREDS: sentinelFile,
     COTAL_BEARER_CMD: JSON.stringify([process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile]),
     COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${(oc.address() as { port: number }).port}`,
-    COTAL_OPENCODE_VERSION: "opencode v2.0.20",
+    COTAL_OPENCODE_VERSION: "opencode v2.4.3",
     OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: "smoke-secret",
   });
   dispose = await bootPlugin2(ctx);
