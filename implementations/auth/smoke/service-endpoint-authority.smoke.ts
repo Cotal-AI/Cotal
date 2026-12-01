@@ -28,7 +28,7 @@ import { grantActor } from "../src/ledger.js";
 import { fetchIdpJwt, saveIdpSession } from "../src/login.js";
 import { authClientSentinelKey, ensurePinnedIdp, loadOwnerSecret, saveAuthServiceInfo } from "../src/store.js";
 import type { ServiceEndpointHost, ServiceHostRequest, ServiceHostResult } from "../src/service-host-contract.js";
-import { postRemoteServiceAuthority, readRemoteServiceAuthorityInfo } from "../src/service-authority-client.js";
+import { postRemoteServiceAuthority, readRemoteServiceAuthorityInfo, serviceAuthorityUrl } from "../src/service-authority-client.js";
 import { serviceEndpointHostCall } from "../src/service-host-client.js";
 import { mintServiceCallerPayloadObserverCreds } from "../src/service-caller-payload-bootstrap.js";
 import { serviceAuthorityEngineRequestId, serviceHostGranterFor } from "../src/service-endpoint-authority.js";
@@ -46,6 +46,41 @@ const rid = () => randomBytes(16).toString("hex");
 const call = (host: ServiceEndpointHost, req: object): Promise<ServiceHostResult> => host(req as ServiceHostRequest);
 const operator = { kind: "operator", auditId: "fixture-operator" } as const;
 const endpoint = "org.example.orders", reserved = "auth";
+
+/** Forward the real request body and proof through a public mount unrecognizable to the upstream. */
+async function authorityProxy(upstream: string) {
+  const mounts = ["/s/proxy-space", "/issuer/proxy-space", "/unlisted/proxy-space"];
+  const proxy = createServer(async (req, res) => {
+    if (!mounts.some(path => req.url === `${path}/service-endpoint-authority`)) { res.writeHead(404).end(); return; }
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (typeof value === "string" && ["content-type", "authorization", "dpop", "cotal-computer-assertion", "forwarded", "x-forwarded-host"].includes(name)) headers.set(name, value);
+      }
+      const answer = await fetch(serviceAuthorityUrl(upstream), {
+        method: req.method, headers, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}),
+      });
+      res.writeHead(answer.status, Object.fromEntries(answer.headers));
+      res.end(Buffer.from(await answer.arrayBuffer()));
+    } catch { res.writeHead(502).end(); }
+  });
+  const listen = (host: string) => new Promise<void>((resolve, reject) => {
+    const fail = (error: Error) => reject(error);
+    proxy.once("error", fail);
+    proxy.listen(0, host, () => { proxy.off("error", fail); resolve(); });
+  });
+  let host = "[::1]";
+  try { await listen("::1"); }
+  catch (error) {
+    if (!["EAFNOSUPPORT", "EADDRNOTAVAIL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    host = "127.0.0.1";
+    await listen(host);
+  }
+  const origin = `http://${host}:${(proxy.address() as { port: number }).port}`;
+  return { base: origin + mounts[0], alias: origin + mounts[1], unlisted: origin + mounts[2], close: () => new Promise<void>(resolve => proxy.close(() => resolve())) };
+}
 
 /** Use the installed release's HTTP client and parser, not a local copy of its schema. */
 async function releasedClientDenial(module: string, url: string, envelope: object) {
@@ -136,7 +171,7 @@ try {
   process.env.COTAL_HOME = home;
   const signIn = (s: "a" | "b" | "c") => saveIdpSession(home, idpUrl, { token: `session-${s}`, expiresAt: Math.floor(Date.now() / 1000) + 600, sub: `user-${s}` });
   const inputs = { context: { accountPublicKey, lifecycleUid: "life-0" }, space, servers: fx.servers, store: a.store, storeIdentity: a.store.identity,
-    stateDir, publicFace: { port: 0, trustedProxy: false } };
+    stateDir, publicFace: { port: 0, advertisedServer: "wss://broker.example.test", trustedProxy: false } };
   const raw = async (base: string, body: unknown, init: { method?: string; headers?: Record<string, string> } = {}) => {
     const r = await fetch(`${base}/service-endpoint-authority`, { method: init.method ?? "POST", headers: { "content-type": "application/json", ...init.headers },
       ...(init.method === "GET" ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }) });
@@ -626,11 +661,11 @@ try {
   const signProof = (token: string, htu: string, nonce?: string, claims?: object) =>
     new SignJWT({ htu, htm: "POST", iat: Math.floor(Date.now() / 1000), ath: createHash("sha256").update(token).digest("base64url"), ...(nonce ? { nonce } : {}), ...claims })
       .setProtectedHeader({ alg: "EdDSA", typ: "dpop+jwt", jwk: deviceJwk }).setJti(randomUUID()).sign(device.privateKey);
-  const asserted = async (request: ServiceAuthorityRequest, who: "a" | "b", token: string) => postRemoteServiceAuthority(pub, { request, proof: await idpProof(who) }, {
+  const asserted = async (request: ServiceAuthorityRequest, who: "a" | "b", token: string, base = pub) => postRemoteServiceAuthority(base, { request, proof: await idpProof(who) }, {
     computerAssertion: { token, sign: (htu, nonce) => signProof(token, htu, nonce) },
   });
   const pinFile = join(stateDir, "computer-assertion.json");
-  const pin = (path = jwksPath) => writeFileSync(pinFile, JSON.stringify({ issuer: assertionIssuer, jwksUri: `${origin}${path}` }), { mode: 0o600 });
+  const pin = (path = jwksPath, publicAuthorityUrls?: unknown) => writeFileSync(pinFile, JSON.stringify({ issuer: assertionIssuer, jwksUri: `${origin}${path}`, publicAuthorityUrls }), { mode: 0o600 });
   const reqA = machineA, reqB = assertionRequest(), now = Math.floor(Date.now() / 1000);
   const token = await issue("user-a", machineAId, reqA.instanceId, { expiry: now + 18 });
   c.check("N1 the unconfigured authority does not advertise assertions and explicitly refuses an assertion", (await readRemoteServiceAuthorityInfo(pub, space)).computerAssertion === undefined
@@ -800,6 +835,51 @@ try {
       && live.state === "registered" && still.state === "registered" && still.witness.approvalDigest === live.witness.approvalDigest
       && still.snapshot.spec.value.endpointType === "asserted-machine-status", { approval: leftover.state, registered: still.state });
   } else c.check("N17 the operator binds the legacy machine service name", false, binding);
+  const proxy = await authorityProxy(pub);
+  try {
+    const request = assertionRequest(), assertion = await issue("user-a", machineAId, request.instanceId);
+    const htu = serviceAuthorityUrl(proxy.base), aliasHtu = serviceAuthorityUrl(proxy.alias);
+    const absent = await asserted(request, "a", assertion, proxy.base);
+    c.check("P1 a pooled public face refuses the genuine proxy target until it is pinned", denied(absent, "computer-possession-invalid"));
+    pin(jwksPath, [htu.replace(/^http:/, "HTTP:"), aliasHtu, "https://PUBLIC.example.test:443/s/proxy-space/service-endpoint-authority"]);
+    const first = await asserted(request, "a", assertion, proxy.base), alias = await asserted(request, "a", assertion, proxy.alias);
+    const direct = await asserted(request, "a", assertion);
+    c.check("P2 both exact pinned proxy URLs and the public face URL register on the same live authority", first.state === "registered"
+      && alias.state === "registered" && direct.state === "registered" && first.witness.approvalDigest === alias.witness.approvalDigest
+      && direct.witness.approvalDigest === first.witness.approvalDigest, { first: first.state, alias: alias.state, direct: direct.state });
+    const unlisted = await asserted(request, "a", assertion, proxy.unlisted);
+    c.check("P3 another path on the same proxy is refused", denied(unlisted, "computer-possession-invalid"));
+    const envelope = { request, proof: await idpProof("a") };
+    const proofRequest = async (target: string, signedTarget: string, nonce?: string) => raw(target, envelope, { headers: {
+      authorization: `DPoP ${assertion}`, dpop: await signProof(assertion, signedTarget, nonce),
+      forwarded: "host=public.example.test;proto=https", "x-forwarded-host": "public.example.test",
+    } });
+    const challenge = await proofRequest(proxy.base, htu);
+    const cross = await proofRequest(proxy.alias, aliasHtu, challenge.nonce ?? undefined);
+    const used = await proofRequest(proxy.base, htu, challenge.nonce ?? undefined);
+    c.check("P4 a nonce issued for one pinned URL cannot be used at another", challenge.status === 401 && !!challenge.nonce
+      && cross.status === 401 && !!cross.nonce && cross.nonce !== challenge.nonce && used.status === 200);
+    const httpsTarget = "https://public.example.test/s/proxy-space/service-endpoint-authority";
+    const httpsChallenge = await proofRequest(proxy.base, httpsTarget);
+    const httpsProof = await proofRequest(proxy.base, httpsTarget, httpsChallenge.nonce ?? undefined);
+    const localFace = await proofRequest(on.url, httpsTarget);
+    c.check("P4 canonical HTTPS htu passes on the public face but not the private face", !!httpsChallenge.nonce && httpsProof.status === 200
+      && localFace.body.reason === "computer-possession-invalid");
+    pin(jwksPath, [aliasHtu]);
+    const removed = await asserted(request, "a", assertion, proxy.base), retained = await asserted(request, "a", assertion, proxy.alias);
+    c.check("P5 removing one pinned URL takes effect without restarting or affecting the other", denied(removed, "computer-possession-invalid") && retained.state === "registered");
+    c.check("P5 forwarded host headers do not authorize a removed HTTPS target", (await proofRequest(proxy.base, httpsTarget)).body.reason === "computer-possession-invalid");
+    const invalid = ["http://localhost/service-endpoint-authority", "http://public.example.test/service-endpoint-authority", "https://*.example.test/service-endpoint-authority",
+      "https://example.test/*/service-endpoint-authority", "https://user@example.test/service-endpoint-authority", "https://example.test/service-endpoint-authority?x=1",
+      "https://example.test/service-endpoint-authority#frag", "https://example.test/s/proxy-space"];
+    let advertisedInvalid = false;
+    for (const url of invalid) {
+      pin(jwksPath, [url]);
+      advertisedInvalid ||= (await readRemoteServiceAuthorityInfo(pub, space)).computerAssertion !== undefined;
+    }
+    const broken = await proofRequest(pub, serviceAuthorityUrl(pub));
+    c.check("P6 invalid aliases disable support and fail closed for assertions", !advertisedInvalid && broken.status === 503);
+  } finally { pin(); await proxy.close(); }
 } finally {
   await harness?.close().catch(() => {});
   if (prevHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevHome;

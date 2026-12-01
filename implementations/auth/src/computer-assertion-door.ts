@@ -21,13 +21,15 @@ export function computerAssertionDoor(stateDir: string, base: (isPublic: boolean
         throw new ComputerAssertionRefusal("computer-assertion-invalid");
       const token = /^DPoP ([\w.-]+)$/i.exec(auth[0])?.[1];
       if (!token) throw new ComputerAssertionRefusal("computer-assertion-invalid");
-      const evidence = await verifier.verify(token, { ...request, idpIssuer, subject });
+      const { evidence, publicAuthorityUrls, current } = await verifier.verify(token, { ...request, idpIssuer, subject });
       const proof = proofs[0];
       if (!proof) throw new ComputerAssertionRefusal("computer-possession-invalid");
       const target = base(isPublic);
       if (!target) throw new ComputerAssertionRefusal("unavailable");
-      const htu = serviceAuthorityUrl(target), scope = canonicalJson([htu, token, request]);
-      const nonce = await verifyComputerPossession(proof, token, htu, evidence.jkt);
+      const targets = [serviceAuthorityUrl(target), ...(isPublic ? publicAuthorityUrls : [])];
+      const { htu, nonce } = await verifyComputerPossession(proof, token, targets, evidence.jkt);
+      if (!current()) throw new ComputerAssertionRefusal("unavailable");
+      const scope = canonicalJson([htu, token, request]);
       if (nonce === undefined || !challenges.consume(nonce, scope)) return { nonce: challenges.issue(scope) };
       if (evidence.expiresAt <= Math.floor(Date.now() / 1000)) throw new ComputerAssertionRefusal("computer-assertion-expired");
       return { evidence };

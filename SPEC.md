@@ -2240,8 +2240,15 @@ completed after the proof, an unread, unknown or inconsistent record, or a `held
 
 **Asserted machine status.** An opted-in authority GET carries `Cotal-Computer-Assertion: v1`.
 An authority with a usable `computer-assertion.json` echoes the header without changing the JSON
-answer. The pin contains only `issuer` and `jwksUri`, separate from the sign-in IdP pin. A changed
-pin takes effect in place and discards cached keys from the earlier pin. The verifier obtains keys
+answer. The private pin contains `issuer`, `jwksUri`, and optional `publicAuthorityUrls`, separate
+from the sign-in IdP pin. `publicAuthorityUrls` lists complete public authority URLs, including any
+proxy path prefix and the `/service-endpoint-authority` suffix. Each entry must use HTTPS, or HTTP
+with a loopback IP literal. Entries cannot contain wildcards, credentials, queries or fragments.
+The public face accepts a signed `htu` matching its own authority URL or a listed URL after the
+same URL normalization used to derive the request target. It compares the signed string exactly
+and does not use host or forwarding headers. The private face accepts only its own authority URL.
+The list is reread without restart and does not change the discovery bundle. A change to the issuer
+or key-set URL discards cached keys from the earlier pin. The verifier obtains keys
 only from that pinned URL. It caches the key set for up to 300 seconds, does not follow redirects,
 and can refresh on an unknown `kid`. A key-set fetch has a three-second timeout. At least one
 second separates fetch attempts, including after a failure.
@@ -2270,7 +2277,7 @@ canonical machine-status contract before releasing a registration. RFC 9449 poss
 and `nonce`. The authority checks the exact target and the hash of the supplied assertion. The
 proof's `iat` must be newer than 30 seconds ago and no more than five seconds ahead of the
 authority's clock. A nonce expires after 30 seconds and the verifier holds at most 1,024 pending
-nonces. It consumes a nonce once against that assertion and request. A missing or stale nonce can
+nonces. It consumes a nonce once against the signed target, assertion and request. A missing or stale nonce can
 answer 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"` and `DPoP-Nonce`. The client retries
 with the same operation identity and a freshly signed proof. Assertion material never contributes
 to the stable registration request digest.

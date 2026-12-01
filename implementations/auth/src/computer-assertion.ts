@@ -48,28 +48,44 @@ const refuse = (reason: Reason): never => { throw new ComputerAssertionRefusal(r
 
 interface Coordinates { idpIssuer: string; subject: string; space: string; accountPublicKey: string; endpoint: string; instanceId: string }
 export interface VerifiedComputerAssertion { computerId: string; registrationId: number; jkt: string; expiresAt: number }
+interface AssertionPin { issuer: string; jwksUri: string; keys: ReturnType<typeof createRemoteJWKSet>; publicAuthorityUrls: string[] }
+
+function publicAuthorityUrls(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error("invalid public authority URL list");
+  return [...new Set(value.map((item: unknown) => {
+    if (!text(item, 2048) || /[\s*]|%2a/i.test(item)) throw new Error("invalid public authority URL");
+    const url = new URL(item);
+    if (!isCredentialTransportUrl(url) || url.username || url.password || item.includes("?") || item.includes("#")
+      || !url.pathname.endsWith("/service-endpoint-authority")) throw new Error("invalid public authority URL");
+    return url.href;
+  }))].sort();
+}
 
 /** A verifier belongs to one auth context. Its key resolver cannot outlive a change of pin. */
 export function computerAssertionVerifier(stateDir: string) {
-  let cache: { issuer: string; jwksUri: string; keys: ReturnType<typeof createRemoteJWKSet> } | undefined;
+  let cache: AssertionPin | undefined;
   function pin() {
     try {
       const bytes = readLocalRecordSource(join(stateDir, "computer-assertion.json"), 4096, true);
       if (!bytes) { cache = undefined; return undefined; }
       const raw = parse(bytes);
-      if (!object(raw) || Object.keys(raw).sort().join(",") !== "issuer,jwksUri" || !text(raw.issuer, 1024) || !text(raw.jwksUri, 2048))
+      if (!object(raw) || Object.keys(raw).some(key => !["issuer", "jwksUri", "publicAuthorityUrls"].includes(key))
+        || !text(raw.issuer, 1024) || !text(raw.jwksUri, 2048))
         throw new Error("invalid pin");
       const url = new URL(raw.jwksUri), issuer = new URL(raw.issuer);
       if (!isCredentialTransportUrl(url) || !isCredentialTransportUrl(issuer) || url.username || url.password || url.hash
         || issuer.username || issuer.password || issuer.hash || issuer.search) throw new Error("invalid pin URL");
-      if (cache?.issuer === raw.issuer && cache.jwksUri === raw.jwksUri) return cache;
-      cache = { issuer: raw.issuer, jwksUri: raw.jwksUri, keys: pinnedKeys(url) };
+      const targets = publicAuthorityUrls(raw.publicAuthorityUrls);
+      const prior = cache?.issuer === raw.issuer && cache.jwksUri === raw.jwksUri ? cache : undefined;
+      if (prior && prior.publicAuthorityUrls.join("\n") === targets.join("\n")) return prior;
+      cache = { issuer: raw.issuer, jwksUri: raw.jwksUri, keys: prior?.keys ?? pinnedKeys(url), publicAuthorityUrls: targets };
       return cache;
     } catch { cache = undefined; return refuse("unavailable"); }
   }
   return {
     configured: () => pin() !== undefined,
-    async verify(token: string, expected: Coordinates): Promise<VerifiedComputerAssertion> {
+    async verify(token: string, expected: Coordinates) {
       const pinned = pin() ?? refuse("computer-assertion-unsupported");
       if (!compact(token, 4096)) return refuse("computer-assertion-invalid");
       let header: ReturnType<typeof decodeProtectedHeader>;
@@ -85,7 +101,7 @@ export function computerAssertionVerifier(stateDir: string) {
         return refuse("unavailable");
       }
       if (pin() !== pinned) return refuse("unavailable");
-      return assertionClaims(bytes, pinned.issuer, expected);
+      return { evidence: assertionClaims(bytes, pinned.issuer, expected), publicAuthorityUrls: pinned.publicAuthorityUrls, current: () => pin() === pinned };
     },
   };
 }
@@ -128,7 +144,7 @@ export function computerPossessionChallenges() {
   };
 }
 
-export async function verifyComputerPossession(proof: string, token: string, htu: string, jkt: string): Promise<string | undefined> {
+export async function verifyComputerPossession(proof: string, token: string, targets: readonly string[], jkt: string): Promise<{ htu: string; nonce?: string }> {
   if (!compact(proof, 4096)) return refuse("computer-possession-invalid");
   try {
     const h = decodeProtectedHeader(proof), jwk = h.jwk;
@@ -137,9 +153,9 @@ export async function verifyComputerPossession(proof: string, token: string, htu
       || typeof jwk.x !== "string" || !KEY_HASH.test(jwk.x) || await calculateJwkThumbprint(jwk) !== jkt) return refuse("computer-possession-invalid");
     const { payload } = await compactVerify(proof, await importJWK(jwk, "EdDSA"), { algorithms: ["EdDSA"] });
     const p = parse(payload);
-    if (!object(p) || !text(p.jti, 128) || p.htm !== "POST" || p.htu !== htu || p.ath !== hash(token)
+    if (!object(p) || !text(p.jti, 128) || p.htm !== "POST" || typeof p.htu !== "string" || !targets.includes(p.htu) || p.ath !== hash(token)
       || typeof p.iat !== "number" || !Number.isSafeInteger(p.iat) || p.iat > now() + 5 || p.iat <= now() - PROOF_TTL
       || (p.nonce !== undefined && !text(p.nonce, 128))) return refuse("computer-possession-invalid");
-    return p.nonce;
+    return { htu: p.htu, nonce: p.nonce };
   } catch { return refuse("computer-possession-invalid"); }
 }

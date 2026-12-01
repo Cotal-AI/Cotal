@@ -1975,6 +1975,13 @@ approving it. Separate accounts in the same space get separate instances. An ass
 answers Describe and liveness only on its exact instance routes. The account that holds the
 instance controls caller grants for it. Connecting the daemon does not grant caller access.
 
+If the space's auth service is behind a reverse proxy, list its public authority URLs in
+`publicAuthorityUrls` in the private `computer-assertion.json` pin. Include the full path, for
+example `https://spaces.example.com/s/team/service-endpoint-authority`. Use HTTPS, except that
+HTTP is accepted for a loopback IP literal. Give each address separately, without wildcards,
+credentials, query strings or fragments. The service picks up changes without a restart and
+continues to advertise the same address in the discovery bundle.
+
 The background service keeps the device key in `computer-device-key.json` in its protected local
 account records. If that file exists but cannot be used, restore the original key or repair its
 permissions at the reported path. The daemon does not overwrite the file. It obtains
