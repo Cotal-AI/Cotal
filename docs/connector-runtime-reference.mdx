@@ -291,7 +291,7 @@ Pi's also takes `turn` with images and answers `usage`, on every Pi version, and
 Jcode's, Codex's and OpenCode's also take `turn` with images and answer `usage`.
 Codex's, OpenCode's, Jcode's, pi's from 0.84.3 and Claude Code's while its mod runs also switch the model, and so does Hermes's on a managed profile.
 
-The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, setModel }` while it serves the endpoint, so a caller can pick its path before it sends anything.
+The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, setModel, sent, steer, options, setOption, nativeControls, nativeActions }` while it serves the endpoint, so a caller can pick its path before it sends anything.
 `MeshAgent` derives it from the dispatcher, and a connector declares nothing:
 
 - `interrupt` is true when the dispatcher has `interrupt()` and `unsupported()` names no cause.
@@ -309,6 +309,25 @@ At most 8 commands and turns are queued. A queued command has no time bound: it 
 Stopping the agent moves every queued command to `refused` with `unavailable`. A command the harness is still being asked to start stays `taken`, and its outcome leaves with the process.
 The agent remembers the last 32 commands to end, and an older id is `not-found`.
 The states, codes and outcomes are in [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
+
+## Native controls [#native-controls]
+
+The agent's owner reads its harness's native controls with `native-controls`, acts on one offered row with `native-action`, and reads how far an action got with `native-action-state`.
+The rows are typed per kind: `mcp`, `extensions`, `sessions`, `history`, `checkpoints`, `tasks`, `accounts`, `limits`, `rules`, `hooks` and `settings`. `kind: "catalog"` lists the kinds a seat serves.
+They are served only on a mesh that authenticates the owner, and only the owner calls them.
+
+A connector opts in with a `native` dispatcher on its `commands` option:
+
+- `kinds` names the kinds it reads, and `actions` the actions it carries out. A row may offer only an action of its own kind that `actions` lists.
+- `read({ kind, resourceId?, position?, limit })` returns one page, `{ snapshot, items, next? }`. `snapshot` names the native view the page came from, and `next` is the connector's own position for the following page. The runtime turns them into the wire's revision and cursor, and refuses a page whose rows break the row schema as `internal`. A rejection reaches the caller as `unavailable`, never as an empty page.
+- `act(request, settle)`, optional, carries out one action on a row of the latest revision. It resolves `applied`, `applying`, `authorizing` with a sign-in link, or `preview` for `checkpoint-preview`. It throws `NativeRefused` when the harness proved nothing changed. Any other throw leaves the outcome `unknown`. For `applying`, `authorizing` or an unknown outcome, it later calls `settle` once with `applied` or a typed refusal.
+- `unsupported()`, optional, names why the connector serves no native controls now.
+- `watchNative(changed)`, optional, is called once. The connector calls `changed` after each native change it can detect. Every earlier revision is then stale.
+
+The runtime checks the runtime pin, the latest revision, the row and its offer before it calls `act`, and runs one action per seat at a time.
+An action that the harness has not answered within 10 seconds reads `unknown` and keeps that slot until `settle` is called.
+Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
+No connector in this release has a native dispatcher.
 
 ## Commands before launch [#commands-before-launch]
 
