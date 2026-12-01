@@ -989,6 +989,9 @@ try {
     check("H3 a relative home refuses USAGE_INVALID naming an absolute path", r3.status === 1 && r3.doc.error?.code === "USAGE_INVALID" && /absolute/i.test(r3.doc.error?.message ?? ""), { status: r3.status, doc: r3.doc });
     const r4 = await cli(["serve", "--daemon-home", home, "--json"]);
     check("H3 the Cotal home itself refuses USAGE_INVALID naming the Cotal home", r4.status === 1 && r4.doc.error?.code === "USAGE_INVALID" && /Cotal home/.test(r4.doc.error?.message ?? ""), { status: r4.status, doc: r4.doc });
+    const plain = await builtCli(["serve", "--daemon-home", home, "--plain"]);
+    const remedy = r4.doc.error?.remedy;
+    check("H3 both formats distinguish the default daemon from a separate one", !!remedy && remedy.includes("omit --daemon-home and its value to use the default daemon") && remedy.includes("separate private directory") && plain.status === 1 && plain.err.replace(/\s+/g, " ").includes(remedy));
     check("H3 and no lock was created in the Cotal home", !existsSync(lockFile(home)));
     check("H3 the four refusals created 0 runtime entries", JSON.stringify(runtimeEntries()) === JSON.stringify(before), { before, after: runtimeEntries() });
   });
