@@ -158,6 +158,7 @@ interface WindowsTaskService extends NativeService {
   readonly pendingEnd: boolean;
   /** Start only an enabled idle task, never overriding an operator disable. */
   startEnabled(receipt: UnitReceipt): void;
+  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: () => void): void;
   prepareStop(receipt: UnitReceipt): void;
   finishStop(receipt: UnitReceipt): Promise<void>;
 }
@@ -209,14 +210,16 @@ function personTaskControls(
   pending: { current: boolean },
 ): Pick<WindowsTaskService, "start" | "stop" | "prepareStop" | "finishStop" | "restart"> {
   return {
-    start(receipt, resume = false) {
+    start(receipt, resume = false, beforeMutation) {
       const task = owned(receipt, true);
       if (!task.present) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the recorded scheduled task is absent; no replacement task was created");
       // Only the person's start asks to resume. A plain start never enables a task they stopped.
       // A disabled task that still has an instance is refused either way: ending one is not what a start does.
       if (!task.enabled && !(resume && task.instances === 0)) throw new CommandFailure("refused", "CONFLICT", resume ? "the disabled owned task still has native instances; startup was refused" : "the owned task is disabled; startup did not enable it");
+      if (task.instances !== 0) return;
+      beforeMutation?.();
       if (resume && !task.enabled) enable(receipt);
-      if (task.instances === 0) step(["/Run", "/TN", receipt.unit]);
+      step(["/Run", "/TN", receipt.unit]);
     },
     async stop(receipt) {
       disableOwned(receipt, owned, step);
