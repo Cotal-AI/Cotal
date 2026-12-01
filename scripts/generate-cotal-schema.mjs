@@ -84,6 +84,8 @@ const presenceNative = definitions.PresenceNativeControls;
 if (!presenceNative?.properties?.seq) throw new Error("expected PresenceNativeControls with seq");
 presenceNative.properties.seq.type = "integer";
 presenceNative.properties.seq.minimum = 0;
+// The counter is a hint and carries nothing else: no row, state or link may ride beside `seq`.
+presenceNative.additionalProperties = false;
 
 const sleepAt = definitions.Presence?.properties?.sleep?.properties?.at;
 if (!sleepAt) throw new Error("expected Presence.sleep.at");

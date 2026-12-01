@@ -57,6 +57,18 @@ const SAVED_REFUSALS: Record<string, { text: string; action: string; label: stri
 };
 const RAW = /`|\bcotal [a-z]|https?:\/\/|\bdaemon\b|\bManager\b|inspect |;/;
 
+test("only a structured Windows deferred-activation refusal offers background service Restart", () => {
+  const row = { space: "mine", desired: true, observed: "refused", lastRefusal: "An arbitrary service diagnostic." };
+  const deferred = { ...row, windowsActivationDeferred: true as const };
+  assert.deepEqual(spaceRowRefusal(deferred), {
+    text: "The installed release takes effect the next time the background service starts.",
+    action: "restart-service",
+    label: "Restart background service",
+  });
+  assert.equal(spaceRowRefusal({ ...row, lastRefusal: "The installed release takes effect the next time the background service starts." }).action, "check");
+  assert.equal(spaceRowRefusal({ ...row, lastRefusal: "an update is in progress, retry in a minute" }).action, "check");
+});
+
 test("each saved space refusal shows one plain sentence and one action, never the service's text", () => {
   const row = { space: "mine", desired: true, observed: "not-requested" };
   const views = Object.entries(SAVED_REFUSALS).map(([lastRefusal, expected]) => [spaceRowRefusal({ ...row, lastRefusal }), expected] as const);

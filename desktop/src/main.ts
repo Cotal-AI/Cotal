@@ -12,7 +12,7 @@ import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
-import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
+import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, restartServiceFromSpace, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
 
@@ -861,13 +861,14 @@ function spaceRow(space: string, state: string, testId: string): HTMLLIElement {
   detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
-  const fix = accountRow && (accountRow.lastRefusal || recovery) ? spaceRowRefusal(accountRow) : undefined;
+  const fix = accountRow && (accountRow.lastRefusal || accountRow.windowsActivationDeferred === true || recovery) ? spaceRowRefusal(accountRow) : undefined;
   const label = fix?.label ?? (restore ? "Add" : "Remove");
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {
     if (fix?.action === "recover" && recovery) { if (window.confirm(`Move ${name.textContent} to the account you're signed in with?`)) void rowAction(space, false, recovery); }
     else if (fix?.action === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
     else if (fix?.action === "apps") openApps();
+    else if (fix?.action === "restart-service") { openSettings(); restartServiceFromSpace(); }
     else if (fix?.action === "check") void action(refresh);
     else if (fix?.action === "remove") { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }
     else void rowAction(space, restore);

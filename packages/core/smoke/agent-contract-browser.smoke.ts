@@ -27,7 +27,7 @@ const src = (file: string) => fileURLToPath(new URL(`../src/${file}`, import.met
 /** The packages a browser bundle of the subpath may hold. json-canonicalize is RFC 8785 in plain JS. */
 const ALLOWED_PACKAGES = new Set(["json-canonicalize"]);
 /** Revision 11's closure digest: the node-free schema module and the compiled one must agree on it. */
-const REVISION_11_CLOSURE = "sha256:d926c6f8364acc96d8d3bee4c91babdabf538e0f0ed09b515d8ddab941ef0f08";
+const REVISION_11_CLOSURE = "sha256:b3a913dac613bf25c36506462469302cc58c3ddcbc1388e6a06dc0301caa0a1f";
 
 function packagesIn(meta: Metafile): string[] {
   const names = new Set<string>();

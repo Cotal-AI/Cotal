@@ -247,6 +247,8 @@ function loadTrustOrThrow(root: string, space: string): SpaceAuth | undefined {
   try {
     return loadSpaceAuth(authDir(root), space);
   } catch (e) {
+    if (projectRootProblem(root) === "not-directory")
+      throw new MeshTargetError("unreadable-auth", `the registered project path ${root} is not a directory`, { space, root, rootProblem: "not-directory" }, { cause: e });
     throw new MeshTargetError("unreadable-auth", (e as Error).message, { space, root, ...(isCommandFailure(e) && e.remedy ? { trustRemedy: e.remedy } : {}) });
   }
 }
@@ -317,6 +319,10 @@ export function targetFromEntry(m: MeshEntry, server: string, source: MeshTarget
     // the stale entry and fail loud rather than connect wrong.
     if (!auth) {
       const found = listSpaceAccounts(authDir(m.root));
+      if (found.includes(m.space))
+        throw new MeshTargetError("unreadable-auth", "the space account is present but its static trust is incomplete; the registration was kept", {
+          space: m.space, root: m.root, trustRemedy: "check the broker trust in the registered project directory; if it is missing, restore the matching record from backup and retry",
+        });
       if (found.length) {
         const removed = readOnly ? false : pruneMesh(m.space);
         throw new MeshTargetError(

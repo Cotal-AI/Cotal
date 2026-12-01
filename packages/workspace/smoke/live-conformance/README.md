@@ -23,8 +23,9 @@ writes `provider-requests.jsonl`, one line per request the provider received.
 | `COTAL_LIVE_VARIANT_<HARNESS>` | On the real route, the variant (reasoning effort) cell 11's seat launches with, as `cotal spawn --variant` takes it. Some models return reasoning only at a higher effort, and a seat launched without one runs the model's default. The cell's detail names the variant. |
 | `COTAL_LIVE_HARNESSES=codex,pi` | Pick harnesses: `codex`, `opencode`, `pi`, `hermes`, `claude`, `jcode` or the opt-in `claude-structured`. |
 | `COTAL_LIVE_CELLS=1,3,15` | Pick cells. |
+| `COTAL_LIVE_OPEN_MESH=1` | Use an open mesh instead of the default static-auth mesh to verify native control refusals. |
 | `COTAL_LIVE_SKIP_BUILD=1` | Use the tree as built. |
-| `COTAL_LIVE_STATIC_AUTH=1` | Use a sandbox-local static-auth mesh and the restricted owner caller. Required for pi's native control cells. |
+| `COTAL_LIVE_STATIC_AUTH=1` | Use a sandbox-local static-auth mesh and check native owner admission against a restricted observer. |
 | `COTAL_LIVE_KEEP=1` | Keep the sandbox (`$TMPDIR/cotal-live-*`) for its logs. |
 
 Each run is a sandbox: HOME, `XDG_CONFIG_HOME`, `COTAL_HOME` and `TMPDIR` all sit under one scratch
@@ -66,6 +67,26 @@ cannot show it, with the reason).
 23. Stock pi refuses native task reads.
 24. pi refuses a native read pinned to another runtime and races two owner rename requests. One native journal entry changes and other sessions stay unchanged.
 25. Structured Claude Code receives a native image and uses its Cotal tools. Owner text stays private, and terminal and steer requests are refused.
+
+OpenCode uses the same native cell numbers:
+
+16. The native catalog lists the qualified read kinds, each returns closed rows, and a second owner connection agrees. An open mesh or an unqualified binary refuses discovery.
+17. The owner's native session read redacts the native title, and the restricted observer cannot call the read. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
+18. OpenCode reads the connection state of a configured MCP server and an unavailable server, without offering writes.
+19. OpenCode pages its plugins and skills with stable, distinct row IDs.
+20. Two OpenCode seats each read just their own current session. Saved-session launch and fork are not offered.
+21. OpenCode refuses the unserved checkpoint view.
+22. OpenCode reads its settings, session permission rules and an empty native credential inventory without offering edits.
+23. OpenCode refuses the unserved task view.
+24. OpenCode refuses a stale runtime, an unsupported write, and a state read for an unseen key.
+
+Run the OpenCode native cases on a machine with `@opencode/cli@2.0.20` on `PATH`:
+
+```sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=opencode COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24 packages/workspace/smoke/live-conformance/run.sh
+```
+
+The scripted provider route creates the MCP, skill and settings fixtures in a private sandbox. It needs no provider credential.
 
 ## The scripted provider
 

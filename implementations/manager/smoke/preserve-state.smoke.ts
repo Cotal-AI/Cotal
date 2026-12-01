@@ -755,6 +755,35 @@ let openInventory: ManagerResumeAgent;
     !refused.ok && /do not enforce fixed values for approval-policy, sandbox \(fixedOptions\)/.test(JSON.stringify(refused)), JSON.stringify(refused));
 }
 
+// A batch checks each seat's `launchOptions["seat-mode"]` at preflight and again just before that
+// seat launches, against the connector as it is then: seats launch one after another, and the
+// harness can change in between, so a mode the connector stopped offering is refused, not launched.
+{
+  let offered = [{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }];
+  const moded: Connector = { kind: "connector", name: "preserve-moded", seatModes: () => offered, buildLaunch: () => ({ command: "true", args: [] }) };
+  registry.register(moded);
+  const modedPersona = join(root, "personas", "moded.md");
+  mkdirSync(dirname(modedPersona), { recursive: true });
+  writeFileSync(modedPersona, "---\nname: worker\nlaunchOptions:\n  seat-mode: interactive\n---\nworker persona\n");
+  const entry = (name: string): ManagerResumeAgent => ({
+    ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) },
+    launch: { ...openInventory.launch, connector: "preserve-moded", source: { kind: "persona", ref: "worker", configPath: modedPersona, configSha256: digest(modedPersona) } },
+    dependencies: [modedPersona],
+  });
+  const started: string[] = [];
+  const manager = managerWith((name) => {
+    started.push(name);
+    // The harness changes while the first seat starts: it offers only its structured mode now.
+    if (name === "moded_first") offered = [{ id: "structured", label: "Structured" }];
+    return fakeHandle(name);
+  });
+  const result = await manager.resumePreserved(inventoryOf(entry("moded_first"), entry("moded_second")));
+  const second = result.agents.find(({ name }) => name === "moded_second")?.reply;
+  check("a batch re-checks the seat mode before each launch and refuses one the connector no longer offers",
+    !result.ok && started.join(",") === "moded_first" && second?.ok === false && /offers seat modes "structured" on this host, not "interactive"/.test(second.error ?? ""),
+    JSON.stringify({ started, result }));
+}
+
 // A manager replacement after the coordinator fsyncs commit evidence re-adopts the inventory,
 // returns the exact same token, and can finalize without releasing cleanup early.
 {

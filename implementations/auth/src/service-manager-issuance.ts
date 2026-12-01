@@ -178,6 +178,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
             });
           }
           if (r.operation === "session") {
+            assertCurrentManagerGate(existing, r.instanceId, undefined, owner, "manager-service session");
             const expectedProof = remoteManagerRegistrationProof(owner, registration);
             if (r.registrationProof !== expectedProof)
               throw new EpEnvelopeError("permission-denied", "manager-service session proof does not match this owner/lifecycle");
@@ -197,6 +198,7 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
             return { credentials };
           }
           if (r.operation === "transferReader") {
+            assertCurrentManagerGate(existing, r.instanceId, undefined, owner, "manager-service transfer reader");
             const expectedProof = remoteManagerRegistrationProof(owner, registration);
             if (r.registrationProof !== expectedProof)
               throw new EpEnvelopeError("permission-denied", "manager-service transfer reader proof does not match this owner/lifecycle");

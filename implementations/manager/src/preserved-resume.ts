@@ -899,9 +899,10 @@ export class PreservedResume {
     return undefined;
   }
 
-  /** Re-verify retained authority and connector executable availability before launching a prepared
-   *  batch entry across earlier seats' sequential readiness waits. */
-  private async recheckPreparedResume(entry: ManagerResumeAgent): Promise<string | undefined> {
+  /** Re-verify retained authority, connector executable availability and the seat mode against the
+   *  connector and runtime as they are now, before launching a prepared batch entry across earlier
+   *  seats' sequential readiness waits. */
+  private async recheckPreparedResume(entry: ManagerResumeAgent, prepared: PreparedResume): Promise<string | undefined> {
     let connector: Connector;
     try {
       await this.validateRetainedAuthority(entry);
@@ -911,7 +912,12 @@ export class PreservedResume {
     }
     await this.parts.connectorInventory.refreshConnectors(connector.name, true);
     const harness = this.parts.harnessResolution.launchHarness(connector);
-    return "refusal" in harness ? harness.refusal : undefined;
+    if ("refusal" in harness) return harness.refusal;
+    try {
+      return seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries);
+    } catch (e) {
+      return rejectionText(e);
+    }
   }
 
   /** Validate/relaunch one retained inventory entry. Called through resumePreserved so all records
@@ -946,7 +952,7 @@ export class PreservedResume {
         return { ok: false, error: `${this.parts.namesCapacity.capacityRefusal(occupancy)}; same-principal resume refused` };
       const cached = prepared?.get(entry.name);
       if (!preflightOnly && cached) {
-        const refusal = await this.recheckPreparedResume(entry);
+        const refusal = await this.recheckPreparedResume(entry, cached);
         if (refusal !== undefined) return { ok: false, error: refusal };
         return this.launchPreparedResume(entry, cached, batchReserved, supervised);
       }
