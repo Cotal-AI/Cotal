@@ -2,7 +2,7 @@ import type { NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
 import type { NativeDispatcher, NativeReadQuery } from "@cotal-ai/connector-core";
 import type { OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
-import { openCodeHistoryRows } from "./native-history2.js";
+import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
 import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
 
 interface Deps {
@@ -40,7 +40,10 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
   const readers = nativeReaders(deps, header);
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
   if (version) kinds.add("history");
-  if (version === "2.4.3") kinds.add("tasks");
+  if (version === "2.4.3") {
+    kinds.add("tasks");
+    kinds.add("checkpoints");
+  }
   let generation = 0;
   let changed: (() => void) | undefined;
   return {
@@ -55,7 +58,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
           try { return await deps.api(path, { ...init, redirect: "error", signal }, READ_MS, MAX_JSON_BYTES); }
           catch { throw new Error("OpenCode could not read this native view"); }
         };
-        if (query.kind === "history") return historyPage(deps, header, readNative, query, () => generation);
+        if (query.kind === "history" || query.kind === "checkpoints") return historyPage(deps, header, readNative, query, () => generation);
         if (query.kind === "tasks") {
           const sessionID = identity((await ownedSession(deps, readNative, ROUTES.sessions[0])).id);
           // OpenCode's plugin RPC uses POST for reads. Neither method nor session comes from the caller.
@@ -69,7 +72,8 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
     event(ev) {
       const session = deps.session();
       const sessionChanged = session && ev.durable?.aggregateID === session &&
-        (ev.type === "session.updated" || ev.type.startsWith("session.execution."));
+        (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
+          (version === "2.4.3" && ev.type.startsWith("session.revert.")));
       const directory = deps.mcpDirectory?.();
       const mcpChanged = version === "2.4.3" && ev.type === "mcp.status.changed" && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
@@ -165,12 +169,15 @@ async function historyPage(deps: Deps, header: Header, get: Get, query: NativeRe
   if (deps.running()) throw new Error("OpenCode cannot snapshot a running session's history");
   const before = await ownedSession(deps, get, ROUTES.sessions[0]);
   const id = identity(before.id);
-  if (query.resourceId !== sessionHeader(header, id).id) throw new Error("OpenCode only reads the seat's listed session");
+  const sessionRowId = sessionHeader(header, id).id;
+  const checkpoints = query.kind === "checkpoints";
+  if (!checkpoints && query.resourceId !== sessionRowId) throw new Error("OpenCode only reads the seat's listed session");
+  if (checkpoints && before.revert != null) throw new Error("OpenCode has a staged revert");
   const updatedAt = time(object(before.time).updated);
   if (updatedAt === undefined) throw new Error("OpenCode has not confirmed the session history revision");
-  const rows = await openCodeHistoryRows(get, id, header);
+  const rows = checkpoints ? await openCodeCheckpointRows(get, id, sessionRowId, header) : await openCodeHistoryRows(get, id, header);
   const after = await ownedSession(deps, get, ROUTES.sessions[0]);
-  if (after.id !== id || deps.running() || generation() !== observed || time(object(after.time).updated) !== updatedAt) {
+  if (after.id !== id || deps.running() || generation() !== observed || time(object(after.time).updated) !== updatedAt || (checkpoints && after.revert != null)) {
     throw new Error("OpenCode history changed during the read");
   }
   return page(rows, query);
