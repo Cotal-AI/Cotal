@@ -69,22 +69,28 @@ function invocationUnit(invocationId: string, runner: SystemctlRunner): UnitProp
   return undefined;
 }
 
-/**
- * Warn when background up is the current main process of a systemd service. The native
- * invocation and main PID must both match; inherited terminal/scope metadata is not ownership.
- * Inspection failure leaves this advisory unavailable and never changes startup or a unit.
- */
-export function detachedSystemdSupervisionWarning(
+/** A systemd service owns this launcher only when both the invocation and main PID match. */
+export function owningSystemdUnit(
   env: NodeJS.ProcessEnv = process.env,
   runner: SystemctlRunner = realSystemctl,
   pid: number = process.pid,
-): string | undefined {
+): (UnitProperties & { Id: string }) | undefined {
   const invocationId = env.INVOCATION_ID?.trim();
   if (!invocationId || !/^[0-9a-f]{32}$/i.test(invocationId) || !Number.isSafeInteger(pid) || pid <= 0) return undefined;
 
   const unit = invocationUnit(invocationId, runner);
   if (!unit?.Id || !/^[-A-Za-z0-9_.@:]+[.]service$/.test(unit.Id) || !unit.MainPID || !/^[1-9][0-9]*$/.test(unit.MainPID) || Number(unit.MainPID) !== pid) return undefined;
+  return { ...unit, Id: unit.Id };
+}
 
+/** Warn without changing background startup or unit configuration. */
+export function detachedSystemdSupervisionWarning(
+  env: NodeJS.ProcessEnv = process.env,
+  runner: SystemctlRunner = realSystemctl,
+  pid: number = process.pid,
+): string | undefined {
+  const unit = owningSystemdUnit(env, runner, pid);
+  if (!unit) return undefined;
   const shape = unit.Type === "oneshot" && unit.RemainAfterExit === "yes" ? " is Type=oneshot with RemainAfterExit=yes and" : "";
   return `! systemd unit ${unit.Id}${shape} tracks this background launcher; its exit is not a stack-liveness receipt. Use \`cotal up --foreground\` when this unit must own the native stack lifetime. See "${DETACHED_SUPERVISION_DOC_SECTION}" at https://docs.cotal.ai/docs/run-a-mesh/#supervising-the-detached-stack.`;
 }
