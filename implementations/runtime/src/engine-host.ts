@@ -14,8 +14,8 @@
  *     zero-endowment Compartment the engine suite grades. The host retains the bundled entry
  *     at initialization so a fresh worker does not need the old files. Evaluating the module in
  *     this process would either lock down the daemon's own realm or skip confinement,
- *     and both are decisions nobody made. A missing artifact is a loud refusal naming the build
- *     step, never a quiet fall back to the walker.
+ *     and both are decisions nobody made. A missing, unreadable or mismatched retained entry
+ *     stops initialization and names the file and build step.
  *
  *   - WHERE THE EFFECTS LIVE. The driver's handler is a live object (sockets, a mesh client, a
  *     lease-bound appender), so the run uses the BRIDGED route: handler and durable store stay in
@@ -31,7 +31,8 @@
  * into an error carrying the same name, code and message it failed with inside the thread.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   EffectError,
@@ -93,28 +94,30 @@ interface EngineHostRequest {
   readonly onLog?: (line: { readonly scope: string; readonly values: readonly unknown[] }) => void;
 }
 
-function captureWorkerEntry(): URL | undefined {
+function captureWorkerEntry(): URL {
+  let file = "@cotal-ai/lang/dist/engine/worker-entry.retained.js";
   try {
     const entry = import.meta.resolve("@cotal-ai/lang/engine/worker-entry");
-    const bytes = readFileSync(new URL("worker-entry.retained.js", entry));
-    return new URL(`data:text/javascript;base64,${bytes.toString("base64")}`);
-  } catch { return undefined; }
+    file = fileURLToPath(new URL("worker-entry.retained.js", entry));
+    const bytes = readFileSync(file);
+    const newline = bytes.indexOf(0x0a);
+    const { version } = JSON.parse(readFileSync(new URL("../../package.json", entry), "utf8"));
+    const code = bytes.subarray(newline + 1);
+    const digest = createHash("sha256").update(code).digest("hex");
+    if (newline < 0 || !code.length || typeof version !== "string" || !version.trim()
+      || bytes.subarray(0, newline).toString("utf8") !== `// retained worker ${JSON.stringify(version)} ${digest}`)
+      throw new Error("the artifact does not match the installed language package or its build checksum");
+    return new URL(`data:text/javascript;base64,${code.toString("base64")}`);
+  } catch (cause) {
+    throw new Error(`Could not load the retained workflow worker at ${file}. Rebuild it with \`pnpm --filter @cotal-ai/lang build\` or reinstall the release.`, { cause });
+  }
 }
 
 const capturedWorkerEntry = captureWorkerEntry();
 
-/** Use the retained stock entry, or the compiled file for builds without the bundled artifact. */
+/** Use the stock entry captured and checked at host initialization. */
 export function resolveWorkerEntry(): URL {
-  if (capturedWorkerEntry !== undefined) return capturedWorkerEntry;
-  const url = new URL(import.meta.resolve("@cotal-ai/lang/engine/worker-entry"));
-  if (!existsSync(fileURLToPath(url))) {
-    throw new Error(
-      `the compiled engine's worker entry is not built: ${fileURLToPath(url)} does not exist. ` +
-        `The version-2 engine runs only the compiled artifact (its thread cannot load TypeScript sources); ` +
-        `build it with \`pnpm --filter @cotal-ai/lang build:emit\`.`,
-    );
-  }
-  return url;
+  return capturedWorkerEntry;
 }
 
 /**

@@ -148,7 +148,7 @@ loaded generation without stopping seats, including when the machine daemon is r
 Plain `cotal update` retains that generation while reconciling the installed connectors.
 Core goal reconciliation and admission-store creation use code loaded with the process.
 An already loaded seat package keeps its native helper available if the old release files are removed.
-The workflow host retains its stock worker code before the first run needs it.
+The workflow host retains its stock worker code at startup. It does not start if the retained worker file is missing, unreadable, or does not match the installed workflow language package.
 For new launches, the Manager loads installed connectors and runtimes on demand from the selected
 extension manifest. It checks generation pins only for first-party extensions.
 On Linux, an already-current installed package closure reports the same retained

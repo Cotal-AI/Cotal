@@ -4,6 +4,21 @@ import { realpathSync, readFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Node visits these forwarding entry points and type-only files, but esbuild emits no code for
+// them. Keep the exception exact so another file dropping out of the bundle fails the build.
+const zeroPayload = [
+  "@endo/cache-map/index.js",
+  "@endo/env-options/index.js",
+  "@endo/immutable-arraybuffer/shim.js",
+  "ses/index.js",
+  "ses/src/error/internal-types.js",
+  "ses/src/error/types.js",
+];
+
+function dependencyPath(path) {
+  return path.replaceAll(sep, "/").split("/node_modules/").at(-1);
+}
+
 const traceLoader = `
 import { appendFileSync } from "node:fs";
 let log;
@@ -27,7 +42,7 @@ await assert.rejects(import(entry), { message: "cotal-lang engine worker: no par
 for (const path of Object.keys(createRequire(entry).cache)) appendFileSync(log, JSON.stringify(pathToFileURL(path).href) + "\\n");
 `;
 
-export function assertWorkerGraph(root, scratch, inputPaths) {
+export function assertWorkerGraph(root, scratch, outputInputs) {
   const entry = new URL("dist/engine/worker-entry.js", root).href;
   const log = join(scratch, "worker-modules.jsonl");
   const loader = `data:text/javascript,${encodeURIComponent(traceLoader)}`;
@@ -41,15 +56,17 @@ export function assertWorkerGraph(root, scratch, inputPaths) {
     .map(line => canonical(fileURLToPath(JSON.parse(line))))
     // The build embeds the manifest version in the bundled artifact instead of loading the file.
     .filter(path => path !== manifest);
-  const bundledPaths = inputPaths.map(path => {
+  const bundledPaths = Object.entries(outputInputs).filter(([, input]) => input.bytesInOutput > 0).map(([path]) => {
     if (path.startsWith("src/") || path.startsWith("src\\")) {
       path = join("dist", path.slice(4).replace(/\.ts$/, ".js"));
     }
     return canonical(resolve(directory, path));
   });
   const keys = paths => [...new Set(paths.map(path => relative(directory, path).split(sep).join("/")))].sort();
-  const stockKeys = keys(nodePaths);
-  assert.deepEqual(keys(bundledPaths), stockKeys, "bundled and unbundled worker module sets differ");
+  const stockKeys = keys(nodePaths), bundledKeys = keys(bundledPaths);
+  const missing = stockKeys.filter(path => !bundledKeys.includes(path));
+  assert.deepEqual(missing.map(dependencyPath).sort(), zeroPayload, "unexpected stock modules have no bytes in the bundle");
+  assert.deepEqual(bundledKeys, stockKeys.filter(path => !missing.includes(path)), "bundled output contains unexpected file modules");
   const sesRoots = paths => [...new Set(paths.flatMap(path => {
     const parts = path.split(sep), index = parts.lastIndexOf("ses");
     return parts[index - 1] === "node_modules" ? [parts.slice(0, index + 1).join(sep)] : [];
@@ -58,5 +75,5 @@ export function assertWorkerGraph(root, scratch, inputPaths) {
   assert.equal(ses.length, 1, "unbundled worker must load exactly one SES package");
   assert.deepEqual(sesRoots(bundledPaths), ses, "bundled worker must use the same SES package");
   const { version } = JSON.parse(readFileSync(join(ses[0], "package.json"), "utf8"));
-  console.log(`workflow worker graph: ${stockKeys.length} modules match, SES ${version}`);
+  console.log(`workflow worker graph: ${bundledKeys.length} emitted modules match, ${missing.length} zero-payload modules, SES ${version}`);
 }

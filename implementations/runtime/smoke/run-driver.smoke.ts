@@ -14,7 +14,7 @@
  * Run: pnpm smoke:runtime-run-driver   (needs nats-server on PATH; part of smoke:ci)
  */
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -51,32 +51,69 @@ function checkPrunedWorker(): void {
       for (const name of Object.keys(manifest.dependencies ?? {})) {
         const link = join(root, "node_modules", name);
         mkdirSync(dirname(link), { recursive: true });
-        symlinkSync(redirects[name] ?? join(source, "node_modules", name), link, "junction");
+        const dependency = redirects[name] ?? join(source, "node_modules", name);
+        if (label === "lang") cpSync(realpathSync(dependency), link, { recursive: true });
+        else symlinkSync(dependency, link, "junction");
       }
       return root;
     };
     const lang = release(resolve(import.meta.dirname, "../../../packages/lang"), "lang");
     const runtime = release(resolve(import.meta.dirname, ".."), "runtime", { "@cotal-ai/lang": lang });
     const url = (root: string, file: string) => JSON.stringify(pathToFileURL(join(root, file)).href);
-    const script = join(scratch, "pruned.mjs");
-    writeFileSync(script, `
+    const host = url(runtime, "dist/engine-host.js");
+    const run = (label: string, code: string) => {
+      const script = join(scratch, `${label}.mjs`);
+      writeFileSync(script, code);
+      const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+      return spawnSync(process.execPath, [script], {
+        env: { ...cleanEnv, HOME: scratch, COTAL_HOME: join(scratch, "home"), XDG_CONFIG_HOME: join(scratch, "config"), DO_NOT_TRACK: "1" },
+        encoding: "utf8", timeout: 15_000, windowsHide: true,
+      });
+    };
+    const artifact = join(lang, "dist/engine/worker-entry.retained.js");
+    const original = readFileSync(artifact);
+    const expectRefusal = (label: string) => {
+      const result = run(label, `await import(${host});`);
+      c(`the host refuses a ${label} retained worker at initialization`, result.status === 1
+        && /Could not load the retained workflow worker at .*worker-entry\.retained\.js/.test(result.stderr), result.error?.message ?? result.stderr.slice(-4000));
+    };
+    rmSync(artifact);
+    expectRefusal("missing");
+    mkdirSync(artifact);
+    expectRefusal("unreadable");
+    rmSync(artifact, { recursive: true });
+    writeFileSync(artifact, Buffer.concat([original, Buffer.from("\n// corrupt")]));
+    expectRefusal("corrupt");
+    writeFileSync(artifact, original);
+    const manifest = join(lang, "package.json"), manifestBytes = readFileSync(manifest);
+    writeFileSync(manifest, JSON.stringify({ ...JSON.parse(manifestBytes.toString()), version: "0.0.0-different" }));
+    expectRefusal("mismatched");
+    writeFileSync(manifest, manifestBytes);
+    const result = run("pruned", `
       import assert from "node:assert/strict";
-      import { rmSync } from "node:fs";
+      import { existsSync, rmSync } from "node:fs";
       import { SimHandler, resolvePins, ENGINE_LANGUAGE_VERSION } from ${url(lang, "dist/index.js")};
-      import { runOnHostedEngine } from ${url(runtime, "dist/engine-host.js")};
-      rmSync(new URL(${url(lang, "dist")}), { recursive: true });
-      const log = [], runId = "pruned-release";
-      await runOnHostedEngine({ source: 'log("worker-ok", 1)', runId, pins: resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION),
+      import { resolveWorkerEntry, runOnHostedEngine } from ${host};
+      import { inspectCompiled } from ${url(runtime, "dist/inspect-compiled.js")};
+      assert.equal(resolveWorkerEntry().protocol, "data:");
+      const ses = new URL(${url(lang, "node_modules/ses/package.json")});
+      assert.ok(existsSync(ses));
+      rmSync(new URL(${url(lang, "")}), { recursive: true });
+      assert.equal(existsSync(ses), false);
+      const log = [], runId = "pruned-release", source = 'log("worker-ok", 1)';
+      const pins = resolvePins({ runId }, 0, ENGINE_LANGUAGE_VERSION);
+      const recorded = await runOnHostedEngine({ source, runId, pins,
         handler: new SimHandler(), store: { append: async () => {} }, entries: [],
         shouldStop: () => undefined, onLog: line => log.push(line.values) });
       assert.deepEqual(log, [["worker-ok", 1]]);
+      console.log("hosted run passed");
+      const inspected = await inspectCompiled({ source, runId, pins: recorded.pins, entries: recorded.journal.entries() });
+      assert.deepEqual(inspected, { orphans: [], reachedCut: false });
+      console.log("inspection passed");
     `);
-    const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
-    const result = spawnSync(process.execPath, [script], {
-      env: { ...cleanEnv, HOME: scratch, COTAL_HOME: join(scratch, "home"), XDG_CONFIG_HOME: join(scratch, "config"), DO_NOT_TRACK: "1" },
-      encoding: "utf8", timeout: 15_000, windowsHide: true,
-    });
-    c("the hosted worker starts after its release files are pruned", result.status === 0, result.error?.message ?? result.stderr.slice(-4000));
+    const diagnostic = result.error?.message ?? result.stderr.slice(-4000);
+    c("the hosted worker starts after its release files and SES are pruned", result.stdout.includes("hosted run passed"), diagnostic);
+    c("the inspection worker starts after its release files and SES are pruned", result.status === 0 && result.stdout.includes("inspection passed"), diagnostic);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
 
@@ -1085,7 +1122,7 @@ console.log(`  (${seam.cells.length} cited cells checked against ${EXECUTED.leng
     changed.status !== "completed" && "code" in changed.reason && changed.reason.code === "L5009", why(changed));
 }
 
-const EXPECTED_CELLS = 91;
+const EXPECTED_CELLS = 96;
 console.log(`run-driver.smoke: ${ok} passed, ${fail} failed`);
 if (ok + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${ok + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
