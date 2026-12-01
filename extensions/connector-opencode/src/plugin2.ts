@@ -14,6 +14,7 @@
  * differ from 1.x's (`{data:...}` wrapping, no `prompt_async`).
  */
 import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
 import { loadAgentFile, principalKey, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
 import {
   configFromEnv,
@@ -202,6 +203,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     version: process.env.COTAL_OPENCODE_VERSION,
     signal: controller.signal,
     profileOwned: !config.userAuth,
+    mcpDirectory: () => createdDirectory,
     // Use the create reply, never a session id seen on the event stream.
     session: () => createdSession,
     sessionReady: () => sessionReady.then(() => createdSession),
@@ -312,6 +314,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   let sessionID: string | undefined;
   let createdSession: string | undefined;
+  let createdDirectory: string | undefined;
   // What holds the session, so nothing else is submitted into it (2.x coalesces natively submitted
   // turns): our prompt waiting for its execution to start, or a started execution. Only the end of a
   // started execution settles the batch; an end seen before it started belongs to an earlier one.
@@ -630,7 +633,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     try {
       await meshReady;
       if (controller.signal.aborted) return undefined;
-      const res = await opencodeApi<{ data?: { id?: string } }>(
+      const res = await opencodeApi<{ data?: { id?: string; location?: { directory?: unknown } } }>(
         "/api/session",
         { method: "POST", body: JSON.stringify({ title: `cotal:${config.space}:${config.name}` }) },
         10_000,
@@ -638,6 +641,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
       const id = res.data?.id;
       if (id) {
         createdSession = sessionID = id;
+        const directory = res.data?.location?.directory;
+        if (typeof directory === "string" && isAbsolute(directory)) createdDirectory = directory;
         agent.setContextId(id);
         process.stderr.write(`[cotal-session] ${id}\n`);
       } else log("session.create returned no id");
