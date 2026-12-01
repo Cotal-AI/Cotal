@@ -64,7 +64,7 @@ if (process.argv[2] === "child-renewal") {
   mkdirSync(root);
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
-  const { CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
+  const { acquireLock, CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
   const { authDir, assertUserAuthInfo, findMesh, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { cotalAuthProvider, grantActor, loadCalloutAuth, revokeManagedActor } = await import("@cotal-ai/auth");
   const { deleteIdpSpaceCatalog, loadIdpSession, saveIdpSession } = await import("../src/login.js");
@@ -389,6 +389,36 @@ if (process.argv[2] === "child-renewal") {
       await stopped(unclaimed.child, "SIGKILL");
       await cliVia(["reap", "--space", space]);
       assert(!record(unclaimedSession) && !await granted(unclaimedActor), "the dead consumer never claimed the approved identity");
+
+      const { createAppHost } = await import("../../../extensions/connector-claude-code/src/app-host.js");
+      const stoppedSession = "recovery-session-4", stoppedName = "cleanup_release_retry";
+      const transcript = sessions.get(stoppedSession)!;
+      const host = createAppHost({ cotal: () => [process.execPath, ...process.execArgv, import.meta.filename], cwd: root,
+        env: { ...childEnv, HOME: deviceHome, USERPROFILE: deviceHome, LOCALAPPDATA: deviceHome } });
+      const start = () => host.nativeEvent({ hook_event_name: "SessionStart", session_id: stoppedSession, transcript_path: transcript, cwd: root });
+      const login = loadIdpSession(home, idpUrl)!;
+      saveIdpSession(home, idpUrl, { token: login.token, expiresAt: login.expiresAt });
+      try {
+        await start();
+        await assert.rejects(host.open("local", stoppedName, stoppedSession), { name: "ApprovalRequired" });
+        authority.decide(authority.pending(stoppedName)[0]!.requestId, { approve: EMPTY });
+        await host.open("local", stoppedName, stoppedSession);
+        const original = record(stoppedSession)!;
+        assert(!original.proof && original.remote.material);
+        const deletes = counts.deletes;
+        const lock = acquireLock(`${recordDir(stoppedSession)}.lock`, { waitMs: 0 });
+        try {
+          await assert.rejects(host.nativeEvent({ hook_event_name: "SessionEnd", session_id: stoppedSession }), /cleanup is not finished/);
+          assert(existsSync(join(recordDir(stoppedSession), "actor.token")), "the first release did not run under the held lock");
+        } finally { lock.release(); }
+        await start();
+        await assert.rejects(host.open("local", stoppedName, stoppedSession), /has no resume proof.*another name/);
+        assert.equal(counts.deletes, deletes, "a release retry must not call retirement");
+        assert.deepEqual(record(stoppedSession)?.remote.material, original.remote.material);
+        assert(await granted(original.remote.material.actor));
+        assert(!existsSync(join(recordDir(stoppedSession), "actor.token")), "reconnect retried the release");
+        console.log("  ✓ Claude SessionEnd release failure retries release without retiring the saved approval");
+      } finally { saveIdpSession(home, idpUrl, login); await host.closeAll(); }
       continue;
     }
 
@@ -724,8 +754,8 @@ if (process.argv[2] === "child-renewal") {
       record("recovery-live-ctl")?.state === "ready" && record("recovery-unknown-ctl")?.state === "ready" &&
       await granted(actorOf("recovery-live-ctl")!) && await granted(actorOf("recovery-unknown-ctl")!));
 
-    // The same conversation from another process. A live consumer keeps its identity, also when its
-    // saved start token reads differently; once it is gone, the saved identity is replayed, not rotated.
+    // A live or ambiguous consumer keeps its identity. After a confirmed death, a proofless
+    // approval keeps the old lifecycle and needs an independent approval under a different name.
     const saved = (session: string) => readFileSync(join(recordDir(session), "identity.json"), "utf8");
     const files = (session: string) => ["actor.token", "sentinel.creds", "identity.json"].every((f) => existsSync(join(recordDir(session), f)));
     const kept = { live: saved("recovery-live-ctl"), unknown: saved("recovery-unknown-ctl") };
@@ -742,13 +772,16 @@ if (process.argv[2] === "child-renewal") {
     check("a refused takeover leaves both saved recovery records and secrets unchanged",
       saved("recovery-live-ctl") === kept.live && saved("recovery-unknown-ctl") === kept.unknown && files("recovery-live-ctl") && files("recovery-unknown-ctl"));
     await stopped(holders[0], "SIGKILL");
-    const replayed = await g6.connect("live_ctl", "recovery-live-ctl");
+    const deletesBefore = counts.deletes;
+    const replayed = await g6.call("cotal_connect", { name: "live_ctl", context: "recovery-live-ctl" });
     const before = JSON.parse(kept.live) as { requestId: string; remote: { material: { actor: string; lifecycleUid: string } } };
-    check("once that consumer is gone, the same conversation replays its saved identity without rotating it",
-      !replayed.error && counts.issues === issuedBefore && record("recovery-live-ctl")?.requestId === before.requestId &&
-      actorOf("recovery-live-ctl") === before.remote.material.actor && await granted(before.remote.material.actor), replayed.text);
-    assert(!(await g6.call("cotal_disconnect", { connection_id: replayed.id })).error);
+    check("a dead proofless consumer's name stays held with a next step and no grant change",
+      replayed.error && !pendingOf(replayed.text) && /has no resume proof.*another name/.test(replayed.text) &&
+      counts.issues === issuedBefore && counts.deletes === deletesBefore && record("recovery-live-ctl")?.requestId === before.requestId &&
+      record("recovery-live-ctl")?.remote.material?.lifecycleUid === before.remote.material.lifecycleUid && await granted(before.remote.material.actor), replayed.text);
     await stopped(g6.child);
+    await cliVia(["retire", "--dir", recordDir("recovery-live-ctl")]);
+    assert(!await granted(before.remote.material.actor) && footprint(before.remote.material.actor) === "terminal");
     for (const holder of holders) await stopped(holder, "SIGKILL");
     for (const [session, at] of [["recovery-unknown-ctl", space], ["recovery-foreign-ctl", foreign], ["recovery-orphan-a", space], ["recovery-orphan-b", space]] as const)
       await cliVia(["retire", "--dir", recordDir(session, at)]);

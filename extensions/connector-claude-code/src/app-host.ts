@@ -267,8 +267,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       throw new Error("approval_id does not name this conversation's pending request; nothing was connected. Call cotal_connect with the approval_id from this conversation's own pending result, or without one");
     const prior = context ? [...held].find(([, h]) => h.session === context) : undefined;
     if (prior && !prior[1].stopped) throw new Error("this native conversation already has a connection; disconnect it before connecting again");
-    // A stopped connection is this conversation's own unfinished departure: finish it first.
-    if (prior) await close(prior[0]);
+    // Retry the stopped connection's original cleanup without turning release into retirement.
+    if (prior) await close(prior[0], !prior[1].retireRequested);
     const previous = context ? pending.get(context) : undefined;
     if (previous) {
       try { await retire(previous); }
@@ -281,7 +281,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (approvalId !== undefined)
         throw new Error("approval_id resumes only the unchanged request; omit it to replace the pending name or permissions");
       stopWatch(context!);
-      // Only a transient identity is tracked here. Signed-in approvals stay in the CLI's records.
+      // Retire any issued identity the watcher collected but the conversation did not claim.
       if (watched.issued) {
         try { await retire(watched.issued); }
         catch (error) { pending.set(context!, watched.issued); throw error; }
@@ -401,7 +401,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       if (event.hook_event_name === "SessionEnd") {
         bindings.delete(session);
         refusals.delete(session);
-        // Release any transient identity; pending requests and signed-in approvals stay saved.
+        // Retire watcher-issued material that the conversation did not claim.
         const w = stopWatch(session);
         if (w?.issued) {
           const dir = w.issued;

@@ -169,7 +169,7 @@ async function observeRenewal(o: Observation, native: Native, signal: Shutdown, 
     return 1;
   }
   if (fixed && !proofBeforeExit) {
-    assert(reply.error && !id && !o.pendingOf(reply.text) && reply.text.includes("The name is in use, and the earlier conversation still holds it."), reply.text);
+    assert(reply.error && !id && !o.pendingOf(reply.text) && reply.text.includes("has no resume proof. Connect with another name"), reply.text);
     assert(savedOnExit && grantOnExit && whileAway === "issued" && await o.granted(granted.actor));
     await o.signOut(true);
     assert(!await o.granted(granted.actor));
@@ -319,7 +319,11 @@ async function observe(o: Observation, native: Native, test: RestartCase, index:
         assert(!savedAfterExit && o.pendingOf(reply.text) && !retained && !id, reply.text);
         assert.equal(authority.requests.size, requests + 1, "a clean exit starts exactly one ordinary approval");
       } else if (!before.proof && !comparison) {
-        assert(savedAfterExit && retained && !id && reply.error && reply.text.includes("The name is in use, and the earlier conversation still holds it."), reply.text);
+        const refusal = "This conversation's earlier approval still holds the name and has no resume proof. Connect with another name to request new approval. To end the earlier grant, run `cotal logout` or ask the space operator to revoke the identity.";
+        assert(savedAfterExit && retained && !id && reply.error && !o.pendingOf(reply.text), reply.text);
+        assert.equal(reply.text, `cotal_connect failed for "${name}": ${refusal}`);
+        assert.equal(saved?.requestId, before.requestId);
+        assert.deepEqual(saved?.remote.material, before.remote.material);
         assert.equal(authority.requests.size, requests);
       } else {
         assert(savedAfterExit && id && id !== oldId && live && retained && saved?.requestId === before.requestId, reply.text);

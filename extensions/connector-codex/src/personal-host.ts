@@ -332,7 +332,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       const issued: string[] = [];
       for (const thread of [...watches.keys()]) { const w = stopWatch(thread); if (w?.issued) issued.push(w.issued); }
       const results = await Promise.allSettled([...held.keys()].map((id) => close(id, true)));
-      // Finish requested cleanup and release transient identities. Signed-in approvals stay saved.
+      // Retire unclaimed watcher material and finish pending cleanup. Claimed approvals stay saved.
       for (const dir of [...issued, ...pending.values()]) {
         try { await serial(() => retire(dir, lastCwd)); } catch { results.push({ status: "rejected", reason: dir }); }
       }

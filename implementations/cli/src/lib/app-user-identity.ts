@@ -142,6 +142,7 @@ export class ConversationRefusal extends Error {
 export { ConversationRequestError } from "./conversation-resume.js";
 
 const HELD_APPROVAL_NAME = "The name is in use, and the earlier conversation still holds it.";
+const HELD_PROOFLESS_NAME = "This conversation's earlier approval still holds the name and has no resume proof. Connect with another name to request new approval. To end the earlier grant, run `cotal logout` or ask the space operator to revoke the identity.";
 
 function accountRefusalExplanation(value: unknown): string | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -169,11 +170,12 @@ function accountSignInHint(idpUrl: string): string {
  *  leaves the outcome unknown, so it throws and the request stays saved. */
 function creationOutcome(
   record: SavedIdentity, authority: ConversationAuthority, response: { status: number; body: unknown }, what: "creation" | "recovery",
+  heldName = HELD_APPROVAL_NAME,
 ): { refused: string; decision: ConversationRefusal["decision"] } | { pending: ConversationPending } | { material: ConversationMaterial } {
   const remote = record.remote!;
   if (!remote.material) {
     const nameTaken = nameTakenRefusal(response.status, response.body, record.requestId);
-    if (nameTaken) return { refused: HELD_APPROVAL_NAME, decision: "refused" };
+    if (nameTaken) return { refused: heldName, decision: "refused" };
     const cap = agentCapRefusal(response.status, response.body, authority, record.requestId);
     if (cap) return { refused: cap, decision: "refused" };
     const refusal = selectionRefusal(response.status, response.body);
@@ -190,7 +192,7 @@ function creationOutcome(
     }
   }
   if (response.status !== 200 && response.status !== 201) {
-    if (legacyNameTakenRefusal(response.status, response.body)) throw new ConversationRequestError(HELD_APPROVAL_NAME, false);
+    if (legacyNameTakenRefusal(response.status, response.body)) throw new ConversationRequestError(heldName, false);
     const explanation = response.status === 401 ? accountRefusalExplanation(response.body) : undefined;
     const hint = explanation ? `. ${explanation}${accountSignInHint(remote.idpUrl)}` : "";
     throw new ConversationRequestError(legacyAgentCapRefusal(response.status, response.body) ??
@@ -299,8 +301,10 @@ async function provisionOnSpace(
   const prepared = await prepareSavedIdentity(dir, expected, authority);
   let { reason, resumed } = prepared;
   let replaces: string | undefined;
+  let heldName = HELD_APPROVAL_NAME;
   const visited = new Set<string>();
   for (let prior = prepared.replacement ? saved : undefined; prior;) {
+    if (prior.label === name && !prior.proof && hasIssuedApproval(prior)) heldName = HELD_PROOFLESS_NAME;
     replaces = prior.requestId;
     if (visited.has(replaces)) throw new Error("saved conversation approval history is invalid; no new approval was requested");
     visited.add(replaces);
@@ -364,7 +368,7 @@ async function provisionOnSpace(
         throw new Error("the selected mesh does not advertise connection approval v1; the saved request was retained and not sent");
       markUnderApproval(dir, record);
       const response = await requestForRecord(provider, record)({ url: authority.url, idpUrl: record.remote.idpUrl, method: "POST", body: creationBody(record) });
-      const outcome = creationOutcome(record, authority, response, "creation");
+      const outcome = creationOutcome(record, authority, response, "creation", heldName);
       if ("refused" in outcome) {
         discard(dir);
         throw new ConversationRefusal(outcome.decision, outcome.refused);
