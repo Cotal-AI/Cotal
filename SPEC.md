@@ -8479,9 +8479,10 @@ action has the shape `{ call: command, instanceId }`, where `command` is one exa
 registered contract (§13.7) and `instanceId` names one exact registered endpoint instance (§13.2).
 `which` MUST match the endpoint of that registration. A tag match does not authorize any other
 instance. The intended registration MUST still be current for a match to take effect. For a
-template the action is `launch`. A specification for another action MUST define its target kind
-and the access paths it controls before a reader or writer accepts it. A rule MUST NOT change an
-object's identity, confer ownership, or bypass the action's existing admission checks.
+template the action is `launch`. The management actions are `tags` on the object being tagged
+and `access` on the people or agents the edited rule governs. A specification for another action
+MUST define its target kind and access paths before a reader or writer accepts it. A rule MUST NOT
+change an object's identity, confer ownership, or bypass the action's existing admission checks.
 
 Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
 Appendix B). This section does not govern them until a later revision specifies their actions
@@ -8495,16 +8496,20 @@ For this section, a **member** is a person with active membership recorded by th
 space authority, not a participant who has joined a channel. A **space owner** is a member that
 authority recognizes as authorized to administer access across the space. The **member defaults**
 are the baseline permissions for a member acting as a person. They include `tags` and `access`.
-The **Manager persona** (§13.6) is an agent launch configuration, not the member defaults. An agent
-does not inherit either permission from its owner or from a default Manager persona. An agent MUST
-hold an explicit grant of the permission from an authenticated person who holds it. An agent
-MUST NOT delegate these permissions. Its actions MUST stay within both the grantor's reach and
-the agent's own reach below.
+An agent's **Manager persona** (§13.6) is its launch configuration, not the member defaults.
+The default persona holds `tags` and `access`. An agent whose persona does not list a permission
+does not hold that permission. The permissions are scoped like other access: rules can narrow or
+forbid either management action, and a person can withdraw either permission from an agent under
+their authority. An agent's management actions MUST stay within its own reach and never reach
+past the person it acts for.
 
 `tags` permits adding and removing assignments on objects the caller can see, subject to the tag
 edit check below. A tag is visible only to a caller who can see the object it is on. `access`
 permits writing and removing access rules within the caller's authorized reach. Neither permission
 grants access to the target by itself.
+The authority MUST check these actions against committed policy before applying the proposed
+write. For an `access` check, the caller MUST be allowed to manage rules for the entire scope
+of `who` that the write governs, not only the subjects that match at the time of the write.
 
 An authenticated space owner acting as a person can write rules for people and for every agent in
 the space. Any other member can write rules only for agents that member owns. An agent, including
