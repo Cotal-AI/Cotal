@@ -94,7 +94,7 @@ export function codex(provider: MockProvider | undefined): Harness {
     otherModel: mock ? undefined : process.env.COTAL_LIVE_MODEL_CODEX_2,
     supports: { askPermissions: true, reasoningEvents: true },
     reasoningRoute: mock || Boolean(process.env.COTAL_LIVE_REASONING),
-    setup({ home }, p) {
+    setup({ home }, p): HarnessSetup {
       mkdirSync(join(home, ".codex"), { recursive: true });
       if (!mock) {
         // The seat's CODEX_HOME links only the operator's auth.json, so a provider the operator set in
@@ -228,7 +228,7 @@ export function pi(provider: MockProvider | undefined): Harness {
   return {
     ...b,
     supports: { askPermissions: true, reasoningEvents: true },
-    setup({ home }, p) {
+    setup({ home }, p): HarnessSetup {
       if (!b.mock) {
         // pi's own agent folder, when the operator names one (a clean folder of links to their auth and
         // models files, say). A seat only sees the names `spawn.env` lists, so forward it.
