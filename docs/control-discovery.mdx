@@ -219,6 +219,12 @@ for that session at initialization. Before that observation, the catalog omits `
 read returns `unimplemented`, not an empty list. The snapshot does not report installed inventory,
 paths, versions, or later changes. Reading it does not start a turn, launch Claude Code, or reload a plugin.
 
+The structured seat also serves read-only `rules` and `hooks`. Rule rows show the effect and a tool
+label. Hook rows show the configured event. User settings have profile scope, project and local
+settings have project scope, and launch flags have session scope. These reads omit rule details, hook
+matchers and handlers. They do not infer whether a hook is enabled. An unrecognized source makes the
+view unavailable. Reading does not change permissions or run hooks.
+
 `spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
 provisioned. It also refuses any value but the default on a runtime that does not run the seat as
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved

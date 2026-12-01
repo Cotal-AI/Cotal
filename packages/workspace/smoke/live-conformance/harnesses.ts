@@ -432,7 +432,11 @@ function claudePluginFixture(home: string): void {
   writeFileSync(join(skill, "SKILL.md"), "---\nname: proof\ndescription: Check the passive session init view\n---\nFixture only.\n");
   writeJson(join(plugins, "installed_plugins.json"), { version: 2, plugins: { [id]: records, [offId]: [{ ...records[0], installPath: offPath }] } });
   writeJson(join(plugins, "known_marketplaces.json"), { "fixture-market": { source: { source: "directory", path: market }, installLocation: market, lastUpdated: "2026-01-01T00:00:00.000Z" } });
-  writeJson(join(config, "settings.json"), { skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false } });
+  writeJson(join(config, "settings.json"), {
+    skipDangerousModePermissionPrompt: true, enabledPlugins: { [id]: true, [offId]: false },
+    permissions: { deny: ["Read(./private-claude-policy-fixture)"] },
+    hooks: { PreCompact: [{ hooks: [{ type: "command", command: "printf private-claude-hook-fixture" }] }] },
+  });
 }
 
 /** Every harness the suite knows, by connector name. */

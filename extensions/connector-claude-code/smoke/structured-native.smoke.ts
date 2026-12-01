@@ -27,7 +27,7 @@ const native = structuredNative(async ({ subtype }) => {
   return reply;
 }, () => "default");
 
-assert.deepEqual([...native.kinds], ["mcp", "settings"]);
+assert.deepEqual([...native.kinds], ["mcp", "settings", "rules", "hooks"]);
 assert.equal(native.act, undefined);
 assert.equal(native.actions, undefined);
 
@@ -75,6 +75,48 @@ await assert.rejects(native.read({ kind: "settings", limit: 20 }), /Native read 
 await assert.rejects(native.read({ kind: "history", resourceId: "foreign-private-session", limit: 20 }), /does not serve/);
 await assert.rejects(native.read({ kind: "limits", limit: 20 }), /does not serve/);
 assert.ok(called.every((name) => ["get_settings", "mcp_status"].includes(name)));
+
+const ruleFixtures = [
+  { source: "userSettings", behavior: "allow", rule: "Read" },
+  { source: "projectSettings", behavior: "deny", rule: `Write(/private/${hidden})` },
+  { source: "localSettings", behavior: "ask", rule: `mcp__${hidden}__create` },
+  { source: "flagSettings", behavior: "deny", rule: `Bash(${hidden})` },
+];
+replies.list_permission_rules = { state: { rules: ruleFixtures, originalCwd: "/private/workspace" } };
+const rulePage = await native.read({ kind: "rules", limit: 10 });
+checkRows("rules", rulePage.items);
+assert.equal(rulePage.items.length, 4);
+assert.ok(rulePage.items.some((row) => row.title === "Read" && row.scope === "profile" && "effect" in row && row.effect === "allow"));
+assert.ok(rulePage.items.some((row) => row.title === "Write" && row.scope === "project" && "effect" in row && row.effect === "deny"));
+assert.ok(rulePage.items.some((row) => row.title === "MCP tool" && row.scope === "project" && "effect" in row && row.effect === "ask"));
+assert.ok(rulePage.items.some((row) => row.title === "Bash" && row.scope === "session"));
+assert.ok(rulePage.items.every((row) => !row.actions.length && "editable" in row && !row.editable));
+assert.doesNotMatch(JSON.stringify(rulePage), /fixture-secret|\/private\//);
+ruleFixtures.reverse();
+const policyFirst = await native.read({ kind: "rules", limit: 2 });
+assert.equal(policyFirst.snapshot, rulePage.snapshot);
+assert.ok(policyFirst.next);
+const policySecond = await native.read({ kind: "rules", limit: 2, position: policyFirst.next });
+assert.deepEqual([...policyFirst.items, ...policySecond.items], rulePage.items);
+replies.list_permission_rules = { state: { rules: [{ ...ruleFixtures[0], source: hidden }] } };
+await assert.rejects(native.read({ kind: "rules", limit: 20 }), /policy source this connector cannot place/);
+replies.list_permission_rules = { state: { rules: [] } };
+assert.deepEqual((await native.read({ kind: "rules", limit: 20 })).items, []);
+
+const hook = { event: "PreToolUse", source: "projectSettings", matcher: hidden, command: `/private/${hidden}` };
+replies.get_hooks_listing = { events: ["PreToolUse", "PostToolUse"], hooks: [hook, hook] };
+const hookPage = await native.read({ kind: "hooks", limit: 20 });
+checkRows("hooks", hookPage.items);
+assert.equal(hookPage.items.length, 2);
+assert.notEqual(hookPage.items[0]?.id, hookPage.items[1]?.id);
+assert.ok(hookPage.items.every((row) => "event" in row && row.event === "PreToolUse" && row.scope === "project" && !row.actions.length && !row.editable && !("enabled" in row)));
+assert.doesNotMatch(JSON.stringify(hookPage), /fixture-secret|\/private\/|PostToolUse|matcher/);
+replies.get_hooks_listing = { hooks: Array(513).fill(hook) };
+await assert.rejects(native.read({ kind: "hooks", limit: 20 }), /bounded policy list/);
+replies.get_hooks_listing = { hooks: [{ ...hook, event: "PreToolUse\n" }] };
+await assert.rejects(native.read({ kind: "hooks", limit: 20 }), /invalid hook event/);
+replies.get_hooks_listing = { hooks: [], events: ["PreToolUse"] };
+assert.deepEqual((await native.read({ kind: "hooks", limit: 20 })).items, []);
 
 const init = { type: "system", subtype: "init", session_id: "target", cwd: "/workspace", claude_code_version: "2.1.332" };
 const extensionSnapshot = structuredExtensions("target", "/workspace");
@@ -175,4 +217,4 @@ if (process.platform === "linux") {
     await rm(root, { force: true, recursive: true });
   }
 }
-console.log(`structured-native.smoke: 5 groups passed (catalog, paging and privacy, settings, refusal, history projection); Linux snapshot custody ${process.platform === "linux" ? "passed" : "skipped"}`);
+console.log(`structured-native.smoke: 7 groups passed (catalog, paging and privacy, settings, refusal, policy, extensions, history projection); Linux snapshot custody ${process.platform === "linux" ? "passed" : "skipped"}`);
