@@ -560,26 +560,27 @@ Seven rules hold for every row:
    in force. A change that takes a row or a pin away without writing anything new therefore never fails
    it. A change that takes access away by writing it differently, such as a forbid that turns a wildcard
    into a list, can make the credential larger, and it is refused when the result would not fit. A
-   compiled path keeps the precommit refusal of §15.5, against the bound that decision 13 records for
-   the space: when the rows a rule needs would not fit the credential, the write is refused, nothing is
-   stored, and the writer is told why. A compiled set is lowered as the smaller of an allow list and a
-   wildcard with deny rows, which §15.4 permits when every bound is kept. One bound is about later
-   members: a wildcard is kept only where a target that appears later would be allowed by the rules as
-   they stand, which takes a grant as well as the absence of a forbid. A name a rule already covers,
-   such as an absent channel's, is not a later target. It is in the compiled rows now. A loss of access
-   that nobody wrote, such as a retirement or a lapse, has no write to refuse and is never left in
-   force. Where its exact rows would not fit, the authority issues a credential that fits and allows
-   nothing the decision forbids, by leaving out the whole row being narrowed, the same group every time
-   and never a subset chosen by order. That principal then holds less than its rules allow. The reduced
-   credential is issued only once the loss itself is confirmed as §15.5 requires, with the old
-   credential revoked, its connections evicted and its consumers fenced. Until then nothing is issued.
-   After that the principal is recorded as confirmed with reduced access, which is a different state
-   from not confirmed, and what it lost is shown to its owner and the space owner, projected like any
-   other answer, until someone makes room. A hide is the exception: it is lowered by omission wherever
-   the allowed set can be listed, as "Hidden and absent at the broker" says, even when deny rows would
-   be smaller. Instance admission may narrow a broker route the ceiling already holds. It cannot create
-   a missing route or widen the ceiling. Denial, omission of a row and mediation are three different
-   things and the SPEC text keeps them apart. How many rows fit was measured on main for Cotal issue
+   compiled path keeps the precommit refusal of §15.5, against the bound of 65,024 B that the owner
+   chose ("Decided"), once it is on for the space: when the rows a rule needs would not fit the
+   credential, the write is refused, nothing is stored, and the writer is told why. A compiled set is
+   lowered as the smaller of an allow list and a wildcard with deny rows, which §15.4 permits when every
+   bound is kept. One bound is about later members: a wildcard is kept only where a target that appears
+   later would be allowed by the rules as they stand, which takes a grant as well as the absence of a
+   forbid. A name a rule already covers, such as an absent channel's, is not a later target. It is in
+   the compiled rows now. A loss of access that nobody wrote, such as a retirement or a lapse, has no
+   write to refuse and is never left in force. Where its exact rows would not fit, the authority issues
+   a credential that fits and allows nothing the decision forbids, by leaving out the whole row being
+   narrowed, the same group every time and never a subset chosen by order. That principal then holds
+   less than its rules allow. The reduced credential is issued only once the loss itself is confirmed as
+   §15.5 requires, with the old credential revoked, its connections evicted and its consumers fenced.
+   Until then nothing is issued. After that the principal is recorded as confirmed with reduced access,
+   which is a different state from not confirmed, and what it lost is shown to its owner and the space
+   owner, projected like any other answer, until someone makes room. A hide is the exception: it is
+   lowered by omission wherever the allowed set can be listed, as "Hidden and absent at the broker"
+   says, even when deny rows would be smaller. Instance admission may narrow a broker route the ceiling
+   already holds. It cannot create a missing route or widen the ceiling. Denial, omission of a row and
+   mediation are three different things and the SPEC text keeps them apart. How many rows fit was
+   measured on main for Cotal issue
    11670. A managed agent with no explicit grant already carries a signed credential of 14,781 B. The
    16,384 B of §13.9 is a reference figure that the callout path does not check: a credential of 16,385
    B was issued and its client connected. What refuses today is the sealed callout response at 263,168 B
@@ -594,7 +595,7 @@ Seven rules hold for every row:
    closed set of channels, 12 exact post allows do not fit under 16,384 B even once, while a wildcard
    with one deny that admits the same set fits 4 times. That compares sizes on a fixed catalogue. The
    two forms are not interchangeable for a rule over names, because a wildcard also covers names created
-   later. Which bound the size rule enforces is decision 13.
+   later. The owner chose the bound the size rule enforces: 65,024 B ("Decided").
 3. **Who is reissued.** Reissue follows the paths a change touches, not the rule's action. A change
    whose whole effect lies on mediated paths reissues nobody. A gain that only the trusted history
    reader serves is one of those, and the reader serves it as "The reader's two conditions" in
@@ -672,12 +673,12 @@ Seven rules hold for every row:
    (§15.5). The first hide that turns scoped discovery on is two changes committed together: the switch,
    charged to the authority as it would be with the policy unchanged, and the hide, charged to the
    member for what it adds in a space that is already scoped. The share is one bound per credential for
-   everyone else together, so several members cannot raise it past its part between them. The rate is per
-   member. Several members together can still reissue one subject more often than any one of them may,
-   and one member's changes can reach many credentials up to the rate. That remainder, the size of the
-   share and the rate with its window are separate numbers, and all of them belong to decision 13. A
-   write refused for either bound stores nothing and gives a generic reason, with no principal, rule or
-   count the writer may not see.
+   everyone else together, so several members cannot raise it past its part between them. The rate is
+   per member. Several members together can still reissue one subject more often than any one of them
+   may, and one member's changes can reach many credentials up to the rate. That remainder is open
+   question 3 of decision 13. The size of the share and the rate with its window are numbers the SPEC
+   text sets after measurement 4. A write refused for either bound stores nothing and gives a generic
+   reason, with no principal, rule or count the writer may not see.
 
 ### Direct messages
 
@@ -1548,6 +1549,9 @@ The owner's words, 1 Dec 2026 unless dated.
   the default persona, not every agent by default" (10 Nov 2026). So no guard stops an agent with
   `access` from forbidding its siblings (was decision 5).
 - One rule can name several commands. "Can we not have the ability to include more than one rule?"
+- The size bound of a credential is 65,024 B, enforced on every mint path (was the first question of
+  decision 13). To "The recommendation stays 64 KB." the owner answered "ok", 1 Dec 2026, 10:32 UTC,
+  relayed on AGTEC-6630.
 
 Settled by the designer, shown to the owner with the SPEC text: a request to a role is written as
 `message` on a role, with no second action `ask` (was decision 4).
@@ -1628,52 +1632,57 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     a member's view needs its own index. Recommendation: not in the first release, on the advice of two
     review lenses. A member already sees the current rules on their own entities and why a decision came
     out as it did. If it is wanted, give it for records that cover their own entities, projected.
-13. **The size of a credential, and who may spend it.** How many compiled rows one credential may carry
-    decides how many channel, role and call rules a principal can be under. Issue 11670 measured it,
-    with the figures under rule 2 of "Enforcement". The choices are to enforce the 16,384 B that §13.9
-    names, under which three channel rules fill a credential; to enforce 65,024 B, which the static mint
-    path already checks; or to set no bound on the signed credential beyond what each mint path and the
-    transport already refuse, which on the callout path is the sealed response at 263,168 B by default.
-    A larger credential costs memory on the broker for every connection: about 0.25 MiB for an idle
-    client at 16,384 B, 0.6 MiB at 65,024 B and 1.6 MiB at the transport limit, so a space of 2,000
-    connected agents at the middle bound adds about 1.2 GiB if every credential is full. That is
-    measured without subscriptions or traffic. Recommendation: enforce 65,024 B on every mint path and
-    reword §13.9 to say so, with the precommit refusal of §15.5 for a write that does not fit. Carrying
-    such a write another way would be its own enforcement path with its own cost and is not proposed. A
-    bound is switched on per space after a census of the credentials already above it, and no unchanged
-    renewal is refused before that. The switch comes first: no policy change that alters a compiled row
-    is storable in a space before its bound is on. That goes by effect and not by kind. It covers a
-    rule, a baseline, a tag write that a stored rule reads and a mode switch such as scoped discovery. A
-    change whose whole effect is mediated needs no bound, and a loss of access nobody wrote is narrowed
-    as rule 2 says with or without one. A space created after the release has its bound on from the
-    start. In an existing space the bound is the space owner's switch, and a member's first hide waits
-    for it as it waits for old clients (decision 7). So no write is ever checked against two bounds, a
-    write that only shrinks a credential is never caught above an older gate, and what rule 7 promises a
-    member holds from the first such change. Base §15.4 would otherwise check such writes against the
-    16,384 B of §13.9, which a person's session, with more rows than an agent's, may exceed with no rule
-    at all. The bound also has a price in availability: a loss of access that cannot be lowered within
-    it costs the affected principal a whole row, more than the rules take, until someone makes room
-    (rule 2). The design issues that reduced credential once the loss is confirmed. The alternative is
-    to issue nothing until there is room, which stops that principal altogether. The bound has a price
-    for protection too, though most protective writes never meet it. A `message` forbid between agents
-    changes nothing on the direct-message rail, which is mediated, and a forbid that takes away a row
-    naming its target makes the credential smaller. Only a forbid whose whole effect reaches inside a
-    pattern can make one larger, and that whole effect is what is sized, as rule 3 under "Enforcement"
-    says. It includes what the forbid hides: where `message` was the subject's only basis for seeing the
-    target, the forbid hides the target too, and that hide can add a deny row inside the subject's
-    own-owner pattern. A forbid or a hide that
-    makes a credential larger, by a deny row or by turning a wildcard into a list, is refused when the
-    result would not fit, as base §15.5 requires of any compiled write, and its writer narrows the rule
-    or makes room. The alternative would apply it and leave out the whole row being narrowed, so a
+13. **What the size bound costs, and who may spend it.** The bound itself is decided: 65,024 B on every
+    mint path ("Decided"). Three questions stay open, each marked below: what the switch does with a
+    credential already above the bound, whether a protective write that does not fit is refused, and
+    whether the reissues several members cause together stay unbounded. How many compiled rows one
+    credential may carry decides how many channel, role and call rules a principal can be under. Issue
+    11670 measured it, with the figures under rule 2 of "Enforcement". The choices are to enforce the
+    16,384 B that §13.9 names, under which three channel rules fill a credential; to enforce 65,024 B,
+    which the static mint path already checks; or to set no bound on the signed credential beyond what
+    each mint path and the transport already refuse, which on the callout path is the sealed response at
+    263,168 B by default. A larger credential costs memory on the broker for every connection: about
+    0.25 MiB for an idle client at 16,384 B, 0.6 MiB at 65,024 B and 1.6 MiB at the transport limit, so
+    a space of 2,000 connected agents at the middle bound adds about 1.2 GiB if every credential is
+    full. That is measured without subscriptions or traffic. The owner chose 65,024 B on every mint
+    path, and §13.9 is reworded to say so, with the precommit refusal of §15.5 for a write that does not
+    fit. Carrying such a write another way would be its own enforcement path with its own cost and is
+    not proposed. A bound is switched on per space after a census of the credentials already above it,
+    and no unchanged renewal is refused before that. The switch comes first: no policy change that
+    alters a compiled row is storable in a space before its bound is on. That goes by effect and not by
+    kind. It covers a rule, a baseline, a tag write that a stored rule reads and a mode switch such as
+    scoped discovery. A change whose whole effect is mediated needs no bound, and a loss of access
+    nobody wrote is narrowed as rule 2 says with or without one. A space created after the release has
+    its bound on from the start. In an existing space the bound is the space owner's switch, and a
+    member's first hide waits for it as it waits for old clients (decision 7). So no write is ever
+    checked against two bounds, a write that only shrinks a credential is never caught above an older
+    gate, and what rule 7 promises a member holds from the first such change. Base §15.4 would otherwise
+    check such writes against the 16,384 B of §13.9, which a person's session, with more rows than an
+    agent's, may exceed with no rule at all. The bound also has a price in availability: a loss of
+    access that cannot be lowered within it costs the affected principal a whole row, more than the
+    rules take, until someone makes room (rule 2). The design issues that reduced credential once the
+    loss is confirmed. The alternative is to issue nothing until there is room, which stops that
+    principal altogether. The bound has a price for protection too, though most protective writes never
+    meet it. A `message` forbid between agents changes nothing on the direct-message rail, which is
+    mediated, and a forbid that takes away a row naming its target makes the credential smaller. Only a
+    forbid whose whole effect reaches inside a pattern can make one larger, and that whole effect is
+    what is sized, as rule 3 under "Enforcement" says. It includes what the forbid hides: where
+    `message` was the subject's only basis for seeing the target, the forbid hides the target too, and
+    that hide can add a deny row inside the subject's own-owner pattern. A forbid or a hide that makes a
+    credential larger, by a deny row or by turning a wildcard into a list, is refused when the result
+    would not fit, as base §15.5 requires of any compiled write, and its writer narrows the rule or
+    makes room. The alternative would apply it and leave out the whole row being narrowed, so a
     protective write always lands at the cost of reach nobody chose to remove. That would change §15.5
-    and is not recommended. What the switch does with a credential above the bound is part of this
-    decision: refuse the switch until that access is narrowed, which is the recommendation, or stop that
-    credential. The chosen bound also sets the share of a credential kept for the subject's owner and
-    how often one member's writes may reissue another member's agents (rule 7 under "Enforcement"). The
-    space that others can occupy on one credential is bounded for all of them together, except that the
-    owner's own change can leave more of it to them than their part, since an owner's change is never
-    refused for the share. How often many members together make one member's agents reconnect is not,
-    and is a risk the owner accepts or asks to have bounded.
+    and is not recommended. Open question 2 is this choice. What the switch does with a credential above
+    the bound is open question 1: refuse the switch until that access is narrowed, which is the
+    recommendation, or stop that credential. The chosen bound also sets the share of a credential kept
+    for the subject's owner and how often one member's writes may reissue another member's agents (rule
+    7 under "Enforcement"). The space that others can occupy on one credential is bounded for all of
+    them together, except that the owner's own change can leave more of it to them than their part,
+    since an owner's change is never refused for the share. How often many members together make one
+    member's agents reconnect is not. Open question 3 is whether the owner accepts that risk or asks to
+    have it bounded. Recommendation: accept it for the first release and read it in measurement 4, since
+    each member's rate and the shared share already bound most of it.
 
 ## Not in this design
 
