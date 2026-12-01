@@ -46,15 +46,19 @@ import {
   deliveryBucket,
   endpointRegistrationBarrier,
   epAuthBucket,
+  mintCreds,
+  newIdentity,
   openRecordsBucket,
   provisionEndpointGateOpen,
   publishContractArtifact,
   registerServiceInstance,
   serveEndpoint,
   serveIssuanceGateKv,
+  serverConfig,
+  setupSpaceStreams,
   writeServiceStatus,
 } from "@cotal-ai/core";
-import { DELIVERY_PIDFILE, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, assertRecordIdentity, canonicalLocalProcessPath, defaultStartToken, deliveryCredsKey, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, writeRenewalRecord } from "@cotal-ai/workspace";
+import { DELIVERY_PIDFILE, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, assertRecordIdentity, authDir, canonicalLocalProcessPath, defaultStartToken, deliveryCredsKey, loadSpaceAuth, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, writeRenewalRecord } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, freePort, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { StatusResult } from "../src/commands/status.js";
 import { readStackJournal } from "../src/lib/stack-journal.js";
@@ -510,6 +514,50 @@ async function checkControllerManagerBrokerScope(space: string, recorded: string
   check("the same local Manager still answers on its recorded broker",
     confirmed.exit === 0 && confirmed.report.stackManager?.pid === manager?.pid && confirmed.report.stackManager?.endpoint === "answered",
     { exit: confirmed.exit, endpoint: confirmed.report.stackManager?.endpoint });
+}
+
+async function checkDeliveryBrokerScope(root: string, space: string, recorded: string): Promise<void> {
+  const auth = loadSpaceAuth(authDir(root), space);
+  assert.ok(auth, "the fixture stack created its own trust material");
+  const alternateRoot = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}delivery-alternate-`));
+  const port = await freePort(), alternate = `nats://127.0.0.1:${port}`;
+  const config = join(alternateRoot, "nats.conf");
+  writeFileSync(config, serverConfig(auth, [auth], { port, storeDir: join(alternateRoot, "js"), transport: { kind: "plaintext" } }), { mode: 0o600 });
+  const broker = spawn("nats-server", ["-c", config], { stdio: "ignore" });
+  const release = teardownOnSignal(broker, alternateRoot);
+  try {
+    for (let i = 0; i < 100 && !(await portOpen(port)); i++) await sleep(50);
+    check("the alternate authenticated broker starts", await portOpen(port));
+    const creds = await mintCreds(auth, newIdentity(), "provisioner");
+    await setupSpaceStreams({ space, servers: alternate, creds });
+    const json = (address: string) => {
+      const result = cliIn(root, ["status", "--space", space, "--server", address, "--json"]);
+      return { exit: result.status, report: (JSON.parse(result.stdout) as { result: StatusResult }).result };
+    };
+    const pid = (r: StatusResult) => r.services?.instances?.find(row => row.definition === "stack-delivery" && row.observedProcess === "running")?.pid;
+    const local = json(recorded), delivery = pid(local.report);
+    check("the owned delivery process is live and bound on its recorded broker", local.exit === 0 && typeof delivery === "number" && local.report.selected.resolved && local.report.selected.deliveryResponder === "bound",
+      { exit: local.exit, state: local.report.selected.resolved ? local.report.selected.deliveryResponder : null, hasDelivery: typeof delivery === "number" });
+    const other = json(alternate);
+    check("status retains the owned process and says the alternate broker's responder is unbound",
+      other.exit === 0 && other.report.selected.resolved && other.report.selected.server === alternate && other.report.selected.deliveryResponder === "unbound" && typeof delivery === "number" && pid(other.report) === delivery,
+      { exit: other.exit, state: other.report.selected.resolved ? other.report.selected.deliveryResponder : null, sameDelivery: pid(other.report) === delivery });
+    for (const style of [[], ["--verbose"]]) {
+      const result = cliIn(root, ["status", "--space", space, "--server", alternate, "--plain", ...style]);
+      const text = result.stdout.replace(/\s+/g, " ");
+      const misattributesPid = text.includes("is alive but holds no lease");
+      const restartAdvice = text.includes("If it stays that way, stop the stack") || text.includes("start it with `cotal up`") || text.includes("Then start the stack again");
+      check(`${style.length ? "verbose" : "compact"} status shows the broker finding without judging or restarting local Delivery`,
+        result.status === 0 && text.includes("NOT BOUND") && !misattributesPid && !restartAdvice,
+        { exit: result.status, unbound: text.includes("NOT BOUND"), misattributesPid, restartAdvice });
+    }
+    const confirmed = json(recorded);
+    check("the same local Delivery process remains live and bound", confirmed.exit === 0 && typeof delivery === "number" && pid(confirmed.report) === delivery && confirmed.report.selected.resolved && confirmed.report.selected.deliveryResponder === "bound",
+      { exit: confirmed.exit, sameDelivery: pid(confirmed.report) === delivery });
+  } finally {
+    await stop(broker);
+    release();
+  }
 }
 
 const port = await freePort();
@@ -1098,6 +1146,7 @@ try {
   const controllerUp = cliIn(controllerRoot, ["up", "--no-manager", "--server", controllerServer], 120_000);
   controllerStack = controllerUp.status === 0;
   check("start the controller without a manager", controllerStack, `${controllerUp.stdout}${controllerUp.stderr}`);
+  await checkDeliveryBrokerScope(controllerRoot, controllerSpace, controllerServer);
   const omittedController = cliIn(controllerRoot, ["status", "--components", "--space", controllerSpace]);
   check("an intentionally omitted controller manager is not-started and exits 0",
     omittedController.status === 0 && /manager\s+not-started.*--no-manager/.test(omittedController.stdout), `${omittedController.stdout}${omittedController.stderr}`);

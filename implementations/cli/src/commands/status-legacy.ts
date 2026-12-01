@@ -4,9 +4,9 @@ import { brokerUrlKey, canonicalRoot, NATS_PIDFILE, recordedRuntimeSpaces, resol
 import { managerLogPath } from "../lib/manager-proc.js";
 
 /** A different explicit broker address supplies no evidence about the recorded stack. */
-export function usesRecordedBroker(target: MeshTarget): boolean {
+export function usesRecordedBroker(target: { source: string; server: string | null; recordedServer?: string | null }): boolean {
   return target.source !== "flag-server" && target.source !== "flag-space-override"
-    || target.recordedServer !== undefined && brokerUrlKey(target.recordedServer) === brokerUrlKey(target.server);
+    || target.recordedServer != null && target.server != null && brokerUrlKey(target.recordedServer) === brokerUrlKey(target.server);
 }
 
 export function targetAtFolder(root: string, target: MeshTarget): boolean {
