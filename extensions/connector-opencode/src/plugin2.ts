@@ -142,6 +142,19 @@ function askSender(opencodeApi: OpenCodeApi): Send {
   });
 }
 
+function modelListBudget(): number {
+  const override = Number(process.env.COTAL_MODEL_LIST_SETTLE_MS);
+  return Number.isFinite(override) && override > 0 ? override : MODEL_LIST_SETTLE_MS;
+}
+
+function serverAddress(): { serverUrl: string; serverAuth: string } {
+  const serverUrl = process.env.COTAL_OPENCODE_SERVER_URL?.trim();
+  const username = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
+  const password = process.env.OPENCODE_SERVER_PASSWORD?.trim();
+  if (!serverUrl || !password) throw new Error("opencode connector: missing COTAL_OPENCODE_SERVER_URL/OPENCODE_SERVER_PASSWORD");
+  return { serverUrl, serverAuth: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
+}
+
 /** Close the open run at a turn end the session's list does not record. The flush goes first, so the
  *  turn's last records land in the run before it closes. The promise resolves once the source
  *  position the terminal is placed at has been read; a next turn admitted before that would take
@@ -160,19 +173,13 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // Both readers of the launch material have now read it (the same rule as 1.x — see plugin.ts).
   scrubLaunchMaterial();
   config.connector = "opencode";
-  const serverUrl = process.env.COTAL_OPENCODE_SERVER_URL?.trim();
-  const serverUsername = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
-  const serverPassword = process.env.OPENCODE_SERVER_PASSWORD?.trim();
-  if (!serverUrl || !serverPassword) throw new Error("opencode connector: missing COTAL_OPENCODE_SERVER_URL/OPENCODE_SERVER_PASSWORD");
-  const serverAuth = `Basic ${Buffer.from(`${serverUsername}:${serverPassword}`).toString("base64")}`;
+  const { serverUrl, serverAuth } = serverAddress();
   const opencodeApi = privateOpenCodeApi(serverUrl, serverAuth);
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
-  const settleOverride = Number(process.env.COTAL_MODEL_LIST_SETTLE_MS);
-  const settleMs = Number.isFinite(settleOverride) && settleOverride > 0 ? settleOverride : MODEL_LIST_SETTLE_MS;
   const modelReady = (async () => {
     if (!selectedModel) return;
-    await verifyServerModel2(serverUrl, serverAuth, selectedModel, settleMs);
+    await verifyServerModel2(serverUrl, serverAuth, selectedModel, modelListBudget());
   })();
 
   const controller = new AbortController(); // aborted when teardown begins

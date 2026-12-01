@@ -323,7 +323,7 @@ try {
     same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: false }), row?.agentEndpoint);
 
   const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId! };
-  const [accounts, empty, failed, sibling] = await Promise.all([
+  const [accounts, empty, failed, nativeSibling] = await Promise.all([
     call(webEp, "native-controls", { ...nativeArgs, kind: "accounts" }),
     call(webEp, "native-controls", { ...nativeArgs, kind: "mcp" }),
     call(webEp, "native-controls", { ...nativeArgs, kind: "settings" }),
@@ -332,9 +332,9 @@ try {
   const nativeWire = JSON.stringify([accounts, empty, failed]);
   check("read-only native controls are owner-only, omit credentials on a shared profile, and distinguish empty from unavailable without exposing native errors",
     verdict(accounts) === "unimplemented/not-executed" && verdict(empty) === "ok" && nativeWire.includes('"items":[]') &&
-    verdict(failed) === "unavailable/not-executed" && verdict(sibling) === "permission-denied/not-executed" &&
+    verdict(failed) === "unavailable/not-executed" && verdict(nativeSibling) === "permission-denied/not-executed" &&
     !nativeWire.includes("never-forward-this-value") && calls.length === 0,
-    [verdict(accounts), verdict(empty), verdict(failed), verdict(sibling)]);
+    [verdict(accounts), verdict(empty), verdict(failed), verdict(nativeSibling)]);
 
   const listStart = Date.now();
   const listed = await call(webEp, "commands");
