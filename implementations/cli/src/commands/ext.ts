@@ -302,8 +302,13 @@ async function verifiedCachedArchive(stage: string, pkg: string, version: string
   const { dist } = releaseArchiveMetadata(view.stdout, pkg, version);
   if (!/^https?:\/\//i.test(dist.tarball)) throw new Error(`metadata for ${spec} is incomplete or invalid`);
   const dir = mkdtempSync(join(stage, "archive-"));
-  const packed = await runNpmAsync(["pack", spec, "--ignore-scripts", "--dry-run=false", "--pack-destination", dir, ...flags]);
-  if (packed.status !== 0) throw new Error(`archive for ${spec} could not be verified: ${npmInstallFailure(packed.error ?? packed.stderr, packed.scrub)}`);
+  // npm view and npm pack use different packument representations. The cache need not hold both.
+  // The URL comes from the manifest we just validated, and the digest is checked independently.
+  const packed = await runNpmAsync(["pack", dist.tarball, "--ignore-scripts", "--dry-run=false", "--pack-destination", dir, ...flags]);
+  if (packed.status !== 0) {
+    const code = /^npm (?:error|ERR!) code ([A-Z0-9_]+)\b/m.exec(packed.stderr)?.[1];
+    throw new Error(`archive for ${spec} could not be verified${code ? `: npm ${code}` : ""}`);
+  }
   const files = readdirSync(dir);
   const path = files.length === 1 && files[0]!.endsWith(".tgz") ? join(dir, files[0]!) : undefined;
   if (!path || !lstatSync(path).isFile() || !await archiveMatchesIntegrity(path, dist.integrity))
