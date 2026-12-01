@@ -1,17 +1,16 @@
 /**
  * The Jcode seat's native controls (SPEC 13.22, revision 11): the saved sessions of the seat's own
- * private instance, the history of the session the seat runs, the skills Jcode has loaded, and a
- * rename of the seat's session. Each is read from Jcode through the Harness API the seat already
- * holds, as closed typed rows that carry no native id, path or working dir.
+ * private instance, the history and selected settings of the running session, the skills Jcode
+ * has loaded, and a rename of the seat's session. The seat uses its existing Harness API connection
+ * and returns closed typed rows that carry no native id, path or working dir.
  *
  * What Jcode 0.99.0 lets one connection see bounds what is served. A connection reads and renames
  * only the session it is attached to, so history and rename exist for the seat's own session alone;
  * attaching another session would move the seat. `list_sessions`, `archive_session` and
  * `restore_session` reach every session of the instance, but archiving is not offered: an archived
- * session is one a restarting seat does not come back to. Skills come from `runtime_command skills`,
- * only when the bridge advertises `runtime_commands`. Jcode has no live MCP read, checkpoint list,
- * task list, account read for one seat, rate limit read, rule, hook or setting API, so none of those
- * kinds is served.
+ * session is one a restarting seat does not come back to. The skills and settings reads use the
+ * bridge's `runtime_commands` capability. A settings read passes explicit `status` arguments.
+ * No live MCP read, checkpoint list, task list, seat account, rate limit, rule or hook view is served.
  *
  * Jcode announces none of these changes to another connection. The connector reports the changes
  * its own session commands make (`rename`, `rewind`, `compact`); for any other change the owner
@@ -35,6 +34,32 @@ const TITLE_MAX = 120;
 const DESCRIPTION_MAX = 240;
 /** The part of a 192 KiB reply a page fills before it ends early and names a next page. */
 const PAGE_BYTES = 160 * 1024;
+const STATUS_SETTINGS = [["memory", "Memory"], ["autoreview", "Automatic review"], ["autojudge", "Automatic judging"]] as const;
+
+type RuntimeRead = "skills" | (typeof STATUS_SETTINGS)[number][0];
+
+async function runtimeRead(client: Client, sessionId: string, command: RuntimeRead): Promise<Record<string, unknown> | undefined> {
+  if (!client.supports("runtime_commands")) throw new Error("this Jcode bridge runs no runtime commands");
+  // SDK 1.1.0 predates the request variant. A bare memory command toggles it, so all settings
+  // requests carry an explicit status argument. Nothing from the caller picks the command or args.
+  const request = { req: "runtime_command", session_id: sessionId, command, ...(command === "skills" ? {} : { args: ["status"] }) };
+  const reply = (await client.request(request as unknown as Parameters<JcodeClient["request"]>[0])) as unknown as Record<string, unknown>;
+  if (reply.ev !== "runtime_command_result") throw new Error("Jcode did not answer the runtime read");
+  const data = reply.data;
+  return data !== null && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : undefined;
+}
+
+async function settingsPage(query: NativeReadQuery, host: Host, { client, sessionId }: { client: Client; sessionId: string }, idOf: (...parts: string[]) => string): Promise<NativeReadPage> {
+  const current = () => host.client === client && host.sessionId === sessionId && !host.reconnecting && !host.turnActive && !host.driving;
+  const rows: NativeRows["settings"][] = [];
+  for (const [setting, title] of STATUS_SETTINGS) {
+    if (!current()) throw new Error("Jcode's session is not idle and current");
+    const value = (await runtimeRead(client, sessionId, setting))?.enabled;
+    if (!current() || typeof value !== "boolean") throw new Error("Jcode did not confirm a setting for the current idle session");
+    rows.push({ id: idOf("settings", sessionId, setting), title, scope: "session", setting, value, editable: false, actions: [] });
+  }
+  return page(query, digest(rows), rows);
+}
 
 /** One line with every control, format or separator character made a space, bounded to `max` code
  *  points; undefined when nothing visible is left. */
@@ -120,12 +145,8 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
 
   const readSkills = async (query: NativeReadQuery): Promise<NativeReadPage> => {
     const { client, sessionId } = ready();
-    if (!client.supports("runtime_commands")) throw new Error("this Jcode bridge runs no runtime commands");
-    // The SDK 1.1.0 request union predates `runtime_command`, which the bridge serves when it
-    // advertises `runtime_commands`.
-    const reply = (await client.request({ req: "runtime_command", session_id: sessionId, command: "skills" } as unknown as Parameters<JcodeClient["request"]>[0])) as unknown as Record<string, unknown>;
-    if (reply.ev !== "runtime_command_result") throw new Error("Jcode did not list its skills");
-    const list = skillRows((reply.data as { skills?: unknown } | undefined)?.skills, cwd, (scope, name) => idOf("skill", scope, name));
+    const response = await runtimeRead(client, sessionId, "skills");
+    const list = skillRows(response?.skills, cwd, (scope, name) => idOf("skill", scope, name));
     return page(query, digest(list), list);
   };
 
@@ -133,6 +154,7 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
     sessions: readSessions,
     history: readHistory,
     extensions: readSkills,
+    settings: (query) => settingsPage(query, host, ready(), idOf),
   };
 
   /** A rename whose outcome Jcode left unknown: Jcode answered the rename, but the title read back was
@@ -188,9 +210,9 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
   };
 
   return {
-    /** `extensions` only while the bridge runs runtime commands, which Jcode negotiates per bridge. */
+    /** `extensions` and `settings` depend on the negotiated runtime commands capability. */
     get kinds(): ReadonlySet<NativeKind> {
-      return new Set<NativeKind>(host.client?.supports("runtime_commands") ? ["extensions", "sessions", "history"] : ["sessions", "history"]);
+      return new Set<NativeKind>(host.client?.supports("runtime_commands") ? ["extensions", "sessions", "history", "settings"] : ["sessions", "history"]);
     },
     actions: new Set<NativeActionName>(["session-rename"]),
     watchNative(changed) {
