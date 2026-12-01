@@ -463,8 +463,9 @@ try {
     { name: "sub/nested", target: "command", description: "a nested command" },
     { name: "opencode", target: "skill", description: "Use this skill for any question about OpenCode itself." },
     { name: "demo-skill", target: "skill", description: "A demo skill" },
+    { name: "compact", target: "command", description: "Compact the conversation in OpenCode. No arguments." },
   ];
-  check(`the first commands reply waits for OpenCode's load events, under 2 s, and lists its 4 nameable commands, then its 2 skills by id, leaving out the ${INJECTED.length} the launch injects (${INJECTED.map((c) => `/${c.name}`).join(", ")})`,
+  check(`the first commands reply waits for OpenCode's load events, under 2 s, and lists native commands, skills by id, and fixed Compact, leaving out the ${INJECTED.length} the launch injects (${INJECTED.map((c) => `/${c.name}`).join(", ")})`,
     INJECTED.length === 1 && same(catalog, { supported: true, commands: expected }) && listTook < 2000, { listTook, injected: INJECTED, catalog: catalog ?? verdict(listed) });
   const n = `ibx${randomUUID().replace(/-/g, "")}`;
   const raw = await connect({ servers, name: n, inboxPrefix: `_INBOX_${n}`, maxReconnectAttempts: 0, authenticator: [credsAuthenticator(enc(callout.sentinelCreds)), tokenAuthenticator(await bearer(W.web))] });
