@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { AGENT_CONTRACTS, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
+import { claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
 
 const hidden = "fixture-secret-value";
@@ -70,4 +71,35 @@ await assert.rejects(native.read({ kind: "history", resourceId: "foreign-private
 await assert.rejects(native.read({ kind: "limits", limit: 20 }), /does not serve/);
 assert.ok(called.every((name) => ["get_settings", "mcp_status"].includes(name)));
 
-console.log("structured-native.smoke: 4 groups passed (catalog, paging and privacy, settings, refusal)");
+const sessionId = "aade6c98-ea3f-4f4d-8d37-2b7c0e76a4a8";
+const messageId = "d59fd1fb-b8b5-48ef-b31d-cd76daef67a4";
+const opaqueMessageId = "opaque-history-row-1234";
+const message = (content: unknown) => ({
+  type: "assistant", session_id: sessionId, uuid: messageId,
+  message: { role: "assistant", content, apiKey: hidden },
+});
+const projectHistory = (raw: unknown) => claudeHistoryRow(raw, sessionId, (uuid) => {
+  assert.equal(uuid, messageId);
+  return opaqueMessageId;
+});
+const reply = projectHistory(message([
+  { type: "thinking", thinking: hidden },
+  { type: "text", text: "A\u0000B\nC" },
+  { type: "tool_use", input: { value: hidden } },
+  { type: "text", text: "D\u2028E" },
+]));
+assert.ok(reply);
+assert.deepEqual(reply, { id: opaqueMessageId, title: "Assistant message", scope: "session", actions: [],
+  role: "assistant", text: "A B\nC\nD E" });
+checkRows("history", [reply]);
+assert.equal(projectHistory(message([{ type: "tool_result", content: hidden }])), undefined);
+assert.equal(projectHistory({ ...message(hidden), type: "system" }), undefined);
+assert.throws(() => projectHistory({ ...message("answer"), session_id: messageId }), /expected session/);
+assert.throws(() => projectHistory({ ...message("answer"), type: "user" }), /mismatched message role/);
+assert.throws(() => projectHistory(message([{ type: "text", text: false }])), /invalid text block/);
+
+const long = projectHistory(message("🙂".repeat(AGENT_NATIVE_HISTORY_TEXT_MAX + 1)));
+assert.ok(long?.cut);
+assert.equal([...long.text].length, AGENT_NATIVE_HISTORY_TEXT_MAX);
+checkRows("history", [long]);
+console.log("structured-native.smoke: 5 groups passed (catalog, paging and privacy, settings, refusal, history projection)");
