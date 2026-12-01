@@ -424,6 +424,8 @@ function epRailMessage(client: ControlClient, e: EpEnvelopeError, pin?: ManagerP
   const instanceId = pin?.instanceId;
   const detail = `${e.code}: ${e.message}`;
   if (unansweredRequest(e)) {
+    // A published command can time out even after the manager carried it out.
+    if (e.code === "deadline-exceeded" && e.details?.some(d => d.kind === EP_UNANSWERED && d.command !== "describe" && typeof d.requestId === "string")) return detail;
     // The verdict is SCOPED TO THE RAIL the request rode (SPEC 13.15). The legacy and versioned rails are
     // disjoint subject spaces at the broker and an endpoint is required to serve both, so a manager
     // built before the versioned rail subscribes `ep` alone and an issued caller can never see it.
