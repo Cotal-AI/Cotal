@@ -103,7 +103,7 @@ async function checkOperationTls(dir: string, server: string, space: string, ca:
   writeFileSync(observed, "");
   const seeded = run(["send", "-c", "general", "console fixture", "--space", space], dir, ca, hook);
   const sendDials = readDials();
-  check("send seeds the live space and requires TLS on its registry dial", seeded.status === 0
+  check("send seeds the live space and uses three TLS-required dials", seeded.status === 0
     && sendDials.join() === "bare:required,named:required,bare:required", { ...shown(seeded), dials: sendDials });
   for (const { args, ready } of [
     { args: ["console", "--plain"], ready: `watching space ${space}` },
@@ -121,12 +121,13 @@ async function checkOperationTls(dir: string, server: string, space: string, ca:
 async function checkConsoleTls(dir: string, server: string, space: string, ca: Record<string, string>, hook: string, observed: string, readDials: () => string[]): Promise<void> {
   writeFileSync(observed, "");
   const terminal = new ConsoleSession(["--server", server], env.COTAL_HOME, {
-    ...env, ...ca, NODE_OPTIONS: `--import=${pathToFileURL(hook).href}`,
+    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME,
+    XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR, ...ca, NODE_OPTIONS: `--import=${pathToFileURL(hook).href}`,
   }, { cols: 140, rows: 36, cwd: dir });
   try {
     const pickerReady = await terminal.waitFor(`▸ ${space} `, 30_000);
     check("the console space picker lists the space on a TLS-required dial", pickerReady
-      && readDials().join() === "bare:required,bare:required", { dials: readDials(), output: clean(terminal.out).slice(-600) });
+      && readDials().join() === "bare:required,bare:required", { dials: readDials(), exit: terminal.exited, output: clean(terminal.out).slice(-600) });
     if (!pickerReady) return;
     terminal.write("\r");
     const feedReady = await terminal.waitFor(`${space} · all`, 15_000);
@@ -197,7 +198,7 @@ async function checkRecordedTls(): Promise<void> {
       if (transport === "tls-required") {
         const recordedServer = `nats://127.0.0.1:${port}`;
         recordMesh({ space, server: recordedServer, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString() });
-        const opportunistic = run(["channel", "set", "tls-offer", "--desc", "TLS offer control", "--space", space], dir, ca);
+        const opportunistic = run(["channel", "set", "general", "--desc", "TLS offer control", "--space", space], dir, ca);
         check("a mesh without a recorded requirement still works with a TLS-offering broker", opportunistic.status === 0, shown(opportunistic));
         recordMesh({ space, server: recordedServer, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), tlsRequired: true });
         await checkOperationTls(dir, recordedServer, space, ca);

@@ -2,7 +2,6 @@
 "@cotal-ai/cli": patch
 "@cotal-ai/core": patch
 "@cotal-ai/manager": patch
-"@cotal-ai/tui": patch
 "@cotal-ai/web": patch
 "@cotal-ai/workspace": patch
 ---
