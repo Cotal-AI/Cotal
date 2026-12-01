@@ -1363,7 +1363,9 @@ persona files. It does not contact the mesh or refresh extensions. Every `--spac
 Every `--creds` lets the shell complete a file name. `space show`, `forget`
 and `delete` offer the spaces registered or prepared here. `config` offers its keys, and `config set color` and `config set harness` the
 values a write accepts. `docs` offers its pages and `space add --mode` its modes. `watch --view`
-offers view names. When the shell passes `--view=` as one word, each name keeps the prefix. A channel name for `send -c`, `history` or `channel show`, `members`, `set` and `remove` comes
+offers view names. When the shell passes `--view=` as one word, each name keeps the prefix.
+`send` likewise keeps `--channel=` or `--role=` when completing a destination in one word.
+A channel name for `send -c`, `history` or `channel show`, `members`, `set` and `remove` comes
 from the channels the target space's personas declare, as `spawn` reads them, so a space prepared
 and not started offers its own. The broker keeps the others, so a persona that declares only `>`
 offers none. A

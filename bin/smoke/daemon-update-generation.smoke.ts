@@ -298,7 +298,7 @@ for (const self of [true, false]) {
   const paths = { state, lock: join(state, "lock"), socket: join(state, "socket") };
   assert.equal(preflightInstalledDaemon({ state }), false);
   writeFileSync(unitReceiptFile(paths), "not json");
-  assert.throws(() => preflightInstalledDaemon(paths), /no installed unit recorded/);
+  assert.throws(() => preflightInstalledDaemon(paths), /couldn't read its background service record/);
   if (process.platform === "linux") {
     const native = join(root, "native"), config = join(root, "config"), directory = join(config, "systemd", "user");
     mkdirSync(native, { mode: 0o700 });

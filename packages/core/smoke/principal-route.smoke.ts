@@ -560,6 +560,14 @@ check("spec/cotal.schema.json gives presence options.seq as a required non-negat
 const nativeCounter = (schema.definitions as Record<string, { properties: Record<string, { type?: string; minimum?: number }>; required?: string[] }>).PresenceNativeControls;
 check("spec/cotal.schema.json gives presence nativeControls.seq as a required non-negative integer",
   nativeCounter?.properties.seq?.type === "integer" && nativeCounter.properties.seq.minimum === 0 && nativeCounter.required?.includes("seq") === true, nativeCounter);
+check("spec/cotal.schema.json closes presence nativeControls: it carries seq and nothing else",
+  (nativeCounter as unknown as { additionalProperties?: unknown })?.additionalProperties === false, nativeCounter);
+
+// ── SPEC 13.21's mint table names every command the cluster admits with owner ──
+const spec = readFileSync(fileURLToPath(new URL("../../../SPEC.md", import.meta.url)), "utf8");
+const interactiveRow = spec.split("\n").find((l) => l.startsWith("| User-auth, ledger row of kind `interactive` |")) ?? "";
+const missingFromTable = principalRouteCommands("owner").filter((cmd) => !interactiveRow.includes(`\`${cmd}\``));
+check("SPEC 13.21's interactive mint row names every command the agent cluster admits with owner", interactiveRow !== "" && missingFromTable.length === 0, missingFromTable);
 
 // ── the steer input bounds (SPEC §13.22): text is 1 to 16,384 code points ──
 const steerIn = AGENT_CONTRACTS.steer.input.validate;

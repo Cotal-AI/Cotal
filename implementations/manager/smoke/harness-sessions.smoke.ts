@@ -7,6 +7,14 @@ import * as auth from "../../auth/dist/index.js";
 //  - the owner's interactive spawn-scoped view reads `harness-sessions` and its seat modes; the
 //    wrong owner, the wrong directory and the wrong instance are refused, and no other view holds it;
 //  - a stale, foreign, retaken or changed handle refuses `spawn` before anything is provisioned;
+//  - two spawns that name one handle at once launch one seat, and a handle whose 120 seconds end
+//    during the Manager's second listing refuses;
+//  - a handle names the native store and record revision it was listed from, and refuses when the
+//    connector reads another store or the record changed;
+//  - no reply carries the connector's rejection text, its `supported: false` reason, a title that
+//    shows a native path, or a filesystem diagnostic naming a path the caller did not send;
+//  - a cursor is checked before its directory, and a full handle table refuses a new listing
+//    rather than dropping a live handle or cursor;
 //  - a fresh handle forks: the connector receives the native id, the seat joins, and the source
 //    session's bytes are unchanged;
 //  - a seat mode the connector does not offer, or one the seat's runtime cannot run, is refused;
@@ -16,7 +24,7 @@ const assert: typeof import("node:assert/strict") = (await import("node:assert/s
 const { createServer } = await import("node:http");
 const { createRequire } = await import("node:module");
 const { createHash } = await import("node:crypto");
-const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } = await import("node:fs");
+const { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, chmodSync, symlinkSync } = await import("node:fs");
 const { join, resolve } = await import("node:path");
 const { SignJWT, generateKeyPair, exportJWK, decodeJwt } = createRequire(new URL("../../auth/package.json", import.meta.url))("jose") as any;
 const { mintLifecycleUid, mintCreds, newIdentity, setupSpaceStreams, registry, standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, permissionsFor } = core;
@@ -58,16 +66,26 @@ writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\na
 writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
 // ---- the fixture harness: a store of saved sessions, and a launch that records what it was given --
-type Saved = { id: string; title: string; updatedAt: string; cwd: string };
+type Saved = { id: string; title: string; updatedAt: string; cwd: string; revision: string };
 const saved: Saved[] = [
-  { id: "native-session-alpha", title: "Refactor the \u0007billing\nmodule", updatedAt: "2026-11-30T10:00:00.000Z", cwd },
-  { id: "native-session-beta", title: "b".repeat(200), updatedAt: "2026-11-30T09:00:00.000Z", cwd },
-  { id: "native-session-elsewhere", title: "Another folder", updatedAt: "2026-11-30T11:00:00.000Z", cwd: realpathSync(elsewhere) },
+  { id: "native-session-alpha", title: "Refactor the \u0007billing\nmodule", updatedAt: "2026-11-30T10:00:00.000Z", cwd, revision: "rev-1" },
+  { id: "native-session-beta", title: "b".repeat(200), updatedAt: "2026-11-30T09:00:00.000Z", cwd, revision: "rev-1" },
+  { id: "native-session-elsewhere", title: "Another folder", updatedAt: "2026-11-30T11:00:00.000Z", cwd: realpathSync(elsewhere), revision: "rev-1" },
 ];
+// A directory whose session the harness titled with its own id and its store's path, and a directory
+// with a full page of sessions for filling the Manager's handle table.
+const leaky = join(fx.dir, "leaky"), bulk = join(fx.dir, "bulk");
+for (const dir of [leaky, bulk]) mkdirSync(dir, { recursive: true });
+saved.push({ id: "native-session-leaky", title: `Resume native-session-leaky from ${store}`, updatedAt: "2026-11-30T08:00:00.000Z", cwd: realpathSync(leaky), revision: "rev-1" });
+for (let i = 0; i < 32; i++) saved.push({ id: `native-session-bulk-${i}`, title: `Bulk ${i}`, updatedAt: "2026-11-30T07:00:00.000Z", cwd: realpathSync(bulk), revision: "rev-1" });
 const transcript = (id: string) => join(store, `${id}.jsonl`);
 for (const s of saved) writeFileSync(transcript(s.id), `{"type":"user","text":"source of ${s.id}"}\n`);
 const sourceHash = sha(transcript("native-session-alpha"));
 let lists = 0;
+// What the fixture store answers: the store it names, a gate that holds a listing until a cell opens
+// it, and a rejection or `supported: false` reason that names a native path.
+let storeId = "fixture-store-a", listGate: Promise<void> | undefined, listWaiters = 0, listFailure: string | undefined, listReason: string | undefined;
+const holdListings = () => { let open!: () => void; listWaiters = 0; listGate = new Promise<void>((r) => { open = r; }); return () => { listGate = undefined; open(); }; };
 const launches: { resume?: string; launchOptions?: Record<string, unknown> }[] = [];
 const ready = join(fx.dir, "ready"), sink = join(fx.dir, "sink"); writeFileSync(sink, "");
 const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: process.execPath, args: [resolve("implementations/manager/smoke/native-participant-child.mjs")], env: {
@@ -79,7 +97,13 @@ const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: proc
 const probe: import("@cotal-ai/core").Connector = {
   kind: "connector", name: "sessions-probe", requires: ["node"], supportsResume: true,
   seatModes: () => [{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }],
-  sessions: { list: async ({ cwd: dir }) => { lists++; return { supported: true, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt }) => ({ id, title, updatedAt, state: "saved" as const })) }; } },
+  sessions: { list: async ({ cwd: dir }) => {
+    lists++;
+    if (listGate) { listWaiters++; await listGate; }
+    if (listFailure !== undefined) throw new Error(listFailure);
+    if (listReason !== undefined) return { supported: false, reason: listReason };
+    return { supported: true, store: storeId, sessions: saved.filter((s) => s.cwd === dir).map(({ id, title, updatedAt, revision }) => ({ id, title, updatedAt, revision, state: "saved" as const })) };
+  } },
   buildLaunch: (o) => {
     launches.push({ resume: o.resume, launchOptions: o.launchOptions });
     // A fork reads its source and writes only its own new session, as `--resume <id> --fork-session` does.
@@ -212,6 +236,40 @@ try {
   const otherItems = otherRead.kind === "answered" && otherRead.data.sessions.supported ? otherRead.data.sessions.items : [];
   cell("wrong owner: the other owner reads its own Manager, under handles of its own", otherItems.length === 2 && !otherItems.some((i: any) => items.some((m: any) => m.handle === i.handle)), otherRead);
 
+  // ---- what a reply never carries ----------------------------------------------------------------
+  listFailure = `EACCES: permission denied, open '${transcript("native-session-alpha")}'`;
+  const rejected = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
+  listFailure = undefined;
+  cell("private: a listing the connector rejected is unavailable, and its rejection text stays on the host",
+    rejected.kind === "manager-refused" && rejected.code === "unavailable" && !/native-session|native-store/.test(JSON.stringify(rejected.error)), rejected);
+  listReason = `no session index under ${store}`;
+  const declined = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
+  listReason = undefined;
+  cell("private: a connector's supported: false reason stays on the host",
+    declined.kind === "answered" && declined.data.sessions.supported === false && !/native-store/.test(JSON.stringify(declined.data)), declined);
+  const leakyRead = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: leaky });
+  cell("private: a title that shows the session id or the store's path is replaced",
+    leakyRead.kind === "answered" && leakyRead.data.sessions.items?.length === 1 && !/native-session|native-store/.test(JSON.stringify(leakyRead.data)), leakyRead);
+  // A link the caller names, to a directory this host cannot search: the filesystem's diagnostic
+  // names the link's target, a path the caller never sent.
+  const lockedTarget = join(fx.dir, "hidden-native-target"), lockedLink = join(fx.dir, "locked-link");
+  mkdirSync(lockedTarget); chmodSync(lockedTarget, 0o600); symlinkSync(lockedTarget, lockedLink);
+  const locked = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: lockedLink });
+  chmodSync(lockedTarget, 0o700);
+  cell("private: a directory this host cannot search is refused naming only the path the caller sent",
+    (process.getuid?.() === 0 ? locked.kind === "answered" : locked.kind === "manager-refused" && locked.code === "failed-precondition" && JSON.stringify(locked.error).includes("locked-link"))
+      && !JSON.stringify(locked).includes("hidden-native-target"), locked);
+
+  // ---- a live cursor -------------------------------------------------------------------------------
+  const pagedAgain = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, limit: 1 });
+  const liveCursor = pagedAgain.kind === "answered" ? pagedAgain.data.nextCursor : undefined;
+  const badDir = liveCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: join(fx.dir, "no-such-dir"), cursor: liveCursor }) : undefined;
+  cell("cursor: a live cursor with a directory that does not resolve is not-found", badDir?.kind === "manager-refused" && badDir.code === "not-found", badDir);
+  const liveForeign = liveCursor ? await call(second, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: liveCursor }) : undefined;
+  cell("cursor: another caller's live cursor is not-found", liveForeign?.kind === "manager-refused" && liveForeign.code === "not-found", liveForeign);
+  const stillLive = liveCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: liveCursor }) : undefined;
+  cell("cursor: a refused use leaves the cursor its one next page", stillLive?.kind === "answered" && stillLive.data.sessions.items.length === 1, stillLive);
+
   // ---- handles in spawn ----------------------------------------------------------------------------
   const before = { launches: launches.length, sessions: lists };
   const refusedSpawn = async (label: string, c: Awaited<ReturnType<typeof open>>, args: Record<string, unknown>, reason: RegExp) => {
@@ -242,6 +300,63 @@ try {
   if (inspected.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "forker", lifecycleUid: inspected.data.lifecycleUid } }).catch(() => undefined);
   await until(async () => (await call(launcher, "inspect", { name: "forker" })).kind !== "answered");
 
+  const despawnSeat = async (actor: string) => {
+    const seat = await call(launcher, "inspect", { name: actor });
+    if (seat.kind !== "answered") return;
+    await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor, lifecycleUid: seat.data.lifecycleUid } }).catch(() => undefined);
+    await until(async () => (await call(launcher, "inspect", { name: actor })).kind !== "answered");
+  };
+  const fresh = async (dir = project): Promise<any[]> => {
+    const r = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: dir });
+    return r.kind === "answered" && r.data.sessions.supported ? r.data.sessions.items : [];
+  };
+  const missing = "ncs1_missing-listing-row-000000000";
+
+  // ---- one handle, two spawns at once ----------------------------------------------------------------
+  // The Manager's second listing is held until both requests could have reached it.
+  const raceHandle = (await fresh())[0]?.handle ?? missing;
+  const raceLaunches = launches.length;
+  let openListings = holdListings();
+  const racing = ["race_one", "race_two"].map((identity) => call(launcher, "spawn", { name: "forker", identity, cwd: project, events: false, resume: raceHandle }, 60000));
+  await until(() => listWaiters >= 2, 30);
+  openListings();
+  const raced = await Promise.all(racing);
+  const won = raced.filter((r) => r.kind === "answered");
+  const lost = raced.filter((r) => r.kind === "manager-refused" && r.code === "failed-precondition" && /already taken by another launch/.test(JSON.stringify(r.error)));
+  cell("race: two spawns naming one handle at once launch one seat, and the other is refused before provisioning",
+    won.length === 1 && lost.length === 1 && launches.length === raceLaunches + 1, { raced, launched: launches.length - raceLaunches });
+  for (const actor of ["race_one", "race_two"]) await despawnSeat(actor);
+
+  // ---- a handle that expires while the Manager reads the store again ---------------------------------
+  const harnessSessions = (participant.manager as any).seatLaunch.harnessSessions;
+  const lateHandle = (await fresh())[0]?.handle ?? missing;
+  const lateLaunches = launches.length;
+  openListings = holdListings();
+  const late = call(launcher, "spawn", { name: "forker", identity: "late_one", cwd: project, events: false, resume: lateHandle }, 60000);
+  await until(() => listWaiters >= 1, 100);
+  harnessSessions.host.now = () => Date.now() + 121_000;
+  openListings();
+  const lateResult = await late;
+  harnessSessions.host.now = undefined;
+  cell("expiry: a handle whose 120 seconds end during the Manager's second listing is refused before provisioning",
+    lateResult.kind === "manager-refused" && lateResult.code === "failed-precondition" && /has expired/.test(JSON.stringify(lateResult.error)) && launches.length === lateLaunches, lateResult);
+  await despawnSeat("late_one");
+
+  // ---- the store a handle was listed from ------------------------------------------------------------
+  const storeHandle = (await fresh())[0]?.handle ?? missing;
+  storeId = "fixture-store-b";
+  await refusedSpawn("store: a handle refuses when the connector now reads another store", launcher, { identity: "store_one", resume: storeHandle }, /can no longer be read from the store it was listed from/);
+  storeId = "fixture-store-a";
+  const revisionHandle = (await fresh())[0]?.handle ?? missing;
+  for (const s of saved) if (s.cwd === cwd) s.revision = "rev-2";
+  await refusedSpawn("store: a record whose revision changed since the listing refuses, though its updatedAt did not", launcher, { identity: "revision_one", resume: revisionHandle }, /changed or is gone since it was listed/);
+  for (const s of saved) if (s.cwd === cwd) s.revision = "rev-1";
+  storeId = "";
+  const unbound = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
+  storeId = "fixture-store-a";
+  cell("store: a listing that names no store is refused and issues no handle", unbound.kind === "manager-refused" && unbound.code === "internal", unbound);
+  for (const actor of ["store_one", "revision_one"]) await despawnSeat(actor);
+
   // ---- seat modes ------------------------------------------------------------------------------------
   await refusedSpawn("unsupported mode: a seat mode the connector does not list is refused", launcher, { identity: "moder_one", launchOptions: { "seat-mode": "headless" } }, /offers seat modes .*interactive.*structured.* on this host, not .*headless/);
   await refusedSpawn("unsupported mode: a connector without a selector refuses any seat mode", launcher, { config: "plainer", launchOptions: { "seat-mode": "interactive" } }, /sessions-plain connector offers no seat modes/);
@@ -254,6 +369,21 @@ try {
   const modeSeat = await call(launcher, "inspect", { name: "moder_three" });
   if (modeSeat.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "moder_three", lifecycleUid: modeSeat.data.lifecycleUid } }).catch(() => undefined);
   await until(async () => (await call(launcher, "inspect", { name: "moder_three" })).kind !== "answered");
+
+  // ---- a full handle table ---------------------------------------------------------------------------
+  // A handle and a cursor issued first, then listings of 32 until the Manager's table is full.
+  const keptList = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, limit: 1 });
+  const keptHandle = keptList.kind === "answered" ? keptList.data.sessions.items[0]?.handle : undefined;
+  const keptCursor = keptList.kind === "answered" ? keptList.data.nextCursor : undefined;
+  let exhausted: Outcome | undefined;
+  for (let i = 0; i <= 4096 / 32 && exhausted === undefined; i++) {
+    const r = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: bulk, limit: 32 });
+    if (r.kind !== "answered") exhausted = r;
+  }
+  cell("full table: a listing past the handles this Manager keeps is resource-exhausted", exhausted?.kind === "manager-refused" && exhausted.code === "resource-exhausted", exhausted);
+  await refusedSpawn("full table: a handle issued before the table filled still resolves within its 120 seconds", launcher, { identity: "kept_one", resume: keptHandle ?? missing, cwd: elsewhere }, /listed for another directory/);
+  const keptPage = keptCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: keptCursor }) : undefined;
+  cell("full table: a cursor issued before the table filled still serves its next page", keptPage?.kind === "answered" && keptPage.data.sessions.items.length === 1, keptPage);
 
   // ---- old clients -----------------------------------------------------------------------------------
   const r58 = JSON.parse(readFileSync(new URL("./fixtures/manager-r58-digests.json", import.meta.url), "utf8")) as { commands: Record<string, { input: string; output: string; capability: string }> };
