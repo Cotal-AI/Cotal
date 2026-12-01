@@ -177,7 +177,7 @@ async function checkRecordedTls(): Promise<void> {
     const server = `${transport === "plaintext" ? "nats" : "tls"}://127.0.0.1:${port}`;
     const certFile = join(dir, "cert.pem"), keyFile = join(dir, "key.pem");
     if (transport === "tls-required") {
-      const cert = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", keyFile, "-out", certFile], { encoding: "utf8" });
+      const cert = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-keyout", keyFile, "-out", certFile], { encoding: "utf8" });
       if (cert.status !== 0) throw new Error(`openssl could not mint a temporary certificate: ${cert.stderr}`);
     }
     const config = join(dir, "nats.conf");
@@ -196,6 +196,9 @@ async function checkRecordedTls(): Promise<void> {
       }
       if (transport === "tls-required") {
         const recordedServer = `nats://127.0.0.1:${port}`;
+        recordMesh({ space, server: recordedServer, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString() });
+        const opportunistic = run(["channel", "set", "tls-offer", "--desc", "TLS offer control", "--space", space], dir, ca);
+        check("a mesh without a recorded requirement still works with a TLS-offering broker", opportunistic.status === 0, shown(opportunistic));
         recordMesh({ space, server: recordedServer, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), tlsRequired: true });
         await checkOperationTls(dir, recordedServer, space, ca);
         continue;
