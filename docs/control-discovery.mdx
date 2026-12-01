@@ -233,6 +233,11 @@ The `tasks` view lists the running background tasks Claude Code reports for this
 leaves the list when it ends. Rows use generic labels and opaque IDs. They carry no descriptions,
 commands, outputs or stop controls. Reading the view does not start a task or turn.
 
+When the running structured seat lists the `compact` command, the owner can run it without
+arguments. It can use the model to summarize the conversation. Cotal reports a compaction only
+when Claude Code confirms a manual boundary and completes the command. The private command answer
+contains no summary text. Slash input sent as an ordinary turn is still refused.
+
 `spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
 provisioned. It also refuses any value but the default on a runtime that does not run the seat as
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved

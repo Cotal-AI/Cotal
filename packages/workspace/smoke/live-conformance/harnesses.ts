@@ -13,7 +13,7 @@
  */
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
+import { claudeCompactProof, claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
 import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
 import type { MockProvider } from "./mock-provider.js";
@@ -396,7 +396,7 @@ export function claudeStructured(provider: MockProvider | undefined): Harness {
   return {
     ...interactive, name: "claude-structured", connector: "claude", structured: true,
     model: realModel("claude", "claude-opus-5-5"),
-    nativeCells: { 23: ["Claude live background tasks", claudeTasksProof] },
+    nativeCells: { 21: ["Claude native Compact", claudeCompactProof], 23: ["Claude live background tasks", claudeTasksProof] },
     command: (listed) => runnable(listed, ["context", "usage", "cost"]),
     writeFilePrompt: (file) => say(`Append one line containing done to ${file}, using Bash.`, `TOOL:Bash:{"command":"printf 'done\\n' >> ${file}","description":"append one sentinel line"}`),
     setup(dirs, p) {

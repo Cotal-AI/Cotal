@@ -93,13 +93,15 @@ function nativePage(query: NativeReadQuery, items: readonly NativeRow[]): Native
 
 /** Read effective state from the running binary. This dispatcher does not offer native writes. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
-  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher {
+  extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void } {
   const salt = randomBytes(32);
+  let notify: (() => void) | undefined;
   const kinds = new Set(READ_KINDS);
   if (sessions) { kinds.add("sessions"); kinds.add("history"); }
   if (tasks) kinds.add("tasks");
   return { get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
-    watchNative(changed) { extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
+    changed() { notify?.(); },
+    watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];
     switch (query.kind) {
       case "mcp": items = mcpRows(await ask({ subtype: "mcp_status" }), salt); break;

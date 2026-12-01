@@ -5,7 +5,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
-import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentOutput, type UsageOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentItemOutput, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
 import { HERMES_NATIVE_CELLS } from "./native-hermes.js";
@@ -468,12 +468,68 @@ export function nativeRead<K extends PiReadKind>(p: SeatProbe, kind: K, args: Re
   return call<PiRead<K>>(p, "native-controls", { runtimeId, kind, ...args });
 }
 
-const taskSeq = (p: SeatProbe): number => p.mesh.nativeCounter?.(p.seat)?.seq ?? -1;
+const nativeSeq = (p: SeatProbe): number => p.mesh.nativeCounter?.(p.seat)?.seq ?? -1;
+
+async function settledItem(p: SeatProbe, id: string): Promise<SentItemOutput | undefined> {
+  for (const end = Date.now() + 25_000; Date.now() < end; await sleep(350)) {
+    const result = await call<SentItemOutput>(p, "sent-item", { id });
+    if (!result.ok) return undefined;
+    if (!["queued", "taken"].includes(result.data.state.kind)) return result.data;
+  }
+  return undefined;
+}
+
+export async function claudeCompactProof(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "Claude native Compact";
+  if (!parent.providerSaw) return cell(21, name, "no-evidence", "the compact fixture requires the scripted provider");
+  const p = await ctx.respawn({ name: "claude-native-compact-proof" });
+  try { return await compactFixture(p, ctx); }
+  finally { await p.mesh.despawn(p.seat).catch(() => {}); }
+}
+
+async function compactFixture(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "Claude native Compact";
+  const run = async () => {
+    const sent = await call<{ id: string }>(p, "command", { target: "command", name: "compact" });
+    return sent.ok ? settledItem(p, sent.data.id) : undefined;
+  };
+  const start = Date.now();
+  const list = await call<{ commands?: { name: string; target: string }[] }>(p, "commands");
+  const offered = list.ok && list.data.commands?.some((c) => c.name === "compact" && c.target === "command");
+  const plain = await call<{ id: string }>(p, "turn", { text: "/compact" });
+  const wrong = await call<{ id: string }>(p, "command", { target: "command", name: "compact", args: "unexpected argument" });
+  const refused = async (result: typeof plain) => {
+    if (!result.ok) return result.code === "failed-precondition";
+    const item = await settledItem(p, result.data.id);
+    return item?.state.kind === "refused" && item.state.code === "failed-precondition";
+  };
+  const [plainRefused, argsRefused] = await Promise.all([refused(plain), refused(wrong)]);
+  const blank = await run();
+  const noEffect = blank?.state.kind === "started" && blank.output === "Claude Code did not report a compaction." && p.providerSaw?.(start).length === 0;
+  if (!offered || !plainRefused || !argsRefused || !noEffect) {
+    return cell(21, name, "fail", `listed ${offered}; plain slash refused ${plainRefused}; args refused ${argsRefused}; empty without effect ${noEffect}`);
+  }
+  const fixture = "A synthetic note for the compact fixture. ".repeat(90);
+  for (let i = 0; i < 3; i++) {
+    const t = token(`CLAUDE-COMPACT-${i}`);
+    const turn = await turnFor(p, p.harness.prompt(`${fixture} Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
+    if (!turn.replied || !await until(() => idle(p), 10_000)) return cell(21, name, "fail", "fixture turn did not finish");
+  }
+  const seq = nativeSeq(p), at = p.frames().length;
+  const applied = await run();
+  const refreshed = await until(() => nativeSeq(p) > seq, 5_000);
+  const privateRun = runStarts(p, at).length === 0;
+  const t = token("CLAUDE-AFTER-COMPACT");
+  const successor = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
+  const confirmed = applied?.state.kind === "started" && applied.output === "Conversation compacted.";
+  return cell(21, name, confirmed && refreshed && privateRun && successor.replied ? "pass" : "fail",
+    `empty without effect ${noEffect}; manual compact confirmed ${confirmed}; native view changed ${Boolean(refreshed)}; no event run ${privateRun}; next turn replied ${successor.replied}`);
+}
 
 async function taskViewAfter(p: SeatProbe, seq: number, live: boolean): Promise<{ seq: number; view: PiRead<"tasks"> } | undefined> {
   const end = Date.now() + 15_000;
   while (Date.now() < end) {
-    const next = await until(() => taskSeq(p) > seq ? taskSeq(p) : false, Math.max(0, end - Date.now()));
+    const next = await until(() => nativeSeq(p) > seq ? nativeSeq(p) : false, Math.max(0, end - Date.now()));
     if (next === undefined) return undefined;
     seq = next;
     const view = await nativeRead(p, "tasks");
@@ -486,7 +542,7 @@ export async function claudeTasksProof(p: SeatProbe): Promise<CellResult> {
   const name = "Claude live background tasks";
   if (!p.providerSaw) return cell(23, name, "no-evidence", "the background task fixture requires the scripted provider");
   const now = Date.now();
-  const seq = taskSeq(p);
+  const seq = nativeSeq(p);
   const [discovery, before] = await Promise.all([nativeRead(p, "catalog"), nativeRead(p, "tasks")]);
   const quiet = p.providerSaw(now).length === 0;
   if (seq < 0 || !discovery.ok || !discovery.data.items.some((r) => r.kind === "tasks" && !r.writable) || !before.ok || before.data.items.length) {
