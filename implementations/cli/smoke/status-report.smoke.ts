@@ -624,6 +624,32 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("…and its chmod suggestion quotes the folder as one argument", (envelope?.result?.hints ?? []).includes(`make it readable by you, for example with chmod u+rx '${folder.replaceAll("'", "'\\''")}'`), envelope?.result?.hints);
 }
 
+// Follow both printed retries, including for a registration made before leading hyphens were refused.
+{
+  const { home, run } = sandbox();
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = join(home, ".cotal-home");
+  try {
+    for (const space of ["-old", "ordinary"]) {
+      recordMesh({ space, server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() });
+      const flag = `--space=${space}`;
+      const ps = run(["ps", flag, "--on=", "--json"]);
+      const roster = /`(?:pnpm )?cotal (ps [^`]+)`/.exec(ps.envelope?.error?.message ?? "")?.[1];
+      const listed = roster && run(roster.split(" "));
+      check(`the roster retry reaches ${space}`, ps.status === 1 && !!listed && listed.status === 2 &&
+        listed.envelope?.error?.code === "TARGET_UNAVAILABLE" && listed.envelope.target.space === space);
+      const status = run(["status", "--components", flag, "--json"]);
+      const retry = /`(?:pnpm )?cotal (status --components[^`]*)`/.exec(status.envelope?.error?.remedy ?? "")?.[1];
+      const report = retry && run(retry.split(" "));
+      check(`the component retry reads ${space}`, status.status === 1 && !!report &&
+        report.stdout.startsWith(`Mesh: ${space}\n`) && report.stdout.includes("Component Health"));
+    }
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previous;
+  }
+}
+
 // ── usage ────────────────────────────────────────────────────────────────────────────────────────
 {
   const { home, run } = sandbox();
