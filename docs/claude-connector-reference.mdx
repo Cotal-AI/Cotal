@@ -304,8 +304,8 @@ A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_perso
 `cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect`.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a
-managed seat. `cotal_despawn` without a name refuses rather than stopping your app, and
-`cotal_disconnect` retires only that connection.
+managed seat. `cotal_despawn` without a name refuses rather than stopping your app. For a signed-in
+native connection, `cotal_disconnect` retires approvals for that conversation, not other conversations.
 
 `cotal_turn_participate` opts the exact personal lifecycle into workflow turns for a short lease.
 Call it before starting a program that uses `participant()`, and renew it before expiry or after a
@@ -349,25 +349,39 @@ An older unversioned cap sentence can explain the limit but cannot release recov
 Already-issued identities keep their lifecycle record even if a later response claims a cap refusal.
 Retiring a request that is still pending drops it, and no identity is issued for it. An identity
 issued before connection approval keeps working, and its recovery stays exact.
-If the signed-in space supports conversation approval resume, `cotal_connect` with the same native
-conversation, name, space and requested permissions can reuse the approved identity after the server
-exits. Use the new `connection_id` the tool returns. The connector keeps an owner-private proof on
-this computer. The connector requires an unexpired local sign-in for the account that requested the
-approval. The authority checks that the approval is still valid each time the conversation resumes.
-The stock connector will not use a copied proof in a
-different conversation or on a different computer. With the default layout, a copy of the Cotal home
+If the signed-in space supports conversation approval resume, reopen the same native conversation
+and call `cotal_connect` with the saved name and space. Omit `channels`, `role` and `capabilities`
+to take back only what the person approved, even if they edited the original proposal. The
+original proposal and an exact restatement of the approved selection also work. An explicitly
+empty selection is refused. A different name, selection or signed-in space needs its own approval.
+The saved grant stays in force while the person decides. A name that is still in use is refused.
+If the resume exchange is temporarily unavailable, retry the same request when it returns.
+A saved approval does not block a local mesh.
+An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
+the refusal names its approved access and how to reconnect. Use the new ID that `cotal_connect` returns.
+The connector keeps an owner-private proof on this computer and requires an unexpired local sign-in
+for the account that requested the approval. The authority checks that the approval is still valid
+each time the conversation resumes. An approval made before 0.183.0, or when the space did not
+offer resume, has no resume proof. A restarted conversation cannot take it back without approval.
+If the earlier conversation is gone for good, revoke its identity at the space to free its name.
+The connector does not carry approval to a fork with a new native session ID or use a copied proof
+on another computer. With the default layout, a copy of the Cotal home
 includes both the proof and the device key. Anyone who also has the original computer's public OS
 machine identity can derive the actor credential and use the ordinary exchange while its grant is
 live. Protect backups of the Cotal home as credentials.
-If the authority refuses to resume, the connector explains why and starts a fresh approval request.
+If the authority refuses to resume, the connector keeps the original approval while asking again.
 If the authority cannot be reached, the connector keeps the saved proof for a later retry.
 
 An approval can last until you disconnect, sign out or revoke the identity. Disconnect conversations
 you no longer use with `cotal_disconnect`, or revoke the identity on the space's agent management
-page. Sign-out attempts to retire the signed-out account's resumable conversations and reports any it
-could not confirm. `cotal meshes rm` and `cotal space forget` remove local registrations, not the
-resumable identities at their authorities. Other conversations stay connected when you disconnect one. On spaces without approval resume,
-session end or server exit also retires the identity. A disconnect waits at most 3 seconds for the
+page. Sign-out attempts to retire saved conversations at that provider for the signed-out account,
+including records without a known account, and reports any it could not confirm. `cotal meshes rm`
+and `cotal space forget` remove local registrations, not the grants at their authorities. Explicit
+disconnect on a signed-in native connection retires that conversation's saved approvals, including
+on other spaces, and reports any it cannot confirm. Other conversations stay connected.
+Ending or restarting the plugin process does not retire an approved signed-in identity. Its agents
+can keep renewing while it is away. There is no separate inactivity timeout on the saved grant. The
+space still decides whether it remains valid at each bearer exchange. A disconnect waits at most 3 seconds for the
 conversation's event plane to finish publishing, then stops the connection. Events it did not publish stay in the
 transcript. When the mesh reports retirement pending or does not confirm it, the
 conversation stays disconnected and keeps its saved record. Every tool then reports the same
@@ -386,12 +400,11 @@ credentials and do not confirm retirement. No credential is sent to the replacem
 If the earlier identity still holds its name, a matching terminal refusal releases only the fresh,
 unissued request. The person can then choose another name and approve a new connection, or retire
 an earlier agent they no longer use before reusing its name. Offline alone does not mean unused.
-A different issuer or audience never authorizes reuse of the old request. After each connection, the plugin
-retires the same mesh's saved identities whose plugin server process no longer exists, such as one
-killed before it could retire them. This runs in the background, so the connection does not wait
-for it. A server process that still exists keeps its identity, and a retirement that does not finish
-stays saved for a later run. A mesh requiring events refuses a connection without a native
-transcript source.
+A different issuer or audience never authorizes reuse of the old request. After each connection,
+the plugin checks the same mesh's records in the background. It reaps dead consumers' unclaimed
+requests and retries unfinished retirement. It keeps claimed approvals, but drops a dead proofless
+consumer's raw exchange secret. A live consumer keeps its credential. A mesh requiring events
+refuses a connection without a native transcript source.
 
 The gateway's MCP annotations distinguish read-only queries from updates. Orientation, connection
 status, the roster, the docs and channel information are read-only. Sending messages, connecting and joining
@@ -480,8 +493,12 @@ or offline waits on the stream. Two things move a message from inbox to model; o
 delivers, the other only wakes:
 
 - **Hook drain (delivery).** `SessionStart` / `UserPromptSubmit` hooks read automatic inbox items and
-  inject them as `additionalContext`. This is the single authoritative path: deterministic and works
-  on any Claude Code build. Quiet ambient is excluded and stays buffered for `cotal_inbox`.
+  inject them as `additionalContext` for a session using classic hooks. If the automatic queue
+  makes no progress for ten minutes, the next main-conversation `PostToolBatch` also retries delivery.
+  This runs before the next model request and does not change delivery timing for a healthy queue.
+  A successful batch that moves the queue head ends the retry for that stall. Any remaining
+  messages wait for another prompt, an inbox read, or another stall window.
+  Quiet ambient is excluded and stays buffered for `cotal_inbox`.
   Each hook context stays within 9,000 characters, below Claude Code's 10,000-character
   inline limit. Complete messages that fit are handed off. The reply counts the messages
   still waiting, which remain unacknowledged for another hook or `cotal_inbox`. A message
@@ -537,6 +554,14 @@ delivers, the other only wakes:
 `@mentions` us) always nudges. *Ambient* channel chatter does not nudge mid-turn; it
 accumulates, and the `Stop` → idle transition fires one batch nudge so the backlog drains
 together.
+
+A stalled Claude Code session shows the queue count and oldest receive time in its roster activity,
+for example `inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z`.
+The note precedes any existing activity text.
+Its Cotal tool results also tell it to read the waiting messages with `cotal_inbox`, even if the
+delivery hook or the native reader is not handing over messages. A classic prompt or tool batch
+that cannot carry any queued messages gives the same advice when it has room. These notices do not
+acknowledge a message. The notices clear when the queue head moves, even if some messages are left.
 
 **Constraints (accepted).** Channels are a Claude Code research preview (≥ v2.1.80;
 permission relay ≥ v2.1.81): Anthropic auth only, admin-enabled on Team/Enterprise, and a
@@ -672,7 +697,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 | `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox; captures the live model into `meta.model` when no pin) |
 | `UserPromptSubmit` | `working` (turn starts; surfaces the inbox) |
 | `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`; records only the tool name for a permission wait. A subagent tool does not open the main turn. |
-| `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields; a subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing |
+| `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
 | `Notification` (`permission_prompt` / `agent_needs_input`) | `waiting` with condition `approval` / `input` (activity names only the pending tool, e.g. `Bash`, without command text or arguments) |
 | `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary. On the [event plane](#event-plane) it closes the run with `RUN_ERROR`. |
 | `SessionEnd` | `offline` (graceful leave) |
@@ -931,9 +956,13 @@ connector uses the same recovery. A pending frame that the broker stored before 
 was lost is settled as published when the broker's two-minute duplicate window still holds its id,
 or when the seat may read its own event channel and that frame is the newest one there. Otherwise
 the plane halts, because nothing proves the frame at the tip is that frame.
-Before a new thread publishes, it also settles pending frames in earlier thread logs under the
-same principal and state root. Their frozen ids and expectations are preserved. A new thread
-does not discard an ended session's pending frame or publish against its stale subject record.
+Before a new thread publishes, it also settles pending frames in readable, valid earlier thread
+logs under the same principal and state root. It preserves their frozen ids and expectations.
+When the shared subject record is already available, the connector can skip an earlier thread's
+malformed log or invalid pending frame. It logs the skip, leaves the file intact, and still
+refuses to resume that thread from the same file.
+A symlinked thread directory, a linked or non-regular log file, or a read error such as
+permission denied still blocks startup for new threads.
 A local unacknowledged frame lets startup reach that recovery even when no acknowledgement has
 yet been recorded. A state root with no such frame and no acknowledged frontier still refuses
 when the broker retains this principal's events.
@@ -1411,8 +1440,12 @@ user-scope plugin remain errors unless the update defers them. `cotal status` ch
 payload's manifest version and file contents. If Claude Code cannot run, status can report a plugin version mismatch from the
 on-disk records without claiming to have checked the payload Claude loads. A folder-backed plugin
 can retain older version metadata in Claude's installation records; that metadata does not override
-the files Claude loads. Running sessions keep the code they loaded; reload plugins or reopen Claude
-to load the update.
+the files Claude loads. Running sessions keep the code they loaded. When a newer release is installed
+in the plugin folder, the command hook shows a restart reminder on your next prompt and adds it to
+the conversation so the agent sees it too. The reminder appears once per Claude Code process. Resuming
+in a new process loads the update without a reminder. If the hook cannot identify the Claude Code
+process, it skips the reminder. Existing tools stay available. Reload plugins or reopen Claude to
+load the update.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that

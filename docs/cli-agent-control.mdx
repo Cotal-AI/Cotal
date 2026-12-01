@@ -49,6 +49,7 @@ When a named agent command refuses an invalid `--on`, its suggested roster looku
 If `stop` or `attach` refuses multiple agent names, keep just one name in your original command so its space and Manager selector stay the same.
 If `stop`, `attach`, `input` or named `status` refuses an empty pin or a roster principal ID, look up
 the manager in the space and on the broker you selected. The refusal identifies that roster.
+A suggested retry keeps the broker address but omits URL user information, query strings and fragments.
 When `stop` or `input` cannot find a named agent, its suggested roster keeps your space, broker,
 explicit manager pin and requested output format.
 
@@ -150,6 +151,7 @@ header. A populated single-manager report suggests `cotal attach <name>` and `co
 for the mesh just listed. The hints keep explicit broker addresses that are safe to print and
 include the manager instance when the read was pinned to it. With no agents, `ps` suggests
 `cotal spawn` for the mesh just listed, keeping any explicit broker address it can safely print.
+Roster and component status retries use `--space=-old` for a legacy space named `-old`.
 If `status` reports that no agent application is set up here, it suggests `cotal setup` instead.
 
 When `ps` asks every manager, it then asks each manager that answered for the host name in its own
@@ -266,7 +268,8 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
   nothing answered at all. If the scatter's own registry read fails (the freeze or the reconcile),
   `ps` reports the registry error. If a broker registry request times out before sending the roster
   request, `ps` and `ps --slots` refuse with `TARGET_UNAVAILABLE` (exit 2) and keep
-  `failed-precondition` as the cause. Either registry read can also confirm there are no live
+  `failed-precondition` as the cause. Retry the indicated roster read once the broker's registry
+  responds. The retry keeps the original view and target. Either registry read can also confirm there are no live
   registrations and refuse with `TARGET_UNAVAILABLE`. No roster request is sent in that case.
   If the registry stream is missing, the read still refuses with `LIFECYCLE_BLOCKED` (exit 2).
   None of these cases returns a roster. When nothing answered and this root's stack manager process still runs, as a hung

@@ -51,7 +51,7 @@ import { reclaimPreviousExtensionStages } from "../lib/extension-stage.js";
 import { EXT_UPDATE_PARENT_ENV } from "./ext.js";
 import { collectUpdateCaches } from "./update-caches.js";
 import { repairOwnedModes } from "./update-modes.js";
-import { repairOfflineExtensions } from "./update-offline.js";
+import { reconcileOfflineSkew, repairOfflineExtensions } from "./update-offline.js";
 import { claimExtensionUpdatePass } from "../lib/ext-mutation.js";
 import { selfArgv } from "../lib/self-exec.js";
 import { repairInstallModes } from "../lib/install-umask.js";
@@ -645,12 +645,10 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
 
   if (self) {
     const latest = latestVersion(rt);
-    if (!latest.ok) {
-      const code = await handleLatestVersionFailure(latest, current, rt, offlineUpdateMessage(preflightChanged), promotionRecovered, permissionsRestored);
-      if (latest.offline && rt.env.COTAL_AUTO_UPDATE !== "1" && !unreadableSelection)
-        await repairOfflineExtensions(current, rt, () => admitReconciliation(current, rt, target));
-      return code;
-    }
+    if (!latest.ok) return handleLatestVersionFailure(latest, current, rt, offlineUpdateMessage(preflightChanged), promotionRecovered, permissionsRestored,
+      rt.env.COTAL_AUTO_UPDATE === "1" || unreadableSelection ? undefined : skewed => skewed
+        ? reconcileOfflineSkew(current, rt, () => admitReconciliation(current, rt, target))
+        : repairOfflineExtensions(current, rt, () => admitReconciliation(current, rt, target)));
     const upgrading = compareSemver(latest.version, current) > 0;
     if (rt.env.COTAL_AUTO_UPDATE === "1") {
       // The live npm lookup can select a different version from the one the daemon held.

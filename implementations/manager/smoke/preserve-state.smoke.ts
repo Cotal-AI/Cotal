@@ -19,7 +19,7 @@ import {
   type LaunchOpts,
   type LaunchSpec,
 } from "@cotal-ai/core";
-import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, loadSeatWriterGeneration, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
+import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
 // is a dev-only smoke import from source, the same way attach.smoke.ts reads the CLI's ws client.
@@ -27,6 +27,7 @@ import { captureSeatCheckpoint } from "../../cli/src/lib/seat-capture.js";
 import { admitSeatCheckpoints } from "../../cli/src/lib/seat-admission.js";
 import { restoreSeatCheckpoints } from "../../cli/src/lib/seat-restore.js";
 import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js";
+import { resolveUpMaxAgents } from "../../cli/src/commands/up-args.js";
 import { Manager, type ManagerResumeIdentity, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
 import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatReference, seatRecordPath } from "../src/resume.js";
 
@@ -145,7 +146,7 @@ const inventoryOf = (...agents: ManagerResumeAgent[]): ManagerResumeInventory =>
 
 function managerWith(
   runtimeSpawn: (name: string, spec: LaunchSpec, cwd: string) => AgentHandle,
-  opts: { resumeAttemptId?: string; resumeDurableCommitToken?: string } = {},
+  opts: { resumeAttemptId?: string; resumeDurableCommitToken?: string; maxAgents?: number; maxAgentsWarning?: string } = {},
 ): Manager {
   const manager = new Manager({
     space: "preserve-smoke",
@@ -154,6 +155,8 @@ function managerWith(
     preserveStopTimeoutMs: 50,
     resumeAttemptId: opts.resumeAttemptId,
     resumeDurableCommitToken: opts.resumeDurableCommitToken,
+    maxAgents: opts.maxAgents,
+    maxAgentsWarning: opts.maxAgentsWarning,
   });
   const agents = (manager as unknown as { agents: Map<string, { id: string; name: string; displayName?: string; userOwner?: string; lifecycleUid?: string }> }).agents;
   (manager as unknown as { runtime: unknown }).runtime = { kind: "fake", spawn: runtimeSpawn };
@@ -755,6 +758,35 @@ let openInventory: ManagerResumeAgent;
     !refused.ok && /do not enforce fixed values for approval-policy, sandbox \(fixedOptions\)/.test(JSON.stringify(refused)), JSON.stringify(refused));
 }
 
+// A batch checks each seat's `launchOptions["seat-mode"]` at preflight and again just before that
+// seat launches, against the connector as it is then: seats launch one after another, and the
+// harness can change in between, so a mode the connector stopped offering is refused, not launched.
+{
+  let offered = [{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }];
+  const moded: Connector = { kind: "connector", name: "preserve-moded", seatModes: () => offered, buildLaunch: () => ({ command: "true", args: [] }) };
+  registry.register(moded);
+  const modedPersona = join(root, "personas", "moded.md");
+  mkdirSync(dirname(modedPersona), { recursive: true });
+  writeFileSync(modedPersona, "---\nname: worker\nlaunchOptions:\n  seat-mode: interactive\n---\nworker persona\n");
+  const entry = (name: string): ManagerResumeAgent => ({
+    ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid: uidFor(name) },
+    launch: { ...openInventory.launch, connector: "preserve-moded", source: { kind: "persona", ref: "worker", configPath: modedPersona, configSha256: digest(modedPersona) } },
+    dependencies: [modedPersona],
+  });
+  const started: string[] = [];
+  const manager = managerWith((name) => {
+    started.push(name);
+    // The harness changes while the first seat starts: it offers only its structured mode now.
+    if (name === "moded_first") offered = [{ id: "structured", label: "Structured" }];
+    return fakeHandle(name);
+  });
+  const result = await manager.resumePreserved(inventoryOf(entry("moded_first"), entry("moded_second")));
+  const second = result.agents.find(({ name }) => name === "moded_second")?.reply;
+  check("a batch re-checks the seat mode before each launch and refuses one the connector no longer offers",
+    !result.ok && started.join(",") === "moded_first" && second?.ok === false && /offers seat modes "structured" on this host, not "interactive"/.test(second.error ?? ""),
+    JSON.stringify({ started, result }));
+}
+
 // A manager replacement after the coordinator fsyncs commit evidence re-adopts the inventory,
 // returns the exact same token, and can finalize without releasing cleanup early.
 {
@@ -1077,6 +1109,45 @@ let openInventory: ManagerResumeAgent;
   const large = await control(largeManager, "admin", "resumePreserved", { attemptId: "large", inventory: largeInventory });
   check("wire inventory enforces the payload byte bound", !large.ok && /exceed/.test(large.error ?? ""), large.error);
   check("oversized inventory launches nothing", spawns === 0, spawns);
+
+  const entries = Array.from({ length: 80 }, (_, i) => ({ ...openInventory, name: `seat${i}` }));
+  const parsed = parseResumeControlArgs({ attemptId: "larger-list", inventory: inventoryOf(...entries) });
+  check("resume wire accepts the entire 80-seat list within the byte limit", parsed.inventory.agents.length === 80);
+
+  const many = Array.from({ length: 51 }, (_, i) => {
+    const name = `recovery-seat-${i}`;
+    return { name, id: `recovery_seat_${i}`, handle: fakeHandle(name) };
+  });
+  const writer = managerWith(name => fakeHandle(name), { maxAgents: 51 });
+  const live = (writer as unknown as { agents: Map<string, unknown> }).agents;
+  for (const { name, id, handle } of many) live.set(name, managed(name, id, handle, "persona"));
+  const legacy = await control(writer, "admin", "preparePreservation", { attemptId: "legacy_cut" });
+  check("a coordinator without wide-resume support leaves all 51 seats running", !legacy.ok && many.every(({ handle }) => handle.stops === 0));
+  const cut = await writer.preserveState({ attemptId: "large_cut", persistInventory: async () => {} });
+  check("a compatible preserved stop carries all 51 managed lifecycles", cut.ok && cut.inventory.version === "cotal-manager-resume/v3"
+    && maintenanceResumeVersion(cut.inventory) === 2 && cut.inventory.agents.length === 51 && many.every(({ handle }) => handle.stops === 1), JSON.stringify(cut.failures));
+
+  const inventory = parseResumeControlArgs({ attemptId: "large_resume", inventory: cut.inventory }).inventory;
+  const lifecycles = (manager: Manager) => (manager as unknown as { agents: Map<string, { lifecycleUid: string }> }).agents;
+  const exact = (manager: Manager) => lifecycles(manager).size === 51 && many.every(({ name }) => lifecycles(manager).get(name)?.lifecycleUid === uidFor(name));
+  const following = managerWith(name => fakeHandle(name), { maxAgents: 50 });
+  const lower = await following.resumePreserved(inventory);
+  const next = await following.startAgent({ name: "worker", agent: "preserve-connector" });
+  check("a lower startup limit restores all lifecycles and refuses only new spawns", lower.ok && exact(following) && !next.ok && next.error?.includes("51 of 50 slots") === true, JSON.stringify({ lower: lower.error, next: next.error }));
+
+  const context = { root, space: "preserve-smoke" };
+  const maxAgentsPath = canonicalLocalProcessPath(MANAGER_MAX_AGENTS_RECORD, context);
+  writeFileSync(maxAgentsPath, "{broken", { mode: 0o600 });
+  try {
+    const config = inspectManagerMaxAgents(context);
+    const recovered = managerWith(name => fakeHandle(name), { maxAgents: resolveUpMaxAgents(undefined, root, "preserve-smoke", false), maxAgentsWarning: config.warning });
+    const result = await recovered.resumePreserved(inventory);
+    const status = (recovered as unknown as { managerStatusData(owner?: string): { slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string } } }).managerStatusData();
+    check("a damaged record restores all 51 lifecycles and is reported in status", result.ok && exact(recovered) && status.slotLimit?.maxAgents === 50
+      && status.slotLimit.aboveLimit && status.slotLimit.warning?.includes(maxAgentsPath) === true, status.slotLimit?.warning);
+  } catch (error) {
+    check("a damaged record does not block flagless startup", false, error);
+  } finally { rmSync(maxAgentsPath); }
 }
 
 // The whole inventory is preflighted before the first child launch.
@@ -2224,6 +2295,36 @@ let openInventory: ManagerResumeAgent;
           !existsSync(`${rootSeat}.incoming`) &&
           readdirSync(destRoot).filter((entry) => entry.startsWith("root-seat.superseded.")).length === 0,
       );
+    }
+
+    {
+      const parent = join(destRoot, "parent-seat");
+      const workspace = join(parent, "nested", "workspace");
+      const control = join(workspace, ".cotal");
+      const marker = join(control, "maintenance-marker");
+      const directory = join(seatCheckpointDir(workspace, "nested-cut"), "seat");
+      mkdirSync(control, { recursive: true });
+      writeFileSync(marker, "preserved cut\n");
+      execFileSync("git", ["init", "-q"], { cwd: parent });
+      writeFileSync(join(parent, ".gitignore"), "/nested/\n");
+      execFileSync("git", ["add", ".gitignore"], { cwd: parent });
+      execFileSync("git", ["-c", "user.name=Smoke", "-c", "user.email=smoke@example.invalid", "commit", "-qm", "base"], { cwd: parent });
+      captureSeatCheckpoint(directory, { name: "seat" }, {
+        cwd: parent, space: "restore-space", name: "seat", lifecycleUid: uid, generation: 0,
+        workspaceRoot: workspace, profile: { configSha256: "a".repeat(64) }, connector: undefined,
+      });
+      let message = "";
+      try {
+        admitAndRestoreSeatCheckpoints(workspace, "restore-space", "nested-cut", {}, {
+          agents: [{ name: "seat", identity: { lifecycleUid: uid }, launch: { cwd: parent } }],
+        });
+      } catch (error) { message = (error as Error).message; }
+      check("a seat whose cwd contains the active workspace names its nested control directory",
+        message.includes(`holds a control directory at ${join(canonicalRoot(workspace), ".cotal")}`), message);
+      check("the nested workspace and checkpoint stay in place, with no staging or custody transfer",
+        existsSync(marker) && readFileSync(marker, "utf8") === "preserved cut\n" && existsSync(join(directory, "checkpoint.json")) &&
+          !existsSync(`${parent}.incoming`) && !readdirSync(destRoot).some((entry) => entry.startsWith("parent-seat.superseded.")) &&
+          loadSeatWriterGeneration(workspace, "restore-space", "seat") === undefined);
     }
 
     // THE INCARNATION MISMATCH, through the shipped resume helper rather than a copy of its logic.

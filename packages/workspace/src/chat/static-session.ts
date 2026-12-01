@@ -21,7 +21,9 @@ import {
 } from "@cotal-ai/core";
 import { isConnectRefusal, mintControlInstrument, preflightOrThrow } from "../connect.js";
 import { askManager, managerFailure, refuseWithoutLiveManager, type ControlClient, type ManagerReply } from "../control/manager.js";
+import { shellPath } from "../local-record-source.js";
 import type { MeshTarget } from "../mesh-target.js";
+import { codeSpan } from "../text-wrap.js";
 import { CommandFailure } from "../output.js";
 import { NativeChatSession } from "./native-session.js";
 import type { CloseReport, SessionIdentity } from "./session.js";
@@ -176,12 +178,16 @@ export async function openStaticChatSession(target: MeshTarget, options: {
     recipient.clear();
     // A describe that drew no answer means chat-session-open was never sent, so this is a refusal,
     // as the run verbs give it, and not an unknown outcome.
-    if (reply.details?.some((detail) => detail.kind === EP_UNANSWERED && detail.command === "describe"))
+    if (reply.details?.some((detail) => detail.kind === EP_UNANSWERED && detail.command === "describe")) {
+      const status = mesh.source === "flag-space" ? codeSpan(`cotal status --space${mesh.space.startsWith("-") ? "=" : " "}${shellPath(mesh.space)}`)
+        : mesh.source === "flag-space-override" ? "`cotal status` with the original --space and --server options"
+        : mesh.source === "flag-server" ? "`cotal status` with the original --server option" : "`cotal status` from the same directory";
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `chat-session-open was not sent: ${reply.error}`, {
         target: { space: mesh.space },
         native: { code: reply.code },
-        remedy: "cotal status shows whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it",
+        remedy: `run ${status} to check whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it`,
       });
+    }
     throw managerFailure(reply, "chat-session-open", { space: mesh.space });
   }
   const managerInstanceId = reply.managerInstanceId;

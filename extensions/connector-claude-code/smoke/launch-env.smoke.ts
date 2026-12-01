@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discardLaunchArtifacts, LAUNCH_MATERIAL_ENV, readLaunchMaterial } from "@cotal-ai/core";
 import { claudeConnector, CLAUDE_PROVIDER_KEYS } from "../src/extension.js";
+import { claudeSeatModes, STRUCTURED_PLAN_ENV, structuredChildEnv } from "../src/structured-launch.js";
 
 // Each launch makes its private directories under the temp dir, and nothing here starts a child to
 // remove them, so they go in a scratch temp dir this suite removes.
@@ -333,6 +334,42 @@ if (process.platform !== "win32") {
     { thrown, left },
   );
   for (const n of left) rmSync(join(tmpdir(), n), { recursive: true, force: true });
+}
+
+if (process.platform === "linux") {
+  const cwd = mkdtempSync(join(managedRoot, "structured-"));
+  const claude = join(cwd, "claude");
+  const previous = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = cwd;
+  writeFileSync(claude, "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", { mode: 0o755 });
+  const resolvedBinaries = { claude };
+  const structured = { name: "structured", space: "smoke", cwd, resolvedBinaries, events: false, launchOptions: { "seat-mode": "structured" } };
+  try {
+    check("qualified Claude exposes interactive and structured choices", claudeSeatModes({ resolvedBinaries }).map((s) => s.id).join(",") === "interactive,structured");
+    const refusal = (extra: object): string => {
+      try { claudeConnector.buildLaunch({ ...structured, ...extra, validateOnly: true }); return ""; }
+      catch (e) { return (e as Error).message; }
+    };
+    check("structured seat refuses an untrusted directory", /Trust this working directory/.test(refusal({})));
+    writeFileSync(join(cwd, ".claude.json"), JSON.stringify({ projects: { [cwd]: { hasTrustDialogAccepted: true } } }));
+    check("structured seat refuses kickoff prompts", /does not start with a prompt/.test(refusal({ prompt: "kickoff" })));
+    check("structured seat refuses terminal permission bypass", /default or plan/.test(refusal({ launchOptions: { "seat-mode": "structured", "permission-mode": "bypassPermissions" } })));
+    check("structured seat refuses attempts to replace its protocol flags", /only seat-mode and permission-mode/.test(refusal({ launchOptions: { "seat-mode": "structured", "output-format": "text" } })));
+    check("structured seat refuses an unknown mode", /must be interactive or structured/.test(refusal({ launchOptions: { "seat-mode": "unexpected" } })));
+    const launch = claudeConnector.buildLaunch(structured);
+    try {
+      const plan = JSON.parse(readFileSync(launch.env![STRUCTURED_PLAN_ENV]!, "utf8")) as { args: string[] };
+      check("structured launch is headless and starts the controller", launch.headless === true && launch.command === process.execPath && launch.args[0]?.endsWith("structured-host.cjs") && launch.confirm === undefined);
+      check("native Claude uses only stream JSON and no interactive loader", plan.args.includes("stdio") && plan.args.filter((a) => a === "stream-json").length === 2 && !plan.args.includes("--plugin-dir"));
+      const native = structuredChildEnv({ childEnvAllow: [], sharedServers: {} }, { ANTHROPIC_AUTH_TOKEN: "test-only", COTAL_LAUNCH_MATERIAL: "test-only" });
+      check("Claude receives the provider route but not mesh launch material", native.ANTHROPIC_AUTH_TOKEN === "test-only" && native.COTAL_LAUNCH_MATERIAL === undefined);
+    } finally { discardLaunchArtifacts(launch.artifacts); }
+    writeFileSync(claude, "#!/bin/sh\necho '2.1.331 (Claude Code)'\n");
+    check("an unqualified binary refuses structured mode instead of starting the terminal", /requires.*2\.1\.332/.test(refusal({})));
+  } finally {
+    if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previous;
+  }
 }
 
 rmSync(managedRoot, { recursive: true, force: true });

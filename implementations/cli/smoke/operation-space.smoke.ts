@@ -275,6 +275,20 @@ for (const [verb, ...args] of [["stop", "target"], ["attach", "target"], ["statu
 const namedStatusPin = cotal("status", "target", "--space", "elsewhere", "--plain", "--on", "bad");
 check("named status keeps plain output on the manager lookup", namedStatusPin.status === 1 &&
   namedStatusPin.stderr.includes("`cotal ps --plain --space elsewhere`"), shown(namedStatusPin));
+const statusBroker = "nats://127.0.0.1:39200";
+const brokerUser = "demo-user", brokerPassword = "demo-pass";
+const brokerWithUserinfo = `nats://${brokerUser}:${brokerPassword}@127.0.0.1:39200`;
+for (const [server, source] of [[brokerWithUserinfo, "with user info"], [statusBroker, "without user info"]] as const) {
+  for (const [flags, retry] of [[[], "status"], [["target", "--json"], "status target --json"]] as const) {
+    const refused = cotal("status", ...flags, "--on", "", "--server", server);
+    const output = refused.stdout + refused.stderr;
+    const message = refused.envelope?.error?.message ?? refused.stderr;
+    check(`an empty status pin on a broker ${source} keeps the broker in the ${flags.length ? "JSON" : "terminal"} retry without user info`,
+      refused.status === 1 && (!flags.length || refused.envelope?.error?.code === "USAGE_INVALID") &&
+      ["cotal", "pnpm cotal"].some(cli => message.includes(`\`${cli} ${retry} --server ${statusBroker} --on <instance>\``)) &&
+      !output.includes(brokerUser) && !output.includes(brokerPassword), { status: refused.status, code: refused.envelope?.error?.code });
+  }
+}
 const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--server", "nats://127.0.0.1:39200", "--json");
 check("persona create with a malformed pin tells JSON callers to replace only the original --on value",
   createPin.status === 1 && createPin.envelope?.error?.code === "USAGE_INVALID" &&
@@ -780,6 +794,19 @@ const noVariantResult = (noVariant.envelope as { result?: Preview } | undefined)
 check("direct preview passes connector validation after removing the persona variant",
   noVariant.status === 0 && noVariantResult?.variant === null && noVariantResult.connectorArgumentValidation === "checked"
     && noVariant.envelope?.result?.allocated === false && noVariant.envelope.result.launched === false, shown(noVariant));
+const unsupportedPrompt = previewVariant("--json", "--prompt", "fixture-request");
+check("direct preview refuses an initial prompt the connector cannot deliver without quoting it",
+  unsupportedPrompt.status === 1 && unsupportedPrompt.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedPrompt.envelope.error.message === `${NO_VARIANT_HARNESS} connector does not support an initial prompt (prompt)`
+    && !unsupportedPrompt.stdout.includes("fixture-request"), shown(unsupportedPrompt));
+const supportedPrompt = previewVariant("--json", "--harness", "claude", "--prompt", "fixture-request");
+check("direct preview accepts an initial prompt the connector supports",
+  supportedPrompt.status === 0 && (supportedPrompt.envelope?.result as Preview)?.connectorArgumentValidation === "checked"
+    && supportedPrompt.envelope?.result?.launched === false, shown(supportedPrompt));
+const unsupportedMode = previewVariant("--json", "--mode", "sample=true");
+check("direct preview refuses a mode the connector does not support",
+  unsupportedMode.status === 1 && unsupportedMode.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedMode.envelope.error.remedy === "omit `--mode`" && unsupportedMode.envelope.target?.path === variantPersona, shown(unsupportedMode));
 const variantFlag = previewVariant("--json", "--variant", "high");
 check("direct preview names only the variant flag when the file has no variant",
   variantFlag.status === 1 && variantFlag.envelope?.error?.remedy === "omit `--variant`", shown(variantFlag));

@@ -10,6 +10,7 @@ import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
+import { InvalidServiceReceipt } from "./install-receipt.js";
 import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
@@ -169,10 +170,9 @@ interface DesktopBridgeOptions extends Pick<QueryOptions, "peerUid" | "peerPid">
   readonly output?: Writable;
 }
 
-/** The check the install operation makes before it starts a recorded service. Any refusal reads as not installed. */
-function serviceInstalled(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean {
+function serviceInstallation(target: ReturnType<DesktopBridgeOptions["resolveTarget"]>): boolean | InvalidServiceReceipt {
   try { planUninstall(target.paths, target.home); return true; }
-  catch { return false; }
+  catch (error) { return error instanceof InvalidServiceReceipt ? error : false; }
 }
 
 /** True only when the person stopped the service. A disabled unit on its own is not enough. */
@@ -829,7 +829,12 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       return;
     }
     // The app tells a stopped service (offer Start service) from one not set up yet (sign-in sets it up).
-    const stoppedService = code === "NOT_RUNNING" && target !== undefined && serviceInstalled(target);
+    const installation = e instanceof InvalidServiceReceipt ? e : code === "NOT_RUNNING" && target !== undefined && serviceInstallation(target);
+    if (installation instanceof InvalidServiceReceipt) {
+      emit({ v: 1, event: "result", ok: false, error: { code: installation.code, message: installation.message, native: installation.native } });
+      return;
+    }
+    const stoppedService = installation === true;
     const stoppedByYou = stoppedService && (req.op === "status" || req.op === "status-watch") && target !== undefined && intentionalStop(target);
     const stoppedAccount = stoppedService && (req.op === "status" || req.op === "status-watch") ? stoppedServiceAccountDetail(target?.home) : undefined;
     const notAnswering = e instanceof CommandFailure && (req.op === "setup" || req.op === "install") && e.code === "DEPENDENCY_UNAVAILABLE" && e.native?.code === "NOT_ANSWERING";

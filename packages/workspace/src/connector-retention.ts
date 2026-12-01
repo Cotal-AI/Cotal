@@ -1,17 +1,15 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { executionIdentity } from "./execution-identity.js";
-import { acquireLock, processStartToken } from "./advisory-lock.js";
+import { acquireLock, inspectLock, processStartToken } from "./advisory-lock.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { assertExtensionPrefixIdle, claimExtensionMutationLock } from "./extension-mutation.js";
-import { claimLocalLaunchClosure, claimUpdateClosureAccess, liveUpdateClosureOwner } from "./update-closure.js";
+import { claimLocalLaunchClosure, claimUpdateClosureAccess, installationWriter, liveUpdateClosureOwner } from "./update-closure.js";
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
-import { readMeshRegistry } from "./mesh-registry.js";
-import { homeCotalDir } from "./cotal-home.js";
-import { MANAGER_PIDFILE, localProcessPathCandidates, recordedLocalProcessPaths } from "./local-process.js";
-import { commandIsCotalSupervisor, readProcessRecord } from "./pid.js";
+import { comparePeerVersions } from "./import-diagnosis.js";
+import { connectorProcessHolds } from "./connector-process-holds.js";
 import { probeLiveness } from "./liveness.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
 import { CommandFailure } from "./output.js";
@@ -88,67 +86,168 @@ export function retainConnectorSeat(manager: string, agent: string, localLaunch 
   };
 }
 
-function pruneConnectorSets(id: { entry: string; version: string; path: string }, holders?: readonly (string | undefined)[]): void {
-  // Older process records do not pin a connector version. Keep every set while any
-  // recorded holder may still use one, rather than infer its prefix from file age.
-  try {
-    if (updateSnapshot(id)) return;
-    if (previousConfig(id) !== currentConfig({ ...id })) return;
-    // Controller services have a separate protected custody store. Without a
-    // complete controller observation, none of their possible prefixes is idle.
-    if (!holders && existsSync(join(homeCotalDir(), "services"))) return;
-    if (holders?.some(version => version === undefined || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version))) return;
-    const keep = new Set(holders ?? []);
-    if (!holders) {
-      const registry = readMeshRegistry();
-      if (registry.unusable.length) return;
-      for (const entry of registry.entries) {
-        const paths = new Set(localProcessPathCandidates(MANAGER_PIDFILE, { root: entry.root, space: entry.space }));
-        for (const row of recordedLocalProcessPaths(MANAGER_PIDFILE, entry.root)) {
-          if (row.unread) return;
-          paths.add(row.path);
-        }
-        for (const path of paths) {
-          const record = readProcessRecord(path, commandIsCotalSupervisor);
-          if (!["absent", "dead"].includes(record.state)) return;
-        }
-      }
-      const daemon = readLocalRecordSource(join(homeCotalDir(), "daemon", "daemon.lock"), 4096, true);
-      if (daemon?.length) {
-        const record = JSON.parse(daemon.toString("utf8")) as { v?: number; pid?: number };
-        if (record.v !== 1 || !Number.isInteger(record.pid) || record.pid! <= 0 || probeLiveness(record.pid!) !== "dead") return;
-      }
+function retainedSetReason(id: NonNullable<ReturnType<typeof identity>>, path: string, processHold: string | undefined, legacyHold: string | undefined): string | undefined {
+  ownedAncestors(path);
+  const files = readdirSync(path);
+  if (files.some(name => name.startsWith("selection.json.corrupt.") || name === ".retired-cotal")) return "connector recovery files are present";
+  if (processHold) return processHold;
+  const unmarked = !readLocalRecordSource(join(path, "holders-v1.json"), 128, true);
+  if (setHasHolders(path, unmarked)) return "a seat holder is live or its exit cannot be verified";
+  if (unmarked && legacyHold) return legacyHold;
+  const selection = join(path, "selection.json");
+  const bytes = readLocalRecordSource(selection, 8192, true);
+  if (bytes) {
+    const record = parseSelection(bytes, selection);
+    if (record.entry !== id.entry || record.version !== basename(path)) return "the connector selection does not match this installation";
+    selectedRoot(record.root, path, selectionDiffers);
+  }
+  for (const name of files.filter(name => /^cotal(?:-[a-f0-9]{16})?$/.test(name))) {
+    const config = join(path, name);
+    ownedDirectory(config);
+    if (lstatSync(join(config, "seed"), { throwIfNoEntry: false })) ownedDirectory(join(config, "seed"));
+    for (const file of [".extensions-promotion.json", ".extensions.lock.npm-child", "seed/reconcile.cursor.json", "seed/reconcile.child.json", "seed/reconcile.recovery.json"]) {
+      if (lstatSync(join(config, file), { throwIfNoEntry: false })) return "connector writes or recovery are unfinished";
     }
-    const sets = dirname(id.path);
-    ownedAncestors(sets);
-    // The reconcile child can borrow the update lock before final execution verification.
-    // Keep the set that contains the parent's rollback snapshot until the journal is cleared.
-    const snapshot = readUpdateRecovery()?.snapshot;
-    const rollbackConfig = snapshot && /^\.update-snapshot-/.test(basename(snapshot)) ? dirname(resolve(snapshot)) : undefined;
-    const rollbackSet = rollbackConfig && /^cotal(?:-[a-f0-9]{16})?$/.test(basename(rollbackConfig)) ? dirname(rollbackConfig) : undefined;
-    for (const name of readdirSync(sets)) {
-      if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(name)) continue;
-      const path = join(sets, name);
-      if (path === id.path || keep.has(name) || (rollbackSet && sameConfigPath(rollbackSet, path))) continue;
-      try {
-        ownedAncestors(path);
-        // Repair leaves a private copy for the operator, not for the generation collector.
-        if (readdirSync(path).some(name => name.startsWith("selection.json.corrupt.")) || setHasHolders(path)) continue;
-        rmSync(path, { recursive: true, force: true });
-      }
-      catch { console.error(`connector set cleanup: could not remove ${name}; the update remains selected`); }
+    for (const file of [".extensions.lock", ".extensions.lock.update", "seed/reconcile.lock"]) {
+      if (inspectLock(join(config, file)).state === "active") return "a connector writer is active";
     }
-  } catch { /* Unreadable holder state retains all sets. */ }
+  }
 }
 
-/** Collect only after the caller authenticates every local Manager and daemon. */
-export function pruneRetainedConnectorConfig(holders: readonly (string | undefined)[]): void {
+function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holders?: readonly (string | undefined)[]) {
+  const sets = dirname(id.path);
+  if (!lstatSync(sets, { throwIfNoEntry: false })) return;
+  ownedAncestors(sets);
+  const names = readdirSync(sets).filter(name => /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(name) && comparePeerVersions(name, id.version) === -1);
+  if (!names.length) return;
+  const recovery = readUpdateRecovery();
+  const snapshot = recovery?.snapshot;
+  const rollbackConfig = snapshot && /^\.update-snapshot-/.test(basename(snapshot)) ? dirname(resolve(snapshot)) : undefined;
+  const rollbackSet = rollbackConfig && /^cotal(?:-[a-f0-9]{16})?$/.test(basename(rollbackConfig)) ? dirname(rollbackConfig) : undefined;
+  const processHolds = connectorProcessHolds(id, holders !== undefined);
+  for (const name of names) {
+    const path = join(sets, name);
+    let reason: string | undefined;
+    try {
+      reason = (rollbackSet && sameConfigPath(rollbackSet, path)) ? ROLLBACK_KEPT
+        : holders?.includes(name) ? "a running process reported this version"
+        : holders?.some(version => version === undefined || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) ? "a running process did not report a valid version"
+        : retainedSetReason(id, path, processHolds.forSet(path), processHolds.legacy);
+    } catch { reason = "holder or connector state could not be read"; }
+    yield { path, reason };
+  }
+}
+
+const ROLLBACK_KEPT = "an update can still roll back to it";
+
+/** Reclaim older sets only after selecting this installation's reconciled connector graph. The set an update
+ *  can still roll back to is kept on purpose while that update runs, so it is not reported. */
+export function pruneRetainedConnectorConfig(holders?: readonly (string | undefined)[], report = false): void {
+  const kept = report ? new Map<string, string>() : undefined;
+  pruneConnectorSets(holders, kept);
+  for (const [path, reason] of kept ?? []) if (reason !== ROLLBACK_KEPT) console.error(keptSetLine(path, reason));
+}
+
+function pruneConnectorSets(holders?: readonly (string | undefined)[], kept?: Map<string, string>): boolean {
+  let inspected = false;
   try {
     const id = identity();
-    if (!id || currentConfig(id) === undefined) return;
+    if (!id || installationWriter()) return false;
+    if (!lstatSync(id.path, { throwIfNoEntry: false })) return false;
     const release = claimUpdateClosureAccess();
-    try { pruneConnectorSets(id, holders); } finally { release(); }
-  } catch { /* Cleanup must never fail a successful update. */ }
+    try {
+      const selected = currentConfig(id);
+      if (!selected || selected !== previousConfig(id) || updateSnapshot(id) || (!holders && readUpdateRecovery())) return false;
+      inspected = true;
+      for (const { path, reason } of olderConnectorSets(id, holders)) {
+        if (reason) { kept?.set(path, reason); continue; }
+        try { removeRetiredConnectorTree(path); }
+        catch { console.error(`Connector cleanup could not remove ${basename(path)}. The current connectors remain selected.`); }
+      }
+    } finally { release(); }
+  } catch { /* Cleanup must not fail a successful reconcile. */ }
+  return inspected;
+}
+
+function retainedBytes(path: string, checkBudget: () => void): number {
+  checkBudget();
+  const stat = lstatSync(path);
+  if (!stat.isDirectory()) return stat.blocks * 512;
+  if (stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0) throw new Error("connector size is unavailable");
+  let size = stat.blocks * 512;
+  const dir = opendirSync(path);
+  try {
+    for (let child = dir.readSync(); child; child = dir.readSync()) size += retainedBytes(join(path, child.name), checkBudget);
+  } finally { dir.closeSync(); }
+  return size;
+}
+
+function keptSetLine(path: string, reason: string, size?: string, separate = false): string {
+  const next = separate ? "Leave it in place for that installation."
+    : process.platform !== "linux" ? "Leave it in place. Cleanup requires Linux process checks."
+    : reason === "the process check reached its time limit" ? "Run `cotal ext seed` again when the system is less busy."
+    : reason === "local process liveness could not be verified" ? "Run `cotal ext seed` again when local processes can be inspected."
+    : reason.startsWith("a Cotal process ") || reason.startsWith("a running ") ? "Run `cotal ext seed` again after the process exits."
+    : "Run `cotal ext seed` again to retry cleanup.";
+  return `Connector set ${basename(path)} kept${size ? ` (${size})` : ""}: ${reason}. ${next}`;
+}
+
+function keptSetNote(path: string, reason: string, checkBudget: () => void, separate = false): string {
+  let size = "size unavailable";
+  try {
+    ownedAncestors(path);
+    const bytes = retainedBytes(path, checkBudget);
+    checkBudget();
+    size = `${(bytes / (1024 * 1024)).toFixed(1)} MiB on disk`;
+  } catch { /* No estimate for a set that could not be measured. */ }
+  return keptSetLine(path, reason, size, separate);
+}
+
+/** Read-only retention notes for the selected installation. */
+export function retainedConnectorNotes(): string[] {
+  return connectorNotes();
+}
+
+/** Reclaim and describe the sets in one process census. */
+export function pruneRetainedConnectorNotes(): string[] {
+  const kept = new Map<string, string>();
+  return connectorNotes(pruneConnectorSets(undefined, kept) ? kept : undefined);
+}
+
+function connectorNotes(kept?: ReadonlyMap<string, string>): string[] {
+  const notes: string[] = [];
+  let deadline: number | undefined, remaining = 5000;
+  const checkBudget = () => {
+    const now = performance.now();
+    deadline ??= now + 50;
+    if (--remaining < 0 || now >= deadline) throw new Error("connector size is unavailable");
+  };
+  try {
+    const id = identity();
+    if (!id || installationWriter()) return notes;
+    if (kept) {
+      for (const [path, reason] of kept) notes.push(keptSetNote(path, reason, checkBudget));
+    } else {
+      for (const { path, reason } of olderConnectorSets(id)) {
+        if (reason) notes.push(keptSetNote(path, reason, checkBudget));
+      }
+    }
+    const installs = dirname(dirname(dirname(id.path)));
+    if (!lstatSync(installs, { throwIfNoEntry: false })) return notes;
+    ownedAncestors(installs);
+    for (const key of readdirSync(installs)) {
+      const sets = join(installs, key, "sets");
+      if (!/^[a-f0-9]{64}$/.test(key) || sets === dirname(id.path)) continue;
+      try {
+        const record = readLineage(sets);
+        if (!record || retentionKey(record.entry) !== key || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version) || comparePeerVersions(record.version, id.version) !== -1) continue;
+        const path = join(sets, record.version);
+        selectedRoot(record.root, path, selectionDiffers);
+        notes.push(keptSetNote(path, `it belongs to a separate installation at ${record.entry.replace(/[\p{Cc}\p{Cf}]/gu, "?")}`, checkBudget, true));
+      } catch { /* A foreign selection that cannot be validated is left untouched. */ }
+    }
+  } catch { /* A retention note must not fail the command. */ }
+  return notes;
 }
 
 interface Selection { readonly v: 1; readonly entry: string; readonly version: string; readonly root: string; readonly snapshot?: string }

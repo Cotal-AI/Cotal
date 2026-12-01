@@ -324,13 +324,15 @@ try {
     const timeout = await cli(["ps", ...flags, "--space", SPACE, "--server", SERVERS, "--json"], {
       SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.INFO.KV_${bucket}`, SMOKE_FREEZE_FILTER: `$KV.${bucket}.svc.manager.*.spec`,
     }, fault);
-    let report: { outcome?: string; target?: { space?: string }; result?: unknown; error?: { code?: string; message?: string; cause?: { code?: string } } } | undefined;
+    let report: { outcome?: string; target?: { space?: string }; result?: unknown; error?: { code?: string; message?: string; remedy?: string; cause?: { code?: string } } } | undefined;
     try { report = JSON.parse(timeout.stdout); } catch { /* reported below */ }
     check(`the second registry freeze timeout is unavailable for ${flags.length ? "slots" : "ps"}`,
       timeout.status === 2 && existsSync(trace) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n" &&
       report?.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
       report.error?.code === "TARGET_UNAVAILABLE" && report.error.cause?.code === "failed-precondition" &&
-      /registry.*unreadable.*timeout/.test(report.error.message ?? ""), { exit: timeout.status, code: report?.error?.code });
+      /registry.*unreadable.*timeout/.test(report.error.message ?? "") &&
+      report.error.remedy?.includes(`\`cotal ps ${flags.length ? "--slots " : ""}--json --space ${SPACE} --server ${SERVERS}\``) === true,
+      { exit: timeout.status, code: report?.error?.code, remedy: report?.error?.remedy });
   }
   const intake = await openTelemetryIntake();
   try {

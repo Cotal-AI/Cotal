@@ -39,9 +39,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { CotalEndpoint, seedChannelRegistry, isReachable, unicastSubject, parsePrincipalKey } from "@cotal-ai/core";
 import { connect as rawConnect } from "@nats-io/transport-node";
-import { MeshAgent, startControlServer, cotalToolSpecs, type InboxItem } from "../../connector-core/dist/index.js";
+import { AUTOMATIC_QUEUE_STALL_MS, MeshAgent, registerCotalGatewayTools, registerCotalTools, startControlServer, cotalToolSpecs, type InboxItem } from "../../connector-core/dist/index.js";
+import { MAX_IN_FLIGHT } from "../../connector-core/dist/agent-inbox-model.js";
 import { createClaudeHandle, createWakePolicy } from "../src/hooks.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, controlTranscriptMac, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -87,6 +91,7 @@ const agent = new MeshAgent({
   id: "otto",
   kind: "agent",
   role: "generalist",
+  connector: "claude",
   servers,
   subscribe: ["team"],
   allowSubscribe: ["team"],
@@ -226,6 +231,110 @@ const dmOtto = async (text: string): Promise<void> => {
 /** Pending count for a specific message body — the honest "is it still recoverable" question. */
 const stillPending = (text: string): boolean => agent.peekInbox("all").some((i: InboxItem) => i.text.includes(text));
 
+async function nativeStallNotice(expected: string): Promise<void> {
+  const native = createClaudeHandle({ delivery: false });
+  await native.handle(agent, { hook_event_name: "UserPromptSubmit" });
+  check("native lifecycle hooks do not become a second delivery owner when stalled",
+    Object.keys(await native.handle(agent, { hook_event_name: "PostToolBatch" })).length === 0);
+
+  const connection = { id: "claude-native-stall", agent, config: agent.config };
+  const server = new McpServer({ name: "claude-native-stall", version: "0.0.0" });
+  registerCotalGatewayTools(server, {
+    account: () => "claude-smoke",
+    open: async () => connection,
+    find: async (_, id) => id === connection.id ? connection : undefined,
+    close: async () => false,
+  }, "claude-local", { wake: { signal: () => true, listening: () => "Inline reader attached", inboxNotice: () => false } });
+  const client = new Client({ name: "claude-native-stall-client", version: "0.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+  try {
+    const result = await client.callTool({ name: "cotal_status", arguments: { connection_id: connection.id } });
+    check("a stalled native session reports pending messages independently of its inline reader",
+      !result.isError && (result.content as Array<{ text?: string }>).some((part) => part.text === expected));
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
+
+async function stalledAutomaticDelivery(): Promise<void> {
+  const batch = (scope: Record<string, unknown> = {}) => ({ hook_event_name: "PostToolBatch", ...scope });
+  const scope = (p: InboxItem) => p.text.includes("aged queue");
+  const roster = () => pub.getRoster().find((p) => p.card.id === ottoId);
+  const tooLarge = `aged queue oversized ${"x".repeat(10_000)}`;
+  const short = "aged queue short message";
+  await fireHookViaRealRelay({ hook_event_name: "UserPromptSubmit" });
+  const activity = `working on the request ${"x".repeat(200)}`;
+  await agent.setActivity(activity);
+  await dmOtto(tooLarge);
+  await dmOtto(short);
+  await waitFor("both automatic DMs", () => stillPending(tooLarge) && stillPending(short));
+  check("a healthy tool batch does not change automatic delivery timing", !injected((await fireHookViaRealRelay(batch())).stdout));
+
+  // Advance only the inbox clock of deliveries that actually arrived from the broker.
+  const slots = (agent as unknown as { inboxState: { inbox: { item: InboxItem; receivedAt: number }[] } }).inboxState.inbox;
+  for (const slot of slots.filter((p) => scope(p.item))) slot.receivedAt -= AUTOMATIC_QUEUE_STALL_MS + 1_000;
+  const head = agent.oldestAutomaticReceivedAt()!;
+  const notice = `2 Cotal messages are waiting. The oldest has been queued since ${new Date(head).toISOString()}. Read them with \`cotal_inbox\`.`;
+  // Previous tests may have drained the head recently. Age that local progress mark too.
+  const inbox = (agent as unknown as { inboxState: { _lastAutomaticHeadDrainedAt?: number } }).inboxState;
+  if (inbox._lastAutomaticHeadDrainedAt !== undefined) inbox._lastAutomaticHeadDrainedAt = head;
+  check("transport stays live while the queue is stalled", agent.connectionState === "stalled" && agent.transportConnected);
+  await waitFor("sender-visible queue activity without a hook", () => /inbound: 2 automatic queued/.test(roster()?.activity ?? ""));
+  check("the roster retains normal activity and working status beside the queue notice",
+    roster()?.status === "working" && roster()?.activity === `inbound: 2 automatic queued, oldest since ${new Date(head).toISOString()} · ${activity}`);
+  const subagent = await fireHookViaRealRelay(batch({ agent_id: "child" }));
+  check("a stalled subagent batch does not surface the main session's inbox", !injected(subagent.stdout) && stillPending(short));
+  await nativeStallNotice(notice);
+
+  const server = new McpServer({ name: "claude-stalled-inbox-smoke", version: "0.0.0" });
+  registerCotalTools(server, agent, agent.config, "claude-code");
+  const client = new Client({ name: "claude-stalled-inbox-smoke-client", version: "0.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+  try {
+    const status = await client.callTool({ name: "cotal_status", arguments: {} });
+    const content = status.content as Array<{ type: string; text?: string }>;
+    check("MCP reports the stall without a hook and does not drain either DM",
+      !status.isError && content[0]?.text?.startsWith("Status: working") === true &&
+      content.some((part) => part.text === notice) &&
+      stillPending(tooLarge) && stillPending(short));
+
+    // Fill the existing hold limit with simulated outstanding frames. The notice needs no hold.
+    const occupied = Array.from({ length: MAX_IN_FLIGHT }, (_, i) => `other-frame-${i}`);
+    assert(agent.holdInFlight(occupied));
+    try {
+      const held = await fireHookViaRealRelay(batch());
+      check("a stalled batch reports an unavailable delivery hold without consuming the DM",
+        injected(held.stdout) === notice && stillPending(short));
+    } finally {
+      agent.releaseInFlight(occupied);
+    }
+
+    const dropped = await fireHook(batch(), { dropReply: true });
+    check("an abandoned stalled tool batch leaves the DM available", dropped === undefined && stillPending(short));
+    const main = await fireHookViaRealRelay(batch());
+    check("a stalled main tool batch carries the whole short DM and leaves the oversized one queued",
+      main.code === 0 && injected(main.stdout).includes(short) && !injected(main.stdout).includes(tooLarge) && stillPending(tooLarge));
+    await waitFor("the short DM receipt", () => !stillPending(short));
+
+    const nextPrompt = await fireHookViaRealRelay({ hook_event_name: "UserPromptSubmit" });
+    check("a prompt says when its stalled oversized DM arrived without consuming it",
+      injected(nextPrompt.stdout).includes(`1 Cotal message is waiting. The oldest has been queued since ${new Date(head).toISOString()}.`) && stillPending(tooLarge));
+    const drained = await client.callTool({ name: "cotal_inbox", arguments: {} });
+    check("the manual inbox can read the remaining message and clear the stall",
+      (drained.content as Array<{ text?: string }>).some((part) => part.text?.includes(tooLarge)) && !stillPending(tooLarge) && agent.connectionState === "ready");
+    await waitFor("the sender's roster to clear the queue notice", () => roster()?.activity === activity);
+    const recovered = await client.callTool({ name: "cotal_status", arguments: {} });
+    check("a recovered Claude tool result has no stall notice", (recovered.content as unknown[]).length === 1);
+  } finally {
+    await client.close();
+    await server.close();
+    await fireHook({ hook_event_name: "Stop" });
+  }
+}
+
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
   await seedChannelRegistry({ servers, space, file: { defaults: { replay: false }, channels: { team: { replay: false } } } });
@@ -290,6 +399,7 @@ try {
   await fireHookViaRealRelay({ hook_event_name: "StopFailure", error: "rate_limit" });
   await waitFor("the failed tool-started turn to stop", () => presence()?.status === "idle" && presence()?.condition?.code === "rate_limit");
   check("StopFailure closes a tool-started turn and keeps its native failure condition", presence()?.status === "idle" && presence()?.condition?.code === "rate_limit");
+  await stalledAutomaticDelivery();
 
   // ---- 1. a DM wakes an idle session -----------------------------------------------------------
   const nudgesBeforeFirstDm = nudges.length;
