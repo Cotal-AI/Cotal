@@ -574,7 +574,7 @@ try {
       countedRun.status === 0 && expected.replacements <= 5 && replacements === expected.replacements && hardening === (process.platform === "win32" ? replacements : 0)
       && body(countedLog) === expected.saved, { replacements, hardening, expected: expected.replacements, status: countedRun.status, stderr: countedRun.stderr.slice(-200) });
     check("the next launch archives the ordered tail of the launch before it", launchNative().status === 1 && readFileSync(previousLog, "utf8") === countedLog);
-    if (process.platform !== "win32") console.log("  · N3 win32 log ACL and held-reader cells skipped: they need NTFS ACLs and a reader without delete sharing");
+    if (process.platform !== "win32") console.log("  · N3 win32 log ACL, held-reader, slow-hardening and hardening-deadline cells skipped: they need NTFS ACLs, icacls and a reader without delete sharing");
     else {
       const acl = (path: string) => execFileSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe"), [path], { encoding: "utf8" })
         .split(/\r?\n/).map((line, i) => (i === 0 ? line.slice(path.length) : line).trim()).filter((line) => line && !/^Successfully processed/.test(line)).sort();
@@ -633,6 +633,27 @@ try {
       const slowPublished = body(slowReport.published ?? "");
       check("win32: after the slow hardening the log is the newest 32 KiB kept when it settled, then the line after it, in order",
         slowPublished === `${newestOutput(slowKept, 32 * 1024)}slow-done\n`, slowPublished.slice(-160));
+      const deadlineDir = join(slowRoot, "deadline");
+      mkSecretDir(deadlineDir);
+      const deadlineMarkers = join(slowRoot, "deadline-markers");
+      const deadlineTarget = join(deadlineDir, `daemon.log.${process.pid}.tmp`);
+      writeFileSync(deadlineTarget, "unchanged\n", { mode: 0o600 });
+      const coreModule = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "packages", "core", "dist", "secret-fs.js")).href;
+      const deadline = spawnSync(process.execPath, [`--import=${pathToFileURL(slowFixture).href}?markers=${encodeURIComponent(deadlineMarkers)}`, "--input-type=module", "-e", `
+        const { hardenPrivateAsync } = await import(${JSON.stringify(coreModule)});
+        const { writeSync } = await import("node:fs");
+        const started = Date.now();
+        let outcome;
+        try { await hardenPrivateAsync(process.argv[1], "file", 500); outcome = "resolved"; } catch (error) { outcome = "rejected: " + String(error.message).slice(0, 160); }
+        writeSync(1, JSON.stringify({ outcome, ms: Date.now() - started }) + "\\n");`, deadlineTarget],
+        { cwd: root, encoding: "utf8", timeout: 30_000, env: serveEnv });
+      const deadlineReport = JSON.parse(deadline.stdout.trim().split("\n").at(-1) ?? "{}") as { outcome?: string; ms?: number };
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      const deadlineEvents = existsSync(join(deadlineMarkers, "events")) ? readFileSync(join(deadlineMarkers, "events"), "utf8") : "";
+      check("win32: hardenPrivateAsync past its deadline rejects in time, kills the slow child, and leaves the file as it was",
+        deadline.status === 0 && /^rejected: failed to harden file /.test(deadlineReport.outcome ?? "") && (deadlineReport.ms ?? 9999) < 1500
+        && deadlineEvents === "entry async\nstart async\n" && readFileSync(deadlineTarget, "utf8") === "unchanged\n",
+        { deadlineReport, deadlineEvents, stderr: deadline.stderr.slice(-300) });
     }
     const sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
     check("default task name carries the SID", scheduledTaskName(undefined, sid) === `cotal-daemon-${sid}`);
