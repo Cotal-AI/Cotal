@@ -88,6 +88,30 @@ const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
 
+{
+  const s = sandbox("private-whoami-root"), space = "private-whoami-space";
+  const recorded = `nats://127.0.0.1:${await freePort()}`;
+  const alternate = recorded.replace("127.0.0.1", "127.0.0.2");
+  const added = await s.run(["space", "add", space, "--mode", "open", "--server", recorded, "--root", s.project, "--force", "--json"]);
+  check("prepare an unchecked identity registration", added.status === 0 && recorded !== alternate);
+  for (const [address, warning, diagnostic] of [
+    [recorded, "MODE_NOT_CHECKED", "the registered identity mode was not checked against the broker"],
+    [alternate, "BROKER_NOT_PROBED", "the selected space is not registered at the requested broker address"],
+  ] as const) {
+    for (const level of ["regular", "minimal"]) {
+      const r = await s.run(["whoami", "--space", space, "--server", address, "--json"], { COTAL_TELEMETRY: level });
+      const events = r.sent.filter(row => row.event === "command"), [event] = events;
+      const payload = JSON.stringify(r.sent);
+      check(`partial whoami preserves the local ${warning} warning at ${level}`, r.status === 4 && r.envelope?.completeness === "partial" &&
+        (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" && (r.envelope.warnings as Body[] | undefined)?.some(w => w.code === warning) === true);
+      check(`partial whoami reports ${warning} safely at ${level}`, events.length === 1 && event?.command === "whoami" && event.exitCode === 4 && event.outcome === "error" &&
+        ![s.project, space, recorded, alternate].some(detail => payload.includes(detail)) && (level === "minimal" ? sameKeys(event, MINIMAL)
+          : event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === diagnostic && event.errorStack === null),
+        { exit: r.status, eventCount: events.length, outcome: event?.outcome, code: event?.errorCode, blankMessage: event?.errorMessage === null });
+    }
+  }
+}
+
 for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"], [true, "minimal"]] as const) {
   const s = sandbox("fixture-private-doctor-root"), space = "fixture-private-doctor-space";
   const record = renewalRecordPath(s.project, space), marker = "fixture private invalid renewal contents";

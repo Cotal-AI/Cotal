@@ -11,7 +11,7 @@
  *    and the models named by `COTAL_LIVE_MODEL_<HARNESS>` (and `..._2` for set-model). The prompt is
  *    plain English. Nothing is written to the real HOME.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { RunCtx, SeatProbe } from "./cells.js";
 import type { MockProvider } from "./mock-provider.js";
@@ -42,6 +42,9 @@ export interface Harness {
   readonly supports: { askPermissions: boolean; reasoningEvents: boolean };
   /** A model and route known to return reasoning on this run (cell 11). */
   readonly reasoningRoute: boolean;
+  /** The variant (reasoning effort) cell 11's seat launches with, on the real route, from
+   *  `COTAL_LIVE_VARIANT_<HARNESS>`. Some models return reasoning only at a higher effort. */
+  readonly reasoningVariant?: string;
   /** Why a reply arrives in one burst on this route, when it does natively (cell 4). */
   readonly burstsNatively?: string;
   /** Set up the provider for this harness in the sandbox HOME, and the env and options a seat needs. */
@@ -60,12 +63,25 @@ export interface Harness {
 
 export const route = (): Route => (process.env.COTAL_LIVE_PROVIDER === "real" ? "real" : "mock");
 const realModel = (h: string, fallback: string, n = "") => process.env[`COTAL_LIVE_MODEL_${h.toUpperCase()}${n}`] ?? fallback;
+const realVariant = (h: string): string | undefined => (route() === "real" ? process.env[`COTAL_LIVE_VARIANT_${h.toUpperCase()}`]?.trim() || undefined : undefined);
 const writeJson = (path: string, value: unknown) => {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, JSON.stringify(value, null, 2));
 };
 const say = (words: string, directives: string) => (route() === "mock" ? `${words}\n${directives}` : words);
 const MOCK_MODELS = ["mock-model", "mock-model-2"];
+
+/** On the real route the seats run with the sandbox's XDG_CONFIG_HOME (Cotal's own config and
+ *  extensions live under it, and must not touch the operator's), which hides the operator's own
+ *  `$XDG_CONFIG_HOME/<name>` folder where a harness keeps its providers and credentials. Link that
+ *  folder into the sandbox: the harness reads it where it expects it, and nothing is copied or
+ *  written to the operator's home. The operator's XDG_CONFIG_HOME is read before the driver swaps it. */
+function linkOperatorConfig(name: string, home: string, config: string): void {
+  const source = join(process.env.XDG_CONFIG_HOME?.trim() || join(home, ".config"), name);
+  if (!existsSync(source)) throw new Error(`the real route needs your ${name} configuration at ${source}, and it is not there`);
+  mkdirSync(config, { recursive: true });
+  symlinkSync(source, join(config, name), "dir");
+}
 const pickCommand = (listed: { name: string; target: string }[], names: string[]) => listed.find((c) => names.includes(c.name));
 
 function mockSaw(provider: MockProvider | undefined) {
@@ -82,9 +98,16 @@ export function codex(provider: MockProvider | undefined): Harness {
     otherModel: mock ? undefined : process.env.COTAL_LIVE_MODEL_CODEX_2,
     supports: { askPermissions: true, reasoningEvents: true },
     reasoningRoute: mock || Boolean(process.env.COTAL_LIVE_REASONING),
-    setup({ home }, p) {
+    reasoningVariant: realVariant("codex"),
+    setup({ home }, p): HarnessSetup {
       mkdirSync(join(home, ".codex"), { recursive: true });
-      if (!mock) return { env: {} };
+      if (!mock) {
+        // The seat's CODEX_HOME links only the operator's auth.json, so a provider the operator set in
+        // ~/.codex/config.toml is not read. COTAL_LIVE_CODEX_BASE_URL sends the seat's OpenAI route to
+        // the operator's proxy, which the linked key signs in to.
+        const base = process.env.COTAL_LIVE_CODEX_BASE_URL?.trim();
+        return base ? { env: {}, launchOptions: { openai_base_url: JSON.stringify(base) } } : { env: {} };
+      }
       // The launch links ~/.codex/auth.json and refuses without one; the mock needs no real key.
       writeFileSync(join(home, ".codex", "auth.json"), JSON.stringify({ OPENAI_API_KEY: "mock" }));
       return {
@@ -156,6 +179,7 @@ function base(name: string, provider: MockProvider | undefined, mockModel: strin
     model: mock ? mockModel : realModel(name, realFallback),
     otherModel: mock ? mockModel.replace(/mock-model$/, "mock-model-2") : process.env[`COTAL_LIVE_MODEL_${name.toUpperCase()}_2`],
     reasoningRoute: mock || Boolean(process.env.COTAL_LIVE_REASONING),
+    reasoningVariant: realVariant(name),
     prompt: say,
     modelAtProvider: mockSaw(provider),
   };
@@ -168,8 +192,11 @@ export function opencode(provider: MockProvider | undefined): Harness {
   return {
     ...b,
     supports: { askPermissions: true, reasoningEvents: true },
-    setup({ config, cwd }, p) {
-      if (!b.mock) return { env: {} };
+    setup({ config, cwd, home }, p) {
+      if (!b.mock) {
+        linkOperatorConfig("opencode", home, config);
+        return { env: {} };
+      }
       const file = {
         $schema: "https://opencode.ai/config.json",
         provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "mock" }, models: Object.fromEntries(MOCK_MODELS.map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true }])) } },
@@ -207,8 +234,13 @@ export function pi(provider: MockProvider | undefined): Harness {
   return {
     ...b,
     supports: { askPermissions: true, reasoningEvents: true },
-    setup({ home }, p) {
-      if (!b.mock) return { env: {} };
+    setup({ home }, p): HarnessSetup {
+      if (!b.mock) {
+        // pi's own agent folder, when the operator names one (a clean folder of links to their auth and
+        // models files, say). A seat only sees the names `spawn.env` lists, so forward it.
+        const dir = process.env.PI_CODING_AGENT_DIR?.trim();
+        return { env: dir ? { PI_CODING_AGENT_DIR: dir } : {} };
+      }
       writeJson(join(home, ".pi", "agent", "models.json"), {
         providers: { mock: { baseUrl: p!.url, api: "openai-completions", apiKey: "mock", compat: { supportsDeveloperRole: false }, models: MOCK_MODELS.map((id) => ({ id, reasoning: true, input: ["text", "image"] })) } },
       });
@@ -290,8 +322,11 @@ export function jcode(provider: MockProvider | undefined): Harness {
   return {
     ...b,
     supports: { askPermissions: false, reasoningEvents: false },
-    setup({ home }, p) {
-      if (!b.mock) return { env: {} };
+    setup({ home, config }, p) {
+      if (!b.mock) {
+        linkOperatorConfig("jcode", home, config);
+        return { env: {} };
+      }
       mkdirSync(join(home, ".jcode"), { recursive: true });
       writeFileSync(join(home, ".jcode", "config.toml"), [
         "[provider]", 'default_provider = "mock"', 'default_model = "mock-model"', "",

@@ -135,6 +135,9 @@ const quotedChannel = (name: string) => process.platform === "win32" ? `"#${name
 async function checkHistoryReaderDial(): Promise<void> {
   let connections = 0;
   let forwarded = Infinity;
+  let holdRead = false;
+  let heldRead = 0;
+  const readSubject = `$JS.API.CONSUMER.CREATE.${chatStream(openSpace)}`;
   const peers = new Set<Socket>();
   const relay = createServer(socket => {
     connections++;
@@ -146,7 +149,18 @@ async function checkHistoryReaderDial(): Promise<void> {
     upstream.on("error", () => socket.destroy());
     upstream.once("close", () => socket.destroy());
     socket.once("close", () => upstream.destroy());
-    socket.pipe(upstream).pipe(socket);
+    upstream.pipe(socket);
+    if (!holdRead) { socket.pipe(upstream); return; }
+    let tail = "";
+    let held = false;
+    socket.on("data", (chunk: Buffer) => {
+      if (held) return;
+      const pending = tail + chunk.toString("latin1");
+      if (pending.includes(readSubject)) { heldRead++; held = true; return; }
+      // The ASCII subject can straddle TCP chunks. Keep only the possible prefix.
+      tail = pending.slice(1 - readSubject.length);
+      upstream.write(chunk);
+    });
   });
   await new Promise<void>((resolve, reject) => {
     relay.once("error", reject);
@@ -159,6 +173,14 @@ async function checkHistoryReaderDial(): Promise<void> {
     const args = ["history", "general", "--json", ...target];
     const healthy = await run(args);
     check("history reads through a healthy relay after both preflights", healthy.status === 0 && healthy.envelope?.result?.kind === "history" && connections === 3, shown(healthy));
+    connections = 0;
+    holdRead = true;
+    const timedOut = await run(args, shell, {}, 45_000);
+    holdRead = false;
+    check("a post-connect history request timeout is a failed read with a retry, not a dial refusal or an empty result",
+      connections === 3 && heldRead === 1 && timedOut.status === 5 && timedOut.envelope?.outcome === "failed" && timedOut.envelope.result === null &&
+      timedOut.envelope.error?.code === "OPERATION_FAILED" && timedOut.envelope.error.message === "the history read timed out after connecting to the broker" &&
+      timedOut.envelope.error.remedy === "Check the broker connection, then retry.", { connections, heldRead, ...shown(timedOut) });
     connections = 0;
     // The command's target preparation and connectOrThrow each preflight; only its reader sees silence.
     forwarded = 2;

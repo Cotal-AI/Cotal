@@ -91,12 +91,18 @@ async function scenario(name: "silent" | "refused", port: number, connections: (
   }
   // A silent observation must never delete the manual registration.
   assert.equal((await run(["space", "show", name, "--json"])).code, 0);
+  // Stop accepting after both preflight attempts. Only a second dial can see a refused port.
+  if (name === "silent") closeAfter = connections() + 2;
+  const components = await run(["status", "--components"]);
+  const [inventory, health = ""] = components.stdout.split("Component Health");
+  check(`${name} component report records the selected connection`, inventory.includes(name === "silent" ? "not answering" : "unreachable"));
+  check(`${name} broker row uses the same observation`, /broker\s+not-serving/.test(health) && health.includes(name === "silent" ? "accepted the connection but is not answering" : "no broker answered"));
 }
 
 const sockets = new Set<Socket>();
-let connections = 0;
+let connections = 0, closeAfter = Infinity;
 const silent = createServer(socket => {
-  connections++;
+  if (++connections === closeAfter) silent.close();
   sockets.add(socket);
   socket.on("error", () => {});
   socket.on("close", () => sockets.delete(socket));
@@ -107,7 +113,7 @@ try {
   await scenario("silent", port, () => connections);
 } finally {
   for (const socket of sockets) socket.destroy();
-  await close(silent);
+  if (silent.listening) await close(silent);
 }
 const refused = createServer();
 const port = await listen(refused);

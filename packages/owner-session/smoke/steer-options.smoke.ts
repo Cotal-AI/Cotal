@@ -263,22 +263,33 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
   s.close();
 }
 {
+  // The key's age is measured on the monotonic clock (`elapsed`), the wall clock (`now`) only shows.
   const seat = new FakeSeat({ steer: true });
-  let clock = 1_000;
-  const s = openSession(seat, { now: () => clock });
+  let wall = 1_000, tick = 0;
+  const s = openSession(seat, { now: () => wall, elapsed: () => tick });
   await settle();
-  seat.answers.set("steer", () => { throw new CallRefused("the harness did not answer in 10 s", "internal", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id: "h".repeat(26), state: "unknown" }]); });
+  const bindFirst = (id: string) => seat.answers.set("steer", () => { throw new CallRefused("the harness did not answer in 10 s", "internal", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id, state: "unknown" }]); });
+  bindFirst("h".repeat(26));
   await outcomeOf(() => call(s, "steer", "steer me", RUN));
   const key = ((s.state().sent as unknown as Any[]).find((i) => i.kind === "steer")?.steer as Any | undefined)?.key as string;
   seat.answers.set("steer", () => ({ id: "n".repeat(26), delivered: "running-turn" }));
-  clock += 61_000;
+  wall += 61_000; tick += 61_000;
   const before = seat.count("steer");
   const late = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
   check("asking again with a key more than 60 s after the steer was sent is refused, not sent", late instanceof Error && seat.count("steer") === before, { late: String(late), sent: seat.count("steer") - before });
-  clock -= 30_000;
-  const inTime = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  // Review-5 R4: the wall clock is set back 30 s. The key is still 61 s old, and stays refused.
+  wall -= 30_000;
+  const rolledBack = await outcomeOf(() => call(s, "steer", "steer me", RUN, key));
+  check("a wall clock set back does not make an expired key young: still refused, nothing sent", rolledBack instanceof Error && seat.count("steer") === before, { rolledBack: String(rolledBack), sent: seat.count("steer") - before });
+  // Control: a bound key asked about within 60 s of monotonic time is sent, to the process it went to.
+  bindFirst("j".repeat(26));
+  await outcomeOf(() => call(s, "steer", "steer me too", RUN));
+  const key2 = ((s.state().sent as unknown as Any[]).find((i) => i.id === "j".repeat(26))?.steer as Any | undefined)?.key as string;
+  seat.answers.set("steer", () => ({ id: "o".repeat(26), delivered: "running-turn" }));
+  tick += 30_000; wall -= 300_000;
+  const inTime = await outcomeOf(() => call(s, "steer", "steer me too", RUN, key2));
   const retry = seat.calls.filter((c) => c.command === "steer").at(-1);
-  check("within 60 s on the same run it is sent, to the process the steer first went to (control)", inTime === "resolved" && retry?.pin?.runtimeId === "rt1" && retry.args.key === key, { inTime: String(inTime), retry });
+  check("within 60 s on the same run it is sent, to the process the steer first went to, whatever the wall clock says (control)", inTime === "resolved" && retry?.pin?.runtimeId === "rt1" && retry.args.key === key2, { inTime: String(inTime), retry });
   s.close();
 }
 
@@ -286,7 +297,7 @@ const list = (seq: number, options: unknown[], runtime = "rt1") => ({ supported:
 {
   const seat = new FakeSeat({ steer: true, turn: true });
   let clock = 1_000;
-  const s = openSession(seat, { now: () => clock });
+  const s = openSession(seat, { now: () => clock, elapsed: () => clock });
   await settle();
   seat.answers.set("steer", () => { throw new CallRefused("the harness did not answer in 10 s", "internal", "unknown", undefined, [{ kind: "ai.cotal.agent.steer-state", id: "h".repeat(26), state: "unknown" }]); });
   await outcomeOf(() => call(s, "steer", "steer me", RUN));

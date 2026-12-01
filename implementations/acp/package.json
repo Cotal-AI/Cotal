@@ -34,10 +34,14 @@
   },
   "peerDependencies": {
     "@cotal-ai/core": "*",
+    "@cotal-ai/owner-session": "*",
     "@cotal-ai/workspace": "*"
   },
   "peerDependenciesMeta": {
     "@cotal-ai/core": {
+      "optional": true
+    },
+    "@cotal-ai/owner-session": {
       "optional": true
     },
     "@cotal-ai/workspace": {
@@ -46,6 +50,7 @@
   },
   "devDependencies": {
     "@cotal-ai/core": "workspace:*",
+    "@cotal-ai/owner-session": "workspace:*",
     "@cotal-ai/workspace": "workspace:*"
   },
   "files": [
