@@ -213,6 +213,12 @@ use the seat's exact working directory and profile. Session rows have generic ti
 Read `sessions` first, then pass a row's ID as the `resourceId` for `history`. History shows bounded
 user and assistant text, not tool payloads or reasoning. These reads do not resume or change a session.
 
+After Claude Code reports its session initialization on the first ordinary turn, the structured seat
+can list `extensions` in `native-controls`. This read shows the plugin and skill names Claude reported
+for that session at initialization. Before that observation, the catalog omits `extensions` and the
+read returns `unimplemented`, not an empty list. The snapshot does not report installed inventory,
+paths, versions, or later changes. Reading it does not start a turn, launch Claude Code, or reload a plugin.
+
 `spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
 provisioned. It also refuses any value but the default on a runtime that does not run the seat as
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved

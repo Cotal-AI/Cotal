@@ -646,6 +646,8 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const mcpView = mcp.ok && mcp.data.kind === "mcp" ? mcp.data : undefined;
   const server = mcpView?.items.find((row) => row.title === "cotal" && row.connection === "connected");
   const context = usage.ok && usage.data.supported && usage.data.context !== undefined && usage.data.context.size > 0;
+  const beforeExtensions = await read("extensions");
+  const unobserved = !items.some((entry) => entry.kind === "extensions") && !beforeExtensions.ok && beforeExtensions.code === "unimplemented";
   const limitsRefused = !limits.ok && limits.code === "unimplemented";
   const mode = settings.ok && settings.data.kind === "settings" && settings.data.items.some((row) => row.setting === "permission-mode" && row.value === "default" && !row.editable);
   const write = server && mcpView && await call(p, "native-action", { runtimeId, revision: mcpView.revision, key: steerKey(), action: "mcp-disable", resourceId: server.id, args: {} });
@@ -661,8 +663,37 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const staleRefused = !stale.ok && stale.code === "failed-precondition";
   const quiet = p.providerSaw?.(started).length === 0 || p.providerSaw === undefined;
   const saved = p.providerSaw ? await structuredSavedReadProof(p, ctx, runtimeId, items.map(({ kind }) => kind)) : { ok: true, detail: "not observed outside fixture" };
-  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && saved.ok;
-  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}; saved reads: ${saved.detail}`);
+  const extensions = p.providerSaw ? await structuredExtensionsProof(p, ctx, runtimeId) : true;
+  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && readOnly && sameServer && staleRefused && quiet && saved.ok && unobserved && extensions;
+  return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${available}, pinned reply ${pinnedCatalog}, Cotal MCP ${Boolean(server)}, context on usage ${context}, native limits refused ${limitsRefused}, applied mode ${mode}, write refused ${readOnly}, second owner connection saw same server ${sameServer}, stale runtime refused ${staleRefused}, quiet reads ${p.providerSaw ? quiet : "not observed"}; saved reads: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
+}
+
+async function structuredExtensionsProof(p: SeatProbe, ctx: RunCtx, runtimeId: string): Promise<boolean> {
+  const started = Date.now();
+  const catalog = await call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind: "catalog" });
+  if (!catalog.ok || catalog.data.kind !== "catalog" || !catalog.data.items.some((row) => row.kind === "extensions" && !row.writable)) return false;
+  const input = { runtimeId, kind: "extensions", limit: 32 };
+  const list = await call<NativeControlsOutput>(p, "native-controls", input);
+  if (!list.ok || list.data.kind !== "extensions" || list.data.runtime.id !== runtimeId) return false;
+  const { items, revision } = list.data;
+  const plugin = items.find((row) => row.category === "plugin" && row.title === "live-claude-init-plugin");
+  const skill = items.some((row) => row.category === "skill" && row.title === "live-claude-init-plugin:proof");
+  const privateRows = !JSON.stringify(p.mesh.presence(p.seat)).includes("live-claude-init-plugin") &&
+    !JSON.stringify(p.frames()).includes("private-plugin-fixture-market");
+  const namesOnly = items.every((row) => row.scope === "session" && row.description === "Reported at session initialization." && !row.actions.length && row.title !== "live-claude-disabled-plugin" &&
+    row.enabled === undefined && row.origin === undefined && row.version === undefined) && !JSON.stringify(list).includes("private-plugin-fixture-market");
+  const first = await call<NativeControlsOutput>(p, "native-controls", { ...input, limit: 1 });
+  const next = first.ok && "nextCursor" in first.data && first.data.nextCursor &&
+    await call<NativeControlsOutput>(p, "native-controls", { ...input, limit: 1, cursor: first.data.nextCursor });
+  const paged = first.ok && first.data.kind === "extensions" && first.data.items[0]?.id === items[0]?.id &&
+    next && next.ok && next.data.kind === "extensions" && next.data.items[0]?.id === items[1]?.id && next.data.revision === first.data.revision;
+  const second = await ctx.connectOwner();
+  try {
+    const same = await call<NativeControlsOutput>({ ...p, mesh: second }, "native-controls", input);
+    const write = plugin && await call(p, "native-action", { runtimeId, revision, resourceId: plugin.id, action: "extension-enable", key: steerKey(), args: {} });
+    return Boolean(plugin && skill && namesOnly && privateRows && paged && same.ok && JSON.stringify(same.data) === JSON.stringify(list.data) &&
+      write && !write.ok && write.code === "unimplemented" && p.providerSaw?.(started).length === 0);
+  } finally { await second.close(); }
 }
 
 async function structuredSavedReadProof(p: SeatProbe, ctx: RunCtx, runtimeId: string, kinds: readonly string[]): Promise<{ ok: boolean; detail: string }> {
