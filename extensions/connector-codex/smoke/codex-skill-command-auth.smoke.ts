@@ -18,8 +18,8 @@
  * Codex reports token usage, then the last call's total tokens in the model's window. Presence says
  * the agent serves interrupt, turn, images, usage and set-model, and reads native controls: the
  * catalog names Codex's eight kinds, none writable, the skills and the seat's Cotal MCP server read
- * with no path or URL, `checkpoints` and `native-action` are `unimplemented`, and presence carries
- * the native controls counter.
+ * with no path or URL, `checkpoints` and an action Codex does not carry out are `unimplemented`, and
+ * presence carries the native controls counter.
  *
  * `set-model` (fake only) reads every page of `model/list`, then sends `thread/settings/update` with
  * the model and effort, and answers them. The next turn runs on them, and its `turn/start` names
@@ -257,16 +257,16 @@ try {
   const presence = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
   if (presence?.runtime) cody = { owner: A, actor: "cody", uid: W.cody.uid, runtimeId: presence.runtime.id };
   check(`the host came online${live ? " on the installed codex" : ""}`, served && cody !== undefined, served ? undefined : hostOut.join("").slice(-3000));
-  check("presence says the agent serves interrupt, turn, images, usage, set-model, sent, options, set-option and native controls, with no native action",
-    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: true, setOption: true, nativeControls: true, nativeActions: false }), presence?.agentEndpoint);
+  check("presence says the agent serves interrupt, turn, images, usage, set-model, sent, options, set-option, native controls and native actions",
+    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: true, setOption: true, nativeControls: true, nativeActions: true }), presence?.agentEndpoint);
   const fresh = await call("usage");
   // Revision 11 over the shipped principal route: the catalog, one kind's rows, an unserved kind, and
   // an action the seat does not carry out.
   const runtimeId = cody?.runtimeId;
   const nativeCatalog = await call("native-controls", { runtimeId, kind: "catalog" });
   const catalogKinds = nativeCatalog.ok && nativeCatalog.value.ok ? (nativeCatalog.value.data as { items: { kind: string; writable: boolean }[] }).items : undefined;
-  check("native-controls lists Codex's eight kinds, none writable",
-    same(catalogKinds?.map((r) => r.kind), ["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"]) && catalogKinds?.every((r) => !r.writable) === true, nativeCatalog.ok ? nativeCatalog.value : verdict(nativeCatalog));
+  check("native-controls lists Codex's eight kinds, only sessions writable",
+    same(catalogKinds?.map((r) => r.kind), ["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"]) && same(catalogKinds?.filter((r) => r.writable).map((r) => r.kind), ["sessions"]), nativeCatalog.ok ? nativeCatalog.value : verdict(nativeCatalog));
   const skillRows = await call("native-controls", { runtimeId, kind: "extensions" });
   const skillTitles = skillRows.ok && skillRows.value.ok ? (skillRows.value.data as { items: { title: string; category: string; enabled?: boolean }[] }).items : undefined;
   // Every entry `skills/list` names is a row, a disabled and a shadowed skill included.
@@ -279,7 +279,7 @@ try {
   const checkpoints = await call("native-controls", { runtimeId, kind: "checkpoints" });
   check("native-controls checkpoints is unimplemented", verdict(checkpoints).startsWith("unimplemented"), verdict(checkpoints));
   const act = await call("native-action", { runtimeId, revision: "AAAAAAAAAAAAAAAA", key: "codex-native-action-1", action: "mcp-reconnect", resourceId: "AAAAAAAAAAAAAAAA", args: {} });
-  check("native-action is unimplemented, not-executed", verdict(act) === "unimplemented/not-executed", verdict(act));
+  check("native-action for an action Codex does not carry out is unimplemented, not-executed", verdict(act) === "unimplemented/not-executed", verdict(act));
   check("presence carries the native controls counter", typeof webEp.getRoster().find((p) => p.card.id === `${A}.cody`)?.nativeControls?.seq === "number");
   check("before Codex reports token usage, usage answers supported with no context",
     fresh.ok && fresh.value.ok && same(fresh.value.data, { supported: true }), fresh.ok ? fresh.value : verdict(fresh));

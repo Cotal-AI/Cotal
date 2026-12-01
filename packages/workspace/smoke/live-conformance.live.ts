@@ -196,6 +196,7 @@ try {
           ...(h.name === "pi" && provider ? {
             piJournals: () => piJournals(HOME),
           } : {}),
+          ...(h.name === "codex" ? { codexSessionIndex: () => codexSessionIndex(sandbox.ROOT) } : {}),
           respawn: ({ name, ...extra }) => launch(name, extra),
         };
         result.cells = await runCells(probe, ctx, onlyCells);
@@ -256,6 +257,17 @@ async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "li
     await new Promise<void>((done) => setImmediate(done));
     return denied;
   } finally { await nc.close(); await watch; }
+}
+
+/** Read every Codex seat's session index under the Manager's workspace
+ *  (`.cotal/codex/<seat>/session_index.jsonl`), where Codex keeps each thread's name, independently
+ *  of the connector and mesh. Keyed by seat folder. */
+function codexSessionIndex(root: string): Map<string, string> {
+  const dir = join(root, ".cotal", "codex");
+  if (!existsSync(dir)) return new Map();
+  return new Map(readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && existsSync(join(dir, entry.name, "session_index.jsonl")))
+    .map((entry) => [entry.name, readFileSync(join(dir, entry.name, "session_index.jsonl"), "utf8")]));
 }
 
 /** Read the disposable mock profile's native entries, independently of the connector and mesh. */

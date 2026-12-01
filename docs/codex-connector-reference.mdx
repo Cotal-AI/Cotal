@@ -273,7 +273,15 @@ A session's id stays the same across reads while the agent runs, and a history r
 Codex lists no checkpoints, and its `thread/revert` rewinds a thread's history without restoring files.
 The app-server lists no permission rules, and the agent's own settings are its [session settings](#session-settings).
 
-The agent carries out no native action: every row offers none, and `native-action` answers `unimplemented`.
+The agent carries out one native action: `session-rename` of its own session, the `current` row.
+It sends `thread/name/set` for the agent's own thread and answers `applied` once `thread/read` shows the new name.
+Codex keeps the name in the agent's own Codex home and tells every attached client, so the attached TUI shows it too.
+The rename is refused as `bad-request` for a title that starts with `/` or names a URL. It is refused as `failed-precondition` while a turn runs, after the agent's thread changed, and for the title the session already has.
+When Codex refuses the name, the state is `refused` and nothing changed.
+When Codex does not answer within 10 seconds, or answers and does not read the name back, the state is `unknown`.
+It turns `applied` once Codex reports or reads back the new name, and until then no second native action runs on the agent.
+No other row offers an action, and any other action answers `unimplemented`.
+A rename changes the session's title, never the agent's name on the mesh.
 A Codex notification that changes a view moves presence `nativeControls.seq`.
 Such notifications include a thread that starts, ends a turn, is renamed or archived, and an MCP server that starts.
 A read Codex refuses or does not answer is `unavailable`, never an empty list.

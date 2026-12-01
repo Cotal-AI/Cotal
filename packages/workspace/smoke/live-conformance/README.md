@@ -90,7 +90,7 @@ The scripted provider route creates the MCP, skill and settings fixtures in a pr
 
 Codex runs its own cells 16 to 24 against its real app-server, from `codex-native-cells.ts`:
 
-16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits` and `hooks`, none writable, and a second owner connection reads the same.
+16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits` and `hooks`, with only `sessions` writable, and a second owner connection reads the same.
 17. A restricted static observer cannot read Codex's native controls.
 18. The seat's own Cotal MCP server reads connected over HTTP with its tools, and no URL or token.
 19. The skills Codex lists match the skills `commands` runs, with no path, action or catalog plugin.
@@ -98,7 +98,7 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 21. Codex lists no checkpoints.
 22. The account carries no identity, limits are a percent or refused without a login, hooks are read-only, `settings` and `rules` are not served, and a locked option still refuses a wider value.
 23. The thread's tasks offer no stop.
-24. A read pinned to another runtime is refused, a second owner connection reads the same view, a finished turn makes the earlier view's revision and cursor stale, and `native-action` is `unimplemented`.
+24. A read pinned to another runtime is refused, a second owner connection reads the same view, and a finished turn makes the earlier view's revision and cursor stale, so a rename on it is refused. Only the seat's own session offers `session-rename`. A slash command or a URL as a title is refused with nothing written. Two owner connections racing one rename write exactly one line to that seat's `session_index.jsonl`, and the second connection reads the new title back.
 
 Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
 
