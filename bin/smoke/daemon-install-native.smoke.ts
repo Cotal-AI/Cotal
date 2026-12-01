@@ -458,6 +458,28 @@ try {
     check("the next launch keeps only the latest bounded, redacted log as history", restarted.status === 1
       && readFileSync(previousLog, "utf8") === bounded && !readFileSync(log, "utf8").includes("x".repeat(1000)));
     check("previous native log is private", process.platform === "win32" || (lstatSync(previousLog).mode & 0o777) === 0o600);
+    const capture = (script: string) => spawnSync(process.execPath, ["--input-type=module", "-e",
+      `import { rmSync } from "node:fs";
+       import { captureNativeDaemonOutput } from ${JSON.stringify(new URL("../dist/daemon/native-log.js", import.meta.url).href)};
+       const [state, log] = process.argv.slice(1);
+       captureNativeDaemonOutput(state);
+       ${script}`, nativeHome, log], { cwd: root, encoding: "utf8", timeout: 20_000, env: nativeEnv });
+    const body = (text: string) => text.slice(text.indexOf("\n") + 1);
+    const numbered = Array.from({ length: 3000 }, (_, i) => `line ${String(i).padStart(4, "0")} ${"n".repeat(40)}\n`);
+    let first = 0;
+    while (Buffer.byteLength(numbered.slice(first).join("")) > 64 * 1024) first++;
+    const ordered = capture(`for (let i = 0; i < 3000; i++) process.stderr.write("line " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n");`);
+    const orderedLog = readFileSync(log, "utf8");
+    check("across the cap the log keeps every newest numbered line that fits, in order", ordered.status === 0
+      && orderedLog.startsWith("daemon service launch ") && body(orderedLog) === numbered.slice(first).join(""), orderedLog.slice(0, 160));
+    const longLine = `${"x".repeat(100_000)}\n`;
+    const long = capture(`process.stdout.write("x".repeat(100000) + "\\n" + "fatal\\n");
+       rmSync(log);
+       process.stderr.write("after-unlink\\n");`);
+    const longLog = readFileSync(log, "utf8");
+    check("a long line keeps its newest bytes with the lines after it, and a write after the log is removed publishes a new log",
+      long.status === 0 && body(longLog) === `${longLine}fatal\nafter-unlink\n`.slice(-64 * 1024), body(longLog).slice(-80));
+    check("the next launch archives the ordered tail of the launch before it", readFileSync(previousLog, "utf8") === orderedLog);
     const sid = "S-1-5-21-1004336348-1177238915-682003330-1001";
     check("default task name carries the SID", scheduledTaskName(undefined, sid) === `cotal-daemon-${sid}`);
     check("home task name is derived from the home", scheduledTaskName("C:\\h", sid) === `cotal-daemon-${sha("C:\\h").slice(0, 16)}-${sid}`);

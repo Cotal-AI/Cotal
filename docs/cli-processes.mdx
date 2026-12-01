@@ -1458,8 +1458,11 @@ before enabling linger. If linger cannot be enabled, the unit stays recorded for
 is not enabled or started.
 
 On Linux and Windows, each service launch writes its output to a fresh `daemon.log` in the
-daemon's state directory and keeps the latest 64 KiB. A log write that fails, for example on a full
-disk, never interrupts the daemon. It saves the preceding launch in `daemon.previous.log`. The
+daemon's state directory. When the output passes 64 KiB, the log is replaced by the newest output
+that fits, starting at a whole line, and a line longer than that keeps its end. A log write that
+fails, for example on a full disk, never interrupts the daemon. The saved log stays as it was until
+there is room to save it again, and then it holds the newest output in order. It saves the
+preceding launch in `daemon.previous.log`. The
 Background service log in Settings shows up to 8 KiB from each launch, with the current launch last.
 
 On macOS it is a LaunchAgent. It writes a plist to `~/Library/LaunchAgents`, then loads it into the

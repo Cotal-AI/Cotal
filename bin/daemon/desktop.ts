@@ -838,6 +838,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
     const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal}` : ""}`
       : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
+      : e instanceof CommandFailure && (req.op === "update-settings" || req.op === "update-check") && e.native?.code === "OPERATION_FAILED" ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
         ? "You stopped the background service. Start it to run agents on this computer again."
         : stoppedService

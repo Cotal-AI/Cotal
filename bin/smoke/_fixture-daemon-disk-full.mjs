@@ -163,7 +163,17 @@ async function settingsCell() {
   assert.equal(retry.result.diskFull, undefined, "successful write clears disk-full state");
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), settings(true));
   assert.deepEqual(snapshot(file).files, before.files);
-  console.log("  ✓ dual-field settings refusal survives a healthy name write, preserves bytes and count, then recovers");
+  const appFill = exhaust(disk);
+  const app = spawnSync(process.execPath, [cli, "daemon", "desktop"], { input: '{"op":"update-settings","auto":false}\n', encoding: "utf8", timeout: 12_000, killSignal: "SIGKILL" });
+  rmSync(appFill);
+  assert.equal(app.status, 0, app.stdout + app.stderr);
+  const shown = JSON.parse(app.stdout.trim());
+  assert.equal(shown.ok, false, app.stdout);
+  assert.equal(shown.error.message, atomicMessage, "the app shows the disk-full guidance, not the generic failure");
+  assert.equal(shown.error.remedy, undefined);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), settings(true));
+  assert.equal((await status()).diskFull, undefined);
+  console.log("  ✓ dual-field settings refusal survives a healthy name write, preserves bytes and count, recovers, and reaches the app as disk-full guidance");
 }
 
 async function cachedUpdateCell() {
@@ -337,33 +347,98 @@ async function handoffAndMountCell() {
 
 await waitReady();
 
+/** A private tmpfs for one native log, so filling it fills nothing else. */
+function logVolume(name) {
+  const mount = join(disk, name);
+  mkdirSync(mount, { mode: 0o700 });
+  const result = spawnSync("mount", ["-t", "tmpfs", "-o", "size=1m,mode=0700", "tmpfs", mount], { encoding: "utf8", timeout: 5000 });
+  assert.equal(result.status, 0, result.stderr);
+  return mount;
+}
+
 function nativeLogCell() {
-  const state = join(disk, "native-log");
-  mkdirSync(state, { mode: 0o700 });
+  const state = logVolume("native-log");
   const logger = new URL("../dist/daemon/native-log.js", import.meta.url).href;
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
-    import { closeSync, openSync, rmSync, statfsSync, writeSync } from "node:fs";
+    import { closeSync, openSync, readFileSync, rmSync, statfsSync, writeSync } from "node:fs";
+    import { join } from "node:path";
     const { captureNativeDaemonOutput } = await import(${JSON.stringify(logger)});
-    const [state, fill] = process.argv.slice(1);
+    const [state] = process.argv.slice(1);
+    const log = join(state, "daemon.log"), fill = join(state, "fill");
     captureNativeDaemonOutput(state);
     process.stderr.write("before-full\\n");
     const fd = openSync(fill, "wx", 0o600);
     const page = Buffer.alloc(statfsSync(state).bsize);
     try { for (;;) writeSync(fd, page); } catch (error) { if (error.code !== "ENOSPC") throw error; } finally { closeSync(fd); }
-    for (let i = 0; i < 3; i++) process.stderr.write("while-full " + "y".repeat(8192) + "\\n");
+    for (let i = 0; i < 3; i++) process.stderr.write("while-full " + i + " " + "y".repeat(8192) + "\\n");
+    writeSync(1, "SAVED " + JSON.stringify(readFileSync(log, "utf8")) + "\\n");
     rmSync(fill);
     process.stderr.write("after-free\\n");
-    process.stdout.write("returned\\n");`, state, join(disk, "native-fill")], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
+    process.stdout.write("returned\\n");`, state], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
   assert.equal(child.status, 0, child.stderr);
-  assert.ok(child.stdout.endsWith("returned\n"), child.stdout);
+  assert.ok(child.stdout.endsWith("returned\n"), child.stdout.slice(-200));
   assert.equal([...child.stderr.matchAll(/^while-full /gm)].length, 3, "the original stream still receives every write");
+  const saved = JSON.parse(child.stdout.split("\n").find((line) => line.startsWith("SAVED ")).slice("SAVED ".length));
+  assert.match(saved, /^daemon service launch \S+\nbefore-full\n/, "a rewrite that cannot be saved keeps the earlier log readable");
   const log = readFileSync(join(state, "daemon.log"), "utf8");
-  assert.match(log, /^daemon service launch \S+\nbefore-full\n(?:.|\n)*after-free\nreturned\n$/, `${log.slice(0, 80)} ... ${log.slice(-80)}`);
-  rmSync(state, { recursive: true });
-  console.log("  ✓ a full disk never throws from a service log write, and the log is whole again once there is room");
+  const [launch, ...rest] = log.split("\n");
+  assert.match(launch, /^daemon service launch \S+$/);
+  const expected = ["before-full", ...Array.from({ length: 3 }, (_, i) => `while-full ${i} ${"y".repeat(8192)}`), "after-free", "returned", ""].join("\n");
+  assert.equal(rest.join("\n"), expected, "once there is room the log holds every line in order, and the next line appends to the published file");
+  spawnSync("umount", [state]);
+  console.log("  ✓ a full disk never throws from a service log write, keeps the saved log until a rewrite fits, then holds every line in order");
 }
 
-const cells = [nameCell, cachedUpdateCell, settingsCell, managerCell, accountCleanupCell, handoffAndMountCell, nativeLogCell];
+async function nativeRefusalCell() {
+  const state = logVolume("native-daemon");
+  const { daemonPathsFor } = await import("../dist/daemon/endpoint.js");
+  const nativeSocket = daemonPathsFor(state).socket;
+  const native = spawn(process.execPath, [fileURLToPath(new URL("../dist/daemon-native.js", import.meta.url)), "daemon", "serve", "--daemon-home", state], { stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  native.stderr.setEncoding("utf8");
+  native.stderr.on("data", (chunk) => { stderr += chunk; });
+  const ask = (lifecycleUid) => new Promise((resolve, reject) => {
+    const client = connect(nativeSocket);
+    let text = "";
+    const timer = setTimeout(() => { client.destroy(); reject(new Error("no refusal frame within 10 s")); }, 10_000);
+    client.setEncoding("utf8");
+    client.on("connect", () => client.write(JSON.stringify({ v: 1, id: "probe", op: "agent-stop", space: "absent-space", lifecycleUid }) + "\n"));
+    client.on("data", (chunk) => { text += chunk; if (text.includes("\n")) { clearTimeout(timer); client.destroy(); resolve(JSON.parse(text.split("\n")[0])); } });
+    client.on("error", (error) => { clearTimeout(timer); reject(error); });
+  });
+  try {
+    const deadline = Date.now() + 30_000;
+    while (!(await ask("ready").then(() => true, () => false))) {
+      assert.ok(Date.now() < deadline, `native daemon never answered: ${stderr.slice(-300)}`);
+      await delay(150);
+    }
+    const fill = join(state, "fill");
+    const fd = openSync(fill, "wx", 0o600);
+    const page = Buffer.alloc(statfsSync(state).bsize);
+    assert.throws(() => { for (;;) writeSync(fd, page); }, { code: "ENOSPC" });
+    closeSync(fd);
+    const refused = await ask("while-full");
+    assert.equal(refused.ok, false, JSON.stringify(refused));
+    assert.equal(refused.error.code, "TARGET_UNAVAILABLE", JSON.stringify(refused));
+    rmSync(fill);
+    assert.equal((await ask("after-free")).ok, false, "the same daemon still answers once there is room");
+    const logged = (text) => (text.match(/agent-stop refused: The Manager for this local agent is not answering/g) ?? []).length;
+    const settle = Date.now() + 5000;
+    while (logged(stderr) < 3 && Date.now() < settle) await delay(50);
+    assert.ok(logged(stderr) >= 3, "the original stderr received the refusal written while the log volume was full");
+    assert.ok(logged(readFileSync(join(state, "daemon.log"), "utf8")) >= 3, "the published log holds the refusals, including the one written while full");
+  } finally {
+    if (native.exitCode === null && native.signalCode === null) {
+      const exited = new Promise((resolve) => native.once("exit", resolve));
+      native.kill("SIGKILL");
+      await exited;
+    }
+    spawnSync("umount", [state]);
+  }
+  console.log("  ✓ a native daemon whose log volume is full still sends its refusal, keeps running and logs again once there is room");
+}
+
+const cells = [nameCell, cachedUpdateCell, settingsCell, managerCell, accountCleanupCell, handoffAndMountCell, nativeLogCell, nativeRefusalCell];
 for (const cell of cells) await cell();
 console.log(`COTAL_SMOKE_SENTINEL cells=${cells.length} passed=${cells.length} failed=0`);
 // Exiting PID 1 reaps the daemon and any descendants, even after a failed assertion.
