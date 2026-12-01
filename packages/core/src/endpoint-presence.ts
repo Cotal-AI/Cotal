@@ -775,8 +775,15 @@ export class EndpointPresence {
     // isPresenceRow is the one gate: it refuses a row whose card.id disagrees with the KV key, so a
     // forged or mis-keyed record never surfaces a spoofed roster identity. The write-side scoping
     // ($KV.<presenceBucket>.<own-id>) is the primary guard.
-    if (p.status !== "asleep" && p.sleep === undefined) return p;
-    const { sleep, ...row } = p;
+    // The native controls counter is a hint and nothing more (SPEC §6): only its `seq`, and only beside
+    // an `agentEndpoint.nativeControls` that is true.
+    if (p.nativeControls !== undefined) {
+      const { nativeControls, ...rest } = p;
+      p = p.agentEndpoint?.nativeControls === true ? { ...rest, nativeControls: { seq: nativeControls.seq } } : rest;
+    }
+    const q = p as Presence;
+    if (q.status !== "asleep" && q.sleep === undefined) return q;
+    const { sleep, ...row } = q;
     if (row.status !== "asleep") return row;
     const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, sent, options, nativeControls, ...asleep } = row;
     const at = sleep?.at;

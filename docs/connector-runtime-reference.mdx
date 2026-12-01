@@ -320,11 +320,14 @@ A connector opts in with a `native` dispatcher on its `commands` option:
 
 - `kinds` names the kinds it reads, and `actions` the actions it carries out. A row may offer only an action of its own kind that `actions` lists.
 - `read({ kind, resourceId?, position?, limit })` returns one page, `{ snapshot, items, next? }`. `snapshot` names the native view the page came from, and `next` is the connector's own position for the following page. The runtime turns them into the wire's revision and cursor, and refuses a page whose rows break the row schema as `internal`. A rejection reaches the caller as `unavailable`, never as an empty page.
-- `act(request, settle)`, optional, carries out one action on a row of the latest revision. It resolves `applied`, `applying`, `authorizing` with a sign-in link, or `preview` for `checkpoint-preview`. It throws `NativeRefused` when the harness proved nothing changed. Any other throw leaves the outcome `unknown`. For `applying`, `authorizing` or an unknown outcome, it later calls `settle` once with `applied` or a typed refusal.
+- `act(request, settle)`, optional, carries out one action on a row of the latest revision. It resolves `applied`, `applying`, `authorizing` with a sign-in link, or `preview` for `checkpoint-preview`. It throws `NativeRefused` when the harness proved nothing changed. Any other throw leaves the outcome `unknown`. For `applying`, `authorizing` or an unknown outcome, it later calls `settle` once with `applied` or a typed refusal. A sign-in link must match `AGENT_NATIVE_SIGN_IN_URL_PATTERN`: lowercase `https`, a plain host, printable ASCII, no fragment.
 - `unsupported()`, optional, names why the connector serves no native controls now.
 - `watchNative(changed)`, optional, is called once. The connector calls `changed` after each native change it can detect. Every earlier revision is then stale.
 
 The runtime checks the runtime pin, the latest revision, the row and its offer before it calls `act`, and runs one action per seat at a time.
+It validates a whole page before it keeps anything, keeps its own copy of each row's offers and choices, and refuses a page that arrives after a native change.
+The connector owes the projection of native data into rows: no path, secret, account detail or raw native id in any field, history text included.
+No text the connector gives (a `NativeRefused` message, an error, an `unsupported()` cause) reaches a caller or the log; a refusal carries its typed code.
 An action that the harness has not answered within 10 seconds reads `unknown` and keeps that slot until `settle` is called.
 Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
 Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves read-only native controls on OpenCode 2.0.20.
