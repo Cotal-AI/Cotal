@@ -110,6 +110,9 @@ const shown = (r: ReturnType<typeof run>) => ({ status: r.status, stdout: r.stdo
 const cases: { args: string[]; message: RegExp }[] = [
   { args: ["--file", ""], message: /--file is empty, so it names no manifest/ },
   { args: ["-f", "  "], message: /--file is empty, so it names no manifest/ },
+  { args: ["--tls-cert", ""], message: /--tls-cert is empty; name a PEM certificate file/ },
+  { args: ["--tls-key", ""], message: /--tls-key is empty; name a PEM private key file/ },
+  { args: ["--tls-key", "  "], message: /--tls-key is empty; name a PEM private key file/ },
   { args: ["-d", "--foreground"], message: /choose --foreground or --detach, not both/ },
   { args: ["--max-sessions", "0"], message: /--max-sessions must be a positive integer/ },
   { args: ["--max-sessions", "abc"], message: /--max-sessions must be a positive integer/ },
