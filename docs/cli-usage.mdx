@@ -322,7 +322,7 @@ If a file occupies the config folder and blocks the inventory read, both text an
 Move it aside to an unused name, then repeat the version command.
 If a file occupies the extensions folder itself, move it aside and restore the original folder if one existed.
 Commands that need the extension inventory report `CONFLICT` and leave the file alone.
-If the extensions folder is a link whose destination is missing or is a file, restore the destination directory or correct the link. The version report stays partial until the inventory can be read.
+If the extensions folder links to a missing destination or a file, restore the destination directory or correct the link. If the links form a loop, correct the loop. The version report stays partial until the inventory can be read.
 With `--json`, a command such as `cotal space` returns its refusal on stdout and `cotal watch` returns its error and end records.
 `cotal status` still reports the infrastructure it can read. Settings and completion status remain readable when they do not need the inventory.
 The version command does not repair the manifest itself.

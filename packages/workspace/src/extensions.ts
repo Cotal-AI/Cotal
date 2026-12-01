@@ -216,6 +216,14 @@ export function loadExtensionsManifest(): ExtensionsManifest {
     if (code === "EACCES" || code === "EPERM") throw new CommandFailure("refused", "PERMISSION_DENIED", `cannot read the extensions manifest at ${p} (${code})`, {
       target: { path: p }, remedy: "restore this account's read access to the extensions manifest and its path, then retry", cause: e,
     });
+    if (code === "ELOOP") {
+      const dir = dirname(p);
+      try { statSync(dir); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ELOOP") throw error;
+        throw new BlockedExtensionsDirectoryError(dir, "link");
+      }
+      // The directory resolved, so the manifest itself needs repair.
+    }
     if (code === "ENOTDIR" && globalConfigDirProblem()) return { extensions: [] };
     if (code === "ENOTDIR" || code === "ENOENT") {
       const dir = dirname(p);
