@@ -91,6 +91,11 @@ const usageShape = (r: ReturnType<typeof run>, message: RegExp) =>
 
 const parser = run(["status", "--bogus"]);
 check("control: a parser usage error has the documented shape", usageShape(parser, /Unknown option '--bogus'/), shown(parser));
+for (const [verb, option] of [["attach", "--no-reconnect"], ["stop", "--plain"]] as const) {
+  const refusal = run([verb, "--name=-reviewer", "--space", "fixture", option, "--on="]);
+  const example = /`cotal (?:attach|stop) ([^`]+) --on <instance>`/.exec(refusal.stderr)?.[1];
+  check(`${verb} pin repair keeps a leading dash in the agent name`, refusal.status === 1 && example?.includes("--name=-reviewer") === true && example.includes(option) && example.includes("--space fixture"), shown(refusal));
+}
 const dottedOperand = run(["version", "release.3"]);
 check("an unexpected positional keeps the full value in its refusal",
   usageShape(dottedOperand, /^✗ Unexpected argument 'release\.3'\n/m) && dottedOperand.stderr.includes("\ncotal version\n"), shown(dottedOperand));
