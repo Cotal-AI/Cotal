@@ -130,7 +130,7 @@ async function runStructuredHost(): Promise<void> {
     if (stopping) return;
     if (eventPlaneArmed(config)) events = new StructuredEvents(agent, config, threadId, () => diagnostic("The structured event stream could not publish its next frame."));
     const prompts = new StructuredPrompts(agent, transport, fatal);
-    seat = new StructuredSeat(agent, transport, prompts, threadId, events, fatal);
+    seat = new StructuredSeat(agent, transport, prompts, threadId, events, fatal, native.changed);
     seat.open(reply);
     void agent.start().catch(fatal);
     await agent.waitUntilConnected();

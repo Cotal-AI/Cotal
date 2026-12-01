@@ -5,15 +5,15 @@ import { PERMISSION_MODE_ID, STRUCTURED_PERMISSION_MODES, type ClaudePermissionM
 import { ClaudeControlRefused, record } from "./structured-transport.js";
 import type { AskClaude } from "./claude-initialize.js";
 
-// Only native commands with no credential, session, or permission effect can be listed here.
-const READ_COMMANDS = new Set(["context", "cost", "usage"]);
+// Only the named operations the structured dispatcher implements, never arbitrary slash input.
+const NATIVE_COMMANDS = new Set(["compact", "context", "cost", "usage"]);
 
 export function structuredCommands(value: unknown): CommandEntry[] {
   if (!Array.isArray(value)) return [];
   const entries: CommandEntry[] = [];
   for (const valueRow of value) {
     const row = record(valueRow);
-    if (typeof row?.name !== "string" || !READ_COMMANDS.has(row.name)) continue;
+    if (typeof row?.name !== "string" || !NATIVE_COMMANDS.has(row.name)) continue;
     entries.push({ target: "command", name: row.name,
       ...(typeof row.description === "string" && row.description ? { description: row.description.slice(0, 240) } : {}),
     });
