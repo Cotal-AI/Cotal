@@ -725,7 +725,11 @@ try {
   };
   const present = await captureHealth();
   const { events } = present;
-  check("a non-serving component reports an error without sending component facts", events.length === 1 && events[0]?.command === "status" && events[0]?.exitCode === 2 && events[0]?.outcome === "error" && events[0]?.errorCode === null && events[0]?.errorMessage === null && events[0]?.errorStack === null);
+  const [nonServing] = events;
+  check("the non-serving Manager is named in telemetry without local probe details",
+    events.length === 1 && nonServing?.command === "status" && nonServing.exitCode === 2 && nonServing.outcome === "error" && nonServing.errorCode === null &&
+    nonServing.errorMessage === "component health reported not-serving: manager" && nonServing.errorStack === null &&
+    ![SPACE, server, root, `pid ${held.pid}`, "lease holder"].some((detail) => JSON.stringify(events).includes(detail)));
   const presentText = `${present.stdout}${present.stderr}`;
   check("live lease-holder that never serves exits present-not-serving (2)", present.status === 2, presentText);
   check("manager row names not-serving and its PID, and blames no manager build that never answered",
@@ -844,8 +848,11 @@ try {
   const webRefusedText = `${webRefused.stdout}${webRefused.stderr}`;
   check("a live pidfile with no recorded bound address is a probe refusal (3), never a healthy default-port guess",
     webRefused.status === 3 && /web\s+refused/.test(webRefusedText) && webRefusedText.includes("no bound address recorded"), webRefusedText);
-  check("an absent component does not replace a probe refusal in telemetry",
-    webRefused.events.length === 1 && webRefused.events[0]?.outcome === "refused" && webRefused.events[0].errorMessage === null);
+  const [refusedEvent] = webRefused.events;
+  check("the refused dashboard probe is named without the absent Manager or local facts",
+    webRefused.events.length === 1 && refusedEvent?.outcome === "refused" && refusedEvent.exitCode === 3 &&
+    refusedEvent.errorMessage === "component health reported refused: web" && refusedEvent.errorStack === null &&
+    ![SPACE, server, root, `pid ${foreignWeb.pid}`, "no bound address recorded"].some((detail) => JSON.stringify(webRefused.events).includes(detail)));
   await stop(foreignWeb);
   const deadWeb = await captureHealth();
   const deadWebText = `${deadWeb.stdout}${deadWeb.stderr}`;
