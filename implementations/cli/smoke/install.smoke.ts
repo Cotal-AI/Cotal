@@ -289,15 +289,18 @@ if (process.platform !== "win32") {
     lines.some((line) => line.startsWith('ExecStart="/usr/bin/node" "--max-semi-space-size=1" "/home/u/My CLI $$data%%/dist/cotal.js" "__service-unit" ')));
   const trailing = renderSystemdServiceUnit({ ...unit, workingDirectory: "/srv/app\\", environmentFile: "/home/u/environment" });
   check("systemd WorkingDirectory avoids trailing backslash continuation", trailing.bytes.includes("WorkingDirectory=/srv/app\\/.\n"));
-  function refusedPath(workingDirectory: string, environmentFile: string, character?: string): boolean {
+  function refusedPath(workingDirectory: string, environmentFile: string): boolean {
     try { renderSystemdServiceUnit({ ...unit, workingDirectory, environmentFile }); }
-    catch (error) { return isCommandFailure(error) && error.code === "USAGE_INVALID" && (character === undefined || error.message.includes(JSON.stringify(character)) && error.message.includes(JSON.stringify(environmentFile))); }
+    catch (error) { return isCommandFailure(error) && error.code === "USAGE_INVALID"; }
     return false;
   }
-  for (const character of ["*", "?", "[", "]", "{", "}", "\\"]) {
-    check(`systemd rejects ${JSON.stringify(character)} in a literal environment-file path`, refusedPath("/srv/app", `/home/u/${character}/environment`, character));
+  for (const [character, rendered] of [["*", "\\*"], ["?", "\\?"], ["[", "\\["], ["]", "\\]"], ["{", "{"], ["}", "}"], ["\\", "\\\\"]]) {
+    const literal = renderSystemdServiceUnit({ ...unit, environmentFile: `/home/u/set-${character}%/environment` });
+    check(`systemd preserves ${JSON.stringify(character)} in a literal environment-file path`, literal.bytes.split("\n").includes(`EnvironmentFile=/home/u/set-${rendered}%%/environment`));
   }
-  check("systemd rejects a trailing space or backslash in EnvironmentFile", refusedPath("/srv/app", "/home/u/environment ", " ") && refusedPath("/srv/app", "/home/u/environment\\", "\\"));
+  const literal = renderSystemdServiceUnit({ ...unit, environmentFile: "/home/u/set-[x]*?\\{literal}%/environment" });
+  check("systemd combines glob escaping and specifier escaping", literal.bytes.split("\n").includes("EnvironmentFile=/home/u/set-\\[x\\]\\*\\?\\\\{literal}%%/environment"));
+  check("systemd rejects a trailing space or backslash in EnvironmentFile", refusedPath("/srv/app", "/home/u/environment ") && refusedPath("/srv/app", "/home/u/environment\\"));
   check("systemd rejects a control character and a relative unit path", refusedPath("/srv/app", "/home/u/line\nbreak") && refusedPath("srv/app", "/home/u/environment"));
   check("systemd bounds the rewritten WorkingDirectory", refusedPath(`/${"x".repeat(4094)}\\`, "/home/u/environment"));
   const launchd = renderLaunchdServiceUnit({ ...unit, privateHome: "/home/u/.cotal/service-launchd/x", searchPath: "/usr/bin:/bin" });

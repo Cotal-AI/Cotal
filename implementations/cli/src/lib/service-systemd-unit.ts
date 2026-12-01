@@ -24,10 +24,12 @@ function path(value: string): string {
   return value;
 }
 
-/** EnvironmentFile treats these characters as pattern syntax, not as literal path components. */
-export function assertSystemdEnvironmentPath(value: string): void {
-  const character = /[*?\[\]{}\\]|\s$/u.exec(path(value))?.[0];
-  if (character !== undefined) throw new CommandFailure("refused", "USAGE_INVALID", `the systemd environment-file path ${JSON.stringify(value)} contains ${JSON.stringify(character)}, which cannot be used as a literal in EnvironmentFile=; no unit was installed`);
+function environmentPath(value: string): string {
+  const file = path(value);
+  // The generated path ends in /environment. Do not emit a value the unit parser could trim or continue.
+  if (/[\s\\]$/u.test(file)) throw new CommandFailure("refused", "USAGE_INVALID", "the systemd environment-file path cannot end in whitespace or a backslash; no unit bytes were prepared");
+  // systemd expands specifiers, then globs the path without brace expansion.
+  return file.replaceAll("%", "%%").replace(/[*?\[\]\\]/gu, "\\$&");
 }
 
 /** ExecStart splits and unquotes arguments before expanding specifiers and variables. */
@@ -60,8 +62,7 @@ export function renderSystemdServiceEnvironment(input: { controlHome: string; co
 export function renderSystemdServiceUnit(input: UnitInput) {
   const definition = localRecordName(input.definition), instanceId = serviceOperationId(input.instanceId);
   const controlHome = path(input.controlHome), workingDirectory = path(input.workingDirectory);
-  const environmentFile = input.environmentFile;
-  assertSystemdEnvironmentPath(environmentFile);
+  const environmentFile = environmentPath(input.environmentFile);
   if (input.cli.length !== 2) throw new CommandFailure("refused", "UNSUPPORTED", "the owned unit needs the durable two-token Node and CLI entry; a transient loader or extra launch flag was not pinned");
   const cli = input.cli.map((part) => path(part));
   if (cli[0]!.includes("$")) throw new CommandFailure("refused", "UNSUPPORTED", "the native executable path contains a systemd variable marker; the installer did not guess its first-token expansion");
@@ -77,7 +78,7 @@ export function renderSystemdServiceUnit(input: UnitInput) {
     "[Service]",
     "Type=simple",
     `WorkingDirectory=${workingPath.replaceAll("%", "%%")}`,
-    `EnvironmentFile=${environmentFile.replaceAll("%", "%%")}`,
+    `EnvironmentFile=${environmentFile}`,
     `ExecStart=${argv.map(execArgument).join(" ")}`,
     "Restart=no",
     "",
