@@ -34,11 +34,12 @@
  */
 import { spawn as spawnProc } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   isReachable, registry, seatCapFrom, serverConfig, setupSpaceStreams, mintCreds, newIdentity, createSpaceAuth, DEV_OWNER,
+  mintLifecycleUid, processStartToken,
   type Connector, type ControlReply, type LaunchOpts, type LaunchSpec, type RuntimeProvider,
 } from "@cotal-ai/core";
 import {
@@ -47,6 +48,7 @@ import {
   canonicalLocalProcessPath, DEFAULT_MANAGER_MAX_AGENTS, inspectManagerMaxAgents, MANAGER_MAX_AGENTS_RECORD, MAX_MANAGER_MAX_AGENTS, parseManagerMaxAgentsFlag, readManagerMaxAgents, recordManagerMaxAgents,
   acquireMaintenanceLock, maintenanceResumeVersion, readMaintenanceResumeDocument, releaseMaintenanceLock, workspaceSecretStore, writeMaintenanceResumeDocument, type JsonValue,
 } from "@cotal-ai/workspace";
+import { askManager } from "@cotal-ai/workspace/control";
 import { launchEnv } from "@cotal-ai/connector-core";
 import { parseResumeControlArgs } from "../src/resume.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
@@ -162,10 +164,10 @@ registry.register(stubConnector, stubRuntime);
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
 type Run = { status: number | null; stdout: string; out: string; timedOut: boolean; signal: NodeJS.Signals | null; launchError?: string };
-function cotal(args: string[], timeoutMs = 120_000): Promise<Run> {
+function cotal(args: string[], timeoutMs = 120_000, cwd = root): Promise<Run> {
   return new Promise((res) => {
     const child = spawnProc(TSX, [BIN, ...args], {
-      cwd: root, env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"],
+      cwd, env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "", out = "", timedOut = false, settled = false;
     let status: number | null = null, signal: NodeJS.Signals | null = null;
@@ -198,7 +200,7 @@ const envelopeOf = (r: Run): Envelope | undefined => {
  *  two maps a refused launch must not touch. */
 type MgrPriv = {
   managerInstanceId: string;
-  agents: Map<string, { name: string; userOwner?: string }>;
+  agents: Map<string, { name: string; userOwner?: string; handle?: { pid?: number } }>;
   startAgent(opts: { name: string; agent?: string; events?: boolean }): Promise<ControlReply>;
   opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<ControlReply>;
   namesCapacity: {
@@ -217,14 +219,69 @@ const priv = (m: InstanceType<typeof Manager>): MgrPriv => m as unknown as MgrPr
 const spawnSeat = (m: InstanceType<typeof Manager>, name: string): Promise<ControlReply> =>
   priv(m).startAgent({ name, agent: "joiner", events: false });
 
+async function exerciseLiveLimits(raised: InstanceType<typeof Manager>, raisedRoot: string): Promise<boolean> {
+  const instanceId = priv(raised).managerInstanceId;
+  const context = { root: raisedRoot, space };
+  const path = canonicalLocalProcessPath(MANAGER_MAX_AGENTS_RECORD, context);
+  const receipt = async (value: number, explicit = true) => {
+    const r = await cotal(["manager", "set", "--max-agents", String(value), "--space", space,
+      ...(explicit ? ["--instance", instanceId] : []), "--json"], 120_000, raisedRoot);
+    mustHaveRun(r, "manager set");
+    return { run: r, body: JSON.parse(r.stdout) };
+  };
+  const snapshot = () => [...priv(raised).agents.values()].slice(0, 50).map(({ name, handle }) => {
+    const pid = handle?.pid;
+    return { name, pid, start: pid === undefined ? undefined : processStartToken(pid) };
+  });
+  for (const name of HOST_SEATS.slice(0, 50)) {
+    const r = await spawnSeat(raised, name);
+    if (!r.ok) { check("the default Manager starts 50 PTY seats", false, r); return false; }
+  }
+  const original = snapshot();
+  const continuous = () => JSON.stringify(original) === JSON.stringify(snapshot());
+  check("50 running PTY seats have distinct PIDs and OS start times", original.length === 50
+    && new Set(original.map(row => row.pid)).size === 50 && original.every(row => row.pid && (process.platform === "win32" || row.start)), original);
+  const next = HOST_SEATS[50]!;
+  const full = await spawnSeat(raised, next);
+  check("a 50-slot Manager initially refuses seat 51", !full.ok && full.error?.includes("50 of 50 slots") === true, full);
+
+  const id = newIdentity(), uid = mintLifecycleUid();
+  const creds = await mintCreds(auth, id, "manager-caller", { lifecycleUid: uid, managerInstanceId: instanceId, capabilities: ["admin"] });
+  const denied = await askManager({ versionSkew: detail => detail, roster: async () => [] }, space, SERVERS,
+    "setLimits", { maxAgents: 60 }, { creds, epCaller: { owner: DEV_OWNER, actor: id.id, uid } }, "owner", undefined, { instanceId });
+  check("a managed caller with an admin scope still cannot change host settings", !denied.ok
+    && denied.code === "permission-denied" && readManagerMaxAgents(context) === undefined && continuous(), denied);
+
+  writeFileSync(path, "{broken", { mode: 0o600 });
+  const corrupt = await receipt(60);
+  const stillFull = await spawnSeat(raised, next);
+  check("a corrupt record is refused and neither the file nor the live limit changes", corrupt.run.status !== 0
+    && corrupt.body.error?.code === "SCHEMA_INVALID" && readFileSync(path, "utf8") === "{broken"
+    && !stillFull.ok && stillFull.error?.includes("50 of 50 slots") === true, corrupt.run.out);
+  recordManagerMaxAgents(context, 50);
+
+  const lower = await receipt(40, false);
+  const belowOccupancy = await spawnSeat(raised, next);
+  check("lowering to 40 leaves 50 exact PTY processes running and refuses a new seat", lower.run.status === 0
+    && lower.body.result?.maxAgents === 40 && lower.body.result?.admissionsBlocked === true
+    && readManagerMaxAgents(context) === 40 && raised.hostedSeatCount() === 50 && continuous()
+    && !belowOccupancy.ok && belowOccupancy.error?.includes("50 of 40 slots") === true, lower.run.out);
+  const higher = await receipt(60);
+  const extra = await spawnSeat(raised, next);
+  const admitted = higher.run.status === 0 && higher.body.result?.maxAgents === 60 && readManagerMaxAgents(context) === 60
+    && higher.body.result?.admissionsBlocked === false && extra.ok && raised.hostedSeatCount() === 51 && continuous();
+  check("raising to 60 keeps the 50 exact PTY processes and admits seat 51", admitted, { higher: higher.run.out, extra });
+  if (!admitted) return false;
+  const saved = await receipt(40);
+  const refused = await spawnSeat(raised, HOST_SEATS[51]!);
+  check("a lowered limit saves while all 51 seats stay running", saved.run.status === 0 && readManagerMaxAgents(context) === 40
+    && raised.hostedSeatCount() === 51 && !refused.ok && refused.error?.includes("51 of 40 slots") === true, saved.run.out);
+  return true;
+}
+
 async function checkWideRestart(raisedRoot: string): Promise<void> {
-  const raised = await bootManager(raisedRoot, undefined, parseManagerMaxAgentsFlag("51"));
-  const replies: ControlReply[] = [];
-  for (const name of HOST_SEATS) replies.push(await spawnSeat(raised, name));
-  const reached = replies.slice(0, 51).every(reply => reply.ok) && replies[51]?.ok === false
-    && replies[51].error?.includes("51 of 51 slots") === true;
-  check("a live Manager admits seat 51 and refuses seat 52", reached, replies.filter(reply => !reply.ok));
-  if (!reached) return;
+  const raised = await bootManager(raisedRoot);
+  if (!await exerciseLiveLimits(raised, raisedRoot)) return;
   const lifecycles = new Map(raised.hostedAgents().map(row => [row.name, row.lifecycleUid]));
   const lock = acquireMaintenanceLock(raisedRoot);
   let descriptor: ReturnType<typeof writeMaintenanceResumeDocument> | undefined;
@@ -239,7 +296,9 @@ async function checkWideRestart(raisedRoot: string): Promise<void> {
   await raised.stop();
   await wait(7_000);
   const attemptId = "wide-restart";
-  const restarted = await bootManager(raisedRoot, undefined, 50, attemptId);
+  const saved = readManagerMaxAgents({ root: raisedRoot, space });
+  check("the restart reads the Manager's last live setting", saved === 40);
+  const restarted = await bootManager(raisedRoot, undefined, saved, attemptId);
   const document = readMaintenanceResumeDocument(raisedRoot, descriptor);
   const activation = restarted as unknown as {
     opResumePreserved(args: unknown): Promise<ControlReply>;
@@ -255,7 +314,7 @@ async function checkWideRestart(raisedRoot: string): Promise<void> {
   const final = commit.ok ? await activation.opFinalizeResume({ attemptId, durableCommitToken: (commit.data as { durableCommitToken: string }).durableCommitToken }) : commit;
   check("the replacement commits and finalizes the exact wide inventory", final.ok, final.error);
   const refuse = await spawnSeat(restarted, HOST_SEATS[51]!);
-  check("the replacement refuses new seats without ending retained seats", !refuse.ok && refuse.error?.includes("51 of 50 slots") === true
+  check("the replacement refuses new seats without ending retained seats", !refuse.ok && refuse.error?.includes("51 of 40 slots") === true
     && restarted.hostedSeatCount() === 51, refuse);
 }
 

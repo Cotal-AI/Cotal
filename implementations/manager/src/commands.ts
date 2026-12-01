@@ -27,6 +27,7 @@ import {
   type FlagSpec,
   type ParsedArgs,
   type RemoteManagerMaintenanceRequest,
+  type CommandExample,
   rejectionText,
 } from "@cotal-ai/core";
 import {
@@ -40,6 +41,7 @@ import {
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
 import { parentGenerationHandler } from "./parent-generation.js";
+import { managerSetCommand } from "./manager-set-command.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
 import { acceptManagerServiceStop, armManagerServiceObserver, bindManagerServiceIdentity, managerServiceChild, managerServiceStopRequested, type ManagerServiceChild } from "./service-child.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -779,6 +781,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // `.cotal/manager.log` for a detached `cotal up` daemon).
   let mgr: Manager;
   const managerLimit = managerStartLimit({ root: managerRoot, space }, v["max-agents"]);
+  let maxAgentsReady = false;
   try {
     // The published-binary supervisor resolves connectors from the operator manifest (seeded +
     // `ext add`ed), NOT from static imports — `bin/cotal.ts` no longer registers any. A direct
@@ -795,7 +798,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       attachHost,
       maxSessions,
       ...(seatCap !== undefined ? { seatCap } : {}),
-      maxAgents: managerLimit.maxAgents, maxAgentsWarning: managerLimit.maxAgentsWarning,
+      maxAgents: managerLimit.maxAgents, maxAgentsWarning: managerLimit.maxAgentsWarning, maxAgentsReady: () => maxAgentsReady,
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
@@ -905,6 +908,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   // A stop that arrived during start owns the exit; this process never announces itself ready.
   if (shuttingDown) return;
   saveManagerStartLimit(mgr, managerContext, managerLimit);
+  maxAgentsReady = true;
   // The control capability precedes the pid record, so a stop cannot observe a ready manager
   // before its cooperative endpoint exists. A failed start still publishes no pid record. A
   // managed child already owns its exact starting PID slot; it settles that same process here.
@@ -1264,15 +1268,16 @@ const managerCommands: Command[] = [
   },
 ];
 
-const maintenance = [
+const localMaintenance: { name: string; source: string; summary: string; examples: readonly CommandExample[] }[] = [
   { name: "reconcile", source: "reconcile-gate", summary: "repair an owned manager issuance gate from its mesh root", examples: [{ command: "cotal manager reconcile --dry-run", note: "show whether its issuance gate needs repair" }, { command: "cotal manager reconcile --yes", note: "repair it" }] },
   { name: "seats", source: "seats", summary: "inspect retained local seats; --drain removes only childless records", examples: [{ command: "cotal manager seats", note: "list the seats an earlier manager left" }, { command: "cotal manager seats --drain --dry-run", note: "preview draining the finished seats" }] },
-].map((mode) => {
+];
+const maintenance = localMaintenance.map((mode) => {
   const source = managerCommands.find((command) => command.name === mode.source);
   if (!source) throw new Error(`manager command ${mode.source} is not registered`);
   const command: Command = { ...source, flags: source.flags?.map((flag) => flag.name === "space" ? { ...flag, short: "s" } : flag) };
   return { ...mode, command };
-});
+}).concat({ name: "set", source: managerSetCommand.name, summary: managerSetCommand.summary, examples: managerSetCommand.examples ?? [], command: managerSetCommand });
 const maintenanceFlags = new Map<string, FlagSpec>();
 for (const mode of maintenance) for (const flag of mode.command.flags ?? []) {
   const shared = maintenanceOutputFlags.some((common) => common.name === flag.name);
@@ -1312,14 +1317,14 @@ const managerGroup: Command = {
   aliases: ["mgr"],
   group: "Services",
   summary: "start, stop and check the manager that runs your agents",
-  usage: "cotal manager [start | stop | restart | status | logs | install | uninstall | reconcile | seats] [options]",
+  usage: "cotal manager [start | stop | restart | status | logs | install | uninstall | reconcile | seats | set] [options]",
   examples: [{ command: "cotal manager start", note: "start the manager that runs your agents" }, { command: "cotal manager status", note: "check whether it runs" }, { command: "cotal manager logs --follow", note: "follow what it logs" }],
-  positionals: "[start | stop | restart | status | logs | install | uninstall | reconcile | seats]",
+  positionals: "[start | stop | restart | status | logs | install | uninstall | reconcile | seats | set]",
   outputs: ["json", "plain"],
   flags: [...maintenanceFlags.values()],
   subcommands: [
     ...lifecycle.map((mode) => ({ name: mode.name, summary: mode.summary, usage: mode.usage, examples: mode.examples, flagNames: ["json", "plain"], outputs: mode.name === "logs" ? ["json", "ndjson", "plain"] as const : ["json", "plain"] as const })),
-    ...maintenance.map((mode) => ({ name: mode.name, summary: mode.summary, examples: mode.examples, flagNames: mode.command.flags?.map((flag) => flag.name), outputs: mode.command.outputs, usage: mode.name === "seats" ? "cotal manager seats [--drain [--yes|--dry-run]] [--json|--plain]" : "cotal manager reconcile [--space <space>] [--server <url>] [--instance <id>] [--yes|--dry-run] [--json|--plain]" })),
+    ...maintenance.map((mode) => ({ name: mode.name, summary: mode.summary, examples: mode.examples, flagNames: mode.command.flags?.map((flag) => flag.name), outputs: mode.command.outputs, usage: mode.name === "set" ? managerSetCommand.usage : mode.name === "seats" ? "cotal manager seats [--drain [--yes|--dry-run]] [--json|--plain]" : "cotal manager reconcile [--space <space>] [--server <url>] [--instance <id>] [--yes|--dry-run] [--json|--plain]" })),
   ],
   reads: true,
   prepareMeshTarget: false,

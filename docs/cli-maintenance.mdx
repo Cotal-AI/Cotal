@@ -329,6 +329,20 @@ current boot continues to block the replacement.
 
 ## manager [#manager]
 
+### Change the slot limit without a restart [#manager-set]
+
+Run `cotal manager set --max-agents <n>` to save a new limit on a running Manager in an
+authenticated space. The value is a whole number from 1 to 120. Use `--space <space>` to select
+the space and `--instance <id>` to select one full Manager instance ID. Without an instance pin,
+the command selects the Manager recorded in the root or the single Manager selected by your
+user-auth grant. Only the space owner for a local Manager or the hosted Manager's owner with
+administrative authority can change the limit.
+
+The new value applies to the next spawn and persists across a restart. Lowering it leaves all
+running seats in place. New spawns are refused while the Manager's occupied slots meet or exceed
+the limit. A corrupt or unreadable setting is refused without changing the saved or running value.
+This command does not change `--seat-cap` or `--max-sessions`.
+
 ```bash
 cotal manager start [--runtime <name>] [--roster <file>] [--name <name>] [--launch <file> --launch-sha256 <digest>] [--idle-exit <seconds>] [--foreground] [--dry-run] [--space <s>]
 cotal manager stop [--with-agents] [--yes|--dry-run] [--space <s>]
@@ -339,6 +353,7 @@ cotal manager install [--dry-run] [--space <s>]
 cotal manager uninstall [--yes|--dry-run] [--space <s>]
 cotal manager reconcile ...
 cotal manager seats [--drain]
+cotal manager set --max-agents <n> [--space <s>] [--instance <id>] [--json|--plain]
 ```
 
 The manager starts and keeps your agents running. `cotal up` starts one with the rest of the stack;
@@ -346,7 +361,7 @@ The manager starts and keeps your agents running. `cotal up` starts one with the
 selected, with the `pty` runtime and the broker the space is registered at. Nothing has to be added
 first, and no other service is started for it. `mgr` is an alias.
 
-`cotal manager <verb>` is `cotal service <verb> manager`: every [`service`](cli-services.mdx#service) rule applies,
+The lifecycle verbs use `cotal service <verb> manager`: every [`service`](cli-services.mdx#service) rule applies,
 and its flags and the manager preset's options (`--runtime`, `--roster`, `--name`, `--server`,
 `--console-port`, `--console-host`, `--ws-port`, `--max-sessions`, `--launch`, `--launch-sha256`) are
 taken on the line. Pass both launch flags together: `--launch` takes the absolute path to an

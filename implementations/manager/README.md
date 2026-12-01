@@ -9,6 +9,9 @@ credentialed local HTTP console.
 It owns process lifecycle and config, not the agents' work; agents still coordinate laterally
 over the mesh.
 
+On an authenticated space, `cotal manager set --max-agents <n>` saves and changes the running
+Manager's slot limit without ending any seat. See the [Manager lifecycle reference](../../docs/control-lifecycle.mdx#changing-the-manager-slot-limit).
+
 When a launch or supervised recovery fails, an unreadable output snapshot is logged as
 `<name>: last output unavailable: <reason>`. Closed-session read failures and failed recovery
 attaches are reported too, rather than guessed to mean the child printed nothing. The original

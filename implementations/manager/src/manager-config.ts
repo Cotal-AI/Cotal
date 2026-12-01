@@ -25,7 +25,10 @@ export interface ManagerConfig {
   readonly eventPayloadsWithheld: boolean;
   /** The operator-set global live-session ceiling (see {@link ManagerOptions.maxSessions}). */
   readonly maxSessions?: number;
-  readonly maxAgents: number; readonly maxAgentsWarning?: string;
+  /** Shared with live admission and status; settings writes publish only after persistence. */
+  maxAgents: number;
+  maxAgentsWarning?: string;
+  readonly maxAgentsReady?: () => boolean;
   /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). */
   readonly seatCap: SeatCap;
   /** The ONE secret store for every kind this manager touches (daemon-cred remint + agent kinds).
