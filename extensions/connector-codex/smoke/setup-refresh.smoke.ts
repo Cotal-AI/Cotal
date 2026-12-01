@@ -1,11 +1,15 @@
 /** Codex refresh must distinguish no installed plugin from an installed plugin it cannot update. */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs, { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isReachable, setupSpaceStreams } from "@cotal-ai/core";
+import { awaitBrokerReady, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), "cotal-codex-refresh-")));
 const keys = ["HOME", "USERPROFILE", "CODEX_HOME", "COTAL_HOME", "PATH"] as const;
@@ -349,6 +353,83 @@ async function checkWindowsDeclaration(): Promise<void> {
     assert.deepEqual(codexSetupProvider.requires, ["codex"]);
   `], { encoding: "utf8", timeout: 10_000 });
   assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stderr}`);
+}
+
+async function checkRunningPersonalServer(root: string, cache: string, refresh: () => string | Promise<string>): Promise<void> {
+  const [version] = readdirSync(cache);
+  const recordRoot = join(process.env.COTAL_HOME!, "app-identities");
+  const space = "codex-refresh";
+  const port = await freePort();
+  const servers = `nats://127.0.0.1:${port}`;
+  const store = mkdtempSync(join(root, SMOKE_BROKER_TOKEN));
+  const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", store], {
+    stdio: "ignore", env: { ...process.env, PATH: before.PATH },
+  });
+  const unregister = teardownOnSignal(broker, store);
+  const cli = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
+  const impersonator = join(root, "codex");
+  copyFileSync(process.execPath, impersonator);
+  chmodSync(impersonator, 0o755);
+  const project = join(root, "project");
+  const codexHome = process.env.CODEX_HOME!;
+  mkdirSync(join(project, ".cotal/agents"), { recursive: true });
+  writeFileSync(join(project, ".cotal/agents/default.md"), "---\nname: default\nrole: default\nsubscribe: [general]\n---\n\nA personal conversation.\n");
+  writeFileSync(join(codexHome, "app-server"), `
+const { createInterface } = require('node:readline');
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === 'thread/read' ? { thread: { id: params.threadId, cwd: ${JSON.stringify(project)} } }
+    : method === 'thread/queue/list' ? { data: [] } : {};
+  console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+});`);
+  const relay = join(root, "relay.cjs");
+  writeFileSync(relay, `
+const { spawn } = require('node:child_process');
+const child = spawn(${JSON.stringify(process.execPath)}, ['./dist/personal.js'], { cwd: process.argv[2], stdio: ['pipe', 'inherit', 'inherit'] });
+process.stdin.pipe(child.stdin);
+child.on('exit', (code) => process.exit(code ?? 1));`);
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !key.startsWith("COTAL_"))) as Record<string, string>;
+  Object.assign(env, { COTAL_HOME: process.env.COTAL_HOME!, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" });
+  const personal = new Client({ name: "codex-refresh-smoke", version: "1" });
+  const transport = new StdioClientTransport({ command: impersonator, args: [relay, join(cache, version!)], cwd: root, env });
+  const records = () => readdirSync(recordRoot).filter((entry) => entry.startsWith("cotal-app-identity-"));
+  const call = async (name: string, args: Record<string, string>) => {
+    const result = await personal.callTool({ name, arguments: args, _meta: { threadId: "refresh-thread" } }, undefined, { timeout: 45_000 });
+    const output = JSON.stringify(result.content);
+    assert.ok(!result.isError, `${name}: ${output}`);
+    return output;
+  };
+  try {
+    await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
+    await setupSpaceStreams({ servers, space });
+    const add = spawnSync(process.execPath, [cli, "meshes", "add", space, "--mode", "open", "--server", servers, "--root", project], {
+      cwd: project, env, encoding: "utf8", timeout: 20_000,
+    });
+    assert.equal(add.status, 0, `${add.error ?? ""}\n${add.stdout}\n${add.stderr}`);
+    await personal.connect(transport, { timeout: 10_000 });
+    const connected = await call("cotal_connect", { name: "codex-refresh", space });
+    const id = /connection_id: ([\w-]+)/.exec(connected)?.[1];
+    assert.ok(id, connected);
+    assert.equal(records().length, 1);
+    const report = await refresh();
+    const upgraded = readdirSync(cache);
+    assert.equal(upgraded.length, 1, report);
+    assert.notEqual(upgraded[0], version, report);
+    const disconnected = await call("cotal_disconnect", { connection_id: id });
+    assert.ok(disconnected.includes(`Disconnected ${id}.`), disconnected);
+    assert.deepEqual(records(), [], "disconnect removes the original identity record");
+    const reconnected = await call("cotal_connect", { name: "codex-refresh", space });
+    const next = /connection_id: ([\w-]+)/.exec(reconnected)?.[1];
+    assert.ok(next, reconnected);
+    const docs = await call("cotal_docs", { connection_id: next, query: "Codex" });
+    assert.match(docs, /top matches for/, docs);
+    await call("cotal_disconnect", { connection_id: next });
+  } finally {
+    await personal.close();
+    await killAndAwaitExit(broker);
+    unregister();
+  }
 }
 
 try {
@@ -703,6 +784,21 @@ if (command === "plugin marketplace list") {
       assert.deepEqual(readdirSync(cache(f.codex)), [version]);
       const ran = readFileSync(calls, "utf8").split("\n");
       assert.ok(ran.indexOf("plugin marketplace remove cotal-mesh") < ran.indexOf(`plugin marketplace add ${market}`), ran.join("\n"));
+    } finally {
+      rmSync(join(bin, "codex"));
+    }
+  });
+  if (process.platform !== "win32") await check("a personal server from the previous plugin version retires its identity after refresh", async () => {
+    const f = fixture("running-personal");
+    process.env.CODEX_HOME = f.codex;
+    mkdirSync(f.codex);
+    const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
+    const cli = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
+    writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fake)} "$@"\n`, { mode: 0o755 });
+    try {
+      await codexSetupProvider.connector!.run({ cotal: [process.execPath, cli] });
+      await checkRunningPersonalServer(f.root, cache(f.codex), () =>
+        codexSetupProvider.refresh!.run({ cotal: [process.execPath, "--no-warnings", cli] }));
     } finally {
       rmSync(join(bin, "codex"));
     }

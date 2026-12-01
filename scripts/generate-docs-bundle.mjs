@@ -111,7 +111,7 @@ const mismatch = file =>
 /** The loader text that reads one of them. */
 const loader = (name, file, packed, returns, body) =>
   `export function ${name}(): ${returns} {\n` +
-  `  const packed = readFileSync(join(import.meta.dirname, ${JSON.stringify(file)}));\n` +
+  `  const packed = ${file === INDEX_FILE ? "readIndexData" : "readCorpusData"}();\n` +
   `  if (packed.length !== ${packed.length} || createHash("sha256").update(packed).digest("hex") !== ${JSON.stringify(createHash("sha256").update(packed).digest("hex"))})\n` +
   `    throw new Error(${mismatch(file)});\n` +
   `  return ${body};\n}\n`;
@@ -135,6 +135,16 @@ writeFileSync(
     'import { readFileSync } from "node:fs";\n' +
     'import { join } from "node:path";\n' +
     'import { gunzipSync } from "node:zlib";\n\n' +
+    "declare const COTAL_PIN_DOC_ASSETS: boolean;\n\n" +
+    "/** An installed Codex plugin can replace the cache directory of a running personal server. */\n" +
+    "function assetReader(file: string): () => Buffer {\n" +
+    "  const read = () => readFileSync(join(import.meta.dirname, file));\n" +
+    '  if (typeof COTAL_PIN_DOC_ASSETS === "undefined" || !COTAL_PIN_DOC_ASSETS) return read;\n' +
+    "  try { const packed = read(); return () => packed; }\n" +
+    "  catch (error) { return () => { throw error; }; }\n" +
+    "}\n" +
+    `const readCorpusData = assetReader(${JSON.stringify(CORPUS_FILE)});\n` +
+    `const readIndexData = assetReader(${JSON.stringify(INDEX_FILE)});\n\n` +
     "/** The installed Cotal version, for stamping the orientation card and other surfaces. */\n" +
     `export const DOCS_VERSION = ${JSON.stringify(version)};\n\n` +
     `export function loadDocsMetadata(): DocsMetadata {\n  return ${JSON.stringify(metadata, null, 2)};\n}\n\n` +
@@ -142,7 +152,7 @@ writeFileSync(
     "let corpusPacked: Buffer | undefined;\n" +
     "function corpusData(): Buffer {\n" +
     "  if (corpusPacked) return corpusPacked;\n" +
-    `  const packed = readFileSync(join(import.meta.dirname, ${JSON.stringify(CORPUS_FILE)}));\n` +
+    "  const packed = readCorpusData();\n" +
     `  if (packed.length !== ${corpus.length} || createHash("sha256").update(packed).digest("hex") !== ${JSON.stringify(createHash("sha256").update(corpus).digest("hex"))})\n` +
     `    throw new Error(${mismatch(CORPUS_FILE)});\n` +
     "  return (corpusPacked = packed);\n}\n\n" +
