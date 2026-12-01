@@ -152,6 +152,10 @@ one when no model with credentials is selected. `interrupt` calls Pi's abort and
 `interrupted` once the turn ended, or `idle` when no turn ran. The stopped turn ends as one its user
 stopped with Escape.
 
+Cotal does not offer Pi's built-in Compact command. In Pi 1.7.0 the native operation can stop an
+active turn. The extension API can also report idle while a native prompt is still being prepared,
+so an idle check does not prevent compaction from overlapping that prompt.
+
 `turn` sends the owner's words to Pi as the user's own message, with `sendUserMessage` and without
 `expandPromptTemplates`, so Pi takes the text as typed, a leading `/` included. Each image follows
 the text in the same message. Pi replaces an image with a placeholder for a model that takes none,
