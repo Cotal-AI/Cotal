@@ -317,7 +317,7 @@ if (process.argv[2] === "child-renewal") {
         // The native client uses a remote registration. The Manager lives at its issuing host.
         recordMesh({ ...remote, userAuth, origin: "manual" });
         try {
-          renewalManager = await startRenewalManager({ root, space, servers, cli: released ? [released] : [process.execPath, new URL("../../../bin/dist/cotal.js", import.meta.url).pathname],
+          renewalManager = await startRenewalManager({ home, root, space, servers, cli: released ? [released] : [process.execPath, new URL("../../../bin/dist/cotal.js", import.meta.url).pathname],
             exchange: `${authority.base}/s/${space}`, caFile: authority.caFile });
         } finally { recordMesh(remote); }
       }

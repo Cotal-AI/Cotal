@@ -9,8 +9,10 @@ import "../../runtime/src/index.js";
 let sequence = 0;
 
 export async function witnessRenewal(): Promise<void> {
-  const config = configFromEnv();
-  const agent = new MeshAgent(config, process.env);
+  // Use only the identity minted by the fixture connector, not COTAL_* from the runner or runtime.
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+  const env = { ...clean, ...JSON.parse(clean.RENEWAL_LAUNCH!) as Record<string, string> };
+  const agent = new MeshAgent(configFromEnv(env), env);
   const witness = process.env.RENEWAL_WITNESS!;
   const report = () => {
     writeFileSync(`${witness}.next`, JSON.stringify({ connected: agent.connected, connectionIssue: agent.connectionIssue }));
@@ -25,7 +27,7 @@ export async function witnessRenewal(): Promise<void> {
   process.on("SIGINT", stop);
 }
 
-export async function startRenewalManager(o: { root: string; space: string; servers: string; cli: readonly string[]; exchange: string; caFile: string }) {
+export async function startRenewalManager(o: { home: string; root: string; space: string; servers: string; cli: readonly string[]; exchange: string; caFile: string }) {
   const harness = `renewal-witness-${++sequence}`;
   const witness = join(o.root, "renewal.json");
   const personas = join(o.root, ".cotal", "agents");
@@ -38,11 +40,13 @@ export async function startRenewalManager(o: { root: string; space: string; serv
       const args = opts.userAuth.bearerCmd.slice(opts.userAuth.bearerCmd.indexOf("agent-bearer") + 1);
       assert.equal(args[0], "--dir");
       return { command: process.execPath, args: [...process.execArgv, process.argv[1]!, "child-renewal"], env: {
-        ...launchEnv(process.env), NODE_EXTRA_CA_CERTS: o.caFile, RENEWAL_WITNESS: witness, DO_NOT_TRACK: "1",
-        COTAL_OWNER: opts.userAuth.owner, COTAL_ACTOR: opts.userAuth.actor, COTAL_NAME: opts.name,
-        COTAL_SPACE: opts.space, COTAL_SERVERS: opts.servers!, COTAL_LIFECYCLE_UID: opts.lifecycleUid,
-        COTAL_SENTINEL_CREDS: opts.userAuth.sentinelCredsPath,
-        COTAL_BEARER_CMD: JSON.stringify([...o.cli, "agent-bearer", "--exchange-url", o.exchange, ...args.slice(2)]),
+        ...launchEnv(), NODE_EXTRA_CA_CERTS: o.caFile, RENEWAL_WITNESS: witness, DO_NOT_TRACK: "1",
+        RENEWAL_LAUNCH: JSON.stringify({
+          COTAL_HOME: o.home, COTAL_OWNER: opts.userAuth.owner, COTAL_ACTOR: opts.userAuth.actor, COTAL_NAME: opts.name,
+          COTAL_SPACE: opts.space, COTAL_SERVERS: opts.servers!, COTAL_LIFECYCLE_UID: opts.lifecycleUid,
+          COTAL_SENTINEL_CREDS: opts.userAuth.sentinelCredsPath,
+          COTAL_BEARER_CMD: JSON.stringify([...o.cli, "agent-bearer", "--exchange-url", o.exchange, ...args.slice(2)]),
+        }),
       } };
     },
   };

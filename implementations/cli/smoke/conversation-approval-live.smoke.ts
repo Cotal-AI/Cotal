@@ -6,7 +6,7 @@
  */
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
@@ -773,15 +773,14 @@ try {
     assert.match(refused.reply.error, /name is in use, and the earlier conversation still holds it/);
     assert.equal(deletes, before, "no retirement credential goes to the replacement");
     const preserved = join(home, "app-identities", `unconfirmed-${record.requestId}`, "identity.json");
-    const retirementRecord = { ...record, tokenHashOnly: true, token: createHash("sha256").update(record.token).digest("hex") };
-    assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), retirementRecord);
-    assert(!existsSync(join(dirname(preserved), "actor.token")));
+    assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), record);
+    assert.equal(readFileSync(join(dirname(preserved), "actor.token"), "utf8"), record.token);
     const nextTarget = await resolveTargetOrThrow({ space: SPACE });
     const next = await pendingOf(provisionUserApp(nextTarget, "another-name", session, true));
     decide(next.requestId, { approve: EMPTY });
     const connection = await connected(provisionUserApp(nextTarget, "another-name", session, true));
     assert.equal(connection.env.COTAL_SERVERS, moved.server);
-    assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), retirementRecord);
+    assert.deepEqual(JSON.parse(readFileSync(preserved, "utf8")), record);
     enforceNames = false;
   });
   assert.equal(assertions, 51);

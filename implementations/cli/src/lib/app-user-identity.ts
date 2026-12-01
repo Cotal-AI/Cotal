@@ -628,13 +628,13 @@ export function retireUserApp(dir: string): Promise<void> {
   return retire(dir);
 }
 
-/** Release a stopped proofless consumer's secret, keeping its exact retirement material. */
+/** Release a stopped, claimed proofless approval's secret. Pending retirement keeps its retry material. */
 export function releaseUserApp(dir: string, ownsConsumer = true): void {
   if (!isUserAppDir(dir) || !existsSync(join(dir, RECORD))) return;
   const lock = acquireLock(`${dir}.lock`, { waitMs: 0 });
   try {
     const record = read(dir);
-    if (record.proof || !record.remote?.material ||
+    if (record.state !== "ready" || record.proof || !record.remote?.material ||
         !(ownsConsumer && record.consumer.pid === process.ppid) && !consumerGone(record.consumer)) return;
     discardProoflessSecret(dir, record);
   } finally { lock.release(); }
@@ -809,7 +809,6 @@ async function retire(dir: string, when?: (record: SavedIdentity) => boolean, ho
     const provider = resolveAuthProvider();
     record.state = "retiring";
     save(dir, record);
-    if (record.consumer.pid === process.ppid || consumerGone(record.consumer)) discardProoflessSecret(dir, record);
     if (record.remote) {
       let unavailable = false;
       const originalRequest = async (args: Parameters<ReturnType<typeof request>>[0]) => {
