@@ -71,6 +71,9 @@ cotal up -f <cotal.yaml> [--dry-run] [--runtime <name>]
 | `--recreate-membership-store` | off | Convert a stopped local space's derived membership feed from File to Memory. Cannot be combined with `--file` (`-f`) or `--restore`. See the [membership store migration](UPGRADING.md#memory-backed-derived-membership-after-01634) for the procedure. |
 | `--recreate-issued-stores <backup-dir>` | none | Back up the space's issued-authority stores created before 0.111.0 into `<backup-dir>`, which must not exist yet, delete them, and let the start create them again. Runs only on a broker this start launches, before any issuer of the space, so it needs a stopped stack and every other issuer stopped. Refused with `-f` or `--restore`, and `CONFLICT` when neither store predates bounded retention ([Upgrading](UPGRADING.md#issued-authority-stores-after-01110)) |
 
+An empty or whitespace-only `--tls-cert` or `--tls-key` value refuses `USAGE_INVALID` (exit 1).
+The command starts nothing and does not print a dry-run plan.
+
 `cotal up` boots a local nats-server with JetStream and, in auth mode (the default), JWT auth and
 per-agent ACLs. It runs in the background by default and records the mesh so `cotal spawn` from
 any directory can find it; `--detach` explicitly names the same mode. `--foreground` keeps the
