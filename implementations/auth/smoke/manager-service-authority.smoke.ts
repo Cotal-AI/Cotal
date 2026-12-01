@@ -419,8 +419,12 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
   const auth = await createSpaceAuth(space);
   const dataAccount = { pub: auth.account.pub, signingSeed: auth.account.signingSeed };
   const rows = new Map<string, { operation: "PUT"; revision: number; value: Uint8Array }>();
+  let gateReadError: Error | undefined;
   const kv = {
-    get: async (key: string) => rows.get(key) ?? null,
+    get: async (key: string) => {
+      if (gateReadError) throw gateReadError;
+      return rows.get(key) ?? null;
+    },
     put: async (key: string, value: Uint8Array, { previousSeq }: { previousSeq: number }) => {
       assert.equal(previousSeq, 0);
       assert.equal(rows.has(key), false);
@@ -436,7 +440,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
     server: "", space, dataAccount, log: unreachable, standingTtl: 600, remoteIssuer: {} as never, scanner: {} as never,
     authKv: kv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
     registeredManagerCluster: unreachable, refuseIfFenced: () => {}, issuerAuth: () => {
-      assert.equal(canSign, true, "a non-holder must be refused before signing");
+      assert.equal(canSign, true, "refused requests must not reach signing");
       return auth;
     },
     composedSourceIsLive: unreachable, onConnection: undefined,
@@ -458,8 +462,13 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
   });
 
   const coords = { processEpoch: retirement.serveEpoch, registrationRevision: 3 };
-  const putGate = (principal: string) => rows.set(key, { operation: "PUT", revision: 3,
-    value: new TextEncoder().encode(JSON.stringify({ state: "open", principal, generation: 1, nameAuthorityRevision: 1, ...coords })) });
+  const putGate = (principal: string, state: EpGateState["state"] = "open") => rows.set(key, {
+    operation: "PUT", revision: 3,
+    value: new TextEncoder().encode(JSON.stringify({
+      state, principal, generation: 1, nameAuthorityRevision: 1, ...coords,
+      ...(state === "open" ? {} : { op: { opId: mintLifecycleUid(), kind: state === "frozen" ? "registration" : "retirement" } }),
+    })),
+  });
   putGate(principal);
   const lifecycleProof = remoteManagerRegistrationProof(owner, { space, instanceId, lifecycleUid, identities });
   const calls = {
@@ -479,9 +488,30 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
   putGate(remoteManagerServePrincipal("u_bbbbbbbbbbbbbbbbbbbbbbbbbb", instanceId));
   canSign = false;
   for (const [operation, candidate] of Object.entries(calls)) {
-    await cell(`${operation} refuses a caller who does not hold the gate`, async () => {
+    await cell(`${operation} refuses a caller who does not hold the gate with permission-denied`, async () => {
       await assert.rejects(() => call(candidate), (error) =>
         error instanceof EpEnvelopeError && error.code === "permission-denied" && /not serve principal/.test(error.message));
+    });
+  }
+
+  const auxiliary = ["transferReader", "session"] as const;
+  for (const state of ["absent", "retired", "frozen"] as const) {
+    if (state === "absent") rows.delete(key);
+    else putGate(principal, state);
+    for (const operation of auxiliary) {
+      await cell(`${operation} returns failed-precondition when the gate is ${state}`, async () => {
+        await assert.rejects(() => call(calls[operation]), (error) =>
+          error instanceof EpEnvelopeError && error.code === "failed-precondition" && /no current open manager gate/.test(error.message));
+      });
+    }
+  }
+
+  putGate(principal);
+  const readFailure = new Error("fixture gate read timed out");
+  gateReadError = readFailure;
+  for (const operation of auxiliary) {
+    await cell(`${operation} propagates a gate read timeout without issuing credentials`, async () => {
+      await assert.rejects(() => call(calls[operation]), (error) => error === readFailure);
     });
   }
 }
