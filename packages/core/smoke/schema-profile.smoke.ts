@@ -92,6 +92,33 @@ refuses("pattern bomb refused", () =>
 refuses("patternProperties key bomb refused", () =>
   compileContractSchema({ root: { type: "object", patternProperties: { ["x".repeat(SCHEMA_PROFILE.maxPatternChars + 1)]: { type: "string" } } } }), "complexity bound");
 
+{
+  const coreModule = fileURLToPath(new URL("../src/index.js", import.meta.url));
+  const schemaProfileModule = fileURLToPath(new URL("../src/schema-profile.js", import.meta.url));
+  const script = `
+    import assert from "node:assert/strict";
+    import { assertSafePattern } from ${JSON.stringify(coreModule)};
+    import { compileContract, ContractInvalidError, SCHEMA_PROFILE } from ${JSON.stringify(schemaProfileModule)};
+    const analyze = (pattern) => assertSafePattern(pattern, SCHEMA_PROFILE.maxPatternChars);
+    const compile = (pattern) => compileContract({ root: { type: "string", pattern } });
+    for (const pattern of ["^a{3}$", "^a{1,8}$", "^a{999}$", "^a{100000}$", "^a{100000,}$"]) {
+      assert.doesNotThrow(() => analyze(pattern));
+      assert.doesNotThrow(() => compile(pattern));
+    }
+    const reason = /quantifier count exceeds the profile bound/;
+    for (const pattern of ["^a{100001}$", "^a{1,100001}$", "^a{100001,}$"]) {
+      assert.throws(() => analyze(pattern), reason);
+      assert.throws(() => compile(pattern), (error) =>
+        error instanceof ContractInvalidError && reason.test(error.message));
+    }
+  `;
+  const child = spawnSync(process.execPath, ["--import", "tsx", "-e", script], {
+    encoding: "utf8", timeout: 5_000, killSignal: "SIGKILL",
+  });
+  ok("explicit quantifier counts respect the profile bound in analysis and contract compilation",
+    child.status === 0, child.error?.message ?? child.stderr);
+}
+
 // 6b) THERE IS NO SUBSCHEMA-NODE CEILING, AND THIS PINS THE CONSEQUENCE RATHER THAN LEAVING IT
 // IMPLIED. A node bound was proposed as the structural replacement for the CPU-time budget that
 // refused the manager's own service contract on Windows CI ("125ms of CPU ... 80ms elapsed" — CPU

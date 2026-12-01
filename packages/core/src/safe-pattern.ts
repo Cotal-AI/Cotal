@@ -79,6 +79,7 @@ type Node =
 
 class PatternRefused extends Error {}
 const refuse = (reason: string): never => { throw new PatternRefused(reason); };
+const MAX_QUANTIFIER_COUNT = 100_000;
 
 class Parser {
   i = 0;
@@ -118,6 +119,8 @@ class Parser {
         if (!m) break; // a literal '{'
         min = parseInt(m[1], 10);
         max = m[2] === undefined ? min : m[2] === "" ? Infinity : parseInt(m[2], 10);
+        if (min > MAX_QUANTIFIER_COUNT || (m[2] !== "" && max > MAX_QUANTIFIER_COUNT))
+          refuse(`quantifier count exceeds the profile bound (${MAX_QUANTIFIER_COUNT})`);
         if (max < min) refuse(`quantifier {${min},${max}} is inverted`);
         this.i += m[0].length - 1; // -1: the shared next() below consumes one char
       } else break;
