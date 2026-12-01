@@ -79,7 +79,20 @@ try {
 
   check("Jcode's bridge advertises runtime_commands", seat.supports("runtime_commands"), seat.capabilities);
   const catalog = await read("catalog");
-  check("the catalog lists extensions, sessions and history", catalog.ok && json(catalog.data.items.map((i) => i.kind)) === json(["extensions", "sessions", "history"]), catalog);
+  check("the catalog lists extensions, sessions, history and settings", catalog.ok && json(catalog.data.items.map((i) => i.kind)) === json(["extensions", "sessions", "history", "settings"]), catalog);
+
+  const expected = [];
+  for (const command of ["memory", "autoreview", "autojudge"]) {
+    const request = { req: "runtime_command", session_id: session.session_id, command, args: ["status"] };
+    const response = (await seat.request(request as unknown as Parameters<JcodeClient["request"]>[0])) as unknown as { ev?: string; data?: { enabled?: unknown } };
+    expected.push([command, response.ev === "runtime_command_result" ? response.data?.enabled : undefined]);
+  }
+  const settings = await read("settings");
+  const settingRows = settings.ok ? settings.data.items as (Row & { setting: string; value: boolean; editable: boolean })[] : [];
+  check("the real settings page agrees with the attached native session, and all values are read-only",
+    settings.ok && AGENT_CONTRACTS["native-controls"].output.validate(settings.data) &&
+      expected.every(([, value]) => typeof value === "boolean") && json(settingRows.map((r) => [r.setting, r.value])) === json(expected) &&
+      settingRows.every((r) => r.scope === "session" && !r.editable && !r.actions.length) && !json(settings).includes(root) && !json(settings).includes(session.session_id), settings);
 
   const sessions = await read("sessions");
   const rows = sessions.ok ? (sessions.data.items as { id: string; title: string; state: string; current?: true }[]) : [];

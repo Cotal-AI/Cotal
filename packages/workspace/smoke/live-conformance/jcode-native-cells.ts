@@ -48,7 +48,7 @@ function jcodeNativeCells(): Record<number, Cell> {
       try {
         const again = await k.read({ ...p, mesh: other }, "catalog");
         const served = p.mesh.served(p.seat);
-        const ok = kinds === "extensions,sessions+,history" && served?.nativeControls === true && served.nativeActions === true &&
+        const ok = kinds === "extensions,sessions+,history,settings" && served?.nativeControls === true && served.nativeActions === true &&
           again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items);
         return k.cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds} (+ writable); presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection ${again.ok ? "same catalog" : again.code}`);
       } finally { await other.close(); }
@@ -101,12 +101,19 @@ function jcodeNativeCells(): Record<number, Cell> {
     },
     21: (p) => k.kindRefusal(p, 21, "checkpoints"),
     22: async (p) => {
-      const refusals = await Promise.all((["settings", "rules", "hooks", "accounts", "limits"] as const).map(async (kind) => {
+      const started = Date.now();
+      const settings = await k.read(p, "settings");
+      if (!settings.ok) return k.unavailable(22, "native settings", settings);
+      const flags = settings.data.items.map((row) => row.setting).join(",");
+      const safe = flags === "memory,autoreview,autojudge" && settings.data.items.every((r) =>
+        typeof r.value === "boolean" && !r.editable && !r.actions.length && r.scope === "session");
+      const quiet = !p.providerSaw || p.providerSaw(started).length === 0;
+      const refusals = await Promise.all((["rules", "hooks", "accounts", "limits"] as const).map(async (kind) => {
         const r = await k.read(p, kind);
         return `${kind} ${r.ok ? "answered" : r.code}`;
       }));
-      const ok = refusals.every((r) => r.endsWith("unimplemented"));
-      return k.cell(22, "native settings", ok ? "not-served" : "fail", refusals.join("; "));
+      const ok = safe && quiet && refusals.every((r) => r.endsWith("unimplemented"));
+      return k.cell(22, "native settings", ok ? "pass" : "fail", `${flags}; read-only flags ${safe}; quiet ${quiet}; ${refusals.join("; ")}`);
     },
     23: (p) => k.kindRefusal(p, 23, "tasks"),
     24: async (p, ctx) => jcodeRenameProof(p, ctx, k, current, rename),
@@ -119,7 +126,7 @@ function jcodeNativeCells(): Record<number, Cell> {
 const NAMES: Record<number, string> = {
   16: "Jcode native discovery and second owner connection", 17: "Jcode native controls answer only the owner caller",
   18: "Jcode serves no MCP view", 19: "Jcode lists its loaded skills", 20: "Jcode pages the running session's history",
-  21: "Jcode serves no checkpoints", 22: "Jcode serves no settings, rules, hooks, accounts or limits",
+  21: "Jcode serves no checkpoints", 22: "Jcode reads selected settings without a turn",
   23: "Jcode serves no tasks", 24: "Jcode renames its running session and fences stale requests",
 };
 

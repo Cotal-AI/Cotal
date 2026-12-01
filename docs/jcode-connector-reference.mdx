@@ -316,6 +316,7 @@ other Jcode process or daemon to do so.
 | `sessions` | The saved sessions of the seat's private Jcode home in the seat's folder, with Jcode's titles. The session the seat runs comes first, as `active` and `current`. An archived session reads `archived`. |
 | `history` | The user and assistant messages of the session the seat runs, in Jcode's order. Tool output is not returned. A message longer than 4096 characters is cut and marked. |
 | `extensions` | The skills Jcode has loaded, as `skill` rows: `project` for a skill under the folder's `.jcode/skills`, `profile` otherwise. A description that holds a link, an address or a path is left out. Served only while Jcode's bridge advertises `runtime_commands`. |
+| `settings` | Whether memory, automatic review, and automatic judging are enabled for the running session. This read-only view uses explicit `status` calls on an idle seat with `runtime_commands`. It starts no turn and returns no activity or profile details. |
 
 No row carries a Jcode session id, a working folder or a skill path.
 
@@ -336,8 +337,7 @@ session is renamed or compacted, when the seat runs a new session after a recove
 own native actions and on the `rename`, `rewind` and `compact` commands. Jcode tells no other
 connection about its changes, so read again to see a change made outside the seat.
 
-The seat serves no `mcp`, `checkpoints`, `tasks`, `accounts`, `limits`, `rules`, `hooks` or
-`settings` view:
+The seat serves no `mcp`, `checkpoints`, `tasks`, `accounts`, `limits`, `rules` or `hooks` view:
 
 - Jcode has no live MCP status read. `jcode mcp list` reports configuration only, and the seat's only
   MCP server is the Cotal entry the connector writes.
@@ -345,7 +345,7 @@ The seat serves no `mcp`, `checkpoints`, `tasks`, `accounts`, `limits`, `rules`,
 - Jcode's SDK has no task list for one session.
 - Jcode's `auth` reads every provider credential on the host, not one seat's account, and its
   `subscription` read may contact the provider.
-- Jcode has no API for permission rules, hooks or settings.
+- The bridge has no permission rule or hook view.
 
 Archiving a session is not offered: a restarting seat does not come back to an archived session. To
 continue a saved session, start a new seat with `cotal spawn --resume`, which forks it.

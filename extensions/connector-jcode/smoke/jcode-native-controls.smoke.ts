@@ -47,6 +47,8 @@ let skills: unknown = { active_skill: null, endorsed: [{ name: "x", install: "cu
   { name: "probe-skill", description: "A probe skill that does nothing.", path: `${CWD}/.jcode/skills/probe-skill/SKILL.md`, allowed_tools: null },
   { name: "home-skill", description: "From the profile.", path: "/home/u/.jcode/skills/home-skill/SKILL.md", allowed_tools: null },
 ] };
+const status = new Map<string, unknown>([["memory", true], ["autoreview", false], ["autojudge", true]]);
+let reconnectOnStatus = false;
 const client = {
   supports: (c: string) => capabilities.includes(c),
   listSessions: async (o?: { includeArchived?: boolean }) => { calls.push(["listSessions", o?.includeArchived === true]); return sessions.map((s) => ({ ...s })); },
@@ -56,9 +58,13 @@ const client = {
     return history.map((m) => ({ ...m }));
   },
   renameSession: async (id: string, title?: string) => { calls.push(["renameSession", id, title]); return renameAnswer(id, title); },
-  request: async (req: { req: string; command?: string }) => {
-    calls.push([req.req, req.command]);
+  request: async (req: { req: string; command?: string; session_id?: string; args?: string[] }) => {
+    calls.push([req.req, req.command, ...(req.args ? [req.session_id, req.args] : [])]);
     if (req.req === "runtime_command" && req.command === "skills") return { v: 1, ev: "runtime_command_result", data: skills, message: "## Loaded skills" };
+    if (req.req === "runtime_command" && req.command && status.has(req.command)) {
+      if (reconnectOnStatus) host.reconnecting = true;
+      return { v: 1, ev: "runtime_command_result", data: { enabled: status.get(req.command), activity: "private-fixture-activity", path: "/private/profile" } };
+    }
     return { v: 1, ev: "error", code: "unknown_request", message: "unknown request" };
   },
   cancel: async () => {},
@@ -90,18 +96,49 @@ const json = (v: unknown) => JSON.stringify(v);
 const run = async (): Promise<void> => {
   // ── catalog and negotiation ──
   let c = await read("catalog");
-  check("the catalog lists extensions, sessions and history, none writable but sessions",
-    c.ok && json(c.data.items) === json([{ kind: "extensions", writable: false }, { kind: "sessions", writable: true }, { kind: "history", writable: false }]), c);
+  check("the catalog lists extensions, sessions, history and settings, only sessions writable",
+    c.ok && json(c.data.items) === json([{ kind: "extensions", writable: false }, { kind: "sessions", writable: true }, { kind: "history", writable: false }, { kind: "settings", writable: false }]), c);
   capabilities = ["sessions", "streaming"];
   c = await read("catalog");
-  const noSkills = await read("extensions");
-  check("a bridge without runtime_commands serves no extensions kind, and reading it is unimplemented",
-    c.ok && json(c.data.items.map((i) => i.kind)) === json(["sessions", "history"]) && !noSkills.ok && noSkills.code === "unimplemented", { c, noSkills });
+  const noSkills = await read("extensions"), noSettings = await read("settings");
+  check("without runtime_commands, both extensions and settings are unserved",
+    c.ok && json(c.data.items.map((i) => i.kind)) === json(["sessions", "history"]) && !noSkills.ok && noSkills.code === "unimplemented" &&
+      !noSettings.ok && noSettings.code === "unimplemented", { c, noSkills, noSettings });
   capabilities = ["sessions", "streaming", "runtime_commands"];
-  for (const kind of ["mcp", "checkpoints", "tasks", "accounts", "limits", "rules", "hooks", "settings"]) {
+  for (const kind of ["mcp", "checkpoints", "tasks", "accounts", "limits", "rules", "hooks"]) {
     const r = await read(kind);
     check(`${kind} is not served: unimplemented, not an empty page`, !r.ok && r.code === "unimplemented" && r.outcome === "not-executed", r);
   }
+
+  // ── settings ──
+  const callsBefore = calls.length;
+  const settings = await read("settings");
+  const settingsRows = settings.ok ? settings.data.items as (Row & { setting: string; value: boolean; editable: boolean })[] : [];
+  check("settings return exactly the three session status booleans with no writes or private fields",
+    settings.ok && AGENT_CONTRACTS["native-controls"].output.validate(settings.data) &&
+      json(settingsRows.map((r) => [r.setting, r.value])) === json([["memory", true], ["autoreview", false], ["autojudge", true]]) &&
+      settingsRows.every((r) => r.scope === "session" && !r.editable && !r.actions.length) && !/private|session_mine/.test(json(settings)), settings);
+  check("settings use explicit status on the attached session, never the default toggle arguments",
+    json(calls.slice(callsBefore)) === json(["memory", "autoreview", "autojudge"].map((setting) => ["runtime_command", setting, "session_mine", ["status"]])));
+  const firstSetting = await read("settings", { limit: 1 });
+  status.set("autojudge", false);
+  const staleSettings = firstSetting.ok && firstSetting.data.nextCursor ? await read("settings", { limit: 1, cursor: firstSetting.data.nextCursor }) : undefined;
+  check("a changed setting invalidates the old page", staleSettings?.ok === false && staleSettings.code === "failed-precondition", staleSettings);
+  status.set("memory", "unknown");
+  const invalidSetting = await read("settings");
+  check("a malformed status fails the read instead of inventing or mixing values", !invalidSetting.ok && invalidSetting.code === "unavailable", invalidSetting);
+  status.set("memory", true);
+  host.turnActive = true;
+  const callsBeforeBusy = calls.length;
+  const busySettings = await read("settings");
+  host.turnActive = false;
+  check("a known busy seat sends no status command", !busySettings.ok && busySettings.code === "unavailable" && calls.length === callsBeforeBusy, busySettings);
+  reconnectOnStatus = true;
+  const moved = await read("settings");
+  reconnectOnStatus = false;
+  host.reconnecting = false;
+  check("a reconnect while a status is in flight refuses the view without reading another setting",
+    !moved.ok && moved.code === "unavailable" && calls.length === callsBeforeBusy + 1, moved);
 
   // ── sessions ──
   sessions = [
