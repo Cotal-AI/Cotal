@@ -154,8 +154,10 @@ Codex's own context meter counts, and `size` is the model's context window. It h
 Codex reported both, and none again after an app-server restart starts a new thread. Codex reports
 no cost.
 
-Codex's app-server has no method that lists or runs its built-in slash commands or custom prompts,
-so the agent offers no `command` target, and a `command` for one is `unimplemented`.
+The connector does not offer a generic `command` target for Codex slash commands or custom prompts.
+It also does not offer Compact. In Codex 0.172.0, `thread/compact/start` interrupts an active turn
+and has no option to require an idle thread. A TUI attached to the same thread can start a turn
+after the connector checks for idleness, so that check cannot prevent the interruption.
 
 ## Model reporting
 
