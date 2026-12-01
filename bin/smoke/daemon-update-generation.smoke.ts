@@ -5,7 +5,7 @@ import dns from "node:dns";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -97,6 +97,7 @@ function scripted(steps: (Reply | Error)[]) {
       probe(`ws://127.0.0.1:${port}/hang`), probe(`${refused},ws://127.0.0.1:${port}/list`),
     ]);
     assert.deepEqual([closed, unsupported, forbidden, redirect, tls, stalled, list], [true, false, false, false, false, false, false]);
+    assert.equal(await probe(`${refused},nats://127.0.0.1:${await freePort()}`), true, "every broker in the list is down");
     assert.ok(requests.some(request => request.url === "/refuse" && request.auth === undefined));
     assert.ok(!requests.some(request => request.url === "/never-follow"));
     const originalLookup = dns.lookup;
@@ -107,11 +108,50 @@ function scripted(steps: (Reply | Error)[]) {
     try {
       assert.deepEqual(await Promise.all([probe("nats://missing.invalid"), probe("nats://stall.invalid")]), [true, true]);
     } finally { dns.lookup = originalLookup; syncBuiltinESMExports(); }
-    const proxy = process.env.https_proxy;
-    process.env.https_proxy = `http://fake:secret@127.0.0.1:${port}`;
-    try { assert.equal(await probe(refused), false, "a configured proxy makes a direct refusal indeterminate"); }
-    finally { if (proxy === undefined) delete process.env.https_proxy; else process.env.https_proxy = proxy; }
+    for (const variable of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+      const saved = process.env[variable];
+      process.env[variable] = `http://fake:secret@127.0.0.1:${port}`;
+      try { assert.equal(await probe(refused), false, `${variable} makes a direct refusal indeterminate`); }
+      finally { if (saved === undefined) delete process.env[variable]; else process.env[variable] = saved; }
+    }
   } finally { edge.closeAllConnections(); await new Promise<void>(resolve => edge.close(() => resolve())); }
+}
+
+// NATS can greet a plain socket or require a TLS ClientHello before sending any bytes.
+{
+  const sockets = new Set<Socket>();
+  let clientHello = false;
+  const hold = (socket: Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.on("error", () => socket.destroy());
+  };
+  const plain = createTcpServer(socket => {
+    hold(socket);
+    socket.write('INFO {"server_id":"fixture"}\r\n');
+  });
+  const tlsFirst = createTcpServer(socket => {
+    hold(socket);
+    socket.once("data", bytes => {
+      clientHello ||= bytes[0] === 0x16; // TLS handshake record
+      socket.end();
+    });
+  });
+  const servers = [plain, tlsFirst];
+  try {
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))));
+    const [plainPort, tlsPort] = servers.map(server => (server.address() as AddressInfo).port);
+    const [plainDown, tlsDown] = await Promise.all([
+      brokerUnavailable(`nats://127.0.0.1:${plainPort}`, false),
+      brokerUnavailable(`tls://127.0.0.1:${tlsPort}`, false),
+    ]);
+    assert.equal(plainDown, false, "a NATS INFO greeting rules out an outage");
+    assert.equal(tlsDown, false, "the TLS-first endpoint accepted the connection");
+    assert.ok(clientHello, "a tls: endpoint is probed with a TLS handshake, not just a passive TCP read");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+  }
 }
 
 // An old daemon's outage and a new Manager that starts and then crashes do not settle continuity.
