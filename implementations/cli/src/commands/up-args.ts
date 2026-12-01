@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { SERVICE_AUTHORITY_MAX_BYTES, SERVICE_CALLER_PAYLOAD_FLOOR, type ParsedArgs } from "@cotal-ai/core";
 import {
   parseSeatCapFlag,
+  parseManagerMaxAgentsFlag, inspectManagerMaxAgents, DEFAULT_MANAGER_MAX_AGENTS,
   CommandFailure,
   codeSpan,
   assertSingleSpaceBroker,
@@ -58,6 +59,16 @@ import { serviceUnitActionStore } from "../lib/service-unit-action.js";
 import { assertStoreDirArgument, startupStoreProblem } from "../lib/store-dir.js";
 import { parseMaxFileStore, parseAuthTimeout, parseMaxPayload, assertManagerPayload, parseAccountResolver, tlsAddress } from "./up-transport.js";
 import { tlsDialName, WILDCARD_HOSTS } from "./up-host.js";
+
+export function resolveUpMaxAgents(raw: string | undefined, root: string, space: string, noManager: boolean) {
+  if (noManager) return undefined;
+  const maxAgents = parseManagerMaxAgentsFlag(raw);
+  const { recorded, warning } = inspectManagerMaxAgents({ root, space });
+  if (maxAgents === undefined && warning) console.error(`! ${warning}`);
+  if (maxAgents !== undefined && (warning !== undefined || (recorded ?? DEFAULT_MANAGER_MAX_AGENTS) !== maxAgents) && managerRecordState(space, root).state === "alive")
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager keeps its startup slot limit. The requested limit was not applied.", { target: { root, space }, remedy: "pass `--max-agents` the next time this Manager starts" });
+  return maxAgents;
+}
 
 /** `--recreate-issued-stores <backup-dir>` names a directory the step creates, so it must not exist
  *  and its parent must. Checked before anything starts; the step checks again when it creates it. */
@@ -138,6 +149,8 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   // its own checks for maintenance re-entries, which do not pass through this validation.
   parsePositiveIntegerFlag("--max-sessions", args.values["max-sessions"] as string | undefined);
   parseSeatCapFlag("--seat-cap", args.values["seat-cap"] as string | undefined);
+  if (parseManagerMaxAgentsFlag(args.values["max-agents"] as string | undefined) !== undefined && (args.values.restore || args.values.file || args.values["no-manager"]))
+    throw new CommandFailure("refused", "USAGE_INVALID", "--max-agents sets the slot limit for the Manager a plain `cotal up` starts; it cannot be combined with --restore, --file or --no-manager");
   parseMaxFileStore(args.values["max-file-store"] as string | undefined);
   const logFile = args.values["log-file"] as string | undefined;
   if (logFile !== undefined && (!logFile.trim() || /[\u0000-\u001f\u007f]/u.test(logFile)))

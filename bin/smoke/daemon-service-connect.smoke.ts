@@ -171,11 +171,40 @@ const peerUid = (s: Socket) => peerCredentials(s).uid;
 const peerPid = (s: Socket) => peerCredentials(s).pid;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const { parseHostedAgents } = await import("../daemon/agents.js");
+const { assertHostedGenerationEmpty } = await import("../daemon/manager.js");
+const { hostedManagerChildren } = await import("../daemon/manager-children.js");
 const inventoryRow = { name: "writer", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" };
 assert.deepEqual(parseHostedAgents([{ ...inventoryRow, token: "secret", prompt: "private" }]), [inventoryRow]);
-assert.throws(() => parseHostedAgents(Array(51).fill(inventoryRow)));
+const largerInventory = Array.from({ length: 80 }, (_, i) => ({ ...inventoryRow, name: `writer-${i}` }));
+assert.deepEqual(parseHostedAgents(largerInventory), largerInventory);
+assert.throws(() => parseHostedAgents(largerInventory.map((row) => ({ ...row, cwd: "/" + "x".repeat(1024) }))));
 assert.throws(() => parseHostedAgents([{ ...inventoryRow, name: "bad\nname" }]));
 assert.throws(() => parseHostedAgents([{ ...inventoryRow, startedAt: "invalid" }]));
+const realisticInventory = Array.from({ length: 175 }, (_, i) => ({
+  ...inventoryRow, name: `code-review-worker-${i}`, id: `local.hosted-code-review-worker-${i}`,
+  lifecycleUid: String(i).padStart(26, "0"), application: "claude-code", model: "claude-opus-4-7",
+  cwd: "/home/operator/worktrees/product/packages/service-operations",
+}));
+assert.equal(parseHostedAgents(realisticInventory.slice(0, 120)).length, 120);
+const oversizedInventory = async () => parseHostedAgents(realisticInventory);
+await assert.rejects(assertHostedGenerationEmpty(175, "test-space", "test-manager", oversizedInventory),
+  { code: "SEATS_ACTIVE", message: /175 active seat.*inventory could not be read/ });
+// Inspect the exact child that exited before its count was available. No inventory request may
+// follow its exit. A known positive count still refuses even if fetching details fails.
+{
+  const child = spawn(process.execPath, ["-e", ""], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  await new Promise<void>((resolve, reject) => {
+    child.once("exit", () => resolve());
+    child.once("error", reject);
+  });
+  const { generationCall } = hostedManagerChildren({ home: tmpdir(), notify: () => {} });
+  const seats = await generationCall(child, "exited-count", "inspect");
+  assert.equal(seats, undefined);
+  await assertHostedGenerationEmpty(seats, "test-space", "test-manager", async () => {
+    assert.fail("a child that exited before the count cannot supply inventory details");
+  });
+  console.log("  ✓ an exited hosted child does not refuse generation preparation");
+}
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
   if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, JSON.stringify(extra ?? "")?.slice(0, 600)); }

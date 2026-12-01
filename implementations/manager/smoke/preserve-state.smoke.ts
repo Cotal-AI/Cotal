@@ -19,7 +19,7 @@ import {
   type LaunchOpts,
   type LaunchSpec,
 } from "@cotal-ai/core";
-import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalRoot, loadSeatWriterGeneration, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
+import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
 // is a dev-only smoke import from source, the same way attach.smoke.ts reads the CLI's ws client.
@@ -27,6 +27,7 @@ import { captureSeatCheckpoint } from "../../cli/src/lib/seat-capture.js";
 import { admitSeatCheckpoints } from "../../cli/src/lib/seat-admission.js";
 import { restoreSeatCheckpoints } from "../../cli/src/lib/seat-restore.js";
 import { admitAndRestoreSeatCheckpoints } from "../../cli/src/lib/seat-resume.js";
+import { resolveUpMaxAgents } from "../../cli/src/commands/up-args.js";
 import { Manager, type ManagerResumeIdentity, type ManagerResumeAgent, type ManagerResumeInventory } from "../src/manager.js";
 import { MAX_RESUME_CONTROL_BYTES, parseResumeControlArgs, readReleasedSeatReference, seatRecordPath } from "../src/resume.js";
 
@@ -145,7 +146,7 @@ const inventoryOf = (...agents: ManagerResumeAgent[]): ManagerResumeInventory =>
 
 function managerWith(
   runtimeSpawn: (name: string, spec: LaunchSpec, cwd: string) => AgentHandle,
-  opts: { resumeAttemptId?: string; resumeDurableCommitToken?: string } = {},
+  opts: { resumeAttemptId?: string; resumeDurableCommitToken?: string; maxAgents?: number; maxAgentsWarning?: string } = {},
 ): Manager {
   const manager = new Manager({
     space: "preserve-smoke",
@@ -154,6 +155,8 @@ function managerWith(
     preserveStopTimeoutMs: 50,
     resumeAttemptId: opts.resumeAttemptId,
     resumeDurableCommitToken: opts.resumeDurableCommitToken,
+    maxAgents: opts.maxAgents,
+    maxAgentsWarning: opts.maxAgentsWarning,
   });
   const agents = (manager as unknown as { agents: Map<string, { id: string; name: string; displayName?: string; userOwner?: string; lifecycleUid?: string }> }).agents;
   (manager as unknown as { runtime: unknown }).runtime = { kind: "fake", spawn: runtimeSpawn };
@@ -1106,6 +1109,45 @@ let openInventory: ManagerResumeAgent;
   const large = await control(largeManager, "admin", "resumePreserved", { attemptId: "large", inventory: largeInventory });
   check("wire inventory enforces the payload byte bound", !large.ok && /exceed/.test(large.error ?? ""), large.error);
   check("oversized inventory launches nothing", spawns === 0, spawns);
+
+  const entries = Array.from({ length: 80 }, (_, i) => ({ ...openInventory, name: `seat${i}` }));
+  const parsed = parseResumeControlArgs({ attemptId: "larger-list", inventory: inventoryOf(...entries) });
+  check("resume wire accepts the entire 80-seat list within the byte limit", parsed.inventory.agents.length === 80);
+
+  const many = Array.from({ length: 51 }, (_, i) => {
+    const name = `recovery-seat-${i}`;
+    return { name, id: `recovery_seat_${i}`, handle: fakeHandle(name) };
+  });
+  const writer = managerWith(name => fakeHandle(name), { maxAgents: 51 });
+  const live = (writer as unknown as { agents: Map<string, unknown> }).agents;
+  for (const { name, id, handle } of many) live.set(name, managed(name, id, handle, "persona"));
+  const legacy = await control(writer, "admin", "preparePreservation", { attemptId: "legacy_cut" });
+  check("a coordinator without wide-resume support leaves all 51 seats running", !legacy.ok && many.every(({ handle }) => handle.stops === 0));
+  const cut = await writer.preserveState({ attemptId: "large_cut", persistInventory: async () => {} });
+  check("a compatible preserved stop carries all 51 managed lifecycles", cut.ok && cut.inventory.version === "cotal-manager-resume/v3"
+    && maintenanceResumeVersion(cut.inventory) === 2 && cut.inventory.agents.length === 51 && many.every(({ handle }) => handle.stops === 1), JSON.stringify(cut.failures));
+
+  const inventory = parseResumeControlArgs({ attemptId: "large_resume", inventory: cut.inventory }).inventory;
+  const lifecycles = (manager: Manager) => (manager as unknown as { agents: Map<string, { lifecycleUid: string }> }).agents;
+  const exact = (manager: Manager) => lifecycles(manager).size === 51 && many.every(({ name }) => lifecycles(manager).get(name)?.lifecycleUid === uidFor(name));
+  const following = managerWith(name => fakeHandle(name), { maxAgents: 50 });
+  const lower = await following.resumePreserved(inventory);
+  const next = await following.startAgent({ name: "worker", agent: "preserve-connector" });
+  check("a lower startup limit restores all lifecycles and refuses only new spawns", lower.ok && exact(following) && !next.ok && next.error?.includes("51 of 50 slots") === true, JSON.stringify({ lower: lower.error, next: next.error }));
+
+  const context = { root, space: "preserve-smoke" };
+  const maxAgentsPath = canonicalLocalProcessPath(MANAGER_MAX_AGENTS_RECORD, context);
+  writeFileSync(maxAgentsPath, "{broken", { mode: 0o600 });
+  try {
+    const config = inspectManagerMaxAgents(context);
+    const recovered = managerWith(name => fakeHandle(name), { maxAgents: resolveUpMaxAgents(undefined, root, "preserve-smoke", false), maxAgentsWarning: config.warning });
+    const result = await recovered.resumePreserved(inventory);
+    const status = (recovered as unknown as { managerStatusData(owner?: string): { slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string } } }).managerStatusData();
+    check("a damaged record restores all 51 lifecycles and is reported in status", result.ok && exact(recovered) && status.slotLimit?.maxAgents === 50
+      && status.slotLimit.aboveLimit && status.slotLimit.warning?.includes(maxAgentsPath) === true, status.slotLimit?.warning);
+  } catch (error) {
+    check("a damaged record does not block flagless startup", false, error);
+  } finally { rmSync(maxAgentsPath); }
 }
 
 // The whole inventory is preflighted before the first child launch.

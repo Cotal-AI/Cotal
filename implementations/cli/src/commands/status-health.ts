@@ -338,6 +338,7 @@ export type ManagerServiceStatus = {
   instanceId?: unknown;
   runtime?: unknown;
   stopImpact?: unknown;
+  slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string };
   staticReconciliation?: {
     state?: unknown;
     lastSweep?: { error?: unknown };
@@ -436,6 +437,8 @@ async function managerHealth(target: MeshTarget, context: LocalProcessContext, c
     facts.push(`service instance ${served.instanceId ?? "unreported"}`);
     facts.push(`runtime ${served.runtime ?? "unreported"}`);
     facts.push(...managerStopImpactFacts(served.stopImpact));
+    if (served.slotLimit?.aboveLimit) facts.push(`above the Manager's new-spawn slot limit of ${served.slotLimit.maxAgents}`);
+    if (served.slotLimit?.warning) facts.push(served.slotLimit.warning);
     const reconcile = served.staticReconciliation;
     if (!reconcile) {
       facts.push("static reconciliation not reported by this manager build");
