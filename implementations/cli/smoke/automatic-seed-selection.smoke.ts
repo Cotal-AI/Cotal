@@ -18,7 +18,8 @@ writeFileSync(entry, "// installed entry\n");
 writeFileSync(join(entry, "../..", "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.166.0", bin: { cotal: "./dist/cotal.js" } }));
 const guard = pathToFileURL(join(import.meta.dirname, "../src/seed/manager-guard.ts")).href;
 let passed = 0;
-for (const scenario of ["selected", "canonical", "invalid", "downgrade"] as const) {
+const isolated = process.argv.includes("--isolated-retention");
+for (const scenario of isolated ? [] : ["selected", "canonical", "invalid", "downgrade"] as const) {
   const home = join(root, scenario);
   mkdirSync(join(home, "config/cotal/seed"), { recursive: true, mode: 0o700 });
   const script = `
@@ -92,6 +93,56 @@ async function checkUnreadableProcess(binary: string, env: NodeJS.ProcessEnv, ru
   }
 }
 
+async function checkOtherUid(env: NodeJS.ProcessEnv, run: () => void): Promise<void> {
+  const child = spawn("setpriv", ["--reuid=1", "--regid=1", "--clear-groups", "/bin/bash", "-c", "exec -a /usr/bin/cotal /bin/sleep 120"], { env, stdio: "ignore" });
+  await once(child, "spawn");
+  try {
+    await waitForProcessEvidence(child, () => readFileSync(`/proc/${child.pid}/cmdline`, "utf8").split("\0").includes("/usr/bin/cotal"));
+    assert.match(readFileSync(`/proc/${child.pid}/status`, "utf8"), /^Uid:\s+1\s+1\s+1\s+1$/m);
+    run();
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await once(child, "exit");
+    }
+  }
+}
+
+function isolatedCollection(): number {
+  const args = ["--user", "--map-auto", "--map-root-user", "--mount", "--pid", "--fork", "--kill-child"];
+  const probe = spawnSync("unshare", [...args, "--mount-proc", "true"], { encoding: "utf8", timeout: 5000 });
+  if (probe.status !== 0) {
+    console.log(`Isolated connector retention cells need user and PID namespaces (${probe.error?.message ?? probe.stderr.trim()})`);
+    return 0;
+  }
+  const jail = mkdtempSync(join(tmpdir(), "retention-namespace-"));
+  try {
+    const repo = realpathSync.native(join(import.meta.dirname, "../../.."));
+    const script = join(import.meta.dirname, "fixtures/connector-retention-namespace.sh");
+    const result = spawnSync("unshare", [...args, "/bin/bash", script, repo, jail, process.execPath, import.meta.filename], { encoding: "utf8", timeout: 300_000 });
+    assert.equal(result.status, 0, `${result.error ?? ""}\n${result.stdout}${result.stderr}`);
+    assert.match(result.stdout, /Verified removal, cross-UID retention and census deadline/);
+    console.log(result.stdout.split("\n").find(line => line.startsWith("Verified removal")));
+    const cells = /^COTAL_SMOKE_SENTINEL cells=\d+ passed=(\d+) failed=0$/m.exec(result.stdout);
+    assert.ok(cells?.[1]);
+    return Number(cells[1]);
+  } finally { rmSync(jail, { recursive: true, force: true }); }
+}
+
+function checkCensusDeadline(entry: string, sandbox: string, env: NodeJS.ProcessEnv, old: string): void {
+  const preload = join(sandbox, "census-clock.mjs");
+  writeFileSync(preload, `
+    const now = performance.now.bind(performance);
+    let samples = 0;
+    Object.defineProperty(performance, 'now', { value: () => now() +
+      (new Error().stack.includes('connectorProcessHolds') && ++samples > 1 ? 101 : 0) });
+  `);
+  const result = spawnSync(process.execPath, ["--import", preload, entry, "ext", "seed"], { cwd: sandbox, env, encoding: "utf8", timeout: 45_000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(existsSync(old), "an incomplete census keeps the otherwise reclaimable set");
+  assert.match(result.stderr, /Connector set 0\.0\.10 kept .* local process liveness could not be verified/);
+}
+
 async function checkInstalledSeedCollection(): Promise<void> {
   const repo = join(import.meta.dirname, "../../..");
   const sandbox = realpathSync.native(mkdtempSync(join(tmpdir(), "seed-collection-")));
@@ -128,13 +179,29 @@ async function checkInstalledSeedCollection(): Promise<void> {
   }
   const invoke = (args: string[], automatic = false) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox,
     env: { ...env, COTAL_SKIP_CONNECTOR_SEED: automatic ? undefined : "1" }, encoding: "utf8", timeout: 45_000 });
+  async function checkIsolatedCollection(): Promise<void> {
+    const otherUidSet = retained(cli, "0.0.10");
+    await checkOtherUid(env, () => {
+      const result = invoke(["ext", "seed"]);
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(existsSync(otherUidSet));
+      assert.match(result.stderr, /Connector set 0\.0\.10 kept .* local process liveness could not be verified/);
+    });
+    checkCensusDeadline(cli, sandbox, env, otherUidSet);
+    const after = invoke(["ext", "seed"]);
+    assert.equal(after.status, 0, after.stderr);
+    assert.equal(existsSync(otherUidSet), false, "the older set is removed once the other-UID process exits");
+    passed += 3;
+    console.log("Verified removal, cross-UID retention and census deadline");
+  }
   function keptHint(result: ReturnType<typeof invoke>, version: string, reason: string): void {
     assert.equal(result.status, 0, result.stderr);
     const hints = JSON.parse(result.stdout).result.hints as string[];
     assert.ok(hints.some(hint => hint.startsWith(`Connector set ${version} kept (`) && hint.includes(reason)), hints.join("\n"));
   }
   function reclaimedOrUnknown(path: string, result: ReturnType<typeof invoke>): void {
-    if (existsSync(path)) keptHint(result, basename(path), "local process liveness could not be verified");
+    if (isolated) assert.equal(existsSync(path), false, `${basename(path)} must be reclaimed`);
+    else if (existsSync(path)) keptHint(result, basename(path), "local process liveness could not be verified");
   }
   const processes: ReturnType<typeof spawn>[] = [];
   async function hold(...argv: string[]) {
@@ -201,6 +268,7 @@ async function checkInstalledSeedCollection(): Promise<void> {
     }
     await stop(fdHolder);
     await stop(cwdHolder);
+    if (isolated) await checkIsolatedCollection();
     const unknownSet = retained(cli, "0.0.8");
     mkdirSync(join(unknownSet, "holders"), { mode: 0o700 });
     json(join(unknownSet, "holders-v1.json"), { v: 1 });
@@ -227,7 +295,12 @@ async function checkInstalledSeedCollection(): Promise<void> {
     await stop(legacy);
     const retry = invoke(["ext", "seed"]);
     assert.equal(retry.status, 0, retry.stderr);
-    if (existsSync(liveLegacy)) reclaimedOrUnknown(liveLegacy, invoke(["status", "--json"]));
+    reclaimedOrUnknown(liveLegacy, invoke(["status", "--json"]));
+    const payloads = join(separate, "cotal/extra");
+    mkdirSync(payloads);
+    for (let i = 0; i < 5001; i++) writeFileSync(join(payloads, String(i)), "");
+    keptHint(invoke(["status", "--json"]), other!, "(size unavailable): it belongs to a separate installation");
+    passed++;
   } finally {
     for (const child of processes) await stop(child, "SIGKILL");
     rmSync(sandbox, { recursive: true, force: true });
@@ -235,7 +308,11 @@ async function checkInstalledSeedCollection(): Promise<void> {
 }
 
 if (process.platform === "linux") {
-  await checkInstalledSeedCollection();
-  passed++;
+  const cells = isolated ? 0 : isolatedCollection();
+  if (cells) passed += cells;
+  else {
+    await checkInstalledSeedCollection();
+    passed++;
+  }
 }
 emitSentinel({ passed, failed: 0 });

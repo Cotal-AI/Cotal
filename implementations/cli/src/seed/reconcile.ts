@@ -19,7 +19,7 @@ import {
   resolveExtensionEntry,
   inheritConnectorConfig,
   pruneRetainedConnectorConfig,
-  retainedConnectorNotes,
+  pruneRetainedConnectorNotes,
   isBundledDesktopRuntime,
   loadExtensionsManifest,
   logicalExecutionEntry,
@@ -158,10 +158,7 @@ export function readSeedRepairRefusal(generation: string): Error | undefined {
 export async function runSeed(flags: SeedFlags, selfUpdate = false, retryFailed = false): Promise<void> {
   const mode: Mode = flags.reset ? "reset" : flags.repair ? "repair" : flags.force ? "force" : flags.verify ? "verify" : "auto";
   const result = await reconcile(mode, false, false, selfUpdate, retryFailed);
-  if (!flags.verify) {
-    pruneRetainedConnectorConfig();
-    for (const note of retainedConnectorNotes()) console.error(note);
-  }
+  if (!flags.verify) for (const note of pruneRetainedConnectorNotes()) console.error(note);
   if (result.noop) {
     console.log(c.green("✓ built-in connectors up to date"));
     return;

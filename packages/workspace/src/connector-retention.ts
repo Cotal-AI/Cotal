@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { executionIdentity } from "./execution-identity.js";
@@ -140,47 +140,82 @@ function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holde
 
 /** Reclaim older sets only after selecting this installation's reconciled connector graph. */
 export function pruneRetainedConnectorConfig(holders?: readonly (string | undefined)[]): void {
+  pruneConnectorSets(holders);
+}
+
+function pruneConnectorSets(holders?: readonly (string | undefined)[], kept?: Map<string, string>): boolean {
+  let inspected = false;
   try {
     const id = identity();
-    if (!id || installationWriter()) return;
-    if (!lstatSync(id.path, { throwIfNoEntry: false })) return;
+    if (!id || installationWriter()) return false;
+    if (!lstatSync(id.path, { throwIfNoEntry: false })) return false;
     const release = claimUpdateClosureAccess();
     try {
       const selected = currentConfig(id);
-      if (!selected || selected !== previousConfig(id) || updateSnapshot(id) || (!holders && readUpdateRecovery())) return;
+      if (!selected || selected !== previousConfig(id) || updateSnapshot(id) || (!holders && readUpdateRecovery())) return false;
+      inspected = true;
       for (const { path, reason } of olderConnectorSets(id, holders)) {
-        if (reason) continue;
+        if (reason) { kept?.set(path, reason); continue; }
         try { removeRetiredConnectorTree(path); }
         catch { console.error(`Connector cleanup could not remove ${basename(path)}. The current connectors remain selected.`); }
       }
     } finally { release(); }
   } catch { /* Cleanup must not fail a successful reconcile. */ }
+  return inspected;
 }
 
-function retainedBytes(path: string): number {
+function retainedBytes(path: string, checkBudget: () => void): number {
+  checkBudget();
   const stat = lstatSync(path);
   if (!stat.isDirectory()) return stat.blocks * 512;
   if (stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0) throw new Error("connector size is unavailable");
-  return readdirSync(path).reduce((size, child) => size + retainedBytes(join(path, child)), stat.blocks * 512);
+  let size = stat.blocks * 512;
+  const dir = opendirSync(path);
+  try {
+    for (let child = dir.readSync(); child; child = dir.readSync()) size += retainedBytes(join(path, child.name), checkBudget);
+  } finally { dir.closeSync(); }
+  return size;
 }
 
-function keptSetNote(path: string, reason: string): string {
+function keptSetNote(path: string, reason: string, checkBudget: () => void): string {
   let size = "size unavailable";
   try {
     ownedAncestors(path);
-    size = `${(retainedBytes(path) / (1024 * 1024)).toFixed(1)} MiB on disk`;
+    const bytes = retainedBytes(path, checkBudget);
+    checkBudget();
+    size = `${(bytes / (1024 * 1024)).toFixed(1)} MiB on disk`;
   } catch { /* No estimate for a set that could not be measured. */ }
   return `Connector set ${basename(path)} kept (${size}): ${reason}.`;
 }
 
 /** Read-only retention notes for the selected installation. */
 export function retainedConnectorNotes(): string[] {
+  return connectorNotes();
+}
+
+/** Reclaim and describe the sets in one process census. */
+export function pruneRetainedConnectorNotes(): string[] {
+  const kept = new Map<string, string>();
+  return connectorNotes(pruneConnectorSets(undefined, kept) ? kept : undefined);
+}
+
+function connectorNotes(kept?: ReadonlyMap<string, string>): string[] {
   const notes: string[] = [];
+  let deadline: number | undefined, remaining = 5000;
+  const checkBudget = () => {
+    const now = performance.now();
+    deadline ??= now + 50;
+    if (--remaining < 0 || now >= deadline) throw new Error("connector size is unavailable");
+  };
   try {
     const id = identity();
     if (!id || installationWriter()) return notes;
-    for (const { path, reason } of olderConnectorSets(id)) {
-      if (reason) notes.push(keptSetNote(path, reason));
+    if (kept) {
+      for (const [path, reason] of kept) notes.push(keptSetNote(path, reason, checkBudget));
+    } else {
+      for (const { path, reason } of olderConnectorSets(id)) {
+        if (reason) notes.push(keptSetNote(path, reason, checkBudget));
+      }
     }
     const installs = dirname(dirname(dirname(id.path)));
     if (!lstatSync(installs, { throwIfNoEntry: false })) return notes;
@@ -193,7 +228,7 @@ export function retainedConnectorNotes(): string[] {
         if (!record || retentionKey(record.entry) !== key || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version) || comparePeerVersions(record.version, id.version) !== -1) continue;
         const path = join(sets, record.version);
         selectedRoot(record.root, path, selectionDiffers);
-        notes.push(keptSetNote(path, `it belongs to a separate installation at ${record.entry.replace(/[\p{Cc}\p{Cf}]/gu, "?")}`));
+        notes.push(keptSetNote(path, `it belongs to a separate installation at ${record.entry.replace(/[\p{Cc}\p{Cf}]/gu, "?")}`, checkBudget));
       } catch { /* A foreign selection that cannot be validated is left untouched. */ }
     }
   } catch { /* A retention note must not fail the command. */ }

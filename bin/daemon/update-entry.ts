@@ -117,7 +117,7 @@ async function collectConnectorSets(): Promise<void> {
     const release = claimUpdateClosureAccess();
     try {
       const holders: (string | undefined)[] = [];
-      const managers = localUpdateManagers({}, entry);
+      const managers = localUpdateManagers({}, entry, () => holders.push(undefined));
       for (const manager of managers) {
         if (manager.ownership === "foreign") { holders.push(undefined); continue; }
         if (!manager.instanceId) return;

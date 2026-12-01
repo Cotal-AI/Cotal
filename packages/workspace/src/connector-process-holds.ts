@@ -4,6 +4,8 @@ import { globalConfigDir } from "@cotal-ai/core";
 
 const unreadable = "local process liveness could not be verified";
 const running = "a running process could still use this set";
+const scanTimeMs = 100;
+const scanProcessLimit = 512;
 const controlVerb = /^(?:supervise|__daemon-manager|__service-manager|__machine-manager|daemon|__service-web|web)$/;
 const disappeared = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
 const executionParent = (entry: string) => dirname(dirname(dirname(dirname(entry))));
@@ -23,13 +25,15 @@ function isForeignEntry(argv: readonly string[], ownEntry: string, pid: string):
   } catch { return false; }
 }
 
-function rememberProcessFiles(proc: string, remember: (path: string) => void): void {
+function rememberProcessFiles(proc: string, remember: (path: string) => void, checkTime: () => void): void {
   remember(readlinkSync(`${proc}/cwd`).replace(/ \(deleted\)$/, ""));
   for (const line of readFileSync(`${proc}/maps`, "utf8").split("\n")) {
+    checkTime();
     const path = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\/.*)$/.exec(line)?.[1];
     if (path) remember(path.replace(/\\012/g, "\n").replace(/ \(deleted\)$/, ""));
   }
   for (const fd of readdirSync(`${proc}/fd`)) {
+    checkTime();
     try { remember(readlinkSync(`${proc}/fd/${fd}`).replace(/ \(deleted\)$/, "")); }
     catch (error) { if (!disappeared(error)) throw error; }
   }
@@ -49,17 +53,22 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
   const remember = (value: string) => {
     for (const prefix of prefixes) {
       for (const part of value.split(prefix).slice(1)) {
-        const version = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?(?=\/|:|$)/.exec(part)?.[0];
+        const version = /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?(?=[/:" ,;]|$)/.exec(part)?.[0];
         if (version) direct.add(version);
       }
     }
   };
+  const deadline = performance.now() + scanTimeMs;
+  const checkTime = () => { if (performance.now() >= deadline) throw new Error(unreadable); };
   try {
     if (process.platform !== "linux") throw new Error(unreadable);
     const uid = process.geteuid?.(), mount = readlinkSync("/proc/self/ns/mnt"), root = readlinkSync("/proc/self/root");
     if (uid === undefined) throw new Error(unreadable);
+    let scanned = 0;
     for (const pid of readdirSync("/proc")) {
+      checkTime();
       if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+      if (++scanned > scanProcessLimit) throw new Error(unreadable);
       try {
         const proc = `/proc/${pid}`;
         const status = readFileSync(`${proc}/status`, "utf8");
@@ -68,18 +77,17 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
         if (/^Kthread:\s+1$/m.test(status) || (/^State:\s+[ZX]\b/m.test(status) && /^Threads:\s+1$/m.test(status))) continue;
         const argv = readFileSync(`${proc}/cmdline`, "utf8").split("\0");
         for (const arg of argv) remember(arg);
-        const control = argv.some(arg => controlVerb.test(arg)) && !isForeignEntry(argv, id.entry, pid);
         if (Number(effective) !== uid) {
-          // Other accounts cannot traverse the private store. An observed Cotal process that
-          // might use this installation still needs proof before its set can be removed.
           if (argv.some(arg => arg === id.entry || arg.startsWith(ownStore) && arg.endsWith("/dist/cotal.js")) ||
-              (control && argv.some(arg => /(?:^|\/)(?:cotal|cotal\.js)$/.test(arg)))) unknown = unreadable;
+              argv.some(arg => /(?:^|\/)(?:cotal|cotal\.js)$/.test(arg))) unknown = unreadable;
           continue;
         }
+        const control = argv.some(arg => controlVerb.test(arg)) && !isForeignEntry(argv, id.entry, pid);
         const custodian = argv.some(arg => arg.endsWith("/dist/custodian.js"));
         try {
           if (readlinkSync(`${proc}/ns/mnt`) !== mount || readlinkSync(`${proc}/root`) !== root) unknown = unreadable;
-          rememberProcessFiles(proc, remember);
+          rememberProcessFiles(proc, remember, checkTime);
+          checkTime();
           const env = readFileSync(`${proc}/environ`, "utf8").split("\0");
           for (const variable of env) remember(variable);
           const seat = custodian || env.some(value => /^COTAL_(?:MANAGER_INSTANCE|LIFECYCLE_UID|AGENT_FILE)=./.test(value));
@@ -100,6 +108,7 @@ export function connectorProcessHolds(id: { entry: string; path: string }, authe
         if (!disappeared(error)) unknown = unreadable;
       }
     }
+    checkTime();
   } catch { unknown = unreadable; }
   return {
     legacy,
