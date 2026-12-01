@@ -8426,13 +8426,16 @@ required unless their presence depends on the selected variant. The authority se
 
 | Record | Fields | Key within the space |
 | --- | --- | --- |
-| Tag assignment | `{ v: 1, object, tag, addedBy, addedAt }` | `(object.kind, object.id, tag)` |
+| Tag assignment | `{ v: 1, object, tag, addedBy, addedAt }` | `(object.kind, object.id, tag, addedBy)` |
 | Access rule | `{ v: 1, id, who, action, which, effect, author, createdAt }` | `id`, 32 lowercase hexadecimal characters drawn at random by the authority and never reused within the space |
 
 A tag is `name` or `name:value`. Each component MUST match `[a-z0-9][a-z0-9_-]{0,63}`.
 The limit is 64 ASCII bytes per component, or 129 bytes for a tag with a value. Tags compare
 exactly. The authority MUST reject invalid spellings, not normalize them. An object holds at most
-64 distinct assignments. A repeated add MUST NOT replace the original writer or timestamp.
+64 distinct assignments. Two writers may assign the same tag to the same object. Each has a
+separate assignment and timestamp. A repeated add by the same writer MUST NOT replace that
+assignment. Removal names an assignment by its full key and MUST NOT remove another writer's
+assignment as a side effect. A tag remains on the object while any assignment remains.
 
 `object` is `{ kind, id }`. The kind determines the exact shape of the stable ID:
 
@@ -8459,12 +8462,19 @@ the same alias. A new lifecycle inherits that ID's policy only through an author
 §13.1.
 
 `addedBy` and `author` are either `{ kind: "person", id }` using the person key above, or
-`{ kind: "agent", owner, actor, lifecycleUid }` using the verified principal and lifecycle (§2,
-§13.1). The writer fields are not editable. An agent-authored rule, whether grant or forbid,
-ends when the recorded lifecycle ends and MUST NOT take effect for a later lifecycle, even of
-the same permanent agent. Retirement does not remove an agent-authored tag. A retained tag
-continues to match forbids, but the ended lifecycle cannot supply authority for any grant derived
-from that tag.
+`{ kind: "agent", agentUid }` using the writer's permanent agent ID. The authority MUST derive
+that ID from the authenticated lifecycle's committed active link under §13.1. It MUST NOT accept
+a caller-supplied ID or use a run, lifecycle, or alias in its place. An agent cannot write a tag
+or rule until its permanent agent ID has been linked at launch. The writer fields are not editable.
+
+An agent-authored rule survives restarts under the same permanent ID. Deleting the author for
+good removes the access that it holds, so its grants lapse through the grant cap in §15.3.
+Its forbids remain within their recorded reach until a writer with `access` and the required
+reach removes them. A forbid does not lapse because its author is offline, retired, or deleted.
+The authority MUST retain the rule's original delegation and reach even after deletion. If it
+cannot verify that authority, evaluation MUST fail closed, not skip the rule.
+The audit reader marks the deleted author (§15.6). An agent's deletion does not remove its tag
+assignments. They can still match forbids but cannot supply the writer's authority for a grant.
 
 `who` selects agents or people. `which` selects objects of one kind, including people. A person
 can be the target even when `who` selects an agent. The action MUST permit the selected target
@@ -8483,6 +8493,8 @@ template the action is `launch`. The management actions are `tags` on the object
 and `access` on the people or agents the edited rule governs. A specification for another action
 MUST define its target kind and access paths before a reader or writer accepts it. A rule MUST NOT
 change an object's identity, confer ownership, or bypass the action's existing admission checks.
+This revision defines rules written from the subject's side, by delegation. Rules written from
+the object's side require a separate specification.
 
 Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
 Appendix B). This section does not govern them until a later revision specifies their actions
@@ -8518,9 +8530,17 @@ one acting for the space owner, can write rules only for agents under its own ow
 does not expand that reach: this test is on `who`, not `which`. The authority MUST reject an
 out-of-reach exact subject at write time and MUST restrict tag matches to the writer's reach at
 evaluation time. `which` can name a person without widening who the writer can govern. Removal
-requires the remover's reach to cover the rule. An **owner-wide rule** is one written by the
-space owner acting as a person, with a `who` selector that can reach any person or any agent
-that the writer does not own. Only a space owner acting as a person may remove an owner-wide rule.
+requires the same delegation authority and reach as writing the rule. An agent acting for an
+ordinary member cannot remove a forbid the space owner or another member wrote. That same
+delegation check applies to editing a tag assignment that the forbid matches. Within its own
+owner's reach, an agent holding `access` can remove a forbid that restrains it if it could
+write that rule under the same delegation. It can remove a matching assignment if it also
+holds `tags` and passes the tag edit check below. A person who wants a restraint the agent
+cannot lift can withdraw `access` and `tags` from that agent. This is ordinary permission removal.
+
+An **owner-wide rule** is one written by the space owner acting as a person, with a `who`
+selector that can reach a person or an agent the writer does not own. Only a space owner acting
+as a person may remove an owner-wide rule.
 A rule is not owner-wide just because the space owner wrote it. These checks apply to grants and
 forbids alike.
 A writer does not need to hold an action to forbid it.
@@ -8531,18 +8551,19 @@ retains the existing service-owner issuance, caller lifecycle, and instance chec
 naming a permanent agent ID can be resolved only through its committed active link (§13.1).
 It does not let the old caller lifecycle use the command or grant any class-wide request form.
 
-Before adding or removing a tag, the authority MUST check every stored rule with a `who` or
-`which` selector of the edited object's kind that lists that tag. It MUST check the same authority
-to write each rule as if the editor were its author, including `access`, reach, and any additional
+Before adding or removing a tag assignment, the authority MUST check every stored rule written
+from the subject's side with a `who` or `which` selector of the edited object's kind that lists
+that tag. It MUST check the same delegation authority to write each rule as if the editor
+were its author, including `access`, reach, and any additional
 action-specific restriction. The check MUST cover the full scope of the existing rule within its
 recorded reach, including eligible subjects that could match later, not a copy whose reach is
 narrowed to the editor's. For example, an ordinary member cannot edit a tag referenced by an
 owner-wide rule. The check applies to both effects even when other required tags do not match or
 no principal's effective access would change. On a committed policy snapshot, an
-edit checks each distinct referencing rule once. The authority MUST exclude an agent-authored
-rule from this check if it verifies that the rule's recorded lifecycle has ended. The worst case
-is every rule in the space. The authority MUST refuse an edit if it cannot enumerate all
-referencing rules or verify the editor's authority for each rule not excluded. The check and the
+edit checks each distinct referencing rule once. A restart is not a reason to exclude a rule.
+A forbid remains subject to this check even after its author is deleted. The worst case is
+every rule in the space. The authority MUST refuse an edit if it cannot enumerate all
+referencing rules or verify the editor's authority for each. The check and the
 write MUST use the same policy revision. If a concurrent write changes the candidate set or the
 editor's authority, the authority MUST recheck before commit.
 
@@ -8568,12 +8589,15 @@ space. A direct grant is the `may` form with exact `who` and `which` and goes th
 policy decision. Access given at launch is also a grant input, not an exception.
 
 First determine the applicable forbids. A forbid matches using the stored selectors and reach,
-without testing whether its author or the tag writers hold the forbidden action. Then start with
+without testing whether its author or the tag writers hold the forbidden action. A tag in a
+forbid matches if at least one assignment remains on the object. Then start with
 the space's independent grants, excluding forbidden access. An independent grant comes from the
 space's authority or membership and does not depend on any rule. Launch and other delegated
-grants retain their existing authority limits. Add a delegated rule's grant only if its author, the
-writer of every tag that matched on either side, and the subject's owner (for an agent) all hold the
-concrete access. An exact selector adds no tag-writer check. Evaluate those caps against the same
+grants retain their existing authority limits. Add a delegated rule's grant only if its author and,
+for an agent subject, the subject's owner hold the concrete access. For each required tag on
+either side, at least one assignment to the matched object MUST have a writer who holds that
+access. An assignment from a writer who lacks access neither supplies nor invalidates another
+writer's authority. An exact selector adds no tag-writer check. Evaluate those caps against the same
 effective access, including forbids. Keep adding justified grants until there are no more. Rules that depend
 only on each other do not create authority. Loss of a prerequisite removes the access it supported.
 
@@ -8653,8 +8677,9 @@ that would be affected or if the resulting credential for any affected principal
 §13.9 budgets. A precommit refusal MUST tell the writer that nothing was stored and why.
 
 A tag, rule, direct grant, or membership change MUST be evaluated on the server, including when
-an agent writer's lifecycle ends. A parent change MUST reevaluate each dependent child and reissue
-each affected child separately. Replacing a parent's credential does not change a child's
+an agent writer is permanently deleted or otherwise loses authority. A parent change MUST
+reevaluate each dependent child and reissue each affected child separately. Replacing a parent's
+credential does not change a child's
 credential. The authority MUST NOT reissue or reconnect a principal whose effective access is
 unchanged as a result of the change.
 
@@ -8715,6 +8740,10 @@ and `after` describe the tag assignment or access rule before and after the muta
 `op` is `write`, `before` is `null`, and `after` is the full created record. On removal, `op` is
 `remove`, `before` is the full removed record, and `after` is `null`. The snapshots identify the
 record even after it is gone. This section does not define an in-place replacement.
+
+When a rule snapshot names an agent author whose permanent ID has been revoked, the audit reader
+MUST mark that author as deleted without changing the stored snapshot. The audit read interface
+defines how to present the mark.
 
 Only a current space owner acting as an authenticated person may read the audit trail. Holding
 `tags` or `access`, or visibility into the object, does not grant audit access. No policy writer

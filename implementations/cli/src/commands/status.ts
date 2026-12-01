@@ -188,6 +188,21 @@ export function validateStatusArguments(args: ParsedArgs): void {
   }
 }
 
+/** The connector seed cursor when its last run failed. A cursor that cannot be read is reported as a gap. */
+function readFailedSeed(gaps: Gaps): ReturnType<typeof readCursor> {
+  try {
+    const cursor = readCursor();
+    if (cursor?.failed !== undefined) return cursor;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!(error instanceof UnreadableConnectorSelection)) {
+      const path = reconcileCursorPath();
+      gaps.add("EXTENSIONS_UNREADABLE", `the connector seed cursor at ${path} could not be read${code ? ` (${code})` : ""}`, { path });
+    }
+  }
+  return undefined;
+}
+
 /** `cotal status` — detailed, read-only diagnostics for the local machine + selected mesh. */
 export async function status(args: ParsedArgs): Promise<void> {
   validateStatusArguments(args);
@@ -216,17 +231,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   hints.push(...machineHints);
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
-  let seed: ReturnType<typeof readCursor>;
-  try {
-    const cursor = readCursor();
-    if (cursor?.failed !== undefined) seed = cursor;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (!(error instanceof UnreadableConnectorSelection)) {
-      const path = reconcileCursorPath();
-      gaps.add("EXTENSIONS_UNREADABLE", `the connector seed cursor at ${path} could not be read${code ? ` (${code})` : ""}`, { path });
-    }
-  }
+  const seed = readFailedSeed(gaps);
   const skewedExtensions = extensions.items?.filter((item) => item.package.startsWith("@cotal-ai/") && item.version !== machine.version) ?? [];
   const extensionWarnings: OutputWarning[] = skewedExtensions.length ? [{
     code: "EXTENSION_VERSION_SKEW",
@@ -292,9 +297,10 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (!recovery && !heldRestartBlocked && held && !stackStarting && !folder.stackBlock && !folder.stackUnfinished && unsettledStackOperation(held.root, held.space)) hints.push(`start it with \`cotal up\` in ${held.root}`);
   const services = readOwnedServices(selected, gaps);
   const bootAttempts: StatusResult["bootAttempts"] = blocked ? { root, state: "partial", observedAt: new Date().toISOString(), unsettled: [], additive: [], unreadable: [], elsewhere: [] } : readBootAttempts(root, gaps);
-  const logged = selected.ok ? brokerStoreWrite(selected.target.root, selected.target.space) : undefined;
+  const storeTarget = selected.ok && usesRecordedBroker(selected.target) ? selected.target : undefined;
+  const logged = storeTarget ? brokerStoreWrite(storeTarget.root, storeTarget.space) : undefined;
   // A store write failure holds until the broker restarts, so it is named before a full store.
-  const full = selected.ok && target.resolved && target.storedBytes !== null && logged?.state !== "write-failed" ? storeFull(selected.target.root, selected.target.space, target.storedBytes) : undefined;
+  const full = storeTarget && target.resolved && target.storedBytes !== null && logged?.state !== "write-failed" ? storeFull(storeTarget.root, storeTarget.space, target.storedBytes) : undefined;
   const store = full ?? logged;
   const stackManager = selected.ok ? await readStackManager(selected.target, services) : undefined;
   const outsideStackManager = selected.ok && target.resolved && servedStack(folder, target) && folder.noManager && !folder.managerService && !stackManager
