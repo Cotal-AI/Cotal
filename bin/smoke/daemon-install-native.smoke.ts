@@ -573,44 +573,21 @@ try {
       const everything = fits.concat(lines("after", 1000)).join("");
       check("win32: after the reader releases it, a later write publishes an ordered tail of the output ending with the newest line",
         body(heldLog).length > 0 && Buffer.byteLength(body(heldLog)) <= 64 * 1024 && everything.endsWith(body(heldLog)) && body(heldLog).endsWith(lines("after", 1000).at(-1)!), body(heldLog).slice(-120));
-      const serverModule = new URL("../dist/daemon/server.js", import.meta.url).href;
-      const clientModule = new URL("../dist/daemon/client.js", import.meta.url).href;
-      const slowState = join(root, "slow-hardening");
+      const slowRoot = join(root, "slow-hardening");
+      const slowState = join(slowRoot, "state");
+      const slowMarkers = join(slowRoot, "markers");
+      mkSecretDir(slowRoot);
       mkSecretDir(slowState);
+      const slowFixture = fileURLToPath(new URL("./_fixture-native-log-slow.mjs", import.meta.url));
       const slowPipe = `\\\\.\\pipe\\cotal-daemon-smoke-slow-${sha(slowState).slice(0, 8)}`;
       const serveEnv = Object.fromEntries(Object.entries(nativeEnv).filter(([key]) => key !== "COTAL_IDP_TIMEOUT_MS"));
-      const slow = spawnSync(process.execPath, ["--input-type=module", "-e", `
-        const nativeLog = await import(${JSON.stringify(logModule)});
-        const { serveDaemon } = await import(${JSON.stringify(serverModule)});
-        const { cachedDaemonStatus } = await import(${JSON.stringify(clientModule)});
-        const { join } = await import("node:path");
-        const { readFileSync, writeSync } = await import("node:fs");
-        const [state, socket] = process.argv.slice(1);
-        let hardening = 0, last = Promise.resolve();
-        nativeLog.setNativeLogHardeningForTest((real) => (path) => {
-          hardening++;
-          const running = new Promise((resolve) => setTimeout(resolve, 2000)).then(() => real(path));
-          last = running.catch(() => {});
-          return running;
-        });
-        nativeLog.captureNativeDaemonOutput(state);
-        const paths = { socket, state, lock: join(state, "daemon.lock") };
-        const daemon = await serveDaemon({ paths, version: "0.0.0-slow-hardening", sessionDir: state });
-        for (let i = 0; i < 1400; i++) process.stderr.write("slow " + String(i).padStart(4, "0") + " " + "n".repeat(40) + "\\n");
-        const outstanding = hardening;
-        const started = Date.now();
-        const status = await cachedDaemonStatus({ paths });
-        const answeredMs = Date.now() - started;
-        await last;
-        await new Promise((resolve) => setImmediate(resolve));
-        process.stderr.write("slow-done\\n");
-        const published = readFileSync(join(state, "daemon.log"), "utf8");
-        await daemon.close();
-        writeSync(1, JSON.stringify({ outstanding, hardening, answered: status?.pid === process.pid, answeredMs, published }) + "\\n");`, slowState, slowPipe],
+      const slow = spawnSync(process.execPath, [`--import=${pathToFileURL(slowFixture).href}?markers=${encodeURIComponent(slowMarkers)}`, slowFixture, join(dirname(fileURLToPath(import.meta.url)), "..", ".."), slowState, slowPipe, slowMarkers],
         { cwd: root, encoding: "utf8", timeout: 60_000, env: serveEnv });
-      const slowReport = JSON.parse(slow.stdout.trim().split("\n").at(-1) ?? "{}") as { outstanding?: number; hardening?: number; answered?: boolean; answeredMs?: number; published?: string };
-      check("win32: a status request to the same daemon answers within its 1 s limit while a 2 s hardening is outstanding",
-        slow.status === 0 && slowReport.outstanding === 1 && slowReport.answered === true && (slowReport.answeredMs ?? 9999) < 1000, { slowReport: { ...slowReport, published: undefined }, stderr: slow.stderr.slice(-300) });
+      const slowReport = JSON.parse(slow.stdout.trim().split("\n").at(-1) ?? "{}") as { answered?: boolean; answeredMs?: number; atRequest?: string; atReply?: string; events?: string; published?: string };
+      check("win32: while a genuinely slow icacls child for the rotation is running, the same daemon answers the 1 s status read",
+        slow.status === 0 && slowReport.answered === true && (slowReport.answeredMs ?? 9999) < 1000
+        && slowReport.atRequest === "entry async\nstart async\n" && slowReport.atReply === "entry async\nstart async\n"
+        && slowReport.events === "entry async\nstart async\nend async\n", { slowReport: { ...slowReport, published: undefined }, stderr: slow.stderr.slice(-300) });
       const slowKept = newestOutput(lines("slow", 1400).join(""), 64 * 1024);
       const slowPublished = body(slowReport.published ?? "");
       check("win32: after the slow hardening the log is the newest 32 KiB kept when it settled, then the line after it, in order",
