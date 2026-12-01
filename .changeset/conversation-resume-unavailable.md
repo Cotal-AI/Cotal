@@ -1,5 +1,6 @@
 ---
 "@cotal-ai/auth": patch
+"@cotal-ai/cli": patch
 ---
 
-Keep native conversation approvals when the authority cannot check them, and resume approvals when only the grant order changed.
+Retry a native conversation resume refusal once, keep approvals when the authority reports an incomplete check, and accept grants that differ only in order.

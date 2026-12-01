@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { setTimeout as wait } from "node:timers/promises";
 import { canonicalJson, retryAfterSeconds, type ConversationSelection } from "@cotal-ai/core";
 import { conversationResumeToken, type ConversationResumeProof } from "@cotal-ai/workspace/conversation-resume";
 import type { ConversationMaterial } from "./conversation-identity.js";
@@ -39,9 +40,17 @@ export function resumeToken(r: ConversationBinding & { token: string; proof: Con
   } catch { return undefined; }
 }
 
+const RESUME_RETRY_MS = 10_000;
+
 /** Only a lifecycle-bound answer from the pinned exchange decides the saved approval. A transport
  * error or malformed answer leaves the saved approval untouched for exact retry. */
 export async function confirmConversationResume(m: ConversationMaterial, actorToken: string): Promise<boolean> {
+  if (await probeConversationResume(m, actorToken)) return true;
+  await wait(RESUME_RETRY_MS);
+  return probeConversationResume(m, actorToken);
+}
+
+async function probeConversationResume(m: ConversationMaterial, actorToken: string): Promise<boolean> {
   const url = new URL(m.exchangeUrl);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/exchange`;
   url.search = "";

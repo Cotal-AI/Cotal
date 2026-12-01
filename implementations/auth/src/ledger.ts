@@ -388,6 +388,8 @@ function rawGrantInteractive(dir: string, row: ActorGrantInput): ActorRow {
   return full;
 }
 
+export class SpawnerGrantRefusal extends Error {}
+
 /** Delegation attenuation — the ENVELOPE rule: everything under an owner stays within the
  *  spawner's own grant. A spawn-scoped actor can delegate only a SUBSET of what it holds — channel
  *  ACLs by NATS-pattern containment ({@link patternInAllow}), capability scope by set inclusion —
@@ -417,7 +419,7 @@ export function assertWithinSpawnerGrant(
     const childKey = `${child.owner}.${child.actor}`;
     const deep = child !== row;
     if (seen.has(parentKey))
-      throw new Error(
+      throw new SpawnerGrantRefusal(
         `agent "${leaf}": its delegation chain contains a cycle at "${parentKey}" - a broken ledger denies; repair the parent links (\`cotal actor list\`)`,
       );
     seen.add(parentKey);
@@ -426,7 +428,7 @@ export function assertWithinSpawnerGrant(
     const pActor = parentKey.slice(dot + 1);
     const parent = findActorUnified(dir, pOwner, pActor);
     if (!parent)
-      throw new Error(
+      throw new SpawnerGrantRefusal(
         boundary === "spawn"
           ? `spawner "${parentKey}"${deep ? ` (an ancestor of "${leaf}")` : ""} has no grant in this space - delegation flows from a granted spawner chain, so grant "${pActor}" under owner "${pOwner}" first, carrying "spawn" in its --scope. NO ready-to-run line is printed for it, deliberately: the row does not exist, so there is nothing to copy its read and post sets from, and any \`cotal actor grant\` short of all three flags widens the spawner on paste. Choose --allow-subscribe and --allow-publish yourself, because a flag left off is the WIDE default (\`>\` read, \`>\` post), and a spawner's own ACL is the ceiling every agent spawned under it is attenuated against`
           : `agent "${leaf}": spawner "${parentKey}"${deep ? ` (an ancestor)` : ""} is no longer granted. Renewal requires that spawner's grant.`,
@@ -434,7 +436,7 @@ export function assertWithinSpawnerGrant(
     const admin = parent.scope.includes("admin");
     if (admin && !pluginChannelsEnabled) return;
     if (!admin && child.owner !== pOwner)
-      throw new Error(
+      throw new SpawnerGrantRefusal(
         `agent "${childKey}" cannot be delegated by spawner "${parentKey}" of a different owner - cross-owner spawns are operator (admin) launches only`,
       );
     const { overScope, overSub, overPub, needRole } = overreachOf(parent, child, pluginChannelsEnabled);
@@ -442,7 +444,7 @@ export function assertWithinSpawnerGrant(
       const wrongs = describeOverreach({ overScope, overSub, overPub, needRole }, parent, child.role);
       const widen = widenGrantCommand(pOwner, pActor, parent, [...overScope, ...(needRole ? [needRole] : [])], overSub, overPub);
       const who = deep ? `agent "${leaf}": its ancestor "${childKey}"` : `agent "${leaf}"`;
-      throw new Error(
+      throw new SpawnerGrantRefusal(
         (boundary === "spawn"
           ? `${who} would exceed its spawner's grant - delegation only narrows: `
           : `${who} exceeds its spawner's CURRENT grant (narrowed since spawn): `) +

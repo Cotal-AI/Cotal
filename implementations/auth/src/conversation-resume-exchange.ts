@@ -1,5 +1,5 @@
 import { assertLifecycleToken, canonicalJson, type ConversationGrant } from "@cotal-ai/core";
-import { assertWithinSpawnerGrant, readAgentExchangeRow } from "./ledger.js";
+import { assertWithinSpawnerGrant, readAgentExchangeRow, SpawnerGrantRefusal } from "./ledger.js";
 
 function canonicalResumeGrant(grant: ConversationGrant): string {
   const { scope, allowSubscribe, allowPublish } = grant;
@@ -17,14 +17,19 @@ export async function checkConversationResumeExchange(dir: string, owner: string
   const lifecycleUid = resume.lifecycleUid;
   try { assertLifecycleToken(lifecycleUid); } catch { return bad; }
   const refused = { status: 401, body: { v: 1, lifecycleUid, status: "refused" } };
-  let live: ReturnType<typeof readAgentExchangeRow>;
   try {
     if (readAgentExchangeRow(dir, owner, actor, actorToken)?.lifecycleUid !== lifecycleUid) return refused;
+  } catch { return refused; }
+  let live: ReturnType<typeof readAgentExchangeRow>;
+  try {
     const { enabled } = await readRouting();
     live = readAgentExchangeRow(dir, owner, actor, actorToken);
     if (live?.lifecycleUid !== lifecycleUid) return refused;
     assertWithinSpawnerGrant(dir, live, "exchange", enabled);
-  } catch { return { status: 503, body: { error: "conversation resume check unavailable" } }; }
+  } catch (error) {
+    if (error instanceof SpawnerGrantRefusal) return refused;
+    return { status: 503, body: { error: "conversation resume check unavailable" } };
+  }
   if (canonicalResumeGrant(resume.grant) !== canonicalResumeGrant({
     scope: live.scope, role: live.role ?? null, allowSubscribe: live.allowSubscribe, allowPublish: live.allowPublish, subscribe: [], endpoints: [],
   })) return refused;

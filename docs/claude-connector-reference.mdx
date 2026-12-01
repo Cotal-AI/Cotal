@@ -369,7 +369,8 @@ on another computer. With the default layout, a copy of the Cotal home
 includes both the proof and the device key. Anyone who also has the original computer's public OS
 machine identity can derive the actor credential and use the ordinary exchange while its grant is
 live. Protect backups of the Cotal home as credentials.
-If the authority refuses to resume, the connector keeps the original approval while asking again.
+If the authority refuses to resume, the connector waits 10 seconds and tries once more.
+If the authority refuses again, the connector keeps the original approval while asking for a replacement.
 If the authority cannot be reached or cannot complete the check, the connector keeps the saved proof for a later retry.
 
 An approval can last until you disconnect, sign out or revoke the identity. Disconnect conversations

@@ -64,9 +64,9 @@ if (process.argv[2] === "child-renewal") {
   mkdirSync(root);
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
-  const { acquireLock, CotalEndpoint, createSpaceAuth, isReachable, mintCreds, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
+  const { acquireLock, CotalEndpoint, createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, registry, serverConfig, setupSpaceStreams } = await import("@cotal-ai/core");
   const { authDir, assertUserAuthInfo, findMesh, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
-  const { cotalAuthProvider, grantActor, grantManagedActor, findManagedActor, loadCalloutAuth, managedActorLedgerDir, revokeManagedActor } = await import("@cotal-ai/auth");
+  const { cotalAuthProvider, grantActor, grantManagedActor, findManagedActor, loadCalloutAuth, managedActorLedgerDir, newActorToken, revokeActor, revokeManagedActor } = await import("@cotal-ai/auth");
   const { deleteIdpSpaceCatalog, loadIdpSession, saveIdpSession } = await import("../src/login.js");
   const { conversationAccountKey } = await import("../src/login.js");
   const { previousAccountConversationsNotice } = await import("../src/logout.js");
@@ -237,10 +237,58 @@ if (process.argv[2] === "child-renewal") {
   const granted = async (actor: string) => await cotalAuthProvider.actorScope({ dir: stateDir, owner, actor }) !== undefined;
   const footprint = (actor: string) => [...authority.requests.values()].find((row) => row.actor === actor)?.phase;
 
+  const checkResumeWireRefusals = async (parent: Parameters<typeof grantActor>[1]) => {
+    const actor = `pa_${"a".repeat(26)}`, lifecycleUid = mintLifecycleUid();
+    const { actorToken, tokenHash } = newActorToken();
+    const row = { owner, actor, lifecycleUid, tokenHash, scope: [], allowSubscribe: ["alpha", "beta"],
+      allowPublish: [], parent: `${owner}.cli`, custody: { kind: "foreground" } as const };
+    grantManagedActor(stateDir, row);
+    const grant = { scope: [], role: null, allowSubscribe: row.allowSubscribe, allowPublish: [], subscribe: [], endpoints: [] };
+    const probe = async (secret: string, claimed: object = grant) => {
+      const response = await fetch(`http://127.0.0.1:${publicPort}/exchange`, {
+        method: "POST", headers: { "content-type": "application/json", "cotal-conversation-resume": "1" },
+        body: JSON.stringify({ owner, actor, actorToken: secret, conversationResume: { v: 1, lifecycleUid, grant: claimed } }),
+      });
+      return { status: response.status, text: await response.text() };
+    };
+    const refused = { status: 401, text: JSON.stringify({ v: 1, lifecycleUid, status: "refused" }) };
+    const checkRefused = async (label: string, secret = actorToken, claimed: object = grant) => {
+      const reply = await probe(secret, claimed);
+      assert.deepEqual(reply, refused, label);
+      check(label, true);
+    };
+    try {
+      await checkRefused("a duplicate channel in the grant is refused", actorToken, { ...grant, allowSubscribe: ["alpha", "alpha", "beta"] });
+      await checkRefused("a change of channel access is refused", actorToken, { ...grant, allowPublish: ["alpha"] });
+      await checkRefused("a change of role is refused", actorToken, { ...grant, role: "reviewer" });
+      grantManagedActor(stateDir, { ...row, allowSubscribe: ["alpha"] });
+      await checkRefused("an actual grant change is refused for the same secret and lifecycle");
+      grantManagedActor(stateDir, row);
+      grantActor(stateDir, { ...parent, allowSubscribe: ["alpha"] });
+      await checkRefused("a narrowed spawner grant is a definitive refusal");
+      assert(revokeActor(stateDir, owner, parent.actor));
+      await checkRefused("a revoked spawner grant is a definitive refusal");
+      grantActor(stateDir, parent);
+      const file = join(managedActorLedgerDir(stateDir), `${owner}.${actor}.json`);
+      const original = readFileSync(file, "utf8");
+      const wrong = newActorToken().actorToken;
+      await checkRefused("an incorrect secret on a readable row gets the standard refusal", wrong);
+      writeFileSync(file, "{");
+      try { await checkRefused("an incorrect secret on an unreadable row gets the same refusal", wrong); }
+      finally { writeFileSync(file, original); }
+      assert(revokeManagedActor(stateDir, owner, actor));
+      await checkRefused("a removed actor row gets the same refusal");
+    } finally {
+      grantActor(stateDir, parent);
+      revokeManagedActor(stateDir, owner, actor);
+    }
+  };
+
   const checkResumeAuthorityReads = async () => {
     const session = "recovery-session-6", name = "recover_authority";
     const args = { name, context: session, channels: ["alpha", "beta"].map((channel) => ({ channel, access: "read" })) };
-    grantActor(stateDir, { owner, actor: "cli", scope: ["spawn"], allowSubscribe: ["alpha", "beta"], allowPublish: [`events.${owner}.>`] });
+    const parent = { owner, actor: "cli", scope: ["spawn"], allowSubscribe: ["alpha", "beta"], allowPublish: [`events.${owner}.>`] };
+    grantActor(stateDir, parent);
     const first = await gateway([session]);
     const requestId = pendingOf((await first.call("cotal_connect", args)).text)!.requestId;
     authority.decide(requestId, { approve: authority.requests.get(requestId)!.proposed! });
@@ -267,19 +315,46 @@ if (process.argv[2] === "child-renewal") {
       try { await checkUnavailable("a stalled broker routing read"); }
       finally { broker!.kill("SIGCONT"); }
     }
-    writeFileSync(rowFile, "{");
-    try { await checkUnavailable("an unreadable actor row"); }
-    finally { writeFileSync(rowFile, row); }
+    const parentFile = join(stateDir, "actors", `${owner}.cli.json`);
+    const parentRow = readFileSync(parentFile, "utf8");
+    writeFileSync(parentFile, "{");
+    try { await checkUnavailable("an unreadable spawner row after secret verification"); }
+    finally { writeFileSync(parentFile, parentRow); }
     const { tokenHash, custody, ...grant } = findManagedActor(stateDir, owner, actor)!;
+    const probes = counts.resumeProbes;
+    const replies: number[] = [];
+    let firstReplyAt = 0;
+    authority.resumeObservation.onReply = (status) => {
+      replies.push(status);
+      if (replies.length === 1) {
+        firstReplyAt = performance.now();
+        writeFileSync(rowFile, row);
+      }
+    };
+    writeFileSync(rowFile, "{");
+    try {
+      const recovered = await reopened.call("cotal_connect", args);
+      check("a transient actor row read failure recovers on one retry without replacing the approval",
+        !recovered.error && /connection_id:/.test(recovered.text) && counts.resumeProbes === probes + 2 &&
+        replies.join(",") === "401,200" && performance.now() - firstReplyAt >= 9_900 &&
+        actorOf(session) === actor && record(session)?.remote.material?.lifecycleUid === lifecycle &&
+        counts.retirementAttempts === retirements && counts.posts === posts, recovered.text);
+    } finally {
+      delete authority.resumeObservation.onReply;
+      writeFileSync(rowFile, row);
+      await stopped(reopened.child, "SIGKILL");
+    }
+    const retry = await gateway([session]);
     grantManagedActor(stateDir, { ...grant, tokenHash: tokenHash!, custody: custody!, allowSubscribe: [...grant.allowSubscribe].reverse() });
-    const resumed = await reopened.call("cotal_connect", args);
+    const resumed = await retry.call("cotal_connect", args);
     const id = /connection_id: (\S+)/.exec(resumed.text)?.[1];
     check("retry after recovery and channel reorder reconnects the same lifecycle without fresh approval",
       !resumed.error && id && actorOf(session) === actor && record(session)?.remote.material?.lifecycleUid === lifecycle &&
       counts.retirementAttempts === retirements && counts.posts === posts && footprint(actor) === "live", resumed.text);
-    const disconnected = await reopened.call("cotal_disconnect", { connection_id: id });
+    const disconnected = await retry.call("cotal_disconnect", { connection_id: id });
     assert(!disconnected.error, disconnected.text);
-    await stopped(reopened.child);
+    await stopped(retry.child);
+    await checkResumeWireRefusals(parent);
   };
 
   const checkUnboundApproval = async () => {
@@ -548,8 +623,12 @@ if (process.argv[2] === "child-renewal") {
       await stopped(g3.child, "SIGKILL");
       revokeManagedActor(stateDir, owner, freshActor);
       const g4 = await gateway([session]);
+      const revokeReplies: number[] = [];
+      authority.resumeObservation.onReply = (status) => { revokeReplies.push(status); };
       const revoked = await g4.call("cotal_connect", { name, context: session });
-      check("authority revocation after a crash sends the conversation through fresh approval", !revoked.error &&
+      delete authority.resumeObservation.onReply;
+      check("authority revocation after a crash sends the conversation through fresh approval after exactly two refusals", !revoked.error &&
+        revokeReplies.join(",") === "401,401" && !await granted(freshActor) &&
         !!pendingOf(revoked.text) && revoked.text.includes("authority did not accept the saved approval") && counts.issues === 2, revoked.text);
       const approvedAgain = await g4.connect(name, session);
       assert(approvedAgain.id, approvedAgain.text);
