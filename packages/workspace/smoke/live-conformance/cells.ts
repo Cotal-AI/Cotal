@@ -8,6 +8,7 @@ import { deflateSync } from "node:zlib";
 import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
+import { HERMES_NATIVE_CELLS } from "./native-hermes.js";
 import { OPENCODE_NATIVE_CELLS } from "./native-opencode.js";
 
 export type Verdict = "pass" | "fail" | "not-served" | "no-evidence";
@@ -131,6 +132,10 @@ export interface RunCtx {
   /** Every Codex seat's `session_index.jsonl` under the workspace, by seat folder, read from disk. */
   codexSessionIndex?(): ReadonlyMap<string, string>;
   nativeObserverRefused?(seat: SeatRef, runtimeId: string): Promise<boolean>;
+  /** The temp directory the seats run with, where a Hermes seat keeps its disposable profile, and the
+   *  space they run in. */
+  readonly seatTmp?: string;
+  readonly space?: string;
 }
 
 export const CELLS: [number, string, Cell][] = [
@@ -721,12 +726,13 @@ async function structuredLaunchProof(p: SeatProbe, ctx: RunCtx): Promise<CellRes
 export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<number>): Promise<CellResult[]> {
   const out: CellResult[] = [];
   const opencode = p.harness.name === "opencode";
-  const cells = opencode ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...OPENCODE_NATIVE_CELLS].sort(([a], [b]) => a - b) : CELLS;
+  const dedicated = opencode ? OPENCODE_NATIVE_CELLS : p.harness.name === "hermes" ? HERMES_NATIVE_CELLS : undefined;
+  const cells = dedicated ? [...CELLS.filter(([n]) => n < 16 || n > 24), ...dedicated].sort(([a], [b]) => a - b) : CELLS;
   for (const [n, listed, listedRun] of cells) {
     // A harness with its own native cells runs them as cells 16 to 24 in place of the listed ones.
     const own = n >= 16 && n <= 24 ? p.harness.nativeCells?.[n] : undefined;
-    if (n === 16 && !own && !opencode && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
-    if (n >= 17 && n <= 24 && !own && !opencode && p.harness.name !== "pi") continue;
+    if (n === 16 && !own && !dedicated && p.harness.name !== "pi" && p.harness.name !== "claude" && !p.harness.structured) continue;
+    if (n >= 17 && n <= 24 && !own && !dedicated && p.harness.name !== "pi") continue;
     const [name, run] = own ?? [listed, listedRun];
     if (n === 25 && !p.harness.structured && !only?.has(n)) continue;
     if (only && !only.has(n)) continue;

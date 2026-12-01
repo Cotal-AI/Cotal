@@ -118,6 +118,22 @@ Run the Jcode native cases with Jcode v0.99.0 on `PATH`:
 COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=jcode packages/workspace/smoke/live-conformance/run.sh
 ```
 
+Hermes uses the same native cell numbers, on a managed profile:
+
+16. The native catalog lists `mcp`, `extensions`, `sessions` (writable), `history` and `settings`, each read answers, the six other kinds are refused, and a second owner connection agrees.
+17. The restricted static observer cannot call the read, and no session id, path, server command or key appears in a reply.
+18. The launch profile reads as an empty MCP list. After a fixture is added to the profile, a server the gateway has not started reads `unknown` and a disabled one `disabled`, without a command or an offered write.
+19. The Cotal plugin reads as an installed, enabled plugin, and skills are never reported as plugins. No install or reload is offered.
+20. Two sessions are listed, and the current one's saved history pages one row at a time under one revision to the assistant's token. An unknown session is refused.
+21. Checkpoints are refused, and `commands` never lists `/yolo`.
+22. A seat launched with `askPermissions` reads its approval mode as `manual` and read-only. `/yolo`, `/YOLO@cotal`, `/approve always` and `/memory approval off` turns are refused, the mode is unchanged, and the next dangerous command still asks.
+23. Tasks are refused.
+24. A stale runtime is refused. Archiving the current session is locked, and a slash title is refused. Two owner connections send one rename with one key: one applies, the other is refused, and the second owner reads the title back. The profile's `state.db`, read with sqlite, shows exactly that session renamed. Archive and unarchive land on that session alone.
+
+```sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24 packages/workspace/smoke/live-conformance/run.sh
+```
+
 ## The scripted provider
 
 `mock-provider.ts` speaks OpenAI Responses, OpenAI Chat Completions and Anthropic Messages. Its reply

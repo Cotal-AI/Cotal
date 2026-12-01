@@ -1311,6 +1311,7 @@
   "env:COTAL_HERMES_ADOPT_HOME": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_HERMES_EVENTS": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_HERMES_FORK_SESSION": "internal:connector plumbing the launcher sets for one harness",
+  "env:COTAL_HERMES_MANAGED": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_HERMES_PROMPT": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_HERMES_RESUME": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_HERMES_RESUME_HOME": "internal:connector plumbing the launcher sets for one harness",
