@@ -35,17 +35,18 @@ mesh tools, including `cotal_wait`. Adding the hosted connector does not add nat
 
 ### Connect through the hosted service
 
-For Cotal Cloud, the connector URL is `https://cloud.cotal.ai/mcp`. Other deployments advertise their
-own URL. In Claude web or Desktop chat, open Settings > Connectors > Add custom connector and enter
-the URL. If the connector is already listed or required by an installed plugin, connect that entry
-rather than adding a duplicate. Complete authorization in the browser and choose the intended space.
+For Cotal Cloud, the connector URL is `https://cotal.cloud/mcp`. A connector added earlier with
+`https://cloud.cotal.ai/mcp` keeps working. Other deployments advertise their own URL. In Claude
+web or Desktop chat, open Settings > Connectors > Add custom connector and enter the URL. If the
+connector is already listed or required by an installed plugin, connect that entry rather than
+adding a duplicate. Complete authorization in the browser and choose the intended space.
 For ChatGPT, see [Connect ChatGPT](connect-chatgpt.mdx#add).
 
 In a Code session you started yourself, you can instead register and authenticate the HTTP server
 with Claude Code's CLI:
 
 ```bash
-claude mcp add --transport http --scope user cotal-cloud https://cloud.cotal.ai/mcp
+claude mcp add --transport http --scope user cotal-cloud https://cotal.cloud/mcp
 claude mcp login cotal-cloud
 ```
 
@@ -312,6 +313,22 @@ Managed launches accept the selected workspace through Claude's native trust dia
 Review its hooks and settings before authorizing the launch.
 The direct foreground path leaves that dialog in your terminal.
 See [Startup confirmation](claude-connector-reference.mdx#startup-confirmation) for supported dialogs and failure bounds.
+
+### Open a structured session
+
+Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332, set `seat-mode=structured` to use the session controls instead:
+
+```bash
+cotal spawn --harness claude --detach --opt seat-mode=structured
+```
+
+Trust the working directory in Claude Code and configure the provider on that machine before you launch. The structured seat does not answer setup dialogs or switch to the interactive mode if it cannot start.
+
+Send text and images, stop a running turn, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
+
+Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
+
+On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP connection status and selected applied settings without starting a model turn. These reads do not include MCP configuration, credential data, or raw native errors. Context token counts and cost remain on `usage`. The structured seat does not offer native rate limits or `native-action` writes. Interactive seats do not serve these native reads.
 
 ## Resume a session [#resume-a-session]
 

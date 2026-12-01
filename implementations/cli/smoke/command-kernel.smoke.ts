@@ -78,8 +78,8 @@ const noop = async (): Promise<void> => {};
     const missingSpace = /^--space needs a value$/;
     const blankSpace = /^--space\/-s is empty; name one space$/;
     const repeatedSpace = /^Option '-s, --space' cannot be repeated$/;
-    function checkStreamRefusal(words: string[], stream: string, target: object, message: RegExp, remedy?: string): void {
-      const result = run(words);
+    function checkStreamRefusal(words: string[], stream: string, target: object, message: RegExp, remedy?: string, extraEnv?: NodeJS.ProcessEnv): void {
+      const result = run(words, extraEnv);
       const label = JSON.stringify(words);
       assert.equal(result.status, 1, `${label}: ${result.stdout}${result.stderr}`);
       assert.equal(result.stderr, "", label);
@@ -91,6 +91,13 @@ const noop = async (): Promise<void> => {};
       if (remedy !== undefined) assert.equal(records[0].data.remedy, remedy, label);
       assert.equal(records[1].data.reason, "setup-failed", label);
     }
+    const invalidTelemetry = { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "invalid-fixture-level" };
+    for (const [stream, words, target] of [
+      ["watch", ["watch", "--space", "chosen", "-j"], { requestedSpace: "chosen" }],
+      ["watch", ["watch", "-j", "--space"], { requestedSpace: null }],
+      ["history", ["history", "#review", "--follow", "-j"], { space: null, channel: "review", dms: false }],
+      ["membership", ["channel", "members", "#review", "--follow", "-j"], { space: null, channel: "review" }],
+    ] as const) checkStreamRefusal([...words], stream, target, /^COTAL_TELEMETRY must be/, undefined, invalidTelemetry);
     for (const [flags, requestedSpace, message, remedy] of [
       [["--view", "bad", "--json"], null, /^watch --view takes feed/],
       [["--space", "watch-test", "--view", "bad", "--json"], "watch-test", /^watch --view takes feed/],
@@ -1991,7 +1998,19 @@ for (const installed of ["0.13.2", "0.13.3"]) {
       return { status: 0 };
     },
   });
+  let rollbackSnapshot: string | undefined;
+  successful.rt.waitForInstalledGeneration = async () => {
+    rollbackSnapshot = readUpdateRecovery()?.snapshot;
+    assert.ok(rollbackSnapshot && existsSync(rollbackSnapshot), "rollback is available while checking activation");
+  };
+  successful.rt.collectCompletedConnectorSets = async version => {
+    assert.equal(version, "0.13.2");
+    assert.equal(readUpdateRecovery(), undefined, "cleanup follows recovery journal retirement");
+    assert.ok(rollbackSnapshot && !existsSync(rollbackSnapshot), "cleanup follows snapshot deletion");
+    successful.events.push("collect-connector-sets");
+  };
   assert.equal(await executeUpdate(true, successful.rt), 0);
+  assert.ok(successful.events.includes("collect-connector-sets"));
   assert.ok(successful.events.some((event) => event.includes("global:install:/alternate/global/node_modules:") && event.includes("install -g cotal-ai@0.13.2")));
   assert.ok(successful.events.includes("claim-global:/alternate/global/node_modules"));
   const installEvent = successful.events.findIndex((event) => event.startsWith("global:install:"));

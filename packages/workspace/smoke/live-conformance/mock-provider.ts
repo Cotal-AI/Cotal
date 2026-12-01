@@ -38,6 +38,7 @@ export interface SeenRequest {
   /** Tool names the request offered. */
   tools: string[];
   images: number;
+  lastImages: number;
   /** The request's own ask for reasoning, as it sent it, when it sent one. */
   asked?: string;
 }
@@ -85,6 +86,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
   const texts: string[] = [];
   const users: string[] = [];
   const images: string[] = [];
+  let lastImages = 0;
   let toolResult = false;
   if (api === "responses" && typeof body.instructions === "string") texts.push(body.instructions);
   if (api === "messages") texts.push(...contentParts(body.system).texts);
@@ -103,6 +105,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     images.push(...parts.images);
     if (msg.role === "user" && parts.texts.length && !carriesResult) {
       users.push(parts.texts.join("\n"));
+      lastImages = parts.images.length;
       toolResult = false;
     }
   }
@@ -110,7 +113,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const tool = t as Json;
     return String((tool.function as Json | undefined)?.name ?? tool.name ?? tool.type ?? "");
   }).filter(Boolean);
-  return { at: Date.now(), api, model: String(body.model ?? ""), text: texts.join("\n"), last: users.at(-1) ?? "", toolResult, tools, images: images.length, asked: reasoningAsked(body) };
+  return { at: Date.now(), api, model: String(body.model ?? ""), text: texts.join("\n"), last: users.at(-1) ?? "", toolResult, tools, images: images.length, lastImages, asked: reasoningAsked(body) };
 }
 
 /** Whether the request asked the model for its reasoning: Anthropic `thinking`, OpenAI `reasoning`. */

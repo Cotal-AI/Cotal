@@ -50,7 +50,8 @@ import { opencode2FailureCondition } from "./failure-condition.js";
 import { opencode2Asks, type Send } from "./prompt-asks.js";
 import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
-import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
+import { opencodeNative2 } from "./native2.js";
+import { OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
 
@@ -141,6 +142,19 @@ function askSender(opencodeApi: OpenCodeApi): Send {
   });
 }
 
+function modelListBudget(): number {
+  const override = Number(process.env.COTAL_MODEL_LIST_SETTLE_MS);
+  return Number.isFinite(override) && override > 0 ? override : MODEL_LIST_SETTLE_MS;
+}
+
+function serverAddress(): { serverUrl: string; serverAuth: string } {
+  const serverUrl = process.env.COTAL_OPENCODE_SERVER_URL?.trim();
+  const username = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
+  const password = process.env.OPENCODE_SERVER_PASSWORD?.trim();
+  if (!serverUrl || !password) throw new Error("opencode connector: missing COTAL_OPENCODE_SERVER_URL/OPENCODE_SERVER_PASSWORD");
+  return { serverUrl, serverAuth: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
+}
+
 /** Close the open run at a turn end the session's list does not record. The flush goes first, so the
  *  turn's last records land in the run before it closes. The promise resolves once the source
  *  position the terminal is placed at has been read; a next turn admitted before that would take
@@ -159,18 +173,13 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // Both readers of the launch material have now read it (the same rule as 1.x — see plugin.ts).
   scrubLaunchMaterial();
   config.connector = "opencode";
-  const serverUrl = process.env.COTAL_OPENCODE_SERVER_URL?.trim();
-  const serverUsername = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
-  const serverPassword = process.env.OPENCODE_SERVER_PASSWORD?.trim();
-  if (!serverUrl || !serverPassword) throw new Error("opencode connector: missing COTAL_OPENCODE_SERVER_URL/OPENCODE_SERVER_PASSWORD");
-  const serverAuth = `Basic ${Buffer.from(`${serverUsername}:${serverPassword}`).toString("base64")}`;
+  const { serverUrl, serverAuth } = serverAddress();
+  const opencodeApi = privateOpenCodeApi(serverUrl, serverAuth);
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
-  const settleOverride = Number(process.env.COTAL_MODEL_LIST_SETTLE_MS);
-  const settleMs = Number.isFinite(settleOverride) && settleOverride > 0 ? settleOverride : MODEL_LIST_SETTLE_MS;
   const modelReady = (async () => {
     if (!selectedModel) return;
-    await verifyServerModel2(serverUrl, serverAuth, selectedModel, settleMs);
+    await verifyServerModel2(serverUrl, serverAuth, selectedModel, modelListBudget());
   })();
 
   const controller = new AbortController(); // aborted when teardown begins
@@ -186,21 +195,21 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     launchModel: config.model,
     owned: new OwnerMessages((id, run) => agent.reportSentRun(id, run)),
   });
+  const native = opencodeNative2({
+    api: opencodeApi,
+    version: process.env.COTAL_OPENCODE_VERSION,
+    signal: controller.signal,
+    profileOwned: !config.userAuth,
+    // Use the create reply, never a session id seen on the event stream.
+    session: () => createdSession,
+    sessionReady: () => sessionReady.then(() => createdSession),
+    running: () => execution !== undefined,
+  });
   const agent = new MeshAgent(config, undefined, {
-    commands: modes ? { ...commands.dispatcher, options: modes.dispatcher } : commands.dispatcher,
+    commands: { ...commands.dispatcher, ...(modes && { options: modes.dispatcher }), native: native.dispatcher },
     naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt: process.env.COTAL_OPENCODE_PROMPT }),
   });
 
-  async function opencodeApi<T>(path: string, init?: RequestInit, timeoutMs = 10_000): Promise<T> {
-    const res = await fetch(`${serverUrl}${path}`, {
-      ...init,
-      signal: init?.signal ?? AbortSignal.timeout(timeoutMs),
-      headers: { authorization: serverAuth, "content-type": "application/json", ...(init?.headers ?? {}) },
-    });
-    if (!res.ok) throw await OpenCodeHttpError.from(res, path);
-    if (res.status === 204) return undefined as T;
-    return (await res.json()) as T;
-  }
   const asks = opencode2Asks({ desk: () => agent.prompts, warn: log, send: askSender(opencodeApi), session: () => sessionID });
 
   /** A session's message list, newest first, 200 messages a page (measured: the server refuses
@@ -300,6 +309,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const bootPending = (): boolean => bootReady && bootPrompt !== undefined;
 
   let sessionID: string | undefined;
+  let createdSession: string | undefined;
   // What holds the session, so nothing else is submitted into it (2.x coalesces natively submitted
   // turns): our prompt waiting for its execution to start, or a started execution. Only the end of a
   // started execution settles the batch; an end seen before it started belongs to an earlier one.
@@ -579,7 +589,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     if (e.kind !== "primary") return;
     const model = `${e.model.providerID}/${e.model.id}`;
     commands.modelRan(model);
-    void agent.setModel(model, e.model.variant);
+    return agent.setModel(model, e.model.variant);
   });
 
   // Surface the running tool as presence activity — parity with 1.x's `tool.execute.before`.
@@ -625,7 +635,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
       );
       const id = res.data?.id;
       if (id) {
-        sessionID = id;
+        createdSession = sessionID = id;
         agent.setContextId(id);
         process.stderr.write(`[cotal-session] ${id}\n`);
       } else log("session.create returned no id");
@@ -656,6 +666,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
         if (events?.path !== undefined && ev.durable?.aggregateID === events.path) events.flush(events.path);
         commands.event(ev.type);
         modes?.event(ev.type, data);
+        native.event(ev);
         plane?.stream.event(ev);
         asks.event(ev.type, data);
         switch (ev.type) {

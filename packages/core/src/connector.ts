@@ -126,6 +126,10 @@ export interface LaunchOpts {
    *  left untouched — resuming MUST NOT hijack the source session. A connector that can't fork
    *  THROWS at {@link Connector.buildLaunch} rather than silently spawning fresh. */
   resume?: string;
+  /** Set only by the Manager after admitting a saved-session handle. The accompanying {@link resume}
+   * is the resolved native id. Connectors can enforce handle-specific fork constraints without
+   * changing legacy id resumes. This field is not a request option and is never persisted. */
+  resumeFromHandle?: true;
   /** A carried {@link resume} (docs/design/resume-transfer.md section 7): the transcript was carried
    *  from another host and staged by the manager. `home` is the seat-private config home the manager
    *  created for this seat, `transcript` the staged copy the connector places into it, and `cwd` the
@@ -215,6 +219,8 @@ export interface LaunchSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /** Run a connector-owned controller on pipes, without an attachable terminal. */
+  headless?: true;
   /** Auto-clear a one-time spawn prompt: when this text appears in the agent's
    *  early output, the runtime presses Enter once so a supervised launch stays
    *  non-interactive. Matched after stripping ANSI + whitespace (TUIs position
@@ -354,6 +360,70 @@ export interface CommandListOpts {
   envAllow?: readonly string[];
 }
 
+/** One value of a connector's `launchOptions["seat-mode"]`: how its seat runs the harness. `id` is
+ *  the value a launch passes, `label` what a person reads. */
+export interface SeatModeInfo {
+  id: string;
+  label: string;
+}
+
+/** The launch option key that selects a {@link SeatModeInfo}. The connector consumes it; it is never
+ *  relayed to the harness as an argument. */
+export const SEAT_MODE_OPTION = "seat-mode";
+
+/** What a connector's {@link Connector.seatModes} reads before launch. */
+export interface SeatModeOpts {
+  /** As {@link ModelCatalogOpts.resolvedBinaries}. */
+  resolvedBinaries?: Readonly<Record<string, string>>;
+}
+
+/** One saved harness session a launcher may fork from. `id` is the harness's own session id, which
+ *  stays on the Manager's host: a Manager hands callers an opaque handle for it, never this value. */
+export interface SavedSessionInfo {
+  id: string;
+  /** The harness's own display title for the session. It must not carry the session id, a path, a
+   *  store name or transcript text: a Manager shows it to callers, and replaces a title that holds
+   *  the id, the directory, the store or the home directory with a neutral one. */
+  title: string;
+  /** When the session last changed, as an RFC 3339 UTC time. Absent when the harness does not say. */
+  updatedAt?: string;
+  /** The saved record's revision in its store, 1 to 512 characters: the same value while the record
+   *  is unchanged, a different one after any write to it. It stays on the Manager's host. A Manager
+   *  binds a handle to it and refuses the fork when the record's revision changed since the listing. */
+  revision: string;
+  state: "saved" | "active" | "archived" | "unknown";
+}
+
+/** A connector's saved sessions for one directory, or why it lists none. `store` names the native
+ *  store the listing read, 1 to 512 characters: the same value each time the same store is read, and
+ *  a different one for any other store, such as another profile, home or configuration directory. It
+ *  stays on the Manager's host. A Manager binds each handle to it and refuses the fork when a later
+ *  listing names another store or none. `reason` is for the Manager's host log only: callers
+ *  receive the Manager's own text. */
+export type SavedSessionList =
+  | { supported: true; store: string; sessions: SavedSessionInfo[] }
+  | { supported: false; reason: string };
+
+export interface SavedSessionListOpts {
+  /** The canonical directory whose sessions are listed. A connector lists only sessions recorded for
+   *  exactly this directory, never a parent, a child, a worktree or another store. */
+  cwd: string;
+  /** As {@link ModelCatalogOpts.resolvedBinaries}. */
+  resolvedBinaries?: Readonly<Record<string, string>>;
+  /** As {@link LaunchOpts.envAllow}, so the harness reads the store a seat would. */
+  envAllow?: readonly string[];
+}
+
+/** How a manager lists a harness's saved sessions before launch. */
+export interface ConnectorSessions {
+  /** The sessions saved for `cwd` in the store a seat started there would read, newest first, with
+   *  that store's identity and each record's revision. Starts no model and changes no saved state.
+   *  Resolves `supported: false` when this install keeps no sessions it can list; rejects when the
+   *  harness did not answer. A rejection's text and a `supported: false` reason stay in the Manager's
+   *  host log. */
+  list(opts: SavedSessionListOpts): Promise<SavedSessionList>;
+}
+
 /** Manager-facing wrapper for one connector's catalog lookup. */
 export interface ConnectorModelCatalog extends ModelCatalog {
   agent: string;
@@ -419,6 +489,15 @@ export interface Connector extends Extension {
   /** The harness commands and skills its seats run. Absent: they run none, and the manager answers
    *  `supported: false` before launch. */
   readonly commands?: ConnectorCommands;
+  /** The values this connector takes in `launchOptions["seat-mode"]` ({@link SEAT_MODE_OPTION}) on
+   *  this host, the default first. Absent: it takes none, and a manager refuses a launch that names
+   *  one before anything is provisioned. A value other than the first is refused on a runtime that
+   *  does not run the seat as a local child. `buildLaunch` must refuse a value this does not list. */
+  seatModes?(opts?: SeatModeOpts): readonly SeatModeInfo[];
+  /** The saved sessions a launch on this connector may fork from. Absent: the manager answers
+   *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} offers
+   *  them. */
+  readonly sessions?: ConnectorSessions;
   /** The channel this connector publishes an agent's AG-UI event plane to (see
    *  {@link LaunchOpts.events}). OPTIONAL: only connectors that actually emit implement it, and
    *  asking for `events` from one that does not FAILS LOUD in the manager rather than minting a

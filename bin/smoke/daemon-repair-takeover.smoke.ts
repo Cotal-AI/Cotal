@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
@@ -62,13 +62,26 @@ function otherInstallation(): string {
   return join(other, "dist/cotal.js");
 }
 
-type Mode = "moved" | "rolled-back" | "declined" | "uninstall-erases" | "app-change-running" | "ejected";
-for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved", "rolled-back", "ejected"] as const satisfies readonly Mode[]) {
+/** This app, run from App Translocation: the same built CLI as the app's packaged runtime (it carries
+ *  desktop-runtime.json), under a randomized AppTranslocation folder as macOS mounts it. */
+function translocatedApp(): string {
+  const runtime = join(mkdtempSync(join(repo, ".repro-tmp", "translocated-")), "AppTranslocation", "C0FFEE", "d", "runtime");
+  mkdirSync(runtime, { recursive: true });
+  cpSync(join(repo, "bin/dist"), join(runtime, "dist"), { recursive: true });
+  cpSync(join(repo, "bin/package.json"), join(runtime, "package.json"));
+  writeFileSync(join(runtime, "desktop-runtime.json"), "{}");
+  symlinkSync(realpathSync(join(repo, "bin/node_modules")), join(runtime, "node_modules"), "dir");
+  return join(runtime, "dist/cotal.js");
+}
+
+type Mode = "moved" | "rolled-back" | "declined" | "uninstall-erases" | "app-change-running" | "ejected" | "temporary-here";
+for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved", "rolled-back", "ejected", "temporary-here"] as const satisfies readonly Mode[]) {
   const root = mkdtempSync(join(tmpdir(), "drt-"));
   const home = join(root, "home"), config = join(root, "config"), rt = join(root, "rt"), native = join(root, "native");
   for (const path of [home, config, rt, native]) mkdirSync(path, { mode: 0o700 });
   const effects = join(root, "effects");
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rt, PATH: `${native}:${process.env.PATH}`, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+  const path = [native, ...(process.env.PATH ?? "").split(delimiter).filter(isAbsolute)].join(delimiter);
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rt, PATH: path, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
   const paths = daemonPaths(env, home);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   seedRecords(home);
@@ -101,8 +114,9 @@ process.exit(0)
   writeFileSync(join(native, "loginctl"), `#!${process.execPath}\nconsole.log('Linger=yes')\n`, { mode: 0o700 });
   const daemon: ChildProcess = spawn(process.execPath, [join(dirname(otherEntry), "daemon-native.js"), "daemon", "serve"], { env, cwd: root, stdio: "ignore", detached: true });
   writeFileSync(pidFile, String(daemon.pid));
+  const here = mode === "temporary-here" ? translocatedApp() : entry;
   const run = async (args: string[]) => {
-    const child = spawn(process.execPath, [entry, ...args], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [here, ...args], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     child.stdout.on("data", b => output += b); child.stderr.on("data", b => output += b);
     const code = await new Promise<number | null>(done => child.once("exit", done));
@@ -124,6 +138,30 @@ process.exit(0)
     const before = files(home);
     const records = SEEDED.map(([path]) => path as string);
     assert.equal(records.filter(path => before.has(path)).length, 7, `seven seeded records survive the other daemon's startup: ${[...before.keys()].join(", ")}`);
+    if (mode === "temporary-here") {
+      // Repair from a translocated app refuses up front: the working service and its unit are untouched.
+      const plan = await run(["daemon", "repair", "--json"]);
+      assert.equal(plan.code, 0, plan.output);
+      const owner = plan.json.result.steps.find((step: { step: string }) => step.step === "service-owner");
+      assert.equal(owner.outcome, "cannot", "no takeover is offered from a temporary copy");
+      assert.equal(owner.action, "move");
+      assert.match(owner.found, /^This copy is running from a disk image or a temporary App Translocation folder/);
+      const applied = await run(["daemon", "repair", "--apply", plan.json.result.digest, "--yes", "--json"]);
+      assert.ok(!existsSync(effects), `applying ran no native command: ${applied.output}`);
+      assert.equal(readFileSync(unitPath, "utf8"), source, "the other installation's unit is unchanged");
+      const reply = await queryDaemon({ paths });
+      assert.ok(reply.ok, "the working service still answers");
+      // A new registration from the same copy is refused before anything is written.
+      rmSync(receiptFile); rmSync(unitPath);
+      try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM"); } catch { /* already gone */ }
+      await killAndAwaitExit(daemon, "SIGTERM").catch(() => undefined);
+      const install = await run(["daemon", "install", "--json"]);
+      assert.equal(install.code, 2, install.output);
+      assert.equal(install.json.error.cause.code, "TRANSIENT_LOCATION", install.output);
+      assert.ok(!existsSync(unitPath) && !existsSync(receiptFile) && !existsSync(effects), "no unit, no receipt, no native command");
+      console.log("PASS Repair and install from a translocated app stop nothing, change nothing and register nothing");
+      continue;
+    }
     if (mode === "ejected") {
       // The disk image that held the other copy was ejected: its program is gone and nothing answers.
       try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM"); } catch { /* already gone */ }
@@ -214,6 +252,7 @@ process.exit(0)
     await killAndAwaitExit(daemon, "SIGTERM").catch(() => undefined);
     // The copied installation is this run's own scratch; the fixture home stays for diagnosis.
     if (otherEntry !== entry) rmSync(dirname(dirname(otherEntry)), { recursive: true, force: true });
+    if (here !== entry) rmSync(dirname(dirname(dirname(dirname(dirname(dirname(here)))))), { recursive: true, force: true });
     console.log(`Retained ${mode} takeover fixture: ${root}`);
   }
 }

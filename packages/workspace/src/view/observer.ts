@@ -13,6 +13,7 @@ export interface ObserverAuth {
 export interface ObserverOptions {
   space: string;
   server: string;
+  tls?: boolean;
   /** The card name, which is also the `from` of anything the observer sends. */
   name: string;
   auth?: ObserverAuth;
@@ -31,7 +32,7 @@ export interface ObserverOptions {
 /** A read-only endpoint over one space, invisible to peers: it registers no presence, binds no
  *  durables, and reads through tap, history and presence watch. It is returned unstarted; the
  *  caller's `MeshView` or lifecycle owns `start` and `stop`. */
-export function openObserver({ space, server, name, auth = {}, operator = false, lifecycleUid, onConnection }: ObserverOptions): CotalEndpoint {
+export function openObserver({ space, server, tls, name, auth = {}, operator = false, lifecycleUid, onConnection }: ObserverOptions): CotalEndpoint {
   if (auth.creds && credsClaims(auth.creds).name === "agent") {
     throw new CommandFailure("refused", "PERMISSION_DENIED", "an agent-profile credential cannot watch the space's chat feed", {
       remedy: "mint a separate observer credential with `cotal auth mint <label> --profile observer --out <file>`, then pass that file with --creds",
@@ -41,6 +42,7 @@ export function openObserver({ space, server, name, auth = {}, operator = false,
   const ep = new CotalEndpoint({
     space,
     servers: server,
+    tls,
     ...(onConnection === undefined ? {} : { onConnection }),
     ...(operator ? { lifecycleUid: mintLifecycleUid() } : lifecycleUid !== undefined ? { lifecycleUid } : {}),
     ...(auth.user

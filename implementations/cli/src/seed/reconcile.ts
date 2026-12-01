@@ -18,6 +18,8 @@ import {
   installedExtensionPackage,
   resolveExtensionEntry,
   inheritConnectorConfig,
+  pruneRetainedConnectorConfig,
+  pruneRetainedConnectorNotes,
   isBundledDesktopRuntime,
   loadExtensionsManifest,
   logicalExecutionEntry,
@@ -156,6 +158,7 @@ export function readSeedRepairRefusal(generation: string): Error | undefined {
 export async function runSeed(flags: SeedFlags, selfUpdate = false, retryFailed = false): Promise<void> {
   const mode: Mode = flags.reset ? "reset" : flags.repair ? "repair" : flags.force ? "force" : flags.verify ? "verify" : "auto";
   const result = await reconcile(mode, false, false, selfUpdate, retryFailed);
+  if (!flags.verify) for (const note of pruneRetainedConnectorNotes()) console.error(note);
   if (result.noop) {
     console.log(c.green("✓ built-in connectors up to date"));
     return;
@@ -294,7 +297,7 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
         for (const signal of INTERRUPT_SIGNALS) process.on(signal, onInterrupt);
         handOverStartupNotice();
       }
-      return await runUnderLocks(mode, generation, lock.nonce, async () => {
+      const result = await runUnderLocks(mode, generation, lock.nonce, async () => {
         // Provider imports take their own extension lock. Keep the reconcile lock and unfinished
         // cursor, but release our writer while the harness refresh uses the normal loader.
         const before = JSON.stringify(loadExtensionsManifest());
@@ -306,6 +309,8 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
         if (JSON.stringify(loadExtensionsManifest()) !== before)
           throw new Error("installed extensions changed during connector refresh; retry the upgrade before committing its generation");
       }, checkInterrupted, resumeFirstSeed, retryFailed, automatic);
+      if (automatic && !result.noop) pruneRetainedConnectorConfig();
+      return result;
     } catch (e) {
       // This process is alive to see the failure, so the cursor it leaves says so: the next run
       // reports why the seed failed, not an interruption. Failing to note it leaves that cursor as an
@@ -652,7 +657,7 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   for (const entry of operators) console.error(c.dim(`Reconciling extension ${entry.pkg}@${generation}`));
   if (mode === "verify") {
     const { installExtensionSet } = await import("../commands/ext.js");
-    await installExtensionSet([...staged, ...operators]);
+    await installExtensionSet([...staged, ...operators], console.error, { verifyOfflineReleases: true });
     for (const entry of staged) verifyInstalled(entry.name, generation);
     for (const entry of operators) verifyOperatorInstalled(entry.pkg, generation);
   } else if (operators.length) {

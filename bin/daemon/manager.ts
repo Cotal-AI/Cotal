@@ -16,12 +16,13 @@ import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerA
 import { remoteManagerClient } from "@cotal-ai/manager";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, findMesh, homeCotalDir, isCommandFailure, isDiskFull, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
-import { installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
+import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
-import { readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
+import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
 import { lostConnection } from "./lost-connection.js";
+import { brokerUnavailable } from "./broker-reachability.js";
 import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthority, managerCleanupFile, rebindRemovedManagerCleanup } from "./manager-cleanup.js";
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { processBirth } from "./lifetime.js";
@@ -51,6 +52,19 @@ const controlClient = { versionSkew: (detail: string) => detail, roster: async (
 export class HostedManagerRefusal extends Error {
   constructor(readonly code: "SEATS_ACTIVE" | "GENERATION_PENDING" | "MANAGER_UNAVAILABLE", message: string, readonly remedy: string) { super(message); }
 }
+
+/** An authoritative positive count blocks generation replacement even if details do not fit.
+ * `generationCall` reports no count only for an already exited child. A live IPC failure rejects. */
+export async function assertHostedGenerationEmpty(seats: number | undefined, space: string, remedy: string, inventory: () => ReturnType<typeof readHostedAgents>): Promise<void> {
+  if (seats === undefined || seats === 0) return;
+  let detail = "";
+  try {
+    const agents = await inventory();
+    const names = agents.slice(0, 8).map(agent => agent.name).join(", ");
+    if (names) detail = `: ${names}${agents.length > 8 ? ", …" : ""}`;
+  } catch { detail = ". Its detailed inventory could not be read."; }
+  throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${seats} active seat(s)${detail}`, remedy);
+}
 export interface ProbeSession {
   readonly child: ChildProcess;
   readonly instanceId: string;
@@ -61,6 +75,7 @@ export interface ProbeSession {
 export interface Live {
   view: HostedManager;
   startupFailure?: ManagerStartFailureCode;
+  deferredWindowsTarget?: string;
   agents?: HostedAgents;
   child?: ChildProcess;
   exited?: Promise<void>;
@@ -445,10 +460,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const file = refusalFile(l.view.space), directory = dirname(file);
     observeWrite(writes?.failed, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify({ ...l.view, startupFailure: l.startupFailure })); });
   };
-  const refuse = (l: Live, reason: string, next: string, code?: ManagerStartFailureCode) => {
+  const refuse = (l: Live, reason: string, next: string, code?: ManagerStartFailureCode, deferredWindowsTarget?: string) => {
     reason = safeDiagnostic(reason).slice(0, 1500);
     l.startupFailure = code;
-    l.view = { ...l.view, state: "refused", reason, lastRefusal: reason, next };
+    l.deferredWindowsTarget = deferredWindowsTarget;
+    l.view = { ...l.view, state: "refused", connection: undefined, reason, lastRefusal: reason, next };
     persistRefusal(l);
     notify();
     return l.view;
@@ -456,7 +472,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const status = (space: string): HostedManager => {
     const view = rawStatus(space);
     const code = view.state === "refused" ? startupFailure(space) : undefined;
-    return { ...view, hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(code ? { startupFailure: code } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
+    const target = code === "update-pending" ? live.get(space)?.deferredWindowsTarget : undefined;
+    return { ...view, hostingIntent: existsSync(daemonManagerIntentFile(space, home)), ...(code ? { startupFailure: code } : {}), ...(target && hasDeferredWindowsManagerStart(target) ? { windowsActivationDeferred: true } : {}), ...(view.next ? { next: command(view.next) } : {}), ...(view.reason ? { reason: command(view.reason) } : {}), ...(view.lastRefusal ? { lastRefusal: command(view.lastRefusal) } : {}) };
   };
   const cleanupRemedy = (space: string, instanceId: string | undefined, idpUrl?: string): string => cleanupRemedyForSpace(home, space, instanceId, idpUrl);
   const rawStatus = (space: string): HostedManager => {
@@ -725,7 +742,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const tryLaunch = (l: Live): Promise<HostedManager> => launch(l).catch((error: unknown) => {
     const { space } = l.view;
     if (!isDiskFull(error)) return refuse(l, (error as Error).message, `correct the cause and run \`cotal daemon setup --space ${space}\``, managerStartupCode(error));
-    l.view = { ...l.view, reason: diskFullRestartReason };
+    l.view = { ...l.view, connection: undefined, reason: diskFullRestartReason };
     writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
     if (l.view.state !== "refused" && !l.child) schedule(l);
     throw error;
@@ -741,6 +758,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     catch (error) {
       const reason = `${CONNECTOR_SETUP_REFUSAL}: ${error instanceof Error ? error.message : String(error)}`;
       if (error instanceof ReplacedDaemonGeneration) {
+        const deferred = deferredWindowsManagerStart(error.installed, daemonHome);
+        if (deferred) return refuse(l, deferred.reason, deferred.next, "update-pending", error.installed);
         const paths = daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome);
         let next: string;
         if (daemonStartedByOwnedService(paths, daemonHome)) {
@@ -804,7 +823,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     closeProbeSession(l);
     l.exchangeFailedUntil = undefined;
     l.lastExchangeError = undefined;
-    l.view = { ...l.view, state: "starting", reason: "waiting for the hosted Manager to initialize and register", next: undefined, observedAt: undefined };
+    l.view = { ...l.view, state: "starting", connection: undefined, reason: "waiting for the hosted Manager to initialize and register", next: undefined, observedAt: undefined };
     let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
@@ -925,7 +944,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (authorityTerminal) return refuse(l, reason, authorityStatus === 403
       ? `ask the space owner to grant your cli actor the supervise scope, then run \`cotal daemon setup --space ${space}\``
       : `run \`cotal daemon login --idp ${entry.userAuth.idp.url}\`, correct the reported cause, then run \`cotal daemon setup --space ${space}\``, l.startupFailure);
-    l.view = { ...l.view, reason, next: `read \`cotal daemon status --space ${space}\`; the daemon will retry` };
+    const connection = nativeCode === "space-unavailable" && !ready && child.exitCode === 1 && child.signalCode === null &&
+      await brokerUnavailable(entry.server, entry.tlsRequired === true) ? await describeLoss(space) : undefined;
+    if (closed || l.stopping || l.child) return l.view;
+    l.view = { ...l.view, reason, connection, next: `read \`cotal daemon status --space ${space}\`; the daemon will retry` };
     schedule(l);
     return { ...l.view };
   }
@@ -1042,7 +1064,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       let bytes = 0;
       return observations.map(row => {
         bytes += Buffer.byteLength(JSON.stringify(row));
-        return bytes <= 24 * 1024 ? row : { space: row.space, observedAt: row.observedAt, state: "unreadable" as const, message: "Could not read agents within the local response limit." };
+        return bytes <= HOSTED_AGENT_INVENTORY_BYTES ? row : { space: row.space, observedAt: row.observedAt, state: "unreadable" as const, message: "Could not read agents within the local response limit." };
       });
     },
     async preparedGenerationEvidence(): Promise<{ prepared: boolean; managers: { space: string; seats: number; fenced: boolean }[] }> {
@@ -1082,11 +1104,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         await Promise.all([...live.values()].map((l) => l.starting));
         for (const l of live.values()) {
           if (!l.child) continue;
-          const seats = await generationCall(l.child, randomUUID(), "inspect");
-          if (seats !== undefined && seats > 0) {
-            const agents = await readHostedAgents(l.child);
-            throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${l.view.space} holds ${seats} active seat(s): ${agents.map(agent => agent.name).join(", ")}`, command(`stop the seats through Manager ${l.view.instanceId} in space ${l.view.space}, then run \`cotal daemon setup --space ${l.view.space}\``));
-          }
+          const child = l.child;
+          const seats = await generationCall(child, randomUUID(), "inspect");
+          await assertHostedGenerationEmpty(seats, l.view.space,
+            command(`check the seats through Manager ${l.view.instanceId} in space ${l.view.space}, then run \`cotal daemon setup --space ${l.view.space}\``), () => readHostedAgents(child));
         }
         const readinessDeadline = Date.now() + 15_000;
         for (const l of live.values()) {

@@ -222,6 +222,19 @@ check("empty inventory outside a project names the required root and which folde
 recordMesh({ space: "keep", server: DEAD, root, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
 setCurrent("keep");
 
+// An option-shaped legacy name goes after the separator even when the option would exit successfully.
+for (const origin of ["manual", "up"] as const) {
+  const space = "--help", folder = origin === "up" ? join(home, "no-longer-here") : root;
+  recordMesh({ space, server: DEAD, root: folder, mode: "open", origin, ts: new Date(0).toISOString() });
+  const offline = await json(["ps", `--space=${space}`]);
+  const command = /`(?:pnpm )?cotal (space forget [^`]+)`/.exec(offline.env?.error?.remedy ?? "")?.[1];
+  const kept = findMesh(space)?.root === folder;
+  const followed = command && kept && await run(command.split(" "));
+  check(`${origin} broker refusal keeps the registration until its forget command removes only that space`,
+    refused(offline, 2, "TARGET_UNAVAILABLE") && !!followed && followed.status === 0 && !findMesh(space) &&
+    findMesh("keep")?.server === DEAD && getCurrent() === "keep", shown(offline));
+}
+
 // ── Usage refusals, before anything is read or dialed ─────────────────────────────────────────────────
 {
   const before = registryFiles();
@@ -1586,6 +1599,15 @@ if (process.platform === "linux") {
   const raw = await json(["history", "general", "--space", "not-prepared", "--server", DEAD]);
   check("without preparation, an unreachable explicit broker only gives an address check",
     refused(raw, 2, "TARGET_UNAVAILABLE") && raw.env?.error?.remedy === "check that address and that a broker runs there", shown(raw));
+  // The HTTP fixture accepts TCP but never sends the NATS greeting.
+  const silent = exchangeUrl.replace("http:", "nats:");
+  for (const space of ["demo", "not-prepared"]) {
+    const timed = await json(["history", "general", "--space", space, "--server", silent]);
+    const { message, remedy } = timed.env?.error ?? {};
+    check(`a handshake timeout for ${space} keeps retry advice and the requested target`,
+      refused(timed, 2, "TARGET_UNAVAILABLE") && message?.includes("accepted the connection but is not answering") && remedy?.startsWith("retry;")
+        && !remedy.includes("cotal up") && timed.env?.target?.space === space && timed.env.target.root === (space === "demo" ? fresh : undefined), shown(timed));
+  }
   const live = ["--space", "demo", "--server", LIVE];
   const sent = await json(["send", "-c", "general", "explicit broker control", ...live]);
   const history = await json(["history", "general", ...live]);

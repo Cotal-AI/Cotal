@@ -448,10 +448,14 @@ function selectedOverview(r: StatusResult, stackStarting: boolean, selectedStart
   // A broker named with `--server` is reported even when nothing on this machine is registered.
   if (s.source !== "flag-server" && !r.meshes.items.length && !r.meshes.currentPrepared && r.folder.auth.state === "none" && !r.folder.processes?.some((item) => item.pid !== null)) return undefined;
   const responder = selectedResponder(r, s);
+  const absentStreams = s.spaceStreams.state !== "absent" ? undefined
+    : !selectedUsesRecordedBroker(r) ? "not on the selected broker"
+    : s.spaceStreams.stack === "running" ? "not on the broker · the space was deleted under its running stack"
+    : "not on the broker · a space delete removed them";
   const rows: [string, Cell][] = [
     ["Broker", s.server ?? stateCell("address unavailable", "failed")],
     ["Connection", connectionCell(s)],
-    ...(s.spaceStreams.state === "absent" ? [["Space streams", stateCell(s.spaceStreams.stack === "running" ? "not on the broker · the space was deleted under its running stack" : "not on the broker · a space delete removed them", "failed")] as [string, Cell]] : []),
+    ...(absentStreams ? [["Space streams", stateCell(absentStreams, "failed")] as [string, Cell]] : []),
     ...(responder ? [["Delivery responder", stateCell(responder.text, responder.tone)] as [string, Cell]] : []),
     ...(r.store?.state === "write-failed" ? [["Store", stateCell(`write failed at ${r.store.at}: ${r.store.cause}${r.store.path ? ` · ${r.store.path}` : ""}`, "failed")] as [string, Cell]] : []),
     ...(r.store?.state === "full" ? [["Store", stateCell(`full · ${r.store.used} bytes stored, over its --max-file-store cap of ${r.store.cap} · ${r.store.path}`, "failed")] as [string, Cell]] : []),
@@ -634,7 +638,9 @@ function nextActions(r: StatusResult, seedFailed: boolean, interactive: boolean,
   } else if (r.selected.resolved && r.selected.spaceStreams.state === "absent") {
     // Up creates the streams again only while the stack's other members are stopped.
     const stack = r.selected.spaceStreams.stack;
-    if (own && stack === "running")
+    if (!selectedUsesRecordedBroker(r))
+      extra.push("Check the selected broker's space configuration.");
+    else if (own && stack === "running")
       items.unshift({ command: `${cmd} down --yes`, description: "Stop the stack its space was deleted under" }, { command: `${cmd} up`, description: "Then start it again; up creates the space's streams, empty" });
     else if (own)
       items.unshift({ command: `${cmd} up --root ${shellWord(r.selected.root)}`, description: stack === "stopped" ? "Create the space's streams again, empty, and restart the stack's stopped members" : `Create the space's streams again, empty; while the stack runs, stop it first with \`${cmd} down --yes\`` });

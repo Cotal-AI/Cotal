@@ -1,6 +1,9 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
+/** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
+ *  path both name the same place and the same fix, the one Move to Applications command. */
+export const TEMPORARY_COPY = "This copy is running from a disk image or a temporary App Translocation folder.";
 export function isCotalCloudIdp(provider: string | undefined): boolean {
   return provider === COTAL_CLOUD_IDP || provider === "https://cloud.cotal.ai/api/auth";
 }
@@ -23,7 +26,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; lastRefusal?: string; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
   "not-requested": "Starting",
@@ -61,7 +64,7 @@ export function networkState(observed: string): "offline" | "unreachable" | unde
 export function spaceStateKnown(observed: string): boolean {
   return OWN_SPACE_STATE.includes(observed) || Boolean(networkState(observed)) || Object.hasOwn(PASSING_SPACE_STATE, observed) || Object.hasOwn(SETTLED_SPACE_STATE, observed);
 }
-export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove"; label: string }
+export interface SpaceRowRefusal { text: string; action: "recover" | "sign-in" | "apps" | "check" | "remove" | "restart-service"; label: string }
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
 /** What a space row says about the refusal the background service saved, and the one action for it.
  *  The service's own sentence is never shown: it can name a sign-in address or a command. */
@@ -69,6 +72,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   const saved = row.lastRefusal ?? "";
   const check = (text: string): SpaceRowRefusal => ({ text, action: "check", label: "Check again" });
   if (row.custodyRecovery) return { text: "This space is set up under another sign-in on this computer.", action: "recover", label: "Move to this account" };
+  if (row.windowsActivationDeferred === true) return { text: "The installed release takes effect the next time the background service starts.", action: "restart-service", label: "Restart background service" };
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
   if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
@@ -79,7 +83,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   return check("Can't connect this space.");
 }
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
-  if (row.lastRefusal) return spaceRowRefusal(row).text;
+  if (row.lastRefusal || row.windowsActivationDeferred === true) return spaceRowRefusal(row).text;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
   if (row.observed === "approval-pending") return "Waiting for owner approval";
   if (row.observed === "removed on this computer") return "Removed on this computer";
@@ -421,7 +425,19 @@ export function connectionView(state: string): { title: string; description: str
   }
 }
 
-export interface RefusalView { title: string; description: string; action: "login" | "connect" | "apps" | "refresh" | "spaces" | "install" | "start" | "disk" | "repair" | "installer" | "none"; label: string }
+/** The codes `move_to_applications` refuses with, as `CODE: sentence`. */
+export const MOVE_FAILURES = ["MOVE_DESTINATION_EXISTS", "MOVE_NOT_PERMITTED", "MOVE_COPY_FAILED", "MOVE_COPY_INCOMPLETE", "MOVE_REOPEN_FAILED", "MOVE_NOT_NEEDED", "MOVE_INSTALLED_MISSING", "MOVE_OPEN_FAILED", "MOVE_QUARANTINE_KEPT"] as const;
+/** A move refusal becomes a coded DaemonRefusal, so it gets its own RefusalView rather than the generic retry. */
+export function moveFailure(error: unknown, previous?: string): unknown {
+  const message = error instanceof Error ? error.message : String(error);
+  const match = /^([A-Z_]+): (.*)$/s.exec(message);
+  if (!match || !(MOVE_FAILURES as readonly string[]).includes(match[1]!)) return error;
+  // A second confirmation failure in a row is not passing: it gets its own step instead of the same move.
+  const code = match[1] === "MOVE_QUARANTINE_KEPT" && previous === "MOVE_QUARANTINE_KEPT" ? "MOVE_QUARANTINE_REPEATED" : match[1]!;
+  return new DaemonRefusal(code, match[2]!, code);
+}
+
+export interface RefusalView { title: string; description: string; action: "login" | "connect" | "apps" | "refresh" | "spaces" | "install" | "start" | "disk" | "repair" | "installer" | "move" | "open" | "none"; label: string }
 /** Rule 0: every screen offers one button that fixes the cause here. A cause no button can fix
  *  directly gets Repair, which checks the background service and fixes what it finds. */
 export function refusalView(code: string, applications: readonly string[] = []): RefusalView {
@@ -437,8 +453,25 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "NOT_RUNNING": return { title: "The background service is not running", description: "Start it again to continue.", action: "install", label: "Start service" };
     case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start service" };
     case "DISK_FULL": return { title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", action: "disk", label: "Check again" };
+    case "TRANSIENT_LOCATION": return { title: "Move Cotal to Applications", description: `${TEMPORARY_COPY} Move it to Applications to set it up. Its background service was not registered.`, action: "move", label: "Move to Applications" };
+    // The move's own failures. Each offers the one step this app can take, or none when only the
+    // person or an administrator can fix it.
+    case "MOVE_DESTINATION_EXISTS": return { title: "Cotal is already in Applications", description: "Open Cotal from Applications. The copy there was not replaced, and this copy quits.", action: "open", label: "Open Cotal from Applications" };
+    case "MOVE_NOT_PERMITTED": return { title: "This account can't add apps to Applications", description: "Ask an administrator to install Cotal in Applications, then open it from there.", action: "none", label: "" };
+    case "MOVE_COPY_FAILED": return { title: "Cotal could not be copied", description: "Nothing was added to Applications. Try the move again.", action: "move", label: "Try again" };
+    case "MOVE_COPY_INCOMPLETE": return { title: "Cotal couldn't finish moving", description: "A copy remains in Applications that may be incomplete. Remove it in Finder, then move Cotal again.", action: "move", label: "Move to Applications" };
+    // The move removed the copy it had just made, so moving again starts clean.
+    case "MOVE_QUARANTINE_KEPT": return { title: "Cotal could not finish moving", description: "The copy in Applications could not be confirmed as this app and opened from there, so Cotal removed it again. Nothing else was changed. Try the move again.", action: "move", label: "Try again" };
+    // The window's own name for a second MOVE_QUARANTINE_KEPT in a row: moving this copy again won't help,
+    // so the one step is a fresh copy from the installer.
+    case "MOVE_QUARANTINE_REPEATED": return { title: "Cotal could not finish moving", description: "This copy could not be confirmed as Cotal in Applications twice, so moving it again won't help. Download the installer and open Cotal from the new copy.", action: "installer", label: "Download installer" };
+    case "MOVE_REOPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal was copied to Applications but could not reopen by itself. Open it from Applications to continue.", action: "open", label: "Open Cotal from Applications" };
+    case "MOVE_OPEN_FAILED": return { title: "Open Cotal from Applications", description: "Cotal is in Applications but could not be opened from here. Open it from Applications in Finder.", action: "none", label: "" };
+    case "MOVE_INSTALLED_MISSING": return { title: "Cotal isn't in Applications", description: "There is no copy of Cotal in Applications to open. Move this copy there first.", action: "move", label: "Move to Applications" };
+    case "MOVE_NOT_NEEDED": return { title: "Cotal doesn't need moving", description: "This copy isn't on a disk image or in a temporary App Translocation folder. Check again to continue.", action: "refresh", label: "Check again" };
     case "DAEMON_LOST": return repair("The background service stopped", "The background service stopped before Cotal could confirm the result. Repair checks what changed and starts the service again if needed.");
     case "NOT_ANSWERING": return repair("The background service has not started", "Cotal asked the background service on this computer to start, and it has not answered. Repair checks why and fixes what it can.");
+    case "SERVICE_RECORD_UNREADABLE": return repair("The background service record couldn't be read", "Repair checks the existing service and restores its record if Cotal can verify it.");
     case "ANOTHER_INSTALLATION": return repair("Another copy of Cotal runs the background service", "Repair can move it to this app. Your spaces and sign-in stay as they are.");
     // A service started by hand or by a container has no unit Cotal can stop, so no button here can fix it.
     case "RUNNING_WITHOUT_UNIT": return { title: "A background service is already running", description: "Cotal did not set it up, so this app can't use it or stop it. Restarting this computer stops it.", action: "none", label: "" };

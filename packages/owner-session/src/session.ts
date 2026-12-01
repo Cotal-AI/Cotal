@@ -17,10 +17,12 @@ import {
   AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
   AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_USAGE,
   AGENT_PROMPT_STATE_DETAIL,
-  type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type PresenceAgentEndpoint,
+  type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
   type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type UsageOutput,
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
+import type { NativeActionRead, NativeCatalog, NativePanel, NativeState } from "./native.js";
+import { NativeReads, type NativeActionArgs } from "./native-session.js";
 import { OptionList, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
 import { PromptList, promptRefusal, promptStateDefect } from "./prompts.js";
 import { SentTracker, type SentItem, type SentKind } from "./sent.js";
@@ -31,7 +33,7 @@ import { CallRefused, type ProcessPin, type SeatPresence, type SessionTransport 
 /** What the seat serves now, from its presence. All false while it serves no `agent` endpoint. */
 export type Serves = Required<PresenceAgentEndpoint> & { readonly prompts: boolean; readonly endpoint: boolean };
 
-const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, prompts: false };
+const NOTHING: Serves = { endpoint: false, interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false, prompts: false };
 
 /** One open prompt as the list shows it. */
 export interface OpenPrompt {
@@ -80,6 +82,10 @@ export interface SessionState {
   readonly optionsStale?: string;
   readonly commands?: CommandsOutput;
   readonly usage?: UsageOutput;
+  /** The seat's native controls (revision 11): the catalog and the views read so far, and the
+   *  actions sent from this session. Read again when presence's `nativeControls.seq` moves, after an
+   *  action settles and after a reconnect. Empty until a read, and while the seat serves none. */
+  readonly native: NativeState;
 }
 
 /** A control the seat does not serve now. */
@@ -90,7 +96,7 @@ export class NotServed extends Error {
 export function servesOf(p: SeatPresence | undefined): Serves {
   const e = p?.agentEndpoint;
   if (!e || !p?.runtime) return NOTHING;
-  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, prompts: p.prompts !== undefined };
+  return { endpoint: true, interrupt: e.interrupt, turn: e.turn, images: e.images, usage: e.usage, setModel: e.setModel === true, sent: e.sent === true, steer: e.steer === true, options: e.options === true, setOption: e.setOption === true, nativeControls: e.nativeControls === true, nativeActions: e.nativeActions === true, prompts: p.prompts !== undefined };
 }
 
 const pinOf = (p: SeatPresence | undefined): ProcessPin | undefined =>
@@ -138,6 +144,16 @@ function sameState(a: SessionState, b: SessionState): boolean {
   return JSON.stringify(ra) === JSON.stringify(rb);
 }
 
+/** What `answer` resolves with: a receipt for the process the answer went to. `state` is what that
+ *  process answered. `current` is the prompt's state as the session holds it now, ranked with every
+ *  other snapshot (SPEC 13.22), and is absent when presence has moved to another process since: an
+ *  answer the old process took is not the agent's current state. */
+export interface AnswerReceipt {
+  readonly process: ProcessPin;
+  readonly state: PromptState;
+  readonly current?: PromptState;
+}
+
 /** The extra fields of an answer: a note, or form values. */
 export type AnswerExtra = { note?: string; values?: Record<string, string | number | boolean | string[]> };
 
@@ -168,6 +184,7 @@ export class OwnerSession {
   /** Lists asked for again while their read was out; the read in progress reads once more. */
   private readonly again = new Set<string>();
   private readonly pins = new Map<string, ProcessPin>();
+  private readonly native: NativeReads;
   private readonly listeners = new Set<(s: SessionState) => void>();
   private extra: Pick<SessionState, "historyUnread" | "payloadsUnread" | "commands" | "usage"> = {};
   private current: SessionState;
@@ -177,9 +194,15 @@ export class OwnerSession {
 
   constructor(private readonly transport: SessionTransport, private readonly now: () => number, private readonly readDeadlineMs = SESSION_READ_DEADLINE_MS, elapsed?: () => number) {
     this.steerKeys = new SteerKeys(now, undefined, elapsed);
+    this.native = new NativeReads({
+      presence: () => this.transport.presence(),
+      need: (flag, what) => this.need(flag, what),
+      call: (command, args, pin, bounded) => (bounded ? within(this.call(command, args, pin), this.readDeadlineMs, `the agent's ${command} read`) : this.call(command, args, pin)),
+      changed: () => this.changed(),
+    }, now, elapsed ?? (() => globalThis.performance.now()));
     this.log = new FrameLog(transport.seat);
     this.current = this.build();
-    this.stops = [transport.watchPresence(() => { this.observePresence(); void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
+    this.stops = [transport.watchPresence(() => { this.observePresence(); void this.refreshPrompts(); void this.refreshSent(); void this.refreshOptions(); void this.native.refresh(); }), transport.frames((f) => { const before = this.log.refused; if (this.log.add(f) || this.log.refused !== before) this.changed(); })];
     if (transport.watchReconnect) this.stops.push(transport.watchReconnect(() => this.reconnected()));
   }
 
@@ -236,6 +259,7 @@ export class OwnerSession {
     this.promptList.presence(p?.prompts && p.runtime ? { runtime: p.runtime.id, seq: p.prompts.seq } : undefined);
     this.sentList.presence(serves.sent && p?.sent && p.runtime ? { runtime: p.runtime.id, seq: p.sent.seq } : undefined);
     this.optionList.presence(serves.options && p?.options && p.runtime ? { runtime: p.runtime.id, seq: p.options.seq } : undefined);
+    this.native?.presence(p);
     return p;
   }
 
@@ -254,16 +278,11 @@ export class OwnerSession {
       },
       ticket: () => list.ticket,
       read: async (pin, ticket) => {
-        const n = list.beginRead();
-        try {
-          const out = await this.read<PromptsOutput>(AGENT_CMD_PROMPTS, pin);
-          // Presence as it is now decides: a reply that lands after the seat stopped showing prompts,
-          // or showed another runtime, is dropped by the list.
-          this.observePresence();
-          list.take(out, ticket);
-        } finally {
-          list.endRead(n);
-        }
+        const out = await this.read<PromptsOutput>(AGENT_CMD_PROMPTS, pin);
+        // Presence as it is now decides: a reply that lands after the seat stopped showing prompts,
+        // or showed another runtime, is dropped by the list.
+        this.observePresence();
+        list.take(out, ticket);
       },
       failed: (e, pin) => (e instanceof CallRefused && e.code === "unavailable" ? list.gone(e.process?.runtimeId ?? pin.runtimeId, messageOf(e)) : list.failed(messageOf(e))),
       conflict: () => false,
@@ -313,6 +332,7 @@ export class OwnerSession {
     this.promptList.invalidate();
     this.sentList.invalidate();
     this.optionList.invalidate();
+    this.native.readAgain();
     void this.loadHistory();
     void this.refreshPrompts();
     void this.refreshSent();
@@ -388,7 +408,9 @@ export class OwnerSession {
     const out = await this.call<OptionsOutput>(AGENT_CMD_OPTIONS, {}, pin);
     // Judged against the newest presence: a reply from the process presence shows now is taken even
     // while a background read of an older one is still out, and one from a replaced process is not.
-    this.observePresence();
+    // Once presence shows no process serving settings, the reply has no current source: it is neither
+    // installed nor returned.
+    if (!servesOf(this.observePresence()).options) throw new Error("the agent answered once presence showed it serves no settings");
     const why = this.optionList.take(out);
     this.changed();
     if (why) throw new Error(why);
@@ -411,7 +433,12 @@ export class OwnerSession {
       void this.refreshOptions();
       throw new Error(`the change to ${id} is not confirmed: the agent's reply names ${JSON.stringify(written)}`);
     }
-    this.observePresence();
+    // A write's reply that lands once presence shows no process serving settings is not installed: the
+    // write may have happened, but these settings are not the agent's current ones.
+    if (!servesOf(this.observePresence()).options) {
+      this.changed();
+      throw new Error(`the change to ${id} may have been made, but the agent's settings are not shown: presence shows no process serving them now`);
+    }
     const why = this.optionList.take(out);
     this.changed();
     if (why) throw new Error(`the setting was written, but the settings in the reply were refused: ${why}`);
@@ -497,7 +524,7 @@ export class OwnerSession {
   async prompt(id: string): Promise<AgentPrompt> {
     const pin = this.need("prompts", "prompts");
     const ticket = this.promptList.ticket;
-    const read = this.promptList.beginRead();
+    const read = this.promptList.beginRead(id);
     try {
       let out: { prompt: AgentPrompt };
       try {
@@ -528,8 +555,12 @@ export class OwnerSession {
    *  before anything is sent: its content must hash to its digest and its options must not repeat an
    *  id, so the answer never names a digest the caller's content does not have (SPEC 13.22), and the
    *  option must be one of its options. A refusal that carries the prompt's state still moves the
-   *  state on; a detail that is not a prompt state is dropped. */
-  async answer(prompt: AgentPrompt, option: string, extra: AnswerExtra = {}): Promise<PromptState> {
+   *  state on; a detail that is not a prompt state is dropped.
+   *
+   *  Resolves with a receipt for the process the answer went to: the state that process answered,
+   *  and `current`, the prompt's state as the session holds it now, absent when presence has moved
+   *  to another process since (that process's answer is not the agent's current state). */
+  async answer(prompt: AgentPrompt, option: string, extra: AnswerExtra = {}): Promise<AnswerReceipt> {
     const pin = this.need("prompts", "prompts");
     // What is checked is what is sent: a copy taken before the first await, so a caller that changes
     // its prompt or its extra while the digest is computed cannot change the request. Only `note` and
@@ -540,13 +571,14 @@ export class OwnerSession {
     if (!held.prompt.content.options.some((o) => o.id === held.option)) throw new Error(`prompt ${held.prompt.id} is not answered: it has no option ${held.option}`);
     const id = held.prompt.id;
     const ticket = this.promptList.ticket;
-    const read = this.promptList.beginRead();
+    const read = this.promptList.beginRead(id);
     try {
       const out = await this.call<{ state: unknown }>(AGENT_CMD_PROMPT_ANSWER, { ...held.extra, id, digest: held.prompt.digest, option: held.option }, pin);
       const bad = promptStateDefect((out as { state?: unknown } | null)?.state);
       if (bad) throw new Error(`the answer to prompt ${id} was sent, but its reply is not used: ${bad}`);
       this.observePresence();
-      return this.promptList.observe(id, out.state, pin.runtimeId, ticket, read) ?? (out.state as PromptState);
+      const current = this.promptList.observe(id, out.state, pin.runtimeId, ticket, read);
+      return { process: { uid: pin.uid, runtimeId: pin.runtimeId }, state: out.state as PromptState, ...(current ? { current } : {}) };
     } catch (e) {
       this.observePresence();
       this.promptRefused(id, e, pin, ticket, read);
@@ -615,8 +647,38 @@ export class OwnerSession {
     return out;
   }
 
+  /** Read the seat's native controls (SPEC 13.22 `native-controls`, revision 11), pinned to the
+   *  process presence shows. `"catalog"` lists the kinds it serves. Any other kind reads the first page
+   *  of its view, or with `next` the page after the last one held under the same revision. A `history`
+   *  read names its session with `resourceId`, a row of the latest `sessions` view. A failed read
+   *  rejects and leaves the view held as it was, marked stale; a refused or expired cursor leaves it
+   *  to be read again from its first page. Resolves with the view as `state().native` shows it. */
+  readNativeControls(kind: "catalog"): Promise<NativeCatalog>;
+  readNativeControls(kind: NativeKind, opts?: { resourceId?: string; limit?: number; next?: boolean }): Promise<NativePanel>;
+  async readNativeControls(kind: NativeKind | "catalog", opts: { resourceId?: string; limit?: number; next?: boolean } = {}): Promise<NativeCatalog | NativePanel> {
+    return kind === "catalog" ? this.native.catalog() : this.native.page(kind, opts);
+  }
+
+  /** Carry out one native action on a row of the latest view of its kind (SPEC 13.22
+   *  `native-action`), pinned to the process that view came from. Nothing is sent unless that row
+   *  offers the action enabled. The session makes the key and never sends it twice. Rejects when the
+   *  agent refused before anything ran. Otherwise resolves with the action's state: what the agent
+   *  answered, or `unknown` when the reply was lost or failed after the hand-over. A sign-in's link is
+   *  in the resolved state only, never in `state()`. */
+  async runNativeAction<A extends NativeActionName>(action: A, resourceId: string, ...args: A extends keyof NativeActionArgs ? [NonNullable<NativeActionArgs[A]>] : []): Promise<NativeActionRead> {
+    return this.native.act(action, resourceId, (args[0] ?? {}) as never);
+  }
+
+  /** Read how far an action this session sent got (SPEC 13.22 `native-action-state`), at the process
+   *  that took it. An action whose process was replaced is answered from what the session holds,
+   *  marked `gone`, and nothing is sent. */
+  async readNativeActionState(key: string): Promise<NativeActionRead> {
+    return this.native.actionState(key);
+  }
+
   close(): void {
     this.closed = true;
+    this.native.close();
     for (const stop of this.stops) stop();
     this.listeners.clear();
   }
@@ -633,6 +695,7 @@ export class OwnerSession {
       frames: this.log.frames(), gaps: this.log.gaps(), ...(waiting ? { payloadsWaiting: waiting } : {}), ...(refused ? { framesRefused: refused } : {}), ...(contradicted ? { payloadsContradicted: contradicted } : {}), prompts: this.promptList.open(), ...(stale ? { promptsStale: stale } : {}),
       sent: this.tracker.list(), readBack: this.sentList.rows(), ...(this.sentList.stale ? { readBackStale: this.sentList.stale } : {}),
       options: this.optionList.options(), optionsUnlisted: this.optionList.unlisted(), ...(this.optionList.stale ? { optionsStale: this.optionList.stale } : {}), ...this.extra,
+      native: this.native.state(),
     };
   }
 

@@ -42,18 +42,19 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, loadavg, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import tls from "node:tls";
 import { parseArgs } from "node:util";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, NoRespondersError, RequestError, type NatsConnection } from "@nats-io/transport-node";
 import {
   CotalEndpoint, CONTROL_DELIVERY, DEV_OWNER, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
   createSpaceAccountAuth, deliveryLeaseHolderFor, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
-  membershipBucket, mintMembershipObserverCreds, newIdentity, principalKey, provisionAgent, reconcileSpaceMemoryBuckets,
-  serverConfig, setupSpaceStreams, type CotalMessage, type SpaceAuth,
+  membershipBucket, mintMembershipObserverCreds, newIdentity, observePrincipalLivenessWithCreds, principalKey, probeServedCert, provisionAgent, reconcileSpaceMemoryBuckets,
+  serverConfig, setupSpaceStreams, startMembershipFeed, type CotalMessage, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
   DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey,
-  membershipObserverCredsKey, membershipRwCredsKey, remintDaemonCreds, retainSystemSigningSeed, saveSpaceAuth, workspaceSecretStore,
+  membershipObserverCredsKey, membershipRwCredsKey, recordMesh, remintDaemonCreds, retainSystemSigningSeed, saveSpaceAuth, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { hostKickAuthority } from "../src/kick-authority.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, procMem, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -72,6 +73,8 @@ const SHAPE = values["measure-shape"];
 const SUBLIST_CACHE = values["sublist-cache"];
 const VERIFY_DELIVERY = values["verify-delivery"] === true;
 const CPU_PROFILE_DIR = values["cpu-profile-dir"];
+if (!MEASURE && (typeof tls.getCACertificates !== "function" || typeof tls.setDefaultCACertificates !== "function"))
+  throw new Error(`The delivery TLS smoke needs Node 22.19+ on the 22.x line, or Node 24.5+, for the fixture CA APIs. Found ${process.version}.`);
 if (!["all", "host16", "single16"].includes(SHAPE)) throw new Error("--measure-shape must be all, host16 or single16");
 if (SUBLIST_CACHE !== "on" && SUBLIST_CACHE !== "off") throw new Error("--sublist-cache must be on or off");
 if (!MEASURE && (SHAPE !== "all" || VERIFY_DELIVERY)) throw new Error("--measure-shape and --verify-delivery require --measure");
@@ -141,9 +144,9 @@ const endpoints: CotalEndpoint[] = [];
 /** Provision space `i` into the root store as `cotal up` leaves it: the space signer, the scoped
  *  delivery and membership credentials, and the account's `$SYS` observer and evictor. With
  *  `evictor` false the space is left as one created before live eviction: observer, no evictor. */
-async function provision(i: number, deliveryExpiresInSeconds = 3600, evictor = true): Promise<void> {
+async function provision(i: number, deliveryExpiresInSeconds = 3600, evictor = true, address = servers): Promise<void> {
   const space = names[i]!, auth = auths[i]!;
-  await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  await setupSpaceStreams({ servers: address, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   saveSpaceAuth(authDir(root), auth);
   observers[i] = await mintMembershipObserverCreds(auth, newIdentity());
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, deliveryIds[i]!, "delivery", { expiresInSeconds: deliveryExpiresInSeconds }));
@@ -165,9 +168,9 @@ const manifestOf = (spaces: string[]) => JSON.stringify({ version: 1, spaces });
 /** A running `cotal` child with its combined output. */
 type Run = { label: string; child: ChildProcess; out: string[]; text(): string; exited: Promise<number | null> };
 const runs: Run[] = [];
-function start(args: string[]): Run {
+function start(args: string[], preload: string[] = [], extraEnv: NodeJS.ProcessEnv = {}): Run {
   const profileArgs = CPU_PROFILE_DIR ? ["--cpu-prof", `--cpu-prof-dir=${CPU_PROFILE_DIR}`, "--cpu-prof-name=delivery.cpuprofile"] : [];
-  const child = spawn(process.execPath, [...profileArgs, cotalJs, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [...profileArgs, ...preload, cotalJs, ...args], { cwd: root, env: { ...env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
   children.push(child);
   const out: string[] = [];
   child.stdout!.on("data", (d: Buffer) => out.push(d.toString()));
@@ -254,6 +257,135 @@ function jwtExpiry(jwt: string): number | undefined {
 function cotalSync(args: string[]): { status: number | null; text: string } {
   const r = spawnSync(process.execPath, [cotalJs, ...args], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
   return { status: r.status, text: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+}
+
+/** Record policy at the native connect seam, then delegate to the real broker. */
+function dialTracePreload(): string[] {
+  const source = `
+    import { registerHooks } from "node:module";
+    const url = ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
+    const shim = "data:text/javascript," + encodeURIComponent(\`
+      import { connect as nativeConnect } from \${JSON.stringify(url)};
+      export * from \${JSON.stringify(url)};
+      export function connect(opts) {
+        const { name, inboxPrefix, tls } = opts ?? {};
+        console.log("delivery dial:", JSON.stringify({ name, inboxPrefix, tls }));
+        return nativeConnect(opts);
+      }
+    \`);
+    registerHooks({ resolve(specifier, context, next) {
+      return specifier === "@nats-io/transport-node" ? { url: shim, shortCircuit: true } : next(specifier, context);
+    } });
+  `;
+  return ["--import", `data:text/javascript,${encodeURIComponent(source)}`];
+}
+
+type DeliveryDial = { name?: string; inboxPrefix?: string; tls?: object };
+function tracedDials(text: string): DeliveryDial[] {
+  return text.split("\n").filter((line) => line.startsWith("delivery dial: ")).map((line) => JSON.parse(line.slice("delivery dial: ".length)) as DeliveryDial);
+}
+
+async function checkDeliveryDials(address: string, certFile: string, mode: "plain" | "recorded" | "flag" | "url" | "host"): Promise<void> {
+  const space = names[0]!, auth = auths[0]!;
+  const required = mode !== "plain";
+  const recorded = mode === "recorded" || mode === "host";
+  recordMesh({ space, server: address, root, mode: "auth", origin: "manual", ts: new Date().toISOString(), ...(recorded ? { tlsRequired: true } : {}) });
+  const preload = dialTracePreload();
+  const trust = required ? { NODE_EXTRA_CA_CERTS: certFile } : {};
+  const args = mode === "host" ? ["--spaces", manifest, "--server", address] : ["--space", space];
+  const daemon = start(["deliver", ...args, "--root", root, ...(mode === "flag" ? ["--tls"] : [])], preload, trust);
+  const dialUsesPolicy = (dial: DeliveryDial) => (dial.tls !== undefined) === required;
+  let supervisor: CotalEndpoint | undefined;
+  let holder: NatsConnection | undefined;
+  try {
+    const ready = () => daemon.text().includes("membership feed up") && daemon.text().includes("timer writer up");
+    await until(() => ready() || daemon.child.exitCode !== null, 15_000);
+    if (!ready()) throw new Error(`${mode}: delivery startup did not complete: ${daemon.text().slice(-2000)}`);
+    const membership = tracedDials(daemon.text()).filter(({ name }) => name?.startsWith("cotal-membership-"));
+    check(`${mode}: both membership connections use the TLS policy`, membership.length === 2 && membership.every(dialUsesPolicy), membership);
+    supervisor = new CotalEndpoint({ space, servers: address, tls: required, creds: await mintCreds(auth, newIdentity(), "supervisor"),
+      channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "tls-inspector", kind: "endpoint" } });
+    await supervisor.start();
+    const principal = principalKey(DEV_OWNER, "tlsfixture").key;
+    const identity = newIdentity();
+    const creds = await mintCreds(auth, identity, "operator", { principal: { owner: DEV_OWNER, actor: "tlsfixture" } });
+    holder = await connect({ servers: address, ...(required ? { tls: { caFile: certFile } } : {}), authenticator: credsAuthenticator(new TextEncoder().encode(creds)), reconnect: false });
+    const tuple = { serverId: holder.info!.server_id, cid: holder.info!.client_id, userNkey: identity.id };
+    const operations = [
+      ["principalLiveness", { principal }, 1],
+      ["planeConnLiveness", { query: { ledger: tuple, records: tuple } }, 1],
+      ["evictPrincipal", { principal }, mode === "host" ? 3 : 2],
+    ] as const;
+    for (const [op, payload, expected] of operations) {
+      const mark = daemon.text().length;
+      const reply = await supervisor.requestDeliveryAdmin(op, payload, 10_000);
+      const dials = tracedDials(daemon.text().slice(mark));
+      check(`${mode}: ${op} completes and all its dials use the TLS policy`, reply.ok && dials.length === expected && dials.every(dialUsesPolicy), { reply, dials });
+    }
+    check(`${mode}: eviction reaches the fixture connection`, await until(() => holder!.isClosed(), 5000));
+  } finally {
+    await holder?.close();
+    await supervisor?.stop();
+    await killAndAwaitExit(daemon.child, "SIGTERM");
+  }
+  if (mode === "flag" || mode === "host") return;
+  const adminFile = join(root, "pending-admin.creds");
+  writeFileSync(adminFile, await mintCreds(auth, newIdentity(), "admin"), { mode: 0o600 });
+  const pending = start(["deliver", "pending", "absent", "--space", space, "--creds", adminFile], preload, trust);
+  const exited = await until(() => pending.child.exitCode !== null, 15_000);
+  const presence = tracedDials(pending.text()).filter(({ name }) => name?.endsWith(":deliver-pending") || name?.endsWith("/deliver-pending"));
+  check(`${mode}: plain pending by name applies the TLS policy to its presence watch`,
+    exited && pending.child.exitCode === 1 && pending.text().includes("not-found") && presence.length === 1 && presence.every(dialUsesPolicy), pending.text().slice(-1200));
+}
+
+async function checkPlaintextRefusal(): Promise<void> {
+  const auth = auths[0]!;
+  const opts = { servers, tls: true, accountId: auth.account.pub, observerCreds: observers[0]! };
+  const rwCreds = await mintCreds(auth, newIdentity(), "membership-rw");
+  const attempts = [
+    ["liveness observer", () => observePrincipalLivenessWithCreds({ ...opts, principal: principalKey(DEV_OWNER, "tlsfixture").key })],
+    ["membership feed", () => startMembershipFeed({ ...opts, space: auth.space, rwCreds }).then((feed) => feed.stop())],
+  ] as const;
+  for (const [label, connect] of attempts) {
+    const refusal = await connect().then(() => "connected", (error: Error) => error.message);
+    check(`${label} refuses a plaintext broker when TLS is required`, refusal.includes("server does not support 'tls'"), refusal);
+  }
+}
+
+async function checkTransportPolicy(): Promise<void> {
+  const ca = tls.getCACertificates("default");
+  const certFile = join(dir, "delivery-cert.pem"), keyFile = join(dir, "delivery-key.pem");
+  const cert = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-keyout", keyFile, "-out", certFile], { encoding: "utf8" });
+  if (cert.status !== 0) throw new Error(`openssl could not mint a temporary certificate: ${cert.stderr}`);
+  const tlsPort = await pickFreePort();
+  const tlsAddress = `tls://127.0.0.1:${tlsPort}`;
+  const tlsConfig = join(dir, "tls.conf");
+  writeFileSync(tlsConfig, serverConfig(brokerAuth, accounts, { port: tlsPort, storeDir: join(dir, "tls-js"), transport: { kind: "tls-required", certFile, keyFile } }));
+  const tlsBroker = spawn("nats-server", ["-c", tlsConfig], { stdio: "ignore" });
+  const release = teardownOnSignal(tlsBroker, dir);
+  const oldHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = env.COTAL_HOME;
+  tls.setDefaultCACertificates([...ca, readFileSync(certFile, "utf8")]);
+  try {
+    if (!await until(() => probeServedCert({ host: "127.0.0.1", port: tlsPort, timeoutMs: 200 }).then(() => true, () => false), 15_000)) throw new Error("TLS fixture broker did not start");
+    await provision(0);
+    await provision(0, 3600, true, tlsAddress);
+    await retainSystemSigningSeed(store, auths[0]!);
+    writeManifest(manifestOf([names[0]!]));
+    await checkDeliveryDials(servers, certFile, "plain");
+    await checkPlaintextRefusal();
+    const natsAddress = tlsAddress.replace("tls:", "nats:");
+    await checkDeliveryDials(natsAddress, certFile, "recorded");
+    await checkDeliveryDials(natsAddress, certFile, "flag");
+    await checkDeliveryDials(tlsAddress, certFile, "url");
+    await checkDeliveryDials(natsAddress, certFile, "host");
+  } finally {
+    tls.setDefaultCACertificates(ca);
+    if (oldHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = oldHome;
+    await killAndAwaitExit(tlsBroker);
+    release();
+  }
 }
 
 async function suite(): Promise<void> {
@@ -377,16 +509,16 @@ async function suite(): Promise<void> {
     const authority = hostKickAuthority({ root, server: servers });
     const target = { serverId: victimA.info!.server_id, cid: victimA.info!.client_id };
     const refusal = (p: Promise<void>) => p.then(() => "resolved", (e: Error) => e.message);
-    const foreign = await refusal(authority.kick({ accountId: accounts[3]!.account.pub, observerCreds: observers[3]!, target }));
+    const foreign = await refusal(authority.kick({ tls: false, accountId: accounts[3]!.account.pub, observerCreds: observers[3]!, target }));
     check("the authority refuses a connection the asked account's census does not list, and the connection stays",
       /is not in account/.test(foreign) && !victimA.isClosed(), foreign);
-    const mismatched = await refusal(authority.kick({ accountId: accounts[3]!.account.pub, observerCreds: observers[0]!, target }));
+    const mismatched = await refusal(authority.kick({ tls: false, accountId: accounts[3]!.account.pub, observerCreds: observers[0]!, target }));
     check("the authority refuses an observer scoped to another account than the one asked about", /is scoped to/.test(mismatched), mismatched);
     const bare = join(dir, "bare-root");
     mkdirSync(join(bare, ".cotal", "auth"), { recursive: true, mode: 0o700 });
-    const unretained = await refusal(hostKickAuthority({ root: bare, server: servers }).kick({ accountId: accounts[0]!.account.pub, observerCreds: observers[0]!, target }));
+    const unretained = await refusal(hostKickAuthority({ root: bare, server: servers }).kick({ tls: false, accountId: accounts[0]!.account.pub, observerCreds: observers[0]!, target }));
     check("a root that retained no system-account signing seed holds no kick authority", /holds no kick authority/.test(unretained) && !victimA.isClosed(), unretained);
-    const control = await refusal(authority.kick({ accountId: accounts[0]!.account.pub, observerCreds: observers[0]!, target }));
+    const control = await refusal(authority.kick({ tls: false, accountId: accounts[0]!.account.pub, observerCreds: observers[0]!, target }));
     check("CONTROL: the authority kicks a connection the asked account's census lists", control === "resolved" && await until(() => victimA.isClosed(), 5000), control);
   }
 
@@ -459,6 +591,7 @@ async function suite(): Promise<void> {
   check("SIGTERM ends the host with exit 0, naming the signal", code === 0 && host.text().includes("• delivery host: received SIGTERM, closing every lane"), { code, tail: host.text().slice(-400) });
   const rows = await Promise.all([lease(inspectA), lease(inspectB), lease(inspectD)]);
   check("every lane released its lease before the process exited", rows.every((r) => r === undefined), rows);
+  await checkTransportPolicy();
 }
 
 /** One sample of a process's RSS and its cumulative CPU seconds. */

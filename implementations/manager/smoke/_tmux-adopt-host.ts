@@ -20,7 +20,7 @@ registry.register({ kind: "connector", name: "tmux-adopt-stub", requires: ["node
 const manager = new Manager({ space, servers, runtime: "tmux", workspaceRoot: root, consolePort: 0 });
 (manager as unknown as { staticLifecycleEvict?: (principal: string) => Promise<EvictionResult> }).staticLifecycleEvict =
   (principal) => evictDeniedPrincipalWithCreds({
-    servers,
+    servers, tls: false,
     observerCreds: process.env.REPRO_OBSERVER_CREDS!,
     evictorCreds: process.env.REPRO_EVICTOR_CREDS!,
     accountId: process.env.REPRO_ACCOUNT_ID!,

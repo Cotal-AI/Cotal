@@ -109,6 +109,7 @@ export * from "./fs-safe.js";
 export {
   createPrivateRecord,
   hardenPrivate,
+  hardenPrivateAsync,
   mkSecretDir,
   openPrivateAppend,
   writePrivateRecord,

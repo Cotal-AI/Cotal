@@ -151,15 +151,16 @@ export function recordUpdateCompletion(version: string, result: string, success:
 /** Count an automatic attempt only after replacement begins. */
 export function recordUpdateReplacement(version: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
-  const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
-  save("update-attempt.json", { version, failures: (previous?.failures ?? 0) + 1, result: `updating to ${version}`, next: Date.now() + 3600_000 });
+  const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
+  save("update-attempt.json", { version, failures: (previous?.version === version ? previous.failures ?? 0 : 0) + 1, result: `updating to ${version}`, next: Date.now() + 3600_000 });
 }
 
 /** Record an automatic attempt that did not begin replacement. Refund a resolution-only install refusal. */
 export function recordUpdateDeferral(version: string, reason: string, registry = false, refundReplacement = false): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
-  const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
-  save("update-attempt.json", { version, failures: Math.max(0, (previous?.failures ?? 0) - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
+  const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
+  const failures = previous?.version === version ? previous.failures ?? 0 : 0;
+  save("update-attempt.json", { version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
 /** Schedule the release that was actually observed, with no failures carried over from another release. */

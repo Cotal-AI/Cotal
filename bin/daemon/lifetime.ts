@@ -251,5 +251,6 @@ export async function claimSocketPath(path: string, previous: SocketGeneration |
     previous
       ? `${path} already exists (uid ${st.uid}) and is not the socket this daemon home's last daemon published; nothing was removed`
       : `${path} already exists (uid ${st.uid}), and this daemon home's lock record names no socket to compare it with: a clean stop or a refused socket check clears that record; nothing was removed`,
+    previous ? undefined : "inspect the socket at the reported path with your operating system before changing it. Starting this daemon again will refuse while the unrecorded socket remains there.",
   );
 }

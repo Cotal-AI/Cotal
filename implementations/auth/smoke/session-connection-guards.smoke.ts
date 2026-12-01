@@ -270,7 +270,7 @@ try {
       }
       if (principal === followingStall.row.holder.principal) {
         followingAt = performance.now();
-        return executeEviction(fx.servers, { root: a.stateDir, source: { secrets: a.store, injected: true, space: a.space }, expectedAccount: a.accountPublicKey }, principal, undefined, connections);
+        return executeEviction(fx.servers, { root: a.stateDir, tls: false, source: { secrets: a.store, injected: true, space: a.space }, expectedAccount: a.accountPublicKey }, principal, undefined, connections);
       }
       return { principal, connections, kicked: 0, remaining: 1, verifiedGone: false, scanComplete: false };
     } });

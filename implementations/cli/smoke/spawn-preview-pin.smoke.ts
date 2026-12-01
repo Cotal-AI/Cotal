@@ -183,6 +183,20 @@ try {
     } finally { chmodSync(dir, 0o700); }
   }
 
+  const policyFile = join(root, "project", ".cotal", "config.json");
+  writeFileSync(policyFile, JSON.stringify({ modelPolicy: { reviewer: { models: ["allowed-model"], variants: ["low"] } } }));
+  for (const flags of [[], ["--model", "other-model"], ["--model", "allowed-model", "--variant", "high"],
+    ["--model", "allowed-model", "--variant", "low", "--opt", "verbosity=normal"]]) {
+    const denied = preview([...file, ...flags]);
+    check.deepEqual([denied.status, denied.envelope.error?.code], [1, "USAGE_INVALID"]);
+    check.match(denied.envelope.error?.message ?? "", /modelPolicy\.reviewer/);
+  }
+  const managed = preview([...base, "--model", "other-model"]);
+  check.deepEqual([managed.status, managed.envelope.result?.kind, managed.envelope.result?.launched], [0, "managed-launch-preview", false]);
+  writeFileSync(policyFile, JSON.stringify({ modelPolicy: { reviewer: { models: ["allowed-model"] } } }));
+  const allowedModel = preview([...file, "--model", "allowed-model"]);
+  check.deepEqual([allowedModel.status, allowedModel.envelope.result?.kind, allowedModel.envelope.result?.launched], [0, "direct-launch-preview", false]);
+
   await killAndAwaitExit(broker);
   releaseBroker();
   children.splice(children.indexOf(broker), 1);
