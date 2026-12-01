@@ -43,6 +43,18 @@
  *   S9  the halt points at the thread's own wal path instead of the principal directory
  *       -> `control:the-halt-LOCATES-the-state-to-remove`. `abandon()` has no shipped caller, so
  *          the directory IS the remedy and half of it is a mixed state the next start refuses.
+ *   S10 require the frozen expectation to equal the thread's last ack
+ *       -> `retry_virgin: a frozen frame opens at the shared tip and preserves this thread's frontier`
+ *          and the `retry_first` case of the same cell.
+ *   S11 change or drop the original publication on retry
+ *       -> `retry_virgin: the holder retries the same frozen publication after one timeout`
+ *          and `retry_virgin: the retry folds the new frame and advances the shared tip`, plus both
+ *          `retry_first` cases.
+ *   S12 propagate the malformed sibling's parse error, or overwrite the corrupt log
+ *       -> `unreadable and invalid sibling WALs do not prevent another thread from publishing`
+ *          and `unusable sibling WALs remain unchanged and still refuse their own thread`.
+ *   S13 retry an expectation beyond the shared record
+ *       -> `recovery refuses an expectation ahead of the shared tip without publishing or writing`.
  *
  * Run: pnpm smoke:agui-multi-session   (needs nats-server on PATH; starts its own broker)
  */
@@ -52,13 +64,13 @@ import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock } from "node:test";
-import { CotalEndpoint, isReachable, mintLifecycleUid, principalKey } from "@cotal-ai/core";
-import { runFinished, runStarted } from "../src/agui.js";
+import { CotalEndpoint, isReachable, mintLifecycleUid, principalKey, type Part } from "@cotal-ai/core";
+import { aguiFrame, runFinished, runStarted } from "../src/agui.js";
 import { AguiEmitter, AguiEmitterHalted } from "../src/agui-emitter.js";
 import { AguiEmitterHolder, eventPlaneStopped } from "../src/agui-holder.js";
 import { MeshAgent } from "../src/agent.js";
 import { JsonlFileSource } from "../src/durable-source.js";
-import { EventWal } from "../src/event-wal.js";
+import { EventWal, WalCorruptError } from "../src/event-wal.js";
 import { FileSubjectFrontier } from "../src/subject-frontier.js";
 import { eventWalLocation } from "../src/agui-wal-path.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -294,6 +306,44 @@ try {
     c("unusable sibling WALs remain unchanged and still refuse their own thread",
       readFileSync(malformed.walPath, "utf8") === "{" && readFileSync(invalid.walPath, "utf8") === invalidPending &&
         (await session("bad_pending_sibling", { actor })).err?.includes("pending.id") === true);
+  }
+
+  {
+    const actor = `A${randomUUID().replace(/-/g, "").toUpperCase().slice(0, 40)}`;
+    const first = await session("future_tip_seed", { actor });
+    if (first.published !== 1) throw new Error(`seed thread did not publish: ${JSON.stringify(first)}`);
+    const threadId = "future_tip";
+    const loc = locFor(threadId, actor);
+    const principal = principalKey(OWNER, actor).key;
+    const options = { space: SPACE, threadId, principal, subjectMayExist: false };
+    mkdirSync(loc.threadDir, { recursive: true });
+    const sourcePath = join(loc.threadDir, "session.jsonl");
+    writeFileSync(sourcePath, "");
+    const subjectFrontier = await FileSubjectFrontier.open(loc.subjectPath, options);
+    const wal = await EventWal.open(loc.walPath, options);
+    await wal.bindSubjectFrontier(subjectFrontier);
+    const runId = "future-run";
+    const frame = aguiFrame({ threadId, runId, epoch: wal.epoch, seq: 1, events: [runStarted({ threadId, runId, timestamp: 1 })] });
+    await wal.beginSend({ id: randomUUID(), E: first.tip, seq: 1, sourceCursor: "frozen", body: [frame as unknown as Part],
+      brackets: { run: runId, text: [], reasoning: [], tools: [] } });
+    const doc = JSON.parse(readFileSync(loc.walPath, "utf8"));
+    doc.pending.E = first.tip + 1;
+    const ahead = JSON.stringify(doc);
+    writeFileSync(loc.walPath, ahead);
+
+    const ep = endpoint(actor);
+    await ep.start();
+    const publish = mock.method(ep, "multicastExpecting");
+    try {
+      const err = await AguiEmitter.start({ endpoint: ep, wal: await EventWal.open(loc.walPath, options), subjectFrontier,
+        source: new JsonlFileSource(sourcePath), map: () => null }).then(() => undefined, (e: unknown) => e);
+      c("recovery refuses an expectation ahead of the shared tip without publishing or writing",
+        err instanceof WalCorruptError && err.invariant === "pending.E <= shared subject tip" &&
+          publish.mock.callCount() === 0 && readFileSync(loc.walPath, "utf8") === ahead, err);
+    } finally {
+      publish.mock.restore();
+      await ep.stop();
+    }
   }
 
   // A different state root has no local record of this principal's earlier acknowledgements.

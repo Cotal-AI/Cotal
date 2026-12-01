@@ -961,6 +961,8 @@ logs under the same principal and state root. It preserves their frozen ids and 
 When the shared subject record is already available, the connector can skip an earlier thread's
 malformed log or invalid pending frame. It logs the skip, leaves the file intact, and still
 refuses to resume that thread from the same file.
+A symlinked thread directory, a linked or non-regular log file, or a read error such as
+permission denied still blocks startup for new threads.
 A local unacknowledged frame lets startup reach that recovery even when no acknowledgement has
 yet been recorded. A state root with no such frame and no acknowledged frontier still refuses
 when the broker retains this principal's events.

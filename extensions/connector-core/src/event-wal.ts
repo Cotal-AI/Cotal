@@ -564,7 +564,7 @@ export class EventWal {
         raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         doc = JSON.parse(raw);
       } catch {
-        console.warn(`Skipping sibling event WAL at ${path}: unreadable UTF-8 JSON. The file is unchanged.`);
+        process.stderr.write(`[cotal-connector] Skipping sibling event WAL at ${path}: unreadable UTF-8 JSON. The file is unchanged.\n`);
         continue;
       }
       // Acknowledged logs already contribute to subject-frontier recovery. Only uncertain work
@@ -578,7 +578,7 @@ export class EventWal {
         if (sibling.pending) siblings.push(sibling);
       } catch (e) {
         if (!(e instanceof WalCorruptError)) throw e;
-        console.warn(`Skipping sibling event WAL at ${path}: ${e.invariant}. The file is unchanged.`);
+        process.stderr.write(`[cotal-connector] Skipping sibling event WAL at ${path}: ${e.invariant}. The file is unchanged.\n`);
       }
     }
     return siblings.sort((a, b) => a.pending!.E - b.pending!.E);
