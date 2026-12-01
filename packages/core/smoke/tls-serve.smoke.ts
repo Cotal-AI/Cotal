@@ -168,12 +168,12 @@ requireOpenssl();
   const optionCheck = `
     import assert from "node:assert/strict";
     import { mock } from "node:test";
-    const url = ${JSON.stringify(new URL("../src/endpoint-dial.ts", import.meta.url).href)};
-    const transport = await import(url);
+    const url = ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
+    const { default: _default, __esModule: _esModule, ...transport } = await import(url);
     const stopped = new Error("fixture stops before opening a socket");
     let options;
     mock.module(url, { cache: true, namedExports: { ...transport,
-      dialerFor: () => async (opts) => { options = opts; throw stopped; },
+      connect: async (opts) => { options = opts; throw stopped; },
     } });
     const core = await import(${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)});
     const calls = [
