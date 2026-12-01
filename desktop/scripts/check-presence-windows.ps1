@@ -84,17 +84,24 @@ function Wait-Window($path) {
   throw 'Cotal did not present one top-level window.'
 }
 function Shortcuts($path) {
-  $roots = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'), [Environment]::GetFolderPath('StartMenu'), [Environment]::GetFolderPath('CommonStartMenu'))
-  $links = @($roots | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ -Filter 'Cotal.lnk' -Recurse })
-  if ($links.Count -lt 2) { throw 'Start menu and desktop shortcuts are required.' }
+  $places = [ordered]@{ 'Start menu' = @('StartMenu', 'CommonStartMenu'); desktop = @('Desktop', 'CommonDesktopDirectory') }
   $shell = New-Object -ComObject Shell.Application
   $wsh = New-Object -ComObject WScript.Shell
-  foreach ($link in $links) {
+  $all = @()
+  $wrong = @()
+  foreach ($place in $places.Keys) {
+    $roots = @($places[$place] | ForEach-Object { [Environment]::GetFolderPath($_) } | Where-Object { $_ -and (Test-Path $_) })
+    $links = @($roots | ForEach-Object { Get-ChildItem $_ -Filter 'Cotal.lnk' -Recurse })
+    if ($links.Count -ne 1) { $wrong += "Expected one $place shortcut, found $($links.Count)." }
+    $all += $links
+  }
+  if ($wrong) { throw "$($wrong -join ' ') Found: $(if ($all) { $all.FullName -join ', ' } else { 'none' })" }
+  foreach ($link in $all) {
     if ($wsh.CreateShortcut($link.FullName).TargetPath -ne $path) { throw "Wrong shortcut target: $($link.FullName)" }
     $item = $shell.Namespace($link.DirectoryName).ParseName($link.Name)
     if ($item.ExtendedProperty('System.AppUserModel.ID') -ne 'ai.cotal.desktop') { throw "Wrong shortcut identity: $($link.FullName)" }
   }
-  return $links.FullName
+  return $all.FullName
 }
 function Check-LoginScope($path) {
   $userRun = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
