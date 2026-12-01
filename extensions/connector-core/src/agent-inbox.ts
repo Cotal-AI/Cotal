@@ -593,6 +593,7 @@ export class AgentInbox {
    *  subjects. Shared by live ingest and focus recall ({@link recallAmbient}). */
   private toInboxItem(m: CotalMessage, kind: InboxItem["kind"], historical: boolean): InboxItem {
     const text = partsToText(m.parts);
+    const replyExcerpt = this.deps.replyExcerpt(m, kind);
     return {
       id: m.id,
       // The wire id when there is one; a minted opaque key when the id is the empty string (#624:
@@ -614,6 +615,7 @@ export class AgentInbox {
         previewText: m.parts.flatMap((p) => p.kind === "text" ? [p.text] : []).join(" "),
       } : {}),
       replyTo: m.replyTo,
+      ...(replyExcerpt ? { replyExcerpt } : {}),
       contextId: m.contextId,
     };
   }

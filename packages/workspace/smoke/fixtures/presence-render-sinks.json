@@ -1,9 +1,9 @@
 {
   "expected": {
-    "total": 1236,
+    "total": 1237,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
-    "command-ack": 24,
+    "command-ack": 25,
     "non-render/control": 992
   },
   "classRationales": {
@@ -8520,6 +8520,13 @@
       "anchor": "`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "derived-output",
+      "anchor": "receipt + `\\nmessage_id: ${sent.id}`",
+      "class": "command-ack",
+      "rationale": "The published message ID is part of the storage receipt. It does not confirm delivery or report work progress."
     },
     {
       "path": "extensions/connector-core/src/native-lane.ts",

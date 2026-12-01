@@ -19,6 +19,7 @@ import type { Correlation, MeshAgent } from "./agent.js";
 /** How many unanswered directed messages, asked questions, and DM or anycast senders one session
  *  remembers for reply correlation. */
 const MAX_CORRELATIONS = 1024;
+const MAX_REPLY_EXCERPT = 120;
 /** How many present names a DM miss lists before it starts counting them instead. */
 const NAMED_SIMILAR = 5;
 
@@ -101,6 +102,28 @@ export class AgentMessaging {
   /** By `contextId`, the questions this seat asked inside a {@link withCorrelation} scope, and whom
    *  they went to (bounded). See {@link answersQuestion}. */
   private readonly asked = new Map<string, { peerId?: string; role?: string }>();
+  private readonly sentExcerpts = new Map<string, NonNullable<InboxItem["replyExcerpt"]> & { to?: string }>();
+
+  private recordSentExcerpt(msg: CotalMessage, text: string): void {
+    let excerpt = "";
+    let count = 0;
+    for (const point of text) {
+      if (++count > MAX_REPLY_EXCERPT) {
+        excerpt += "…";
+        break;
+      }
+      excerpt += point;
+    }
+    this.sentExcerpts.set(msg.id, { ts: msg.ts, text: excerpt, to: msg.to });
+    if (this.sentExcerpts.size > MAX_CORRELATIONS) this.sentExcerpts.delete(this.sentExcerpts.keys().next().value!);
+  }
+
+  /** Resolve only this session's own sends, and keep a private DM's quote in its peer conversation. */
+  replyExcerpt(msg: CotalMessage, kind: InboxItem["kind"]): InboxItem["replyExcerpt"] {
+    const sent = msg.replyTo && this.sentExcerpts.get(msg.replyTo);
+    if (!sent || (sent.to && (kind !== "dm" || sent.to !== msg.from.id))) return undefined;
+    return { ts: sent.ts, text: sent.text };
+  }
 
   /** Correlates outgoing messages to the host agent's current context/window. */
   setContextId(contextId: string | undefined): void {
@@ -212,7 +235,9 @@ export class AgentMessaging {
     }
     const clean = normalizeMentions(mentions);
     if (clean) await this.assertKnownMentions(clean);
-    return this.ep.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
+    const msg = await this.ep.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
+    this.recordSentExcerpt(msg, text);
+    return msg;
   }
 
   /**
@@ -424,6 +449,7 @@ export class AgentMessaging {
     if (entry) entry.pending = true;
     try {
       const { msg, ack } = await this.ep.unicastAttributed(recipient.id, text, stamp);
+      this.recordSentExcerpt(msg, text);
       if (answered) this.unanswered.delete(answered.id);
       return { msg, peer, recipient, ack, recipientStatusAtSend };
     } finally {

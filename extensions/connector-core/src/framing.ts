@@ -132,7 +132,8 @@ export function fmtBody(text: string): string {
  * validated what.
  */
 export function fmtItem(i: InboxItem): string {
-  return formatItem(i);
+  const excerpt = fmtReplyExcerpt(i);
+  return formatItem(i, excerpt ? `${excerpt} ` : "");
 }
 
 /** Full delivery metadata lets an inline recipient select the same reply as an inbox reader.
@@ -143,7 +144,15 @@ export function fmtDeliveryItem(i: InboxItem): string {
       ? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}` : char).join("");
   const metadata = [`sender_id=${field(i.fromId)}`, ...(i.id ? [`message_id=${field(i.id)}`] : []),
     ...(i.contextId ? [`context_id=${field(i.contextId)}`] : []), ...(i.replyTo ? [`reply_to=${field(i.replyTo)}`] : [])];
-  return formatItem(i, `[${metadata.join(" ")}] `);
+  const excerpt = fmtReplyExcerpt(i);
+  return formatItem(i, `[${metadata.join(" ")}] ${excerpt ? `${excerpt} ` : ""}`);
+}
+
+/** Render the original send's time and quote on one line, outside the delivery metadata. */
+export function fmtReplyExcerpt(i: InboxItem): string | undefined {
+  const quote = i.replyExcerpt;
+  if (!quote || !i.replyTo) return undefined;
+  return `(your message at ${new Date(quote.ts).toISOString()}: ${JSON.stringify(attributionSafe(quote.text))})`;
 }
 
 function formatItem(i: InboxItem, metadata = "", attributionMax?: number): string {

@@ -102,6 +102,7 @@ export class MeshAgent extends EventEmitter {
     emit: (event, item) => this.emit(event, item),
     warning: (error) => this.handleEndpointWarning(error),
     noteDirected: (item) => this.noteDirected(item),
+    replyExcerpt: (message, kind) => this.messaging.replyExcerpt(message, kind),
     inOrder: (write) => this.inOrder(write),
     requireConnected: () => this.requireConnected(),
   });
