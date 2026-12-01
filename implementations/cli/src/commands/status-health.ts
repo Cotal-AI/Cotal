@@ -731,7 +731,7 @@ export async function printComponentHealth(selected: Selected, preflight: Select
         : e.code === "not-started" ? "the component status target is not available"
         : undefined;
       if (diagnostic !== undefined) recordTelemetryError(diagnostic);
-      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], diagnostic === undefined ? undefined : targetErrorCode(e.code));
+      return printComponents([{ name: "target", verdict, facts: [e.code, starting ?? (report.channelSeedBlocksRestart || step === undefined || step === message ? message : `${message} - ${step}`)] }], targetErrorCode(e.code));
     }
     if (e instanceof UnregisteredRoot)
       return printComponents([{ name: "target", verdict: "refused", facts: ["unregistered-root", `no space is registered or prepared here for ${e.root}`] }]);

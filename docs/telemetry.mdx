@@ -18,6 +18,9 @@ a hashed account identifier can also link usage across machines. You can turn it
 | `minimal` | One `command` event per command with the command name, outcome, exit code, duration, Cotal version, OS, architecture, Node major and CI flag. |
 | `regular` (default) | The `command` event with the registered subcommand, flag names, typed error code, the failure's error text with values and paths masked, whether stdout is a terminal, and the shell and terminal program names; plus one `install` event per UTC day with the installed connectors, extensions, runtimes and mesh count. |
 
+If `status --components` cannot read a space because its registered project path is blocked,
+regular telemetry reports `DEPENDENCY_UNAVAILABLE`. The project path and space name stay local.
+
 ```bash
 cotal telemetry            # the level in force, where it comes from, and the intake URL if valid
 cotal telemetry off

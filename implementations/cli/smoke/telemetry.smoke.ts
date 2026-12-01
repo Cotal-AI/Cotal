@@ -1002,6 +1002,20 @@ for (const prepared of [false, true]) {
   }
 }
 
+{
+  const s = sandbox(), space = "fixture-component-space", root = join(s.home, "fixture-component-path");
+  const dir = join(s.env.COTAL_HOME, "meshes"), file = join(dir, `${spaceSegment(space)}.json`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(root, "fixture obstruction");
+  writeFileSync(file, JSON.stringify({ space, root, server: "nats://127.0.0.1:9", mode: "auth", origin: "manual", ts: new Date().toISOString() }), { mode: 0o600 });
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    check(`component status refuses a blocked project path locally at ${level}`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes("unreadable-auth") && r.stdout.includes(root), shown(r));
+    check(`component status keeps the target refusal code without local details at ${level}`, events.length === 1 && event?.outcome === "refused" && event.exitCode === 3 && !JSON.stringify(r.sent).includes(space) && !JSON.stringify(r.sent).includes(root) && (level === "regular" ? sameKeys(event, REGULAR) && event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)), { exit: r.status, code: event?.errorCode });
+  }
+}
+
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const s = sandbox(), space = "private-registration", dir = join(s.env.COTAL_HOME, "meshes");
   const file = join(dir, `${spaceSegment(space)}.json`);
