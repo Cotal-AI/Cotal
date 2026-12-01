@@ -383,7 +383,7 @@ if (process.platform === "linux") {
   const preStart = new Error("timed out connecting to the fixture pipe");
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const { startInstalled, disableFailedPersonStart, windowsPersonStartFailure } = await import("../daemon/install.js");
-  const receipt = { v: 1 as const, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" };
+  const taskReceipt = { v: 1 as const, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" };
   let preStartRollbacks = 0;
   let failed: unknown;
   try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: windowsPersonStartFailure(preStart, false, () => { preStartRollbacks++; return true; }) }); }
@@ -399,7 +399,7 @@ if (process.platform === "linux") {
       if (state.rollbacks !== 1) throw new Error("the outer disable must not repeat rollback");
       if (refuseRollback) throw new Error("disable refused");
       state.on = false;
-    } }, receipt));
+    } }, taskReceipt));
     try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: failure }); }
     catch (error) {
       return { ...state, code: error instanceof CommandFailure ? error.code : "", exit: error instanceof CommandFailure ? exitCode(error.outcome, error.code) : undefined, message: error instanceof Error ? error.message : String(error), remedy: error instanceof CommandFailure ? error.remedy ?? "" : "" };
@@ -417,10 +417,10 @@ if (process.platform === "linux") {
   check("an unreadable Windows start of a stopped task ends disabled, keeps the marker, and exits 3", stoppedAfterFailure(unreadableStart), unreadableStart);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   let prepared = false;
-  const disabled = disableFailedPersonStart({ prepareStop() { prepared = true; } }, receipt);
+  const disabled = disableFailedPersonStart({ prepareStop() { prepared = true; } }, taskReceipt);
   check("the real failed-start disable turns the task off and keeps the marker", disabled === true && prepared && existsSync(marker), { disabled, prepared });
   const blocked: { on: boolean } = { on: true };
-  const kept = disableFailedPersonStart({ prepareStop() { blocked.on = false; throw new Error("disable refused"); } }, receipt);
+  const kept = disableFailedPersonStart({ prepareStop() { blocked.on = false; throw new Error("disable refused"); } }, taskReceipt);
   check("a failed start whose disable fails keeps the marker", kept === false && blocked.on === false && existsSync(marker), { kept, blocked: blocked.on });
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const once = (text: string, sentence: string) => text.split(sentence).length - 1 === 1;
