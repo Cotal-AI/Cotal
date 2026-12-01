@@ -1961,10 +1961,10 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
           const driver = join(dir, "run-app-refresh.mjs");
           writeFileSync(
             driver,
-            `process.argv[1] = ${JSON.stringify(cli)};
-process.execArgv = [];
-const { refreshServiceForApplication } = await import(${JSON.stringify(setupDistHref)});
+            `const { refreshServiceForApplication } = await import(${JSON.stringify(setupDistHref)});
 const { serviceApplicationPath } = await import(${JSON.stringify(desktopPathHref)});
+process.argv[1] = ${JSON.stringify(cli)};
+process.execArgv = [];
 const lines = [];
 const result = await refreshServiceForApplication(
   {
