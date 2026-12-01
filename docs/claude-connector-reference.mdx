@@ -1412,9 +1412,11 @@ payload's manifest version and file contents. If Claude Code cannot run, status 
 on-disk records without claiming to have checked the payload Claude loads. A folder-backed plugin
 can retain older version metadata in Claude's installation records; that metadata does not override
 the files Claude loads. Running sessions keep the code they loaded. When a newer release is installed
-in the plugin folder, the command hook shows a restart reminder once, on your next prompt, and adds it to
-the conversation so the agent sees it too. Existing tools stay available. Reload plugins or reopen
-Claude to load the update.
+in the plugin folder, the command hook shows a restart reminder on your next prompt and adds it to
+the conversation so the agent sees it too. The reminder appears once per Claude Code process. Resuming
+in a new process loads the update without a reminder. If the hook cannot identify the Claude Code
+process, it skips the reminder. Existing tools stay available. Reload plugins or reopen Claude to
+load the update.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that
