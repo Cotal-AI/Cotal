@@ -170,9 +170,12 @@ async function stoppedServiceStaysStopped() {
     await assert.rejects(restartInstalled(paths, home), { native: { code: "RESTART_STOPPED" } });
     await assert.rejects(restartDesktopService({}, paths, home, {}), { native: { code: "RESTART_STOPPED" } });
     const lifecycle = await windowsGenerationLifecycle(paths, Date.now() + 5000);
-    try { assert.equal(await lifecycle.poll(5000), false, "update startup must preserve Stop"); }
-    finally { lifecycle.close(); }
-    return { enabled: scheduler.enabled, mutations: [...scheduler.mutations] };
+    const lines: string[] = [], log = console.log;
+    try {
+      console.log = (line: string) => { lines.push(line); };
+      assert.equal(await lifecycle.poll(5000), false, "update startup must preserve Stop");
+    } finally { console.log = log; lifecycle.close(); }
+    return { enabled: scheduler.enabled, mutations: [...scheduler.mutations], lines };
   });
 }
 
@@ -282,7 +285,7 @@ try {
   await cell("s5-9: cleanup resolves a dead helper's activation without enabling an ambiguous disabled task", () => interruptedActivation(home),
     result => result.custody === "completed" && result.activation === "interrupted" && result.mutations.length === 0);
   await cell("a completed Stop refuses CLI and desktop Restart without changing the disabled task", stoppedServiceStaysStopped,
-    result => !result.enabled && result.mutations.length === 0);
+    result => !result.enabled && result.mutations.length === 0 && result.lines.some(line => line.includes("you stopped the background service; it was not started")));
 } finally {
   Reflect.deleteProperty(globalThis, Symbol.for("cotal.execution.identity"));
   if (oldHome === undefined) delete process.env.COTAL_HOME;

@@ -86,7 +86,10 @@ export async function windowsGenerationLifecycle(paths: DaemonPaths, deadline: n
       if (started || (retained.pin && !retained.pin.exited())) return;
       const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: remainingMs });
       try {
-      if (personStopped(paths)) return false;
+      if (personStopped(paths)) {
+        if (!quiet) console.log("machine daemon: you stopped the background service; it was not started");
+        return false;
+      }
       const receipt = readReceipt(paths);
       if (!receipt || JSON.stringify(receipt) !== retained.receipt) throw new Error("the Windows daemon installation changed during update");
       checkWindowsRecordedUnit(paths, receipt, task);
