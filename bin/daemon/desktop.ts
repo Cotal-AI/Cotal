@@ -10,6 +10,7 @@ import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
+import { INCOMPATIBLE_SESSION_CACHE_MESSAGE, inspectSessionCacheRecovery } from "./logout-session-cache.js";
 import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
@@ -41,7 +42,7 @@ export type DesktopRequest =
   | { readonly op: "name"; readonly name?: string }
   | { readonly op: "spaces"; readonly refresh?: boolean }
   | { readonly op: "login"; readonly idp: string }
-  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean }
+  | { readonly op: "logout"; readonly idp: string; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly deleteDamagedSession?: boolean }
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status"; readonly space: string }
   | { readonly op: "repair-plan" }
@@ -68,7 +69,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
   const simple = ["about", "status", "status-watch", "install", "log", "service", "update-check", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly", "deleteDamagedSession"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-policy") {
     if (o.auto !== undefined && typeof o.auto !== "boolean") throw new Error("invalid update preference");
@@ -132,14 +133,15 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return { op: "setup", space: o.space, idp: normalizeIdpUrl(o.idp) };
   }
   if (o.op === "logout") {
-    if ([o.stopAgents, o.fixPermissions, o.localOnly].some(value => value !== undefined && typeof value !== "boolean")) throw new Error("invalid logout option");
-    if (o.fixPermissions === true && o.localOnly === true) throw new Error("conflicting logout options");
+    if ([o.stopAgents, o.fixPermissions, o.localOnly, o.deleteDamagedSession].some(value => value !== undefined && typeof value !== "boolean")) throw new Error("invalid logout option");
+    if ([o.fixPermissions, o.localOnly, o.deleteDamagedSession].filter(value => value === true).length > 1) throw new Error("conflicting logout options");
     return {
       op: "logout",
       idp: normalizeIdpUrl(o.idp),
       ...(o.stopAgents !== undefined ? { stopAgents: o.stopAgents as boolean } : {}),
       ...(o.fixPermissions !== undefined ? { fixPermissions: o.fixPermissions as boolean } : {}),
       ...(o.localOnly !== undefined ? { localOnly: o.localOnly as boolean } : {}),
+      ...(o.deleteDamagedSession !== undefined ? { deleteDamagedSession: o.deleteDamagedSession as boolean } : {}),
     };
   }
   return { op: "login", idp: normalizeIdpUrl(o.idp) };
@@ -350,6 +352,7 @@ export function sanitizeDesktopLogoutResult(raw: unknown): Record<string, unknow
     kind: "logout",
     ...(typeof r.serverRevoked === "boolean" || r.serverRevoked === null ? { serverRevoked: r.serverRevoked } : {}),
     ...(r.localLoginCleared === true ? { localLoginCleared: true } : {}),
+    ...(r.damagedSessionDeleted === true ? { damagedSessionDeleted: true } : {}),
     removedRegistrations: removedRegistrations ?? [],
     ...(disconnectedSpaces?.length ? { disconnectedSpaces } : {}),
     ...(r.conversationCheck === "unavailable" ? { conversationCheck: "unavailable" } : {}),
@@ -379,6 +382,20 @@ export function sanitizeDesktopLogoutError(
     };
   }
   const file = detailRaw?.file;
+  if (file === "session" && detailRaw?.fix === "incompatible") {
+    return { code: err.code, outcome: "refused", message: INCOMPATIBLE_SESSION_CACHE_MESSAGE, detail: { file, fix: "incompatible" } };
+  }
+  if (file === "session" && detailRaw?.fix === "damaged" && detailRaw.canDeleteDamagedSession === true) {
+    const names = Array.isArray(detailRaw.affectedAccountNames)
+      ? detailRaw.affectedAccountNames.filter((name): name is string => typeof name === "string" && /^[\p{L}\p{M}\p{N} .@_'’+()[\]:-]{1,360}$/u.test(name)).slice(0, 20)
+      : [];
+    return {
+      code: err.code,
+      outcome: "refused",
+      message: "Cotal's shared sign-in file is damaged and can't be repaired without losing sign-ins.",
+      detail: { file, fix: "damaged", canDeleteDamagedSession: true, ...(names.length ? { affectedAccountNames: names } : {}) },
+    };
+  }
   if (file === "account-spaces" || file === "meshes" || file === "daemon" || file === "session") {
     const noun = desktopLocalStateNoun(file);
     if (detailRaw?.localOnlyFailed === true) {
@@ -505,6 +522,7 @@ async function desktopLogout(
         stopAgents: req.stopAgents,
         fixPermissions: req.fixPermissions,
         localOnly: req.localOnly,
+        deleteDamagedSession: req.deleteDamagedSession,
       });
       return outcome.ok
         ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(outcome.result) }
@@ -816,6 +834,12 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: await updateViaDaemon(client, req) }); return;
     }
     if (req.op === "login") {
+      const detail = inspectSessionCacheRecovery(home ?? homeCotalDir());
+      if (detail) {
+        const error = sanitizeDesktopLogoutError({ code: "SCHEMA_INVALID", outcome: "refused", message: "The shared sign-in file is damaged.", detail });
+        emit({ v: 1, event: "result", ok: false, error });
+        return;
+      }
       const result = await loginViaDaemon({ ...client, idp: req.idp, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
       emit({ v: 1, event: "result", ...result });
       return;

@@ -52,7 +52,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "connectors-repair": { required: [], optional: [] },
   spaces: { required: [], optional: ["refresh"] },
   "login-start": { required: ["idp"], optional: ["clientId", "discoveryPins"] },
-  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly"] },
+  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "deleteDamagedSession"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: [] },
   register: { required: ["space"], optional: [] },
@@ -73,7 +73,7 @@ export interface LogoutRunningAgent {
 
 export type LogoutResult =
   | { readonly kind: "logout"; readonly localLogin: "absent"; readonly serverRevoked: null; readonly disconnectedSpaces?: readonly string[]; readonly skippedServices?: readonly string[] }
-  | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: true; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable" };
+  | { readonly kind: "logout"; readonly serverRevoked: boolean; readonly localLoginCleared: true; readonly removedRegistrations: readonly string[]; readonly skippedServices: readonly string[]; readonly disconnectedSpaces?: readonly string[]; readonly unconfirmedConversations?: readonly UnconfirmedConversation[]; readonly conversationCheck?: "unavailable"; readonly damagedSessionDeleted?: true };
 
 export type AgentRowRequest = { readonly space: string; readonly lifecycleUid: string } & (
   { readonly op: "agent-stop" } | { readonly op: "agent-terminal" }
@@ -83,7 +83,7 @@ export const isAgentLifecycleUid = (value: unknown): value is string => typeof v
 export type DaemonRequest =
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly appVersion: string } & AgentAppRequest)
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly deleteDamagedSession?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
@@ -373,7 +373,8 @@ export function parseRequest(line: string): ParsedRequest {
     return bad(id, "idp must be an HTTPS auth URL, or an HTTP loopback IP URL, without embedded credentials, a query or a fragment");
   }
   if (op === "logout") {
-    if ([obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "local, stopAgents, fixPermissions, and localOnly must be booleans");
+    if ([obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly, obj.deleteDamagedSession].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "logout options must be booleans");
+    if (obj.deleteDamagedSession === true && (obj.local === true || obj.fixPermissions === true || obj.localOnly === true)) return bad(id, "conflicting logout options");
     return {
       ok: true,
       request: {
@@ -385,6 +386,7 @@ export function parseRequest(line: string): ParsedRequest {
         ...(obj.stopAgents !== undefined ? { stopAgents: obj.stopAgents as boolean } : {}),
         ...(obj.fixPermissions !== undefined ? { fixPermissions: obj.fixPermissions as boolean } : {}),
         ...(obj.localOnly !== undefined ? { localOnly: obj.localOnly as boolean } : {}),
+        ...(obj.deleteDamagedSession !== undefined ? { deleteDamagedSession: obj.deleteDamagedSession as boolean } : {}),
       },
     };
   }
