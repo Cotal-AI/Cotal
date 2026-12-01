@@ -68,7 +68,7 @@ import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { clientStatusRows, connectorHarnesses, connectorStatusRows, machineStatus, recordedWebUrl, webInstalled, type HarnessStatus } from "../lib/status.js";
-import { legacyManagerStopped, statusRuntimeSpace, targetAtFolder } from "./status-legacy.js";
+import { legacyManagerStopped, statusRuntimeSpace, targetAtFolder, usesRecordedBroker } from "./status-legacy.js";
 import { deliveryResponderState, deliveryRowSuffix, type DeliveryResponderState } from "../lib/delivery-responder.js";
 import { brokerStoreWrite, storeFull } from "../lib/broker-store-health.js";
 import { pidfileState, type PidfileState } from "./down.js";
@@ -975,8 +975,10 @@ async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise
 async function readStackManager(target: MeshTarget, services: OwnedServiceStatus): Promise<StatusResult["stackManager"]> {
   const row = services.instances?.find((item) => item.definition === STACK_DEFINITION.manager && item.observedProcess === "running");
   if (!row?.pid) return undefined;
+  const unchecked = { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" } as const;
+  if (!usesRecordedBroker(target)) return unchecked;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
-  if (target.mode === "user" && pin === undefined) return { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" };
+  if (target.mode === "user" && pin === undefined) return unchecked;
   const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
   return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };

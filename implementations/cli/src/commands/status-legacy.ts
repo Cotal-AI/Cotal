@@ -3,11 +3,14 @@ import { join } from "node:path";
 import { brokerUrlKey, canonicalRoot, NATS_PIDFILE, recordedRuntimeSpaces, resolveRuntimeSpace, spaceKey, type MeshTarget } from "@cotal-ai/workspace";
 import { managerLogPath } from "../lib/manager-proc.js";
 
-/** An explicit broker address supplies folder evidence only when it matches the recorded address. */
+/** A different explicit broker address supplies no evidence about the recorded stack. */
+export function usesRecordedBroker(target: MeshTarget): boolean {
+  return target.source !== "flag-server" && target.source !== "flag-space-override"
+    || target.recordedServer !== undefined && brokerUrlKey(target.recordedServer) === brokerUrlKey(target.server);
+}
+
 export function targetAtFolder(root: string, target: MeshTarget): boolean {
-  return canonicalRoot(target.root) === canonicalRoot(root)
-    && (target.source !== "flag-server" && target.source !== "flag-space-override"
-      || target.recordedServer !== undefined && brokerUrlKey(target.recordedServer) === brokerUrlKey(target.server));
+  return canonicalRoot(target.root) === canonicalRoot(root) && usesRecordedBroker(target);
 }
 
 /** With no space-scoped pidfiles, a verified open stack or the local registration can name the
