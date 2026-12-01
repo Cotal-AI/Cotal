@@ -9,7 +9,7 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
   for (const raw of status.agents) {
     if (!raw || typeof raw !== "object" || typeof raw.space !== "string") throw new Error("Unsupported agent inventory.");
     if (raw.state === "unreadable") { unreadable.push(raw.space); continue; }
-    if (raw.state !== "read" || !Array.isArray(raw.agents) || raw.agents.length > 50) throw new Error("Unsupported agent inventory.");
+    if (raw.state !== "read" || !Array.isArray(raw.agents)) throw new Error("Unsupported agent inventory.");
     for (const a of raw.agents) {
       if (!a || ["name", "application", "cwd", "startedAt"].some(key => typeof a[key] !== "string") || !Number.isFinite(Date.parse(a.startedAt)) || !["running", "exited"].includes(a.state)) throw new Error("Unsupported agent inventory.");
       agents.push({ name: a.name, ...(typeof a.lifecycleUid === "string" ? { lifecycleUid: a.lifecycleUid } : {}), application: applicationName(a.application), ...(typeof a.model === "string" ? { model: a.model } : {}), space: raw.space, cwd: a.cwd, startedAt: a.startedAt, state: a.state });

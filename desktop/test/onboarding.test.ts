@@ -182,6 +182,11 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
       if (r.op === "spaces") return ok({ ...((options.otherProviderFailed || options.ownProviderFailed || options.oldDaemon) && r.refresh ? { refresh: "partial", ...(options.oldDaemon ? {} : { failedProviders: [options.ownProviderFailed ? COTAL_CLOUD_IDP : "https://hack.cotal.ai/api/auth"] }) } : {}), spaces: Array.from({ length: options.count ?? 1 }, (_, i) => ({ space: i ? "other" : "team", catalogId: i ? "sp_other" : "sp_team", label: i ? "Other team" : options.label ?? "My team", kind: !i && options.kind !== undefined ? options.kind : options.personal && !i ? "personal" : "team", role: "owner", mode: "user", idp: options.provider ?? COTAL_CLOUD_IDP })) });
       if (r.op === "name") return ok({ computer: r.name ?? "My computer" });
       if (r.op === "service-status") return ok({ state: options.serviceState ?? "disconnected" });
+      if (options.account?.spaces && Array.isArray(options.account.spaces) && options.account.spaces.some(row => row.windowsActivationDeferred === true)) {
+        const line = { id: "agent-reviewer", label: "reviewer", kind: "agent" };
+        if (r.op === "service") return ok({ availability: "running", version: "test", kind: "app", own: true, identityKnown: true, agents: [line.label], lines: [line] });
+        if (r.op === "restart") return ok(r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [line.label], lines: [line] });
+      }
       if (r.op === "service-disconnect") { connected = false; return ok({ state: "disconnected" }); }
       if (r.op === "login") {
         send({ v: 1, event: "login-prompt", prompt: { verificationUriComplete: "https://example.com/device?user_code=ABCD", userCode: "ABCD", expiresAt: new Date(now + 581000).toISOString() } }, 0);
@@ -1425,6 +1430,23 @@ test("Ready removes a space and adds another only after confirmation", async () 
     await a.click("connect"); assert.equal(a.calls.filter(r => r.op === "setup").at(-1)?.space, "other");
     await a.setup();
     assert.match(a.node("connected-spaces").textContent!, /Other team/);
+  } finally { a.dom.window.close(); }
+});
+
+test("deferred Windows space Restart uses the existing agent confirmation", async () => {
+  const a = await app({ installed: true, platform: "win32", account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "refused", lastRefusal: "private diagnostic", windowsActivationDeferred: true },
+  ] } });
+  try {
+    const button = a.doc.querySelector<HTMLButtonElement>('#connected-spaces [data-space="team"] button');
+    assert.equal(button?.textContent, "Restart background service");
+    button!.click(); await settle();
+    assert.equal(a.node("settings-panel").hidden, false);
+    assert.equal(a.node("service-manage-confirmation").hidden, false);
+    assert.equal(a.node("service-manage-agents").textContent, "reviewer");
+    assert.equal(a.calls.some(r => r.op === "restart" && r.confirm === true), false);
+    await a.click("service-manage-confirm");
+    assert.equal(JSON.stringify(a.calls.filter(r => r.op === "restart" && r.confirm === true)), JSON.stringify([{ op: "restart", confirm: true, agents: ["agent-reviewer"] }]));
   } finally { a.dom.window.close(); }
 });
 

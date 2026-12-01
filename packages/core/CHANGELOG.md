@@ -1,5 +1,22 @@
 # @cotal-ai/core
 
+## 0.192.0
+
+### Minor Changes
+
+- 514ac83: An agent's owner can read its harness's native controls (MCP servers, extensions, saved sessions and their history, checkpoints, tasks, accounts, rate limits, permission rules, hooks and settings) as typed rows with `native-controls`, act on an offered row with `native-action`, and read how far an action got with `native-action-state`. One action runs at a time per seat, and an action whose outcome is not known stays `unknown` until the harness settles it. No connector serves them yet; presence shows `nativeControls` and `nativeActions` flags and a `nativeControls` counter when one does.
+- e71774a: A person can list the saved sessions a harness keeps for a folder on their own Manager and fork one into a new agent. The Manager's new `harness-sessions` command (revision 59) names each session by a short-lived handle that `spawn`'s `resume` accepts, and lists the seat modes a connector offers in `launchOptions["seat-mode"]`, which `spawn` now checks before launch.
+
+### Patch Changes
+
+- 3190afb: Reject pattern repetition counts above 100,000 before they can stall pattern validation.
+- 80e3722: Add an opt-in structured Claude Code seat with session turns, images, approvals and events, while keeping the interactive terminal as the default.
+- 440df45: Saved-session handles now bind the native store and record they were listed from, two launches that name one handle at once start one agent, `harness-sessions` replies keep connector errors and native paths in the Manager's log, a live cursor or handle is never dropped early, and a preserved Manager's resume checks each seat mode again just before that seat launches.
+- 37a1e8f: Native controls are safer at their edges. A read that finishes after a native change keeps nothing, and admission keeps its own copy of what the owner saw. An action left `unknown` stays `unknown` until the harness settles it. A sign-in link expires on its own and follows one rule on both sides. No connector text reaches a reply or a log, and presence writes the native flag and its counter in one record and reads back only the counter.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+- 1686957: Retry the same checkpoint answer after an interruption without changing its original filing time.
+- 9affd39: Honor explicit ports in join links and keep credentials out of invalid link errors.
+
 ## 0.191.0
 
 ### Minor Changes

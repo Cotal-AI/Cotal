@@ -243,6 +243,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       ...serveEnv?.(agentHome),
       COTAL_OPENCODE_SERVER_URL: url,
       COTAL_OPENCODE_LINE: String(line),
+      COTAL_OPENCODE_VERSION: versionRaw,
       OPENCODE_SERVER_USERNAME: USERNAME,
       OPENCODE_SERVER_PASSWORD: SECRET,
       OPENCODE_DB: dbPath,

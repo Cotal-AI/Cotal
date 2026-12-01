@@ -3,7 +3,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, statSyn
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { execFileSync } from "node:child_process";
-import { registry, type Command } from "@cotal-ai/core";
+import { globalConfigDir, registry, type Command } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
 import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
@@ -19,7 +19,7 @@ import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
-import { findMesh, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
+import { connectorConfigDir, findMesh, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { captureWindowsGeneration, closeWindowsGeneration, windowsGenerationLifecycle } from "./update-generation-win32.js";
@@ -30,6 +30,7 @@ import { finishNativeStartupRollback, hasParkedNativeStartupRollback, withStartu
 import { observeExecutionVersion, selectExecutionProgram } from "../cotal.js";
 import { activateDeferredUpdate, declinedAgentStop } from "./update-deferred-activation.js";
 import { prepareRestoreFence } from "./update-restore-fence.js";
+import { windowsActivationDeferred } from "./update-windows-result.js";
 
 /** A reconcile child of a parent that said it waits after the child and prints the line. A parent
  *  from before that marker never waits there, so its child keeps the line. */
@@ -181,6 +182,25 @@ function reconcileInstalledLinuxPolicy(): void {
   catch { /* Unreachable or modified units retain their existing policy without failing update. */ }
 }
 
+function hostedUpdateStatus(reply: { ok: boolean; error?: string; data?: unknown }) {
+  if (!reply.ok) throw new Error(reply.error ?? "hosted Manager status did not answer");
+  return reply.data as { agentCount?: number; custody?: string; version?: unknown };
+}
+
+function olderHostedManagerSharesPrefix(manager: { instanceId?: string; space: string }, running: unknown, current: string): boolean {
+  if (connectorConfigDir() !== globalConfigDir() || running === current) return false;
+  const version = typeof running === "string" ? running : "at an unidentified version";
+  console.log(`Hosted Manager ${manager.instanceId} in ${manager.space} still runs Cotal ${version} on the shared prefix. Restart it after its agents finish their work, then run \`cotal update --self\` again.`);
+  return true;
+}
+
+function reportOfflineHostedAgents(blocked: readonly { space: string; describe: string }[]): boolean {
+  if (!blocked.length) return false;
+  const summary = blocked.map(row => `${row.space}: ${row.describe}`).join("; ");
+  console.log(`Leaving running agents on their existing Cotal version (${summary}). Retry the update once their work is finished and they have exited.`);
+  return true;
+}
+
 function refreshPinnedLauncher(): void {
   try {
     const installed = executionInstallRoot();
@@ -231,6 +251,18 @@ async function preflightUpdateReplacement(): Promise<void> {
   const paths = { state: join(homeCotalDir(), "daemon") };
   await withStartupReceiptForUpdate(paths, () => preflightInstalledDaemon(paths));
 }
+
+const spawnWithWindowsDeferral: typeof updateRuntime.spawnGlobal = (...args) => {
+  if (process.platform === "win32" && process.env.COTAL_AUTO_UPDATE === "1" && args[1] === "reconcile" && readUpdateRecovery()) {
+    const entry = logicalExecutionEntry();
+    const target = args[4].COTAL_UPDATE_TARGET_VERSION;
+    if (!entry || !target) throw new Error("the Windows automatic update has no verified CLI entry and version");
+    // The recovery journal blocks old watchers during replacement. Publish their durable
+    // deferral before that journal can clear, including after rollback or reconcile retry.
+    recordUpdateActivation(entry, target, windowsActivationDeferred);
+  }
+  return updateRuntime.spawnGlobal(...args);
+};
 
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
@@ -344,7 +376,7 @@ const composed: Command = { ...command, async run(args) {
       }
     }
   }
-  const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux",
+  const runtime = { ...updateRuntime, automaticGenerationWait: process.platform === "linux", spawnGlobal: spawnWithWindowsDeferral,
     claimGlobalUpdate: (root: string, onWait?: () => void) => claimGlobalNpmUpdateLock(root, { waitMs: 10 * 60_000, renew: true, onWait, ...(legacyRepair && root === interruptedChildRoot ? { repairAmbiguous: () => {
       const ancestors = new Set<number>();
       const unavailable = () => new CommandFailure("refused", "LIFECYCLE_BLOCKED", "The interrupted update cannot be recovered until the systemd user manager answers on the user bus. Run `cotal update --self` again when it is available.", {
@@ -632,8 +664,8 @@ const composed: Command = { ...command, async run(args) {
         const target = await resolveControlTarget({ space: manager.space }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
         return askManager({ versionSkew: (text: string) => text, roster: async () => [] }, manager.space, target.server, "managerStatus", undefined, target.auth, "owner", 3000, { instanceId: manager.instanceId });
       });
-      if (!reply.ok) throw new Error(reply.error ?? "hosted Manager status did not answer");
-      const status = reply.data as { agentCount?: number; custody?: string };
+      const status = hostedUpdateStatus(reply);
+      if (packageCheck === "offline" && !staged && olderHostedManagerSharesPrefix(manager, status.version, updateRuntime.version())) return "legacy";
       if (status.custody === "legacy" && status.agentCount !== 0) {
         const instanceId = manager.instanceId;
         const inventory = await withIdpSessionDir(homeCotalDir(), async () => {
@@ -688,7 +720,7 @@ const composed: Command = { ...command, async run(args) {
         if (await updateRuntime.reportRunningManager({ ...flags, space: entry.space }) === "legacy") return "legacy";
       }
     }
-    if (localVerdict === "legacy" || (packageCheck === "offline" && blockedAgents.length > 0)) return "legacy";
+    if (localVerdict === "legacy" || (packageCheck === "offline" && reportOfflineHostedAgents(blockedAgents))) return "legacy";
     if (blockedAgents.length) {
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       let consent = flags["stop-agents"] === true && process.env.COTAL_AUTO_UPDATE !== "1";

@@ -14,7 +14,7 @@ import { CommandFailure, findMesh, isCommandFailure } from "@cotal-ai/workspace"
 import { withAppMutation } from "./agent-app-admission.js";
 import { queryDaemon, type QueryOptions } from "./client.js";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
-import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartInstalled } from "./install.js";
+import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartWindowsInstalled } from "./install.js";
 import { nativeRun } from "./install-native-run.js";
 
 export interface ServiceLine {
@@ -320,16 +320,10 @@ function restartSystemd(unit: string, unitPath: string): void {
   }
 }
 
-/** One native restart under the lock already held. The daemon unit is Restart=always, so this does not disable it and does not record a stop.
- *  The per-space unit's Restart=no is a different unit. Windows uses restartInstalled, which proves the replacement
- *  before it returns and does not take this lock. Linux and macOS restart here, because restartInstalled would take the lock again.
- *  The stopped-by-you marker is cleared only after that restart is confirmed and automatic start still reads on.
- *  A restart that does not finish leaves a stop the person made, and this path never writes one. */
+/** Restart the recorded service under the lock already held by the desktop operation. */
 async function restartNative(paths: DaemonPaths, home: string | undefined): Promise<string> {
   if (process.platform === "win32") {
-    const started = await restartInstalled(paths, home);
-    clearPersonStop(paths);
-    return started.unit;
+    return (await restartWindowsInstalled(paths, home)).unit;
   }
   const recorded = recordedUnit(paths, home);
   if (!recorded.service && process.platform === "linux") {

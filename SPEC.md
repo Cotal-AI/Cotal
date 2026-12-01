@@ -476,7 +476,7 @@ Presence is a per-space directory keyed by instance id. NATS binding: JetStream 
 | `agentEndpoint` | `PresenceAgentEndpoint` | MAY | `{ interrupt, turn, images, usage, setModel?, sent?, steer?, options?, setOption?, nativeControls?, nativeActions? }`, four required booleans and optional ones: which `agent` endpoint commands this process serves now (§13.22). `interrupt` and `turn` are true only while the connector would accept that call, `images` only with `turn` and when the harness takes images, `usage` only while the connector reports the harness's usage, `setModel` only while the connector can switch the harness's model, `sent` only while the process keeps a read-back copy of what its owner sent it, `steer` only while the connector resolves displayed runs to native turns and hands words over with the harness's own expected-turn guard, `options` only while the connector reads the harness's settings, `setOption` only while it also writes them, `nativeControls` only while the connector reads at least one native control kind on a mesh that authenticates the owner, and `nativeActions` only while it also carries out at least one native action. A false flag means that call answers `unimplemented`, or `{ supported: false }` for `usage`. A process that predates a flag omits it, and a reader reads its absence as false. It follows what the connector runs at the moment, so it can change within a lifecycle, and the process writes presence when it does. Present under the same gate as `prompts`, with all four flags false when the process serves the endpoint and runs none of them. An offline record omits it. Absent means the process serves none of them. It carries no authority: a caller still gets the endpoint's own answer |
 | `sent` | `PresenceSent` | MAY | `{ waiting, seq }`, what this process's read-back store holds (§13.22): `waiting` counts the items it holds `queued`, the launch's first command included, and `seq` is the store's, which moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. It restarts with the store, so it means something only together with `runtime.id`. It carries no item and no authority. An offline record omits it. A reader learns from it that it should read `sent` |
 | `options` | `PresenceOptions` | MAY | `{ seq }`, the agent's settings counter (§13.22): it moves on every change `options` would show, including when a write is left unsettled and when one settles. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.options` is true: the process removes it when it stops serving `options` and shows it again when it serves `options` again. An offline record omits it. It carries no setting and no authority |
-| `nativeControls` | `PresenceNativeControls` | MAY | `{ seq }`, the agent's native controls counter (§13.22): it moves on every native change the connector detects and every change of an action's state. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.nativeControls` is true. An offline record omits it. It carries no row, no state, no URL and no authority. A harness whose changes the connector cannot detect still moves it on its own actions only, so a reader also reads again when it opens a panel, after a write settles, on an explicit refresh and after it reconnects |
+| `nativeControls` | `PresenceNativeControls` | MAY | `{ seq }`, the agent's native controls counter (§13.22): it moves on every native change the connector detects and every change of an action's state. It restarts with the runtime, so it means something only together with `runtime.id`. Present under the same gate as `prompts`, and exactly while `agentEndpoint.nativeControls` is true: the process writes the flag and the counter in one record. An offline record omits it. It carries `seq` and nothing else: no row, no state, no URL and no authority. A reader keeps only `seq`, and drops the counter from a record whose `agentEndpoint.nativeControls` is not true. A harness whose changes the connector cannot detect still moves it on its own actions only, so a reader also reads again when it opens a panel, after a write settles, on an explicit refresh and after it reconnects |
 | `ts` | number | MUST | epoch ms of last heartbeat |
 
 `AgentCard`:
@@ -4263,6 +4263,14 @@ incarnation (advanced epoch) refuses old-epoch grants, and a same-name successor
 
 ### 13.7 Contracts and discovery
 
+Manager revision 60 adds optional `resumeVersion: 3` to `prepare-preservation`. A coordinator
+sends it only when its fetched input contract accepts it. A Manager requires this declaration
+before it prepares a cut with more than 50 seats. Such cuts carry a `cotal-manager-resume/v3`
+inventory and a version 2 local resume descriptor. Smaller cuts keep their existing format.
+Manager `status` may include `slotLimit` for an unfiltered caller: the startup `maxAgents`, an
+`aboveLimit` boolean, and an optional `warning` about the saved setting. The limit governs new
+spawns, not activation of retained seats.
+
 **Clusters.** An endpoint's surface is a set of composable **capability clusters**, each
 `{ urn, revision, attributes[], commands[], events[] }`:
 
@@ -4497,8 +4505,9 @@ refs) or referencing other contract-store artifacts **by digest** only. `$id`/`$
 MUST NOT occur. Contract identity is the **closure digest** (above): the digest of the
 manifest naming the complete resolved closure, not of the root document alone. Registration-time bounds (loud `contract-invalid`, distinct from
 invocation-time `bad-request`): document ≤ 256 KiB, closure ≤ 1 MiB, nesting ≤ 32, ref chain
-≤ 32, bounded pattern complexity, compile/validation time budgets, and a bounded compiled-schema cache (reference: 256-entry LRU) (§13.8). Runtime
-validation at the serving boundary is mandatory: args before any effect, replies against the
+≤ 32, bounded pattern complexity, compile/validation time budgets, and a bounded compiled-schema cache (reference: 256-entry LRU) (§13.8).
+Explicit repetition counts in schema patterns MUST NOT exceed 100,000.
+Runtime validation at the serving boundary is mandatory: args before any effect, replies against the
 output schema. Authoring tooling is free (the reference implementation authors in Zod); the
 wire artifact and validation semantics are the JSON Schema documents themselves.
 **Every command declares BOTH an input and an output schema**: a side with no payload
@@ -6466,8 +6475,10 @@ An open broker provides no such isolation. A writer may publish only its own pri
 Publication is on by default where the connector maps payloads. Withholding MUST preserve the
 ordinary tool start, end and result-status events. A space policy requiring withholding MUST NOT
 be weakened by a seat. Cotal's registered tool inputs and results MUST be excluded by tool identity,
-not by scanning their text. Native connector mapping and qualification determine which other tools
-are supported; this revision does not claim complete connector coverage.
+not by scanning their text. Exclusion uses the bare tool name regardless of the MCP server name, so
+tools that share a registered Cotal tool's name are excluded as well. Native connector mapping and
+qualification determine which other tools are supported; this revision does not claim complete
+connector coverage.
 
 The reference emitter bounds the encoded frame by the live broker maximum and the positive
 `max_msg_size` and `max_bytes` limits of the payload stream, which requires one replica. If a frame
@@ -6807,7 +6818,7 @@ validators of §13.2, so `<pUid>` is a lifecycle UID and no row can name the sen
 | Mint | Serve rows | Caller rows |
 | --- | --- | --- |
 | User-auth, ledger row of kind `managed-agent` | yes | none |
-| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe`, `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and `set-option`, and the reply read |
+| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 11 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action` and `native-action-state`, and the reply read |
 | Static `agent` mint | yes, unless the issuance it renews was made without them (§13.15) | none |
 | Static `agent-caller` mint | no | the same `owner` rows and the reply read |
 | Open mesh | no rows exist | |
@@ -7627,7 +7638,14 @@ renders: each action at most once in a row and of the row's kind; a `catalog` MC
 `limit`; each row id at most once in a page.
 
 `revision` names one kind's view in this runtime. A detectable native change makes every earlier
-revision stale and forgets every cursor. `native-action` names the revision it was offered under,
+revision stale and forgets every cursor, and so does a serve that stops or starts: a read still in
+flight then answers `failed-precondition`, `not-executed`, and leaves no cursor and no view behind. A
+revision is never reissued after a change, even when the connector names the same view again. A
+`history` page belongs to the `sessions` view its `resourceId` came from, and a changed `sessions`
+view ends its paging. Of two first pages of one kind, the one requested later holds admission; the
+other answers `failed-precondition`. The agent validates a whole page and measures the reply before it
+keeps any cursor or view of it, and keeps its own copy of each row's offers and choices, so a row
+the connector changes afterwards changes nothing it admits. `native-action` names the revision it was offered under,
 and is refused before the harness is asked, `not-executed`, and without binding its key:
 
 | Case | Result |
@@ -7637,8 +7655,8 @@ and is refused before the harness is asked, `not-executed`, and without binding 
 | The mesh does not authenticate the owner, or the connector serves no native controls now | `unimplemented` |
 | The agent is stopping | `unavailable` |
 | `key` names an earlier action with another action, resource, revision or args | `bad-request` |
-| `key` names an earlier action, from another envelope | `failed-precondition`; its state stays readable |
-| `key` names an earlier action, from the same envelope | that action's current state, `ok` |
+| `key` names an earlier action, from another envelope or another caller | `failed-precondition`; its state stays readable |
+| `key` names an earlier action, from the same caller triple and the same envelope `id` | that action's current state, `ok` |
 | The connector does not carry out this action | `unimplemented` |
 | The runtime holds 256 action records | `resource-exhausted` |
 | `revision` is not the latest view of the action's kind | `failed-precondition` |
@@ -7668,13 +7686,21 @@ type NativeActionState =
 
 `code` is one of `bad-request`, `not-found`, `failed-precondition`, `permission-denied`,
 `unavailable`, `unimplemented` and `resource-exhausted`; `reason` is one line of 1 to 240 code
-points. The agent waits at most 10 s for the harness: an action it has not answered by then reads
-`unknown`, and a later native outcome moves it to `applied` or `refused`. `applying` and
-`authorizing` move the same way. `url` is an `https` URL of at most 2048 bytes, with no user info
-and no fragment, that the owner opens once to sign in on the agent's host; it appears only in a
-`native-action` or `native-action-state` reply, never in presence, a log, an event or a message, and
-once `expiresAt` passes, at most 300 s after it was issued, the state reads `unknown` and the URL is
-gone. A `preview` changes nothing and expires within 120 s; `checkpoint-restore` takes its key.
+points, the agent's own, never the harness's words. The agent waits at most 10 s for the harness:
+an action it has not answered by then reads `unknown`, a later answer to the hand-over changes
+nothing, and only a later native outcome moves it to `applied` or `refused`. `applying` and
+`authorizing` move the same way. A hand-over answer the agent cannot check (an expiry that is not a
+time, a preview without a boolean `restorable`, a link that breaks the rule below) reads `unknown`.
+No reply, refusal message or log line carries connector text: an error, a refusal reason or a
+reason the connector serves nothing now stays with the connector.
+
+`url` matches `^https://[A-Za-z0-9\[-][!$-?A-~]*$` and is at most 2048 bytes: lowercase `https`,
+then printable ASCII with no `"`, no `#` (no fragment) and no `@` (no user info). The agent
+and every reader check this same rule. The owner opens it once to sign in on the agent's host. It
+appears only in a `native-action` or `native-action-state` reply, never in presence, a log, an event
+or a message. Once `expiresAt` passes, at most 300 s after it was issued, the state becomes
+`unknown`, the URL is gone and the presence counter moves, whether or not anyone read it. A
+`preview` changes nothing and expires within 120 s; `checkpoint-restore` takes its key.
 `native-action-state` answers the current state of a key this runtime holds, and `not-found` for one
 it does not. A caller whose `native-action` reply was lost reads it there on the same runtime, and
 never sends the action again under a new key. Records last as long as the runtime, settled ones
@@ -7751,7 +7777,8 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
 
 **Saved sessions before launch.** A launcher lists the saved sessions a harness keeps for a directory,
 and forks one into a new agent, through the Manager that launches it. Both are part of the Manager
-contract, revision 59 (§13.6).
+contract, revision 59 (§13.6). A connector lists sessions only when it implements `Connector.sessions`.
+For any other connector the read answers `supported: false`.
 
 The Manager command `harness-sessions` is an untargeted ephemeral read with capability
 `manager.sessions.read`. It MUST be minted only into a `manager-caller` view issued from an
@@ -7781,17 +7808,34 @@ the seat as the local `pty` child it lists only the default. `items` are the ses
 keeps for exactly that directory in the store a seat started there would read, newest first. A
 `title` is text with control characters removed, at most 120 code points. `updatedAt` is an RFC 3339
 UTC time with milliseconds, absent when the harness gives none. No reply carries a harness session
-id, a path or a transcript. `supported: false` says why the connector offers none. A connector that
-did not answer is `unavailable`, never an empty list. A longer list carries `nextCursor`; a request
-that passes it with the same caller, `agent` and `cwd` receives the next page, once, within 120 s,
-and any other use is `not-found`. The read starts no model and changes no saved state.
+id, a path or a transcript. A Manager MUST replace a title that contains the session id, the
+canonical `cwd`, the connector's store identity or the host's home directory. `supported: false` says
+why the connector offers none, in the Manager's own words. A connector that did not answer is
+`unavailable`, never an empty list. A connector's rejection text and its own `supported: false`
+reason MUST NOT reach a reply; the Manager keeps them in its host log. A refused `cwd` names only the
+value the caller sent. A longer list carries `nextCursor`; a request that passes it with the same
+caller, `agent` and `cwd` receives the next page, once, within 120 s, and any other use is
+`not-found`, including a `cwd` that does not resolve. The Manager checks the cursor, its caller and
+its `agent` before it resolves `cwd`, and a refused use leaves the cursor its page. A Manager MUST NOT
+drop a live handle or cursor before its 120 s end: a listing that would hold more than the Manager
+keeps is refused `resource-exhausted`, `not-executed`, and issues nothing. The read starts no model
+and changes no saved state.
+
+A connector's listing names the native store it read, a string that stays the same for the same
+store and differs for any other, and each session's revision in that store, which changes on any
+write to the record. Neither leaves the Manager's host. A listing without a store identity is
+`internal`.
 
 `handle` is `ncs1_` followed by 24 to 96 base64url characters, opaque to the caller. A `spawn` whose
 `resume` starts with `ncs1_` names a handle. Before anything is provisioned, the Manager MUST resolve
 it to the session it was issued for only when that same Manager process issued it within 120 s, to
 the same caller triple, for the connector and canonical `cwd` the spawn resolves, and either no
 spawn request took it or this same request took it. The Manager MUST then list the connector's
-sessions again and refuse when that session is gone or its `updatedAt` changed. Every refusal is
+sessions again and refuse when the listing names another store or none, or that session is gone, or
+its revision or `updatedAt` changed. The Manager claims the handle for the request before that
+listing and, after it, MUST check again that the handle is still held, still claimed by this request
+and not expired, so two requests at once never both resolve it and a listing that ends after the
+120 s refuses. A listing that failed releases a claim the same request made. Every refusal is
 `failed-precondition`, `not-executed`, and MUST NOT fall back to reading the value as a session id.
 The resolved id forks as any `resume` does: the source session is not written. A Manager that
 restarts holds no handle. A `resume` that does not start with `ncs1_` is unchanged.
@@ -7799,7 +7843,8 @@ restarts holds no handle. A `resume` that does not start with `ncs1_` is unchang
 A `spawn` that names `launchOptions["seat-mode"]` MUST be refused before anything is provisioned
 when the connector lists no seat modes or does not list that value, and when the value is not the
 default and the runtime does not run the seat as the local `pty` child. A preserved-Manager resume
-checks the same. A spawn that names no seat mode keeps the connector's default. The connector
+checks the same at preflight and again just before each seat launches, against the connector and
+runtime as they are then. A spawn that names no seat mode keeps the connector's default. The connector
 consumes the value and never passes it to the harness as an argument.
 
 **Reader rules.**
@@ -9047,6 +9092,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
 | 2026-11-30 | **`options` and `set-option` on the `agent` endpoint (§6, §13.21, §13.22), additive.** The `agent` cluster advances to revision 10 with the owner-only `options` (`agent.options.read`) and `set-option` (`agent.options.write`): the harness's session settings, read fresh from the connector, and one write at a time in turn with `set-model`. A write the harness has not answered shows as `unsettled` until its own late answer. Presence `agentEndpoint` gains optional `options` and `setOption` flags, and a new `options: { seq }` field moves on every change a read would show. The earlier commands and their digests are unchanged. |

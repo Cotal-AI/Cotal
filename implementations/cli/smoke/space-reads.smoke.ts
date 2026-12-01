@@ -363,6 +363,59 @@ function checkConfigScope(live: string): void {
     readFileSync(project, "utf8") === "replacement file\n", shown(forgot));
 }
 
+if (process.platform === "linux" || process.platform === "darwin") {
+  const space = "pid-path-conflict", project = mkdtempSync(join(home, "pid-project-")), path = join(project, ".cotal", "nats.pid");
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "keep"), "fixture");
+  recordMesh({ space, root: project, server: DEAD, mode: "open", origin: "up", ts: new Date().toISOString() });
+  const saved = registryFiles();
+  for (const command of ["ps", "history"]) {
+    const r = json([command, "--space", space]);
+    check(`${command} identifies a directory at the broker PID path`, r.status === 2 && r.env?.error?.code === "CONFLICT"
+      && r.env.error.cause?.code === "EISDIR" && r.env.target?.space === space && r.env.target?.root === project
+      && r.env.error.message.includes(path) && r.env.error.remedy?.includes("inspect"), shown(r));
+  }
+  check("refusal preserves the directory and registration", readFileSync(join(path, "keep"), "utf8") === "fixture" && JSON.stringify(registryFiles()) === JSON.stringify(saved));
+  removeMesh(space);
+}
+
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const space = "access-roster", parent = mkdtempSync(join(home, "roster-parent-")), project = join(parent, "project");
+  mkdirSync(project, { mode: 0o700 });
+  recordMesh({ space, root: project, server: DEAD, mode: "open", origin: "up", ts: new Date().toISOString() });
+  const saved = registryFiles();
+  for (const blocked of [project, parent]) {
+    chmodSync(blocked, 0o000);
+    try {
+      const denied = json(["ps", "--space", space]);
+      check("denied traversal during broker PID lookup is a permission refusal and preserves the registration",
+        denied.status === 2 && denied.env?.error?.code === "PERMISSION_DENIED" && denied.env.error.cause?.code === "EACCES" &&
+        denied.env.target?.space === space && denied.env.error.message.includes(join(project, ".cotal", "nats.pid")) &&
+        denied.env.error.remedy.includes("enter its parent directories") && JSON.stringify(registryFiles()) === JSON.stringify(saved), shown(denied));
+    } finally { chmodSync(blocked, 0o700); }
+  }
+  const restored = json(["ps", "--space", space]);
+  check("restoring directory access gives the usual stopped-broker advice", restored.status === 2 && restored.env?.error?.code === "TARGET_UNAVAILABLE" && restored.env.error.remedy.includes("cotal up"), shown(restored));
+  removeMesh(space);
+}
+
+{
+  const { createSpaceAuth, mintCreds, newIdentity } = await import("@cotal-ai/core");
+  const space = "external-read", creds = join(home, "external-observer.creds");
+  writeFileSync(creds, await mintCreds(await createSpaceAuth(space), newIdentity(), "observer"), { mode: 0o600 });
+  const flags = ["--space", space, "--server", DEAD];
+  const open = json(["who", ...flags]);
+  check("an unreachable unregistered address calls for checking that broker", open.status === 2 && open.env?.error?.code === "TARGET_UNAVAILABLE" && open.env.error.remedy === "check that address and that a broker runs there", shown(open));
+  for (const command of [["who"], ["history", "general"]]) {
+    const keyed = json([...command, ...flags, "--creds", creds]);
+    check(`${command[0]} reports the same unreachable address when a credential file was supplied`, keyed.status === 2 && keyed.env?.error?.code === "TARGET_UNAVAILABLE" && keyed.env.error.message === open.env?.error?.message, shown(keyed));
+    check(`${command[0]} preserves the explicitly requested space as its only target field`, JSON.stringify(keyed.env?.target) === JSON.stringify({ space }) && open.env?.target?.space === space, shown(keyed));
+    check(`${command[0]} does not suggest starting a local stack for the broker that did not answer`, keyed.env?.error?.remedy === open.env?.error?.remedy && !keyed.env?.error?.remedy?.includes("cotal up"), shown(keyed));
+  }
+  const unnamed = json(["who", "--server", DEAD, "--creds", creds]);
+  check("an unregistered broker and no named space do not invent a target", unnamed.status === 2 && unnamed.env?.error?.code === "TARGET_UNAVAILABLE" && unnamed.env.target === null, shown(unnamed));
+}
+
 const brokerPort = await freePort();
 const LIVE = `nats://127.0.0.1:${brokerPort}`;
 const broker = spawn("nats-server", ["-a", "127.0.0.1", "-p", String(brokerPort), "-sd", mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN))], { stdio: "ignore" });
@@ -731,6 +784,50 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
   if (selected !== undefined) setCurrent(selected);
   rmSync(file);
   check("those refusals changed nothing: alpha is registered, the selection is kept and zeta was not prepared", findMesh("alpha") !== undefined && getCurrent() === selected && !existsSync(join(elsewhere, ".cotal")), { selected, now: getCurrent() });
+}
+
+// A trust file cannot be repaired through a registered path occupied by a regular file.
+{
+  const space = "static-root-check", root = join(home, "registered-project");
+  writeFileSync(root, "fixture-blocker");
+  recordMesh({ space, server: DEAD, root, mode: "auth", origin: "manual", ts: new Date().toISOString() });
+  try {
+    const read = () => json(["who", "--space", space]);
+    const blocked = read(), error = blocked.env?.error;
+    check("a blocked static-auth root names the project path and its directory remedy", blocked.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
+      error.message.includes(root) && error.message.includes("is not a directory") && error.remedy.includes("restore the original project directory") && !error.remedy.includes("trust file"), shown(blocked));
+    check("the read preserves the blocking file and registration", readFileSync(root, "utf8") === "fixture-blocker" && findMesh(space)?.root === root);
+    renameSync(root, `${root}-blocker`);
+    mkdirSync(root);
+    for (const command of ["who", "ps"]) {
+      const restored = json([command, "--space", space]), error = restored.env?.error;
+      check(`${command} reports a missing static seed with a separate recovery for this project`, restored.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
+        error.message.includes("seed") && !/restore/i.test(error.message) && error.remedy?.includes(join(root, ".cotal", "auth")) && /restore/i.test(error.remedy) &&
+        restored.env?.target?.space === space && restored.env.target.root === root, shown(restored));
+    }
+  } finally { removeMesh(space); }
+}
+
+// Losing the broker half of static trust does not make the matching account a foreign one.
+{
+  const { createSpaceAuth, createSpaceAccountAuth } = await import("@cotal-ai/core");
+  const { authDir, saveBrokerAuth, saveSpaceAccountAuth } = await import("@cotal-ai/workspace");
+  for (const command of ["who", "whoami"]) {
+    const space = `partial-${command}`, root = join(home, space), dir = authDir(root);
+    const trust = await createSpaceAuth(space);
+    saveSpaceAccountAuth(dir, trust);
+    if (command === "whoami") saveSpaceAccountAuth(dir, await createSpaceAccountAuth(trust, "other-account"));
+    recordMesh({ space, server: DEAD, root, mode: "auth", origin: "up", ts: new Date().toISOString() });
+    try {
+      const denied = json([command, "--space", space]), error = denied.env?.error;
+      check(`${command} refuses incomplete static trust and keeps the matching registration`, denied.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" &&
+        error.remedy?.includes("broker trust") && findMesh(space)?.root === root, { status: denied.status, code: error?.code });
+      saveBrokerAuth(dir, trust);
+      const repaired = json(["whoami", "--space", space]);
+      check(`${command}: restoring matching broker trust recovers the signer without re-registering`, repaired.status === 0 && repaired.env?.target?.space === space &&
+        repaired.env.result?.identity?.kind === "space-signer", { status: repaired.status, code: repaired.env?.error?.code });
+    } finally { removeMesh(space); }
+  }
 }
 
 // The broker and the listener would keep the process alive past the last cell.

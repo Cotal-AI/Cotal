@@ -1,5 +1,13 @@
 # @cotal-ai/connector-codex
 
+## 0.192.0
+
+### Patch Changes
+
+- d5b1509: A Codex launch with a reasoning variant now starts when the host's model catalog lists a model with no reasoning levels, instead of refusing the whole catalog as unreadable.
+- 32eb7a8: Show the reason when `cotal_connect` fails during CLI startup or the account service rejects the computer's sign-in.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+
 ## 0.191.0
 
 ### Minor Changes

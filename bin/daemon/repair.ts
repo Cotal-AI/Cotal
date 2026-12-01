@@ -19,9 +19,11 @@ import { CommandFailure } from "@cotal-ai/workspace";
 import type { DaemonPaths, PeerPid, PeerUid } from "./endpoint.js";
 import { EndpointRefusal } from "./endpoint.js";
 import { managerViaDaemon, queryDaemon } from "./client.js";
-import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, restartInstalled, startInstalled } from "./install.js";
 import { refuseTemporaryEntry, thisCopyTemporary, temporaryCopy } from "./temporary-copy.js";
-import { unitReceiptFile } from "./install-receipt.js";
+import { answeringAt, applyInstall, applyMove, installationOwner, installedDaemonIdentity, planServiceReceiptRecovery, preflightInstalledDaemon, restartInstalled, restoreServiceReceipt, resumeSourceEdit, startInstalled } from "./install.js";
+import { pendingServiceSourceEdit } from "./install-source-edit.js";
+import { InvalidServiceReceipt, unitReceiptFile } from "./install-receipt.js";
+import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import type { AgentAppResult } from "./desktop-agent-apps.js";
 import type { DaemonStatus, HostedManager } from "./protocol.js";
@@ -99,6 +101,8 @@ export interface RepairProbe {
   readonly service:
     | { readonly kind: "none" }
     | { readonly kind: "this" }
+    | { readonly kind: "record"; readonly digest: string }
+    | { readonly kind: "source-edit"; readonly digest: string }
     /** `temporary`: the other copy is under App Translocation or on a read-only volume (`temporaryCopy`). */
     | { readonly kind: "other"; readonly installed: string; readonly entry: string; readonly version?: string; readonly missing?: boolean; readonly temporary?: boolean }
     /** The service record could not be verified, so nothing about it can be changed safely. */
@@ -142,7 +146,17 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
   const { status, unknown } = await readStatus(opts);
   const here = thisCopyTemporary() ? { thisTemporary: true as const } : {};
-  if (!preflightInstalledDaemon(opts.paths, opts.daemonHome)) return { status, statusUnknown: unknown, service: { kind: "none" }, ...here };
+  const edit = pendingServiceSourceEdit(opts.paths);
+  if (edit) return { status, statusUnknown: unknown, service: { kind: "source-edit", digest: edit }, ...here };
+  try {
+    if (!preflightInstalledDaemon(opts.paths, opts.daemonHome)) return { status, statusUnknown: unknown, service: { kind: "none" }, ...here };
+  } catch (error) {
+    if (!(error instanceof InvalidServiceReceipt)) throw error;
+    const application = process.platform === "linux" ? await discoverDesktopApplicationPath() : undefined;
+    const receipt = planServiceReceiptRecovery(opts.paths, opts.daemonHome, application?.path);
+    if (!receipt) throw error;
+    return { status, statusUnknown: unknown, service: { kind: "record", digest: receipt.unitSha256 }, ...here };
+  }
   const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);
   if (identity.same) return { status, statusUnknown: unknown, service: { kind: "this" }, ...here };
   return { status, statusUnknown: unknown, ...here, service: { kind: "other", installed: identity.installed, entry: identity.installedEntry, version: status?.version ?? packageVersion(identity.installedEntry), ...(existsSync(identity.installedEntry) ? {} : { missing: true }), ...(temporaryCopy(identity.installedEntry) ? { temporary: true } : {}) } };
@@ -186,6 +200,8 @@ const temporaryHere: RepairStep = { step: "service-owner", outcome: "cannot", ac
 /** The service step: is the background service installed by this installation? */
 function ownerStep(probe: RepairProbe, version: string): RepairStep {
   const { status, service } = probe;
+  if (service.kind === "source-edit") return { step: "service-owner", outcome: "fix", found: "A change to the background service did not finish.", change: "Finish the change without stopping the background service." };
+  if (service.kind === "record") return { step: "service-owner", outcome: "fix", found: "Cotal couldn't read its background service record.", change: "Restore the record without stopping the background service." };
   if (service.kind === "unverified") return { step: "service-owner", outcome: "cannot", action: "reinstall", found: "Cotal can't confirm the background service on this computer is the one it set up, so Repair won't change it. Download Cotal and install it again to replace the service." };
   if (service.kind === "none") {
     // Started by hand or by a container, with no unit to stop: nothing here can stop it safely.
@@ -298,8 +314,8 @@ export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
   });
 }
 
-function digestOf(steps: readonly RepairStep[]): string {
-  return createHash("sha256").update(JSON.stringify(steps.map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected })))).digest("hex");
+function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
+  return createHash("sha256").update(JSON.stringify(steps.map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected })))).update(recordDigest ?? "").digest("hex");
 }
 
 /** The spaces and the account one request may act on. */
@@ -317,13 +333,14 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
     if (step.step === "account") return step.space === scope.idpUrl ? [step] : [];
     return [step];
   });
-  return { digest: digestOf(steps), steps };
+  return steps.length === plan.steps.length && steps.every((step, index) => step === plan.steps[index]) ? plan : { digest: digestOf(steps), steps };
 }
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string): RepairPlan {
   const { status } = probe;
   const owner = ownerStep(probe, version);
+  if (probe.service.kind === "record" || probe.service.kind === "source-edit") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status), ...accountSteps(status)];
   return { digest: digestOf(steps), steps };
 }
@@ -405,7 +422,8 @@ export async function startSpaces(step: RepairStep, read: () => Promise<DaemonSt
 /** Run the plan the person approved. Refuses when the computer changed since that plan. */
 export async function applyRepair(opts: RepairOptions & { readonly digest: string; readonly consent: readonly RepairConsent[]; readonly throwOnFailure?: boolean; readonly onFailure?: (error: unknown) => void; readonly scope?: RepairScope }): Promise<RepairResult> {
   const scoped = (plan: RepairPlan) => opts.scope ? scopePlan(plan, opts.scope) : plan;
-  const plan = scoped(await planRepair(opts));
+  const probe = await probeRepair(opts);
+  const plan = scoped(planFrom(probe, opts.version));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
@@ -413,7 +431,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   // The agent-app admission gate covers every step that changes the service, so no agent-app install,
   // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
   // goes through the agent-app routing, which takes the same gate itself, so it runs between them.
-  const done = await runSteps(plan.steps, step => fix(opts, step), opts.report, error => { failure = error; },
+  const done = await runSteps(plan.steps, step => fix(opts, step, probe.service), opts.report, error => { failure = error; },
     run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.
   if (failure !== undefined) opts.onFailure?.(failure);
@@ -432,7 +450,16 @@ export function pickupOutcome(result: AgentAppResult): string {
   throw new Error("the background service did not confirm it picked up your agent apps");
 }
 
-async function fix(opts: RepairOptions, step: RepairStep): Promise<string> {
+async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"]): Promise<string> {
+  if (step.step === "service-owner" && service.kind === "source-edit") {
+    await resumeSourceEdit(opts.paths, opts.daemonHome, service.digest);
+    return "The background service record was checked after the interrupted change.";
+  }
+  if (step.step === "service-owner" && service.kind === "record") {
+    const application = process.platform === "linux" ? await discoverDesktopApplicationPath() : undefined;
+    restoreServiceReceipt(opts.paths, opts.daemonHome, service.digest, application?.path);
+    return "The background service record was restored.";
+  }
   if (step.step === "service-owner" && step.consent === "takeover") {
     // The new service's startup never takes the admission gate, so waiting for it to answer cannot deadlock.
     const identity = installedDaemonIdentity(opts.paths, opts.daemonHome);

@@ -105,20 +105,18 @@ export async function openAgentEndpoint(
   let closing: Promise<void> | undefined;
   const showServed = (): void => {
     if (closing) return;
-    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags(), ...native.flags() }).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    // The native flags and the native counter go out in one presence record (SPEC §6), so no reader
+    // sees the flag without its counter or a counter beside a false flag.
+    const nativeFlagsNow = native.flags();
+    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags(), ...nativeFlagsNow },
+      nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
     // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
     showOptions();
-    showNative();
   };
   showOptions = (): void => {
     if (closing) return;
     const cursor = options.flags().options ? { seq: options.seq } : undefined;
     ep.setOptionsPresence(cursor).catch((e) => warn(`presence does not show the settings counter: ${(e as Error).message}`));
-  };
-  const showNative = (): void => {
-    if (closing) return;
-    const cursor = native.flags().nativeControls ? { seq: native.seq } : undefined;
-    ep.setNativeControlsPresence(cursor).catch((e) => warn(`presence does not show the native controls counter: ${(e as Error).message}`));
   };
   // A native change can also change whether the connector serves native controls now, so it
   // derives both flags again, and the counter with them.
