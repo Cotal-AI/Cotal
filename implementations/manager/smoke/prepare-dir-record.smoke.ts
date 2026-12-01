@@ -75,8 +75,8 @@ const digest = canonicalArgsDigest({ url: "https://example.com/app.git", branch:
 cell("digest: argument order does not change it", digest === canonicalArgsDigest({ name: "app", branch: "main", url: "https://example.com/app.git" }));
 cell("digest: a changed value changes it", digest !== canonicalArgsDigest({ url: "https://example.com/app.git", branch: "dev", name: "app" }));
 
-cell("reasons: the list is the eight agreed reasons", JSON.stringify(PREPARE_DIR_REASONS) === JSON.stringify(
-  ["tool-missing", "access-refused", "ref-not-found", "unreachable", "folder-not-empty", "unavailable", "path-not-allowed", "timed-out"]));
+cell("reasons: the list is the nine agreed reasons", JSON.stringify(PREPARE_DIR_REASONS) === JSON.stringify(
+  ["tool-missing", "access-refused", "ref-not-found", "unreachable", "folder-not-empty", "source-failed", "unavailable", "path-not-allowed", "timed-out"]));
 const refusal = new FolderSourceRefusal("ref-not-found", "no such branch");
 cell("refusal: a source refusal carries its reason and detail", refusal instanceof Error && refusal.reason === "ref-not-found" && refusal.detail === "no such branch");
 cell("refusal: a reason only the Manager decides is refused", throws(() => new FolderSourceRefusal("timed-out" as never, "x")));

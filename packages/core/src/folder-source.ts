@@ -6,7 +6,7 @@
  */
 import type { Extension } from "./registry.js";
 
-const SOURCE_REFUSAL_REASONS = ["tool-missing", "access-refused", "ref-not-found", "unreachable", "folder-not-empty"] as const;
+const SOURCE_REFUSAL_REASONS = ["tool-missing", "access-refused", "ref-not-found", "unreachable", "folder-not-empty", "source-failed"] as const;
 
 /** Why a source refused, as it throws it in a {@link FolderSourceRefusal}. */
 export type SourceRefusalReason = (typeof SOURCE_REFUSAL_REASONS)[number];
@@ -49,7 +49,10 @@ export interface FolderSource extends Extension {
   abandon(request: { path: string; signal: AbortSignal }): Promise<void>;
 }
 
-/** What a source throws when it refuses. `detail` is short and never contains the arguments. */
+/** What a source throws when it refuses. `detail` is short and never contains the arguments or the
+ *  tool's own output, which can echo a URL with a token in it: a source builds it from what it
+ *  knows, such as an exit code, and a fixed message. `source-failed` is a failure that is not a
+ *  refusal, such as a tool exiting for an unknown cause or a full disk. */
 export class FolderSourceRefusal extends Error {
   constructor(readonly reason: SourceRefusalReason, readonly detail: string) {
     if (!(SOURCE_REFUSAL_REASONS as readonly string[]).includes(reason)) {
