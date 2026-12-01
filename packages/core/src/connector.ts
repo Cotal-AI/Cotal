@@ -377,15 +377,27 @@ export interface SeatModeOpts {
  *  stays on the Manager's host: a Manager hands callers an opaque handle for it, never this value. */
 export interface SavedSessionInfo {
   id: string;
+  /** The harness's own display title for the session. It must not carry the session id, a path, a
+   *  store name or transcript text: a Manager shows it to callers, and replaces a title that holds
+   *  the id, the directory, the store or the home directory with a neutral one. */
   title: string;
   /** When the session last changed, as an RFC 3339 UTC time. Absent when the harness does not say. */
   updatedAt?: string;
+  /** The saved record's revision in its store, 1 to 512 characters: the same value while the record
+   *  is unchanged, a different one after any write to it. It stays on the Manager's host. A Manager
+   *  binds a handle to it and refuses the fork when the record's revision changed since the listing. */
+  revision: string;
   state: "saved" | "active" | "archived" | "unknown";
 }
 
-/** A connector's saved sessions for one directory, or why it lists none. */
+/** A connector's saved sessions for one directory, or why it lists none. `store` names the native
+ *  store the listing read, 1 to 512 characters: the same value each time the same store is read, and
+ *  a different one for any other store, such as another profile, home or configuration directory. It
+ *  stays on the Manager's host. A Manager binds each handle to it and refuses the fork when a later
+ *  listing names another store or none. `reason` is for the Manager's host log only: callers
+ *  receive the Manager's own text. */
 export type SavedSessionList =
-  | { supported: true; sessions: SavedSessionInfo[] }
+  | { supported: true; store: string; sessions: SavedSessionInfo[] }
   | { supported: false; reason: string };
 
 export interface SavedSessionListOpts {
@@ -400,9 +412,11 @@ export interface SavedSessionListOpts {
 
 /** How a manager lists a harness's saved sessions before launch. */
 export interface ConnectorSessions {
-  /** The sessions saved for `cwd` in the store a seat started there would read, newest first. Starts
-   *  no model and changes no saved state. Resolves `supported: false` when this install keeps no
-   *  sessions it can list; rejects when the harness did not answer. */
+  /** The sessions saved for `cwd` in the store a seat started there would read, newest first, with
+   *  that store's identity and each record's revision. Starts no model and changes no saved state.
+   *  Resolves `supported: false` when this install keeps no sessions it can list; rejects when the
+   *  harness did not answer. A rejection's text and a `supported: false` reason stay in the Manager's
+   *  host log. */
   list(opts: SavedSessionListOpts): Promise<SavedSessionList>;
 }
 
