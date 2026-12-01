@@ -78,8 +78,9 @@ To send from a UTF-8 file without changing the pipeline encoding, pass its path 
 For a channel post, repeat `--mention <agent>` to add explicit wake hints without changing the
 destination. Each one resolves like a direct target and is sent as that agent's name, which is what
 a receiving session compares. Invalid mention names are refused before reading the body or connecting.
-An instance id is refused when its name also resolves to another
-participant, and a shared name refuses with the full identities to send to with `--to` instead.
+If the name is shared, using a full identity as the mention still cannot single out one participant.
+To post on the original channel without that hint, remove the ambiguous `--mention` and its value.
+To send a direct message instead, replace the channel option with `--to <full identity>` and remove all explicit mentions. Keep the message body and space options.
 If a direct recipient or explicit mention does not appear in a stale or unpopulated live roster,
 `send` refuses with `TARGET_UNAVAILABLE` and sends nothing. Check the roster using the suggested
 `who` command before retrying. A miss in a current roster still returns `TARGET_NOT_FOUND`.

@@ -58,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 131 : 133;
+const EXPECTED = process.platform === "win32" ? 134 : 136;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -534,6 +534,16 @@ try {
   const twinRemedy = (() => { try { return (JSON.parse(twin.stdout) as { error?: { remedy?: string } }).error?.remedy ?? ""; } catch { return ""; } })();
   check("a name two participants share in any case refuses with each full identity labelled by its display name, kind and start time",
     twin.code === 2 && twin.stdout.includes('"code":"TARGET_AMBIGUOUS"') && twinRemedy.includes(`${twins[0]!.card.id} ("twin", agent, started `) && twinRemedy.includes(`${twins[1]!.card.id} ("Twin", chat session, started `), twin);
+  const channelPost = ["send", "-c", "general", "shared mention recovery", "--space", space, "--json"];
+  for (const mention of ["TWIN", twins[0]!.card.id]) {
+    const r = await run([...channelPost, "--mention", mention]);
+    const error = JSON.parse(r.stdout).error;
+    check(`an ambiguous mention by ${mention === "TWIN" ? "name" : "identity"} explains how to keep the channel`,
+      r.code === 2 && error?.code === "TARGET_AMBIGUOUS" && error.remedy.includes("remove this --mention and its value") && error.remedy.includes(twins[0]!.card.id), r);
+  }
+  const retry = await run(channelPost);
+  const channelReceipt = JSON.parse(retry.stdout);
+  check("removing the ambiguous mention keeps the channel and space", retry.code === 0 && channelReceipt.target?.space === space && channelReceipt.result?.stored === true && channelReceipt.result.destination === "general", retry);
   for (const ep of twins) await ep.stop();
 
   // A lone `-` used to be published as the text "-": stdin is read only when asked for. An empty
