@@ -215,6 +215,8 @@ export interface LaunchSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /** Run a connector-owned controller on pipes, without an attachable terminal. */
+  headless?: true;
   /** Auto-clear a one-time spawn prompt: when this text appears in the agent's
    *  early output, the runtime presses Enter once so a supervised launch stays
    *  non-interactive. Matched after stripping ANSI + whitespace (TUIs position

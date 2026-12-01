@@ -314,6 +314,20 @@ Review its hooks and settings before authorizing the launch.
 The direct foreground path leaves that dialog in your terminal.
 See [Startup confirmation](claude-connector-reference.mdx#startup-confirmation) for supported dialogs and failure bounds.
 
+### Open a structured session
+
+Managed Claude Code sessions use an interactive terminal by default. On Linux with Claude Code 2.1.332, set `seat-mode=structured` to use the session controls instead:
+
+```bash
+cotal spawn --harness claude --opt seat-mode=structured
+```
+
+Trust the working directory in Claude Code and configure the provider on that machine before you launch. The structured seat does not answer setup dialogs or switch to the interactive mode if it cannot start.
+
+Send text and images, stop a running turn, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
+
+Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
+
 ## Resume a session [#resume-a-session]
 
 Use a session ID to create a new meshed Claude session from an existing transcript:

@@ -28,6 +28,8 @@ export interface SeatProbe {
   frames(): readonly SeatFrame[];
   /** The text the provider saw, when the suite runs its own provider. Undefined on a real route. */
   providerSaw?(since: number): string[];
+  nativeInput?(token: string): ReadonlyArray<{ images: number; last: string }>;
+  attachRefused?(): boolean;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -120,6 +122,7 @@ export interface RunCtx {
   /** Put a file under the seat's working folder; cell 10/12/15 check a tool wrote it. */
   readonly cwd: string;
   fileExists(path: string): boolean;
+  fileText?(path: string): string | undefined;
 }
 
 export const CELLS: [number, string, Cell][] = [
@@ -268,6 +271,10 @@ export const CELLS: [number, string, Cell][] = [
       if (!option) return `no ${verdict} option (${read.data.prompt.content.options.map((o) => o.id).join(",")})`;
       const answered = await call(asking, "prompt-answer", { id: prompt.id, digest: read.data.prompt.digest, option: option.id });
       if (!answered.ok) return `answer refused: ${answered.error}`;
+      if (p.harness.structured) {
+        const duplicate = await call(asking, "prompt-answer", { id: prompt.id, digest: read.data.prompt.digest, option: option.id });
+        if (duplicate.ok) return "a second decision for the same prompt was accepted";
+      }
       await until(() => runFinished(asking, at) || undefined, ctx.turnMs);
       await until(() => idle(asking), 30_000);
       const wrote = ctx.fileExists(file);
@@ -277,6 +284,7 @@ export const CELLS: [number, string, Cell][] = [
         const tail = after.slice(after.lastIndexOf(file)).slice(0, 200);
         return `approved but the file is missing${tail ? ` (tool result as the model saw it: ${JSON.stringify(tail)})` : ""}`;
       }
+      if (p.harness.structured && verdict === "allow" && ctx.fileText?.(file)?.trim() !== "done") return "approved tool did not write the expected sentinel once";
       return verdict === "allow" ? "ok" : (wrote ? "denied but the file was written" : "ok");
     };
     const allow = await run("allow");
@@ -386,6 +394,20 @@ export const CELLS: [number, string, Cell][] = [
     }
     return cell(15, "options", ok ? "pass" : "fail", `${shown}; ${effects.join("; ")}`);
   }],
+  [25, "Claude Code structured launch, native images and terminal refusal", async (p, ctx) => {
+    if (!p.harness.structured) return notServed(25, "structured launch", "this seat did not select structured Claude Code");
+    const refused = await p.mesh.input(p.seat, "This must not reach Claude Code").then(() => false, (error: unknown) => failCode(error) === "unimplemented");
+    const attach = p.attachRefused?.() === true;
+    const steer = await call(p, "steer", { text: "This must not reach Claude Code", run: { threadId: "t", runId: "r" }, key: steerKey() });
+    const t = token("STRUCTURED-IMAGE");
+    const image = await turnFor(p, p.harness.prompt(`Reply with ${t} and name this image's color.`, `ECHO:${t}`), t, ctx.turnMs, [{ mimeType: "image/png", data: redPng() }]);
+    const color = image.replied && Boolean(await until(() => anyRunHas(p, image.at, "red"), ctx.turnMs));
+    const native = p.nativeInput?.(t);
+    const nativeImage = native !== undefined && native.length === 1 && native[0]!.images === 1;
+    const privateText = !p.frames().slice(image.at).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TEXT_MESSAGE_START" && e.role === "user"));
+    const ok = refused && attach && !steer.ok && steer.code === "unimplemented" && color && privateText && (native === undefined || nativeImage);
+    return cell(25, "structured launch", ok ? "pass" : "fail", `input refused ${refused}, attach refused ${attach}, steer ${steer.ok ? "accepted" : steer.code}, assistant token and color ${color}, image in native input ${native === undefined ? "not observed" : nativeImage}, private user text ${privateText}`);
+  }],
 ];
 
 /** Run every cell in order, one at a time; a cell that throws is a fail naming the error. Between
@@ -394,6 +416,7 @@ export const CELLS: [number, string, Cell][] = [
 export async function runCells(p: SeatProbe, ctx: RunCtx, only?: ReadonlySet<number>): Promise<CellResult[]> {
   const out: CellResult[] = [];
   for (const [n, name, run] of CELLS) {
+    if (n === 25 && !p.harness.structured && !only?.has(n)) continue;
     if (only && !only.has(n)) continue;
     try {
       out.push(await run(p, ctx));

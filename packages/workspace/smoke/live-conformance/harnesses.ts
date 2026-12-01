@@ -32,6 +32,8 @@ type SetOption = (value: string | boolean) => Promise<{ ok: true; data: unknown 
 
 export interface Harness {
   readonly name: string;
+  readonly connector?: string;
+  readonly structured?: true;
   /** The binary the connector runs, on PATH. */
   readonly bin: string;
   readonly model: string;
@@ -345,5 +347,25 @@ export function jcode(provider: MockProvider | undefined): Harness {
   };
 }
 
+export function claudeStructured(provider: MockProvider | undefined): Harness {
+  const interactive = claude(provider);
+  return {
+    ...interactive, name: "claude-structured", connector: "claude", structured: true,
+    model: realModel("claude", "claude-opus-5-5"),
+    command: (listed) => runnable(listed, ["context", "usage", "cost"]),
+    writeFilePrompt: (file) => say(`Append one line containing done to ${file}, using Bash.`, `TOOL:Bash:{"command":"printf 'done\\n' >> ${file}","description":"append one sentinel line"}`),
+    setup(dirs, p) {
+      const setup = interactive.setup(dirs, p);
+      if (route() === "mock") writeJson(join(dirs.home, ".claude.json"), {
+        hasCompletedOnboarding: true,
+        bypassPermissionsModeAccepted: true,
+        projects: { [dirs.cwd]: { hasTrustDialogAccepted: true } },
+        mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } },
+      });
+      return { ...setup, launchOptions: { ...setup.launchOptions, "seat-mode": "structured" } };
+    },
+  };
+}
+
 /** Every harness the suite knows, by connector name. */
-export const HARNESSES: Record<string, (provider: MockProvider | undefined) => Harness> = { codex, opencode, pi, hermes, claude, jcode };
+export const HARNESSES: Record<string, (provider: MockProvider | undefined) => Harness> = { codex, opencode, pi, hermes, claude, jcode, "claude-structured": claudeStructured };
