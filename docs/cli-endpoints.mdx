@@ -649,6 +649,7 @@ instance. Invocation receipts attribute resolution to the native responder that 
 `endpoint --space <s>` lists saved references for that space without contacting a broker.
 The suggested add and show commands keep the listed space and any `--plain` option. They omit
 `--live`, `--server` and `--creds` because saved references are local.
+When `endpoint show` offers a choice of spaces, each suggested read keeps the reference name, including a name supplied after `--`.
 For inventory, `--server` and `--creds` require `--live`.
 `endpoint --live` adds authorized native service-registration metadata to the local reference
 inventory. It uses the existing scoped service-record read rows, without adding grants or reading
