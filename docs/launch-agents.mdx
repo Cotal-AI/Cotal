@@ -185,6 +185,9 @@ that `PATH` needs no restart. Once a connector becomes available, its resolved p
 even if `PATH` later changes and never switch to another copy on `PATH`; if a pinned file disappears
 or leaves `PATH`, the connector becomes unavailable (naming any replacement copy now on `PATH` so
 you know to restart this manager) until that pinned file returns or the manager restarts.
+If a launch with `--on` reports that the hosted manager could not read the account's PATH, check
+the account's PATH and try again. The next status check or launch reads it again. If the read
+succeeds but the pinned executable is gone and there is no replacement on PATH, restore the pinned file.
 Catalog reads run the same recorded absolute binary as a launch. `COTAL_OPENCODE_BIN` and `COTAL_CODEX_BIN` override it.
 Since 0.167.1, a detached launch that no manager can take reports the installed connectors' unavailable reasons, including missing executables.
 Install or repair those applications on the named manager hosts and make them available on the PATH used to start the managers.

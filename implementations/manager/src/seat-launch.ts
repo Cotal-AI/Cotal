@@ -360,6 +360,8 @@ export class SeatLaunch {
     if (route === undefined) return reason;
     const clean = reason.replace(/\.+$/, "");
     if (route === "inst") {
+      const pathFailure = this.parts.connectorInventory.applicationPathReadFailure;
+      if (pathFailure && reason.endsWith(`; ${pathFailure}`)) return pathFailure;
       if (clean.startsWith("Claude wake channel setup failed:"))
         return `${clean}, or pin another manager in this space with --on <instance> (the whole id, as ps prints it)`;
       if (clean.includes("(restart this Manager to use it)"))

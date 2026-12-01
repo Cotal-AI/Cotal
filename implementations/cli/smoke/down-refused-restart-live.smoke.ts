@@ -158,6 +158,16 @@ async function checkContractShortcut(space: string, server: string): Promise<voi
   const contract = await run(shortcut!.replace("<endpoint>", "manager").split(" ").slice(1), caller);
   ok("following the shortcut reads the original space's verified contract",
     contract.status === 0 && contract.stdout.startsWith(`Mesh: ${space}\n`) && contract.stdout.includes("Verified endpoint contract"), contract.out);
+  const inventory = await run(["endpoint", "list", "--live", "--space", space, "--server", server, "--plain"], caller);
+  const add = /^  (cotal ep add .*?) {2,}Save a validated local reference/m.exec(inventory.stdout)?.[1];
+  const show = /^  (cotal ep show .*?) {2,}Read its pinned space/m.exec(inventory.stdout)?.[1];
+  ok("live inventory pins both local commands to the listed space without live options",
+    inventory.status === 0 && add === `cotal ep add <name> --file <reference.json> --space ${space} --plain` &&
+    show === `cotal ep show <name> --space ${space} --plain`);
+  const addedRef = await run(add!.split(" ").slice(1).map(word => word === "<name>" ? "retained" : word === "<reference.json>" ? join(root, "manager-reference.json") : word), caller);
+  const shownRef = await run(show!.split(" ").slice(1).map(word => word === "<name>" ? "retained" : word), caller);
+  ok("following the inventory's add and show commands saves and reads the reference in that space",
+    addedRef.status === 0 && shownRef.status === 0 && shownRef.stdout.startsWith(`Mesh: ${space}\n`) && shownRef.stdout.includes("manager"));
   const restored = await run(["use", space, "--plain"], caller);
   ok("the lifecycle checks keep the original space selected", restored.status === 0, restored.out);
 }
@@ -174,10 +184,8 @@ try {
 
   const referenceFile = join(root, "manager-reference.json");
   writeFileSync(referenceFile, JSON.stringify({ schemaVersion: 1, space, endpoint: "manager" }));
-  for (const name of ["report-a", "retained"]) {
-    const added = await run(["endpoint", "add", name, "--space", space, "--file", referenceFile, "--json"]);
-    ok(`saved ${name} without a running broker`, added.status === 0, added.out);
-  }
+  const added = await run(["endpoint", "add", "report-a", "--space", space, "--file", referenceFile, "--json"]);
+  ok("saved report-a without a running broker", added.status === 0, added.out);
   const unconfirmed = await run(["endpoint", "remove", "report-a", "--space", space, "-j"]);
   const retry: string | undefined = /`([^`]+)`/.exec(JSON.parse(unconfirmed.stdout).error?.remedy ?? "")?.[1];
   ok("the removal confirmation keeps the space and JSON presentation",
