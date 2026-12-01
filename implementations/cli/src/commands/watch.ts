@@ -18,8 +18,12 @@ export const watchFlags = [
 
 /** The `--view` values as help names them, `feed` for the activity view. */
 export function watchComplete(argv: string[]): CompletionResult {
+  if (argv.slice(0, -1).includes("--")) return { items: [], directive: "nofiles" };
   const flag = completingFlagValue(argv, watchFlags);
-  if (flag?.name === "view") return { items: watchViews.map((view) => ({ value: view === "activity" ? "feed" : view })), directive: "nofiles" };
+  const attached = !flag && argv.at(-1)?.startsWith("--view=");
+  if (flag?.name === "view" || attached) return {
+    items: watchViews.map(view => ({ value: `${attached ? "--view=" : ""}${view === "activity" ? "feed" : view}` })), directive: "nofiles",
+  };
   if (flag) return { items: [], directive: flag.completion === "files" ? "default" : "nofiles" };
   return { items: watchFlags.map((flag) => ({ value: `--${flag.name}`, description: flag.description })), directive: "nofiles" };
 }

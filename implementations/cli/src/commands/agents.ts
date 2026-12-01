@@ -1149,9 +1149,15 @@ export function throwScatterFailure(
   v: FlagValues<typeof psFlags>,
 ): never {
   if (scatter.preSubmitRefusal) {
-    if (scatter.code === "failed-precondition" && scatter.targetRefusal === "TARGET_UNAVAILABLE")
+    const failure = readFailure(scatter, target);
+    if (scatter.code === "failed-precondition" && scatter.targetRefusal === "TARGET_UNAVAILABLE") {
       recordTelemetryError("the Manager registry read timed out");
-    throw readFailure(scatter, target);
+      const retry = psRerun({ ...v, space: v.server === undefined ? target.space : v.space }, command === "slots");
+      throw new CommandFailure(failure.outcome, failure.code, failure.message, {
+        target, native: failure.native, remedy: `retry ${retry} once the broker's registry responds`,
+      });
+    }
+    throw failure;
   }
   // An empty manager registry on this root's own controller stack, whose manager does not run, is
   // a known boundary with a remedy; the registry's own failure stays the cause. So is a registry
