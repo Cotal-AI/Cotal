@@ -265,6 +265,16 @@ try {
   assert.equal(preference(["--auto", "on"]), "Automatic updates: on");
   assert.equal(preference(["--auto"]), "Automatic updates: on");
   assert.equal(preference(["--auto"], { PATH: missing, SMOKE_SYSTEMD: "absent" }), "Automatic updates: on");
+  const nextRelease = "99.0.0";
+  const stopReason = `version ${nextRelease} failed twice; waiting for a newer version or manual update`;
+  const now = Date.now();
+  writeFileSync(join(home, "update-check.json"), JSON.stringify({ v: 1, latest: nextRelease, attemptedAt: now, checkedAt: now, firstSeenAt: now }), { mode: 0o600 });
+  writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: nextRelease, failures: 2, result: stopReason, next: Date.now() + 3600_000 }), { mode: 0o600 });
+  const stopped = JSON.parse(run(["daemon", "status", "--json"]).text).result.update;
+  assert.equal(stopped.lastResult, stopReason);
+  assert.equal(stopped.nextAttempt, undefined);
+  assert.equal(preference(["--auto"]), `Automatic updates: on\n${stopReason}`);
+  assert.equal(JSON.parse(preference(["--auto", "--json"])).result.advice, stopReason);
   await stop();
   writeFileSync(join(home, "update-attempt.json"), "{unreadable", { mode: 0o600 });
   const slowStart = performance.now();

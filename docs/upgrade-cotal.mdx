@@ -619,6 +619,8 @@ one hour from the first observed contents. Retrying does not reset that wait.
 Retired records stay in a timestamped `update-recovery-retained-<timestamp>-<suffix>` folder in the
 Cotal home, normally `~/.cotal`. The command prints that folder. It never changes the snapshot
 named by a retired record. Daemon startup uses the same rules for restoring or retaining a rollback snapshot.
+Retiring an unusable record does not reset the automatic update failure count or bypass the wait
+after a failed attempt. Automatic installation stops after two failures for the same release.
 
 On Linux and macOS, if two installations share a Cotal home, `cotal spawn --detach` can
 still reach an existing local Manager when the interrupted update record and snapshot both identify
