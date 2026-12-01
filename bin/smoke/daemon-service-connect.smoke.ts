@@ -422,6 +422,8 @@ let signOutSuccesses = 0;
 let signOutHttp = 200;
 let idpJwtTtl = deferredActivationRepro || manualAdmissionRace || managerUpdateRepro ? 900 : 120;
 let tokenFailure: "unreachable" | "unusable" | undefined;
+/** The token route's status while a hosted space runs (--token-outage-repro). */
+let tokenOutage: number | undefined;
 let recoverOnApproval = false;
 let deviceCodeRequests = 0;
 let deviceFailure: "denied" | "expired" | "unreachable" | undefined;
@@ -574,8 +576,9 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
   if (req.url === "/api/auth/jwks") return void res.end(JSON.stringify({ keys: [jwk] }));
   if (req.url === "/api/auth/token" && tokenFailure === "unreachable") { req.socket.destroy(); return; }
   if (req.url === "/api/auth/token" && tokenFailure === "unusable") { res.writeHead(503); return void res.end("{}"); }
+  if (req.url === "/api/auth/token" && tokenOutage) { res.writeHead(tokenOutage); return void res.end("{}"); }
   if (req.url === "/api/auth/token" && idpRevoked) { res.writeHead(401); return void res.end("{}"); }
-  if (req.url === "/api/auth/token" && startupFailureRepro && prerequisite === "provider-403" && accountDesired) { res.writeHead(403); return void res.end("{}"); }
+  if (req.url === "/api/auth/token" && startupFailureRepro && prerequisite?.startsWith("provider-") && accountDesired) { res.writeHead(Number(prerequisite.slice("provider-".length))); return void res.end("{}"); }
   if (req.url === "/api/auth/token" && (req.headers.authorization ?? "") === `Bearer ${SESSION}`) {
     await tokenGate?.(res);
     if (res.destroyed) return;
@@ -3010,7 +3013,7 @@ process.stdin.once('data', () => {
               chmodSync(catalogFolder, 0o500);
             } else if (startupCause === "update-pending") {
               writeFileSync(join(home, "update-recovery.json"), JSON.stringify({ v: 1, phase: "replacing", previous: fixtureVersion, target: fixtureVersion, installed: fixtureVersion, reason: privateDetail, recordedAt: new Date().toISOString() }), { mode: 0o600 });
-            } else if (startupCause === "space-unavailable") {
+            } else if (startupCause === "space-unavailable" && !prerequisite) {
               delete rows[0]!.registration;
               rows[0]!.unavailable = privateDetail;
             } else if (startupCause === "local-state-error") {
@@ -3294,6 +3297,24 @@ process.stdin.once('data', () => {
             await waitAccount(s => s.account?.spaces?.some((r: any) => r.space === ON && r.observed === "connected" && r.machineService === undefined), "A1 desired 200 connects real broker service");
             await waitAccount(s => s.managers?.some((r: any) => r.space === ON && r.state === "answering"), "A2 account desired starts answering Manager");
           } finally { await stopStatusPoll?.(); }
+          if (process.argv.includes("--token-outage-repro")) {
+            for (const status of [429, 503]) {
+              const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");
+              assert.equal(typeof before?.pid, "number", "the account's Manager must be running");
+              tokenOutage = status;
+              try {
+                // Past the stock JWT cache, then a new desired-spaces revision makes the service check the space again.
+                await sleep(62_000);
+                const polls = accountPolls; accountRevision++;
+                await waitAccount(() => accountPolls > polls + 2, `T${status}a the service read the account again during the outage`, () => accountPolls);
+                await sleep(6_000);
+                const now = await observed();
+                check(`T${status}b a ${status} from the token route asks for no sign-in`, now.account?.mode === "account" && !JSON.stringify(accountRegistration?.managerStartFailures ?? []).includes("sign-in"), { mode: now.account?.mode, failures: accountRegistration?.managerStartFailures });
+                check(`T${status}c the running space keeps the same answering Manager`, now.managers?.some((row: any) => row.space === ON && row.state === "answering" && row.pid === before.pid && row.instanceId === before.instanceId), now.managers);
+              } finally { tokenOutage = undefined; }
+            }
+            return;
+          }
           if (process.argv.includes("--local-signout-isolation")) {
             const before = (await observed()).managers.find((row: any) => row.space === ON && row.state === "answering");
             assert.equal(typeof before?.pid, "number", "the other account's Manager must be running");

@@ -965,7 +965,7 @@ Each entry has `spaceId` as in `managers`, a stable `code`, an `action` (`repair
 `none`), and a fixed plain-language `message` when it fits. If the heartbeat exceeds 16 KiB,
 the daemon removes the messages. If it still exceeds the limit, the daemon sends the original
 metadata without the report if that fits. Repair asks the computer to retry and repair
-its local setup. Sign-in is for the space and requires the person at the computer. The report
+its local setup. Sign-in is for the space and requires the person at the computer. A 429, a 5xx or no answer from the token route during a start reports `space-unavailable` with no action, as the account poll keeps the session through the same answers. The report
 contains no local error text, paths, account names or credentials. When the daemon observes
 recovery or the space is turned off, it sends the updated list at the next poll. A failed status
 probe alone does not report a startup failure for a running Manager. After a daemon restart,
