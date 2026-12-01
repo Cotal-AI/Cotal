@@ -277,6 +277,9 @@ try {
     if (flags[0] === "--json") {
       const refusal = JSON.parse(result.stdout);
       ok("the restore refusal names the preserved space and project root", refusal.target?.space === space && refusal.target?.root === root && refusal.error?.code === "UNSUPPORTED", refusal.target);
+      ok("the JSON remedy keeps the restore in its original project", refusal.error.remedy === "repeat the original restore from the same working directory, removing only --json", refusal.error.remedy);
+    } else if (flags[0] === "--plain") {
+      ok("the plain remedy drops only the plain output flag", tail(result).includes("repeat the original restore from the same working directory, removing only --plain") && !tail(result).includes("fresh prepared root"));
     }
     const after = lstatSync(store, { bigint: true });
     ok(`${flags.join(" ")} refuses with the preserved store and ready journal untouched`,

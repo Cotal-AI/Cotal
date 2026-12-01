@@ -502,8 +502,8 @@ function unfinishedPreservedStop(root: string, space: string): CommandFailure {
   });
 }
 
-function retainedStartupPresentationRefusal(target: { root: string; space?: string }): CommandFailure {
-  return new CommandFailure("refused", "UNSUPPORTED", "this startup uses the retained native launcher, which has no structured or plain receipt; nothing was started", { target, remedy: "use a fresh prepared root with static auth, --open, or plain-loopback --user-auth for the controller-owned stack, or omit --json/--plain" });
+function retainedStartupPresentationRefusal(target: { root: string; space?: string }, remedy: string): CommandFailure {
+  return new CommandFailure("refused", "UNSUPPORTED", "this startup uses the retained native launcher, which has no structured or plain receipt; nothing was started", { target, remedy });
 }
 
 async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: MaintenanceLock, onAdopt?: () => void, freshTeamBoot = false, restoreSink?: RestoreOutput, tlsEndpoint?: string): Promise<void> {
@@ -572,7 +572,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       const wantUser = launch.mode === "user";
       publicExchangeArgs(values, wantUser);
       serviceEndpointsArgs(values, wantUser);
-      if (values.json || values.plain) throw retainedStartupPresentationRefusal({ root, space: launch.space });
+      if (values.json || values.plain) throw retainedStartupPresentationRefusal({ root, space: launch.space }, `repeat the original restore from the same working directory, removing only ${values.json ? "--json" : "--plain"}`);
       const transport = resolveTransport(values, undefined, root, { persist: false, quiet: true });
       assertTlsIntentServed(launch.server, transport, "--server");
       assertTlsAddressServed(launch.server, transport, root);
@@ -1151,7 +1151,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
   // A bare one in a folder holding the records of a space registered for another folder does not take
   // that name over, as `down` there does not stop it.
   if (!values.file && values.space === undefined) await refuseRecordsElsewhere(meshRoot);
-  if (!values.file && (values.json || values.plain)) throw retainedStartupPresentationRefusal({ root: meshRoot });
+  if (!values.file && (values.json || values.plain)) throw retainedStartupPresentationRefusal({ root: meshRoot }, "use a fresh prepared root with static auth, --open, or plain-loopback --user-auth for the controller-owned stack, or omit --json/--plain");
   // `up -f cotal.yaml` is a distinct path: bring up a FRESH mesh described by a manifest (broker +
   // channels + booted agents). It owns the whole space; the additive team deploy route is separate.
   // CLI flags override the manifest (flag > manifest > default) so the same file runs at a different
