@@ -4258,6 +4258,14 @@ incarnation (advanced epoch) refuses old-epoch grants, and a same-name successor
 
 ### 13.7 Contracts and discovery
 
+Manager revision 59 adds optional `resumeVersion: 3` to `prepare-preservation`. A coordinator
+sends it only when its fetched input contract accepts it. A Manager requires this declaration
+before it prepares a cut with more than 50 seats. Such cuts carry a `cotal-manager-resume/v3`
+inventory and a version 2 local resume descriptor. Smaller cuts keep their existing format.
+Manager `status` may include `slotLimit` for an unfiltered caller: the startup `maxAgents`, an
+`aboveLimit` boolean, and an optional `warning` about the saved setting. The limit governs new
+spawns, not activation of retained seats.
+
 **Clusters.** An endpoint's surface is a set of composable **capability clusters**, each
 `{ urn, revision, attributes[], commands[], events[] }`:
 

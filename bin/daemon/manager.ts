@@ -51,6 +51,20 @@ const controlClient = { versionSkew: (detail: string) => detail, roster: async (
 export class HostedManagerRefusal extends Error {
   constructor(readonly code: "SEATS_ACTIVE" | "GENERATION_PENDING" | "MANAGER_UNAVAILABLE", message: string, readonly remedy: string) { super(message); }
 }
+
+/** An authoritative positive count blocks generation replacement even if details do not fit. */
+export async function assertHostedGenerationEmpty(seats: number | undefined, space: string, remedy: string, inventory: () => ReturnType<typeof readHostedAgents>): Promise<void> {
+  if (seats === 0) return;
+  if (seats === undefined)
+    throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", `could not verify whether the hosted Manager for ${space} holds active seats`, remedy);
+  let detail = "";
+  try {
+    const agents = await inventory();
+    const names = agents.slice(0, 8).map(agent => agent.name).join(", ");
+    if (names) detail = `: ${names}${agents.length > 8 ? ", …" : ""}`;
+  } catch { detail = ". Its detailed inventory could not be read."; }
+  throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${space} holds ${seats} active seat(s)${detail}`, remedy);
+}
 export interface ProbeSession {
   readonly child: ChildProcess;
   readonly instanceId: string;
@@ -1082,11 +1096,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         await Promise.all([...live.values()].map((l) => l.starting));
         for (const l of live.values()) {
           if (!l.child) continue;
-          const seats = await generationCall(l.child, randomUUID(), "inspect");
-          if (seats !== undefined && seats > 0) {
-            const agents = await readHostedAgents(l.child);
-            throw new HostedManagerRefusal("SEATS_ACTIVE", `hosted Manager for ${l.view.space} holds ${seats} active seat(s): ${agents.map(agent => agent.name).join(", ")}`, command(`stop the seats through Manager ${l.view.instanceId} in space ${l.view.space}, then run \`cotal daemon setup --space ${l.view.space}\``));
-          }
+          const child = l.child;
+          const seats = await generationCall(child, randomUUID(), "inspect");
+          await assertHostedGenerationEmpty(l.child === child ? seats : undefined, l.view.space,
+            command(`check the seats through Manager ${l.view.instanceId} in space ${l.view.space}, then run \`cotal daemon setup --space ${l.view.space}\``), () => readHostedAgents(child));
         }
         const readinessDeadline = Date.now() + 15_000;
         for (const l of live.values()) {

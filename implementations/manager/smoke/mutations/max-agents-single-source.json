@@ -17,6 +17,14 @@
       "replace": "const TOKEN = /^[A-Za-z0-9_-]+$/;\nconst MAX_AGENTS = 50;\n",
       "expectRed": "the Manager does not declare a fixed MAX_AGENTS ceiling",
       "cell": "the Manager does not declare a fixed MAX_AGENTS ceiling"
+    },
+    {
+      "name": "new spawns ignore the configured Manager limit",
+      "file": "implementations/manager/src/names-capacity.ts",
+      "find": "return o.used + additional > this.config.maxAgents;",
+      "replace": "return o.used + additional > 50;",
+      "expectRed": "new-spawn admission reads the configured ceiling",
+      "cell": "new-spawn admission reads the configured ceiling"
     }
   ]
 }

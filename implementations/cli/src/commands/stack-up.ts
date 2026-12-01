@@ -183,7 +183,7 @@ export interface StackUpRequest {
   serve?: string[];
   managerName?: string;
   managerSeatCap?: SeatCap;
-  managerMaxAgents?: SeatCap;
+  managerMaxAgents?: number;
   channels?: string;
   foreground: boolean;
   presentation: ReturnType<typeof presentationOf>;

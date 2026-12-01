@@ -2501,7 +2501,16 @@ What happens to existing seats during the upgrade depends on their runtime:
 - The default `auto` selects the in-process `pty` runtime, whose seats cannot survive a manager
   restart. Drain those seats at an approved idle window. Or take the documented preserve-state cut
   with `cotal down --preserve-state`, and recover with `up`. The cut ends the seats' processes, and
-  `up` resumes the seats.
+  `up` resumes the same seat lifecycles. Cuts with more than 50 seats require a CLI and Manager
+  that support the wide resume inventory. The cut carries a format marker, so older readers do
+  not take it over. Keep a compatible build available until `up` completes the recovery.
+
+The Manager keeps `--max-agents` in `.cotal/manager.<space-key>.max-agents.json`. Startup reuses
+the saved value and accepts an explicit value from 1 to 120. If the record cannot be read, startup
+and status identify the problem. The Manager still restores retained seats and uses 50 as the limit
+for new spawns. Start with `cotal up --max-agents <n>` to rewrite the record. The local daemon keeps
+a 48 KiB inventory budget inside its 64 KiB frame. If the detailed inventory is unreadable, a known
+positive seat count still blocks a hosted Manager replacement.
 
 A managed launch now accepts the authorized workspace in Claude's native startup dialog. You no
 longer have to open `claude` in that directory and trust it by hand first. Claude keeps its normal

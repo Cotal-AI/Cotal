@@ -201,6 +201,10 @@ async function askManagerEp(
     const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, ...(followsGoal ? { optionalCommands: ["goal-result"] } : {}), ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
     let target: EpVerbTarget | undefined;
     let sendArgs = args;
+    if (mapped.command === "prepare-preservation" && args) {
+      const wide = { ...args, resumeVersion: 3 };
+      if (service.commands.get(mapped.command)?.contract.input.validate(wide)) sendArgs = wide;
+    }
     if (mapped.self) target = { mode: "self" };
     else if (mapped.targeted) {
       const name = String(args?.name ?? "").trim();

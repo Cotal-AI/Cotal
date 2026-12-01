@@ -2,32 +2,35 @@ import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { canonicalLocalProcessPath, type LocalProcessContext } from "./local-process.js";
 import { CommandFailure } from "./output.js";
 import { localRecordObject, readLocalRecordSource } from "./protected-records.js";
-import { parseSeatCapFlag, SEAT_CAP_UNLIMITED, type SeatCap } from "./seat-cap.js";
 
 export const DEFAULT_MANAGER_MAX_AGENTS = 50;
+export const MAX_MANAGER_MAX_AGENTS = 120;
 /** Count accepted by older resume readers, independent of the current admission setting. */
 export const LEGACY_MANAGER_RESUME_MAX_AGENTS = 50;
-
-export function legacyManagerResumeRefusal(count: number): string | undefined {
-  if (count > LEGACY_MANAGER_RESUME_MAX_AGENTS)
-    return `preservation cannot hand ${count} seats to an older Manager, which reads at most ${LEGACY_MANAGER_RESUME_MAX_AGENTS}. No seats were stopped.`;
-}
 export const MANAGER_MAX_AGENTS_RECORD = "manager.{space}.max-agents.json";
 export const managerMaxAgentsFlag = {
-  name: "max-agents", type: "string", value: "<n|unlimited>",
-  description: "seat slots on this Manager (default 50); kept for later starts in this root",
+  name: "max-agents", type: "string", value: "<n>",
+  description: "seat slots on this Manager (1 to 120, default 50); kept for later starts in this root",
 } as const;
 
-export function parseManagerMaxAgentsFlag(raw: string | undefined): SeatCap | undefined {
-  return parseSeatCapFlag("--max-agents", raw);
+export function validManagerMaxAgents(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= MAX_MANAGER_MAX_AGENTS;
+}
+
+export function parseManagerMaxAgentsFlag(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !validManagerMaxAgents(value))
+    throw new CommandFailure("refused", "USAGE_INVALID", `\`--max-agents\` must be a whole number from 1 to ${MAX_MANAGER_MAX_AGENTS}`);
+  return value;
 }
 
 /** Read the protected ceiling for this root and space. Missing records use the shipped default. */
-export function readManagerMaxAgents(context: LocalProcessContext): SeatCap | undefined {
+export function readManagerMaxAgents(context: LocalProcessContext): number | undefined {
   const path = canonicalLocalProcessPath(MANAGER_MAX_AGENTS_RECORD, context);
   const bytes = readLocalRecordSource(path, 4096, true);
   if (bytes === undefined) return undefined;
-  const corrupt = (why: string) => new CommandFailure("refused", "SCHEMA_INVALID", `the manager max-agents record ${path} ${why}`, { target: { path }, remedy: "remove or repair that record, then start the manager again" });
+  const corrupt = (why: string) => new CommandFailure("refused", "SCHEMA_INVALID", `the Manager max-agents record ${path} ${why}`, { target: { path } });
   let value: unknown;
   try { value = JSON.parse(bytes.toString("utf8")); }
   catch { throw corrupt("is not valid JSON"); }
@@ -35,12 +38,20 @@ export function readManagerMaxAgents(context: LocalProcessContext): SeatCap | un
   try { record = localRecordObject(value, ["version", "maxAgents"]); }
   catch { throw corrupt("is not an object of version and maxAgents"); }
   if (record.version !== 1) throw corrupt("has an unsupported version");
-  const cap = record.maxAgents;
-  if (cap === SEAT_CAP_UNLIMITED || (typeof cap === "number" && Number.isSafeInteger(cap) && cap > 0)) return cap;
-  throw corrupt(`holds neither a positive integer nor "${SEAT_CAP_UNLIMITED}"`);
+  if (!validManagerMaxAgents(record.maxAgents)) throw corrupt(`does not hold a whole number from 1 to ${MAX_MANAGER_MAX_AGENTS}`);
+  return record.maxAgents;
+}
+
+export function inspectManagerMaxAgents(context: LocalProcessContext): { recorded?: number; path: string; warning?: string } {
+  const path = canonicalLocalProcessPath(MANAGER_MAX_AGENTS_RECORD, context);
+  try { return { path, recorded: readManagerMaxAgents(context) }; }
+  catch {
+    return { path, warning: `The Manager could not read the slot limit at ${path}. Without a startup override, new spawns use the default limit of ${DEFAULT_MANAGER_MAX_AGENTS}. Start with \`cotal up --max-agents <n>\` to rewrite the record. For an unsupported record version, use a release that reads it to keep its setting.` };
+  }
 }
 
 /** Record the ceiling as fixed at the next start of this root's Manager. */
-export function recordManagerMaxAgents(context: LocalProcessContext, maxAgents: SeatCap): void {
+export function recordManagerMaxAgents(context: LocalProcessContext, maxAgents: number): void {
+  if (!validManagerMaxAgents(maxAgents)) throw new Error(`maxAgents must be a whole number from 1 to ${MAX_MANAGER_MAX_AGENTS}`);
   writeSecretFileAtomic(canonicalLocalProcessPath(MANAGER_MAX_AGENTS_RECORD, context), JSON.stringify({ version: 1, maxAgents }));
 }

@@ -183,6 +183,10 @@ const STATUS_OUTPUT_SCHEMA = {
     terminalSessions: { type: "boolean" },
     /** How many agents this manager currently supervises. */
     agentCount: { type: "integer", minimum: 0 },
+    slotLimit: {
+      type: "object", additionalProperties: false, required: ["maxAgents", "aboveLimit"],
+      properties: { maxAgents: { type: "integer", minimum: 1 }, aboveLimit: { type: "boolean" }, warning: { type: "string" } },
+    },
     /** Milliseconds since this manager process started serving. */
     uptimeMs: { type: "integer", minimum: 0 },
     /** Whether this instance takes unpinned `spawn`/`launch` on the class `one` rail.
@@ -283,6 +287,7 @@ export interface ManagerStatus {
   runHosting: boolean;
   terminalSessions: boolean;
   agentCount: number;
+  slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string };
   uptimeMs: number;
   connectors: ManagerConnectorStatus[];
   classSpawn: boolean;
@@ -780,6 +785,10 @@ const ATTEMPT_INPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["attemptId"],
   properties: { attemptId: { type: "string", minLength: 1 } },
 } as const;
+const PRESERVATION_PREPARE_INPUT_SCHEMA = {
+  ...ATTEMPT_INPUT_SCHEMA,
+  properties: { ...ATTEMPT_INPUT_SCHEMA.properties, resumeVersion: { const: 3 } },
+} as const;
 const RESUME_INPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["attemptId", "inventory"],
   properties: { attemptId: { type: "string", minLength: 1 }, inventory: { type: "object" } },
@@ -1151,7 +1160,7 @@ const ROWS: CommandRow[] = [
   { name: "resume-preserved", capability: "manager.admin", input: RESUME_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "resumePreserved" },
   { name: "commit-resume", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: COMMIT_RESUME_OUTPUT_SCHEMA, targeted: false, handler: "commitResume" },
   { name: "finalize-resume", capability: "manager.admin", input: FINALIZE_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "finalizeResume" },
-  { name: "prepare-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "preparePreservation" },
+  { name: "prepare-preservation", capability: "manager.admin", input: PRESERVATION_PREPARE_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "preparePreservation" },
   { name: "commit-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "commitPreservation" },
   { name: "abort-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "abortPreservation" },
   { name: "transcript-receive", capability: "manager.admin", input: TRANSCRIPT_RECEIVE_INPUT_SCHEMA, output: TRANSCRIPT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "transcriptReceive" },
@@ -1369,9 +1378,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  58 = `spawn` takes `modes`, the launch's mode choices, which the Manager checks with its variant
  *  against the connector's model catalog. The input schema is closed, so a revision-57 contract
- *  rejects the field. */
+ *  rejects the field.
+ *
+ *  59 = `status` reports the Manager slot limit to operators and `prepare-preservation` accepts
+ *  an optional resume inventory version for wide cuts. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 58, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 59, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

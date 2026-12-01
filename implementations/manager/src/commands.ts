@@ -36,7 +36,7 @@ import {
   refreshRegistrationPolicy, publishServiceIdleExit, publishServiceStartup, serviceStartupPath, publishServiceStopReceipt, publishServedContract, protectedCredentialReference, readLocalRecordSource, type NativeServiceStopRequest,
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
-  managerMaxAgentsFlag, parseManagerMaxAgentsFlag, readManagerMaxAgents, recordManagerMaxAgents,
+  managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
@@ -352,7 +352,7 @@ export function runMachineManager(args: ParsedArgs, readApplicationPath: () => P
   return runManager(args, "auto", undefined, readApplicationPath);
 }
 
-function recordManagerStartSettings(context: { root: string; space: string }, flags: Values, name: string | undefined, seatCap: SeatCap | undefined, maxAgents: SeatCap | undefined, recordedMaxAgents: SeatCap | undefined): void {
+function recordManagerStartSettings(context: { root: string; space: string }, flags: Values, name: string | undefined, seatCap: SeatCap | undefined): void {
   if (flags.name !== undefined && name !== undefined) {
     try { if (readManagerName(context) !== name) recordManagerName(context, name); }
     catch (e) { console.error(c.yellow(`! the manager name was not recorded, so the next start does not keep it: ${(e as Error).message}`)); }
@@ -361,10 +361,18 @@ function recordManagerStartSettings(context: { root: string; space: string }, fl
     try { if (readManagerSeatCap(context) !== seatCap) recordManagerSeatCap(context, seatCap); }
     catch (e) { console.error(c.yellow(`! the manager seat cap was not recorded, so the next start does not keep it: ${(e as Error).message}`)); }
   }
-  if (flags["max-agents"] !== undefined && maxAgents !== undefined && maxAgents !== recordedMaxAgents) {
-    try { recordManagerMaxAgents(context, maxAgents); }
-    catch (e) { console.error(c.yellow(`! the Manager's slot limit was not recorded, so the next start does not keep it: ${rejectionText(e)}`)); }
+}
+
+function managerStartLimit(context: { root: string; space: string }, raw: string | undefined) {
+  const record = inspectManagerMaxAgents(context);
+  const requested = parseManagerMaxAgentsFlag(raw);
+  let maxAgentsWarning = record.warning;
+  if (requested !== undefined && requested !== record.recorded) {
+    try { recordManagerMaxAgents(context, requested); maxAgentsWarning = undefined; }
+    catch (e) { maxAgentsWarning = `The Manager could not save the slot limit at ${record.path}: ${rejectionText(e)}. Start with \`cotal up --max-agents <n>\` to retry the write.`; }
   }
+  if (maxAgentsWarning) console.error(c.yellow(`! ${maxAgentsWarning}`));
+  return { maxAgents: requested ?? record.recorded, maxAgentsWarning };
 }
 
 async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service?: ManagerServiceChild, readApplicationPath?: () => Promise<ApplicationPathRead>): Promise<void> {
@@ -388,9 +396,6 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     process.exit(1);
   }
   const { space, server } = target;
-  const maxAgentsContext = { root: managerRoot, space };
-  const recordedMaxAgents = readManagerMaxAgents(maxAgentsContext);
-  const maxAgents = parseManagerMaxAgentsFlag(v["max-agents"]) ?? recordedMaxAgents;
   const foreign = service || target.remoteUser ? undefined : foreignHostRefusal(space, managerRoot, server);
   if (foreign) throw foreign;
   if (execution !== "none") migrateProjectTrust();
@@ -750,7 +755,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
       attachHost,
       maxSessions,
       ...(seatCap !== undefined ? { seatCap } : {}),
-      maxAgents,
+      ...managerStartLimit({ root: managerRoot, space }, v["max-agents"]),
       ...(name !== undefined ? { name } : {}),
       ...(service?.idleExitSeconds !== undefined ? { idleExit: { afterMs: service.idleExitSeconds * 1000, onStop: () => shutdown("idle") } } : {}),
       installedExtensions: true,
@@ -906,7 +911,7 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
   publishManagerSpareCapability(managerContext, mgr.spareSeats);
   if (args.values["machine-parent"] === true && remoteAuthority && process.connected)
     process.send?.({ kind: "manager-ready", instanceId: remoteAuthority.instanceId }, () => { /* The parent can disconnect while this observation is in flight. */ });
-  recordManagerStartSettings(managerContext, v, name, seatCap, maxAgents, recordedMaxAgents);
+  recordManagerStartSettings(managerContext, v, name, seatCap);
   if (!service) console.log(
     c.green("✓ manager up") +
       c.dim(` (space ${space} · ${name !== undefined ? `${name} · ` : ""}${mgr.runtimeKind})`) +

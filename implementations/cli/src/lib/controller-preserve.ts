@@ -9,12 +9,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   canonicalJson, contractDigest, contractStoreContext, dialerFor, fetchContractClosure, isReachable,
-  invokeCommand, issuedUserCaller, recompileContractClosure, resolveService, standaloneConnectOpts,
+  issuedUserCaller, recompileContractClosure, resolveService, standaloneConnectOpts,
 } from "@cotal-ai/core";
 import {
-  CommandFailure, MAINTENANCE_RESUME_DOCUMENT_VERSION, MANAGER_PIDFILE, acquireMaintenanceLock, appendPreservedStopAttempt,
+  CommandFailure, maintenanceResumeVersion, MANAGER_PIDFILE, acquireMaintenanceLock, appendPreservedStopAttempt,
   beginMaintenanceCut, canonicalLocalProcessPath, clearPreservationCommitIntent, clearPreservationPrepareIntent,
-  completeMaintenanceCut, cutController, identityRecord, legacyManagerResumeRefusal, markPreservedStopPublished, readLocalRecordSource,
+  completeMaintenanceCut, cutController, identityRecord, markPreservedStopPublished, readLocalRecordSource,
   readMaintenanceJournal, readMaintenanceResumeDocument, readPreservationPrepareIntent, readServedContract, readServiceIdentity,
   readServiceStopReceipts, readServiceStopRequest, recordPreservationManagerCommit, releaseMaintenanceLock,
   requestServiceObservation, resolveControlTarget, seatCheckpointDir, serviceMetadataDigest, stopReservationPath,
@@ -117,11 +117,6 @@ async function provePreservedExitCapability(journal: StackJournal, manager: Memb
       if (service.responder.instanceId !== binding.native.instanceId || service.owner !== binding.native.principal.owner) return unsupported("its attributed instance differs");
       if (service.commands.get("status")?.contract.output.closureDigest !== statusRow.outputDigest)
         refuse("CONFLICT", "the instance's described status contract differs from its served-contract file; nothing was changed", { space: journal.space, instanceId: value.instanceId });
-      const { reply, responder } = await invokeCommand(nc, journal.space, service, "status", undefined, { deadlineMs: 5000 });
-      if (!reply.ok || responder.instanceId !== binding.native.instanceId || responder.epoch !== service.responder.epoch)
-        return unsupported("its pinned status did not answer");
-      const impact = (reply.data as { stopImpact?: { agentScope?: string; agents?: unknown[] } }).stopImpact;
-      refuseLegacyInventory(impact, journal.space);
       epoch = service.responder.epoch;
     }
     if (!output.validate(statusProbe(binding.native.instanceId))) return unsupported("its status contract rejects a preservation binding");
@@ -129,24 +124,17 @@ async function provePreservedExitCapability(journal: StackJournal, manager: Memb
   } finally { await nc.close(); }
 }
 
-function refuseLegacyInventory(impact: { agentScope?: unknown; agents?: unknown } | undefined, space: string): void {
-  if (impact?.agentScope !== "manager" || !Array.isArray(impact.agents)) return;
-  const refusal = legacyManagerResumeRefusal(impact.agents.length);
-  if (refusal) refuse("LIFECYCLE_BLOCKED", refusal, { space });
-}
-
 /** On an open space, the epoch is the pinned child's own local receipt
  *  epoch. The receipt's registration must equal the protected launch identity, as the open
  *  observation requires; no receipt or a different registration is unsupported. */
 async function openReceiptEpoch(context: { space: string; instanceId: string; launchRequestId: string; stateDirectory: string }, target: { pid: number; token: string }, native: NativeServiceIdentity, unsupported: (detail: string) => never): Promise<number> {
   const answer = await requestServiceObservation(context, target, { timeoutMs: 3000, signal: AbortSignal.timeout(5000) });
-  const payload = answer?.payload as { registration?: Record<string, unknown>; stopImpact?: { agentScope?: unknown; agents?: unknown } } | undefined;
+  const payload = answer?.payload as { registration?: Record<string, unknown> } | undefined;
   const registration = payload?.registration;
   if (!payload || Object.keys(payload).sort().join() !== "registration,stopImpact" || !registration || typeof registration !== "object" || Object.keys(registration).sort().join() !== "endpoint,epoch,instanceId,principal")
     return unsupported("no local receipt from its pinned process");
   const { epoch, ...identity } = registration;
   if (!Number.isSafeInteger(epoch) || Number(epoch) < 0 || serviceMetadataDigest(identity) !== serviceMetadataDigest(native)) return unsupported("its local receipt names another registration");
-  refuseLegacyInventory(payload.stopImpact, context.space);
   return Number(epoch);
 }
 
@@ -279,7 +267,7 @@ export async function preserveControllerStack(rootInput: string, storeOverride: 
       } else if (delivery) hold("preservation refused, but the manager abort was not confirmed; delivery stays stopped", { root, space }, `cotal service start ${STACK_DEFINITION.delivery} --instance ${delivery.instance.name} --space ${space} after inspection`);
       throw cause;
     }
-    const resume = writeMaintenanceResumeDocument(lock, { version: MAINTENANCE_RESUME_DOCUMENT_VERSION, inventory: inventory as JsonValue, launch: { attemptId, space, server: journal0.server, storeDir, mode: journal0.mode, custody: "controller" } });
+    const resume = writeMaintenanceResumeDocument(lock, { version: maintenanceResumeVersion(inventory), inventory: inventory as JsonValue, launch: { attemptId, space, server: journal0.server, storeDir, mode: journal0.mode, custody: "controller" } });
     // Recheck (b): the cut's manager binding is the proved one, not a fresh read.
     const broker = members.find((row) => row.role === "broker")!;
     const controller = { stackOperationId: stack.journal.operation.id, brokerDefinitionRevision: broker.instance.record.value.definitionRevision, members: members.map((row) => memberBinding(space, row)), manager: { instanceId: capability.instanceId, epoch: capability.epoch, lifecycleUid: capability.uid } };

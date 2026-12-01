@@ -710,13 +710,13 @@ try {
     controllerAt = { root: controllerRoot, env, anchor: recordSmokeSandbox({ root: controllerRoot, cotalHome: join(home, ".cotal"), xdgConfigHome: xdg }) };
     const controller = (args: string[]) => cotal(args, 180_000, controllerAt);
     const controllerServer = `nats://127.0.0.1:${await freePort()}`;
-    const controllerUp = controller(["up", "--open", "--space", controllerSpace, "--server", controllerServer, "--seat-cap", "2", "--max-sessions", "3", "--max-agents", "unlimited"]);
+    const controllerUp = controller(["up", "--open", "--space", controllerSpace, "--server", controllerServer, "--seat-cap", "2", "--max-sessions", "3", "--max-agents", "75"]);
     check("the controller control starts its broker and manager", controllerUp.status === 0, out(controllerUp));
     const hostLimit = () => readManagerMaxAgents({ root: controllerRoot, space: controllerSpace });
-    check("the controller launcher records an unlimited host limit", hostLimit() === "unlimited");
+    check("the controller launcher records its explicit host limit", hostLimit() === 75);
     const liveLimit = controller(["up", "--space", controllerSpace, "--max-agents", "80", "--json"]);
     check("changing the live controller's host limit refuses without a record change", liveLimit.status === 2
-      && JSON.parse(liveLimit.stdout).error?.code === "LIFECYCLE_BLOCKED" && hostLimit() === "unlimited", out(liveLimit));
+      && JSON.parse(liveLimit.stdout).error?.code === "LIFECYCLE_BLOCKED" && hostLimit() === 75, out(liveLimit));
     checkControllerBrokerRestart(controller, controllerRoot, controllerSpace);
     const controllerDown = controller(["down", "--yes"]);
     check("the controller control stops its whole stack", controllerDown.status === 0, out(controllerDown));

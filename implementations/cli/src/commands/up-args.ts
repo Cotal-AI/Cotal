@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { SERVICE_AUTHORITY_MAX_BYTES, SERVICE_CALLER_PAYLOAD_FLOOR, type ParsedArgs } from "@cotal-ai/core";
 import {
   parseSeatCapFlag,
-  parseManagerMaxAgentsFlag, readManagerMaxAgents, DEFAULT_MANAGER_MAX_AGENTS,
+  parseManagerMaxAgentsFlag, inspectManagerMaxAgents, DEFAULT_MANAGER_MAX_AGENTS,
   CommandFailure,
   codeSpan,
   assertSingleSpaceBroker,
@@ -63,8 +63,9 @@ import { tlsDialName, WILDCARD_HOSTS } from "./up-host.js";
 export function resolveUpMaxAgents(raw: string | undefined, root: string, space: string, noManager: boolean) {
   if (noManager) return undefined;
   const maxAgents = parseManagerMaxAgentsFlag(raw);
-  const recorded = readManagerMaxAgents({ root, space }) ?? DEFAULT_MANAGER_MAX_AGENTS;
-  if (maxAgents !== undefined && recorded !== maxAgents && managerRecordState(space, root).state === "alive")
+  const { recorded, warning } = inspectManagerMaxAgents({ root, space });
+  if (maxAgents === undefined && warning) console.error(`! ${warning}`);
+  if (maxAgents !== undefined && (warning !== undefined || (recorded ?? DEFAULT_MANAGER_MAX_AGENTS) !== maxAgents) && managerRecordState(space, root).state === "alive")
     throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager keeps its startup slot limit. The requested limit was not applied.", { target: { root, space }, remedy: "pass `--max-agents` the next time this Manager starts" });
   return maxAgents;
 }

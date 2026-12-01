@@ -175,7 +175,7 @@ export interface ManagerOptions {
    *  {@link ManagerSessionPlaneDeps.maxSessions} carries the per-caller-scoping residual. */
   maxSessions?: number;
   /** Total managed, reserved and cooling slots. Defaults to 50. */
-  maxAgents?: SeatCap;
+  maxAgents?: number; maxAgentsWarning?: string;
   /** Live seats for one owner, independent of the host ceiling. Defaults to unlimited. */
   seatCap?: SeatCap;
   /** Stop once the manager has been idle for `afterMs`: it holds no seat, no spawn or control call
@@ -445,7 +445,7 @@ export interface SupervisedRestart {
 }
 
 export interface ManagerResumeInventory {
-  version: "cotal-manager-resume/v2";
+  version: "cotal-manager-resume/v2" | "cotal-manager-resume/v3";
   space: string;
   createdAt: string;
   agents: ManagerResumeAgent[];
@@ -813,7 +813,7 @@ export class Manager {
     config.eventPayloadsWithheld = opts.eventPayloadsWithheld === true;
     config.maxSessions = opts.maxSessions;
     config.seatCap = opts.seatCap ?? DEFAULT_SEAT_CAP;
-    config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents);
+    config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents); config.maxAgentsWarning = opts.maxAgentsWarning;
     this.idleExit = opts.idleExit && new IdleExit(opts.idleExit, () => this.agents.size === 0 && Object.values(this.pendingWork()).every((n) => n === 0) &&
       this.maintenanceState === "active" && !this.resumeRequired && !this.leaseStopping && (this.runHosting?.liveCount ?? 0) === 0, () => this.stop());
     config.remoteAuthority = opts.remoteAuthority;

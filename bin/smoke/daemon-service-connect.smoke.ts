@@ -171,6 +171,7 @@ const peerUid = (s: Socket) => peerCredentials(s).uid;
 const peerPid = (s: Socket) => peerCredentials(s).pid;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const { parseHostedAgents } = await import("../daemon/agents.js");
+const { assertHostedGenerationEmpty } = await import("../daemon/manager.js");
 const inventoryRow = { name: "writer", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" };
 assert.deepEqual(parseHostedAgents([{ ...inventoryRow, token: "secret", prompt: "private" }]), [inventoryRow]);
 const largerInventory = Array.from({ length: 80 }, (_, i) => ({ ...inventoryRow, name: `writer-${i}` }));
@@ -178,6 +179,16 @@ assert.deepEqual(parseHostedAgents(largerInventory), largerInventory);
 assert.throws(() => parseHostedAgents(largerInventory.map((row) => ({ ...row, cwd: "/" + "x".repeat(1024) }))));
 assert.throws(() => parseHostedAgents([{ ...inventoryRow, name: "bad\nname" }]));
 assert.throws(() => parseHostedAgents([{ ...inventoryRow, startedAt: "invalid" }]));
+const realisticInventory = Array.from({ length: 175 }, (_, i) => ({
+  ...inventoryRow, name: `code-review-worker-${i}`, id: `local.hosted-code-review-worker-${i}`,
+  lifecycleUid: String(i).padStart(26, "0"), application: "claude-code", model: "claude-opus-4-7",
+  cwd: "/home/operator/worktrees/product/packages/service-operations",
+}));
+assert.equal(parseHostedAgents(realisticInventory.slice(0, 120)).length, 120);
+const oversizedInventory = async () => parseHostedAgents(realisticInventory);
+await assert.rejects(assertHostedGenerationEmpty(175, "test-space", "test-manager", oversizedInventory),
+  { code: "SEATS_ACTIVE", message: /175 active seat.*inventory could not be read/ });
+await assert.rejects(assertHostedGenerationEmpty(undefined, "test-space", "test-manager", oversizedInventory), { code: "MANAGER_UNAVAILABLE" });
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
   if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, JSON.stringify(extra ?? "")?.slice(0, 600)); }

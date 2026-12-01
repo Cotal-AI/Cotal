@@ -1,10 +1,10 @@
 import type { SecretStore } from "@cotal-ai/core";
-import { DEFAULT_MANAGER_MAX_AGENTS, SEAT_CAP_UNLIMITED, type SeatCap } from "@cotal-ai/workspace";
+import { DEFAULT_MANAGER_MAX_AGENTS, MAX_MANAGER_MAX_AGENTS, validManagerMaxAgents, type SeatCap } from "@cotal-ai/workspace";
 import type { ManagerOptions } from "./manager.js";
 
-export function normalizeManagerMaxAgents(value: SeatCap = DEFAULT_MANAGER_MAX_AGENTS): SeatCap {
-  if (value === SEAT_CAP_UNLIMITED || (Number.isSafeInteger(value) && value > 0)) return value;
-  throw new Error("maxAgents must be a positive safe integer or unlimited");
+export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): number {
+  if (validManagerMaxAgents(value)) return value;
+  throw new Error(`maxAgents must be a whole number from 1 to ${MAX_MANAGER_MAX_AGENTS}`);
 }
 
 /** What the Manager knows about itself from construction: its identity, its operator settings and its
@@ -25,7 +25,7 @@ export interface ManagerConfig {
   readonly eventPayloadsWithheld: boolean;
   /** The operator-set global live-session ceiling (see {@link ManagerOptions.maxSessions}). */
   readonly maxSessions?: number;
-  readonly maxAgents: SeatCap;
+  readonly maxAgents: number; readonly maxAgentsWarning?: string;
   /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). */
   readonly seatCap: SeatCap;
   /** The ONE secret store for every kind this manager touches (daemon-cred remint + agent kinds).

@@ -360,7 +360,7 @@ export type ManagerStartOpts = {
   maxSessions?: number;
   managerName?: string;
   managerSeatCap?: SeatCap;
-  managerMaxAgents?: SeatCap;
+  managerMaxAgents?: number;
 };
 
 export function startManagerDetached(

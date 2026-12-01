@@ -1,9 +1,10 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
-import { DEFAULT_MANAGER_MAX_AGENTS, legacyManagerResumeRefusal } from "@cotal-ai/workspace";
+import { DEFAULT_MANAGER_MAX_AGENTS, MAX_MANAGER_MAX_AGENTS, validManagerMaxAgents } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { normalizeManagerMaxAgents } from "../src/manager-config.js";
+import { NamesCapacity, type Occupancy } from "../src/names-capacity.js";
 
 const { check, finish, passed, failed } = createSuite();
 const src = join(import.meta.dirname, "../src");
@@ -20,7 +21,11 @@ for (const file of files) {
 check("the Manager source census reached production files", files.length >= 20, files.length);
 check("the Manager does not declare a fixed MAX_AGENTS ceiling", fixed.length === 0, fixed);
 check("the Manager reads the shared default", DEFAULT_MANAGER_MAX_AGENTS === 50 && normalizeManagerMaxAgents() === DEFAULT_MANAGER_MAX_AGENTS);
-check("the Manager accepts both an explicit ceiling and unlimited", normalizeManagerMaxAgents(80) === 80 && normalizeManagerMaxAgents("unlimited") === "unlimited");
-check("legacy resume compatibility remains independent of the admission setting", legacyManagerResumeRefusal(50) === undefined && legacyManagerResumeRefusal(51) !== undefined);
+check("the Manager and flag share a bounded ceiling", normalizeManagerMaxAgents(MAX_MANAGER_MAX_AGENTS) === MAX_MANAGER_MAX_AGENTS
+  && !validManagerMaxAgents(MAX_MANAGER_MAX_AGENTS + 1) && !validManagerMaxAgents("unlimited"));
+const capacity = (used: number): Occupancy => ({ managed: used, reserved: 0, cooling: 0, launching: 0, used });
+const configured = { config: { maxAgents: 51 } };
+check("new-spawn admission reads the configured ceiling", !NamesCapacity.prototype.exceedsCapacity.call(configured, capacity(50))
+  && NamesCapacity.prototype.exceedsCapacity.call(configured, capacity(51)));
 console.log(`\nMAX-AGENTS SINGLE-SOURCE SMOKE ${failed() === 0 ? "OK" : "FAILED"} (${passed()} passed, ${failed()} failed)`);
 finish();

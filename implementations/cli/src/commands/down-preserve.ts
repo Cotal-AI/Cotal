@@ -29,13 +29,10 @@ import {
   clearPreservationCommitIntent,
   clearPreservationPrepareIntent,
   completeMaintenanceCut,
-  legacyManagerResumeRefusal,
-  LEGACY_MANAGER_RESUME_MAX_AGENTS,
   loadMeshes,
   localProcessPath,
   readMaintenanceJournal,
   readMaintenanceResumeDocument,
-  readManagerMaxAgents,
   readPreservationCommitIntent,
   readPreservationPrepareIntent,
   readStoreIdentity,
@@ -46,7 +43,7 @@ import {
   writePreservationPrepareIntent,
   type LocalProcess,
   type LocalProcessContext,
-  MAINTENANCE_RESUME_DOCUMENT_VERSION,
+  maintenanceResumeVersion,
   writeMaintenanceResumeDocument,
   loadSeatWriterGeneration,
   materializeFromManifest,
@@ -179,18 +176,6 @@ function acquirePreserveLock(root: string, space: string) {
   }
 }
 
-/** Read the full Manager inventory before fencing Delivery on a stack with a raised limit. */
-async function assertLegacyResumeSize(context: LocalProcessContext, target: Awaited<ReturnType<typeof resolveControlTarget>>): Promise<void> {
-  const maxAgents = readManagerMaxAgents(context);
-  if (maxAgents !== "unlimited" && (maxAgents === undefined || maxAgents <= LEGACY_MANAGER_RESUME_MAX_AGENTS)) return;
-  const status = await askManager(cliControl, target.space, target.server, "managerStatus", undefined, target.auth, "any", 5000);
-  const impact = (status.data as { stopImpact?: { agentScope?: string; agents?: unknown[] } } | undefined)?.stopImpact;
-  if (!status.ok || impact?.agentScope !== "manager" || !Array.isArray(impact.agents))
-    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the Manager's complete seat inventory could not be verified. No seats were stopped.", { target: context });
-  const refusal = legacyManagerResumeRefusal(impact.agents.length);
-  if (refusal) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", refusal, { target: context });
-}
-
 export async function preserveStateDown(storeOverride?: string, sessionStores: readonly string[] = []): Promise<void> {
   const root = cotalRoot();
   const matching = loadMeshes().filter((mesh) => mesh.root === root);
@@ -281,7 +266,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           throw new Error(reprepared.error ?? "manager could not re-prepare the recorded preservation attempt");
         try {
           writeMaintenanceResumeDocument(lock, {
-            version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+            version: maintenanceResumeVersion(replan.inventory),
             inventory: replan.inventory as JsonValue,
             launch: { attemptId, space: mesh.space, server: mesh.server, storeDir, ...cap, mode: mesh.mode },
           });
@@ -307,7 +292,6 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
           remedy: "start this stack's manager with `cotal up`, then run `cotal down --preserve-state` again",
         });
       const target = await resolveControlTarget({ space: mesh.space, server: mesh.server }, "control-caller-admin");
-      await assertLegacyResumeSize(context, target);
       // The attempt binding is durable BEFORE the manager is fenced: a crash between manager
       // preparation and the cut-intent journal retries with the exact attempt the manager holds.
       const intent = readPreservationPrepareIntent(root);
@@ -388,7 +372,7 @@ export async function preserveStateDown(storeOverride?: string, sessionStores: r
         throw cause;
       }
       resume = writeMaintenanceResumeDocument(lock, {
-        version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+        version: maintenanceResumeVersion(plan.inventory),
         inventory: plan.inventory as JsonValue,
         launch: {
           attemptId,

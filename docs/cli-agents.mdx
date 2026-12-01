@@ -426,13 +426,14 @@ Manager launches (`--detach` or `--on`) do not accept `--live-only`. With a fore
 
 A manager admits 50 seat slots by default. This limits a runaway spawn loop because each spawn starts
 a whole agent process. Set `cotal up --max-agents <n>` or `cotal supervise --max-agents <n>` to raise
-the limit at startup, or pass `--max-agents unlimited` to remove it. Choose a limit that fits the
-machine. The setting does not change a running Manager.
+the limit at startup. Choose a whole number from 1 to 120. The setting does not change a running
+Manager, and it never prevents an existing seat from resuming. A Manager that restores more seats
+than its limit reports that state and refuses new spawns until a slot is free.
 
-A preserved stop with more than 50 seats refuses before the Manager stops any seat. An earlier
-release would reject the entire inventory, not resume its first 50 seats. Let the Manager hold 50
-or fewer seats before requesting a preserved stop. The slot setting does not raise broker or local
-inventory byte limits.
+Use a release with wide inventory support at both ends of a preserved stop with more than 50 seats.
+The preserving Manager checks for that support before stopping seats, and the saved cut records
+the required reader format. An earlier release cannot take over that cut. The slot setting does
+not raise broker or local inventory byte limits.
 
 In one local test with idle PTY stubs, the Manager held 77 file descriptors and 50 PTY masters at
 50 seats, and 127 file descriptors and 100 PTY masters at 100 seats. Presence writes rose from about

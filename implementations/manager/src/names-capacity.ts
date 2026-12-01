@@ -294,7 +294,7 @@ export class NamesCapacity {
   }
 
   exceedsCapacity(o: Occupancy, additional = 1): boolean {
-    return this.config.maxAgents !== SEAT_CAP_UNLIMITED && o.used + additional > this.config.maxAgents;
+    return o.used + additional > this.config.maxAgents;
   }
 
   /** The capacity refusal states the split it enforces and whether waiting can free a slot: a

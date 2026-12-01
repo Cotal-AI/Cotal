@@ -144,6 +144,12 @@ const agent = z.strictObject({
 
 const inventory = z.discriminatedUnion("version", [
   z.strictObject({
+    version: z.literal("cotal-manager-resume/v3"),
+    space: label,
+    createdAt: z.string().min(1).max(64),
+    agents: z.array(agent),
+  }),
+  z.strictObject({
     version: z.literal("cotal-manager-resume/v2"),
     space: label,
     createdAt: z.string().min(1).max(64),
