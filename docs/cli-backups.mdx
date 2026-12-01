@@ -240,6 +240,8 @@ cleanup already ran.
 
 ## Restore receipts
 
+On the retained launcher, `up --restore <dir> --json` refuses before staging a restore. Its `target` names the project root and the preserved space, even when you omit `--space`. If `up --restore` refuses `--json` or `--plain`, repeat the restore from the same working directory without that output flag. Keep the artifact, store and other options unchanged. A fresh project has no preserved cut to restore.
+
 `backup restore <dir>` is the canonical restore. It runs the same guarded restore as
 `up --restore <dir>`, with the same lock, claim, trust and space proofs and the same resume, and
 returns one `backup restore` receipt: the restore attempt, space, root, selection, store, broker
@@ -302,7 +304,8 @@ already exists, whose parent does not resolve to an existing directory, or that 
 symbolic-link loop or exceeds filesystem path limits refuses `USAGE_INVALID` (exit 1) before
 anything is staged. A store path that overlaps the backup artifact or sits inside the preserved
 store also refuses `USAGE_INVALID` (exit 1) before the restore starts. Choose an absent path outside
-both the backup artifact and the preserved store. If access
+both the backup artifact and the preserved store. On a controller root, a restore to another store
+changes the store path in the broker configuration and keeps its JetStream limits. If access
 is denied while checking `--store-dir`, both restore forms refuse `PERMISSION_DENIED` (exit 2), name
 the blocking directory when it can be identified and leave the preserved cut unchanged. Restore
 search access there or choose a new store path under a parent this account can search and write.
@@ -492,12 +495,11 @@ single generation is claimed, `up` puts each admitted seat's captured bytes back
 costs nothing for the same reason a gate failure does: no claim has been made and nothing has
 started.
 
-A restore never moves or replaces the destination's own control directory. A checkpoint excludes
-`.cotal/` by design, so a seat whose `cwd` holds one, which is the layout an operator gets by
-running `up` and `spawn` in a single directory, is refused before anything is staged: promoting a
-tree that cannot contain `.cotal/` over that `cwd` would carry this host's live trust material and
-maintenance state away with the superseded tree. The refusal names the control directory it found
-and the remedy, which is to give the seat a working tree that is not a workspace root.
+A restore never moves or replaces the destination's own control directory. Promotion replaces the
+entire seat working directory, so restore refuses a seat whose `cwd` holds a `.cotal/` directory
+directly or contains the workspace being resumed. The check runs before that seat is staged and
+before any working tree moves. The refusal names the control directory and asks you to give the
+seat a working tree that is not a workspace root and does not contain the workspace being resumed.
 
 Each seat is staged beside its own `cwd`, in `<cwd>.incoming`:
 

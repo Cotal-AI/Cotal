@@ -33,6 +33,7 @@ same way, so `cotal down manager delivery` stops `stack-manager` and `stack-deli
 member of the target carries its own `requested`. A name that is no preset, such as `nats`,
 refuses `TARGET_NOT_FOUND` there and names the `stack-` member to use, and a name with no member
 names `cotal service --space <space>` to list the saved definitions in the space the stop targeted.
+To preview a named manager stop with `--with-agents`, use `service stop` in place of `down`. Keep `--dry-run` and the same space, instance and output options.
 On a dry run, the suggested member command keeps the preview, instance and output options. If no member is available, the lookup lists the selected space's definitions in the requested format.
 This refusal stops no service, even when several names are given. A set never stops the broker, so
 `nats`, `broker` and `stack-broker` each refuse the whole set `TARGET_NOT_FOUND` before any member
@@ -492,6 +493,8 @@ cotal down -f <cotal.yaml> | --run <id> [--dry-run]
 | `--preserve-state` | off | Bare whole stack only: fence the manager, retain principals and durable state, stop and prove the stack down, then publish `ready` |
 | `--store-dir <dir>` | the recorded store, else `.cotal/nats` | With `--preserve-state`: the store to cut. A different path refuses `CONFLICT` before anything stops. Omit the flag or use the suggested shell-quoted option to name the recorded store |
 | `--session-store <dir>` | none | With `--preserve-state`: a harness transcript store directory to capture with every continuation-capable retained seat. Repeatable. No default and never inferred from a connector name; a path that does not exist or is not a directory is refused before anything stops |
+
+On a legacy stack, `down` refuses `--store-dir` or `--session-store` without `--preserve-state` in text, plain, and JSON output. Nothing is stopped.
 
 A legacy ledger preview selects the saved ledger by the manifest's source hash. If a ledger preview or teardown refuses `--json` or `--plain`, omit only the output flag. Keep the original file or run ID and keep `--dry-run` on a preview.
 It does not reload launch-time persona files, so a missing persona does not prevent that preview. When this

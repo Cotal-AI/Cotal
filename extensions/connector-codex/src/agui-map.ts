@@ -60,6 +60,10 @@ export interface CodexMapper {
   /** Drop a run the record stream never closed, when a turn terminal says it ended. Keyed on the
    *  id so a newer run opened in between is left alone. */
   forgetOpenRun: (runId: string) => void;
+  /** The run open now with the native turn its `task_started` named, or undefined when no run is
+   *  open or the open run's turn is not known (a run resumed from the write-ahead log). This is the
+   *  map from a displayed run to Codex's own turn that `steer` resolves (SPEC 13.22). */
+  openRun: () => { runId: string; turnId: string } | undefined;
 }
 
 const asRecord = (v: unknown): Record<string, unknown> | undefined =>
@@ -452,5 +456,6 @@ export function createCodexMapper(opts: { threadId: string; mintRunId: () => str
         openTurn = undefined;
       }
     },
+    openRun: () => (open !== null && openTurn !== undefined ? { runId: open, turnId: openTurn } : undefined),
   };
 }

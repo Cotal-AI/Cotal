@@ -8,6 +8,7 @@
 // SLOW → hold the turn open ~1.2s (a steer window); HANG → hold until an interrupt
 // arrives, else self-interrupt after ~1s; FAIL → fail in the same frame the turn started in;
 // THINK → stream a reasoning summary as summary deltas before saving it;
+// STEERME → hold the turn open until a turn/steer lands in it (~10s at most);
 // PLAN → set a plan from a code-mode exec script, which clients see only as turn/plan/updated;
 // NESTED → run a command from a code-mode exec script for ~1s, which the rollout records once it ends;
 // STREAM → stream the reply as agent-message deltas before saving it;
@@ -17,7 +18,7 @@
 // websocket at all, they are fetched over the loopback HTTP endpoint named in its own
 // `-c mcp_servers.cotal.url` with the bearer token from its env. That is what makes the
 // smoke exercise the same path a TUI-initiated turn takes.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
@@ -32,6 +33,44 @@ const journal = (entry) => {
 };
 const argv = process.argv.slice(2);
 journal({ ev: "argv", argv, pid: process.pid });
+
+/** Model the marketplace registration and the cache Codex exposes to later plugin commands. */
+async function pluginCommand() {
+  const home = process.env.CODEX_HOME;
+  const registration = join(home, "fixture-marketplace");
+  const market = existsSync(registration) ? readFileSync(registration, "utf8") : undefined;
+  const cache = join(home, "plugins/cache/cotal-mesh/cotal");
+  journal({ ev: "plugin-route", source: process.env.FAKE_CODEX_SOURCE, argv });
+  const command = argv.join(" ");
+  if (command === "plugin marketplace list") {
+    if (market) console.log("cotal-mesh");
+  } else if (command === "plugin marketplace list --json") {
+    console.log(JSON.stringify({ marketplaces: market ? [{ name: "cotal-mesh", root: market }] : [] }));
+  } else if (command.startsWith("plugin marketplace add ")) {
+    writeFileSync(registration, argv[3]);
+  } else if (command === "plugin add cotal@cotal-mesh" && market) {
+    const plugin = join(market, "plugins/cotal");
+    const { version } = JSON.parse(readFileSync(join(plugin, ".codex-plugin/plugin.json"), "utf8"));
+    mkdirSync(cache, { recursive: true });
+    cpSync(plugin, join(cache, version), { recursive: true });
+  } else if (command === "plugin list --marketplace cotal-mesh") {
+    const version = existsSync(cache) ? readdirSync(cache).sort().at(-1) : undefined;
+    const output = process.env.FAKE_CODEX_LARGE_PLUGIN_LIST === "1"
+      ? "noise\n".repeat(700_000) + "cotal@cotal-mesh  installed, enabled  0.164.0+fixture\n"
+      : version ? `cotal@cotal-mesh  installed, enabled  ${version}\n` : "No plugins found in marketplace `cotal-mesh`.\n";
+    await new Promise((resolve) => process.stdout.write(output, resolve));
+  } else {
+    console.error("Unexpected Codex plugin command: " + command);
+    process.exitCode = 1;
+  }
+}
+
+if (argv[0] === "plugin") {
+  await pluginCommand();
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  await new Promise((resolve) => process.stderr.write("", resolve));
+  process.exit(process.exitCode ?? 0);
+}
 
 // `codex resume --remote …` is the TUI, not the app-server. Journal how the host invoked it (the
 // smoke asserts the url / token-env / thread-id wiring, and that the token really is passed by
@@ -267,6 +306,7 @@ async function waitForGo() {
 let turnSeq = 0;
 let activeTurn;
 let interruptWaiter;
+let steerWaiter; // STEERME: released by the steer that lands in the turn
 let hangUsed = false; // HANG is one-shot: its REDELIVERED batch must complete normally
 let unknownStatusUsed = false; // UNKNOWNSTATUS is one-shot: its REDELIVERED batch must complete normally
 let failUsed = false; // FAIL is one-shot: its RETRIED batch must complete normally
@@ -512,6 +552,14 @@ async function runTurn(text) {
     journal({ ev: "ownEnd", turnId });
   }
   if (text.includes("SLOW")) await new Promise((r) => setTimeout(r, 1200));
+  if (text.includes("STEERME")) {
+    // Hold the turn open until a steer lands in it, else ~10s, so a smoke steers a turn that runs.
+    await new Promise((r) => {
+      steerWaiter = r;
+      setTimeout(r, 10_000);
+    });
+    steerWaiter = undefined;
+  }
   if (text.includes("HANG") && !hangUsed) {
     hangUsed = true;
     await new Promise((r) => {
@@ -587,6 +635,9 @@ function onChunk(d) {
       continue;
     }
     journal({ ev: "recv", method, params });
+    // FAKE_CODEX_SILENT_METHODS (comma-separated) names methods this fake never answers, as an
+    // app-server does while it waits on a slow MCP startup or the network.
+    if (id !== undefined && (process.env.FAKE_CODEX_SILENT_METHODS ?? "").split(",").includes(method)) continue;
     switch (method) {
       case "initialize":
         if (params?.capabilities?.experimentalApi !== true) {
@@ -768,7 +819,15 @@ function onChunk(d) {
       }
       case "turn/steer": {
         if (params?.expectedTurnId !== activeTurn) {
-          write({ jsonrpc: "2.0", id, error: { code: -32600, message: "turn already completed" } });
+          // As codex-cli 0.170.0 answers: -32600, worded by whether a turn is running at all.
+          const message = activeTurn === undefined ? "no active turn to steer" : `expected active turn id \`${params?.expectedTurnId}\` but found \`${activeTurn}\``;
+          journal({ ev: "steerRefused", expected: params?.expectedTurnId, active: activeTurn });
+          write({ jsonrpc: "2.0", id, error: { code: -32600, message } });
+          break;
+        }
+        if (process.env.FAKE_CODEX_STEER_SILENT === "1") {
+          // A steer Codex never answers: the words may or may not be in the turn.
+          journal({ ev: "steerUnanswered", turnId: activeTurn });
           break;
         }
         if (activeTurnIsRace) {
@@ -779,7 +838,7 @@ function onChunk(d) {
           activeTurn = undefined;
           activeTurnIsRace = false;
           raw(
-            JSON.stringify({ jsonrpc: "2.0", id, result: {} }) +
+            JSON.stringify({ jsonrpc: "2.0", id, result: { turnId } }) +
               "\n" +
               JSON.stringify({
                 jsonrpc: "2.0",
@@ -790,7 +849,10 @@ function onChunk(d) {
           );
           break;
         }
-        reply(id, {});
+        // Codex answers with the turn the words went into (TurnSteerResponse).
+        journal({ ev: "steered", turnId: activeTurn, input: params?.input });
+        reply(id, { turnId: activeTurn });
+        if (steerWaiter) setTimeout(steerWaiter, 50);
         break;
       }
       case "turn/interrupt":

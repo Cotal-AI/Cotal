@@ -19,6 +19,7 @@ import type { Correlation, MeshAgent } from "./agent.js";
 /** How many unanswered directed messages, asked questions, and DM or anycast senders one session
  *  remembers for reply correlation. */
 const MAX_CORRELATIONS = 1024;
+const MAX_REPLY_EXCERPT = 120;
 /** How many present names a DM miss lists before it starts counting them instead. */
 const NAMED_SIMILAR = 5;
 
@@ -101,6 +102,28 @@ export class AgentMessaging {
   /** By `contextId`, the questions this seat asked inside a {@link withCorrelation} scope, and whom
    *  they went to (bounded). See {@link answersQuestion}. */
   private readonly asked = new Map<string, { peerId?: string; role?: string }>();
+  private readonly sentExcerpts = new Map<string, NonNullable<InboxItem["replyExcerpt"]> & { to?: string }>();
+
+  private recordSentExcerpt(msg: CotalMessage, text: string): void {
+    let excerpt = "";
+    let count = 0;
+    for (const point of text) {
+      if (++count > MAX_REPLY_EXCERPT) {
+        excerpt += "…";
+        break;
+      }
+      excerpt += point;
+    }
+    this.sentExcerpts.set(msg.id, { ts: msg.ts, text: excerpt, to: msg.to });
+    if (this.sentExcerpts.size > MAX_CORRELATIONS) this.sentExcerpts.delete(this.sentExcerpts.keys().next().value!);
+  }
+
+  /** Resolve only this session's own sends, and keep a private DM's quote in its peer conversation. */
+  replyExcerpt(msg: CotalMessage, kind: InboxItem["kind"]): InboxItem["replyExcerpt"] {
+    const sent = msg.replyTo && this.sentExcerpts.get(msg.replyTo);
+    if (!sent || (sent.to && (kind !== "dm" || sent.to !== msg.from.id))) return undefined;
+    return { ts: sent.ts, text: sent.text };
+  }
 
   /** Correlates outgoing messages to the host agent's current context/window. */
   setContextId(contextId: string | undefined): void {
@@ -135,10 +158,11 @@ export class AgentMessaging {
   /** The correlation a send carries, and the question it asks (a `contextId` the caller's scope
    *  owns, which {@link recordQuestion} remembers). `answered` is the message a DM answers: a reply
    *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). */
-  private stamp(answered?: { id: string; contextId?: string }): { stamp: Correlation; own?: string } {
+  private stamp(answered?: { id: string; contextId?: string }, recipientId?: string): { stamp: Correlation; own?: string } {
     const c = this.correlation.getStore();
-    // A DM's own `replyTo` naming another message wins over the scope's, as in answering().
-    if (c?.replyTo && (!answered || answered.id === c.replyTo))
+    const bound = recipientId !== undefined && c?.replyTo ? this.unanswered.get(c.replyTo) : undefined;
+    // A DM's own `replyTo` wins, and a bound message from another peer cannot supply this DM's correlation.
+    if (c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
       return { stamp: { replyTo: c.replyTo, contextId: c.contextId ?? answered?.contextId ?? this._contextId } };
     if (answered?.contextId) return { stamp: { replyTo: answered.id, contextId: answered.contextId } };
     // A scope's `contextId` is the caller's own only when the scope names no message it answers.
@@ -211,7 +235,9 @@ export class AgentMessaging {
     }
     const clean = normalizeMentions(mentions);
     if (clean) await this.assertKnownMentions(clean);
-    return this.ep.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
+    const msg = await this.ep.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
+    this.recordSentExcerpt(msg, text);
+    return msg;
   }
 
   /**
@@ -418,11 +444,12 @@ export class AgentMessaging {
     // so a failed send leaves it to the retry.
     const answered = this.answering(recipient.id, opts.replyTo?.trim() || undefined);
     const entry = answered && this.unanswered.get(answered.id);
-    const { stamp, own } = this.stamp(answered);
+    const { stamp, own } = this.stamp(answered, recipient.id);
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {
       const { msg, ack } = await this.ep.unicastAttributed(recipient.id, text, stamp);
+      this.recordSentExcerpt(msg, text);
       if (answered) this.unanswered.delete(answered.id);
       return { msg, peer, recipient, ack, recipientStatusAtSend };
     } finally {

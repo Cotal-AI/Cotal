@@ -76,7 +76,7 @@ class BridgeClient:
     ) -> None:
         """Begin the reader thread. ``on_incoming`` is called (off-loop) for each mesh message,
         ``on_turn`` for each turn in the user's own words (``{t:"turn", id, text, images?}``),
-        ``on_request`` for each ``interrupt``, ``usage`` or ``commands`` request (answered with
+        ``on_request`` for each ``interrupt``, ``usage``, ``commands`` or ``model`` request (answered with
         ``answer``), ``on_approval`` for each owner's answer to an approval (``approval_answer``),
         ``on_clarify`` for each owner's answer to a clarify question (``clarify_answer``), and
         ``on_refused`` (off-loop, once) if the reader stops because the socket's directory is not
@@ -250,7 +250,7 @@ class BridgeClient:
             cb = self._on_turn
             if cb:
                 cb(frame)
-        elif t in ("interrupt", "usage", "commands") or (os.name == "nt" and t == "shutdown"):
+        elif t in ("interrupt", "usage", "commands", "model", "native", "native_act") or (os.name == "nt" and t == "shutdown"):
             cb = self._on_request
             if cb:
                 cb(frame)
@@ -305,9 +305,13 @@ class BridgeClient:
         self._busy = count
         self._send({"t": "busy", "count": count})
 
-    def answer(self, request_id: str, data: Optional[dict] = None, error: Optional[str] = None) -> None:
-        """Answer the sidecar's request ``request_id`` with its data, or why it failed."""
-        self._send({"t": "answer", "id": request_id, "ok": True, "data": data or {}} if error is None else {"t": "answer", "id": request_id, "ok": False, "error": error})
+    def answer(self, request_id: str, data: Optional[dict] = None, error: Optional[str] = None, code: Optional[str] = None) -> None:
+        """Answer the sidecar's request ``request_id`` with its data, or why it failed. ``code`` names a
+        refusal that changed nothing (``not-found`` or ``failed-precondition``)."""
+        if error is None:
+            self._send({"t": "answer", "id": request_id, "ok": True, "data": data or {}})
+        else:
+            self._send({"t": "answer", "id": request_id, "ok": False, "error": error, **({"code": code} if code else {})})
 
     def approval(self, frame: dict) -> bool:
         """Ask the sidecar to put one of Hermes's approvals behind the prompt desk (approvals.py).

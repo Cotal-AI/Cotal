@@ -1,0 +1,198 @@
+import type { NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
+import type { NativeDispatcher, NativeReadQuery } from "@cotal-ai/connector-core";
+import type { OpenCodeApi } from "./opencode2-http.js";
+import type { OpenCode2Event } from "./opencode2-types.js";
+import { openCodeHistoryRows } from "./native-history2.js";
+import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
+
+interface Deps {
+  api: OpenCodeApi;
+  version?: string;
+  signal: AbortSignal;
+  profileOwned: boolean;
+  session(): string | undefined;
+  sessionReady(): Promise<string | undefined>;
+  running(): boolean;
+}
+
+/** Each listed route has a measured response on OpenCode 2.0.20. Other builds must be qualified separately. */
+const ROUTES = {
+  mcp: ["/api/mcp"],
+  extensions: ["/api/plugin", "/api/skill"],
+  sessions: ["/api/session/{id}"],
+  rules: ["/api/session/{id}"],
+  settings: ["/api/config"],
+  accounts: ["/api/credential"],
+} as const satisfies Partial<Record<NativeKind, readonly string[]>>;
+type Kind = keyof typeof ROUTES;
+type Header = ReturnType<typeof nativeHeaders>;
+
+const QUALIFIED_VERSION = /^(?:opencode\s+)?v?2\.0\.20$/i;
+const READ_MS = 8500;
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
+
+export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
+  const qualified = QUALIFIED_VERSION.test(deps.version?.trim() ?? "");
+  const header = nativeHeaders();
+  const readers = nativeReaders(deps, header);
+  const kinds = new Set<NativeKind>(qualified ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
+  if (qualified) kinds.add("history");
+  let generation = 0;
+  let changed: (() => void) | undefined;
+  return {
+    dispatcher: {
+      kinds,
+      unsupported: () => qualified ? undefined : "OpenCode native controls require a qualified OpenCode 2.x build",
+      watchNative: (watch) => { changed = watch; },
+      async read(query) {
+        if (!kinds.has(query.kind)) throw new Error("OpenCode does not serve this native view");
+        const signal = AbortSignal.any([deps.signal, AbortSignal.timeout(READ_MS)]);
+        const get = async (path: string): Promise<unknown> => {
+          try { return await deps.api(path, { method: "GET", redirect: "error", signal }, READ_MS, MAX_JSON_BYTES); }
+          catch { throw new Error("OpenCode could not read this native view"); }
+        };
+        if (query.kind === "history") return historyPage(deps, header, get, query, () => generation);
+        return page(await readers[query.kind as Kind](get), query);
+      },
+    },
+    event(ev) {
+      const session = deps.session();
+      if (!session || ev.durable?.aggregateID !== session) return;
+      if (ev.type === "session.updated" || ev.type.startsWith("session.execution.")) {
+        generation++;
+        changed?.();
+      }
+    },
+  };
+}
+
+type Get = (path: string) => Promise<unknown>;
+
+function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
+  return {
+    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
+    extensions: async (get) => {
+      const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
+      return extensions(header, plugins, skills);
+    },
+    sessions: async (get) => sessionRows(header, deps, get),
+    rules: async (get) => rules(header, await ownedSession(deps, get, ROUTES.rules[0])),
+    settings: async (get) => settings(header, await get(ROUTES.settings[0])),
+    accounts: async (get) => accounts(header, await get(ROUTES.accounts[0])),
+  };
+}
+
+function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
+  return array(object(value).data).map((value): NativeRows["mcp"] => {
+    const entry = object(value);
+    const name = identity(entry.name);
+    return { ...header("mcp", name, safeName(name) ?? "MCP server", "profile"), origin: "configured", transport: "other", connection: mcpState(object(entry.status).status) };
+  }).sort(byTitle);
+}
+
+function mcpState(value: unknown): NativeRows["mcp"]["connection"] {
+  switch (value) {
+    case "connected": case "disabled": case "failed": case "disconnected": return value;
+    case "pending": case "connecting": return "connecting";
+    case "needs_auth": case "needs-auth": return "needs-auth";
+    default: return "unknown";
+  }
+}
+
+function extensions(header: Header, plugins: unknown, skills: unknown): NativeRows["extensions"][] {
+  const project = array(object(skills).data).map((value): NativeRows["extensions"] => {
+    const { id } = object(value);
+    const key = identity(id);
+    return { ...header("extensions", `skill:${key}`, safeName(key) ?? "Skill", "project"), category: "skill" };
+  });
+  const runtime = array(object(plugins).data).map((value): NativeRows["extensions"] => {
+    const { id, state, source } = object(value);
+    const origin = object(source);
+    const key = identity(id ?? origin.target ?? origin.path ?? origin.type);
+    const status = object(state).status;
+    if (status !== "active" && status !== "failed") throw new Error("OpenCode returned an invalid plugin state");
+    const version = typeof origin.version === "string" && origin.version.length <= 80 && /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(origin.version) ? origin.version : undefined;
+    const scope = origin.type === "builtin" ? "managed" : origin.type === "local" ? "project" : "profile";
+    return {
+      ...header("extensions", `plugin:${key}`, safeName(id) ?? "Plugin", scope), category: "plugin",
+      origin: origin.type === "builtin" ? "builtin" : "installed", ...(status === "active" && { enabled: true }), ...(version && { version }),
+    };
+  });
+  return [...runtime, ...project].sort(byTitle);
+}
+
+async function sessionRows(header: Header, deps: Deps, get: Get): Promise<NativeRows["sessions"][]> {
+  const row = await ownedSession(deps, get, ROUTES.sessions[0]);
+  const clock = object(row.time);
+  const updatedAt = time(clock.updated);
+  return [{
+    ...sessionHeader(header, identity(row.id)), current: true,
+    state: time(clock.archived) !== undefined ? "archived" : deps.running() ? "active" : "saved",
+    ...(updatedAt !== undefined && { updatedAt }),
+  }];
+}
+
+function sessionHeader(header: Header, id: string) {
+  return header("sessions", id, "Current session", "session");
+}
+
+async function historyPage(deps: Deps, header: Header, get: Get, query: NativeReadQuery, generation: () => number) {
+  const observed = generation();
+  if (deps.running()) throw new Error("OpenCode cannot snapshot a running session's history");
+  const before = await ownedSession(deps, get, ROUTES.sessions[0]);
+  const id = identity(before.id);
+  if (query.resourceId !== sessionHeader(header, id).id) throw new Error("OpenCode only reads the seat's listed session");
+  const updatedAt = time(object(before.time).updated);
+  if (updatedAt === undefined) throw new Error("OpenCode has not confirmed the session history revision");
+  const rows = await openCodeHistoryRows(get, id, header);
+  const after = await ownedSession(deps, get, ROUTES.sessions[0]);
+  if (after.id !== id || deps.running() || generation() !== observed || time(object(after.time).updated) !== updatedAt) {
+    throw new Error("OpenCode history changed during the read");
+  }
+  return page(rows, query);
+}
+
+async function ownedSession(deps: Deps, get: Get, route: string) {
+  const id = deps.session() ?? await deps.sessionReady();
+  if (!id || !/^ses[a-zA-Z0-9_-]+$/.test(id)) throw new Error("OpenCode has not confirmed the seat's session");
+  const row = object(object(await get(route.replace("{id}", encodeURIComponent(id)))).data);
+  if (row.id !== id || deps.session() !== id) throw new Error("OpenCode did not confirm the seat's session");
+  return row;
+}
+
+function rules(header: Header, session: Record<string, unknown>): NativeRows["rules"][] {
+  if (session.permissions === undefined) return [];
+  return array(session.permissions).map((raw, index): NativeRows["rules"] => {
+    const rule = object(raw);
+    const action = identity(rule.action);
+    const resource = identity(rule.resource);
+    const effect = rule.effect;
+    if (effect !== "allow" && effect !== "ask" && effect !== "deny") throw new Error("OpenCode returned an invalid permission effect");
+    const subject = safeName(action, 80) ?? "Permission rule";
+    return { ...header("rules", JSON.stringify([session.id, action, resource, effect, index]), subject, "session"), effect, subject, editable: false };
+  }).sort(byTitle);
+}
+
+function settings(header: Header, value: unknown): NativeRows["settings"][] {
+  const values = new Set<"disable" | "notify" | "auto">();
+  for (const raw of array(value)) {
+    const entry = object(raw);
+    if (entry.type === "directory") continue;
+    if (entry.type !== "document") throw new Error("OpenCode returned an invalid config entry");
+    const setting = object(entry.info).update;
+    if (setting === "disable" || setting === "notify" || setting === "auto") values.add(setting);
+    else if (setting !== undefined) throw new Error("OpenCode returned an invalid auto-update setting");
+  }
+  if (values.size > 1) throw new Error("OpenCode config documents disagree on auto-update");
+  if (values.size === 0) return [];
+  const autoUpdate = values.values().next().value!;
+  return [{ ...header("settings", "auto-update", "Auto-update", "profile"), setting: "auto-update", value: autoUpdate, editable: false }];
+}
+
+function accounts(header: Header, value: unknown): NativeRows["accounts"][] {
+  return array(object(value).data).map((raw): NativeRows["accounts"] => {
+    const entry = object(raw);
+    const id = identity(entry.id);
+    return { ...header("accounts", id, "Provider credential", "profile"), state: "unknown" };
+  }).sort(byTitle);
+}

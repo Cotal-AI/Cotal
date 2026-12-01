@@ -51,7 +51,7 @@ const LOG = join(dir, "fake.log.jsonl");
 process.env.FAKE_CODEX_LOG = LOG;
 
 /** The `turn/start` params a driver with `turnSettings` sends for one turn `run` starts. */
-async function turnStart(turnSettings: Record<string, unknown> | undefined, run: (d: AppServerDriver) => Promise<void>): Promise<Record<string, unknown> | undefined> {
+async function turnStart(turnSettings: Record<string, unknown> | undefined, run: (d: AppServerDriver) => Promise<unknown>): Promise<Record<string, unknown> | undefined> {
   rmSync(LOG, { force: true });
   const opts: ConstructorParameters<typeof AppServerDriver>[0] = { cwd: dir, codexHome: dir, configOverrides: [], bin: BIN, turnSettings, log: () => {} };
   const driver = new AppServerDriver(opts);

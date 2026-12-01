@@ -103,7 +103,7 @@ else if (area === "plugin" && noun === "marketplace" && verb === "list") {
 } else if (area === "plugin" && noun === "add") {
   fs.mkdirSync(cache, { recursive: true });
   fs.cpSync(plugin, path.join(cache, version()), { recursive: true });
-} else if (area === "plugin" && noun === "list") {
+} else if (area === "plugin" && noun === "list" && verb === "--marketplace" && flag === "cotal-mesh") {
   for (const name of fs.readdirSync(cache)) console.log("cotal@cotal-mesh  installed, enabled  " + name);
 } else process.exit(2);
 `, { mode: 0o700 });
@@ -193,9 +193,120 @@ registry.register({ kind: 'command', name: '${command}', summary: 'Print a test 
     const inventory = JSON.parse(readFileSync(join(extensions, "extensions.json"), "utf8")) as { extensions: { pkg: string; spec: string }[] };
     check("update retains the operator's recorded path", inventory.extensions.find(item => item.pkg === pkg)?.spec === source);
     check("npm checks the latest CLI without asking for the local package", requests.filter(path => path === "/cotal-ai").length >= 4 && !requests.includes(`/${pkg}`), requests);
+    await run("ext", "remove", pkg);
   } finally {
     await new Promise<void>((resolveClose, reject) => registry.close(error => error ? reject(error) : resolveClose()));
   }
+}
+
+const optionalOperator = "@cotal-ai/cmux";
+
+function checkFreshPackedRemoval(entry: string, cwd: string, env: NodeJS.ProcessEnv): void {
+  const pkg = optionalOperator;
+  const config = mkdtempSync(join(env.HOME!, "fresh-removal-config-"));
+  const run = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+    spawnSync(process.execPath, [entry, ...args], { cwd, env: { ...env, XDG_CONFIG_HOME: config, ...extra }, encoding: "utf8" });
+  const seed = run(["ext", "seed"]);
+  if (seed.status !== 0) throw new Error(seed.stderr);
+  const add = run(["ext", "add", pkg]);
+  if (add.status !== 0) throw new Error(add.stderr);
+  const root = run(["ext", "root"]);
+  if (root.status !== 0) throw new Error(root.stderr);
+  const extensions = root.stdout.trim();
+  rmSync(join(extensions, "node_modules", pkg), { recursive: true });
+  const remove = run(["ext", "remove", pkg], {
+    npm_config_offline: "true", npm_config_cache: mkdtempSync(join(env.HOME!, "empty-remove-cache-")),
+  });
+  const manifest = JSON.parse(readFileSync(join(extensions, "extensions.json"), "utf8"));
+  const npmManifest = JSON.parse(readFileSync(join(extensions, "package.json"), "utf8"));
+  const lock = JSON.parse(readFileSync(join(extensions, "package-lock.json"), "utf8"));
+  check("fresh packed prefix removes a missing operator offline with an empty cache",
+    remove.status === 0 && remove.stdout.includes(`removed ${pkg}`) && !manifest.extensions.some((item: { pkg: string }) => item.pkg === pkg) &&
+    !npmManifest.dependencies?.[pkg] && !lock.packages[`node_modules/${pkg}`], remove.stdout + remove.stderr);
+}
+
+function checkUnavailableOperator(entry: string, cwd: string, env: NodeJS.ProcessEnv, extensions: string, builtIns: readonly string[], version: string): void {
+  const pkg = optionalOperator;
+  const staleVersion = "0.183.0";
+  const run = (args: string[], extra: NodeJS.ProcessEnv = {}) =>
+    spawnSync(process.execPath, [entry, ...args], { cwd, env: { ...env, ...extra }, encoding: "utf8" });
+  const add = run(["ext", "add", `${pkg}@${staleVersion}`]);
+  check("the operator package installs from the public registry", add.status === 0, add.stderr);
+  if (add.status !== 0) return;
+  const seed = join(dirname(extensions), "seed");
+  const stampPath = join(seed, "stamp.json");
+  const cursor = join(seed, "reconcile.cursor.json");
+  const stamp = readFileSync(stampPath, "utf8");
+  const installed = join(extensions, "node_modules");
+  const inodes = () => builtIns.map((name) => lstatSync(join(installed, name)).ino).join(",");
+  const before = inodes();
+  rmSync(join(installed, pkg), { recursive: true });
+  const offline = { npm_config_offline: "true", npm_config_cache: mkdtempSync(join(env.HOME!, "empty-npm-cache-")) };
+  const shim = mkdtempSync(join(env.HOME!, "offline-remove-npm-"));
+  const trace = join(shim, "invoked");
+  const npm = resolveOnPath("npm", env);
+  if (!npm) throw new Error("the smoke needs npm on PATH");
+  writeFileSync(join(shim, "npm"), `#!/usr/bin/env node
+require('node:fs').writeFileSync(${JSON.stringify(trace)}, process.argv.slice(2).join(' '));
+process.exit(require('node:child_process').spawnSync(${JSON.stringify(npm)}, process.argv.slice(2), { stdio: 'inherit' }).status ?? 1);
+`, { mode: 0o755 });
+  const snapshot = () => ["package.json", "package-lock.json", "extensions.json", "node_modules/.package-lock.json"].map((file) =>
+    createHash("sha256").update(readFileSync(join(extensions, file))).digest("hex")).join(":") + inodes();
+  const refuseWithoutChanges = () => {
+    const beforeRemove = snapshot();
+    const remove = run(["ext", "remove", pkg], {
+      ...offline, PATH: [shim, dirname(entry), env.PATH].join(delimiter),
+    });
+    const out = remove.stdout + remove.stderr;
+    return {
+      out,
+      passed: remove.status === 1 && out.includes(`Removing ${pkg} needs the npm registry or a populated cache because the built-in dependencies are incomplete for npm. Nothing was changed.`) &&
+        out.split(`\`cotal ext remove ${pkg}\``).length === 2 && !existsSync(trace) &&
+        snapshot() === beforeRemove && !existsSync(join(installed, pkg)) && readFileSync(stampPath, "utf8") === stamp,
+    };
+  };
+  const retry = join(seed, "operator-fetch.retry");
+
+  const root = mkdtempSync(join(env.HOME!, "operator-space-"));
+  const ordinary = run(["space", "create", "operator-offline", "--root", root], {
+    ...offline, PATH: [dirname(entry), env.PATH].join(delimiter), NO_COLOR: "1",
+  });
+  const warning = `! Could not reconcile ${pkg}@${staleVersion} to ${version} after npm's registry attempts. Run \`cotal update\` when the registry is reachable.`;
+  const warnings = ordinary.stderr.split(/\r?\n/).filter(line => line.startsWith("! ") && line.includes(pkg));
+  const deferred = existsSync(retry);
+  check("the packed CLI warns once and runs the ordinary command while the operator is unavailable",
+    ordinary.status === 0 && ordinary.stdout.includes("prepared operator-offline") && !ordinary.stdout.includes(warning) &&
+    warnings.length === 1 && warnings[0] === warning && !deferred,
+    `exit=${ordinary.status}, deferred=${deferred}\nstdout:\n${ordinary.stdout}\nstderr:\n${ordinary.stderr}`);
+  const update = run(["update"], offline);
+  check("offline update names the absent operator and fails without a seed cursor or success report",
+    update.status === 1 && update.stderr.includes(`: ${pkg}:`) && update.stderr.includes("ENOTCACHED") &&
+    !/(connectors reconciled|✓.*current generation)/.test(update.stdout) && !existsSync(cursor), update.stdout + update.stderr);
+  check("the failed operator-only update leaves all seven packed built-ins and the stamp in place",
+    builtIns.length === 7 && inodes() === before && readFileSync(stampPath, "utf8") === stamp &&
+    !/reinstalling every built-in|Reconciling built-in/.test(update.stderr), update.stderr);
+
+  const lock = JSON.parse(readFileSync(join(extensions, "package-lock.json"), "utf8"));
+  const sdk = Object.keys(lock.packages).find(key => key.endsWith("node_modules/@modelcontextprotocol/sdk") && existsSync(join(extensions, key)));
+  if (!sdk) throw new Error("the packed fixture needs the retained SDK registry dependency");
+  rmSync(join(extensions, sdk), { recursive: true });
+  const plain = refuseWithoutChanges();
+  check("packed empty-cache removal with a missing retained dependency refuses before npm with one retry command",
+    plain.passed && !existsSync(cursor), plain.out);
+  const mixed = run(["update"], offline);
+  const savedCursor = existsSync(cursor) ? readFileSync(cursor, "utf8") : "";
+  const blocked = run(["space", "create", "mixed-failure", "--root", root], offline);
+  const mixedRemove = refuseWithoutChanges();
+  check("a missing packed built-in dependency retains the failed cursor through the empty-cache refusal",
+    mixed.status === 1 && /"failed"/.test(savedCursor) && /reinstalling every built-in.*@modelcontextprotocol\/sdk/.test(mixed.stderr) &&
+    blocked.status !== 0 && /previous connector seed failed/.test(blocked.stderr) &&
+    mixedRemove.passed && readFileSync(cursor, "utf8") === savedCursor,
+    mixed.stderr + blocked.stderr + mixedRemove.out);
+
+  const remove = run(["ext", "remove", pkg], { npm_config_offline: "true" });
+  check("the packed CLI can remove the optional entry when the remaining dependencies are cached",
+    remove.status === 0 && remove.stdout.includes(`removed ${pkg}`) && readFileSync(cursor, "utf8") === savedCursor &&
+    !readFileSync(join(extensions, "extensions.json"), "utf8").includes(`"${pkg}"`), remove.stdout + remove.stderr);
 }
 
 function snapshotTree(root: string): Record<string, string> {
@@ -300,13 +411,14 @@ async function checkPackageLockCellsAndUpgrade(
   mkdirSync(cloneWs, { recursive: true });
   for (const name of ["package.json", "pnpm-workspace.yaml", "tsconfig.base.json"]) cpSync(join(REPO, name), join(cloneWs, name));
   symlinkSync(join(REPO, "node_modules"), join(cloneWs, "node_modules"), "dir");
-  const candidateEntries = new Map<string, { meta: Record<string, unknown>; archive: string }>();
-  const currentEntries = new Map<string, { meta: Record<string, unknown>; archive: string }>();
+  type PackedRelease = { meta: Record<string, unknown> & { name: string; version: string }; archive: string };
+  const candidateEntries = new Map<string, PackedRelease>();
+  const currentEntries = new Map<string, PackedRelease>();
   const archiveBytes = new Map<string, Buffer>();
   for (const tgzName of readdirSync(packedTgzDir).filter(f => f.endsWith(".tgz"))) {
     const full = join(packedTgzDir, tgzName);
     const bytes = readFileSync(full);
-    const meta = JSON.parse(execFileSync("tar", ["xzf", full, "-O", "package/package.json"], { env: noNpmEnv, encoding: "utf8" })) as Record<string, unknown> & { name: string };
+    const meta = JSON.parse(execFileSync("tar", ["xzf", full, "-O", "package/package.json"], { env: noNpmEnv, encoding: "utf8" })) as PackedRelease["meta"];
     const key = `cur-${tgzName}`;
     currentEntries.set(meta.name, { meta, archive: key });
     archiveBytes.set(key, bytes);
@@ -330,12 +442,15 @@ async function checkPackageLockCellsAndUpgrade(
   for (const rel of allDirs) {
     const dst = join(cloneWs, rel);
     if (!existsSync(join(dst, "package.json"))) continue;
+    if (rel === "packages/lang") {
+      execFileSync(process.execPath, ["scripts/build-retained-worker.mjs"], { cwd: dst, env: noNpmEnv, stdio: "inherit" });
+    }
     const skip = ["packages/workspace", "packages/seat"].includes(rel) ? ["--config.ignore-scripts=true"] : [];
     const before = new Set(readdirSync(candidateOut));
     execFileSync("pnpm", ["-C", dst, "pack", ...skip, "--pack-destination", candidateOut], { env: noNpmEnv, stdio: ["ignore", "ignore", "inherit"] });
     const tgzName = readdirSync(candidateOut).find(f => !before.has(f) && f.endsWith(".tgz"))!;
     const bytes = readFileSync(join(candidateOut, tgzName));
-    const packedMeta = JSON.parse(execFileSync("tar", ["xzf", join(candidateOut, tgzName), "-O", "package/package.json"], { env: noNpmEnv, encoding: "utf8" })) as Record<string, unknown> & { name: string };
+    const packedMeta = JSON.parse(execFileSync("tar", ["xzf", join(candidateOut, tgzName), "-O", "package/package.json"], { env: noNpmEnv, encoding: "utf8" })) as PackedRelease["meta"];
     const key = `cand-${tgzName}`;
     candidateEntries.set(packedMeta.name, { meta: packedMeta, archive: key });
     archiveBytes.set(key, bytes);
@@ -372,15 +487,14 @@ async function checkPackageLockCellsAndUpgrade(
       }
       const packument = structuredClone(upstreamCache.get(name)!) as { "dist-tags": Record<string, string>; versions: Record<string, unknown> };
       const localMap = serveMode === "candidate" ? candidateEntries : currentEntries;
-      const localVer = serveMode === "candidate" ? targetVer : version;
       const local = localMap.get(name);
       if (local) {
         const bytes = archiveBytes.get(local.archive)!;
-        packument.versions[localVer] = {
+        packument.versions[local.meta.version] = {
           ...local.meta,
           dist: { tarball: `${overlayUrl}/__tar/${local.archive}`, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`, shasum: createHash("sha1").update(bytes).digest("hex") },
         };
-        packument["dist-tags"].latest = localVer;
+        packument["dist-tags"].latest = local.meta.version;
       }
       const body = selector ? packument.versions[packument["dist-tags"][selector] ?? selector] : packument;
       res.writeHead(body ? 200 : 404, { "content-type": "application/json" }).end(JSON.stringify(body ?? { error: "not found" }));
@@ -599,7 +713,8 @@ async function checkPackageLockCellsAndUpgrade(
         npm_config_registry: overlayUrl,
         PATH: `${globalBinDir}${delimiter}${upgradeCase.env.PATH ?? ""}`,
       };
-      const upgraded = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 300_000 });
+      // This cold cell downloads and verifies the full closure before installing and reconciling it.
+      const upgraded = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 600_000 });
       const afterVer = (await runGlobalCli(upgradeCase.globalPrefix, ["--version"], { cwd: upgradeCase.dir, env: upgradeEnv })).stdout.trim();
       console.log("=== versions after self-update ===\n" + afterVer);
       const upgradedExtDir = await queryGlobalExtRoot(upgradeCase.globalPrefix, upgradeCase.dir, upgradeEnv);
@@ -612,7 +727,7 @@ async function checkPackageLockCellsAndUpgrade(
         && readFileSync(upgradeCase.userNpmrc).equals(npmrcBefore),
         { afterVer, out: upgraded.stdout + upgraded.stderr });
 
-      const repeatSelf = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 180_000 });
+      const repeatSelf = await runGlobalCli(upgradeCase.globalPrefix, ["update", "--self"], { cwd: upgradeCase.dir, env: upgradeEnv, timeout: 600_000 });
       check("repeat update --self after self-update is current without reinstalling",
         repeatSelf.stdout.includes("installed package closure is current"),
         repeatSelf.stdout + repeatSelf.stderr);
@@ -664,6 +779,7 @@ try {
   const dirs = [
     "bin",
     "packages/core",
+    "packages/owner-session",
     "packages/seat",
     "packages/workspace",
     "implementations/cli",
@@ -826,6 +942,7 @@ try {
   const hermes = manifest.extensions.find((e) => e.pkg === "@cotal-ai/connector-hermes");
   check("connector installed from the durable store under the isolated config (pubDir branch)", Boolean(hermes && hermes.spec.startsWith(cfg)), hermes?.spec);
   const firstParty = ["@cotal-ai/connector-claude-code", "@cotal-ai/connector-opencode", "@cotal-ai/connector-codex", "@cotal-ai/connector-hermes", "@cotal-ai/connector-jcode", "@cotal-ai/pi", "@cotal-ai/web"];
+  if (process.platform !== "win32") checkFreshPackedRemoval(invokedBin, prefix, seedEnv);
   const seededEntries = manifest.extensions.filter((e) => firstParty.includes(e.pkg));
   const allSeeded = seededEntries.every((e) => e.source === "seeded");
   check("all seven first-party exts recorded source:seeded (registered into the binary's single core)", allSeeded && seededEntries.length === 7);
@@ -954,14 +1071,15 @@ try {
     const repairedLock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages: Record<string, { extraneous?: boolean }> };
     check("one update repairs a lock containing a removed stage", /reinstalling every built-in/.test(repaired) &&
       Object.entries(repairedLock.packages).every(([key, entry]) => !key.includes(".extensions.stage-") && !(key.startsWith("../") && entry.extraneous)), repaired);
-    const linkedUpdate = update("--self");
+    const sameVersionUpdate = () => runUpdate({ ...updateEnv, PATH: `${join(home, "tools")}${delimiter}${updateEnv.PATH}` }, "--self");
+    const linkedUpdate = sameVersionUpdate();
     check("the next update through the link keeps the installed built-ins", !/reinstalling every built-in|Reconciling built-in/.test(linkedUpdate), linkedUpdate);
     updateEnv.XDG_CONFIG_HOME = physicalConfig;
     for (const args of [["--version"], ["status"]]) {
       const run = spawnSync("node", [invokedBin, ...args], { cwd: prefix, encoding: "utf8", env: updateEnv });
       check(`${args[0]} succeeds through the physical config path`, run.status === 0, run.stderr);
     }
-    const physicalUpdate = update("--self");
+    const physicalUpdate = sameVersionUpdate();
     check("an update through the physical path keeps the installed built-ins", !/reinstalling every built-in|Reconciling built-in/.test(physicalUpdate), physicalUpdate);
   }
   if (process.platform === "linux") {
@@ -970,6 +1088,7 @@ try {
     checkLaterAutomaticWrites(invokedBin, prefix, seedEnv, connectorRoot, umbrellaVersion);
     await checkPackageLockCellsAndUpgrade(invokedBin, umbrellaVersion, seatClone, tgz);
   }
+  if (process.platform !== "win32") checkUnavailableOperator(invokedBin, prefix, seedEnv, extensionPrefix, firstParty, umbrellaVersion);
 } finally {
   rmSync(base, { recursive: true, force: true });
 }

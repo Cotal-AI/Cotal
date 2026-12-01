@@ -53,6 +53,7 @@ import {
   requestTimeoutOverrideMs,
   privateAgentHome,
   assertNoProjectMcpConfig,
+  inboundQueueActivity,
   writeMcpConfig,
   relayEndpoint,
   instructions,
@@ -162,7 +163,9 @@ export async function runJcodeHost(): Promise<void> {
 
   // The card reports the captured event-plane decision because COTAL_EVENTS is stripped above.
   let runOwnerTurn: ((turn: AgentTurn) => Promise<void>) | undefined;
-  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn)) });
+  // Bound once drive exists: a model switch that released the session drives what waited for it.
+  let switchReleased: (() => void) | undefined;
+  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.(), cwd) });
   const relayServer = await startRelay(agent, config, relay);
   writeMcpConfig(home, relay, config);
 
@@ -647,9 +650,7 @@ export async function runJcodeHost(): Promise<void> {
       if (at === undefined) continue;
       if (oldest === undefined || at < oldest) oldest = at;
     }
-    const ageS = oldest === undefined ? 0 : Math.max(0, Math.round((Date.now() - oldest) / 1000));
-    const activity = `inbound: ${queued} automatic queued, oldest ${ageS}s`;
-    void agent.setStatus(sessionBusy() ? "working" : "waiting", activity).catch(() => {});
+    void agent.setStatus(sessionBusy() ? "working" : "waiting", inboundQueueActivity(queued, oldest)).catch(() => {});
   };
 
   /** Commit ids the live session already accepted when the host does not own `run()`. A Cotal-owned
@@ -702,6 +703,9 @@ export async function runJcodeHost(): Promise<void> {
     finishHostIdleTurn,
   });
   runOwnerTurn = ownerTurn;
+  switchReleased = () => {
+    if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
+  };
 
   // A run turn arriving on a quiet seat has no "incoming" item to ride — the intake poll asks
   // for a wake instead. drive()'s own head guards re-entry and a busy session.

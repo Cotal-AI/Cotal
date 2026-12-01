@@ -198,18 +198,25 @@ export class StatusAndModels {
 
   /** Public local-seat facts for the owning machine daemon. No mesh or secret reads. */
   hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited" }[] {
-    if (this.agents.size > 50) throw new Error("local agent inventory exceeds its bound");
     return [...this.agents.values()].map(a => ({
       name: a.name, id: a.id, lifecycleUid: a.lifecycleUid, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
       cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(),
     }));
   }
 
+  /** Return current connector observations and let admitted Claude wake setup continue in the background. */
+  async hostedConnectors(): Promise<ManagerStatus["connectors"]> {
+    const { connectorInventory } = this.parts;
+    await connectorInventory.refreshConnectors(undefined, false, true);
+    if (!this.resumeRequired) void connectorInventory.refreshConnectors("claude", true, false);
+    return servedConnectorStatuses(connectorInventory.connectorStatuses);
+  }
+
   /** The served manager-level health summary. Given an owner, `agentCount` counts only that owner's
    *  seats, as `ps` lists them ({@link psOwnerFilter}), so a person reading a shared Manager does not
    *  learn how many seats other owners hold on it. */
   managerStatusData(ownerFilter: string | undefined, setupClaude = false): ManagerStatus {
-    this.parts.connectorInventory.refreshConnectors(undefined, setupClaude);
+    this.parts.connectorInventory.refreshConnectors(undefined, setupClaude, false);
     const machine = hostMachine();
     return {
       instanceId: this.managerInstanceId,
@@ -223,6 +230,11 @@ export class StatusAndModels {
       runHosting: this.config.execution !== "none" && (this.remoteAuthority ? this.remoteAuthority.runHosting !== undefined : !this.userMode && this.auth !== undefined),
       terminalSessions: this.config.execution !== "none",
       agentCount: ownerFilter === undefined ? this.agents.size : [...this.agents.values()].filter((a) => a.userOwner === ownerFilter).length,
+      ...(ownerFilter === undefined ? { slotLimit: {
+        maxAgents: this.config.maxAgents,
+        aboveLimit: this.agents.size > this.config.maxAgents,
+        ...(this.config.maxAgentsWarning ? { warning: this.config.maxAgentsWarning } : {}),
+      } } : {}),
       uptimeMs: Date.now() - this.config.startedAtMs,
       connectors: servedConnectorStatuses(this.parts.connectorInventory.connectorStatuses),
       classSpawn: this.classSpawnEnabled(),

@@ -1,5 +1,35 @@
 # @cotal-ai/pi
 
+## 0.192.0
+
+### Minor Changes
+
+- ffc4fbd: Let owners of managed pi seats read available skills and extensions, session history, and conversation checkpoints, and rename a newly saved session.
+
+## 0.191.0
+
+### Minor Changes
+
+- 85528cf: A Pi agent's owner can now read and change whether Pi asks before tool calls, as the `ask-before-tools` setting with `options` and `set-option`. The change applies to the next tool call. Turning asking on is always allowed while the agent serves its prompt desk. Turning it off is allowed only when the launch's `fixedOptions` lists `false` for `ask-before-tools`, or when the agent was launched without asking and the owner turned asking on since. Otherwise the setting is locked. A launch whose `fixedOptions` does not allow its own starting value is refused.
+
+## 0.190.0
+
+No changes in this release.
+
+## 0.189.0
+
+No changes in this release.
+
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+### Patch Changes
+
+- 00761b1: A pi seat now publishes a view with the arguments of its built-in tool calls (`bash`, `read`, `write`, `edit`, `grep`, `find`, `ls`), so a client shows the command, the file and each edit's diff without knowing pi's tools. Tools an extension adds carry no view.
+
 ## 0.186.0
 
 ### Patch Changes

@@ -46,6 +46,11 @@
  *     {t:"turn", id, text, images?}            a turn in the user's own words, run in the
  *                                              adapter's operator chat (see submitTurn)
  *     {t:"interrupt"|"usage"|"commands", id}   a request the adapter answers (see ask)
+ *     {t:"model", id, model?, variant?}        the owner's set-model (plugin/cotal/model_switch.py)
+ *     {t:"native", id, kind, key?, offset?, limit?}
+ *                                              a native read (plugin/cotal/native.py)
+ *     {t:"native_act", id, action, key, title?, archived?}
+ *                                              the owner's session write (plugin/cotal/native.py)
  *     {t:"tool_result", id, ok, text?, isError?, error?}   reply to a {t:"tool"} request
  *     {t:"approval_answer", id, choice, reason?}   the owner's answer to approval <id>
  *     {t:"clarify_answer", id, response}       the reply Hermes hands the model for question <id>
@@ -72,6 +77,7 @@ import { createTurnDesk } from "./bridge-turns.js";
 import {
   CommandRefused,
   cotalToolSpecs,
+  fmtReplyExcerpt,
   parseToolArgs,
   NO_TOOL_ARGS,
   type MeshAgent,
@@ -123,6 +129,7 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
     historical: i.historical,
     text: i.text,
     replyTo: i.replyTo,
+    replyExcerpt: fmtReplyExcerpt(i),
     contextId: i.contextId,
     // The delivery daemon's notice about a role request or a mention this seat sent: the sidecar
     // labels it as the mesh's own word and gives it no chat to answer in.
@@ -131,6 +138,21 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
     // route it by its contextId (see MeshAgent.answersQuestion).
     answersQuestion: agent.answersQuestion(i),
   };
+}
+
+/** A request the adapter answers. */
+export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "native" | "native_act";
+
+/** The refusal codes an adapter answer may carry. */
+const REFUSALS = new Set(["bad-request", "not-found", "failed-precondition"]);
+export type GatewayRefusal = "bad-request" | "not-found" | "failed-precondition";
+
+/** The adapter ran a request and the gateway refused it with nothing changed, for the reason `code`. */
+export class GatewayRefused extends Error {
+  override readonly name = "GatewayRefused";
+  constructor(readonly code: GatewayRefusal, message: string) {
+    super(message);
+  }
 }
 
 export interface BridgeServer {
@@ -142,9 +164,11 @@ export interface BridgeServer {
    *  refused it. A turn handed to an adapter that disconnects before it answers is not handed again,
    *  because whether the gateway started it cannot be known. */
   submitTurn(text: string, images?: readonly TurnImage[]): Promise<void>;
-  /** Ask the subscribed adapter to run a request on the gateway, resolving with its answer's data.
-   *  Rejects when no adapter is subscribed, or it fails or disconnects before it answers. */
-  ask(request: "interrupt" | "usage" | "commands"): Promise<Record<string, unknown>>;
+  /** Ask the subscribed adapter to run a request on the gateway, with `args` beside its id,
+   *  resolving with its answer's data. Rejects when no adapter is subscribed, or it fails or
+   *  disconnects before it answers. A failure whose cause the adapter names comes as a
+   *  {@link GatewayRefused}. */
+  ask(request: BridgeRequest, args?: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** An adapter is subscribed, the gateway has no Cotal message or turn in progress, and no turn
    *  waits for its answer. */
   idle(): boolean;
@@ -269,7 +293,11 @@ function adapterEvent(frame: Record<string, unknown>, events: BridgeEvents): voi
 function deskFrame(frame: Record<string, unknown>, desk: ReturnType<typeof createTurnDesk>): void {
   if (frame.t === "answer") {
     if (frame.ok === true) desk.settleRequest(frame.id, { data: (frame.data ?? {}) as Record<string, unknown> });
-    else desk.settleRequest(frame.id, { error: new Error(String(frame.error ?? "the gateway did not say why")) });
+    else {
+      const message = String(frame.error ?? "the gateway did not say why");
+      const code = frame.code;
+      desk.settleRequest(frame.id, { error: typeof code === "string" && REFUSALS.has(code) ? new GatewayRefused(code as GatewayRefusal, message) : new Error(message) });
+    }
   } else if (frame.t === "turn_taken") desk.settleTurn(frame.id);
   else desk.settleTurn(frame.id, new CommandRefused("failed-precondition", `the gateway did not take the turn: ${String(frame.error)}`));
 }

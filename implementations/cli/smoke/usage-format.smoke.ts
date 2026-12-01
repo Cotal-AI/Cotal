@@ -91,6 +91,11 @@ const usageShape = (r: ReturnType<typeof run>, message: RegExp) =>
 
 const parser = run(["status", "--bogus"]);
 check("control: a parser usage error has the documented shape", usageShape(parser, /Unknown option '--bogus'/), shown(parser));
+for (const [verb, option] of [["attach", "--no-reconnect"], ["stop", "--plain"]] as const) {
+  const refusal = run([verb, "--name=-reviewer", "--space", "fixture", option, "--on="]);
+  const example = /`cotal (?:attach|stop) ([^`]+) --on <instance>`/.exec(refusal.stderr)?.[1];
+  check(`${verb} pin repair keeps a leading dash in the agent name`, refusal.status === 1 && example?.includes("--name=-reviewer") === true && example.includes(option) && example.includes("--space fixture"), shown(refusal));
+}
 const dottedOperand = run(["version", "release.3"]);
 check("an unexpected positional keeps the full value in its refusal",
   usageShape(dottedOperand, /^✗ Unexpected argument 'release\.3'\n/m) && dottedOperand.stderr.includes("\ncotal version\n"), shown(dottedOperand));
@@ -126,6 +131,29 @@ check("linear serve --json is refused naming the flag, that serve has no --json 
 // after a space, and an option typed with a typographic dash is named with hyphens.
 const dashWord = run(["send", "-c", "general", "-n is a flag here"]);
 check("an unknown option names -- for a word that starts with -", usageShape(dashWord, /Unknown option '-n'/) && /put -- before it/.test(dashWord.stderr), shown(dashWord));
+{
+  const scope = ["--space", "fixture-send", "--server", "nats://127.0.0.1:4222", "--creds", "fixture-private.creds", "--json"];
+  const text = "--fixture-private-body";
+  for (const [tag, selector, next] of [
+    ["missing", [], "add one destination option and its value to the original command before any `--` separator"],
+    ["conflicting", ["--to", "fixture-peer", "--channel", "general"], "keep only the intended destination option and its value"],
+  ] as const) {
+    const refusal = run(["send", ...scope, ...selector, "--", text]);
+    const error = parsed(refusal)?.error;
+    check(`send ${tag} destination advice leaves the original body and scope in place`, refusal.status === 1
+      && error?.code === "USAGE_INVALID" && error.message === "choose one destination: --to/-t, --channel/-c, or --role/-r"
+      && error.remedy?.includes(next) === true && error.remedy.includes("the body and other options")
+      && ![text, "fixture-private.creds", "nats://127.0.0.1:4222"].some(word => error.remedy!.includes(word)), shown(refusal));
+  }
+  for (const [option, recipient] of [["--channel", "invalid channel"], ["--role", "invalid role"], ["--to", "invalid\\peer"]] as const) {
+    const noBody = run(["send", ...scope, option, recipient]);
+    const hasBody = run(["send", ...scope, option, recipient, "fixture body"]);
+    const error = parsed(noBody)?.error;
+    check(`send ${option} refuses an invalid address before offering a body retry`, noBody.status === 1 && hasBody.status === 1
+      && error?.code === "USAGE_INVALID" && typeof error.message === "string" && error.message === parsed(hasBody)?.error?.message
+      && !error.message.includes("choose exactly one body") && !error.remedy?.includes(recipient), shown(noBody));
+  }
+}
 const spaceTypo = run(["space", "--json", "--unlisted-option"]);
 check("an unknown option cannot become the space subcommand", spaceTypo.status === 1 && spaceTypo.stderr === ""
   && JSON.parse(spaceTypo.stdout).error.remedy === "run `cotal help space`", shown(spaceTypo));
@@ -145,6 +173,41 @@ for (const words of [["sample", "--dry-run"], ["--self", "--force", "--dry-run"]
   check(`stop ${words.join(" ")}: an unrecognized option points to help without suggesting a stop`,
     refusal.status === 1 && error?.code === "USAGE_INVALID" && error.remedy ===
       `${words.includes("--dry-run") ? "stop has no dry run; " : ""}no agent was stopped. Run stop with only --help to see its options`, shown(refusal));
+}
+{
+  const file = "preview.cotal.js";
+  writeFileSync(join(neutral, file), 'log("fixture");');
+  for (const source of [[file], ["--file", file]]) {
+    const refusal = run(["run", "start", ...source, "--dry-run", "--json"]);
+    const error = parsed(refusal)?.error;
+    check(`unknown workflow start option with ${source.length === 1 ? "a positional file" : "--file"} points to an offline plan`,
+      refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID" && error.message === "Unknown option '--dry-run'" &&
+      error.remedy === "no workflow was started; use `cotal run start --help` to see its options or `cotal run plan <file>` to inspect the program offline", shown(refusal));
+  }
+  for (const [verb, ...operands] of [
+    ["resume", "demo-run"],
+    ["answer", "demo-run", "checkpoint", "--value", "42"],
+    ["amend", "demo-run", "checkpoint", "--value", "42"],
+    ["yield", "demo-turn", "--status", "done"],
+  ] as const) {
+    const refusal = run(["run", verb, ...operands, "--dry-run", "--json"]);
+    const error = parsed(refusal)?.error;
+    check(`unknown workflow ${verb} option points to help without suggesting a write`,
+      refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID" && error.message === "Unknown option '--dry-run'" &&
+      error.remedy === `no workflow change was submitted; use \`cotal run ${verb} --help\` to see its options`, shown(refusal));
+  }
+  const revoke = run(["run", "revoke", "demo-run", "--local", "--by", "fixture", "--reason", "fixture", "--dry-run"]);
+  check("unknown workflow revoke option points to help without suggesting a write",
+    usageShape(revoke, /Unknown option '--dry-run'/) && revoke.stderr.includes("no workflow change was submitted; use `cotal run revoke --help` to see its options") &&
+    !revoke.stderr.includes("drop the unknown option"), shown(revoke));
+  const dashed = run(["run", "start", "--dash-prefixed-file.cotal.js", "--json"]);
+  check("workflow start can still suggest the separator for a dash-prefixed source file",
+    dashed.status === 1 && parsed(dashed)?.error?.remedy === 'to pass a word that starts with "-", put -- before it', shown(dashed));
+  const preview = run(["run", "plan", file, "--json"]);
+  check("the offline workflow plan succeeds for the same source", preview.status === 0 && parsed(preview)?.outcome === "ok", shown(preview));
+  const read = run(["run", "plan", file, "--no-such-option", "--json"]);
+  check("an unknown option on the offline plan still has the read-only remedy", read.status === 1 &&
+    parsed(read)?.error?.remedy === "drop the unknown option", shown(read));
 }
 const dashValue = run(["history", "--from", "-bob"]);
 check("an option value that starts with - is given its --name=value form", usageShape(dashValue, /the value of --from starts with "-"/) && /write it as --from=-bob/.test(dashValue.stderr), shown(dashValue));

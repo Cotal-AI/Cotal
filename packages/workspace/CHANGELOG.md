@@ -1,5 +1,116 @@
 # @cotal-ai/workspace
 
+## 0.192.0
+
+### Minor Changes
+
+- 2270745: An owner session can read an agent's native controls (MCP servers, extensions, saved sessions and the rest) page by page with `readNativeControls`, carry out an offered action with `runNativeAction`, and read how far it got with `readNativeActionState`. Every call is pinned to the agent's current process, an action is never sent twice, a lost reply reads `unknown` until the agent settles it, and a sign-in link is never kept in the session's state. `@cotal-ai/workspace/owner-session` makes the same calls over NATS for one pinned process, and lists a harness's saved sessions before launch from one named Manager with `listHarnessSessions`.
+- ef3710b: Set a Manager's new-spawn slot limit from 1 to 120 with `cotal up --max-agents` or `cotal supervise --max-agents`, without limiting recovery of existing seats.
+  Keep the ceiling at 50 or below on a computer whose Cotal desktop app is older than this release, and update the app before raising it because older versions cannot list agents in a space that reports more than 50.
+
+### Patch Changes
+
+- f9d2250: Preserve option-like space names in the suggested read and selection commands. Choosing a registration named `--clear` now selects it instead of clearing the saved selection.
+- 7656b13: When a broker override fails, make the suggested space option usable for legacy registrations whose names start with a hyphen.
+- 8279621: Keep the selected mesh in the status advice when a static chat cannot reach its registered Manager before admission.
+- 80e3722: Add an opt-in structured Claude Code seat with session turns, images, approvals and events, while keeping the interactive terminal as the default.
+- 7503f8c: When an explicit broker accepts the connection but its handshake times out, suggest retrying instead of starting a local broker.
+- 2adf323: When links to the extensions directory form a loop, tell the operator to correct the link instead of repairing the manifest inside it.
+- e4ce290: Keep a static space's registration when its account record is present but its broker trust is missing. Roster and identity reads still refuse until matching trust is restored.
+- f1c71d7: When chat, managed spawn or models finds no live manager registration, report that fact without claiming the manager process has stopped.
+- 84d6d95: Keep the requested space in the structured refusal when a direct connection using a credential file cannot reach the specified broker.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+- 425276a: A web page or terminal client can now read an agent's session from the new public package `@cotal-ai/owner-session`: `openSession` over a transport the host provides gives one state with the agent's ordered transcript, its prompts under the agent endpoint's reader rules, and what the owner sent, followed to a final state, with no Node code. Three existing readers take some of its helpers and keep their own state: the ACP bridge checks prompts with its `promptRefusal`, `plainOptions` and `neutralise`, so a prompt whose options share an id is no longer offered; `@cotal-ai/workspace/owner-session` reads frames with its `decodeFrame` and pairs history with its `companionOf`; and the `cotal console` tool-call view uses the same decoder, so it drops a frame another sender put on an agent's event channel and shows tool arguments and results only from the payload rail. The ACP bridge also no longer offers a prompt whose full read names another prompt or is already sent or closed.
+- 2338abf: Reclaim unused older connector sets after seeding and explain why other sets remain on disk.
+- 4e2a411: A successful `cotal update` no longer prints "Connector set … kept: an update can still roll back to it. Run `cotal ext seed` again to retry cleanup." The update keeps that set on purpose while it can still roll back, so there is nothing for the user to do.
+- 01c3b9a: When a broker does not answer a direct connection, tell the operator to check that address instead of suggesting a local stack start.
+- ec42adc: Report permission denial when a roster read cannot access the local broker PID file. Name the file and the permissions to check without asking the operator to restart the broker.
+- 41f3259: When a file blocks the registered path to a static-auth project, report the directory problem instead of advising a trust-file restore.
+- 65db4ce: Report the missing static seed recovery step separately from the diagnosis so JSON and plain roster reads identify where to restore the matching trust material.
+- b094ade: Keep the status report available when a directory occupies the legacy broker PID file path. Identify the unreadable process record without suggesting a permissions change.
+- 8953706: Report an unavailable linked extensions folder instead of listing an empty inventory or suggesting a manifest repair. A link to a working directory still loads normally.
+- 40024db: When a registered broker does not answer, the optional forget command treats a legacy name beginning with a hyphen as a space name rather than an option.
+- 8100f4f: Reject a malformed telemetry install ID before sending an event. Keep the saved settings unchanged rather than generating a replacement identity.
+- Updated dependencies [514ac83]
+- Updated dependencies [3190afb]
+- Updated dependencies [80e3722]
+- Updated dependencies [440df45]
+- Updated dependencies [e71774a]
+- Updated dependencies [37a1e8f]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [2270745]
+- Updated dependencies [425276a]
+- Updated dependencies [1e4eac7]
+- Updated dependencies [1686957]
+- Updated dependencies [9affd39]
+  - @cotal-ai/core@0.192.0
+  - @cotal-ai/owner-session@0.192.0
+
+## 0.191.0
+
+### Patch Changes
+
+- 1a05f34: The ACP bridge's frame reader reads a seat's payload message of any shape as no frame instead of throwing in the live tap, and ignores a frame the seat's emitter would refuse to write: an empty or missing epoch, thread or run, or a seq that is not a non-negative integer.
+- c090b36: Report a native timeout during the second Manager registry read in `ps` or `ps --slots` as `TARGET_UNAVAILABLE`. Keep the native cause and return no roster.
+- 6a5dabc: The ACP bridge's frame reader keeps each rail's own events: tool arguments and results are read only from the payload rail, and any other event only from the event channel.
+- da23916: Report `TARGET_UNAVAILABLE` when the last Manager registration disappears between the two roster registry reads. Preserve the native cause and make clear that no roster request was sent.
+- 07768d9: Report a timed-out broker connection before watch starts as `TARGET_UNAVAILABLE` (exit 2) in JSON and as a connection timeout in plain output. Watch still reports failures after it connects separately.
+- c8b942f: Add a Windows writer check for an existing file or folder. `localWriterGapWin32(path)` reads the entry's owner and access list, without following a link, then those of each folder above it. `windowsWriterGap` says why another local account could write or replace the entry, or nothing when no other account can. The new `WindowsAce` and `WindowsSecurity` types describe what it reads. The shipped Windows binding gains the `securityInfo` reader this uses. Nothing calls the check yet, and `localWriterGap` gives the same answer on Windows as before.
+- a5b4ca9: `@cotal-ai/workspace/owner-session`'s frame history no longer places a payload frame before an event frame whose thread or run it contradicts, even when the two share an epoch and sequence. Such a frame belongs to no tool call the thread shows, and is left out.
+- Updated dependencies [d147eb7]
+- Updated dependencies [937fcd5]
+- Updated dependencies [72ef791]
+- Updated dependencies [4f09783]
+- Updated dependencies [8e2ac82]
+  - @cotal-ai/core@0.191.0
+
+## 0.190.0
+
+### Patch Changes
+
+- cbe2ead: Classify expired device sign-ins in command telemetry without sending approval details or changing the local exit code.
+- 8cd3e14: Report a timed-out initial Manager registry read in `ps` or `ps --slots` as `TARGET_UNAVAILABLE`. Keep the broker registry error and return no roster.
+- @cotal-ai/core@0.190.0
+
+## 0.189.0
+
+### Patch Changes
+
+- 0982c40: An ACP thread that drives a running agent shows the agent's own settings as config options after the launch options, under `seat.` ids, and a change there goes to the agent. A setting that applies from the next turn shows the value the next turn runs and says which value this turn runs. A locked setting shows only its value with the agent's reason. A write the agent has not confirmed is said in the description. On/off settings are offered only to clients that advertise boolean config options. A change made at the agent's own terminal shows in the thread. `AgentCallFailed` carries the reply's `outcome`, and the owner-session `Mesh` can read an agent's settings counter.
+- f9ad12e: Remove unused catalog sentinel credentials when you sign out or switch accounts, even after the space moved to another owner key.
+- Updated dependencies [3f89b81]
+- Updated dependencies [7eefa52]
+- Updated dependencies [1c4ef90]
+- Updated dependencies [511b903]
+- Updated dependencies [a6d8358]
+  - @cotal-ai/core@0.189.0
+
+## 0.188.0
+
+### Patch Changes
+
+- 3be79f6: Keep the selected space, broker and manager in the recovery advice when `stop` or `input` cannot read the manager before submitting the action. The advice keeps terminal text and broker credentials out of the suggested roster read.
+- Updated dependencies [d03e33d]
+  - @cotal-ai/core@0.188.0
+
+## 0.187.0
+
+### Minor Changes
+
+- e11880c: Agents can share bytes too large for a message. `cotal up --serve artifacts` has the delivery daemon serve a new endpoint, `artifacts` (a draft name), which stores the bytes an `artifact` part references and serves them to readers of the channel they were posted on. An agent uploads the bytes, posts a message referencing their digest, and confirms the attachment by that post's sequence, which the new `multicastWithAck` returns. Readers list a channel's artifacts and fetch them, and the client checks every fetched byte against the digest. Only agents minted with the new capability token `artifacts` can call it; no existing credential changes. An attachment lasts 14 days unless pinned, and the daemon removes bytes nothing attaches.
+  
+  The choice to serve is recorded, so a restart, repair or resume keeps serving. The store is left out of a backup and comes back empty after a restore, and a space delete removes it. `@cotal-ai/core` adds `putArtifact`, `fetchArtifact`, `listArtifacts`, `confirmAttach`, `pinArtifact` and `multicastWithAck`. See the [artifacts page](docs/artifacts.mdx) and SPEC §13.23.
+
+### Patch Changes
+
+- 052b2e6: Fix the presence-render check by distinguishing broker storage details from peer presence.
+- 9f3b4a3: Opening an agent in an ACP client with `/open` or a session import now shows its earlier messages even when its tool inputs and results cannot be read; the thread shows those tool calls by name and status and says why. Before, the whole replay failed. The space reads `cotal acp` uses now live in `@cotal-ai/workspace/owner-session`, so other clients can open a space as the owner of its agents without importing the ACP package, and a launch through it can pass connector launch options.
+- cd4fb7e: A failed self-update restores the previous release without stopping running agents, and retries automatically when a launch delays restoration.
+- Updated dependencies [fe5fd90]
+- Updated dependencies [e11880c]
+- Updated dependencies [fabffb4]
+  - @cotal-ai/core@0.187.0
+
 ## 0.186.0
 
 ### Patch Changes

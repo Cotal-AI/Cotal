@@ -195,8 +195,8 @@ export class AgentSupervision {
 
   /** The registry listing as this session's manager-call credential sees it (SPEC 13.20), asked
    *  over a connection opened on that credential and described on this session's own. On a static
-   *  mesh manager calls ride this session's credential, and a host-issued bearer has no manager-call
-   *  credential: `none` says which. `unbound`: that credential carries no listing binding. */
+   *  mesh manager calls ride this session's credential. A host must supply a separate manager-call
+   *  bearer source. `none` means there is no separate source. `unbound` means it has no listing binding. */
   async listManagerEndpoints(input: RegistryEndpointsInput, instance?: string): Promise<
     | { none: string }
     | { unbound: true }

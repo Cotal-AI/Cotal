@@ -9,6 +9,24 @@ The `opencode` connector runs the Cotal bridge as a native plugin inside an Open
 An attached OpenCode TUI uses the session that the plugin drives.
 [Connect OpenCode](connect-opencode.mdx) covers launch procedures.
 
+## Native controls [#native-controls]
+
+On OpenCode 2.0.20, an authenticated owner can read these kinds through `native-controls`:
+
+| Kind | What the seat returns |
+| --- | --- |
+| `mcp` | Configured servers and their native connection state. No endpoints, commands, headers or authentication details. |
+| `extensions` | Plugins loaded by the private server and its discovered skills, kept separate. No install catalog or plugin source paths. |
+| `sessions` | The current seat's own OpenCode session with an opaque ID and a generic title. The seat does not enumerate earlier launches, unrelated sessions or other worktrees. |
+| `history` | Text messages from the listed current session, newest first. It omits tool payloads, reasoning and native IDs. Read `sessions` first and pass its row ID as `resourceId`. The read refuses a running session or a view over the connector's 1,024-record bound. |
+| `accounts` | On a local static-auth seat, credential presence without identity or values. User-auth seats do not serve this kind because the execution host can share one credential profile across owners. An empty inventory does not establish that every provider is signed out. |
+| `rules` | Rules on the current session, without raw matchers or project-wide saved permissions. |
+| `settings` | The configured auto-update setting when the returned documents agree. No provider, agent or permission config is returned. |
+
+This dispatcher does not serve checkpoints, tasks, limits or hooks. It offers no actions.
+The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
+OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
+
 ## Version support
 
 OpenCode needs no setup step. The picker in `cotal setup` just records that you want it; there
@@ -297,6 +315,27 @@ API changes it. Without a model the switch keeps the model chosen last, or else 
 and with neither it is refused as `failed-precondition`. A prompt that names the launch model and no
 variant runs at the launch variant, so a switch to the launch model with no variant answers that
 variant.
+
+### Session mode
+
+On a per-user mesh and OpenCode 2.x, the owner reads the agent's session settings with the `agent`
+endpoint's `options` command and changes one with `set-option`. The plugin lists one setting, `mode`,
+either `default` or `plan`, and it applies from the next turn.
+
+The mode is the session's OpenCode agent. A launch that pins a model, a variant or a launch option
+installs two primary agents: `cotal`, the default, and `cotal-plan`, a copy of it with the same model,
+variant and launch options, plus a plan instruction, and with edit and bash denied. In plan mode the
+model may read, search and discuss but has no edit, write or shell tool, also when the launch allows
+every tool. So the switch only takes tools away. `set-option mode plan` posts
+`/api/session/:id/agent` with `cotal-plan`, and `default` posts `cotal`. OpenCode stores any agent
+name it is given, and a session on an agent that does not exist runs no turn, so the plugin sends only
+those two names. Any other value is refused as `bad-request`. A 4xx answer refuses the switch as
+`failed-precondition`.
+
+OpenCode reports every switch as `session.agent.selected`, so an agent picked in the attached TUI
+shows at the next read, and each report moves presence `options.seq`. An agent the launch did not
+install shows under its own name. A launch that pins nothing installs no agent of its own and keeps the
+operator's default agent, so it serves no mode. Neither does an OpenCode 1.x seat.
 
 ## Event plane
 

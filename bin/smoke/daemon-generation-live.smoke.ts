@@ -62,6 +62,15 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private"],
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private", "--rollback-wait-bound"],
        ["--update-repro", "--manual-admission-empty-repro", "--rollback-obstruction"]]
+    : args.includes("--deferred-activation-repros")
+    ? [["--update-repro", "--deferred-activation-repro"], ["--update-repro", "--deferred-activation-repro", "--deferred-activation-empty"],
+       ["--update-repro", "--deferred-activation-repro", "--workflow-activation-repro"],
+       ["--update-repro", "--deferred-activation-repro", "--workflow-activation-repro", "--workflow-activation-without-record"]]
+    : args.includes("--manager-update-repros")
+    ? [["--update-repro", "--broker-update-repro"], ["--update-repro", "--whole-host-update-repro"],
+       ["--update-repro", "--live-broker-update-repro"], ["--update-repro", "--invalid-manager-update-repro"],
+       ["--update-repro", "--service-dns-update-repro"], ["--update-repro", "--proxy-update-repro"],
+       ["--update-repro", "--live-wss-update-repro"]]
     : [args.length ? args : ["--upgrade-active-repro", "--watcher-seat-repro"]];
   const failures: unknown[] = [];
   for (const flags of cases) {

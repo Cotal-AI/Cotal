@@ -30,6 +30,7 @@ import {
   setUpdateSetting, bindExtensionPeers, claimGlobalNpmUpdateLock,
   logicalExecutionEntry,
   loadExtensionsManifest,
+  CorruptExtensionsManifestError,
   provenance,
   SEEDED_EXTENSIONS,
   type InstalledExtension,
@@ -50,7 +51,7 @@ import { reclaimPreviousExtensionStages } from "../lib/extension-stage.js";
 import { EXT_UPDATE_PARENT_ENV } from "./ext.js";
 import { collectUpdateCaches } from "./update-caches.js";
 import { repairOwnedModes } from "./update-modes.js";
-import { repairOfflineExtensions } from "./update-offline.js";
+import { reconcileOfflineSkew, repairOfflineExtensions } from "./update-offline.js";
 import { claimExtensionUpdatePass } from "../lib/ext-mutation.js";
 import { selfArgv } from "../lib/self-exec.js";
 import { repairInstallModes } from "../lib/install-umask.js";
@@ -60,6 +61,7 @@ import { operatorInstallDiffers, operatorUpdateSpec, reconcilesOperatorExtension
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { refreshClientInstalls, refreshConnectorInstalls } from "./setup.js";
 import { reportWithoutConnectorReconciliation } from "./setup-current-connectors.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { refreshOwnedCompletions } from "../lib/completion-install.js";
 import { onFlag } from "../lib/control.js";
@@ -83,7 +85,7 @@ import {
   latestVersionCheckRemedy,
   latestVersionCheckWarning,
   handleLatestVersionFailure,
-  reportConnectorAccessRestored,
+  reportConnectorAccessRestored, reportRestartAdmission,
   checkReleaseArchives,
   ReleaseNotAvailable,
   ReleaseDateExcluded,
@@ -211,8 +213,8 @@ export interface UpdateRuntime {
   onOfflineVersionCheckSkipped?(): void;
   /** Set when a manual version-changing update has already waited for the installed generation. */
   generationWaited?: boolean;
+  collectCompletedConnectorSets?(verifiedVersion: string): Promise<void>;
 }
-
 export { installedCliVersion, repairInstallModes };
 export const updateRuntime: UpdateRuntime = {
   env: process.env,
@@ -391,6 +393,9 @@ async function updateInstallation(args: ParsedArgs, rt: UpdateRuntime): Promise<
       if (error instanceof UnreadableConnectorSelection) connectorSelection = error;
       else {
         rt.err(c.red(`✗ ${refusal(error)}`));
+        if (isCommandFailure(error)) recordOperationContext({ reportedFailure: { outcome: error.outcome, code: error.code } });
+        else if (error instanceof CorruptExtensionsManifestError)
+          recordTelemetryFailure("refused", "SCHEMA_INVALID", "the extensions inventory could not be validated before self-update");
         process.exitCode = 1;
         return;
       }
@@ -445,7 +450,7 @@ export async function recoverInterruptedUpdate(rt: UpdateRuntime = updateRuntime
     if (!startup && (decision.action === "restore" || decision.action === "retire") && record.execution && record.target === rt.version() && (record.phase === "replacing" || record.phase === "verified-ready")) return await resumePublishedUpdate(rt, record, flags, decision.action === "retire" ? now : undefined);
     if (decision.action === "retire") {
       let retained;
-      try { retained = retainUnusableRecovery(record, now); }
+      try { retained = retainUnusableRecovery(record, now, startup); }
       catch (error) { throw new CommandFailure("refused", "CONFLICT", `${decision.instruction} Retention could not complete: ${message(error)}`, { remedy: "inspect the recovery records and retained folders in the Cotal home, correct access, then run `cotal update --self`" }); }
       rt.out(`Retained unusable interrupted-update records in ${retained}; continuing the update.`);
       return;
@@ -644,12 +649,10 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
 
   if (self) {
     const latest = latestVersion(rt);
-    if (!latest.ok) {
-      const code = await handleLatestVersionFailure(latest, current, rt, offlineUpdateMessage(preflightChanged), promotionRecovered, permissionsRestored);
-      if (latest.offline && rt.env.COTAL_AUTO_UPDATE !== "1" && !unreadableSelection)
-        await repairOfflineExtensions(current, rt, () => admitReconciliation(current, rt, target));
-      return code;
-    }
+    if (!latest.ok) return handleLatestVersionFailure(latest, current, rt, offlineUpdateMessage(preflightChanged), promotionRecovered, permissionsRestored,
+      rt.env.COTAL_AUTO_UPDATE === "1" || unreadableSelection ? undefined : skewed => skewed
+        ? reconcileOfflineSkew(current, rt, () => admitReconciliation(current, rt, target))
+        : repairOfflineExtensions(current, rt, () => admitReconciliation(current, rt, target)));
     const upgrading = compareSemver(latest.version, current) > 0;
     if (rt.env.COTAL_AUTO_UPDATE === "1") {
       // The live npm lookup can select a different version from the one the daemon held.
@@ -659,7 +662,7 @@ export async function executeUpdate(self: boolean, rt: UpdateRuntime = updateRun
         recordUpdateReleaseHold(latest.version, next);
         return 0;
       }
-      recordUpdateDeferral(current, "waiting for update preflight");
+      recordUpdateDeferral(upgrading ? latest.version : current, "waiting for update preflight");
     }
     if (upgrading) {
       reportConnectorAccessRestored(rt, permissionsRestored);
@@ -716,6 +719,7 @@ async function reconcileCurrent(
   } catch (e) {
     rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
     if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
+    else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not reconcile built-in connectors and extensions");
     return finish(false);
   }
   try {
@@ -725,6 +729,8 @@ async function reconcileCurrent(
     rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     rt.err(c.red(`✗ connector installs: ${message(e)}`));
+    if (isCommandFailure(e)) recordOperationContext({ reportedFailure: { outcome: e.outcome, code: e.code } });
+    else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not refresh connector integrations");
     return finish(false);
   }
 
@@ -733,6 +739,7 @@ async function reconcileCurrent(
     releaseMutation = rt.claimUpdatePass();
   } catch (e) {
     rt.err(c.red(`✗ could not reserve the extension update pass: ${message(e)}`));
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "the extension update pass could not be reserved");
     return finish(false);
   }
   let extensionsCurrent: boolean, latest: ReturnType<typeof latestVersion> | undefined;
@@ -762,6 +769,7 @@ async function refreshClients(rt: UpdateRuntime): Promise<boolean> {
   const first = failures[0];
   if (isCommandFailure(first) && failures.every(e => isCommandFailure(e) && e.code === first.code && e.outcome === first.outcome))
     recordOperationContext({ reportedFailure: { outcome: first.outcome, code: first.code } });
+  else if (failures.length > 0) recordTelemetryFailure("failed", "OPERATION_FAILED", "could not refresh client integrations");
   return failures.length === 0;
 }
 
@@ -859,7 +867,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   try {
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
-    recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateDeferral(targetVersion, "waiting for agents to stop");
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }
@@ -928,11 +936,13 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   const prefixArgs = prefix ? ["--prefix", prefix] : [];
   const rootResult = rt.executionGlobalRoot ? { status: 0, stdout: rt.executionGlobalRoot(), stderr: "" } : rt.npm(["root", "-g", ...prefixArgs]);
   if (rootResult.status !== 0) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "npm could not resolve the global installation directory");
     rt.err(c.red(`✗ could not resolve npm's global root before install: ${failure(rootResult)}`));
     return 1;
   }
   const root = rootResult.stdout.trim();
   if (!isAbsolute(root) || /[\r\n]/.test(root)) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "npm returned an invalid global installation directory");
     rt.err(c.red(`✗ npm returned an invalid global root: ${JSON.stringify(rootResult.stdout)}`));
     return 1;
   }
@@ -1026,9 +1036,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   } catch (error) {
     try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
     if (hangup) return 129;
-    recordUpdateDeferral(targetVersion, "waiting for agents to stop");
-    rt.err(`update admission refused: ${message(error)}`);
-    return 1;
+    return reportRestartAdmission(error, targetVersion, rt);
   }
   if (hangup) { execution?.discard?.(); return 129; }
   const snapshotStarted = Date.now();
@@ -1086,7 +1094,6 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.err(c.red(`✗ global cotal-ai@${targetVersion} install failed: ${failure(installed)}`));
     return await repairReplacement(`global install failed: ${failure(installed)}`);
   }
-
   rt.out("Verifying installed global entry");
   let entry: string;
   try {
@@ -1134,6 +1141,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     rt.err(activationDeferred);
     return interrupted || 1;
   }
+  if (!interrupted) await rt.collectCompletedConnectorSets?.(targetVersion);
   if (stagedExecution) rt.out(c.green(`✓ cotal-ai@${targetVersion} in use and reconciled`));
   else rt.out(c.green(`✓ cotal-ai@${targetVersion} installed globally and reconciled`));
   return interrupted;
@@ -1208,8 +1216,8 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       const detail = `${reason}; repair failed: ${message(error)}`;
       const recovery = readUpdateRecovery();
       if (recovery) writeUpdateRecovery({ ...recovery, previous: current, target: targetVersion, installed: installedVersion, phase: "paused", reason: detail });
-      const pause = recovery ? " Automatic updates are paused." : " No recovery record was written.";
-      rt.err(c.red(`✗ Update stopped: installed cotal-ai ${installedVersion}; ${detail}.${pause} Run \`cotal update --self\` to repair this installation.`));
+      if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateCompletion(targetVersion, detail, false);
+      rt.err(c.red(`✗ Update stopped: installed cotal-ai ${installedVersion}; ${detail}.${recovery ? " Automatic updates are paused." : " No recovery record was written."} Run \`cotal update --self\` to repair this installation.`));
       return interrupted || failureStatus;
     }
   }

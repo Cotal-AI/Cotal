@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedBinding, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
 import { retainConnectorSeat } from "@cotal-ai/workspace";
 import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, manifestExtensionNames, materializeFromManifest, runtimeInstallHint, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
-import type { PersonaEndpoint, RunAdmission, Connector, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
+import type { PersonaEndpoint, RunAdmission, Connector, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import {
   createRuntime,
   isCustodialRuntime,
@@ -39,7 +39,7 @@ import { ReadinessWait, readinessWaitDeps } from "./readiness-wait.js";
 import { BrokerTransport, brokerTransportDeps } from "./broker-transport.js";
 import { StartDoors, startDoorsDeps } from "./start-doors.js";
 import { HarnessResolution, harnessResolutionDeps } from "./harness-resolution.js";
-import { ConnectorInventory } from "./connector-inventory.js";
+import { ConnectorInventory, type ApplicationPathRead } from "./connector-inventory.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import { Preservation, preservationDeps } from "./preservation.js";
@@ -69,7 +69,7 @@ import { readEndpointGateGeneration, deregisterServiceInstance, type ServiceDere
 import { MANAGER_ENDPOINT, type ManagerStaticReconciliationStatus, type ManagerStopImpact } from "./manager-service-contract.js";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
-import type { ManagerConfig } from "./manager-config.js";
+import { normalizeManagerMaxAgents, type ManagerConfig } from "./manager-config.js";
 
 /** The bound on one {@link Connector.retireAfterExit} call. An expired bound is not proof: the debt
  *  stays and the turn sweep asks again. */
@@ -150,6 +150,8 @@ export interface ManagerOptions {
   installedExtensions?: boolean;
   /** The machine daemon's command for repairing host setup. Absent outside daemon hosting. */
   machineSetupCommand?: string;
+  /** Optional, same-user application PATH reader supplied by the hosted composition root. */
+  readApplicationPath?: () => Promise<ApplicationPathRead>;
   /** The {@link SecretStore} for EVERY secret this manager touches — the daemon-cred renewal write side
    *  (`remintDaemonCreds`) AND the per-agent standing-secret kinds (static creds / actor tokens /
    *  sentinel creds). ONE store, so a hosted composition (KMS/Vault) can never end up with the manager
@@ -172,15 +174,9 @@ export interface ManagerOptions {
    *  `cotal up --max-sessions` (recorded on the mesh so a repair does not silently drop to 64).
    *  {@link ManagerSessionPlaneDeps.maxSessions} carries the per-caller-scoping residual. */
   maxSessions?: number;
-  /** The ceiling on live seats this manager supervises for ONE owner. Defaults to
-   *  {@link DEFAULT_SEAT_CAP}, under which {@link MAX_AGENTS} stays the only bound, so a
-   *  single-owner mesh keeps every slot it had. An operator hosting several owners on one manager
-   *  sets a number with `cotal supervise --seat-cap <n>`, so one owner cannot take the whole host;
-   *  the value is recorded for the root, so a restart keeps it. A launch over the ceiling refuses
-   *  `resource-exhausted` before the reserve, carrying the owner's count and the cap.
-   *
-   *  It is deliberately NOT the global ceiling in another spelling: {@link MAX_AGENTS} bounds the
-   *  host, this bounds one tenant's share of it, and the two refusals name different remedies. */
+  /** Total managed, reserved and cooling slots. Defaults to 50. */
+  maxAgents?: number; maxAgentsWarning?: string; maxAgentsReady?: () => boolean;
+  /** Live seats for one owner, independent of the host ceiling. Defaults to unlimited. */
   seatCap?: SeatCap;
   /** Stop once the manager has been idle for `afterMs`: it holds no seat, no spawn or control call
    *  is in flight, it drives no hosted workflow run, and no preservation or resume is open. The
@@ -411,6 +407,7 @@ export interface ManagerResumeAgent {
     eventPayloads?: boolean;
     askPermissions?: true;
     reasoningEvents?: true;
+    fixedOptions?: FixedOptions;
     shareTools?: readonly string[];
     /** Original connector fork source, not a captured id for the currently running host session. */
     forkSource?: string;
@@ -448,7 +445,7 @@ export interface SupervisedRestart {
 }
 
 export interface ManagerResumeInventory {
-  version: "cotal-manager-resume/v2";
+  version: "cotal-manager-resume/v2" | "cotal-manager-resume/v3";
   space: string;
   createdAt: string;
   agents: ManagerResumeAgent[];
@@ -816,8 +813,9 @@ export class Manager {
     config.eventPayloadsWithheld = opts.eventPayloadsWithheld === true;
     config.maxSessions = opts.maxSessions;
     config.seatCap = opts.seatCap ?? DEFAULT_SEAT_CAP;
+    config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents); config.maxAgentsWarning = opts.maxAgentsWarning; config.maxAgentsReady = opts.maxAgentsReady;
     this.idleExit = opts.idleExit && new IdleExit(opts.idleExit, () => this.agents.size === 0 && Object.values(this.pendingWork()).every((n) => n === 0) &&
-      this.maintenanceState === "active" && !this.resumeRequired && !this.leaseStopping && (this.runHosting?.liveCount ?? 0) === 0, () => this.stop());
+      this.maintenanceState === "active" && !this.resumeRequired && !this.leaseStopping && !this.runHosting?.liveRunId, () => this.stop());
     config.remoteAuthority = opts.remoteAuthority;
     this.credentialRenewal.remoteExecutorCreds = opts.remoteAuthority?.executorCreds;
     this.credentialRenewal.remoteSupervisorCreds = opts.remoteAuthority?.supervisorCreds;
@@ -878,7 +876,7 @@ export class Manager {
       opts.attachHost ?? "127.0.0.1",
     );
     this.connectorInventory = new ConnectorInventory(
-      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration },
+      { execution: this.execution, installedExtensions: this.installedExtensions, machineSetupCommand: this.config.machineSetupCommand, expectedConnectorGeneration: this.config.expectedConnectorGeneration, readApplicationPath: opts.readApplicationPath },
       this.parts,
       (resumeOperation) => this.beginLifecycle(resumeOperation),
     );
@@ -902,6 +900,8 @@ export class Manager {
   get runtimeKind(): string {
     return this.config.execution === "none" ? "none" : this.requiredRuntime.kind;
   }
+  /** @internal Report failure to persist the startup limit without changing admission. */
+  reportMaxAgentsWriteWarning(warning: string): void { (this.config as Mutable<ManagerConfig>).maxAgentsWarning = warning; }
 
   /** Whether this manager's runtime opens a terminal stream on the seats it spawns, so a caller
    *  knows before it asks whether `attach` can open one here. A control instance with no execution
@@ -1156,7 +1156,6 @@ export class Manager {
   /** {@link Preservation.preparePreservation}. */
   preparePreservation(...args: Parameters<Preservation["preparePreservation"]>): ReturnType<Preservation["preparePreservation"]> { return this.preservationComponent.preparePreservation(...args); }
 
-
   /** {@link Preservation.runPreparation}. */
   runPreparation(...args: Parameters<Preservation["runPreparation"]>): ReturnType<Preservation["runPreparation"]> { return this.preservationComponent.runPreparation(...args); }
 
@@ -1168,7 +1167,6 @@ export class Manager {
 
   /** {@link Preservation.preserveState}. */
   preserveState(...args: Parameters<Preservation["preserveState"]>): ReturnType<Preservation["preserveState"]> { return this.preservationComponent.preserveState(...args); }
-
 
   /** {@link Preservation.awaitHandleExit}. */
   protected awaitHandleExit(...args: Parameters<Preservation["awaitHandleExit"]>): ReturnType<Preservation["awaitHandleExit"]> { return this.preservationComponent.awaitHandleExit(...args); }
@@ -1875,11 +1873,15 @@ export class Manager {
   /** {@link ManagerBoot.serveBound}. */
   serveBound(): boolean { return this.bootComponent.serveBound(); }
 
-  /** {@link StatusAndModels.hostedSeatCount}. */
-  hostedSeatCount(...args: Parameters<StatusAndModels["hostedSeatCount"]>): ReturnType<StatusAndModels["hostedSeatCount"]> { return this.statusAndModelsComponent.hostedSeatCount(...args); }
+  hostedSeatCount(): number { return this.statusAndModelsComponent.hostedSeatCount(); }
+  hostedRunId(): string | undefined { return this.runHosting?.liveRunId; }
+  holdWorkflowStarts(held: boolean): boolean { return this.runHosting?.holdWorkflowStarts(held) ?? true; }
 
   /** {@link StatusAndModels.hostedAgents}. */
   hostedAgents(...args: Parameters<StatusAndModels["hostedAgents"]>): ReturnType<StatusAndModels["hostedAgents"]> { return this.statusAndModelsComponent.hostedAgents(...args); }
+
+  /** {@link StatusAndModels.hostedConnectors}. */
+  hostedConnectors(...args: Parameters<StatusAndModels["hostedConnectors"]>): ReturnType<StatusAndModels["hostedConnectors"]> { return this.statusAndModelsComponent.hostedConnectors(...args); }
 
   /** {@link StatusAndModels.managerStatusData}. */
   protected managerStatusData(...args: Parameters<StatusAndModels["managerStatusData"]>): ReturnType<StatusAndModels["managerStatusData"]> { return this.statusAndModelsComponent.managerStatusData(...args); }

@@ -5,6 +5,18 @@ kind: Reference
 audience: Operators and client authors
 ---
 
+## Changing the Manager slot limit [#changing-the-manager-slot-limit]
+
+Manager contract revision 61 adds the untargeted `set-limits` command under `manager.admin`.
+It accepts `{maxAgents}` as a whole number from 1 to 120 and returns `{maxAgents, occupied}`.
+Only the selected Manager's instance route accepts the command. A space owner uses the space's
+one-shot operator credential for a local Manager. A hosted Manager checks its owner's current
+administrative grant. A managed agent or a caller on an unauthenticated space cannot use it.
+
+The Manager validates its saved slot limit, saves the new value and then applies it to new
+admissions. A corrupt or unreadable record is refused and neither the record nor the running
+limit changes. A lower limit stops no running seat and does not change retained-seat recovery.
+
 ## Inspecting a managed name [#inspecting-a-managed-name]
 
 Manager `inspect` keeps its successful response as the live managed-agent row. A live hit does
@@ -273,6 +285,8 @@ snapshot. Close, expiry, target despawn, and a manager restart are distinct, sur
 states: a restarted manager's successor refuses the old epoch's sessions. `cotal attach`
 reconnects when its link dies by asking the manager for a new session
 ([CLI](cli.mdx#managed-seats)).
+When the manager re-dials its session ledger, it uses the replacement connection for new attach
+requests without ending existing terminal sessions.
 
 ## Seat input [#seat-input]
 

@@ -41,8 +41,12 @@ then restart with the original start command. Stopping ends the listed seats.
 For empty Managers hosted by the machine daemon, `cotal update --self` acquires a caller-owned
 admission fence for the restart. If a seat starts after the custody report, the staged updater can
 publish the new software but defers daemon activation and leaves the seat running. Run
-`cotal update` after the seats exit to activate the installed release. An in-place replacement still
-requires an empty Manager. If verification fails after deferred activation, the
+`cotal update` after the seats exit to activate the installed release. A hosted workflow run also
+defers activation, without asking to stop agents. On a recorded service, a workflow-only deferral
+retries automatically when all runs and seats are idle. `cotal daemon status` names the blocking run
+and space, even if a checkpoint can hold activation for days. An in-place update returns successfully
+without installing while a hosted run is active. Retry `cotal update --self` after it finishes.
+If verification fails after deferred activation, the
 updater restores the previous release without restarting the daemon. Existing seats keep running,
 and the same Manager can accept new work after reconciliation.
 
@@ -341,16 +345,31 @@ current boot continues to block the replacement.
 
 ## manager [#manager]
 
+### Change the slot limit without a restart [#manager-set]
+
+Run `cotal manager set --max-agents <n>` to save a new limit on a running Manager in an
+authenticated space. The value is a whole number from 1 to 120. Use `--space <space>` to select
+the space and `--instance <id>` to select one full Manager instance ID. Without an instance pin,
+the command selects the Manager recorded in the root or the single Manager selected by your
+user-auth grant. Only the space owner for a local Manager or the hosted Manager's owner with
+administrative authority can change the limit.
+
+The new value applies to the next spawn and persists across a restart. Lowering it leaves all
+running seats in place. New spawns are refused while the Manager's occupied slots meet or exceed
+the limit. A corrupt or unreadable setting is refused without changing the saved or running value.
+This command does not change `--seat-cap` or `--max-sessions`.
+
 ```bash
 cotal manager start [--runtime <name>] [--roster <file>] [--name <name>] [--launch <file> --launch-sha256 <digest>] [--idle-exit <seconds>] [--foreground] [--dry-run] [--space <s>]
 cotal manager stop [--with-agents] [--yes|--dry-run] [--space <s>]
 cotal manager restart [--with-agents] [--yes|--dry-run] [--space <s>]
 cotal manager status [--instance <full-id>] [--space <s>] [--json]
 cotal manager logs [--tail <n>] [--follow] [--space <s>]
-cotal manager install [--space <s>]
+cotal manager install [--dry-run] [--space <s>]
 cotal manager uninstall [--yes|--dry-run] [--space <s>]
 cotal manager reconcile ...
 cotal manager seats [--drain]
+cotal manager set --max-agents <n> [--space <s>] [--instance <id>] [--json|--plain]
 ```
 
 The manager starts and keeps your agents running. `cotal up` starts one with the rest of the stack;
@@ -358,7 +377,7 @@ The manager starts and keeps your agents running. `cotal up` starts one with the
 selected, with the `pty` runtime and the broker the space is registered at. Nothing has to be added
 first, and no other service is started for it. `mgr` is an alias.
 
-`cotal manager <verb>` is `cotal service <verb> manager`: every [`service`](cli-services.mdx#service) rule applies,
+The lifecycle verbs use `cotal service <verb> manager`: every [`service`](cli-services.mdx#service) rule applies,
 and its flags and the manager preset's options (`--runtime`, `--roster`, `--name`, `--server`,
 `--console-port`, `--console-host`, `--ws-port`, `--max-sessions`, `--launch`, `--launch-sha256`) are
 taken on the line. Pass both launch flags together: `--launch` takes the absolute path to an
@@ -392,7 +411,8 @@ as `cotal up` does for its manager. On a user-auth space registered here from an
 need your sign-in. Before anything is saved, stopped or launched, they confirm the sign-in with its
 IdP. Without one, or when the IdP rejects it because it expired or was revoked, they refuse
 `AUTH_REQUIRED` (exit 2). After signing in with `cotal login --idp <base>`, retry the original
-command. The printed retry keeps an explicit space, dry run and output format. If you supplied
+command. If the local sign-in state could not be read, check that the sign-in cache and the space's
+authentication records are readable and valid before retrying. The printed retry keeps an explicit space, dry run and output format. If you supplied
 an instance or launch settings, the advice asks you to repeat your original options. A
 refused `restart` leaves a running manager as it was and says the running manager was left
 running. Any other failure of that check, such as an IdP that does not answer, is left to the start.
@@ -481,10 +501,12 @@ take their provider keys and harness folders from that environment, so one reach
 `--foreground` keeps the manager in this terminal until Ctrl-C, which stops it through its native
 stop. A unit or container you write that runs a manager uses `cotal manager start --foreground`.
 `cotal manager install` refuses `UNSUPPORTED` even with `--dry-run`, because a Cotal-written unit runs
-only a direct-process service. On Windows, run `cotal up` from the folder that hosts the local
-space to start its Manager. On Linux, the refusal names the `ExecStart=` line for a systemd user
-unit of your own. While a manager that `cotal up` started with no saved service runs, `install`
-refuses it as `stop` does and names `cotal down`.
+only a direct-process service. Without `--dry-run`, it names the `ExecStart=` line for a systemd user
+unit of your own on Linux, or `cotal up` from the folder that hosts the local space on Windows.
+With `--dry-run`, it points to the service inventory in the requested space and output format.
+Following that advice starts nothing and works after `cotal down` stops the stack. While a manager
+that `cotal up` started with no saved service is running, `install` names `cotal down` instead,
+or a `cotal down --dry-run` preview if you asked for a preview.
 
 A manager that fails while it starts writes one last line that names the cause:
 `the manager did not start`, then the failure's code and message, the error it wraps and its

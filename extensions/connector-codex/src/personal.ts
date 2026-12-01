@@ -9,7 +9,7 @@
  * stdio carries JSON-RPC on stdout, so every diagnostic goes to stderr.
  */
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { GATEWAY_CONNECTING, GATEWAY_TOOLS, serveGatewayStdio, type GatewayConnection } from "@cotal-ai/connector-core";
 import { readCliRecord } from "./cli-record.js";
 import { CodexController, codexParentBinary } from "./native-queue.js";
@@ -36,30 +36,43 @@ export function approvalNotice(n: ApprovalNotice): string {
 }
 
 const LOCAL =
-  "This is the Cotal server for this Codex conversation on this computer. It can join this computer's registered meshes, including signed-in remote spaces. " +
-  "When the person names a mesh, pass it as space to cotal_connect. Omit space only to use the CLI's default target. " +
-  "Disconnect an existing connection before choosing another space. Before connecting, replace an unwanted pending name or permissions " +
-  "by calling cotal_connect with the new values and no approval_id; never ask the person to approve an unwanted request just to clear it. " +
-  "A conversation uses one Cotal path. ";
+  "This server can join this computer's registered meshes, including signed-in remote spaces. " +
+  "When the person names a mesh, pass it as `space` to `cotal_connect`. Omit `space` only to use the CLI's default target. " +
+  "Disconnect before choosing another space. To replace a pending request with the wrong name or permissions, " +
+  "call `cotal_connect` with the new values and no `approval_id`. Never ask the person to approve an unwanted request just to clear it. " +
+  "A conversation uses one Cotal path.";
 
 const LISTENING =
-  `When a message arrives, Cotal queues a short notice in this conversation that begins "${NOTICE}". Codex starts it as a turn when the conversation is idle. ` +
-  "The notice names the connection_id; read the messages with cotal_inbox. A notice about the person's decision on this conversation's pending cotal_connect " +
-  "says how to finish it; after a denial or expiry do not ask again on your own.";
+  `When a message arrives, Cotal queues a short notice that begins "${NOTICE}". Codex starts a turn for it when this conversation is idle. ` +
+  "Read the messages with `cotal_inbox` and the notice's `connection_id`. A notice about the person's decision on this conversation's " +
+  "pending `cotal_connect` says how to finish it. After a denial or expiry, do not ask again on your own.";
 
 /** What a personal conversation may be offered. Workflow turns are addressed to managed seats only. */
 const TOOLS: ReadonlySet<string> = new Set([...GATEWAY_TOOLS, "cotal_spawn", "cotal_persona", "cotal_personas", "cotal_despawn", "cotal_run", "cotal_reconnect"]);
 
 const log = (line: string) => process.stderr.write(`[cotal-codex] ${line}\n`);
 
+/** Hold the command for this server's lifetime, but report a broken install on the tool call. */
+function cliCommand(here: string): () => string[] {
+  try {
+    const argv = readCliRecord(here);
+    return () => argv;
+  } catch (error) {
+    return () => { throw error; };
+  }
+}
+
 export async function serveCodexPersonal(): Promise<void> {
-  const here = dirname(process.argv[1] ?? "");
-  const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+  const cotal = cliCommand(dirname(process.argv[1] ?? ""));
+  const codexHome = resolve(process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"));
+  // Keep the server and its children out of the version directory that refresh replaces.
+  process.chdir(codexHome);
   let controller: CodexController | undefined;
   const native = (): CodexController => (controller ??= new CodexController({ bin: codexParentBinary(), env: process.env, codexHome }));
   const host = createCodexPersonalHost({
-    cotal: () => readCliRecord(here),
+    cotal,
     env: process.env,
+    cwd: codexHome,
     // Codex's own record of the thread, and its queue, before anything is requested: a conversation
     // Cotal cannot wake is refused rather than connected without its wake path. A notice an earlier
     // connection of this conversation left queued names a connection that no longer exists.
@@ -85,7 +98,7 @@ export async function serveCodexPersonal(): Promise<void> {
     selection: true,
     approvalResume: true,
     tools: TOOLS,
-    instructions: `${LOCAL}${GATEWAY_CONNECTING} ${LISTENING}`,
+    instructions: `${GATEWAY_CONNECTING} ${LOCAL} ${LISTENING}`,
     wake: {
       signal(c) {
         const thread = host.threadFor(c.id);

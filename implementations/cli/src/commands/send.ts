@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { hostname, userInfo } from "node:os";
+import { isAbsolute, resolve } from "node:path";
 import { closeSync, fstatSync, openSync, read } from "node:fs";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -43,7 +44,7 @@ import { brokerStoreWrite, recordedStoreAtBroker, storeRefusedWrite, storeWriteR
 import { shellWord } from "../lib/endpoint-errors.js";
 import { UnusableFile } from "../lib/unusable-file.js";
 import { displayCmd } from "../lib/self-exec.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
 
 /**
  * One explicit --to, --channel or --role chooses the native delivery mode. The command
@@ -86,6 +87,11 @@ interface SendInput {
   text?: string;
 }
 
+function assertPeerAddress(target: string): void {
+  // The lookup trims a display name. Full instance ids have their own grammar.
+  if (!parsePrincipalKey(target)) assertValidName(target.trim());
+}
+
 /** Resolve the recipient and body-source grammar without reading stdin or opening a connection. */
 export function sendArguments(args: ParsedArgs): SendInput {
   const values = args.values as Values;
@@ -94,17 +100,48 @@ export function sendArguments(args: ParsedArgs): SendInput {
   if (values.to !== undefined) destinations.push({ mode: "dm", target: values.to });
   if (values.channel !== undefined) destinations.push({ mode: "msg", target: values.channel });
   if (values.role !== undefined) destinations.push({ mode: "ask", target: values.role });
-  if (destinations.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", "choose one destination: --to/-t, --channel/-c, or --role/-r");
+  if (destinations.length !== 1) throw new CommandFailure("refused", "USAGE_INVALID", "choose one destination: --to/-t, --channel/-c, or --role/-r", {
+    remedy: destinations.length === 0
+      ? "add one destination option and its value to the original command before any `--` separator; keep the body and other options"
+      : "keep only the intended destination option and its value in the original command; leave the body and other options unchanged",
+  });
   const destination = destinations[0]!;
   destination.target = destination.target.replace(destination.mode === "msg" ? /^#/ : /^@/, "");
   if (!destination.target.trim()) {
     const [option, what] = destination.mode === "msg" ? ["--channel/-c", "channel"] : destination.mode === "ask" ? ["--role/-r", "role"] : ["--to/-t", "agent"];
     throw new CommandFailure("refused", "USAGE_INVALID", `${option} is empty; name one ${what === "agent" ? "agent or full instance id" : what}`, { remedy: `set ${option} in the original command and keep the same message body and options` });
   }
+  // Body recovery copies the recipient, so refuse a pasted roster label before offering it.
+  if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target))
+    throw new CommandFailure("refused", "USAGE_INVALID", "use an agent name or full instance id, not a roster label", {
+      remedy: "run `cotal who --all --json` using the original space, server, and credential options. Find the intended participant in result.items and use its id as the recipient in the original send",
+      selfContained: true,
+    });
   if (destination.mode === "ask" && values["reply-to"] !== undefined)
     throw new CommandFailure("refused", "USAGE_INVALID", "role sends do not take --reply-to", {
       remedy: "To send to the role, remove --reply-to and its value. To reply, replace the role destination with --to or --channel. Keep the other options and include a message body.",
     });
+  // Validate the address before offering a body retry that would copy it.
+  try {
+    if (destination.mode === "msg") {
+      const problem = concreteChannelProblem(destination.target);
+      if (problem) throw new Error(problem);
+    } else if (destination.mode === "ask") assertValidRole(destination.target);
+    else assertPeerAddress(destination.target);
+  } catch (error) {
+    recordTelemetryError("invalid send destination");
+    throw new CommandFailure("refused", "USAGE_INVALID", (error as Error).message);
+  }
+  if (values["reply-to"] !== undefined && (!values["reply-to"].trim() || /[\u0000-\u001f\u007f]/u.test(values["reply-to"])))
+    throw new CommandFailure("refused", "USAGE_INVALID", "--reply-to takes a message identifier and requires --to or --channel");
+  if (values.mention?.length && destination.mode !== "msg")
+    throw new CommandFailure("refused", "USAGE_INVALID", "native mention hints belong to channel publications; they do not change a direct or role destination", { remedy: "drop --mention, or send to a channel with -c <channel>" });
+  for (const mention of values.mention ?? []) {
+    try {
+      if (/[\u0000-\u001f\u007f]/u.test(mention)) throw new Error();
+      assertPeerAddress(mention.replace(/^@/, ""));
+    } catch { throw new CommandFailure("refused", "USAGE_INVALID", "each --mention names one agent or full instance id"); }
+  }
   const bodies = Number(args.positionals.length === 1) + Number(values.file !== undefined) + Number(values.stdin === true);
   const output = values.json ? "--json " : values.plain ? "--plain " : "";
   const again = (body: string) => sendAgain(destination, values, `${output}${body}`);
@@ -115,25 +152,6 @@ export function sendArguments(args: ParsedArgs): SendInput {
     throw new CommandFailure("refused", "USAGE_INVALID", 'a lone "-" is not read as stdin; send stdin with --stdin or --file -', { remedy: again("--stdin") });
   if (args.positionals.length === 1 && !args.positionals[0]?.trim())
     throw new CommandFailure("refused", "USAGE_INVALID", "the message is empty", { remedy: again('"<message>"') });
-  // A channel or role name the subject rules refuse gets their reason, which names what is at fault.
-  try {
-    if (destination.mode === "msg") {
-      const problem = concreteChannelProblem(destination.target);
-      if (problem) throw new Error(problem);
-    } else if (destination.mode === "ask") assertValidRole(destination.target);
-    else if (/[\/\u0000-\u001f\u007f]/u.test(destination.target)) throw new Error("use an agent name or full instance id, not a roster label");
-    // No participant can carry a name the endpoint refuses, so it is refused before the presence wait.
-    // The lookup trims the name, and an instance id is not held to the name rule.
-    else if (!parsePrincipalKey(destination.target)) assertValidName(destination.target.trim());
-  } catch (error) {
-    throw new CommandFailure("refused", "USAGE_INVALID", (error as Error).message);
-  }
-  if (values["reply-to"] !== undefined && (!values["reply-to"].trim() || /[\u0000-\u001f\u007f]/u.test(values["reply-to"])))
-    throw new CommandFailure("refused", "USAGE_INVALID", "--reply-to takes a message identifier and requires --to or --channel");
-  if (values.mention?.length && destination.mode !== "msg")
-    throw new CommandFailure("refused", "USAGE_INVALID", "native mention hints belong to channel publications; they do not change a direct or role destination", { remedy: "drop --mention, or send to a channel with -c <channel>" });
-  if (values.mention?.some((name) => !name.replace(/^@/, "").trim() || /[\/\u0000-\u001f\u007f]/u.test(name)))
-    throw new CommandFailure("refused", "USAGE_INVALID", "each --mention names one agent or full instance id");
   // `--file -` is stdin, as `persona create --from -` reads it.
   return { ...destination, source: values.file !== undefined ? (values.file === "-" ? "stdin" : "file") : values.stdin ? "stdin" : "argument", ...(args.positionals[0] === undefined ? {} : { text: args.positionals[0] }) };
 }
@@ -145,14 +163,16 @@ function targetOptions(values: ConnectFlags): string[] {
 }
 
 /** A remedy that replaces the body without changing where or as whom the message is sent. */
-function sendAgain(destination: Pick<SendInput, "mode" | "target">, values: Values, body: string): string {
+function sendAgain(destination: Pick<SendInput, "mode">, values: Values, body: string): string {
   // Body grammar is also checked before the dispatcher validates --server. Never echo an unchecked URL.
   if (values.server !== undefined) {
     const checked = checkServer(values.server, "--server");
     if (!checked.ok) return checked.remedy ?? checked.message.replace(/^✗ /, "");
   }
   const [long, short] = destination.mode === "msg" ? ["channel", "-c"] : destination.mode === "ask" ? ["role", "-r"] : ["to", "-t"];
-  const recipient = destination.target.startsWith("-") ? option(long, destination.target) : `${short} ${shellWord(destination.target)}`;
+  // Replay the selected option as typed: parsing the retry strips its address prefix again.
+  const address = values.to ?? values.channel ?? values.role!;
+  const recipient = address.startsWith("-") ? option(long, address) : `${short} ${shellWord(address)}`;
   const options = targetOptions(values);
   options.push(...(values.mention ?? []).map((name) => option("mention", name)));
   if (values["reply-to"] !== undefined) options.push(option("reply-to", values["reply-to"]));
@@ -162,13 +182,15 @@ function sendAgain(destination: Pick<SendInput, "mode" | "target">, values: Valu
 
 /** How a refused message file is reported: with the mesh the send was aimed at, as a refusal after
  *  connecting names it, and a remedy that replaces the file with a quoted body. */
-interface FileRefusal { target(file: string): { space?: string; file: string }; instead: string }
+type FileRefusal = (file: string) => { target: { space?: string; file: string }; instead: string };
 
 function fileRefusal(input: SendInput, values: Values): FileRefusal {
-  const output = values.json ? "--json " : values.plain ? "--plain " : "";
-  return {
-    target: (file) => { const space = connectSpace(values); return { ...(space === undefined ? {} : { space }), file }; },
-    instead: `or ${sendAgain(input, values, `${output}"<message>"`)}`,
+  return (file) => {
+    const space = values.space || connectSpace(values);
+    // Adding --space to an explicit broker or credential can select a different connection path.
+    const options = values.server === undefined && values.creds === undefined ? { ...values, space } : values;
+    const output = values.json ? "--json " : values.plain ? "--plain " : "";
+    return { target: { file, ...(space === undefined ? {} : { space }) }, instead: `or ${sendAgain(input, options, `${output}"<message>"`)}` };
   };
 }
 
@@ -263,27 +285,30 @@ async function fill(fd: number, bytes: Buffer, at: number): Promise<number> {
   return at;
 }
 
-function readFailure(error: unknown, file: string | undefined, { target, instead }: FileRefusal): Error {
+function readFailure(error: unknown, file: string | undefined, refusal: FileRefusal): Error {
   const code = (error as NodeJS.ErrnoException).code;
   if (file === undefined) return new CommandFailure("refused", "USAGE_INVALID", "the message on stdin could not be read");
+  const { target, instead } = refusal(file);
   if (code === "ENOENT")
-    return new CommandFailure("refused", "TARGET_NOT_FOUND", `the message file ${JSON.stringify(file)} does not exist`, { target: target(file), remedy: `check the path, ${instead}` });
+    return new CommandFailure("refused", "TARGET_NOT_FOUND", `the message file ${JSON.stringify(file)} does not exist`, { target, remedy: `check the path, ${instead}` });
   if (code === "EACCES" || code === "EPERM")
-    return new CommandFailure("refused", "PERMISSION_DENIED", `the message file ${JSON.stringify(file)} could not be read`, { target: target(file), remedy: `make it readable by this user, ${instead}` });
-  if (code === "EISDIR") return new UnusableFile(`the message file ${JSON.stringify(file)} is a directory; --file reads one file`, target(file), `give --file one file in it, ${instead}`);
-  return new UnusableFile(`the message file ${JSON.stringify(file)} could not be read (${code ?? "no error code"})`, target(file), `check the file, ${instead}`);
+    return new CommandFailure("refused", "PERMISSION_DENIED", `the message file ${JSON.stringify(file)} could not be read`, { target, remedy: `make it readable by this user, ${instead}` });
+  if (code === "EISDIR") return new UnusableFile(`the message file ${JSON.stringify(file)} is a directory; --file reads one file`, target, `give --file one file in it, ${instead}`);
+  return new UnusableFile(`the message file ${JSON.stringify(file)} could not be read (${code ?? "no error code"})`, target, `check the file, ${instead}`);
 }
 
-function decoded(bytes: Buffer, file: string | undefined, { target, instead }: FileRefusal): string {
+function decoded(bytes: Buffer, file: string | undefined, refusal: FileRefusal): string {
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch {
-    if (file !== undefined) throw new UnusableFile(`the message file ${JSON.stringify(file)} is not valid UTF-8`, target(file), `save it as UTF-8 text, ${instead}`);
-    throw new CommandFailure("refused", "USAGE_INVALID", "the message input is not valid UTF-8");
+    if (file === undefined) throw new CommandFailure("refused", "USAGE_INVALID", "the message input is not valid UTF-8");
+    const { target, instead } = refusal(file);
+    throw new UnusableFile(`the message file ${JSON.stringify(file)} is not valid UTF-8`, target, `save it as UTF-8 text, ${instead}`);
   }
   if (!text.trim()) {
-    if (file !== undefined) throw new UnusableFile(`the message file ${JSON.stringify(file)} is empty or contains only whitespace`, target(file), `write a nonempty message in the file, ${instead}`);
-    throw new CommandFailure("refused", "USAGE_INVALID", "the explicit message input is empty");
+    if (file === undefined) throw new CommandFailure("refused", "USAGE_INVALID", "the explicit message input is empty");
+    const { target, instead } = refusal(file);
+    throw new UnusableFile(`the message file ${JSON.stringify(file)} is empty or contains only whitespace`, target, `write a nonempty message in the file, ${instead}`);
   }
   return text;
 }
@@ -319,7 +344,10 @@ async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof ope
     }
   }
   const output = presentationOf(values);
-  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
+  // Preserve the POSIX path walk: collapsing `..` across a symlink can select a different file.
+  const file = values.creds;
+  const creds = file === undefined ? undefined : process.platform === "win32" ? resolve(file) : isAbsolute(file) ? file : `${process.cwd()}/${file}`;
+  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space, creds }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
   if (!readOnce) {
     const { state } = ep.presenceView();
     if (state !== "current") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the live participant list is ${state}, so the recipient could not be confirmed; nothing was sent`, { target: { space, name }, remedy: `check the participant list with ${codeSpan(roster)}, then retry when it is current` });
@@ -474,7 +502,7 @@ export async function send(args: ParsedArgs): Promise<void> {
     if (body.file !== undefined) closeSync(body.fd);
     throw tooLarge(budget.limit, body.size, { space: budget.space, mode: input.mode, destination: input.target });
   }
-  const opened = await openTransient(values, senderName(), { throwOnRefusal: true, senderActor, report: (level) => {
+  const opened = await openTransient(values, senderName(), { throwOnRefusal: true, senderActor, presenceOnly: input.mode !== "msg", report: (level) => {
     warnings.push({ code: level === "error" ? "SENDER_CONNECTION_WARNING" : "SENDER_WARNING", target: { destination: input.target }, message: "The transient sender reported a connection or delivery warning; its receipt confirms only the stated storage outcome." });
   } });
   const { ep, space, connection } = opened;
@@ -512,7 +540,7 @@ export async function send(args: ParsedArgs): Promise<void> {
         // One Direct Get where the credential may, as the transient endpoint reads: the default scan's
         // consumer outlives the send by five minutes (#4091). A user bearer, or a credential with no
         // Direct Get row, keeps the scan.
-        const registry = await readChannelRegistry({ servers: connection.server, space, ...(connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds } : { creds: connection.creds }), directGet: batchedRead(connection, channelBucket(space)) });
+        const registry = await readChannelRegistry({ servers: connection.server, space, tls: connection.tls, ...(connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds } : { creds: connection.creds }), directGet: batchedRead(connection, channelBucket(space)) });
         registered = Object.keys(registry.channels ?? {});
         const config = Object.hasOwn(registry.channels ?? {}, input.target) ? registry.channels![input.target] : undefined;
         policy = { registered: config !== undefined, replay: effectiveReplay(config, registry.defaults), window: config?.replayWindow ?? registry.defaults?.replayWindow ?? null, delivery: effectiveDeliveryClass(config, registry.defaults) };
@@ -593,8 +621,12 @@ export async function send(args: ParsedArgs): Promise<void> {
 export function sendComplete(argv: string[]): CompletionResult {
   const flag = completingFlagValue(argv, sendFlags);
   if (flag?.name === "file") return { items: [], directive: "default" };
-  if (flag?.name === "channel") return { items: declaredFrom(argv, listDeclaredChannels).map((value) => ({ value })), directive: "nofiles" };
-  if (flag?.name === "role") return { items: declaredFrom(argv, listDeclaredRoles).map((value) => ({ value })), directive: "nofiles" };
+  const attached = !flag && !argv.slice(0, -1).includes("--") ? /^--(channel|role)=/.exec(argv.at(-1) ?? "") : null;
+  const name = flag?.name ?? attached?.[1];
+  if (name === "channel" || name === "role") {
+    const values = declaredFrom(argv, name === "channel" ? listDeclaredChannels : listDeclaredRoles);
+    return { items: values.map(value => ({ value: `${attached?.[0] ?? ""}${value}` })), directive: "nofiles" };
+  }
   return { items: [], directive: "nofiles" };
 }
 

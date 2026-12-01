@@ -22,6 +22,7 @@ const ts = "2026-11-29T00:00:00.000Z";
 const f = (plane: SessionFrame["plane"], seq: number): SessionFrame => ({ plane, owner: "u_alice", actor: "coder", threadId: "t", runId: "r", epoch: "e1", seq, events: [{ type: "CUSTOM" }], ts: seq });
 
 class FakeSeat implements SessionTransport {
+  readonly seat = { owner: "u_alice", actor: "coder" };
   presenceNow: SeatPresence | undefined;
   calls: { command: string; args: Record<string, unknown>; pin?: ProcessPin }[] = [];
   answers = new Map<string, (args: Record<string, unknown>) => unknown>();
@@ -47,6 +48,20 @@ class FakeSeat implements SessionTransport {
 }
 
 // ── what the seat serves, and the pin ──
+{
+  // A host whose live feed is every seat's, as the workspace host's is, and whose history mixes seats.
+  const seat = new FakeSeat();
+  seat.historyRead = { events: { frames: [f("events", 1), { ...f("events", 2), actor: "other" }] }, payloads: { frames: [{ ...f("payloads", 1), owner: "u_bob" }] } };
+  const s = openSession(seat);
+  await tick(); await tick();
+  seat.emit({ ...f("events", 3), actor: "other", events: [{ type: "TEXT_MESSAGE_CONTENT", delta: "another seat's words" }] });
+  seat.emit({ ...f("events", 1), owner: "u_bob" });
+  seat.emit(f("events", 2));
+  const st = s.state();
+  check("a session over an all-seat feed shows its own seat's frames only", st.frames.map((x) => `${x.owner}.${x.actor}:${x.seq}`).join(",") === "u_alice.coder:1,u_alice.coder:2", st.frames);
+  check("...and says how many frames of other seats it refused, live and from history", st.framesRefused === 4, st.framesRefused);
+  s.close();
+}
 {
   const seat = new FakeSeat();
   seat.answers.set("prompts", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 1, open: [], closed: [] }));
@@ -124,6 +139,61 @@ class FakeSeat implements SessionTransport {
   s.close();
 }
 
+// ── a control the seat does not serve rejects ──
+{
+  // Every method rejects, never throws before its Promise exists: `s.interrupt().catch(show)` must reach `show`.
+  const seat = new FakeSeat({ interrupt: false, setModel: false });
+  const s = openSession(seat);
+  for (const [name, start] of [["interrupt", () => s.interrupt()], ["setModel", () => s.setModel({ model: "m" })]] as const) {
+    let threw: unknown, rejected: unknown;
+    try { await start().catch((e: unknown) => { rejected = e; }); } catch (e) { threw = e; }
+    check(`${name}() on a seat that does not serve it rejects with NotServed rather than throwing`, threw === undefined && rejected instanceof NotServed, { threw, rejected });
+  }
+  s.close();
+}
+
+// ── what a turn or command whose effect is not known leaves behind ──
+{
+  const seat = new FakeSeat();
+  seat.answers.set("prompts", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 1, open: [], closed: [] }));
+  const s = openSession(seat, { now: () => 7 });
+  await tick(); await tick();
+  const outcomeOf = async (send: () => Promise<unknown>): Promise<unknown> => send().then(() => "resolved", (e: unknown) => e);
+  seat.answers.set("turn", () => { throw new CallRefused("the agent did not answer in time", "unavailable", "unknown"); });
+  const unknown = await outcomeOf(() => s.turn("maybe queued"));
+  seat.answers.set("turn", () => { throw new CallRefused("the reply could not be sent", "internal", "executed"); });
+  const executed = await outcomeOf(() => s.turn("queued, reply failed"));
+  seat.answers.set("turn", () => { throw new CallRefused("the seat is busy", "unavailable", "not-executed"); });
+  const notRun = await outcomeOf(() => s.turn("never queued"));
+  seat.answers.set("command", () => { throw new Error("the socket closed"); });
+  const plain = await outcomeOf(() => s.run({ target: "command", name: "review" }));
+  const byLabel = (label: string) => s.state().sent.find((i) => i.label === label);
+  check("a turn refused with outcome unknown rejects and stays in sent as lost", unknown instanceof CallRefused && byLabel("maybe queued")?.state.kind === "lost", { unknown, sent: s.state().sent });
+  check("a turn refused with outcome executed rejects and stays in sent as lost", executed instanceof CallRefused && byLabel("queued, reply failed")?.state.kind === "lost", s.state().sent);
+  check("a turn refused with outcome not-executed leaves nothing in sent", notRun instanceof CallRefused && byLabel("never queued") === undefined, s.state().sent);
+  check("a command whose call failed with no outcome is taken as unknown: lost, kept", plain instanceof Error && byLabel("review")?.kind === "command" && byLabel("review")?.state.kind === "lost", s.state().sent);
+  check("an item of unknown effect is never sent again by the session", seat.calls.filter((c) => c.command === "turn").length === 3, seat.calls.map((c) => c.command));
+
+  seat.answers.set("turn", () => ({}));
+  const noId = await outcomeOf(() => s.turn("no id came back"));
+  check("a reply that names no id rejects with an Error that says so, not a TypeError, and the turn shows as lost",
+    noId instanceof Error && !(noId instanceof TypeError) && /named no item id/.test(noId.message) && byLabel("no id came back")?.state.kind === "lost", { noId: String(noId), sent: s.state().sent });
+  seat.answers.set("turn", () => null);
+  const nullData = await outcomeOf(() => s.turn("null came back"));
+  check("a reply with no data at all does the same", nullData instanceof Error && !(nullData instanceof TypeError) && byLabel("null came back")?.state.kind === "lost", String(nullData));
+
+  const ID = "r".repeat(26);
+  seat.answers.set("turn", () => ({ id: ID }));
+  const first = await s.turn("first");
+  seat.answers.set("command-state", () => ({ state: { kind: "started", at: ts } }));
+  await s.follow(ID);
+  const repeat = await outcomeOf(() => s.turn("second, same id"));
+  check("a reply naming an id an earlier item has does not resolve with the earlier item", repeat instanceof Error && /already has/.test((repeat as Error).message), repeat);
+  check("...the earlier item keeps its label and state, and the new turn shows as lost",
+    first.id === ID && s.state().sent.find((i) => i.id === ID)?.label === "first" && s.state().sent.find((i) => i.id === ID)?.state.kind === "started" && byLabel("second, same id")?.state.kind === "lost", s.state().sent);
+  s.close();
+}
+
 // ── a seat that serves no endpoint ──
 {
   const seat = new FakeSeat();
@@ -133,6 +203,65 @@ class FakeSeat implements SessionTransport {
   let refused: unknown;
   try { await s.commands(); } catch (e) { refused = e; }
   check("a seat with no agent endpoint serves nothing, and its controls refuse without a call", !s.state().serves.endpoint && refused instanceof NotServed && seat.calls.length === 0, { serves: s.state().serves, calls: seat.calls });
+  s.close();
+}
+
+// ── the read-back list (SPEC 13.22) ──
+{
+  const A = "a".repeat(26), B = "b".repeat(26), C = "c".repeat(26);
+  const runtime = { id: "rt1", startedAt: 1 };
+  const turnRow = (id: string, n: number, extra: Record<string, unknown> = {}) => ({ id, n, kind: "turn", status: "started", at: ts, preview: `words ${n}`, ...extra });
+  const seat = new FakeSeat({ sent: true });
+  seat.presenceNow = { ...seat.presenceNow!, sent: { waiting: 0, seq: 5 } };
+  let list: unknown = { runtime, seq: 5, accepted: 2, dropped: 0, items: [turnRow(A, 1, { published: true }), turnRow(B, 2)] };
+  seat.answers.set("prompts", () => ({ runtime, seq: 1, open: [], closed: [] }));
+  seat.answers.set("sent", () => list);
+  const s = openSession(seat);
+  await tick(); await tick();
+  check("a seat that serves sent is read on open: its kept items show, the published one marked", s.state().serves.sent && s.state().readBack.length === 2
+    && seat.calls.some((c) => c.command === "sent" && c.pin?.runtimeId === "rt1") && (s.state().readBack[0]!.item as { published?: true }).published === true, s.state().readBack);
+  list = { runtime, seq: 6, accepted: 3, dropped: 1, items: [turnRow(B, 2), turnRow(C, 3)] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 6 } });
+  await tick(); await tick();
+  const rows = s.state().readBack.map((r) => `${r.item.id[0]}:${r.kept}`);
+  check("a newer list is taken, and a row it no longer keeps shows as no longer kept", rows.join(",") === "a:false,b:true,c:true", rows);
+  list = { runtime, seq: 7, accepted: 66, dropped: 0, items: [turnRow(C, 3)] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 7 } });
+  await tick(); await tick();
+  check("a list whose items and dropped do not add up to accepted is refused: the rows stay and the list reads stale",
+    s.state().readBack.length === 3 && /do not add up/.test(s.state().readBackStale ?? ""), { rows: s.state().readBack.length, stale: s.state().readBackStale });
+  list = { runtime, seq: 7, accepted: 3, dropped: 1, items: [turnRow(C, 3), turnRow(C, 3)] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 7, } });
+  await tick(); await tick();
+  check("a list naming one id twice is refused", /listed twice|do not add up/.test(s.state().readBackStale ?? ""), s.state().readBackStale);
+  list = { runtime, seq: 5, accepted: 1, dropped: 0, items: [turnRow(A, 1)] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 8 } });
+  await tick(); await tick();
+  check("a list below the seq already taken is dropped", s.state().readBack.map((r) => r.item.id[0]).join("") === "abc", s.state().readBack.map((r) => r.item.id[0]));
+  list = { runtime, seq: 8, accepted: 3, dropped: 1, items: [turnRow(B, 2), { id: C, n: 3, kind: "command", status: "started", at: ts, target: "command", name: "compact", output: { bytes: 600000 } }] };
+  seat.setPresence({ ...seat.presenceNow!, sent: { waiting: 0, seq: 9 } });
+  await tick(); await tick();
+  list = { runtime, seq: 9, accepted: 3, dropped: 1, items: (list as { items: unknown[] }).items };
+  await s.refreshSent();
+  seat.answers.set("sent-item", (args) => (args.id === C
+    ? { runtime, seq: 9, id: C, state: { kind: "started" }, output: "x".repeat(524000), cut: { output: { of: 600000, kept: 524000 } } }
+    : { runtime, seq: 9, id: B, state: { kind: "started" }, text: "\u{1F680}", cut: { text: { of: 8, kept: 3 } } }));
+  const clipped = await s.sentDetail(C);
+  check("a clipped answer agrees with the row by its accepted size, cut.output.of, not by its returned length", clipped.agrees && clipped.output?.length === 524000, { agrees: clipped.agrees });
+  let refusedDetail: unknown;
+  try { await s.sentDetail(B); } catch (e) { refusedDetail = e; }
+  check("a detail marking a four-byte character as three bytes kept is refused", refusedDetail instanceof Error && /marked 3 of 8 bytes but carries 4/.test((refusedDetail as Error).message), String(refusedDetail));
+  seat.answers.set("sent-item", () => ({ runtime, seq: 9, id: B, state: { kind: "refused", code: "unavailable", message: "stopped" }, text: "words 2" }));
+  const disagree = await s.sentDetail(B);
+  check("a detail whose state disagrees with the row shows no message, and the list is read again", !disagree.agrees && disagree.message === undefined, disagree);
+  s.close();
+}
+{
+  const seat = new FakeSeat({ sent: false });
+  seat.answers.set("prompts", () => ({ runtime: { id: "rt1", startedAt: 1 }, seq: 1, open: [], closed: [] }));
+  const s = openSession(seat);
+  await tick(); await tick();
+  check("a seat that does not serve sent is not read and shows no read-back rows", !seat.calls.some((c) => c.command === "sent") && s.state().readBack.length === 0);
   s.close();
 }
 

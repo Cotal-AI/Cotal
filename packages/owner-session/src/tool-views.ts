@@ -18,16 +18,28 @@ export function toolViewOf(event: AguiEventLike): ToolView | undefined {
   return isToolView(view) ? view : undefined;
 }
 
-/** The views in a transcript, by tool call id. Only payload frames carry them. A later view for the
- *  same call replaces an earlier one. */
+/** The key of one tool call in a transcript: its thread, its run and its call id. A harness may reuse
+ *  a call id in another run, so the id alone does not name one call. */
+export function toolCallKey(call: { readonly threadId: string; readonly runId: string; readonly toolCallId: string }): string {
+  return JSON.stringify([call.threadId, call.runId, call.toolCallId]);
+}
+
+/** The views in a transcript, by {@link toolCallKey}: one per call, so two runs that reuse a call id
+ *  each keep their own. Only payload frames carry them. A later view for the same call replaces an
+ *  earlier one. Look a call up with {@link toolViewFor}. */
 export function toolViews(frames: readonly SessionFrame[]): Map<string, ToolView> {
   const views = new Map<string, ToolView>();
   for (const frame of frames) {
     if (frame.plane !== "payloads") continue;
     for (const event of frame.events) {
       const view = toolViewOf(event);
-      if (view && typeof event.toolCallId === "string") views.set(event.toolCallId, view);
+      if (view && typeof event.toolCallId === "string") views.set(toolCallKey({ threadId: frame.threadId, runId: frame.runId, toolCallId: event.toolCallId }), view);
     }
   }
   return views;
+}
+
+/** The view of one call, from the map {@link toolViews} built. */
+export function toolViewFor(views: ReadonlyMap<string, ToolView>, call: { readonly threadId: string; readonly runId: string; readonly toolCallId: string }): ToolView | undefined {
+  return views.get(toolCallKey(call));
 }

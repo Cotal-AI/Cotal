@@ -443,6 +443,9 @@ export class EndpointPresence {
       channelModes: this.channelModes,
       prompts: this.parts.principalServe.servedPrompts(),
       agentEndpoint: this.parts.principalServe.servedAgentEndpoint(),
+      sent: this.parts.principalServe.servedSent(),
+      options: this.parts.principalServe.servedOptions(),
+      nativeControls: this.parts.principalServe.servedNativeControls(),
       ts: Date.now(),
     };
     // Wire contract (SPEC §6): an OFFLINE record must not carry the advisory attention fields or
@@ -772,10 +775,17 @@ export class EndpointPresence {
     // isPresenceRow is the one gate: it refuses a row whose card.id disagrees with the KV key, so a
     // forged or mis-keyed record never surfaces a spoofed roster identity. The write-side scoping
     // ($KV.<presenceBucket>.<own-id>) is the primary guard.
-    if (p.status !== "asleep" && p.sleep === undefined) return p;
-    const { sleep, ...row } = p;
+    // The native controls counter is a hint and nothing more (SPEC §6): only its `seq`, and only beside
+    // an `agentEndpoint.nativeControls` that is true.
+    if (p.nativeControls !== undefined) {
+      const { nativeControls, ...rest } = p;
+      p = p.agentEndpoint?.nativeControls === true ? { ...rest, nativeControls: { seq: nativeControls.seq } } : rest;
+    }
+    const q = p as Presence;
+    if (q.status !== "asleep" && q.sleep === undefined) return q;
+    const { sleep, ...row } = q;
     if (row.status !== "asleep") return row;
-    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, ...asleep } = row;
+    const { runtime, statusSince, activity, activitySince, activeAt, condition, environment, attention, channelModes, prompts, agentEndpoint, sent, options, nativeControls, ...asleep } = row;
     const at = sleep?.at;
     return validSleepAt(at) ? { ...asleep, sleep: { at } } : asleep;
   }
@@ -852,6 +862,10 @@ export class EndpointPresence {
       sameChannelModes(prev.channelModes, p.channelModes) &&
       prev.prompts?.open === p.prompts?.open &&
       prev.prompts?.seq === p.prompts?.seq &&
+      prev.sent?.waiting === p.sent?.waiting &&
+      prev.sent?.seq === p.sent?.seq &&
+      prev.options?.seq === p.options?.seq &&
+      prev.nativeControls?.seq === p.nativeControls?.seq &&
       sameAgentEndpoint(prev.agentEndpoint, p.agentEndpoint)
     ) {
       this.roster.set(id, p);
@@ -873,10 +887,10 @@ export class EndpointPresence {
    *  not show a stale `[focus]` or "locally muted #x" hint - SPEC: attention removed on offline sweep,
    *  channel modes reset on restart. `statusSince` goes too: it dated the live status, and an observer
    *  that derives offline from a stale heartbeat does not know when the peer left. `prompts` goes as
-   *  well, with `agentEndpoint`: an offline process serves nothing. card/activity/ts are kept. */
+   *  well, with `agentEndpoint` and `sent`: an offline process serves nothing. card/activity/ts are kept. */
   private toOffline(p: Presence): Presence {
     const { sleep, ...row } = p;
-    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined };
+    return { ...row, status: "offline", statusSince: undefined, attention: undefined, channelModes: undefined, prompts: undefined, agentEndpoint: undefined, sent: undefined, options: undefined, nativeControls: undefined };
   }
 
   /** Mark a known peer offline (on KV delete/purge), keeping it in the roster. */
@@ -970,5 +984,6 @@ function sameMetaValue(a: unknown, b: unknown): boolean {
 }
 
 function sameAgentEndpoint(a: PresenceAgentEndpoint | undefined, b: PresenceAgentEndpoint | undefined): boolean {
-  return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel;
+  return a?.interrupt === b?.interrupt && a?.turn === b?.turn && a?.images === b?.images && a?.usage === b?.usage && a?.setModel === b?.setModel && a?.sent === b?.sent && a?.steer === b?.steer && a?.options === b?.options && a?.setOption === b?.setOption
+    && a?.nativeControls === b?.nativeControls && a?.nativeActions === b?.nativeActions;
 }

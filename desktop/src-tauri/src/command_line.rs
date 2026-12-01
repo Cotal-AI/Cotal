@@ -128,8 +128,8 @@ pub fn set_on_user_path(present: bool) -> Result<String, String> {
 }
 
 /// On macOS, put this bundle's `bin` folder last on PATH in the login shell's startup files, once
-/// per app location. A copy on a disk image, in Downloads or translocated waits until it runs from
-/// where it stays. A recorded location is never written again, so a line the person deletes stays
+/// per app location. A copy on a disk image or translocated waits until it runs from where it stays
+/// (`temporary_bundle`, the one rule). A recorded location is never written again, so a line the person deletes stays
 /// deleted. The updater replaces the bundle at the same path, so the line keeps working.
 #[cfg(all(target_os = "macos", feature = "desktop"))]
 pub fn ensure_on_shell_path(app: &tauri::AppHandle) -> Result<(), String> {
@@ -137,8 +137,7 @@ pub fn ensure_on_shell_path(app: &tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     let Some(bundle) = executable.ancestors().find(|p| p.extension().is_some_and(|ext| ext == "app")) else { return Ok(()) };
-    let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
-    if crate::presence::relocation_source(bundle, &downloads) || bundle.components().any(|part| part.as_os_str() == "AppTranslocation") {
+    if crate::presence::temporary_bundle(bundle) {
         return Ok(());
     }
     let bin = bundle.join("Contents").join("Resources").join("bin");

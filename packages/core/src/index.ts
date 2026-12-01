@@ -2,6 +2,8 @@
 export { ReconnectBusyError, requestSafeReconnect } from "./request-safe-reconnect.js";
 export * from "./types.js";
 export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
+export { nativeCredsAuthenticator } from "./creds-authenticator.js";
+export { retryAfterSeconds } from "./deadline.js";
 export * from "./advisory-lock.js";
 export * from "./local-consumer-custody.js";
 export * from "./subjects.js";
@@ -107,6 +109,7 @@ export * from "./fs-safe.js";
 export {
   createPrivateRecord,
   hardenPrivate,
+  hardenPrivateAsync,
   mkSecretDir,
   openPrivateAppend,
   writePrivateRecord,
@@ -115,6 +118,7 @@ export {
   writeSecretFileCreateOnly,
 } from "./secret-fs.js";
 export * from "./launch-material.js";
+export * from "./fixed-options.js";
 export * from "./control-exchange.js";
 export * from "./launch-artifacts.js";
 export * from "./connector-config.js";

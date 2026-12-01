@@ -59,6 +59,14 @@ registry.provide({ provides: [{ kind: "registry-service", name: "builtin" }], lo
 registry.provide({ provides: commands("__service-unit"), load: () => import("@cotal-ai/cli/service-unit") });
 registry.provide({ provides: commands("daemon"), load: importing("daemon", "auth") });
 registry.provide({ provides: commands("mcp"), load: importing("mcp") });
+// `cotal run` is a client of a manager. It needs the workflow surface and the auth provider a
+// user-auth mesh exchanges through. The auth package barrel also loads login, the callout host, and
+// the service adapter. A status read that walks those cannot answer inside the caller's deadline
+// while the authority is restarting. `r` is the same command.
+registry.provide({ provides: commands("run", "r"), load: async () => {
+  await surfaces.runtime();
+  await import("@cotal-ai/auth/provider");
+} });
 
 // The dispatch module reads the command word as `runCli` will, and loads no command. A word a
 // provider declares imports that provider's surfaces; any other word imports them all.
@@ -88,6 +96,11 @@ await runCli(registry, argv, {
     if (word !== undefined && registry.provides("command", word)) await registry.load("command", word);
     else await importing(...(Object.keys(surfaces) as Surface[]))();
     if (word === "update") await import("./daemon/update-entry.js");
+    if (word === "logout" && !help) await import("./daemon/logout-entry.js");
+    // `cotal status` and `cotal setup` name an application the background service cannot see only
+    // when its cached report says so and `cotal daemon setup` can refresh this installation.
+    // The first status-watch frame is that cache. Anything else leaves the note empty.
+    if ((word === "status" || word === "setup") && !help) await noteBackgroundService(word === "status");
 
     // Handle a closed pipe or a failed file write before any command emits output.
     process.stdout.on("error", stdoutError);
@@ -95,3 +108,29 @@ await runCli(registry, argv, {
   },
   startupNotice: { release: releaseStartupInterrupt, handOver: handOverStartupInterrupt },
 });
+
+/** Names from a hosted Manager's cached connector rows that this shell can run and the service
+ *  reports missing, and only when `cotal daemon setup` can refresh this installation. No unexpired
+ *  local sign-in, no report, no such row, more or fewer than one unexpired sign-in, a missing unit,
+ *  a unit another installation recorded, a relative PATH entry, or an unfinished repair all leave
+ *  the note empty. */
+async function noteBackgroundService(showWorkflow: boolean): Promise<void> {
+  const { noteServiceHiddenApplications, noteServiceWorkflowUpdate } = await import("@cotal-ai/cli/self-exec");
+  try {
+    const { cachedDaemonStatus } = await import("./daemon/client.js");
+    const { daemonPaths } = await import("./daemon/endpoint.js");
+    const { applicationsHiddenByReport, serviceHiddenCommand } = await import("./daemon/service-hidden.js");
+    const { listIdpAccounts } = await import("@cotal-ai/auth");
+    const { homeCotalDir, isWorkflowUpdateWait } = await import("@cotal-ai/workspace");
+    const paths = daemonPaths();
+    const status = showWorkflow ? await cachedDaemonStatus({ paths }) : undefined;
+    const waiting = isWorkflowUpdateWait(status?.generation?.waiting) ? status.generation.waiting : status?.update?.lastResult;
+    if (isWorkflowUpdateWait(waiting)) noteServiceWorkflowUpdate(waiting);
+    const command = serviceHiddenCommand(paths);
+    if (!command) return;
+    const now = Math.floor(Date.now() / 1000);
+    const providers = listIdpAccounts(homeCotalDir()).filter((account) => account.expiresAt > now);
+    const hidden = applicationsHiddenByReport(showWorkflow ? status : await cachedDaemonStatus({ paths }), providers.length === 1);
+    if (hidden.length) noteServiceHiddenApplications(command, hidden);
+  } catch { /* no report, or a repair this command cannot run: the application line stays as it is */ }
+}

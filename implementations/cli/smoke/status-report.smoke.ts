@@ -17,9 +17,10 @@
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { connect } from "node:net";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { delimiter, dirname, join, sep } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort } from "@cotal-ai/smoke-kit";
 import { acquireMaintenanceLock, beginMaintenanceCut, canonicalLocalProcessPath, findMesh, recordMesh, releaseMaintenanceLock, renderReport, WEB_PIDFILE, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
 import { statusView } from "../src/commands/status.js";
@@ -199,7 +200,7 @@ if (!brokerDisplayOnly) {
   const server = `nats://127.0.0.1:${await freePort()}`;
   const previousHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = join(home, ".cotal-home");
-  try { recordMesh({ space, server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  try { recordMesh({ space, server, root: home, mode: "open", origin: "up", ts: new Date().toISOString() }); }
   finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
   const webPid = canonicalLocalProcessPath(WEB_PIDFILE, { root: home, space, userAuth: false });
   const args = ["status", "--space", space, "--verbose", "--components"];
@@ -211,6 +212,25 @@ if (!brokerDisplayOnly) {
   const empty = run(args, { NO_COLOR: "1" });
   check("component control: an empty web pidfile has the same classification as a missing file",
     empty.status === missing.status && component(empty, "web") === component(missing, "web"), shown(empty));
+  const brokerPid = join(home, ".cotal", "nats.pid");
+  writeFileSync(brokerPid, "not-a-pid");
+  const malformedBroker = run(args, { NO_COLOR: "1" });
+  check("the refused broker row identifies a malformed PID record and leaves it unchanged", malformedBroker.status === 3
+    && /broker\s+refused.*unattributable pidfile/.test(component(malformedBroker, "broker")) && readFileSync(brokerPid, "utf8") === "not-a-pid", component(malformedBroker, "broker"));
+  rmSync(brokerPid);
+  mkdirSync(brokerPid, { mode: 0o700 });
+  const blocked = run(["status", "--space", space, "--json"]);
+  const report = blocked.envelope;
+  check("a directory at the legacy broker PID path preserves the partial JSON report", blocked.status === 4
+    && report?.completeness === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.selected?.space === space
+    && !!report.result.machine.nats && report.warnings.filter(w => w.code === "PIDFILE_UNREADABLE" && w.message.includes(brokerPid)).length === 1);
+  check("status identifies the directory without suggesting chmod", report?.result?.folder.processes?.some(row => row.name === "nats" && row.state === "unreadable") === true
+    && report.result.hints.some(hint => hint.includes("the broker PID file path is a directory")) && !report.result.hints.some(hint => hint.includes("chmod") && hint.includes(brokerPid)));
+  const blockedComponents = run(args, { NO_COLOR: "1" });
+  check("component status reports the unreadable broker record alongside the other rows", blockedComponents.status === 3
+    && /broker\s+refused.*pidfile unreadable/.test(component(blockedComponents, "broker")) && !!component(blockedComponents, "web") && !!component(blockedComponents, "manager"));
+  check("both reads leave the PID directory unchanged", statSync(brokerPid).isDirectory() && (process.platform === "win32" || (statSync(brokerPid).mode & 0o777) === 0o700));
+  rmdirSync(brokerPid);
   writeFileSync(webPid, "not-a-pid");
   const malformed = run(args, { NO_COLOR: "1" });
   check("component control: a malformed web pidfile is refused, not absent",
@@ -604,12 +624,54 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("…and its chmod suggestion quotes the folder as one argument", (envelope?.result?.hints ?? []).includes(`make it readable by you, for example with chmod u+rx '${folder.replaceAll("'", "'\\''")}'`), envelope?.result?.hints);
 }
 
+// Follow printed retries, including for a registration made before leading hyphens were refused.
+{
+  const { home, run } = sandbox();
+  const port = await freePort();
+  const server = `nats://127.0.0.1:${port}`;
+  const override = `nats://127.0.0.2:${port}`;
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = join(home, ".cotal-home");
+  try {
+    for (const space of ["-old", "ordinary"]) {
+      recordMesh({ space, server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() });
+      const flag = `--space=${space}`;
+      const refused = run(["ps", flag, "--server", override, "--json"]);
+      const option = /retry with `([^`]+)`/.exec(refused.envelope?.error?.remedy ?? "")?.[1];
+      const recovered = option && run(["ps", ...option.split(" "), "--json"]);
+      check(`the broker override retry reaches the recorded broker for ${space}`,
+        refused.status === 2 && refused.envelope?.error?.message.includes(override) === true &&
+        !!recovered && recovered.status === 2 && recovered.envelope?.target?.space === space &&
+        recovered.envelope.error?.code === "TARGET_UNAVAILABLE" && recovered.envelope.error.message.includes(server));
+      const ps = run(["ps", flag, "--on=", "--json"]);
+      const roster = /`(?:pnpm )?cotal (ps [^`]+)`/.exec(ps.envelope?.error?.message ?? "")?.[1];
+      const listed = roster && run(roster.split(" "));
+      check(`the roster retry reaches ${space}`, ps.status === 1 && !!listed && listed.status === 2 &&
+        listed.envelope?.error?.code === "TARGET_UNAVAILABLE" && listed.envelope.target.space === space);
+      const status = run(["status", "--components", flag, "--json"]);
+      const retry = /`(?:pnpm )?cotal (status --components[^`]*)`/.exec(status.envelope?.error?.remedy ?? "")?.[1];
+      const report = retry && run(retry.split(" "));
+      check(`the component retry reads ${space}`, status.status === 1 && !!report &&
+        report.stdout.startsWith(`Mesh: ${space}\n`) && report.stdout.includes("Component Health"));
+    }
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previous;
+  }
+}
+
 // ── usage ────────────────────────────────────────────────────────────────────────────────────────
 {
   const { home, run } = sandbox();
   for (const args of [["--components", "--json"], ["--components", "--plain", "--json"], ["--components", "--all", "--json"], ["--plain", "--json"]]) {
     const r = run(["status", ...args]);
     check(`status ${args.join(" ")} is one USAGE_INVALID envelope, exit 1`, r.status === 1 && r.envelope?.error?.code === "USAGE_INVALID", shown(r));
+  }
+  for (const [option, value] of [["--on", "a".repeat(26)], ["--creds", "unused-fixture.creds"]] as const) {
+    const args = ["status", "--components", option, value];
+    const refused = run([...args, "--json"]), advice = refused.envelope?.error?.remedy ?? "";
+    const retry = run(args);
+    check(`component format advice does not discard ${option}`, refused.status === 1 && advice.includes("original command") && advice.includes(option) && !advice.includes(value) && !advice.includes("`"), shown(refused));
+    check(`removing only the format keeps the ${option} refusal`, retry.stdout === "" && retry.stderr.includes(option) && retry.status === (option === "--on" ? 1 : 2), shown(retry));
   }
   const plainOnly = run(["status", "--components", "--plain"]);
   check("status --components --plain is refused before any probe, exit 1", plainOnly.status === 1 && plainOnly.stdout === "" && /--components checks the selected mesh/.test(plainOnly.stderr), shown(plainOnly));
@@ -982,4 +1044,39 @@ if (process.platform !== "win32") {
 
 if (brokerDisplayOnly) check("broker display profile reaches all five fixtures", brokerDisplayCases === 5);
 }
+
+if (process.platform === "linux" && !brokerDisplayOnly && !pidfileOnly) {
+  const { home, run } = sandbox();
+  const bin = join(home, "apps");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "aa-bin"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const manifest = join(home, ".config", "cotal", "extensions");
+  mkdirSync(join(manifest, "node_modules", "@fixture", "aa", "node_modules", "@cotal-ai"), { recursive: true });
+  writeFileSync(join(manifest, "node_modules", "@fixture", "aa", "package.json"), JSON.stringify({ name: "@fixture/aa", version: VERSION, type: "module" }));
+  writeFileSync(join(manifest, "node_modules", "@fixture", "aa", "index.js"), `import { registry } from "@cotal-ai/core";
+registry.register({ kind: "connector", name: "aa", requires: ["aa-bin"], buildLaunch: () => ({ command: "aa-bin", args: [] }) });
+`);
+  symlinkSync(dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core"))), join(manifest, "node_modules", "@fixture", "aa", "node_modules", "@cotal-ai", "core"));
+  writeFileSync(join(manifest, "extensions.json"), JSON.stringify({ extensions: [{
+    pkg: "@fixture/aa", version: VERSION, spec: `@fixture/aa@${VERSION}`,
+    provides: [{ kind: "connector", name: "aa" }], commands: [],
+    connectors: [{ name: "aa", requires: ["aa-bin"], eventPlane: false, setup: null }],
+  }] }));
+  const project = join(home, "project");
+  mkdirSync(project);
+  const onPath = { PATH: `${bin}${delimiter}${process.env.PATH ?? ""}` };
+  const status = run(["status", "--space", "nosuch", "--plain"], onPath);
+  const statusLine = status.stdout.split("\n").find(line => /^ {2}Agent applications:/.test(line)) ?? "";
+  check("status lists the application and does not name a repair without a service report",
+    status.status === 0 && statusLine.includes("aa") && !status.stdout.includes("background service cannot see") && !status.stdout.includes("daemon setup"), shown(status));
+  const setup = spawnSync(process.execPath, [BIN, "setup", "--destination", "local", "--harness", "aa", "--project", project, "--space", "seen", "--no-input", "--plain"], {
+    cwd: project,
+    env: { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal-home"), COTAL_SKIP_CONNECTOR_SEED: "1", ...onPath, NO_COLOR: "1" },
+    encoding: "utf8", timeout: 120_000,
+  });
+  const setupLine = (setup.stdout ?? "").split("\n").find(line => line.includes("application:")) ?? "";
+  check("setup lists the application and does not name a repair without a service report",
+    setup.status === 0 && setupLine.includes("aa") && !(setup.stdout ?? "").includes("background service cannot see") && !(setup.stdout ?? "").includes("daemon setup"), { status: setup.status, stdout: (setup.stdout ?? "").slice(0, 900), stderr: (setup.stderr ?? "").slice(0, 600) });
+}
+
 finish();

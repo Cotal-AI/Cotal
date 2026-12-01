@@ -57,15 +57,35 @@ import { SignJWT, generateKeyPair, type CryptoKey } from "jose";
 import {
   AGENT_CONTRACTS, AGENT_ENDPOINT, CotalEndpoint, EpEnvelopeError, createSpaceAuth, epPrincipalCallerReplyFilter,
   epPrincipalNoRespondersSubject, epPrincipalReplySubject, epPrincipalRequestSubject, isReachable, mintCreds, mintLifecycleUid,
-  newIdentity, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
+  newIdentity, presenceBucket, processRuntime, provisionAgentDurables, serverConfig, setupSpaceStreams,
   type CommandEntry, type CommandState, type EndpointReply, type EpPrincipal, type Presence,
 } from "@cotal-ai/core";
 import { createCalloutAuth, calloutPermissions, deriveOwnerToken, startAuthCallout, USER_TOKEN_VER, type AclResolver } from "@cotal-ai/auth";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { opencodeConnector } from "../src/extension.js";
+import { openCodeHistoryRows } from "../src/native-history2.js";
+import { nativeHeaders } from "../src/native-rows2.js";
 import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
+const historyPaths: string[] = [];
+const historyRows = await openCodeHistoryRows(async (path) => {
+  historyPaths.push(path);
+  return historyPaths.length === 1 ? { cursor: { next: "next-fixture" }, data: [
+    { id: "private-idle-id", type: "idle" },
+    { id: "private-assistant-id", type: "assistant", time: { created: 3 }, content: [
+      { type: "reasoning", text: "private-thought" }, { type: "tool", state: { output: "private-tool-result" } },
+      { type: "text", text: "settled\u001b[0m" },
+    ] },
+    { id: "private-user-id", type: "user", time: { created: 1 }, text: "🟢".repeat(4097), metadata: "private-native-metadata" },
+  ] } : { cursor: {}, data: [] };
+}, "ses-history-fixture", nativeHeaders());
+check("OpenCode history projects only bounded text and uses the native cursor", historyRows.length === 2 &&
+  historyRows[0]?.role === "assistant" && historyRows[0]?.text === "settled [0m" &&
+  historyRows[1]?.role === "user" && historyRows[1]?.cut === true && [...historyRows[1].text].length === 4096 &&
+  historyRows.every((row) => row.actions.length === 0) && !JSON.stringify(historyRows).includes("private-") &&
+  historyPaths.length === 2 && historyPaths[0]?.includes("order=desc") === true && historyPaths[1]?.endsWith("cursor=next-fixture") === true &&
+  AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "history", revision: "test-revision-1234", items: historyRows }));
 const enc = (s: string) => new TextEncoder().encode(s);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const until = async (read: () => boolean, ms = 8000): Promise<boolean> => {
@@ -165,6 +185,8 @@ const oc = createServer((req, res) => {
   req.on("end", () => {
     if (req.method === "POST" && req.url === "/api/session") return json(res, 200, { data: { id: SID } });
     if (req.method === "GET" && req.url === "/api/command") return json(res, 200, { location, data: answerList(req.url, COMMANDS) });
+    if (req.method === "GET" && req.url === "/api/mcp") return json(res, 200, { data: [] });
+    if (req.method === "GET" && req.url === "/api/config") return json(res, 500, { message: "never-forward-this-value" });
     if (req.method === "GET" && req.url === "/api/skill") {
       if (failSkills) return json(res, 500, { _tag: "UnknownError", message: "skill index unavailable" });
       return json(res, 200, { location, data: answerList(req.url, SKILLS) });
@@ -245,7 +267,8 @@ const verdict = (r: { ok: true; value: EndpointReply } | { ok: false; error: unk
 
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
-  const provisionerCreds = await mintCreds(auth, newIdentity(), "provisioner");
+  const provisionerIdentity = newIdentity();
+  const provisionerCreds = await mintCreds(auth, provisionerIdentity, "provisioner");
   await setupSpaceStreams({ servers, space, creds: provisionerCreds });
   const provisioner = new CotalEndpoint({ space, servers, creds: provisionerCreds, card: { name: "provisioner", kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false });
   provisioner.on("error", () => {});
@@ -309,6 +332,7 @@ try {
     COTAL_OWNER: A, COTAL_ACTOR: "cody", COTAL_SENTINEL_CREDS: sentinelFile,
     COTAL_BEARER_CMD: JSON.stringify([process.execPath, "-e", "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", bearerFile]),
     COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${(oc.address() as { port: number }).port}`,
+    COTAL_OPENCODE_VERSION: "opencode v2.0.20",
     OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: "smoke-secret",
   });
   dispose = await bootPlugin2(ctx);
@@ -316,8 +340,22 @@ try {
   check("the plugin came online and serves its agent endpoint", served);
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
-  check("presence says it serves interrupt, the owner's turns with images, usage and the model switch",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true }), row?.agentEndpoint);
+  check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: false }), row?.agentEndpoint);
+
+  const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId! };
+  const [accounts, empty, failed, nativeSibling] = await Promise.all([
+    call(webEp, "native-controls", { ...nativeArgs, kind: "accounts" }),
+    call(webEp, "native-controls", { ...nativeArgs, kind: "mcp" }),
+    call(webEp, "native-controls", { ...nativeArgs, kind: "settings" }),
+    call(siblingEp, "native-controls", { ...nativeArgs, kind: "catalog" }),
+  ]);
+  const nativeWire = JSON.stringify([accounts, empty, failed]);
+  check("read-only native controls are owner-only, omit credentials on a shared profile, and distinguish empty from unavailable without exposing native errors",
+    verdict(accounts) === "unimplemented/not-executed" && verdict(empty) === "ok" && nativeWire.includes('"items":[]') &&
+    verdict(failed) === "unavailable/not-executed" && verdict(nativeSibling) === "permission-denied/not-executed" &&
+    !nativeWire.includes("never-forward-this-value") && calls.length === 0,
+    [verdict(accounts), verdict(empty), verdict(failed), verdict(nativeSibling)]);
 
   const listStart = Date.now();
   const listed = await call(webEp, "commands");
@@ -465,9 +503,13 @@ try {
     const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     const beforeTurn = calls.length;
     const turned = await call(webEp, "turn", { text: "What color is this?", images: [{ mimeType: "image/png", data: png }] });
-    const turnState = await settle(turned.ok && turned.value.ok ? (turned.value.data as { id?: string }).id : undefined);
-    check("a turn reads started and goes out as one prompt: its text and the image as a file with a data URL",
-      turnState.label === "started" && same(calls.slice(beforeTurn), ["prompt"]) && same(bodies.at(-1), { text: "What color is this?", files: [{ uri: `data:image/png;base64,${png}` }] }),
+    const turnId = turned.ok && turned.value.ok ? (turned.value.data as { id?: string }).id : undefined;
+    const turnState = await settle(turnId);
+    // An owner's turn goes out under a message id the connector makes from the turn's own id (sent-runs.ts).
+    const { id: sentAs, ...rest } = (bodies.at(-1) ?? {}) as Record<string, unknown>;
+    const madeFrom = typeof sentAs === "string" && turnId !== undefined && new RegExp(`^msg_[0-9a-f]{12}${turnId.replace(/[^0-9A-Za-z]/g, "")}$`).test(sentAs);
+    check("a turn reads started and goes out as one prompt under a message id made from the turn's: its text and the image as a file with a data URL",
+      turnState.label === "started" && same(calls.slice(beforeTurn), ["prompt"]) && madeFrom && same(rest, { text: "What color is this?", files: [{ uri: `data:image/png;base64,${png}` }] }),
       [verdict(turned), turnState.label, calls.slice(beforeTurn), bodies.at(-1)]);
     await runAndEndTurn();
     refusePrompt = true;
@@ -515,6 +557,24 @@ try {
     await ctx.sessionHooks.get("model.request")!({ model: { id: "m3", providerID: "opencode", variant: "low" }, kind: "primary", agent: "cotal" } as never);
     const shown = await until(() => card()?.meta?.model === "opencode/m3" && card()?.meta?.variant === "low");
     check("a primary model.request shows its model and its variant on the card", shown, card()?.meta);
+    const admin = await connect({ servers, authenticator: credsAuthenticator(enc(provisionerCreds)), inboxPrefix: `_INBOX_${provisionerIdentity.id}` });
+    stops.push(() => admin.close());
+    const stream = `KV_${presenceBucket(space)}`;
+    const info = (await admin.request(`$JS.API.STREAM.INFO.${stream}`, undefined, { timeout: 5000 })).json<{ config: Record<string, unknown> }>();
+    const setLimit = async (limit: unknown) => {
+      const reply = (await admin.request(`$JS.API.STREAM.UPDATE.${stream}`, enc(JSON.stringify({ ...info.config, max_msg_size: limit })),
+        { timeout: 5000 })).json<{ error?: { description: string } }>();
+      if (reply.error) throw new Error(reply.error.description);
+    };
+    await setLimit(256);
+    try {
+      const refused = await settled(Promise.resolve(ctx.sessionHooks.get("model.request")!({
+        model: m3high, kind: "primary", agent: "cotal",
+      } as never)));
+      check("a connected primary model request returns the broker's presence refusal to OpenCode",
+        !refused.ok && /message size|max message/i.test(String(refused.error)), refused);
+    } finally { await setLimit(info.config.max_msg_size); }
+    await ctx.sessionHooks.get("model.request")!({ model: { ...m3high, variant: "low" }, kind: "primary", agent: "cotal" } as never);
     const variantOnly = await switchTo({ variant: "high" });
     check("set-model with no model then switches the model model.request named: it reads GET /api/model, POSTs the session's model with the variant, and answers them",
       same(variantOnly.data, { model: "opencode/m3", variant: "high" }) && same(calls.slice(beforeSwitch), ["models", "model"]) && same(bodies.at(-1), { model: m3high }),

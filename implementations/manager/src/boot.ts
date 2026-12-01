@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
+import { interruptedRunRecoveryDir } from "./interrupted-run-recovery.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -38,6 +39,7 @@ export interface ManagerBootDeps {
   ep: () => Manager["ep"];
   setEp: (value: Manager["ep"]) => void;
   leaseStopping: () => Manager["leaseStopping"];
+  maintenanceState: () => Manager["maintenanceState"];
   managerServeIdentity: () => Manager["managerServeIdentity"];
   setManagerServeIdentity: (value: Manager["managerServeIdentity"]) => void;
   resumeCredRenewal: () => Manager["resumeCredRenewal"];
@@ -77,6 +79,7 @@ export function bootDeps(m: Manager): ManagerBootDeps {
     ep: () => m["ep"],
     setEp: (value) => { m["ep"] = value; },
     leaseStopping: () => m["leaseStopping"],
+    maintenanceState: () => m["maintenanceState"],
     managerServeIdentity: () => m["managerServeIdentity"],
     setManagerServeIdentity: (value) => { m["managerServeIdentity"] = value; },
     resumeCredRenewal: () => m["resumeCredRenewal"],
@@ -516,7 +519,9 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.remoteAuthority.identities.supervisor.id, lifecycleUid: this.config.managerLifecycleUid },
         auth: undefined,
+        canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),
+        stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
         admitRun: remoteRuns.admitRun,
         submitRun: remoteRuns.submitRun,
         revokeRun: remoteRuns.revokeRun,
@@ -534,7 +539,9 @@ export class ManagerBoot {
         instanceId: this.managerInstanceId,
         holder: { id: this.ep.ref().id, lifecycleUid: this.config.managerLifecycleUid },
         auth: this.auth,
+        canClaimInternally: () => this.deps.maintenanceState() === "active" && !this.leaseStopping,
         log: (line) => console.error(line),
+        stateDir: interruptedRunRecoveryDir(this.config.workspaceRoot, this.config.space),
       });
       await this.runHosting.reconcile();
     }

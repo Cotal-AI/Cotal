@@ -46,6 +46,8 @@ import type {
   Presence,
   PresencePrompts,
   PresenceAgentEndpoint,
+  PresenceSent,
+  PresenceOptions, PresenceNativeControls,
   PresenceStatus,
   PresenceCondition,
   AttentionMode,
@@ -79,6 +81,7 @@ import type { EndpointParts } from "./endpoint-parts.js";
 import { isRecord } from "./endpoint-inbound.js";
 import { isCasLoss } from "./endpoint-records.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
+import { processRuntime } from "./process-runtime.js";
 import { newConnectionState, type ConnectionState } from "./endpoint-connection-state.js";
 import { newLifecycleState, type LifecycleState } from "./endpoint-lifecycle-state.js";
 import { newCredentialState, type CredentialState } from "./endpoint-credential-state.js";
@@ -217,6 +220,14 @@ export class CotalEndpoint extends EventEmitter {
   get presenceBindingDropCount(): number {
     return this.presence.bindingDropCount;
   }
+
+  /** This endpoint's runtime id (SPEC §6 `runtime.id`): one per OS process and lifecycle UID, the one
+   *  its presence carries and its principal-route subject names. State that must live exactly as long
+   *  as one runtime keys on it. */
+  get runtimeId(): string {
+    return processRuntime(this.identity.ownLifecycleUid).id;
+  }
+
   /** The endpoint's own lifecycle UID, REQUIRED for every lifecycle-keyed messaging resource; absent
    *  ⇒ loud refusal naming the operation (the hard cut of SPEC §13.1 — no alias-keyed fallback). */
   private requireLifecycleUid(what: string): string {
@@ -367,8 +378,8 @@ export class CotalEndpoint extends EventEmitter {
     if (!this.lifecycle.stopped && this.lifecycle.reestablishing && !this.lifecycle.rebuildPromise) this.reconnection.kickBackoff();
   }
 
-  /** Manual reconnect: tear down the current connection and rebuild, WITHOUT the permanent
-   *  stop (stopped/stopping stay false). Serialized with the self-heal supervisor via
+  /** Manual reconnect: retire the current connection and rebuild without stopping. Only
+   *  already-sent endpoint requests can keep their reply waits for up to five seconds. Serialized via
    *  {@link EndpointReconnect.rebuild}, and interruptible — if a backoff is in flight, kick it so the attempt
    *  is now, not in retryMs. Throws if stopped. On failure, leaves {@link EndpointConnection.reestablishLoop}
    *  running in the background so the endpoint never stays dead, and rethrows so the caller
@@ -537,8 +548,8 @@ export class CotalEndpoint extends EventEmitter {
   }
 
   /** Publish a payload frame on this principal's forge-locked sibling event rail. */
-  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }): Promise<{ ack: { seq: number; duplicate: boolean } }> {
-    return this.messaging.publishEventPayload(opts);
+  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }, retry = false): Promise<{ ack: { seq: number; duplicate: boolean } }> {
+    return this.messaging.publishEventPayload(opts, retry);
   }
 
   /** Read payload history through a single native-filtered consumer, never through CHAT. */
@@ -1771,11 +1782,39 @@ export class CotalEndpoint extends EventEmitter {
     return this.principalServe.nextPromptsSeq();
   }
 
-  /** Set this process's `agentEndpoint` presence field (SPEC §6): the `agent` endpoint commands it
-   *  serves now, shown under the same gate as `prompts`. Presence is written when the value changed.
-   *  Throws when the `agent` endpoint is not served, and a TypeError for a flag that is not boolean. */
-  async setAgentEndpointPresence(served: PresenceAgentEndpoint): Promise<void> {
-    return this.principalServe.setAgentEndpointPresence(served);
+  /** Set this process's `agentEndpoint` presence field (SPEC §6), and with `native` its `nativeControls` counter in the same record (`null` removes it).
+   *  Shown under the same gate as `prompts`; written when changed. Throws when the `agent` endpoint is not served, and a TypeError for a bad flag. */
+  async setAgentEndpointPresence(served: PresenceAgentEndpoint, native?: PresenceNativeControls | null): Promise<void> {
+    return this.principalServe.setAgentEndpointPresence(served, native);
+  }
+
+  /** Set this process's `sent` presence field (SPEC §6): how many items its read-back store holds
+   *  `queued` and the store's `seq`, shown under the same gate as `prompts`, or remove it with
+   *  `undefined`. Presence is written when the value changed. Throws when the `agent` endpoint is not
+   *  served, and a TypeError for a count that is not a non-negative safe integer. */
+  async setSentPresence(sent: PresenceSent | undefined): Promise<void> {
+    return this.principalServe.setSentPresence(sent);
+  }
+
+  /** Set this process's `options` (settings) or `nativeControls` (native controls) presence counter
+   *  (SPEC §6), shown under the same gate as `prompts`, or remove it with `undefined`. Presence is
+   *  written when it changed. Throws when the `agent` endpoint is not served, and a TypeError for a
+   *  counter that is not a non-negative safe integer. */
+  async setOptionsPresence(options: PresenceOptions | undefined): Promise<void> {
+    return this.principalServe.setOptionsPresence(options);
+  }
+  async setNativeControlsPresence(native: PresenceNativeControls | undefined): Promise<void> { return this.principalServe.setNativeControlsPresence(native); }
+  /** The `seq` a new read-back store starts at for this process's runtime (SPEC 13.22): 0 the first
+   *  time, then one above every `sent` `seq` this process showed under its runtime id. Throws without a
+   *  lifecycle UID. */
+  nextSentSeqStart(): number {
+    return this.principalServe.nextSentSeqStart();
+  }
+
+  /** Record that a read-back store of this process's runtime reached `seq`, shown in presence or not,
+   *  so the next store starts above it (SPEC 13.22). Never lowers the record. */
+  noteSentSeq(seq: number): void {
+    this.principalServe.noteSentSeq(seq);
   }
 
   /**

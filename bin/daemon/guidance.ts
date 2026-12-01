@@ -1,10 +1,37 @@
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { debuglog } from "node:util";
 import { authDir, codeSpan, CommandFailure, findPreparedSpace, hasUserAuthState, homeCotalDir, isMeshRegistryError, meshFile, meshesDir, MeshRegistryError, oneLine, preparedSpacesDir, readMeshRegistry, resolveOnPath, shellPath, windowsShellWord, type MeshEntry, type PreparedSpace, type Presentation } from "@cotal-ai/workspace";
 import type { AccountComputerStatus } from "./account-state.js";
+import { EndpointRefusal, type DaemonPaths, type EndpointProblemCode } from "./endpoint.js";
+import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { system32 } from "./install-win32.js";
 import { nativeRun } from "./install-native-run.js";
 import type { NativeResult } from "./install.js";
+
+const REFUSAL: Record<EndpointProblemCode, { code: "UNSUPPORTED" | "TARGET_UNAVAILABLE" | "CONFLICT" | "PERMISSION_DENIED"; remedy?: string | ((home?: string) => string) }> = {
+  UNSUPPORTED_PLATFORM: { code: "UNSUPPORTED" },
+  NO_RUNTIME_DIR: { code: "TARGET_UNAVAILABLE", remedy: "Use a private runtime directory provisioned by systemd-logind or pam_rundir, or create one owned by your user with mode 0700 and set XDG_RUNTIME_DIR to it" },
+  NOT_RUNNING: { code: "TARGET_UNAVAILABLE", remedy: home => `start it with ${codeSpan(daemonCommandCopy("serve", home))}` },
+  ALREADY_RUNNING: { code: "CONFLICT", remedy: home => `run ${codeSpan(daemonCommandCopy("status", home))} for the same daemon home; inspect the conflicting endpoint with your operating system before changing it. No foreign endpoint was removed` },
+  DIR_NOT_DIRECTORY: { code: "PERMISSION_DENIED", remedy: "inspect the path; nothing was changed" },
+  DIR_SYMLINK: { code: "PERMISSION_DENIED", remedy: "inspect the path; nothing was changed" },
+  DIR_WRONG_OWNER: { code: "PERMISSION_DENIED", remedy: "inspect the path; nothing was changed" },
+  DIR_WRONG_MODE: { code: "PERMISSION_DENIED", remedy: "inspect the directory; the daemon never changes the mode of an existing directory" },
+  SOCKET_NOT_SOCKET: { code: "PERMISSION_DENIED", remedy: "inspect the path; nothing was removed" },
+  SOCKET_WRONG_OWNER: { code: "PERMISSION_DENIED", remedy: "inspect the path; nothing was removed" },
+  SOCKET_WRONG_MODE: { code: "PERMISSION_DENIED", remedy: "inspect the endpoint owner and protection with your operating system; its permissions differ from the daemon contract and were not repaired" },
+  PEER_UID_MISMATCH: { code: "PERMISSION_DENIED", remedy: "another user's process holds the daemon endpoint; nothing was sent" },
+  PEER_NOT_LOCK_OWNER: { code: "PERMISSION_DENIED", remedy: "inspect the conflicting listener with your operating system. For the default daemon use its COTAL_HOME. For an explicit --daemon-home use the same directory as the intended daemon. No process was stopped" },
+  LOCK_HELD: { code: "CONFLICT", remedy: home => `a daemon already holds this lifetime lock; run ${codeSpan(daemonCommandCopy("status", home))}` },
+};
+
+/** Classify a local daemon endpoint refusal for commands that depend on the daemon. */
+export function daemonEndpointFailure(e: EndpointRefusal, home?: string): CommandFailure {
+  const r = REFUSAL[e.code];
+  const remedy = e.remedy ?? (typeof r.remedy === "function" ? r.remedy(home) : r.remedy);
+  return new CommandFailure("refused", r.code, e.message, { ...(remedy ? { remedy } : {}), native: { code: e.code } });
+}
 
 /** An unavailable systemd installation is different from an unreachable systemd user manager. */
 export function daemonServiceRequirement(home?: string): CommandFailure | undefined {
@@ -52,12 +79,19 @@ export function serviceHomeMismatch(env: NodeJS.ProcessEnv = process.env, readAc
   });
 }
 
+/** `NODE_DEBUG=cotal` prints why the service home check made no decision. */
+const debug = debuglog("cotal");
+
 /** The environment a default service starts with, read once. Undefined means the read failed or a
  *  value could not be resolved with certainty, so this check adds no refusal. */
 function readServiceEnvironment(env: NodeJS.ProcessEnv, readAccount: WindowsAccountReader): Map<string, string> | undefined {
   try {
     if (process.platform === "linux") return linuxServiceEnvironment(env);
-    if (process.platform === "win32") return windowsServiceEnvironment(readAccount(env));
+    if (process.platform === "win32") {
+      const environment = windowsServiceEnvironment(readAccount(env));
+      if (environment === undefined) debug("service home check made no decision: the account read gave no usable profile");
+      return environment;
+    }
   } catch (error) {
     if (error instanceof CommandFailure) return undefined;
     throw error;
@@ -110,9 +144,11 @@ const READ_WINDOWS_HOME = [
   "ConvertTo-Json -Compress -InputObject @{ profile = (Read-Value $profile 'ProfileImagePath'); systemDrive = $drive; machine = (Read-Env $machineEnv); user = (Read-Env $userEnv) }",
 ].join("\n");
 
-function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | undefined {
+/** The account values the Windows service starts with, read from the registry without expanding them. */
+export function readWindowsAccount(env: NodeJS.ProcessEnv): WindowsAccountValues | undefined {
   const out = serviceRead(system32("WindowsPowerShell", "v1.0", "powershell.exe"),
     ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(READ_WINDOWS_HOME, "utf16le").toString("base64")], env);
+  if (out !== undefined && out.status !== 0) debug("account read exited with status %s: %s", out.status, out.detail);
   return out?.status === 0 ? parseWindowsHome(out.stdout) : undefined;
 }
 
@@ -155,10 +191,15 @@ function windowsProfileLocal(environment: ReadonlyMap<string, string>): string |
   return profile ? join(profile, "AppData", "Local") : undefined;
 }
 
-/** One native read. A missing tool, a hang, or a failed start is unknown rather than a new refusal. */
+/** One native read. A missing tool, a hang, or a failed start is unknown rather than a new refusal.
+ *  Windows PowerShell can take several seconds to start on a busy computer, so the bound leaves room for it. */
 function serviceRead(file: string, args: readonly string[], env: NodeJS.ProcessEnv): NativeResult | undefined {
-  try { return nativeRun(file, args, env, 2_000); }
-  catch (error) { if (error instanceof CommandFailure) return undefined; throw error; }
+  try { return nativeRun(file, args, env, 15_000); }
+  catch (error) {
+    if (!(error instanceof CommandFailure)) throw error;
+    debug("service home read gave no answer: %s", error.message);
+    return undefined;
+  }
 }
 
 /** Decode systemctl's shell_maybe_quote(..., SHELL_ESCAPE_POSIX), never shell evaluation. A value
@@ -443,4 +484,12 @@ export function unhostedManagerStatusRefusal(space: string, hostedSpaces: readon
       : `Run \`cotal up\` in ${oneLine(localRoot)} to start its local stack.`,
     native: { code: "NOT_REQUESTED" },
   });
+}
+
+export function otherRuntimeRefusal(error: unknown, paths: DaemonPaths, home?: string): unknown {
+  if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || (error.code !== "NOT_RUNNING" && error.code !== "LOCK_HELD")) return error;
+  const holder = readLifetimeRecord(paths.lock);
+  if (!holder?.socket || holder.socket.path === paths.socket || !holder.start || processBirth(holder.pid) !== holder.start) return error;
+  return new EndpointRefusal(error.code, `${error.message}. The live daemon recorded a socket in a different runtime directory.`,
+    `use the same XDG_RUNTIME_DIR as the running daemon, then run ${codeSpan(daemonCommandCopy("status", home))}`);
 }

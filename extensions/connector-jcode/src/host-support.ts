@@ -102,6 +102,14 @@ export function jcodeTurnCondition(error: unknown, since = Date.now()): Presence
   return { code, source, message: error.message, since };
 }
 
+/** The activity line for a non-empty automatic queue. It names when the oldest item arrived, a fixed
+ *  instant, so the line does not age on screen while nothing changes. An unknown arrival time is left
+ *  out rather than shown as zero. */
+export function inboundQueueActivity(queued: number, oldestReceivedAt: number | undefined): string {
+  const since = oldestReceivedAt === undefined ? "" : `, oldest since ${new Date(oldestReceivedAt).toISOString()}`;
+  return `inbound: ${queued} automatic queued${since}`;
+}
+
 /** Jcode acknowledges a plain send with `message_accepted` before it checks whether this connection
  *  is still processing a message, and then refuses the send with this error. The acknowledgement is
  *  therefore no proof that the model received the text. */

@@ -27,6 +27,9 @@ import { fileURLToPath } from "node:url";
 import { CotalEndpoint, isReachable, mintLifecycleUid, seedChannelRegistry } from "@cotal-ai/core";
 import { freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
+import { inboundQueueActivity } from "../src/host-support.js";
+
+const queueSince = /^inbound: 1 automatic queued, oldest since (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)$/;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitFor<T>(name: string, read: () => T | undefined, timeoutMs = 20_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -234,13 +237,23 @@ try {
   );
   const initialActivity = await waitFor(
     "presence activity names the initial automatic inbound batch while its run is open (#1075)",
-    () => (peerPresenceAt >= initialSentAt && /^inbound: 1 automatic queued, oldest \d+s$/.test(peerActivity) ? peerActivity : undefined),
+    () => (peerPresenceAt >= initialSentAt && queueSince.test(peerActivity) ? peerActivity : undefined),
     3_000,
   );
   check(
     "presence activity names the initial automatic inbound batch while its run is open (#1075)",
-    Date.now() - initialSentAt < busyMs && /^inbound: 1 automatic queued, oldest \d+s$/.test(initialActivity),
+    Date.now() - initialSentAt < busyMs && queueSince.test(initialActivity),
     { elapsedMs: Date.now() - initialSentAt, peerActivity: initialActivity },
+  );
+  const sinceMs = Date.parse(queueSince.exec(initialActivity)![1]!);
+  check(
+    "the queue line names the receive instant of the oldest item, not an age that stays on screen",
+    sinceMs >= initialSentAt - 1_000 && sinceMs <= Date.now(),
+    { sinceMs, initialSentAt },
+  );
+  check(
+    "the queue line leaves the time out when the receive time is unknown, never a zero age",
+    inboundQueueActivity(2, undefined) === "inbound: 2 automatic queued" && inboundQueueActivity(1, 0) === "inbound: 1 automatic queued, oldest since 1970-01-01T00:00:00.000Z",
   );
 
   await stopChild(child);

@@ -44,6 +44,12 @@ const ANNOTATIONS = {
       "Reads this session's MeshAgent directly. `lastDrainedAt` is omitted until a non-empty inbox drain has successfully committed.",
   },
   cotal_roster: { effect: "read-only", availability: "always" },
+  cotal_overview: {
+    effect: "read-only",
+    availability: "always with an active connection, or for presence only on a gateway with a host viewer",
+    notes:
+      "Shows up to five agents and up to three one-line previews, without internal IDs. For a gateway call, pass this conversation's `connection_id` to include inbox counts. A [gateway host](embedding-remote-clients.mdx#host-contract) with a viewer can answer without a connection and returns presence and activity only.",
+  },
   cotal_docs: {
     effect: "read-only",
     availability: "always",
@@ -54,21 +60,21 @@ const ANNOTATIONS = {
     effect: "clears only the messages it returns (nothing at all when peek is true)",
     availability: "always",
     notes:
-      "One call carries at most a receivable window; what does not fit stays buffered, is named in the reply, and comes back on the next call. A message larger than the window comes back in parts, one per call, and is cleared with its last part. A message with an empty id is tracked as itself, so it is held, named and read in parts like any other. OpenCode, Codex, Hermes, and Pi expose no arguments, and Jcode exposes only `peek`: automatic traffic remains connector-owned, while buffered quiet ambient is what this call returns and clears. In focus mode, normal channel recall is also shown read-only (replay-gated) and is never cleared by the read; an oversized recall message comes back in parts the same way, and later recall waits behind it until its last part goes out.",
+      "One call carries at most a receivable window; what does not fit stays buffered, is named in the reply, and comes back on the next call. A message larger than the window comes back in parts, one per call, and is cleared with its last part. A message with an empty id is tracked as itself, so it is held, named and read in parts like any other. OpenCode, Codex, Hermes, and Pi expose no arguments, and Jcode exposes only `peek`: automatic traffic remains connector-owned, while buffered quiet ambient is what this call returns and clears. In focus mode, normal channel recall is also shown read-only (replay-gated) and is never cleared by the read; an oversized recall message comes back in parts the same way, and later recall waits behind it until its last part goes out. When `reply_to` names a recent message this session sent, the delivery can show an excerpt and the original send time. For a DM, only a DM from the original recipient shows the excerpt.",
   },
   cotal_send: {
     effect: "publishes to a channel",
     availability: "always (the broker enforces your post ACL)",
     notes:
       "Fails loud when the channel is outside your `allowPublish`. A pattern such as `team.>` is refused before anything is read or sent, and the refusal names the two ways to reach those agents. A name that is not a channel name, such as `team.**`, is refused the same way rather than rewritten onto another channel. With no `channel`, a mesh that enforces ACLs sends to the first channel you read and may post to, so a read-only channel is never the default; with none, the send is refused. An open mesh sends to the first channel you read. An unknown name in `mentions` aborts the whole broadcast. On success the tool answers `Posted to #<channel>. Agents on it see it; mention one to make it act.`, or with mentions `Posted to #<channel> and mentioned @<name>. Agents on it see it too.` It makes no claim about who woke or how many received the post, since nothing reports that to the sender. A send to a name with no registry entry and no prior traffic still succeeds (ad hoc create is allowed), but the result calls it a new channel, names close matches when it can, and says `Others see it once they join; tell them where it is.` When the channel does not replay history, it says instead that agents who join later won't see the post. When the channel list cannot be read, for example while the connection is coming back after a restart, the post still goes out and the result says whether the channel already existed could not be checked, with the read's error, instead of calling it new. A send made while the connection is down, for example after the space restarts, starts a reconnect attempt at once and waits up to 10 seconds for the connection. When binding failed, send and DM refusals include the recorded connection failure, including a refused first presence write, rather than advising you to start a broker. " +
-      "A channel publish timeout names its NATS subject and reports an unknown storage outcome. The broker may have stored the message without returning an acknowledgement. Check before resending.",
+      "A channel publish timeout names its NATS subject and reports an unknown storage outcome. The broker may have stored the message without returning an acknowledgement. Check before resending. A successful result includes `message_id: <id>` for the published message.",
   },
   cotal_dm: {
     effect: "sends a private message to one peer",
     availability: "always",
     notes:
       "A name must match a present peer's name in full (case-insensitive) or its instance id. On a miss nothing is sent, and the refusal lists present names that start with the target so you can choose one; it never picks one for you. Your own name is refused as this session, not as a missing peer. " +
-      "A DM publish timeout names its NATS subject and reports an unknown storage outcome. A timeout is not proof that the message was rejected or not delivered. Check before resending. A DM larger than the broker's message limit, envelope included, is refused with that limit in bytes; nothing was sent, so shorten it or split it across several DMs.",
+      "A DM publish timeout names its NATS subject and reports an unknown storage outcome. A timeout is not proof that the message was rejected or not delivered. Check before resending. A DM larger than the broker's message limit, envelope included, is refused with that limit in bytes; nothing was sent, so shorten it or split it across several DMs. A successful result includes `message_id: <id>` for the published message.",
   },
   cotal_anycast: {
     effect: "queues a request for one holder of a role; with `seq`, reads or cancels one you sent",
@@ -220,6 +226,18 @@ lines.push(
 lines.push("");
 lines.push(
   "Hosted HTTP gateways can also implement the draft MCP Events methods through an optional `GatewayRequest.events` adapter. Only an endpoint with that adapter advertises `events` and serves `events/list`, `events/subscribe`, and `events/unsubscribe`. The gateway resolves the account from transport authentication before calling the adapter. Subscription validation, consent, callback verification, delivery, expiry, and revocation belong to the embedding service; the stock gateway does not deliver events by itself.",
+);
+lines.push("");
+lines.push(
+  "The conversation MCP gateway, including the personal Codex plugin, declares `openWorldHint: false` for every tool it lists. The annotations below apply when the gateway offers the tool.",
+  "",
+  "| Tools | `readOnlyHint` | `destructiveHint` |",
+  "|---|---|---|",
+  "| `cotal_orientation`, `cotal_connection_status`, `cotal_roster`, `cotal_overview`, `cotal_docs`, `cotal_channel_info`, `cotal_channels`, `cotal_personas` | `true` | `false` |",
+  "| `cotal_connect`, `cotal_join`, `cotal_reconnect` | `false` | `false` |",
+  "| `cotal_disconnect`, `cotal_wait`, `cotal_inbox`, `cotal_send`, `cotal_dm`, `cotal_anycast`, `cotal_status`, `cotal_channel_mode`, `cotal_leave`, `cotal_spawn`, `cotal_persona`, `cotal_despawn`, `cotal_run`, `cotal_turn_participate`, `cotal_yield` | `false` | `true` |",
+  "",
+  "With default Codex MCP approval mode (`auto`), the last group requires a Codex prompt unless an approval already applies. Channel posts and direct messages cannot be unsent, and spawning starts a process on the person's behalf. A signed-in space still asks the person to approve its Cotal connection separately.",
 );
 lines.push("");
 lines.push(

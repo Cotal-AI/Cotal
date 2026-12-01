@@ -1,4 +1,4 @@
-import { assertLifecycleToken, endpointToken, parseServiceSpec, parseServiceStatus, readSvcRecordLeader, recordsBucket } from "@cotal-ai/core";
+import { assertLifecycleToken, endpointNameOf, endpointToken, parseServiceSpec, parseServiceStatus, readSvcRecordLeader, recordsBucket } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { CommandFailure, isCommandFailure, isConnectRefusal, type OutputWarning } from "@cotal-ai/workspace";
 import { openEndpointConnection } from "./endpoint-client.js";
@@ -34,21 +34,22 @@ export async function readEndpointInventory(values: { space?: string; server?: s
     omittedKeys = Math.max(0, subjects.length - MAX_REGISTRATION_READS);
     if (omittedKeys) warnings.push({ code: "REGISTRATION_READ_LIMIT", target: { space }, message: `${omittedKeys} enumerated registration keys were not read within this bounded snapshot; the live inventory is partial.` });
     for (const subject of subjects.slice(0, MAX_REGISTRATION_READS)) {
-      if (!subject.startsWith(prefix)) throw new CommandFailure("refused", "SCHEMA_INVALID", "the registry enumeration returned an unexpected subject; a complete inventory was not inferred");
-      const key = subject.slice(prefix.length);
-      const [kind, endpoint, instanceId, part, extra] = key.split(".");
-      if (kind !== "svc" || !endpoint || !instanceId || part !== "spec" || extra !== undefined) throw new CommandFailure("refused", "SCHEMA_INVALID", "the registry contains an invalid service key; it was not silently omitted");
-      try { endpointToken(endpoint); assertLifecycleToken(instanceId, "instance"); }
-      catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the registry contains a malformed native class or instance ID"); }
-      const target = { space, endpoint, instanceId };
+      let target: { space: string; endpoint?: string; instanceId?: string } = { space };
       try {
+        const key = subject.slice(prefix.length);
+        const [kind, token, instanceId, part, extra] = key.split(".");
+        if (!subject.startsWith(prefix) || kind !== "svc" || !token || !instanceId || part !== "spec" || extra !== undefined) throw new Error("invalid service registration subject");
+        const endpoint = endpointNameOf(token);
+        if (endpointToken(endpoint) !== token) throw new Error("noncanonical service registration endpoint token");
+        assertLifecycleToken(instanceId, "instance");
+        target = { space, endpoint, instanceId };
         const record = await readSvcRecordLeader(jsm, space, key);
         if (!record || "deleted" in record) continue;
         const spec = parseServiceSpec(record.value, { endpoint });
         const row: EndpointRegistration = { endpoint, instanceId, owner: spec.owner, registrationRevision: record.revision, epoch: null, reportedState: null, projection: "missing", liveness: "not-checked", response: "not-checked" };
         items.push(row);
         try {
-          const statusRecord = await readSvcRecordLeader(jsm, space, `svc.${endpoint}.${instanceId}.status`);
+          const statusRecord = await readSvcRecordLeader(jsm, space, `svc.${token}.${instanceId}.status`);
           if (statusRecord && !("deleted" in statusRecord)) {
             const status = parseServiceStatus(statusRecord.value);
             row.epoch = status.epoch; row.reportedState = status.state;

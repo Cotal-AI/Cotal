@@ -294,11 +294,61 @@ as a command does, and reads `started` once Jcode acknowledges the send. Jcode r
 first ends it `refused` with Jcode's reason. A send Jcode does not acknowledge within 10 seconds
 ends `unknown`, because the turn may still run.
 
-`usage` reports the context Jcode's last provider call used, against the context budget Jcode
-reported with that call. The count follows Jcode's own context meter: the input alone where the
-provider counts cache reads inside it, as OpenAI does, and the input plus cache reads and writes
-where the provider reports them apart, as Anthropic does. A Jcode that reports no budget, such as
-0.99.0, answers with no context. Jcode reports no cost.
+`usage` reports the context Jcode's last provider call used, against the size of the model's
+context. The count follows Jcode's own context meter: the input alone where the provider counts
+cache reads inside it, as OpenAI does, and the input plus cache reads and writes where the provider
+reports them apart, as Anthropic does. The size is the context budget Jcode sends with each call,
+and a Jcode that sends none, such as 0.99.0, has its size read from the context window Jcode's
+`info` runtime command reports for the session's model, the window Jcode's own context meter uses.
+Jcode answers `info` only while no turn runs, so the seat reads it when the session starts a model
+it has no window for and again at each turn's end until it has one. Until Jcode has reported a call
+and a size, and on a Jcode bridge without the `runtime_commands` capability that sends no budget,
+`usage` answers with no context. Jcode reports no cost.
+
+## Native controls [#native-controls]
+
+On a mesh that authenticates the owner, the seat serves [native controls](connector-runtime-reference.mdx#native-controls)
+to its owner. It reads Jcode through the Harness API connection it already holds, and starts no
+other Jcode process or daemon to do so.
+
+| Kind | What Jcode reads |
+| --- | --- |
+| `sessions` | The saved sessions of the seat's private Jcode home in the seat's folder, with Jcode's titles. The session the seat runs comes first, as `active` and `current`. An archived session reads `archived`. |
+| `history` | The user and assistant messages of the session the seat runs, in Jcode's order. Tool output is not returned. A message longer than 4096 characters is cut and marked. |
+| `extensions` | The skills Jcode has loaded, as `skill` rows: `project` for a skill under the folder's `.jcode/skills`, `profile` otherwise. A description that holds a link, an address or a path is left out. Served only while Jcode's bridge advertises `runtime_commands`. |
+
+No row carries a Jcode session id, a working folder or a skill path.
+
+`native-action` offers `session-rename` on the row of the session the seat runs. The title is one
+line of at most 120 characters that does not start with `/` and holds no link. The seat renames
+between turns only, with the same Jcode request as the `rename` command, and the action reads
+`applied` once Jcode's own session list shows the new title. While it runs, no turn starts, for at
+most three Jcode requests: a session list, the rename and a second session list. A rename during a
+turn, of a session Jcode no longer lists, or that Jcode refuses, reads `refused` and changes
+nothing. When Jcode lists another title after the rename, the action reads `unknown` and keeps the
+seat's action slot until the next `sessions` read, which settles it: `applied` when Jcode then lists
+the new title, `refused` otherwise.
+
+Jcode 0.99.0 lets a connection read and rename only the session it is attached to, so `history` and
+rename are served for the seat's own session alone, and `history` of another saved session reads
+`unavailable`. The native controls counter moves when a turn of the seat's session ends, when the
+session is renamed or compacted, when the seat runs a new session after a recovery, on the seat's
+own native actions and on the `rename`, `rewind` and `compact` commands. Jcode tells no other
+connection about its changes, so read again to see a change made outside the seat.
+
+The seat serves no `mcp`, `checkpoints`, `tasks`, `accounts`, `limits`, `rules`, `hooks` or
+`settings` view:
+
+- Jcode has no live MCP status read. `jcode mcp list` reports configuration only, and the seat's only
+  MCP server is the Cotal entry the connector writes.
+- Jcode's rewind works by message number and keeps no checkpoint list. Use the `rewind` command.
+- Jcode's SDK has no task list for one session.
+- Jcode's `auth` reads every provider credential on the host, not one seat's account, and its
+  `subscription` read may contact the provider.
+- Jcode has no API for permission rules, hooks or settings.
+
+Archiving a session is not offered: a restarting seat does not come back to an archived session. To
+continue a saved session, start a new seat with `cotal spawn --resume`, which forks it.
 
 ## Model selection
 
@@ -417,7 +467,9 @@ A switch applies from the next turn. Jcode holds a switch asked for during a tur
 ends, and answers only then, which can be after the SDK's request timeout. So a switch while a turn
 runs, or while the host is starting one, is refused as `failed-precondition`, and the owner asks
 again when the turn ends. A switch before the session exists or while the host replaces its Jcode
-connection is refused the same way. The switch belongs to the session, so turns typed in the
+connection is refused the same way. While Jcode has not answered a switch, the host starts no turn,
+and a second switch is refused. Messages that arrive meanwhile go in the turn after Jcode answers.
+The switch belongs to the session, so turns typed in the
 attached TUI run on it too. Jcode saves it with the session and leaves the operator's own Jcode
 defaults as they were. When the Manager starts the seat again, it launches Jcode on the switched
 model and variant.
@@ -429,8 +481,10 @@ and tool starts and ends on `events.<owner>.<actor>`. Mapped tool arguments and 
 default on the separate `cotal.<space>.evp.<owner>.<actor>` payload rail. The ordinary channel
 remains metadata-only for tools. Pass `--no-event-payloads`, or set `eventPayloads: false` in the
 persona, to withhold payloads while retaining tool activity. Space policy can require withholding.
-Registered Cotal tool inputs and results are excluded by identity, without scanning other tools
-for secrets. Payload readers can see local content that their chat grants do not otherwise expose.
+Registered Cotal tool inputs and results are excluded by bare tool name, regardless of which server
+registered the tool. A deferred MCP call publishes the called tool's MCP-qualified name as public
+metadata. Other tools are not scanned for secrets. Payload readers can see local content that their
+chat grants do not otherwise expose.
 The arguments of `bash`, `read`, `ls`, `agentgrep`, `write`, `edit`, `apply_patch`, `webfetch` and
 `websearch` carry a `cotal.view` on the payload rail: the call's kind, a one-line title, the file it
 touches and, for an edit, a write or a patch, its diff
@@ -463,8 +517,9 @@ until the connection is live again and then publishes the queued records in orde
 through the outage. If the seat is stopped before the connection returns, the wait ends and the
 connector log records `AG-UI emitter stopped`. The unpublished records stay in the journal
 behind the stored cursor, and the next start publishes them. Any other emitter failure is logged
-the same way with the delay before the connector re-establishes the plane; the seat keeps running
-on every space.
+with the delay before the connector re-establishes the plane. The seat keeps running on every
+space. For an unchanged halt, the connector logs the full cause once and summarizes how many full
+retry diagnostics it suppressed at most once a minute. A changed cause is logged in full again.
 
 Jcode saves a reply once its provider call is complete, so the seat also journals the text and
 reasoning deltas the Harness API reports, through the
@@ -492,8 +547,10 @@ the readiness proof passes. An inbound peer message then wakes a Harness API tur
 that arrives while the Harness session is busy (a Cotal-owned `run()`, a TUI-owned turn, or an
 advisory idle pulse between tool rounds of a still-open Cotal-owned run) enters Jcode's session-owned
 soft-interrupt queue. Ambient channel traffic stays buffered for the next turn. The host marks
-presence working while the session is busy, publishes `activity` naming automatic queue depth and age
-while anything remains uncommitted, and acknowledges every initial or soft-interrupted inbox id only
+presence working while the session is busy, publishes `activity` naming the automatic queue depth and
+the time the oldest item arrived while anything remains uncommitted, for example
+`inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z` (the time is left out when it is
+unknown), and acknowledges every initial or soft-interrupted inbox id only
 after that containing turn succeeds. It holds the batch in flight and restarts its native JetStream
 ack wait while the handover or containing turn is active, so a healthy long turn does not hand the
 same role request to another peer. A failed handover, failed turn, stop or private Harness replacement

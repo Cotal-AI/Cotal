@@ -29,9 +29,10 @@ from gateway.platforms.base import (
 from gateway.config import Platform, PlatformConfig
 from gateway.session import build_session_key
 
-from . import approvals, clarify, hooks, journal, replies, streams
+from . import approvals, clarify, hooks, journal, model_switch, models, native, replies, streams
 from .bridge_client import get_client
 from .commands import operator_commands
+from .permissions import widening_turn
 from .resume import seed_chat
 from .framing import format_injection, shown_sender
 
@@ -334,6 +335,10 @@ class CotalAdapter(BasePlatformAdapter):
         # the seat busy for good.
         if not self._message_handler:
             raise RuntimeError("the gateway has not finished starting")
+        # The launch fixed how this seat asks before a command; the owner's turn does not widen it.
+        widening = widening_turn(text)
+        if widening:
+            raise RuntimeError(f"{widening} widens the approvals this seat's launch set, so the seat does not run it")
         # The gateway's own image cache checks each image's size and bytes, and refuses before the
         # turn starts.
         paths = [cache_image_from_bytes(base64.b64decode(i["data"], validate=True), IMAGE_EXTENSIONS[i["mimeType"]]) for i in images]
@@ -358,14 +363,18 @@ class CotalAdapter(BasePlatformAdapter):
             raise
 
     def _on_request(self, frame: dict) -> None:
-        """A request from the sidecar (reader thread): ``interrupt``, ``usage`` or ``commands``,
-        answered once it ran on the gateway loop."""
+        """A request from the sidecar (reader thread): ``interrupt``, ``usage``, ``commands``, ``model``,
+        ``native`` or ``native_act``, answered once it ran on the gateway loop."""
         request_id = str(frame.get("id") or "")
         if os.name == "nt" and frame.get("t") == "shutdown":
             if self._loop is not None and self.gateway_runner is not None:
                 asyncio.run_coroutine_threadsafe(self.gateway_runner.stop(), self._loop)
             return
         work = {"interrupt": self._interrupt, "usage": self._usage, "commands": self._commands}.get(str(frame.get("t")))
+        if frame.get("t") == "model":
+            work = lambda: self._switch_model(frame)  # noqa: E731
+        elif frame.get("t") in ("native", "native_act"):
+            work = lambda: self._native(frame)  # noqa: E731
         loop = self._loop
         if work is None or loop is None:
             self._client.answer(request_id, error="the gateway is not running" if work else f"unknown request {frame.get('t')!r}")
@@ -414,6 +423,27 @@ class CotalAdapter(BasePlatformAdapter):
         if runner is None:
             raise RuntimeError("the gateway gave the cotal adapter no runner, so its commands cannot be read")
         return {"commands": await asyncio.to_thread(operator_commands, runner.config, self._operator_source())}
+
+    async def _switch_model(self, frame: dict) -> dict:
+        """The owner's set-model: the model and reasoning effort the whole gateway runs from its next
+        turn (model_switch.py). It runs on the gateway loop, so no turn starts while it writes."""
+        runner = self.gateway_runner
+        if runner is None:
+            raise RuntimeError("the gateway gave the cotal adapter no runner, so its model cannot be switched")
+        model = frame.get("model") if isinstance(frame.get("model"), str) else None
+        variant = frame.get("variant") if isinstance(frame.get("variant"), str) else None
+        # The provider's model list is a network read, so it runs off the loop. The write runs on it.
+        listed = await asyncio.to_thread(models.catalog) if model is not None else {}
+        return model_switch.switch(runner, model, variant, catalog=lambda: listed)
+
+    async def _native(self, frame: dict) -> dict:
+        """A native read or session write (native.py). The database calls block, so they run off the
+        loop; the gateway's session database serializes its own writes."""
+        runner = self.gateway_runner
+        if runner is None:
+            raise RuntimeError("the gateway gave the cotal adapter no runner, so its native controls cannot be read")
+        call = native.act if frame.get("t") == "native_act" else native.read
+        return await asyncio.to_thread(call, runner, self._operator_source(), frame)
 
     def _maybe_ack(self, msg: dict, fut: Any) -> None:
         """Ack a message on the mesh stream once it has been surfaced into a turn.
@@ -514,9 +544,13 @@ class CotalAdapter(BasePlatformAdapter):
         await self.handle_message(event)
 
 
-def _outcome(fut: Any) -> tuple[Optional[dict], Optional[str]]:
-    """A finished request's answer: its data, or why it failed."""
+def _outcome(fut: Any) -> tuple[Optional[dict], Optional[str], Optional[str]]:
+    """A finished request's answer: its data, or why it failed, with the refusal's code when the
+    gateway refused it and changed nothing."""
     if fut.cancelled():
-        return None, "cancelled"
+        return None, "cancelled", None
     exc = fut.exception()
-    return (None, str(exc) or type(exc).__name__) if exc else (fut.result(), None)
+    if exc is None:
+        return fut.result(), None, None
+    code = exc.code if isinstance(exc, (model_switch.SwitchRefused, native.NativeRefused)) else None
+    return None, str(exc) or type(exc).__name__, code

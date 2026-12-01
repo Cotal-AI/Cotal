@@ -90,8 +90,8 @@ export function reconcileChildPath(): string {
 
 /** The durable maintenance-recovery obligation `{rebuildFromDisk?, repairAllSeeded?}`: a `--repair`/
  *  `--reset` writes it BEFORE it destructively quarantines a corrupt manifest/cursor, so a SIGKILL
- *  after the quarantine but before the reinstalls doesn't forget that the built-ins must be rebuilt
- *  from disk (or all reinstalled). Cleared only at the final commit. */
+ *  after the quarantine but before repair commits doesn't forget to rebuild the inventory from
+ *  disk or check all built-ins for damage. Cleared only at the final commit. */
 export function reconcileRecoveryPath(): string {
   return join(seedDir(), "reconcile.recovery.json");
 }
@@ -289,11 +289,11 @@ function repoRootFromHere(): string {
  * prepublish copy). Fails loud if neither carries a `package.json` — a build missing its seeded
  * connectors.
  */
-export function shippedSourceDir(name: string): string {
+export function shippedSourceDir(name: string, bundledOnly = false): string {
   const ext = SEEDED_EXTENSIONS[name];
   if (!ext) throw new Error(`"${name}" is not a first-party seeded extension; only ${SEED_BUILTINS.join(", ")} are seeded`);
   const devDir = join(repoRootFromHere(), ext.srcDir);
-  if (existsSync(join(devDir, "package.json"))) return devDir;
+  if (!bundledOnly && existsSync(join(devDir, "package.json"))) return devDir;
   const pubDir = join(dirname(entryScript()), "..", "seeded-connectors", name);
   if (existsSync(join(pubDir, "package.json"))) return pubDir;
   throw new Error(

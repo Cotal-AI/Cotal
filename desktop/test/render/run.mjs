@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import { extname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import axe from "axe-core";
-import { nativeStub, scenarios } from "./fixtures.mjs";
+import { nativeStub, rowGroupGeometry, scenarios } from "./fixtures.mjs";
+import { serveDist } from "./serve.mjs";
 import { sidebarScenarios } from "./sidebar.mjs";
 import { normalRun, recordMotion, reducedRun, reducedViolations } from "./motion.mjs";
 
@@ -13,18 +13,7 @@ const root = resolve(process.env.RENDER_DIST ?? fileURLToPath(new URL("../../dis
 const output = resolve(process.env.SHOTS ?? "test/render/artifacts");
 const config = JSON.parse(await readFile(new URL("../../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
 await mkdir(output, { recursive: true });
-const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml" };
-const server = createServer(async (request, response) => {
-  try {
-    response.setHeader("Content-Security-Policy", config.app.security.csp);
-    if (request.url === "/axe.js") { response.setHeader("Content-Type", "text/javascript"); response.end(axe.source); return; }
-    const path = resolve(root, `.${new URL(request.url, "http://localhost").pathname === "/" ? "/index.html" : new URL(request.url, "http://localhost").pathname}`);
-    assert.ok(path.startsWith(`${root}/`));
-    response.setHeader("Content-Type", types[extname(path)] ?? "application/octet-stream");
-    response.end(await readFile(path));
-  } catch { response.writeHead(404); response.end(); }
-});
-await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+const server = await serveDist(root, { "Content-Security-Policy": config.app.security.csp }, { "/axe.js": axe.source });
 const address = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}), args: ["--no-sandbox"] });
 let count = 0;
@@ -272,6 +261,8 @@ try {
       assert.deepEqual(reachability, [], `${name}: G reachable controls and Settings text`);
       assert.ok(await page.locator("footer").evaluate(el => { const box = el.getBoundingClientRect(); return box.top >= 0 && box.bottom <= innerHeight; }), `${name}: footer inside viewport`);
       assert.deepEqual(geometry, [], `${name}: geometry`);
+      // Every bordered card: text keeps the row inset, and an empty or hidden child draws no rule.
+      assert.deepEqual(await page.evaluate(rowGroupGeometry), [], `${name}: card geometry`);
       await page.addScriptTag({ url: `${address}/axe.js` });
       const violations = await page.evaluate(async () => (await axe.run(document)).violations.map(v => ({ id: v.id, targets: v.nodes.map(n => n.target) })));
       assert.deepEqual(violations, [], `${name}: accessibility`);

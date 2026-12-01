@@ -211,15 +211,13 @@ if (process.platform !== "linux") {
         writeFileSync(join(bin, name), "#!/bin/sh\nexit 1\n");
         chmodSync(join(bin, name), 0o755);
       }
-      const helper = nativeHelperPath();
-      const saved = existsSync(helper) ? join(blocked, "peercred.node") : undefined;
-      if (saved) copyFileSync(helper, saved);
-      const compile = spawnSync(process.execPath, [join(pkgRoot, "scripts", "build-native.mjs")], {
-        cwd: pkgRoot,
+      const fixture = join(blocked, "source");
+      for (const dir of ["scripts", "native"]) cpSync(join(pkgRoot, dir), join(fixture, dir), { recursive: true });
+      const compile = spawnSync(process.execPath, [join(fixture, "scripts", "build-native.mjs")], {
+        cwd: fixture,
         encoding: "utf8",
         env: childEnv({ PATH: `${bin}:${process.env.PATH ?? ""}` }),
       });
-      if (saved) copyFileSync(saved, helper);
       check(
         "source compile without a C compiler fails with a diagnostic",
         compile.status !== 0 && /failed to compile the SO_PEERCRED helper/.test(`${compile.stdout}\n${compile.stderr}`),
@@ -247,15 +245,13 @@ if (process.platform !== "linux") {
         `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argvLog)}\nexit 0\n`,
       );
       chmodSync(join(ccDir, "cc"), 0o755);
-      const helper = nativeHelperPath();
-      const saved = existsSync(helper) ? join(reloc, "peercred.node") : undefined;
-      if (saved) copyFileSync(helper, saved);
-      const compile = spawnSync(join(bin, "node"), [join(pkgRoot, "scripts", "build-native.mjs")], {
-        cwd: pkgRoot,
+      const fixture = join(reloc, "source");
+      for (const dir of ["scripts", "native"]) cpSync(join(pkgRoot, dir), join(fixture, dir), { recursive: true });
+      const compile = spawnSync(join(bin, "node"), [join(fixture, "scripts", "build-native.mjs")], {
+        cwd: fixture,
         encoding: "utf8",
         env: childEnv({ PATH: `${ccDir}:${process.env.PATH ?? ""}` }),
       });
-      if (saved) copyFileSync(saved, helper);
       const argv = existsSync(argvLog) ? readFileSync(argvLog, "utf8") : "";
       const expectedInclude = join(dirname(realpathSync(join(bin, "node"))), "..", "include", "node");
       check("relocated-node source compile invoked cc", existsSync(argvLog), {

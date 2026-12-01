@@ -1,0 +1,162 @@
+import { randomBytes } from "node:crypto";
+import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
+import { AgentCallFailed } from "../../src/owner-session/index.js";
+import { idle, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
+import { route } from "./harnesses.js";
+
+type NativeCell = readonly [n: number, name: string, run: (probe: SeatProbe, ctx: RunCtx) => Promise<CellResult>];
+type Options = Readonly<Record<string, unknown>>;
+const key = () => randomBytes(18).toString("base64url");
+const result = (n: number, cell: string, verdict: CellResult["verdict"], detail: string): CellResult => ({ n, cell, verdict, detail });
+
+function runtime(p: SeatProbe): string {
+  const row = p.mesh.presence(p.seat) as Pick<Presence, "runtime"> | undefined;
+  if (!row?.runtime) throw new Error("native cell could not pin the seat runtime");
+  return row.runtime.id;
+}
+
+async function read(p: SeatProbe, kind: NativeControlsOutput["kind"], options: Options = {}): Promise<NativeControlsOutput> {
+  const data = await p.mesh.agentCall(p.seat, "native-controls", { runtimeId: runtime(p), kind, ...options });
+  if (!AGENT_CONTRACTS["native-controls"]!.output.validate(data)) throw new Error("native-controls reply failed the pinned output contract");
+  return data as NativeControlsOutput;
+}
+
+async function refused(p: SeatProbe, command: string, args: Options): Promise<string> {
+  try { await p.mesh.agentCall(p.seat, command, { runtimeId: runtime(p), ...args }); return "accepted"; }
+  catch (error) {
+    if (!(error instanceof AgentCallFailed)) throw error;
+    return `${error.code}/${error.outcome}`;
+  }
+}
+
+const kinds = ["mcp", "extensions", "sessions", "accounts", "rules", "settings"] as const satisfies readonly NativeKind[];
+const absent = "unimplemented/not-executed";
+
+async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const flags = p.mesh.served(p.seat);
+  if (!ctx.nativeExpected) {
+    const answer = await refused(p, "native-controls", { kind: "catalog" });
+    const ok = !flags?.nativeControls && !flags?.nativeActions && answer === absent;
+    return result(16, "native discovery", ok ? "not-served" : "fail", `catalog ${answer}, reads ${!!flags?.nativeControls}, writes ${!!flags?.nativeActions}`);
+  }
+  const catalog = await read(p, "catalog");
+  const expected = [...kinds, "history"].sort().join(",");
+  const actual = catalog.kind === "catalog" && catalog.items.every((r) => !r.writable) ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or writable";
+  const pages = await Promise.all(kinds.map((kind) => read(p, kind)));
+  const declined = await refused(p, "native-controls", { kind: "limits" });
+  const other = await ctx.connectOwner();
+  let agrees: boolean;
+  try {
+    const second = await read({ ...p, mesh: other }, "catalog");
+    agrees = JSON.stringify(second) === JSON.stringify(catalog);
+  } finally { await other.close(); }
+  const closed = pages.every((page, i) => page.kind === kinds[i] && page.items.every((row) => "actions" in row && row.actions.length === 0));
+  const ok = AGENT_CLUSTER_REVISION === 11 && actual === expected && agrees && closed && declined === absent && flags?.nativeControls && !flags.nativeActions;
+  return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${actual}; closed readonly panels ${closed}; second owner ${agrees}; limits ${declined}; revision ${AGENT_CLUSTER_REVISION}`);
+}
+
+async function mcp(p: SeatProbe): Promise<CellResult> {
+  const r = await read(p, "mcp");
+  const rows = r.kind === "mcp" ? r.items : [];
+  if (route() !== "mock") return result(18, "native MCP", "no-evidence", "the operator route has no disposable connected and failed fixture");
+  const ok = rows.some((row) => row.title === "native-live-connected" && row.connection === "connected") &&
+    rows.some((row) => row.title === "native-live-unavailable" && row.connection === "failed") && rows.every((row) => row.actions.length === 0);
+  return result(18, "native MCP", ok ? "pass" : "fail", `${rows.length} rows, connected and failed fixtures ${ok}, no writes`);
+}
+
+async function extensions(p: SeatProbe): Promise<CellResult> {
+  if (route() !== "mock") return result(19, "native extensions", "no-evidence", "the operator route has no disposable skill fixture");
+  const first = await read(p, "extensions", { limit: 1 });
+  if (first.kind !== "extensions" || !first.nextCursor) return result(19, "native extensions", "fail", "fixture did not yield a second one-row page");
+  const second = await read(p, "extensions", { cursor: first.nextCursor });
+  const all = await read(p, "extensions");
+  const ok = second.kind === "extensions" && second.items.length === 1 && second.revision === first.revision &&
+    first.items[0]?.id !== second.items[0]?.id && all.kind === "extensions" &&
+    all.items.some((r) => r.category === "skill" && r.title === "native-live-skill") && all.items.some((r) => r.category === "plugin") &&
+    all.items.every((r) => !r.actions.length && r.origin !== "catalog");
+  return result(19, "native extensions", ok ? "pass" : "fail", `stable pages, skill separated from plugins, and no catalog or writes: ${ok}`);
+}
+
+async function session(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const before = await read(p, "sessions");
+  const second = await ctx.respawn({ name: "opencode-native-isolation" });
+  try {
+    const isolated = await read(second, "sessions");
+    const owned = before.kind === "sessions" && isolated.kind === "sessions" && before.items.length === 1 && isolated.items.length === 1 &&
+      before.items[0]?.current && isolated.items[0]?.current && before.items[0].id !== isolated.items[0].id &&
+      before.items[0].title === "Current session" && before.items[0].actions.length === 0;
+    if (!owned) return result(20, "native sessions", "fail", "the two seats did not return distinct owned session rows");
+    if (route() !== "mock") return result(20, "native sessions", "pass", "two distinct owned rows; history fixture not installed");
+    const history = await ownHistory(p, ctx, before.items[0]!.id, isolated.items[0]!.id);
+    return result(20, "native sessions", history ? "pass" : "fail", `distinct owned rows; paged owner history, quiet read and foreign row refusal ${history}; launch/fork not offered`);
+  } finally { await second.mesh.despawn(second.seat); }
+}
+
+async function ownHistory(p: SeatProbe, ctx: RunCtx, resourceId: string, foreign: string): Promise<boolean> {
+  const mark = token("OPENCODE-NATIVE-HISTORY");
+  const turn = await turnFor(p, p.harness.prompt(`Reply with ${mark}.`, `ECHO:${mark}`), mark, ctx.turnMs);
+  if (!turn.replied || !await until(() => idle(p), ctx.turnMs)) return false;
+  const start = Date.now();
+  const listed = await read(p, "sessions");
+  if (listed.kind !== "sessions" || listed.items[0]?.id !== resourceId) return false;
+  const first = await read(p, "history", { resourceId, limit: 1 });
+  if (first.kind !== "history" || !first.nextCursor) return false;
+  const next = await read(p, "history", { resourceId, cursor: first.nextCursor });
+  const refusedForeign = await refused(p, "native-controls", { kind: "history", resourceId: foreign });
+  const assistant = first.items[0];
+  const user = next.kind === "history" ? next.items[0] : undefined;
+  return Boolean(next.kind === "history" && first.revision === next.revision && assistant?.id !== user?.id &&
+    assistant?.role === "assistant" && assistant.text.includes(mark) && user?.role === "user" && user.text.includes(mark) &&
+    !assistant.actions.length && !user.actions.length && refusedForeign === "not-found/not-executed" && p.providerSaw?.(start).length === 0);
+}
+
+async function settings(p: SeatProbe): Promise<CellResult> {
+  const [accounts, rules, settings] = await Promise.all([read(p, "accounts"), read(p, "rules"), read(p, "settings")]);
+  if (route() !== "mock") return result(22, "native settings and permissions", "no-evidence", "the operator route has no disposable settings or account fixture");
+  const ok = accounts.kind === "accounts" && accounts.items.length === 0 && rules.kind === "rules" && rules.items.every((r) => !r.editable) &&
+    settings.kind === "settings" && settings.items.some((r) => r.setting === "auto-update" && r.value === "disable" && !r.editable);
+  return result(22, "native settings and permissions", ok ? "pass" : "fail", `account rows ${accounts.items.length}; session rules ${rules.items.length}; settings ${settings.items.length}; readonly fixture ${ok}`);
+}
+
+function missingKind(n: number, name: string, kind: "checkpoints" | "tasks"): NativeCell {
+  return runReadCell(n, name, async (p) => {
+    const answer = await refused(p, "native-controls", { kind });
+    return result(n, name, answer === absent ? "not-served" : "fail", `${kind} ${answer}`);
+  });
+}
+
+async function races(p: SeatProbe): Promise<CellResult> {
+  const id = key();
+  const stale = await refused(p, "native-controls", { kind: "catalog", runtimeId: id });
+  const action = await refused(p, "native-action", { revision: id, key: id, action: "session-rename", resourceId: id, args: { title: "Not applied" } });
+  const state = await refused(p, "native-action-state", { key: id });
+  const ok = stale === "failed-precondition/not-executed" && action === absent && state === "not-found/not-executed";
+  return result(24, "native runtime and action fences", ok ? "pass" : "fail", `stale runtime ${stale}; unsupported write ${action}; unseen key ${state}`);
+}
+
+function runReadCell(n: number, name: string, run: NativeCell[2]): NativeCell {
+  return [n, name, async (p, ctx) => {
+    if (ctx.nativeExpected === undefined) return result(n, name, "no-evidence", "this harness has no cell implementation here");
+    if (!ctx.nativeExpected) return result(n, name, "not-served", "the catalog refusal is checked in cell 16");
+    return run(p, ctx);
+  }];
+}
+
+export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
+  [16, "native discovery", (p, ctx) => ctx.nativeExpected === undefined ? Promise.resolve(result(16, "native discovery", "no-evidence", "this harness has no cell implementation here")) : discovery(p, ctx)],
+  runReadCell(17, "native admission and privacy", async (p, ctx) => {
+    const r = await read(p, "sessions");
+    const owned = r.kind === "sessions" && r.items.length === 1 && r.items[0]?.title === "Current session";
+    if (!owned) return result(17, "native admission and privacy", "fail", "the owner reply did not redact the native title");
+    if (!ctx.nativeObserverRefused) return result(17, "native admission and privacy", "no-evidence", "owner view redacts native title; select static auth for a restricted observer");
+    const denied = await ctx.nativeObserverRefused(p.seat, runtime(p));
+    return result(17, "native admission and privacy", denied ? "pass" : "fail", `owner view redacts native title; ordinary observer publish denied: ${denied}`);
+  }),
+  runReadCell(18, "native MCP", mcp),
+  runReadCell(19, "native extensions", extensions),
+  runReadCell(20, "native sessions", session),
+  missingKind(21, "native checkpoints", "checkpoints"),
+  runReadCell(22, "native settings and permissions", settings),
+  missingKind(23, "native tasks", "tasks"),
+  runReadCell(24, "native runtime and action fences", races),
+];

@@ -62,13 +62,30 @@ if (!extensionPartKind) {
 }
 extensionPartKind.pattern = "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$";
 
-// SPEC §6: the presence `prompts` counts are non-negative integers, which TypeScript cannot say.
-const presencePrompts = definitions.PresencePrompts;
-if (!presencePrompts?.properties?.open || !presencePrompts.properties.seq) throw new Error("expected PresencePrompts with open and seq");
-for (const field of ["open", "seq"]) {
-  presencePrompts.properties[field].type = "integer";
-  presencePrompts.properties[field].minimum = 0;
+// SPEC §6: the presence `prompts` and `sent` counts are non-negative integers, which TypeScript
+// cannot say.
+for (const [name, fields] of [["PresencePrompts", ["open", "seq"]], ["PresenceSent", ["waiting", "seq"]]]) {
+  const def = definitions[name];
+  if (!fields.every((field) => def?.properties?.[field])) throw new Error(`expected ${name} with ${fields.join(" and ")}`);
+  for (const field of fields) {
+    def.properties[field].type = "integer";
+    def.properties[field].minimum = 0;
+  }
 }
+
+// SPEC §6: the presence `options.seq` settings counter is a non-negative integer too.
+const presenceOptions = definitions.PresenceOptions;
+if (!presenceOptions?.properties?.seq) throw new Error("expected PresenceOptions with seq");
+presenceOptions.properties.seq.type = "integer";
+presenceOptions.properties.seq.minimum = 0;
+
+// SPEC §6: the presence `nativeControls.seq` native controls counter is a non-negative integer too.
+const presenceNative = definitions.PresenceNativeControls;
+if (!presenceNative?.properties?.seq) throw new Error("expected PresenceNativeControls with seq");
+presenceNative.properties.seq.type = "integer";
+presenceNative.properties.seq.minimum = 0;
+// The counter is a hint and carries nothing else: no row, state or link may ride beside `seq`.
+presenceNative.additionalProperties = false;
 
 const sleepAt = definitions.Presence?.properties?.sleep?.properties?.at;
 if (!sleepAt) throw new Error("expected Presence.sleep.at");
