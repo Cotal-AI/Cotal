@@ -179,7 +179,11 @@ For a relay the principal that started it is the one recorded when the work was 
 host that carries it. A run's actor (§14) is started by whoever started the run and inherits that
 principal's forbids, as an agent inherits its launcher's. A turn that a run hands to an agent that
 already exists is checked for the run's actor with those inherited forbids, before the notice and
-before the brief. The starter's own access gives the run's actor nothing.
+before the brief. The starter's own access gives the run's actor nothing. Accepting
+work is not delivery. A notice not yet sent and a brief not yet handed over are checked again when
+they are released, for the principal that started the work and the exact target. A pull by the target
+does not turn the brief into a reply to that pull (`implementations/manager/src/turn-relay.ts:411-459`).
+What was already handed over is not recalled.
 
 A mention in a post on a channel is two things. The post is ambient content for everyone who reads
 the channel, the target included. The wake is directed. In a space that mediates messages a client
@@ -302,11 +306,12 @@ side and the writer's scope on it. A rule is never both.
     stand after the edit, so the editor must hold `access` on the object being tagged too. A channel
     keeps its tags by name while it is absent (§15.1). On main a channel exists again as soon as a
     holder of a `post` pattern over its name posts there, with no write the authority could fence
-    (`packages/core/src/endpoint-subscriptions.ts:315-343`). So a channel name that keeps tags stays a
-    member of every tag selector those tags satisfy while the channel is absent, for the write check and
-    for compiled rows. Its return changes no decision and reissues nobody. An absent channel is still
-    listed nowhere. The tags plan's author confirmed this on 1 Dec in place of the sentence of §15.1
-    under which an absent object matches nothing: tags belong to the channel's name, and what a
+    (`packages/core/src/endpoint-subscriptions.ts:315-343`). So policy is about the channel's name,
+    whether or not the channel exists. A name stays under every rule that names it, by ID or by pattern,
+    and in every tag selector its retained tags satisfy, while the channel is absent, for the write
+    check and for compiled rows. Its return changes no decision and reissues nobody. An absent channel
+    is still listed nowhere. The tags plan's author confirmed this on 1 Dec in place of the sentence of
+    §15.1 under which an absent object matches nothing: tags belong to the channel's name, and what a
     returning name allows is changed by changing its tags, which is an ordinary fenced tag write.
     Nothing else adds an object: not a later gain of `access`, and not a new object under the same
     controller. An object never changes controller under one ID. An endpoint's owner is part of its ID,
@@ -584,8 +589,13 @@ Seven rules hold for every row:
    effects costs nothing.
    - **A share.** Part of each credential's size is kept for the subject's owner and the space owner.
      The measure is the bytes that rows caused by anyone else occupy on that credential after the
-     write. A write that would push those bytes past their part is refused. A change that only frees
-     bytes is never refused for the share.
+     write. A row counts as caused by someone else only when it would not be on the credential
+     under the rules of the subject's owner and the space owner alone. A row that both sides support
+     is the owner's. A write by someone else that would push those bytes past their part is refused.
+     A change that only frees bytes is never refused for the share, and neither is any change by the
+     subject's owner or the space owner. Where such a change leaves a row supported by someone else
+     alone, the credential is unchanged, nobody is reissued, and the next write by someone else is
+     measured against the new count.
    - **A rate.** The measure is the number of credentials outside the member's reach that the
      member's changes reissue in a window, each credential counted once per change. Above the rate a
      change that adds access is refused. A change that only takes access away is counted and still
@@ -773,8 +783,9 @@ stop another member's session. Whether it may make every principal reconnect onc
   a space whose owner never turns it on withholds a decided right. Whether new spaces start with it on,
   and what an existing space does, is decision 7. If the owner chooses that a member's first hide turns
   the setting on, that hide is one composite change: the authority checks that the switch would stop no
-  session and that no admitted principal, asleep or offline, last connected on a client that has not
-  declared scoped discovery or whose support is unknown, then commits the switch and the hide together
+  session and that every admitted session that can still reconnect has declared scoped discovery, asleep
+  and offline ones included. The unit is the session with its credential, not the principal, because
+  one upgraded session says nothing about another. It then commits the switch and the hide together
   or neither. The sweep is then the space's own change, run under the authority's budget, and is not
   charged to the member under rule 7. When either check fails the hide is refused. The member is told
   that hiding is not yet available in this space and that the space owner has been asked, and sees none
@@ -882,10 +893,13 @@ a pattern it holds is lowered as a deny row. That principal can tell the hidden 
 an unused one by the broker's refusal, and its credential has a different shape from one with nothing
 hidden. The content and the listing of the hidden target stay hidden.
 
-An endpoint reached by a class row is a third case. The class address carries no owner, so one
-owner's instances cannot be left out of it. A hide or a `call` forbid that a service owner writes on
-their own instances is enforced at those instances' admission, as base §15.4 allows, and the caller
-keeps its class row. A class request can still land on such an instance and be refused there.
+An endpoint reached by a class row is a third case. The class address carries no owner, so one owner's
+instances cannot be left out of it. A hide or a `call` forbid that a service owner writes on their own
+instances is enforced at those instances' admission, as base §15.4 allows, and the caller keeps its
+class row. A class request can still land on such an instance and be refused there. `describe` on the
+class and scatter rails is refused the same way and before any descriptor is built, because main answers
+it for anyone (`packages/core/src/endpoint-serve.ts:625-638`) and a descriptor names the instance's
+owner. What the caller can observe is a refusal and never a descriptor.
 
 So the promise of this section holds for a viewer that reaches a target by name. The owner's decision
 on hiding is about other people's agents, and no member holds a pattern over another member's agents.
@@ -1219,11 +1233,11 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
    forbid write that waits while a launch edge made before the release is unproven.
 7. **Where hiding is available, and who pays for it.** Two questions.
    - The owner decided that a member may hide their own agents. Hiding needs scoped discovery, and a
-     space whose owner leaves it off withholds that right for good. Is the right one of every
-     governed space, or only of spaces whose owner turned the setting on? If of every space, a new
-     space starts with scoped discovery on, and in an existing space a member's first hide turns it
-     on as soon as no session would be stopped by it. The costs are that a client too old to
-     declare it cannot join a new space at all, and that in an existing space every principal
+     space whose owner leaves it off withholds that right for good. Is the right one of every governed
+     space, or only of spaces whose owner turned the setting on? If of every space, a new space starts
+     with scoped discovery on, and in an existing space a member's first hide turns it on as soon as no
+     admitted session, live or asleep, would be stopped or refused by it. The costs are that a client
+     too old to declare it cannot join a new space at all, and that in an existing space every principal
      reconnects once because of one member's write, while one session on an old client keeps every
      member's hide refused until the space owner acts. Recommendation: every space, on those terms.
    - In an existing space where old clients are still in use, turning it on stops their sessions,
@@ -1254,17 +1268,20 @@ The numbers are kept from revision 3. Decisions 4, 5 and 11 moved to "Decided", 
     decides how many channel, role and call rules a principal can be under. Issue 11670 measured it,
     with the figures under rule 2 of "Enforcement". The choices are to enforce the 16,384 B that §13.9
     names, under which three channel rules fill a credential; to enforce 65,024 B, which the static mint
-    path already checks; or to let the transport limit of 263,168 B be the bound. A larger credential
-    costs memory on the broker for every connection, which is not measured. Recommendation: enforce
-    65,024 B on every mint path and reword §13.9 to say so, with the precommit refusal of §15.5 for a
-    write that does not fit. Carrying such a write another way would be its own enforcement path with
-    its own cost and is not proposed. A bound is switched on per space after a census of the credentials
-    already above it, and no unchanged renewal is refused before that. What the switch does with a
-    credential above the bound is part of this decision: refuse the switch until that access is
-    narrowed, which is the recommendation, or stop that credential. The chosen bound also sets the share
-    of a credential kept for the subject's owner and how often one member's writes may reissue another
-    member's agents (rule 7 under "Enforcement"). What many members together do to one member's
-    credentials is bounded by neither and is a risk the owner accepts or asks to have bounded.
+    path already checks; or to set no bound on the signed credential beyond what each mint path and the
+    transport already refuse, which on the callout path is the sealed response at 263,168 B by default.
+    A larger credential costs memory on the broker for every connection, which is not measured.
+    Recommendation: enforce 65,024 B on every mint path and reword §13.9 to say so, with the precommit
+    refusal of §15.5 for a write that does not fit. Carrying such a write another way would be its own
+    enforcement path with its own cost and is not proposed. A bound is switched on per space after a
+    census of the credentials already above it, and no unchanged renewal is refused before that. Until
+    then a write that changes rows is checked against the gate base §15.4 already names, the 16,384 B of
+    §13.9. What the switch does with a credential above the bound is part of this decision: refuse the
+    switch until that access is narrowed, which is the recommendation, or stop that credential. The
+    chosen bound also sets the share of a credential kept for the subject's owner and how often one
+    member's writes may reissue another member's agents (rule 7 under "Enforcement"). What many members
+    together do to one member's credentials is bounded by neither and is a risk the owner accepts or
+    asks to have bounded.
 
 ## Not in this design
 
