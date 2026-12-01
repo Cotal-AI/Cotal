@@ -1,0 +1,2 @@
+# A spawn-scoped view makes an empty launch folder with make-dir.
+smoke:manager-project-folders
