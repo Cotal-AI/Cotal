@@ -18,6 +18,8 @@ cotal send -c <channel> "<text>"
 cotal send -r <role> "<text>"
 ```
 
+`send` has no dry run. Passing `--dry-run` refuses without sending a message. Use `cotal send --help` to inspect the options.
+
 Choose one destination: `--to/-t` for a direct message, `--channel/-c` for a channel,
 or `--role/-r` for the role's native work queue. Choose one body source: a quoted positional
 argument, `--file/-f <path>`, or explicit `--stdin`; `--file -` reads stdin as `--stdin` does. There
