@@ -471,6 +471,8 @@ async function main(): Promise<void> {
     COTAL_CONTROL_SOCKET: control.path,
     COTAL_BRIDGE_SOCKET: bridgeSock,
     COTAL_TOOLS_FILE: toolsFile,
+    // The adapter writes session metadata only on the profile this launch wrote (plugin/cotal/native.py).
+    COTAL_HERMES_MANAGED: adopt ? "" : "1",
     // The adapter branches each new mesh chat from this fork (plugin/cotal/resume.py seed_chat).
     ...(fork ? { COTAL_HERMES_FORK_SESSION: fork.fork } : {}),
   };

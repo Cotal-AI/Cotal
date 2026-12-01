@@ -1400,6 +1400,7 @@
     "smoke:hermes-models": "tsx extensions/connector-hermes/smoke/models.smoke.ts",
     "smoke:hermes-effort": "tsx extensions/connector-hermes/smoke/effort.smoke.ts",
     "smoke:hermes-model-switch": "tsx extensions/connector-hermes/smoke/model-switch.smoke.ts",
+    "smoke:hermes-native-controls": "tsx extensions/connector-hermes/smoke/native-controls.smoke.ts",
     "smoke:hermes-clarify": "tsx extensions/connector-hermes/smoke/clarify.smoke.ts",
     "smoke:hermes-stream": "tsx extensions/connector-hermes/smoke/stream.smoke.ts",
     "smoke:hermes-injection-framing": "tsx extensions/connector-hermes/smoke/injection-framing.smoke.ts",
