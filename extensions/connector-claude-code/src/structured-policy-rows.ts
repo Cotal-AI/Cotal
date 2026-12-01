@@ -36,7 +36,7 @@ export function claudeRuleRows(reply: Record<string, unknown>, idOf: (key: strin
     if ((behavior !== "allow" && behavior !== "ask" && behavior !== "deny") || typeof rule !== "string" || !rule || rule.length > 1024) {
       throw new Error("Claude Code reported an invalid permission rule.");
     }
-    const scope = scopeOf(source);
+    const scope = source === "cliArg" ? "session" : scopeOf(source);
     const id = idOf(JSON.stringify([source, behavior, rule]));
     const subject = subjectOf(rule);
     rows.set(id, { id, title: subject, scope, effect: behavior, subject, editable: false, actions: [],
