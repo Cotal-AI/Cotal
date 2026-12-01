@@ -322,9 +322,9 @@ try {
   check("...and its Next names bare cotal up", ps.out.includes("start the stack's manager with bare `cotal up`"), ps.out);
   // The crashed manager is still registered, so chat waits out its describe and then refuses, since
   // no session was asked for.
-  const crashedChat = cli("chat", "general", "--plain");
+  const crashedChat = cli("chat", "general", "--space", "crash", "--plain");
   check("chat refuses TARGET_UNAVAILABLE, exit 2, saying chat-session-open was not sent", crashedChat.status === 2 && crashedChat.out.includes("TARGET_UNAVAILABLE") && crashedChat.out.includes("chat-session-open was not sent"), crashedChat.out);
-  check("...and its Next points to status", crashedChat.out.includes("cotal status shows whether this space's manager answers"), crashedChat.out);
+  check("...and its Next checks the space passed to chat", crashedChat.out.includes("`cotal status --space crash`"), crashedChat.out);
 
   const again = cli("up");
   check("up starts the manager again", again.status === 0, again.out);

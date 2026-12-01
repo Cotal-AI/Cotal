@@ -50,7 +50,7 @@ const mintBearer = (expiresInMs: number, sig = "sig"): string =>
 
 type Internals = {
   credentials: { refreshBearer: (initial?: boolean) => Promise<void> };
-  cred: { currentBearer?: string };
+  cred: { currentBearer?: string; bearerRenewalRefusal?: string };
   presence: { bearerCondition?: { code: string; message: string } };
 };
 
@@ -240,7 +240,7 @@ c("after a renewal works, the next failure is reported again", flaky.warnings.le
 
 const missingGrant = 'agent-bearer: exchange refused: agent "probe": spawner "local.parent" (an ancestor) is no longer granted';
 const orphanReplies = [
-  new Error(`${missingGrant} - revoking a spawner revokes everything under it`),
+  new Error(`${missingGrant} - exchange-body-canary`),
   new Error(`${missingGrant}. Renewal requires that spawner's grant in space "s-orphan".`),
   new Error('agent-bearer: exchange refused: agent "probe" exceeds its spawner\'s CURRENT grant'),
   new Error(missingGrant),
@@ -253,6 +253,8 @@ for (const version of ["older", "current"]) {
   const condition = orphan.internals.presence.bearerCondition;
   c(`the ${version} missing-spawner refusal sets command-free auth presence and arms a 2-4 minute retry`,
     delay! >= 120_000 && delay! <= 240_000 && condition?.code === "auth" && condition.message === missingMessage, delay);
+  c("the dial diagnostic keeps only the public spawner, not the exchange body",
+    orphan.internals.cred.bearerRenewalRefusal === 'Bearer renewal was refused because spawner "local.parent" is no longer granted. The space operator must restore that spawner\'s grant with its intended permissions, or start a new agent under a granted spawner.');
 }
 const [narrowedDelay] = await refreshAt(orphan.internals, Date.now());
 c("a narrowed returning grant clears missing-spawner presence and restarts normal backoff",
@@ -261,7 +263,8 @@ c("a narrowed returning grant clears missing-spawner presence and restarts norma
 await refreshAt(orphan.internals, Date.now());
 const [outageDelay] = await refreshAt(orphan.internals, Date.now());
 c("an outage clears missing-spawner presence and honors the source's named wait",
-  !orphan.internals.presence.bearerCondition && outageDelay === 30_000 && orphan.warnings.at(-1)?.message.includes("exchange down") === true, outageDelay);
+  !orphan.internals.presence.bearerCondition && !orphan.internals.cred.bearerRenewalRefusal && outageDelay === 30_000 &&
+  orphan.warnings.at(-1)?.message.includes("exchange down") === true, outageDelay);
 
 // ── The cadence of a healthy short-TTL source, on the live clock ──────────────────────────────────
 // For it the 5s floor is the renewal cadence: a blanket backoff would leave its 5s token dead most

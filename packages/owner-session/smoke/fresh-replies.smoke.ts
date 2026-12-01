@@ -11,7 +11,12 @@
  *  - R2: a full read that answers `open` after a list showed the prompt `closed` and a later list left
  *    it out (the seat keeps 32 closed prompts) still returns `closed`;
  *  - audit: `setOption`, `sentDetail`, `commands` and `usage` replies from a replaced process are not
- *    taken as the seat's.
+ *    taken as the seat's;
+ *  - review-6 X2: two full reads of one prompt are out while 17 batches of 32 closed prompts push it
+ *    out of the lists; both still return `closed`, with no cap to overflow;
+ *  - review-6 X1: a direct `options()` reply that lands once presence shows no process is neither
+ *    returned nor installed, and `answer()` resolves with a receipt for its own process, with
+ *    `current` only while presence still shows that process.
  *
  * Imports only `session.js` and `transport.js`, so it runs against a source tree without the change.
  *
@@ -185,7 +190,8 @@ const closedState = { kind: "closed", at: ts, outcome: { kind: "expired" } };
   s.close();
 }
 {
-  // Control: with no other read out, a prompt the list forgot is not remembered.
+  // Control: a read started after the list forgot a closed prompt meets what a conforming desk
+  // answers for it, `not-found` (SPEC 13.22), and the prompt is not shown.
   const seat = new FakeSeat();
   seat.presenceNow = at("one", 1);
   seat.answers.set("prompts", () => prompts("one", 1, [], [summary(P1, closedState)]));
@@ -196,9 +202,104 @@ const closedState = { kind: "closed", at: ts, outcome: { kind: "expired" } };
   seat.answers.set("prompts", () => prompts("one", 2, [], []));
   seat.setPresence(at("one", 2));
   await settle();
-  seat.answers.set("prompt", async () => ({ prompt: await full(P1) }));
-  const got = await outcomeOf(s.prompt(P1)) as AgentPrompt | Error;
-  check("R2 control: a full read started after the list forgot the prompt takes what it answers", !(got instanceof Error) && got.state.kind === "open", got instanceof Error ? got.message : got.state);
+  seat.answers.set("prompt", () => { throw new CallRefused(`prompt ${P1} is not known to this runtime`, "not-found", "not-executed"); });
+  const got = await outcomeOf(s.prompt(P1));
+  check("R2 control: a read started after the list forgot the prompt gets the desk's not-found, and nothing shows", got instanceof CallRefused && got.code === "not-found" && !s.state().prompts.some((p) => p.id === P1), got);
+  s.close();
+}
+// ── X2: the closed fence holds under churn, per read and with no cap ──
+{
+  const seat = new FakeSeat();
+  seat.presenceNow = at("one", 1);
+  seat.answers.set("prompts", () => prompts("one", 1));
+  seat.answers.set("sent", (pin) => sent(pin!.runtimeId, "x"));
+  seat.answers.set("options", (pin) => options(pin!.runtimeId, "x"));
+  const s = openSession(seat);
+  await settle();
+  // Two full reads of the prompt are out at once.
+  const first = held<{ prompt: AgentPrompt }>(), second = held<{ prompt: AgentPrompt }>();
+  let n = 0;
+  seat.answers.set("prompt", () => (n++ === 0 ? first : second).wait());
+  const a = outcomeOf(s.prompt(P1)), b = outcomeOf(s.prompt(P1));
+  await settle();
+  // The list shows it closed, then 17 batches of 32 other closed prompts push it far out (544).
+  let seq = 2;
+  seat.answers.set("prompts", () => prompts("one", seq, [], [summary(P1, closedState)]));
+  seat.setPresence(at("one", seq));
+  await settle();
+  for (let batch = 0; batch < 17; batch++) {
+    seq++;
+    const others = Array.from({ length: 32 }, (_, i) => summary(`b${String(batch).padStart(2, "0")}${String(i).padStart(23, "0")}`, closedState));
+    seat.answers.set("prompts", () => prompts("one", seq, [], others));
+    seat.setPresence(at("one", seq));
+    await settle();
+  }
+  first.release({ prompt: await full(P1) });
+  const gotA = await a as AgentPrompt | Error;
+  check("X2: a full read of `open` after 17 batches of 32 closed prompts pushed the closed one out still returns closed", !(gotA instanceof Error) && gotA.state.kind === "closed", gotA instanceof Error ? gotA.message : gotA.state);
+  second.release({ prompt: await full(P1) });
+  const gotB = await b as AgentPrompt | Error;
+  check("...and so does the next read of it still out after the first ended", !(gotB instanceof Error) && gotB.state.kind === "closed", gotB instanceof Error ? gotB.message : gotB.state);
+  s.close();
+}
+
+// ── X1: direct settings with no current source, and an answer's receipt ──
+{
+  const seat = new FakeSeat();
+  seat.presenceNow = at("one");
+  seat.answers.set("prompts", (pin) => prompts(pin!.runtimeId, 1));
+  seat.answers.set("sent", (pin) => sent(pin!.runtimeId, "x"));
+  seat.answers.set("options", (pin) => options(pin!.runtimeId, "Original"));
+  const s = openSession(seat);
+  await settle();
+  // A direct settings read is out when presence loses the process.
+  const direct = held<unknown>();
+  seat.answers.set("options", () => direct.wait());
+  const read = outcomeOf(s.options());
+  await settle();
+  seat.setPresence({ status: "offline", lifecycleUid: UID } as SeatPresence);
+  await settle();
+  // A newer, schema-valid settings list (seq 2), so nothing but the missing source can refuse it.
+  direct.release({ ...options("one", "Mode"), seq: 2 });
+  const out = await read;
+  check("X1 options(): a reply that lands once presence shows no process serving settings is not returned", out instanceof Error, out);
+  check("...and its settings are not installed", !s.state().options.some((o) => o.name === "Mode") && s.state().process === undefined, { options: s.state().options, process: s.state().process });
+  s.close();
+}
+{
+  const seat = new FakeSeat();
+  seat.presenceNow = at("one");
+  seat.answers.set("prompts", (pin) => prompts(pin!.runtimeId, 1));
+  seat.answers.set("sent", (pin) => sent(pin!.runtimeId, "x"));
+  seat.answers.set("options", (pin) => options(pin!.runtimeId, "x"));
+  const s = openSession(seat);
+  await settle();
+  const reply = held<unknown>();
+  seat.answers.set("prompt-answer", () => reply.wait());
+  const answered = outcomeOf(s.answer(await full(P1), "allow"));
+  await settle();
+  seat.setPresence(at("two"));
+  await settle();
+  const sentAnswer = { kind: "sent", answer: { by: { id: "u_alice.cli", uid: UID, authority: "owner" }, option: "allow", effect: "proceed", at: ts }, delivery: "unconfirmed" };
+  reply.release({ state: sentAnswer });
+  const receipt = await answered as { process?: { runtimeId?: string }; state?: Any; current?: unknown } | Error;
+  check("X1 answer(): a reply from `one` after presence moved to `two` is a receipt for `one`, not `two`'s current state",
+    !(receipt instanceof Error) && receipt.process?.runtimeId === "one" && receipt.state?.kind === "sent" && receipt.current === undefined, receipt);
+  s.close();
+}
+{
+  // Control: an answer at the process presence still shows carries its current state.
+  const seat = new FakeSeat();
+  seat.presenceNow = at("one");
+  seat.answers.set("prompts", (pin) => prompts(pin!.runtimeId, 1));
+  seat.answers.set("sent", (pin) => sent(pin!.runtimeId, "x"));
+  seat.answers.set("options", (pin) => options(pin!.runtimeId, "x"));
+  const s = openSession(seat);
+  await settle();
+  const sentAnswer = { kind: "sent", answer: { by: { id: "u_alice.cli", uid: UID, authority: "owner" }, option: "allow", effect: "proceed", at: ts }, delivery: "unconfirmed" };
+  seat.answers.set("prompt-answer", () => ({ state: sentAnswer }));
+  const receipt = await outcomeOf(s.answer(await full(P1), "allow")) as { current?: Any } | Error;
+  check("X1 answer() control: at the same process the receipt carries the current state", !(receipt instanceof Error) && receipt.current?.kind === "sent", receipt);
   s.close();
 }
 
@@ -244,6 +345,66 @@ const closedState = { kind: "closed", at: ts, outcome: { kind: "expired" } };
     const out = await call;
     check(`audit ${command}: a reply from \`one\` after presence moved to \`two\` is not taken as the seat's`, out instanceof Error, out);
   }
+  s.close();
+}
+
+// ── Y1: a presence gap does not let an older full read reopen a closed prompt ──
+for (const gap of [true, false]) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("one", 1);
+  seat.answers.set("prompts", () => prompts("one", 1));
+  seat.answers.set("sent", (pin) => sent(pin!.runtimeId, "x"));
+  seat.answers.set("options", (pin) => options(pin!.runtimeId, "x"));
+  const s = openSession(seat);
+  await settle();
+  const fullRead = held<{ prompt: AgentPrompt }>();
+  seat.answers.set("prompt", () => fullRead.wait());
+  const read = outcomeOf(s.prompt(P1));
+  await settle();
+  // A list marks the prompt closed.
+  seat.answers.set("prompts", () => prompts("one", 2, [], [summary(P1, closedState)]));
+  seat.setPresence(at("one", 2));
+  await settle();
+  // The roster row goes missing and comes back with the same process and counter; the list refresh
+  // that follows is held, so the old full read lands first.
+  const refresh = held<unknown>();
+  if (gap) {
+    seat.answers.set("prompts", () => refresh.wait());
+    seat.setPresence(undefined);
+    await settle();
+    seat.setPresence(at("one", 2));
+    await settle();
+  }
+  fullRead.release({ prompt: await full(P1) });
+  const got = await read as AgentPrompt | Error;
+  check(gap ? "Y1: after a same-process presence gap, an older full read of `open` still returns closed" : "Y1 control: with no gap, the older full read returns closed",
+    !(got instanceof Error) && got.state.kind === "closed", got instanceof Error ? got.message : got.state);
+  if (gap) {
+    refresh.release(prompts("one", 2, [], [summary(P1, closedState)]));
+    await settle();
+    check("...and the prompt is not shown open once the list is read again", !s.state().prompts.some((p) => p.id === P1), s.state().prompts);
+  }
+  s.close();
+}
+
+// ── X3: a presence gap at the same runtime and counter ──
+{
+  const seat = new FakeSeat();
+  seat.presenceNow = at("one", 5);
+  seat.answers.set("prompts", () => prompts("one", 5));
+  seat.answers.set("sent", (pin) => sent(pin!.runtimeId, "x"));
+  seat.answers.set("options", (pin) => options(pin!.runtimeId, "x"));
+  const s = openSession(seat);
+  await settle();
+  const before = s.state().prompts.length;
+  // The roster row goes missing for a moment, then comes back at the same (runtime, seq).
+  seat.setPresence(undefined);
+  await settle();
+  const during = s.state().prompts.length;
+  seat.setPresence(at("one", 5));
+  await settle();
+  check("X3: a prompt shown before a presence gap is dropped during it (control)", before === 1 && during === 0, { before, during });
+  check("X3: when presence comes back at the same runtime and counter, the list is read again and the prompt shows", s.state().prompts.length === 1, s.state().prompts);
   s.close();
 }
 

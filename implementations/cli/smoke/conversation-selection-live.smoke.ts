@@ -167,11 +167,14 @@ try {
   });
   const replay = await connect("sel", "session-s", selection);
   await check("the same conversation and selection replay one identity", () => { assert.deepEqual(replay, s); assert.equal(issued, 1); });
-  await check("the same conversation with a different selection is refused locally", async () => {
+  await check("a different selection requests independent approval without changing the saved identity", async () => {
     const sent = posts.length;
-    await assert.rejects(provisionUserApp(target, "sel", "session-s", true, conversationSelection({ capabilities: ["spawn"] })), /different selection/);
-    await assert.rejects(provisionUserApp(target, "sel", "session-s", true), /different selection/);
-    assert.equal(posts.length, sent);
+    const changed = await provisionUserApp(target, "sel", "session-s", true, conversationSelection({ capabilities: ["spawn"] }));
+    assert("pending" in changed && changed.reason?.includes("its grant were retained"));
+    assert.equal(posts.length, sent + 1);
+    assert.equal(issued, 1);
+    assert(existsSync(s.retire.dir));
+    assert.deepEqual(await connect("sel", "session-s", selection), s);
   });
   const plain = await connect("plain", "session-p");
   await check("a baseline request is the v1 body and the own-event-only grant", () => {

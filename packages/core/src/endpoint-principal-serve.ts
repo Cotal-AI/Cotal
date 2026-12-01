@@ -16,7 +16,7 @@ import { assertRuntimeToken, endpointToken, type EpCaller, type EpPrincipal, typ
 import { processRuntime } from "./process-runtime.js";
 import type { CompiledContract } from "./schema-profile.js";
 import { spacePrefix } from "./subjects.js";
-import type { PresenceAgentEndpoint, PresenceOptions, PresencePrompts, PresenceSent } from "./types.js";
+import type { PresenceAgentEndpoint, PresenceNativeControls, PresenceOptions, PresencePrompts, PresenceSent } from "./types.js";
 import type { NatsConnection, PermissionViolationError } from "@nats-io/transport-node";
 
 /** The highest `prompts` presence `seq` this process used under each runtime id (SPEC §6). A reader
@@ -54,6 +54,7 @@ export class EndpointPrincipalServe {
   private agentEndpointPresence?: PresenceAgentEndpoint;
   private sentPresence?: PresenceSent;
   private optionsPresence?: PresenceOptions;
+  private nativePresence?: PresenceNativeControls;
 
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: Readonly<ConnectionState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointPrincipalServeDeps, private readonly parts: Pick<EndpointParts, "presence">) {}
 
@@ -183,7 +184,7 @@ export class EndpointPrincipalServe {
     intent.resolveFailed(err);
     for (const handle of intent.handles) void handle.stop();
     if (intent.serve.endpoint === AGENT_ENDPOINT) {
-      this.promptsPresence = this.agentEndpointPresence = this.sentPresence = this.optionsPresence = undefined;
+      this.promptsPresence = this.agentEndpointPresence = this.sentPresence = this.optionsPresence = this.nativePresence = undefined;
       this.parts.presence.publishPresence().catch((e) => this.emitRecoverable(e as Error));
     }
     // `ready` already carried a refusal that came before it settled; a later one is reported here.
@@ -210,7 +211,7 @@ export class EndpointPrincipalServe {
         intent.rejectReady(new Error(`stopped serving "${intent.serve.endpoint}" before the broker confirmed the subscription`));
       }
       if (intent.serve.endpoint === AGENT_ENDPOINT) {
-        this.promptsPresence = this.agentEndpointPresence = this.sentPresence = this.optionsPresence = undefined;
+        this.promptsPresence = this.agentEndpointPresence = this.sentPresence = this.optionsPresence = this.nativePresence = undefined;
         if (republish) this.parts.presence.publishPresence().catch((e) => this.emitRecoverable(e as Error));
       }
     }
@@ -248,12 +249,13 @@ export class EndpointPrincipalServe {
   async setAgentEndpointPresence(served: PresenceAgentEndpoint): Promise<void> {
     for (const k of ["interrupt", "turn", "images", "usage"] as const)
       if (typeof served?.[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
-    for (const k of ["setModel", "sent", "steer", "options", "setOption"] as const)
+    for (const k of ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions"] as const)
       if (served[k] !== undefined && typeof served[k] !== "boolean") throw new TypeError(`agentEndpoint.${k} must be a boolean`);
     if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
       throw new Error(`the agentEndpoint presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
     const was = this.agentEndpointPresence;
-    const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false, steer: served.steer ?? false, options: served.options ?? false, setOption: served.setOption ?? false };
+    const next = { interrupt: served.interrupt, turn: served.turn, images: served.images, usage: served.usage, setModel: served.setModel ?? false, sent: served.sent ?? false, steer: served.steer ?? false, options: served.options ?? false, setOption: served.setOption ?? false,
+      nativeControls: served.nativeControls ?? false, nativeActions: served.nativeActions ?? false };
     if (was && (Object.keys(next) as (keyof PresenceAgentEndpoint)[]).every((k) => was[k] === next[k])) return;
     this.agentEndpointPresence = next;
     await this.parts.presence.publishPresence();
@@ -345,6 +347,27 @@ export class EndpointPrincipalServe {
     if (this.optionsPresence?.seq === options?.seq) return;
     this.optionsPresence = options && { seq: options.seq };
     await this.parts.presence.publishPresence();
+  }
+
+  /**
+   * Set this process's `nativeControls` presence field (SPEC §6): the native controls counter. It
+   * shows under the same gate as `prompts`, and presence is written at once when it changed.
+   * `undefined` removes the field, for a process that serves no `native-controls`. Throws when the
+   * `agent` endpoint is not served, and a TypeError for a counter that is not a non-negative safe
+   * integer.
+   */
+  async setNativeControlsPresence(native: PresenceNativeControls | undefined): Promise<void> {
+    if (native !== undefined && (!Number.isSafeInteger(native?.seq) || native.seq < 0)) throw new TypeError("nativeControls.seq must be a non-negative safe integer");
+    if (!this.delivery.principalServes.has(AGENT_ENDPOINT))
+      throw new Error(`the nativeControls presence field belongs to a served "${AGENT_ENDPOINT}" endpoint: call servePrincipal first (SPEC §6)`);
+    if (this.nativePresence?.seq === native?.seq) return;
+    this.nativePresence = native && { seq: native.seq };
+    await this.parts.presence.publishPresence();
+  }
+
+  /** The `nativeControls` field this process's presence carries now, or none. */
+  servedNativeControls(): PresenceNativeControls | undefined {
+    return this.agentEndpointShown() ? this.nativePresence : undefined;
   }
 
   /** The `options` field this process's presence carries now, or none. */
