@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -233,7 +233,18 @@ async function assertOfflineSkew(assert: typeof strictAssert): Promise<void> {
     mkdirSync(installed, { recursive: true });
     cpSync(join(bin, "dist"), join(installed, "dist"), { recursive: true });
     cpSync(join(bin, "package.json"), join(installed, "package.json"));
-    symlinkSync(join(bin, "node_modules"), join(installed, "node_modules"), "junction");
+    const modules = join(bin, "node_modules"), installedModules = join(installed, "node_modules");
+    mkdirSync(join(installedModules, "@cotal-ai"), { recursive: true });
+    for (const name of readdirSync(modules).filter(name => !name.startsWith(".") && name !== "@cotal-ai"))
+      symlinkSync(realpathSync(join(modules, name)), join(installedModules, name), "junction");
+    for (const name of readdirSync(join(modules, "@cotal-ai")).filter(name => name !== "cli"))
+      symlinkSync(realpathSync(join(modules, "@cotal-ai", name)), join(installedModules, "@cotal-ai", name), "junction");
+    const implementation = realpathSync(join(modules, "@cotal-ai", "cli"));
+    const installedImplementation = join(installedModules, "@cotal-ai", "cli");
+    mkdirSync(installedImplementation);
+    cpSync(join(implementation, "dist"), join(installedImplementation, "dist"), { recursive: true });
+    cpSync(join(implementation, "package.json"), join(installedImplementation, "package.json"));
+    symlinkSync(join(implementation, "node_modules"), join(installedImplementation, "node_modules"), "junction");
     mkdirSync(join(root, "prefix/bin"));
     if (process.platform !== "win32") symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(root, "prefix/bin/cotal"));
     const bundled = join(installed, "seeded-connectors");
