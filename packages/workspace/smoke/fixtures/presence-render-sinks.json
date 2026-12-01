@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1214,
+    "total": 1215,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 24,
-    "non-render/control": 970
+    "non-render/control": 971
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -472,6 +472,13 @@
       "anchor": "`Windows npm intermediary exited ${closed.status}; descendant completion is unproved`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "This is the npm configuration key for cache-only operations, not a peer presence state."
     },
     {
       "path": "implementations/cli/src/commands/join.ts",
