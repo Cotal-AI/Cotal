@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
-import type { CellResult, RunCtx, SeatProbe } from "./cells.js";
+import { idle, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
 import { route } from "./harnesses.js";
 
 type NativeCell = readonly [n: number, name: string, run: (probe: SeatProbe, ctx: RunCtx) => Promise<CellResult>];
@@ -40,7 +40,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     return result(16, "native discovery", ok ? "not-served" : "fail", `catalog ${answer}, reads ${!!flags?.nativeControls}, writes ${!!flags?.nativeActions}`);
   }
   const catalog = await read(p, "catalog");
-  const expected = [...kinds].sort().join(",");
+  const expected = [...kinds, "history"].sort().join(",");
   const actual = catalog.kind === "catalog" && catalog.items.every((r) => !r.writable) ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or writable";
   const pages = await Promise.all(kinds.map((kind) => read(p, kind)));
   const declined = await refused(p, "native-controls", { kind: "limits" });
@@ -52,7 +52,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   } finally { await other.close(); }
   const closed = pages.every((page, i) => page.kind === kinds[i] && page.items.every((row) => "actions" in row && row.actions.length === 0));
   const ok = AGENT_CLUSTER_REVISION === 11 && actual === expected && agrees && closed && declined === absent && flags?.nativeControls && !flags.nativeActions;
-  return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${actual}; six closed readonly kinds ${closed}; second owner ${agrees}; limits ${declined}; revision ${AGENT_CLUSTER_REVISION}`);
+  return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${actual}; closed readonly panels ${closed}; second owner ${agrees}; limits ${declined}; revision ${AGENT_CLUSTER_REVISION}`);
 }
 
 async function mcp(p: SeatProbe): Promise<CellResult> {
@@ -82,11 +82,32 @@ async function session(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const second = await ctx.respawn({ name: "opencode-native-isolation" });
   try {
     const isolated = await read(second, "sessions");
-    const ok = before.kind === "sessions" && isolated.kind === "sessions" && before.items.length === 1 && isolated.items.length === 1 &&
+    const owned = before.kind === "sessions" && isolated.kind === "sessions" && before.items.length === 1 && isolated.items.length === 1 &&
       before.items[0]?.current && isolated.items[0]?.current && before.items[0].id !== isolated.items[0].id &&
       before.items[0].title === "Current session" && before.items[0].actions.length === 0;
-    return result(20, "native sessions", ok ? "pass" : "fail", `two real seats show exactly one current row each and distinct opaque IDs: ${ok}; launch/fork not offered`);
+    if (!owned) return result(20, "native sessions", "fail", "the two seats did not return distinct owned session rows");
+    if (route() !== "mock") return result(20, "native sessions", "pass", "two distinct owned rows; history fixture not installed");
+    const history = await ownHistory(p, ctx, before.items[0]!.id, isolated.items[0]!.id);
+    return result(20, "native sessions", history ? "pass" : "fail", `distinct owned rows; paged owner history, quiet read and foreign row refusal ${history}; launch/fork not offered`);
   } finally { await second.mesh.despawn(second.seat); }
+}
+
+async function ownHistory(p: SeatProbe, ctx: RunCtx, resourceId: string, foreign: string): Promise<boolean> {
+  const mark = token("OPENCODE-NATIVE-HISTORY");
+  const turn = await turnFor(p, p.harness.prompt(`Reply with ${mark}.`, `ECHO:${mark}`), mark, ctx.turnMs);
+  if (!turn.replied || !await until(() => idle(p), ctx.turnMs)) return false;
+  const start = Date.now();
+  const listed = await read(p, "sessions");
+  if (listed.kind !== "sessions" || listed.items[0]?.id !== resourceId) return false;
+  const first = await read(p, "history", { resourceId, limit: 1 });
+  if (first.kind !== "history" || !first.nextCursor) return false;
+  const next = await read(p, "history", { resourceId, cursor: first.nextCursor });
+  const refusedForeign = await refused(p, "native-controls", { kind: "history", resourceId: foreign });
+  const assistant = first.items[0];
+  const user = next.kind === "history" ? next.items[0] : undefined;
+  return Boolean(next.kind === "history" && first.revision === next.revision && assistant?.id !== user?.id &&
+    assistant?.role === "assistant" && assistant.text.includes(mark) && user?.role === "user" && user.text.includes(mark) &&
+    !assistant.actions.length && !user.actions.length && refusedForeign === "not-found/not-executed" && p.providerSaw?.(start).length === 0);
 }
 
 async function settings(p: SeatProbe): Promise<CellResult> {

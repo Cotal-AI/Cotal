@@ -74,7 +74,7 @@ OpenCode uses the same native cell numbers:
 17. The owner's native session read redacts the native title, and the restricted observer cannot call the read. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
 18. OpenCode reads the connection state of a configured MCP server and an unavailable server, without offering writes.
 19. OpenCode pages its plugins and skills with stable, distinct row IDs.
-20. Two OpenCode seats each read just their own current session. Saved-session launch and fork are not offered.
+20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. Saved-session launch and fork are not offered.
 21. OpenCode refuses the unserved checkpoint view.
 22. OpenCode reads its settings, session permission rules and an empty native credential inventory without offering edits.
 23. OpenCode refuses the unserved task view.
