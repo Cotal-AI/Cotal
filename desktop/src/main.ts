@@ -7,9 +7,9 @@ import { updateNotice, updatePolicy, updateSummary, linuxUpdateRow, newerVersion
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { refreshPresence, setLoginPreference, startPresence } from "./presence";
-import { forTerminal, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
+import { forTerminal, canonicalProvider, sameProvider, disconnectSpacesForProvider, activeComputerAccount, isSignedOutComputerAccount, logoutConfirmationCopy, localOnlyLogoutConfirmationCopy, logoutFailureOutcome, type LogoutRecoveryAction, catalogRefreshNotice, keptCredentialsNotice, type ComputerAccount, approvalUrl, connectionView, refusalView, moveFailure, requireResult, onboardingLink, launchReady, machinesUrl, COTAL_CLOUD_IDP, isCotalCloudIdp, DaemonRefusal, initialSpace, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, CONNECTION_COPY, networkState, surfaceState, surfaceInputs, SERVICE_START, type SurfaceFrame, shownSpaceLabel, shownSpaceKind, shownAccountLabel, type ComputerSpace, type AccountSpace, type Frame, type Request, type SurfaceState } from "./model";
 import { icon, type Icon } from "./icons";
-import { approvedAlready, consents, failedDetail, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
+import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInNeeded, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
 import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, servicePowerShown, type ServiceLine } from "./service-manage";
@@ -90,6 +90,23 @@ let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
 let appMoveRunning = false;
+/** After a move for an update fails, the one step Settings and the banner offer: Move again, Open the
+ *  copy in Applications, Check again, Download installer, or nothing when only the person or an
+ *  administrator can fix it. Its reason stays on the banner while the move is still required, and the
+ *  next completed update check starts over at Move. */
+let moveNext: "move" | "open" | "refresh" | "installer" | "none" = "move";
+let moveReason = "";
+/** The last move refusal's code, so a second confirmation failure in a row gets its own step. */
+let lastMoveFailure: string | undefined;
+const MOVE_LABELS = { move: "Move to Applications", open: "Open Cotal from Applications", refresh: "Check again", installer: "Download installer", none: "" } as const;
+/** The code a failed move or open answered with, read before it becomes a view. */
+const movedCode = (error: unknown): string | undefined => /^([A-Z_]+):/.exec(error instanceof Error ? error.message : String(error))?.[1];
+/** A move or open from setup or Repair failed: its own screen, with a repeated confirmation failure named. */
+function setupMoveFailed(error: unknown): void {
+  const failure = moveFailure(error, lastMoveFailure);
+  lastMoveFailure = movedCode(error);
+  refusal(failure);
+}
 /** A Move to Applications started from the main-screen banner is still copying. */
 let bannerMoving = false;
 const busyCheckMessage = "Finish the current operation, then check for updates again.";
@@ -172,6 +189,8 @@ async function checkAppUpdates(manual = false): Promise<void> {
   let interval = APP_CHECK_RETRY;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_check", { manual });
+    // A completed check starts the move over: whatever stopped the last one may be fixed now.
+    moveNext = "move"; moveReason = "";
     if (appUpdate.phase === "unconfigured") interval = 86_400_000;
     else if (["current", "available", "ready"].includes(appUpdate.phase)) interval = APP_CHECK_INTERVAL;
     if (appUpdate.phase === "current" && (appliedUpdate?.phase === "failed" || appliedUpdate?.target !== appVersion)) appliedUpdate = undefined;
@@ -305,7 +324,13 @@ function renderSettings(): void {
   const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
-  el("move-update").hidden = !moveRequired;
+  // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
+  // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
+  // has no step this window can take. Its reason stays on the banner in every case.
+  const moveShown = moveRequired && moveNext !== "none";
+  const moveLabel = MOVE_LABELS[moveNext];
+  el("move-update").hidden = !moveShown;
+  text("move-update", moveLabel);
   // The banner offers the same action as Settings. Where the built-in updater runs (macOS and Windows) the
   // installer is offered only while the newest release is still being prepared: otherwise it is Restart to
   // update, Move to Applications for a temporary copy, or no action while the verified download is still
@@ -314,10 +339,11 @@ function renderSettings(): void {
   // While the newest release is still being prepared the updater has nothing to install yet, so the banner
   // says what Settings says and offers the installer Settings offers.
   const preparing = selfUpdating && appUpdate?.phase === "preparing";
-  const bannerAction = moveRequired ? "move" : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
-  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired ? `Cotal ${latest} is available. Move Cotal to Applications to update it.` : `Cotal ${latest} is available.`);
+  const bannerAction = moveRequired ? moveShown ? "move" : undefined : canRestart ? "restart" : selfUpdating && !preparing ? undefined : "download";
+  text("update-banner-copy", !latest ? "" : bannerMoving ? "Moving Cotal to Applications…" : preparing ? "The newest release is still being prepared." : selfUpdating && appUpdate?.phase === "downloading" ? `Cotal ${latest} is downloading.` : moveRequired && moveReason ? `Cotal ${latest} is available. ${moveReason}` : moveShown ? `Cotal ${latest} is available. ${moveNext === "open" ? "Open Cotal from Applications" : "Move Cotal to Applications"} to update it.` : `Cotal ${latest} is available.`);
   el("update-restart").hidden = bannerAction !== "restart";
   el("update-move").hidden = bannerAction !== "move";
+  text("update-move", moveLabel);
   el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
   for (const id of ["restart-update", "move-update", "update-restart", "update-move"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
@@ -1017,12 +1043,14 @@ function closeRepair(): void {
   repairPlan = undefined; el("repair-panel").hidden = true; el("connection-description").hidden = false;
   showStage(stage);
 }
-/** A button that sends the person where only they can act: sign in, update, the installer, or a fresh status read. */
+/** A button that sends the person where only they can act: sign in, update, the installer, a move to
+ *  Applications, or a fresh status read. */
 function repairFollowUp(next: RepairRowAction | "refresh"): void {
   closeRepair();
   if (next === "sign-in") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
   else if (next === "update") { openSettings(); void settingsAction({ op: "update-check" }); }
   else if (next === "reinstall") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
+  else if (next === "move") void invoke("move_to_applications").then(() => { lastMoveFailure = undefined; }, error => setupMoveFailed(error));
   else {
     // A problem the last status read raised is read again from scratch, as the Try again button does.
     if (statusProblem) clearDetails();
@@ -1065,7 +1093,7 @@ el("repair-apply").addEventListener("click", () => {
   const plan = repairPlan;
   if (!plan || busy) return;
   if (repairDone || repairFailedDigest === plan.digest || !plan.steps.some(step => step.outcome === "fix")) {
-    repairFollowUp(repairDone ? "refresh" : signInNeeded(plan) ? "sign-in" : updateNeeded(plan) ? "update" : reinstallNeeded(plan) ? "reinstall" : "refresh");
+    repairFollowUp(repairDone ? "refresh" : signInNeeded(plan) ? "sign-in" : updateNeeded(plan) ? "update" : reinstallNeeded(plan) ? "reinstall" : moveNeeded(plan) ? "move" : "refresh");
     return;
   }
   void action(() => applyRepair(plan));
@@ -1480,6 +1508,10 @@ el("recover").addEventListener("click", () => {
     if (!ready) throw new Error("The background service is not ready.");
     notice("");
   });
+  // The space rides along so the copy reopened from Applications continues the setup the person chose.
+  else if (recovery === "move") void invoke("move_to_applications", { forSetup: selectedSpace() || undefined }).then(() => { lastMoveFailure = undefined; }, error => setupMoveFailed(error));
+  // Opens the copy already in Applications and quits this one; that copy is never replaced.
+  else if (recovery === "open") void invoke("open_installed_app").then(() => { lastMoveFailure = undefined; }, error => setupMoveFailed(error));
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
 async function startStoppedService(): Promise<void> {
@@ -1805,14 +1837,28 @@ async function settingsAction(body: Request): Promise<void> {
 }
 async function moveForUpdate(button: string): Promise<void> {
   if (el<HTMLButtonElement>(button).disabled || !appUpdate?.moveRequired) return;
+  if (moveNext === "refresh") { await manualUpdateCheck(); return; }
+  if (moveNext === "installer") { await openInstaller(); return; }
   const fromBanner = !settingsOpen;
   appMoveRunning = true;
   // Copying the whole app takes a while: the person sees it where they pressed the button.
   bannerMoving = fromBanner;
   text("settings-message", "Moving Cotal to Applications…");
   renderSettings();
-  try { await invoke("move_to_applications", { forUpdate: true }); text("settings-message", ""); }
-  catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
+  try { await invoke(moveNext === "open" ? "open_installed_app" : "move_to_applications", moveNext === "open" ? {} : { forUpdate: true }); text("settings-message", ""); lastMoveFailure = undefined; }
+  catch (error) {
+    const failure = moveFailure(error, lastMoveFailure);
+    let message: string;
+    if (failure instanceof DaemonRefusal) {
+      const view = refusalView(failure.code);
+      lastMoveFailure = movedCode(error);
+      moveNext = view.action === "open" || view.action === "move" || view.action === "refresh" || view.action === "installer" ? view.action : "none";
+      message = moveReason = view.description;
+    }
+    else message = error instanceof Error ? error.message : String(error);
+    text("settings-message", message);
+    if (fromBanner) notice(message, true);
+  }
   finally { appMoveRunning = false; bannerMoving = false; renderSettings(); }
 }
 el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
@@ -1911,6 +1957,9 @@ async function start(): Promise<void> {
   try {
     await startPresence(notice, { settings: openSettings, dashboard: () => openDashboard(true), repair: () => { if (!busy) { selectView("view-connection"); void action(openRepair); } } });
     await listen("desktop-stop-service", () => { if (!stopNames) void stopBackgroundService(); });
+    // Set only when the person chose Connect, got TRANSIENT_LOCATION and chose Move to Applications. The
+    // launch offer's move, or `--relocated` typed by hand, carries no record and continues nothing.
+    const relocated = await invoke<string | null>("take_relocated_setup").catch(() => null) ?? undefined;
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
     const info = await request({ op: "about" }); appVersion = String(info.version);
     appPlatform = String(info.platform); appArch = String(info.arch);
@@ -1944,10 +1993,16 @@ async function start(): Promise<void> {
     catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
     void checkAppUpdates();
     await refresh();
+    // The move reopens this app from Applications before the service exists.
+    if (relocated && !ready) {
+      await startService();
+      await refresh();
+    }
     if (ready) {
       await spaces(false);
       if (selectedSpace()) { if (!linked && !isSignedOutComputerAccount(computerAccount)) showStage("connect"); await refresh(); }
       else if (!linked && !isSignedOutComputerAccount(computerAccount) && el<HTMLSelectElement>("space").options.length > 1) showStage("connect");
+      if (relocated && !linked && !isSignedOutComputerAccount(computerAccount) && selectedSpace() === relocated && !connected()) el<HTMLButtonElement>("connect").click();
     }
   } catch (error) {
     if (error instanceof DaemonRefusal && error.code === "SETUP_INTERRUPTED") text("machine-details", "Computer information is unavailable while setup is incomplete.");
