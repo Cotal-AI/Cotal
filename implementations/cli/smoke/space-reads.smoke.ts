@@ -451,6 +451,19 @@ for (let i = 0; i < 50; i++) {
 }
 checkConfigScope(LIVE);
 
+if (process.platform === "linux" || process.platform === "darwin") {
+  const space = "pid-override", root = mkdtempSync(join(home, "pid-override-")), path = join(root, ".cotal", "nats.pid");
+  mkdirSync(path, { recursive: true });
+  recordMesh({ space, root, server: DEAD, mode: "open", origin: "up", ts: new Date().toISOString() });
+  const registered = json(["ps", "--space", space, "--server", `${DEAD}/`]);
+  check("an equivalent recorded address keeps its broker PID conflict", registered.status === 2 && registered.env?.error?.cause?.code === "EISDIR", shown(registered));
+  for (const command of ["ps", "history"]) {
+    const r = json([command, "--space", space, "--server", LIVE]);
+    check(`${command} checks the override's JetStream capability despite the recorded broker PID conflict`, r.status === 2 && r.env?.error?.message.includes(LIVE) && r.env.error.message.includes("does not have JetStream enabled"), shown(r));
+  }
+  removeMesh(space);
+}
+
 // This broker answers NATS connections but does not run JetStream. Use the real watch CLI and
 // keep the loopback collector responsive while the command exits.
 {
