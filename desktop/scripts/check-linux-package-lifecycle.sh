@@ -245,6 +245,47 @@ if [[ $mode == fixed ]]; then
   install_version 1.0.3
   [[ $(installed) == 1.0.3 && ! -L /etc/apt/sources.list.d/cotal-desktop.sources && ! -L /etc/yum.repos.d/cotal-desktop.repo && ! -L /etc/systemd/system/timers.target.wants/$timer && ! -e $state && ! -e /usr/share/keyrings/cotal-archive.asc ]]
   [[ $(systemctl show -p ActiveState --value "$timer") == inactive ]]
-  remove_package
   echo "PASS $kind: installer-only crossgrade cleaned updater links"
+  fixture 1.0.4
+  install_version 1.0.4
+  [[ $(installed) == 1.0.4 && -d $state && ! -e $state/automatic-off ]]
+  if ! systemctl is-enabled "$timer"; then
+    echo "FAIL $kind: installer-only upgrade did not enable the timer although the switch is On" >&2
+    exit 1
+  fi
+  for _ in {1..50}; do systemctl is-active --quiet "$timer" && break; sleep .1; done
+  systemctl is-active --quiet "$timer"
+  echo "PASS $kind: installer-only upgrade enabled and started the timer"
+  remove_package
+  assert_removed
+  if [[ $kind == deb ]]; then
+    [[ $(dpkg-query -W -f='${db:Status-Status}' cotal) == config-files ]]
+    install_version 1.0.4
+    systemctl is-enabled --quiet "$timer"
+    remove_package
+    dpkg --purge cotal
+    assert_removed
+    echo 'PASS deb: reinstall without purge enabled the timer and final purge left no updater files'
+  fi
+  fresh_install 1.0.3
+  systemctl mask "$timer"
+  install_version 1.0.4
+  [[ $(installed) == 1.0.4 && $(systemctl is-enabled "$timer" || :) == masked ]]
+  [[ ! -L /etc/systemd/system/timers.target.wants/$timer ]]
+  remove_package
+  [[ $(systemctl is-enabled "$timer" || :) == masked ]]
+  systemctl unmask "$timer"
+  assert_removed
+  if [[ $kind == deb ]]; then dpkg --purge cotal; fi
+  echo "PASS $kind: first updater setup respected the existing administrator mask"
+
+  touch "$state"
+  install_version 1.0.4
+  [[ $(installed) == 1.0.4 && -f $state ]]
+  [[ ! -L /etc/systemd/system/timers.target.wants/$timer ]]
+  rm -- "$state"
+  remove_package
+  if [[ $kind == deb ]]; then dpkg --purge cotal; fi
+  assert_removed
+  echo "PASS $kind: unavailable updater state did not fail the package transaction"
 fi

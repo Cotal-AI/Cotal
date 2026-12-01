@@ -242,7 +242,7 @@ Turning off **Install updates automatically** does not remove **Restart to updat
 opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 The app relaunches after replacement, then waits for the target background service and ready
 inventories before reporting success. A Linux package configured for signed repository updates installs them through the system package manager. In that build the switch applies to the whole computer. Turning it off still lets Cotal check for a new version. A package update leaves the background service and running agents alone. Choose **Restart to update** to reopen the app on the installed version. Linux builds without a configured repository still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
-If the Linux updater cannot run or an update fails, Settings offers **Download update** or **Open release page**. Package upgrades preserve the administrator's timer setting.
+If the Linux updater cannot run or an update fails, Settings offers **Download update** or **Open release page**. After a failure, **Check again** checks for updates without installing. The first upgrade from an installer-only build sets up the timer unless an administrator has masked or replaced it. Later upgrades preserve the timer and switch settings.
 There is no automatic rollback.
 The app does not change a separately installed command line.
 

@@ -19,7 +19,7 @@ timer=/usr/lib/systemd/system/cotal-package-update.timer
 wants=/etc/systemd/system/timers.target.wants/cotal-package-update.timer
 state=/var/lib/cotal-package-update
 if [ ! -f /usr/lib/Cotal/package-update ]; then
-  if [ -d "$state" ]; then touch "$state/removing" || exit $?; fi
+  if [ -d "$state" ]; then touch "$state/removing" || :; fi
   unlink_owned /etc/apt/sources.list.d/cotal-desktop.sources /usr/lib/Cotal/cotal-system.sources
   unlink_owned /etc/yum.repos.d/cotal-desktop.repo /usr/lib/Cotal/cotal.repo
   unlink_owned "$wants" "$timer"
@@ -35,13 +35,17 @@ if [ ! -f /usr/lib/Cotal/package-update ]; then
   exit 0
 fi
 [ -r /usr/share/keyrings/cotal-archive.asc ] && [ ! -e /run/ostree-booted ] || exit 0
-install -d -m 755 "$state" || exit $?
+first_setup=no
+if [ ! -d "$state" ]; then
+  # A first updater setup can be an upgrade from an installer-only package.
+  install -d -m 755 "$state" || exit 0
+  first_setup=yes
+fi
 rm -f -- "$state/removing"
 link_source /usr/lib/Cotal/cotal-system.sources /etc/apt/sources.list.d/cotal-desktop.sources
 link_source /usr/lib/Cotal/cotal.repo /etc/yum.repos.d/cotal-desktop.repo
 if [ -d /run/systemd/system ]; then systemctl daemon-reload || :; fi
-# Debian passes the previous configured version; RPM passes the number of copies after install.
-case "$1:${2:-}" in configure: | 1:) ;; *) exit 0 ;; esac
+[ "$first_setup" = yes ] || exit 0
 case "$(systemctl is-enabled cotal-package-update.timer 2>/dev/null || :)" in masked*) exit 0 ;; esac
 if [ -f "$timer" ] && [ ! -L "$wants" ] && [ ! -e "$wants" ] &&
   [ ! -e /etc/systemd/system/cotal-package-update.timer ] && [ ! -L /etc/systemd/system/cotal-package-update.timer ] &&

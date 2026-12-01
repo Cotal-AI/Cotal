@@ -32,6 +32,7 @@ export function nativeStub(scenario) {
         state.appChecks = [...(state.appChecks ?? []), { manual: args?.manual === true }];
         if (state.nativeCheckError) throw new Error("Native check unavailable");
         if (state.nativeCheckPending) await new Promise(() => {});
+        if (args?.manual && state.manualCheckResult) state.appUpdate = state.manualCheckResult;
         return state.appUpdate ?? { phase: "unconfigured" };
       }
       if (command === "app_update_receipt") return state.appReceipt;
@@ -1103,13 +1104,13 @@ export const scenarios = [
     name: `linux-signed-package-${phase}${asset ? "" : "-release-page"}`,
     state: { installed: true, signedIn: true, connected: true, platform: "linux", arch: "x64", linuxPackage: "rpm", autoUpdates: true, update, linuxFeedVersion: "0.161.0",
       releaseAssets: asset ? [{ name: "Cotal-0.161.0-1.x86_64.rpm", url: "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal-0.161.0-1.x86_64.rpm" }] : [],
-      appUpdate: { phase, reason: phase === "failed" ? "Another software update is running." : "Automatic updates need DNF on this Linux system." } },
+      appUpdate: { phase, reason: phase === "failed" ? "Another software update is running." : "Automatic updates need DNF on this Linux system." }, manualCheckResult: { phase: "current" } },
     act: async page => { await page.click("#view-settings"); },
     expect: async page => {
       await page.waitForFunction(expected => document.querySelector("#settings-update-summary").dataset.updateState === expected, phase);
       assert.equal(await page.locator("#settings-download-row").isVisible(), true);
       assert.equal(await page.locator("#restart-update").isVisible(), false);
-      assert.equal(await page.locator("#check-updates").isVisible(), false);
+      assert.equal(await page.locator("#check-updates").isVisible(), phase === "failed", "only an unsupported updater hides Check again");
       await page.getByRole("button", { name: asset ? "Download update" : "Open release page" }).click();
       await page.waitForFunction(() => window.__renderState.browserOpens === 1);
       const state = await page.evaluate(() => window.__renderState);
@@ -1117,6 +1118,15 @@ export const scenarios = [
         ? "https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/Cotal-0.161.0-1.x86_64.rpm"
         : "https://github.com/Cotal-AI/Cotal/releases/tag/v0.161.0");
       assert.deepEqual(state.appApplies ?? [], []);
+      if (phase === "failed") {
+        assert.deepEqual(state.appChecks.filter(check => check.manual), []);
+        await page.getByRole("button", { name: "Check again" }).click();
+        await page.waitForFunction(() => document.querySelector("#settings-update-summary").dataset.updateState === "current");
+        const recovered = await page.evaluate(() => window.__renderState);
+        assert.deepEqual(recovered.appChecks.filter(check => check.manual), [{ manual: true }]);
+        assert.deepEqual(recovered.appApplies ?? [], []);
+        assert.equal(await page.locator("#settings-download-row").isVisible(), false);
+      }
     },
   })),
 

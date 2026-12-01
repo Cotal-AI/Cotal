@@ -379,7 +379,7 @@ function renderSettings(): void {
   preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : updateStatus?.notify !== false;
   preference.disabled = busy || unknownPreference;
   el("update-preference-switch").hidden = unknownPreference;
-  el("check-updates").hidden = manualLinux;
+  el("check-updates").hidden = linuxPackageUpdater() && appUpdate?.phase === "unsupported";
   text("check-updates", appUpdaterConfigured() && (autoUpdates === "unreadable" || (linuxPackageUpdater() && appUpdate?.phase === "failed")) ? "Check again" : "Check now");
   const offered = offeredVersion();
   const available = appVersion && newerVersion(offered, appVersion);
