@@ -31,6 +31,7 @@ import {
   type FlagSpec,
   type FlagValues,
   type ParsedArgs,
+  conversationRetireReason,
 } from "@cotal-ai/core";
 import { activateTerminalSeat, defaultPersonaRef, homeCotalDir, issueTerminalSeat, resolveTargetOrThrow, retireTerminalSeat, type MeshTarget } from "@cotal-ai/workspace";
 import { withProvisioner } from "../lib/provisioner.js";
@@ -119,7 +120,7 @@ export async function appIdentity(args: ParsedArgs): Promise<void> {
       return reply({ ok: true, env: {} });
     }
     if (verb === "retire-session" && args.positionals.length === 1 && values.session) {
-      await retireUserAppSession(values.session);
+      await retireUserAppSession(values.session, hostRetireReason());
       return reply({ ok: true, env: {} });
     }
     if (verb === "reap" && args.positionals.length === 1) return reply(await reap(values));
@@ -286,9 +287,15 @@ async function provisionLocalLocked(t: MeshTarget, name: string, session: string
 
 async function retire(values: FlagValues<typeof appIdentityFlags>): Promise<{ ok: true } | AppIdentityReply> {
   if (!values.dir) return { ok: false, error: "retire needs --dir <dir>" };
-  if (isUserAppDir(values.dir)) await retireUserApp(values.dir);
+  if (isUserAppDir(values.dir)) await retireUserApp(values.dir, hostRetireReason());
   else await retireLocalAppIdentity(values.dir);
   return { ok: true };
+}
+
+/** The native host states why it retires in the environment, which an earlier CLI ignores, rather
+ *  than in a flag, which its strict parse would refuse. An unknown value reads as absent. */
+function hostRetireReason() {
+  return conversationRetireReason(process.env.COTAL_CONVERSATION_RETIRE_REASON);
 }
 
 /** On a signed-in mesh, retire the saved conversations whose server process has exited. The

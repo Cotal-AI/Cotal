@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { basename, isAbsolute } from "node:path";
 import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_TOOLS, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost, type HookEvent, type NativeTurnParticipationLease } from "@cotal-ai/connector-core";
-import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
+import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationRetireReason, ConversationSelection } from "@cotal-ai/core";
 import { createClaudeHandle, type ClaudeHooks } from "./hooks.js";
 import { createClaudeEventPlane } from "./claude-events.js";
 import { createBoundClaudeTranscriptSource } from "./agui-source.js";
@@ -60,13 +60,16 @@ interface Held {
   stopped?: boolean;
   /** Why the last retirement of a stopped connection did not finish. */
   unfinished?: string;
+  /** Why the first close attempt retired, which a retry states again. */
+  why?: ConversationRetireReason;
 }
 
-async function closeApproval(h: Held, call: (args: string[]) => Promise<Reply>, retire: (dir?: string) => Promise<void>): Promise<void> {
+async function closeApproval(h: Held, call: (args: string[], why?: ConversationRetireReason) => Promise<Reply>, retire: (dir?: string, why?: ConversationRetireReason) => Promise<void>): Promise<void> {
+  const why = h.retireRequested || !h.resumable ? h.why ??= h.retireRequested ? "disconnect" : "exit" : undefined;
   if (h.retireRequested && h.retireSession && h.session) {
-    const reply = await call(["retire-session", "--session", h.session]);
+    const reply = await call(["retire-session", "--session", h.session], why);
     if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
-  } else if (h.retireRequested || !h.resumable) await retire(h.dir);
+  } else if (h.retireRequested || !h.resumable) await retire(h.dir, why);
   else if (h.releaseProofless && h.dir) {
     const reply = await call(["release", "--dir", h.dir]);
     if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
@@ -143,10 +146,11 @@ function launchEnv(base: NodeJS.ProcessEnv, printed: Record<string, string>): No
   return { ...env, ...printed };
 }
 
-function identityCall(o: AppHostOptions, args: string[]): Promise<Reply> {
+function identityCall(o: AppHostOptions, args: string[], why?: ConversationRetireReason): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const cotal = o.cotal();
-    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd: o.cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
+    const env = why ? { ...o.env, COTAL_CONVERSATION_RETIRE_REASON: why } : o.env;
+    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd: o.cwd, env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
       try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
       catch {
         const diagnostic = args[0] === "provision" && typeof error?.code === "number"
@@ -161,7 +165,8 @@ function identityCall(o: AppHostOptions, args: string[]): Promise<Reply> {
 export function createAppHost(o: AppHostOptions): AppHost {
   const held = new Map<string, Held>();
   const bindings = new Map<string, NativeBinding>();
-  const pending = new Map<string, string>();
+  /** Retirements that did not finish, by session, with the reason their first attempt stated. */
+  const pending = new Map<string, { dir: string; why: ConversationRetireReason }>();
   const watches = new Map<string, Watch>();
   // A native refusal notice carries no server text. Reading its approval handle returns this
   // saved explanation without issuing another request or asking for another approval.
@@ -177,10 +182,10 @@ export function createAppHost(o: AppHostOptions): AppHost {
   let reaping: Promise<void> | undefined;
   let reapAgain = false;
   let reapSpace: string | undefined;
-  const plumbing = (args: string[]) => identityCall(o, args);
-  const retire = async (dir?: string): Promise<void> => {
+  const plumbing = (args: string[], why?: ConversationRetireReason) => identityCall(o, args, why);
+  const retire = async (dir?: string, why?: ConversationRetireReason): Promise<void> => {
     if (!dir) return;
-    const reply = await plumbing(["retire", "--dir", dir]);
+    const reply = await plumbing(["retire", "--dir", dir], why);
     if (!reply.ok) throw new Error(("error" in reply && reply.error) || "identity retirement is unconfirmed");
   };
   // Retiring other conversations' dead identities runs after a connection and never delays one. A
@@ -271,7 +276,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     if (prior) await close(prior[0]);
     const previous = context ? pending.get(context) : undefined;
     if (previous) {
-      try { await retire(previous); }
+      try { await retire(previous.dir, previous.why); }
       catch (error) { throw new Error(`this conversation's previous identity cleanup is not finished: ${reason(error)}. Call cotal_connect again to retry it`); }
       pending.delete(context!);
     }
@@ -283,8 +288,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
       stopWatch(context!);
       // Only a transient identity is tracked here. Signed-in approvals stay in the CLI's records.
       if (watched.issued) {
-        try { await retire(watched.issued); }
-        catch (error) { pending.set(context!, watched.issued); throw error; }
+        try { await retire(watched.issued, "replaced"); }
+        catch (error) { pending.set(context!, { dir: watched.issued, why: "replaced" }); throw error; }
       }
     }
     if (context) refusals.delete(context);
@@ -337,8 +342,8 @@ export function createAppHost(o: AppHostOptions): AppHost {
     } catch (error) {
       await closePlane(plane);
       await agent?.stop().catch(() => {});
-      try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir); }
-      catch { if (context && dir) pending.set(context, dir); }
+      try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir, "startup-failed"); }
+      catch { if (context && dir) pending.set(context, { dir, why: "startup-failed" }); }
       throw error;
     }
   };
@@ -405,7 +410,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
         const w = stopWatch(session);
         if (w?.issued) {
           const dir = w.issued;
-          await serial(() => retire(dir)).catch(() => pending.set(session, dir));
+          await serial(() => retire(dir, "exit")).catch(() => pending.set(session, { dir, why: "exit" }));
         }
       }
     },
@@ -414,7 +419,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       const unclaimed = [...watches.keys()].flatMap((session) => stopWatch(session)?.issued ?? []);
       const results = await Promise.allSettled([...held.keys()].map((id) => close(id, true)));
       for (const dir of unclaimed) {
-        try { await serial(() => retire(dir)); } catch (error) { results.push({ status: "rejected", reason: error }); }
+        try { await serial(() => retire(dir, "exit")); } catch (error) { results.push({ status: "rejected", reason: error }); }
       }
       if (results.some((r) => r.status === "rejected") || pending.size)
         throw new Error("some personal identities have pending cleanup; their saved lifecycle records were retained");

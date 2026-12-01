@@ -27,6 +27,7 @@ import type {
   RemoteRunAttemptResult,
 } from "./remote-manager-authority.js";
 import type { ConversationSelection } from "./conversation-selection.js";
+import type { ConversationRetireReason } from "./conversation-retire-reason.js";
 import { assertLifecycleToken } from "./subjects.js";
 
 /** Who holds one managed lifecycle, recorded on its managed-agent grant row by the writer that
@@ -431,12 +432,14 @@ export interface AuthProvider extends Extension {
    * caller validates the selected registration and endpoint before this call. The provider keeps
    * the proof private, refuses non-HTTPS destinations and redirects, and performs one request only.
    * A transport failure is an unknown outcome; callers retain their original request and secret.
-   * The status is returned with the body because pending retirement is not completed cleanup. */
+   * The status is returned with the body because pending retirement is not completed cleanup.
+   * A DELETE with `reason` carries it in the `Cotal-Conversation-Retire-Reason` header. */
   requestConversationIdentity?(opts: {
     url: string;
     idpUrl: string;
     method: "POST" | "DELETE";
     body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection };
+    reason?: ConversationRetireReason;
   }): Promise<{ status: number; body: unknown }>;
   /**
    * CLIENT side of a REMOTE mesh's one-time enrollment redeem: GET the secret-bearing enrollment

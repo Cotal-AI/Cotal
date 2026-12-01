@@ -8,7 +8,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appIdentityDiagnostic, ApprovalRequired, configFromEnv, eventPlaneArmed, GATEWAY_TOOLS, JsonlFileSource, MeshAgent, NameTaken, type GatewayConnection, type GatewayHost } from "@cotal-ai/connector-core";
-import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationSelection } from "@cotal-ai/core";
+import type { ConversationApprovalPending, ConversationGrant, ConversationPending, ConversationRetireReason, ConversationSelection } from "@cotal-ai/core";
 import type { CodexThreadFacts } from "./native-queue.js";
 import { startCodexPersonalEvents, type CodexPersonalEvents } from "./personal-events.js";
 
@@ -51,13 +51,16 @@ interface Held {
   closing?: Promise<boolean>;
   stopped?: boolean;
   unfinished?: string;
+  /** Why the first close attempt retired, which a retry states again. */
+  why?: ConversationRetireReason;
 }
 
-async function closeApproval(h: Held, call: (args: string[]) => Promise<Reply>, retire: (dir?: string) => Promise<void>): Promise<void> {
+async function closeApproval(h: Held, call: (args: string[], why?: ConversationRetireReason) => Promise<Reply>, retire: (dir?: string, why?: ConversationRetireReason) => Promise<void>): Promise<void> {
+  const why = h.retireRequested || !h.resumable ? h.why ??= h.retireRequested ? "disconnect" : "exit" : undefined;
   if (h.retireRequested && h.retireSession) {
-    const reply = await call(["retire-session", "--session", h.thread]);
+    const reply = await call(["retire-session", "--session", h.thread], why);
     if (!reply.ok) throw new Error(("error" in reply && reply.error) || "conversation approval retirement is unconfirmed");
-  } else if (h.retireRequested || !h.resumable) await retire(h.dir);
+  } else if (h.retireRequested || !h.resumable) await retire(h.dir, why);
   else if (h.releaseProofless && h.dir) {
     const reply = await call(["release", "--dir", h.dir]);
     if (!reply.ok) throw new Error(("error" in reply && reply.error) || "proofless credential cleanup is unconfirmed");
@@ -115,10 +118,11 @@ function launchEnv(base: NodeJS.ProcessEnv, printed: Record<string, string>): No
   return { ...env, ...printed };
 }
 
-function identityCall(o: CodexPersonalHostOptions, args: string[], cwd: string): Promise<Reply> {
+function identityCall(o: CodexPersonalHostOptions, args: string[], cwd: string, why?: ConversationRetireReason): Promise<Reply> {
   return new Promise((resolve, reject) => {
     const cotal = o.cotal();
-    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd, env: o.env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
+    const env = why ? { ...o.env, COTAL_CONVERSATION_RETIRE_REASON: why } : o.env;
+    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { cwd, env, timeout: PLUMBING_MS, windowsHide: true }, (error, stdout, stderr) => {
       try { resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "") as Reply); }
       catch { reject(new Error((args[0] === "provision" && typeof error?.code === "number" ? appIdentityDiagnostic(stderr) : undefined)
         ?? "the Cotal CLI did not return an identity result; any saved request was retained for recovery")); }
@@ -130,8 +134,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
   const held = new Map<string, Held>();
   const watches = new Map<string, Watch>();
   const refusals = new Map<string, { name: string; id: string; error: string }>();
-  /** Identities whose retirement did not finish, by thread. */
-  const pending = new Map<string, string>();
+  /** Identities whose retirement did not finish, by thread, with the reason their first attempt stated. */
+  const pending = new Map<string, { dir: string; why: ConversationRetireReason }>();
   const watch = o.watch ?? WATCH;
   /** The one thread this server serves: Codex starts one server per thread. */
   let served: string | undefined;
@@ -144,10 +148,10 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     return next;
   };
   let reaping: Promise<void> | undefined;
-  const plumbing = (args: string[], cwd: string) => identityCall(o, args, cwd);
-  const retire = async (dir: string | undefined, cwd: string): Promise<void> => {
+  const plumbing = (args: string[], cwd: string, why?: ConversationRetireReason) => identityCall(o, args, cwd, why);
+  const retire = async (dir: string | undefined, cwd: string, why?: ConversationRetireReason): Promise<void> => {
     if (!dir) return;
-    const reply = await plumbing(["retire", "--dir", dir], cwd);
+    const reply = await plumbing(["retire", "--dir", dir], cwd, why);
     if (!reply.ok) throw new Error(("error" in reply && reply.error) || "identity retirement is unconfirmed");
   };
   // Retiring other conversations' dead identities runs after a connection and never delays one.
@@ -223,7 +227,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     lastCwd = facts.cwd;
     const previous = pending.get(thread);
     if (previous) {
-      try { await retire(previous, facts.cwd); }
+      try { await retire(previous.dir, facts.cwd, previous.why); }
       catch (error) { throw new Error(`this conversation's previous identity cleanup is not finished: ${reason(error)}. Call cotal_connect again to retry it`); }
       pending.delete(thread);
     }
@@ -234,8 +238,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       stopWatch(thread);
       // An approved replay may have issued an identity the conversation never claimed.
       if (watched.issued) {
-        try { await retire(watched.issued, facts.cwd); }
-        catch (error) { pending.set(thread, watched.issued); throw error; }
+        try { await retire(watched.issued, facts.cwd, "replaced"); }
+        catch (error) { pending.set(thread, { dir: watched.issued, why: "replaced" }); throw error; }
       }
     }
     refusals.delete(thread);
@@ -275,8 +279,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     } catch (error) {
       await events?.stop().catch(() => {});
       await agent?.stop().catch(() => {});
-      try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir, facts.cwd); }
-      catch { if (dir) pending.set(thread, dir); }
+      try { if (!reply.env.COTAL_BEARER_CMD) await retire(dir, facts.cwd, "startup-failed"); }
+      catch { if (dir) pending.set(thread, { dir, why: "startup-failed" }); }
       throw error;
     }
   };
@@ -294,7 +298,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       }
       try {
         if (h.retireRequested) stopWatch(h.thread);
-        await closeApproval(h, (args) => plumbing(args, lastCwd), (dir) => retire(dir, lastCwd));
+        await closeApproval(h, (args, why) => plumbing(args, lastCwd, why), (dir, why) => retire(dir, lastCwd, why));
       }
       catch (error) { h.unfinished = reason(error); throw new Error(unfinished(id, h.unfinished)); }
       held.delete(id);
@@ -333,8 +337,8 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       for (const thread of [...watches.keys()]) { const w = stopWatch(thread); if (w?.issued) issued.push(w.issued); }
       const results = await Promise.allSettled([...held.keys()].map((id) => close(id, true)));
       // Finish requested cleanup and release transient identities. Signed-in approvals stay saved.
-      for (const dir of [...issued, ...pending.values()]) {
-        try { await serial(() => retire(dir, lastCwd)); } catch { results.push({ status: "rejected", reason: dir }); }
+      for (const { dir, why } of [...issued.map((dir) => ({ dir, why: "exit" as const })), ...pending.values()]) {
+        try { await serial(() => retire(dir, lastCwd, why)); } catch { results.push({ status: "rejected", reason: dir }); }
       }
       if (results.some((r) => r.status === "rejected"))
         throw new Error("some personal identities have pending cleanup; their saved lifecycle records were retained");

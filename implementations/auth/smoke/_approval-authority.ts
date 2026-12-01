@@ -56,6 +56,9 @@ export interface ApprovalAuthority {
   readonly requests: ReadonlyMap<string, FixtureRequest>;
   readonly counts: { posts: number; issues: number; deletes: number; foreignDeletes: number; resumeProbes: number; retirementAttempts: number };
   readonly childRenewals: { issued: number; refused?: string };
+  /** The `Cotal-Conversation-Retire-Reason` header of every retirement DELETE, `null` when absent.
+   *  Recorded only: the fixture retires on every reason exactly as without one. */
+  readonly retireReasons: (string | null)[];
   /** `slow` retirements each answer after 35 s, past the client's own request deadline. */
   readonly retirement: { driverRan: boolean; slow: number; served: number };
   /** Temporarily stop advertising resume or answering retirement for a live test. */
@@ -96,6 +99,7 @@ export async function startApprovalAuthority(o: { home: string; human: string })
   const refusedNames = new Map<string, { space: string; digest: string }>();
   const counts = { posts: 0, issues: 0, deletes: 0, foreignDeletes: 0, resumeProbes: 0, retirementAttempts: 0 };
   const childRenewals: ApprovalAuthority["childRenewals"] = { issued: 0 };
+  const retireReasons: (string | null)[] = [];
   const retirement = { driverRan: true, slow: 0, served: 0 };
   const availability: ApprovalAuthority["availability"] = { resume: true, retirement: true, humanSession: true };
   let base = "";
@@ -214,6 +218,8 @@ export async function startApprovalAuthority(o: { home: string; human: string })
       }
       if (req.method === "DELETE" && route[2]) {
         counts.retirementAttempts++;
+        const reason = req.headers["cotal-conversation-retire-reason"];
+        retireReasons.push(typeof reason === "string" ? reason : null);
         if (!availability.humanSession) return send(401, { error: "session revoked" });
         if (!availability.retirement) return send(503, { error: "retirement unavailable" });
         const row = [...requests.values()].find((r) => r.space === at && r.actor === route[2] && url.searchParams.get("lifecycleUid") === r.lifecycleUid);
@@ -231,7 +237,7 @@ export async function startApprovalAuthority(o: { home: string; human: string })
   base = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
   return {
-    base, caFile, requests, counts, childRenewals, retirement, availability,
+    base, caFile, requests, counts, childRenewals, retireReasons, retirement, availability,
     addMesh(m) {
       const userAuth = { ...m.userAuth, endpoints: { url: `${base}/s/${m.space}` } };
       meshes.set(m.space, { owner: m.owner, exchange: m.exchange, local: m.local, bundle: {

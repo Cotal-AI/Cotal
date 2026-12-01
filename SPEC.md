@@ -54,6 +54,17 @@ when retirement is complete, including an exact retry. HTTP 202 with the same co
 the current `phase` and `"complete": false` means cleanup is still pending. Retirement MUST
 prevent later resume. Sign-out reports unconfirmed retirements rather than claiming they succeeded.
 
+A client may state why it retires in the `Cotal-Conversation-Retire-Reason` request header on that
+DELETE. The value is one of `exit` (the host process or its native session ended), `disconnect` (the
+person or the agent called `cotal_disconnect`), `logout` (sign-out), `replaced` (another name,
+selection or space replaced an unclaimed identity), `reap` (cleanup of a consumer that is gone) or
+`startup-failed` (the connection did not start after issuance). A retry of an unfinished retirement
+sends the reason its first attempt stated. The header is the client's own statement: it is not a
+permission and proves nothing. An authority MUST NOT grant more because of it, MUST NOT refuse a
+retirement because of it, and treats an unknown value as absent. Absent means unknown, which is what
+earlier clients send. An authority may let an explicit `disconnect` or `logout` end what it would
+leave running for another reason.
+
 ## Local daemon status refusals
 
 If a local daemon cannot read the space registrations while assembling a `status` reply, it returns

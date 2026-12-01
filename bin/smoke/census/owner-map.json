@@ -1269,6 +1269,7 @@
   "env:COTAL_CONTROL_TOKEN": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CONTROL_VERSION": "internal:connector plumbing the launcher sets for one harness",
   "env:COTAL_CONVERSATION_APPROVAL": "internal:connector plumbing the identity command writes for the native connector",
+  "env:COTAL_CONVERSATION_RETIRE_REASON": "internal:connector plumbing the native connector sets for the identity command's retirement",
   "env:COTAL_CREDS": "current:spawn --creds",
   "env:COTAL_DEBUG": "pending:config",
   "env:COTAL_DEFAULT_AGENT": "current:config set",
