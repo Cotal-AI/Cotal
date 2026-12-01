@@ -1,7 +1,7 @@
 /** Live shipped update against an owned daemon socket and recording native service. */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, symlinkSync, writeFileSync, existsSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect, createServer as createSocketServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -50,10 +50,13 @@ if (process.argv.includes("--fixture-old")) {
   process.exit(0);
 }
 const repair = process.argv.includes("--missing-program");
+const legacyMarker = process.argv.includes("--legacy-marker");
 const refusal = process.argv.find(arg => ["--modified-unit", "--foreign-native", "--unreadable-native", "--occupied"].includes(arg));
 if (process.argv.length === 2) {
-  const regression = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "--missing-program", "--stopped", "--update-first"], { stdio: "inherit", timeout: 180_000 });
-  if (regression.status !== 0) throw new Error(`stopped missing-program regression failed: ${regression.error ?? regression.status ?? regression.signal}`);
+  for (const cell of [["--missing-program", "--stopped", "--update-first"], ["--missing-program", "--update-first"], ["--missing-program", "--update-first", "--newer-refused"], ["--legacy-marker"]]) {
+    const regression = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), ...cell], { stdio: "inherit", timeout: 180_000 });
+    if (regression.status !== 0) throw new Error(`${cell.join(" ")} regression failed: ${regression.error ?? regression.status ?? regression.signal}`);
+  }
 }
 const repo = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const root = mkdtempSync(join(tmpdir(), "dup-"));
@@ -102,6 +105,16 @@ for (const args of ["bad.space", "a".repeat(65), "bad space"].flatMap(space => [
   console.log(`PASS setup usage error changes no connector or daemon state (${JSON.stringify(args)})`);
 }
 const paths = daemonPaths(env, home);
+// A real npm prefix layout, so update finds its install prefix and the interrupted child marker.
+const prefix = join(root, "prefix"), installed = join(prefix, "lib/node_modules/cotal-ai"), installedEntry = join(installed, "dist/cotal.js");
+if (legacyMarker) {
+  mkdirSync(installed, { recursive: true, mode: 0o700 });
+  cpSync(join(repo, "bin/dist"), join(installed, "dist"), { recursive: true });
+  cpSync(join(repo, "bin/package.json"), join(installed, "package.json"));
+  symlinkSync(join(repo, "bin/node_modules"), join(installed, "node_modules"));
+  mkdirSync(join(prefix, "bin"), { mode: 0o700 });
+  symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(prefix, "bin/cotal"));
+}
 if (process.argv.includes("--childless")) {
   const directory = join(home, "daemon", "space.72656675736564");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -160,7 +173,9 @@ mkdirSync(seed, { recursive: true, mode: 0o700 });
 for (const file of ["authority.json", "authority.bak.json"]) writeFileSync(join(seed, file), JSON.stringify({ everSeeded: ["claude", "opencode", "codex", "hermes", "jcode", "pi", "web"] }));
 writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: version }));
 writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: version }));
-const registry = createServer((_request, response) => response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } })));
+const newerRefused = process.argv.includes("--newer-refused");
+// --newer-refused advertises a newer release whose metadata fails the release check.
+const registry = createServer((_request, response) => response.end(JSON.stringify(newerRefused ? { name: "cotal-ai", "dist-tags": { latest: "99.0.0" }, versions: { "99.0.0": { name: "cotal-ai", version: "99.0.0" } } } : { name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } })));
 await new Promise<void>(resolve => control.listen(0, "127.0.0.1", resolve));
 await new Promise<void>(resolve => registry.listen(0, "127.0.0.1", resolve));
 const port = (control.address() as AddressInfo).port;
@@ -170,7 +185,7 @@ writeFileSync(unitStateFile, "enabled\n", { mode: 0o600 });
 const foreign = process.argv.includes("--foreign");
 const otherEntry = join(root, "another-install/dist/cotal.js");
 if (foreign && !repair) { mkdirSync(dirname(otherEntry), { recursive: true }); writeFileSync(otherEntry, "// another installation\n"); }
-const bytes = `[Service]\n${repair ? "Environment=COTAL_DAEMON_NATIVE_SERVICE=1\n" : ""}ExecStart="${process.execPath}" "${foreign || repair ? otherEntry : join(repo, "bin/dist/cotal.js")}" daemon serve\nRestart=always\n`;
+const bytes = `[Service]\n${repair ? "Environment=COTAL_DAEMON_NATIVE_SERVICE=1\n" : ""}ExecStart="${process.execPath}" "${foreign || repair ? otherEntry : legacyMarker ? realpathSync(installedEntry) : join(repo, "bin/dist/cotal.js")}" daemon serve\nRestart=always\n`;
 const unitPath = join(root, "config", "systemd", "user", "cotal-daemon.service");
 writeFileSync(join(native, "systemctl"), `#!${process.execPath}
 const fs=require('node:fs');
@@ -201,6 +216,7 @@ if(args.includes('show') && args.includes('cotal-daemon.service')) {
 `, { mode: 0o700 });
 writeFileSync(join(native, "busctl"), `#!${process.execPath}
 const fs=require('node:fs');
+if(process.argv.includes('GetConnectionUnixProcessID')){console.log('u ${process.pid}');process.exit(0)}
 if(process.argv.slice(-3).join(' ')!=='ExecStartEx ExecStopEx ExecStopPostEx')process.exit(99);
 if(${JSON.stringify(refusal === "--unreadable-native")})process.exit(88);
 const args=[.../^ExecStart=(.*)$/m.exec(fs.readFileSync(${JSON.stringify(unitPath)},'utf8'))[1].matchAll(/"([^"]+)"|([^\\s"]+)/g)].map(m=>m[1]??m[2]);
@@ -236,7 +252,7 @@ if (process.argv.includes("--provenance")) {
   }
 }
 try {
-  if (repair) {
+  if (repair) repairCell: {
     const updateFirst = process.argv.includes("--update-first");
     const stopped = process.argv.includes("--stopped");
     const disabled = process.argv.includes("--disabled");
@@ -253,6 +269,15 @@ try {
     const originalSource = readFileSync(unitPath, "utf8");
     const originalReceipt = readFileSync(join(paths.state, "service-unit.json"), "utf8");
     const first = await run(updateFirst ? update : readStatus);
+    const firstCalls = [...calls];
+    if (updateFirst && !stopped && !refusal) {
+      console.log("live missing program update", JSON.stringify({ first, firstCalls }));
+      const text = first.stdout + first.stderr;
+      if (first.code !== 2 || !text.includes("the recorded daemon program is missing while its background service is still running; the update did not stop it") || /preflight failed|No newer CLI version/.test(text) || firstCalls.length || readFileSync(unitPath, "utf8") !== originalSource || readFileSync(join(paths.state, "service-unit.json"), "utf8") !== originalReceipt || (await status()).result.pid !== oldPid)
+        throw new Error(`update --self did not refuse a live missing-program repair without stopping it: ${JSON.stringify({ first, firstCalls })}`);
+      console.log(`PASS update --self refuses a live missing-program repair before any release check and stops nothing${newerRefused ? " (newer release advertised)" : ""}`);
+      break repairCell;
+    }
     const second = await run(updateFirst ? readStatus : update);
     const after = await run(readStatus);
     const nativeCalls = [...calls];
@@ -271,6 +296,21 @@ try {
       if (disabled ? after.code !== 2 || statusDoc.error?.code !== "TARGET_UNAVAILABLE" : first.code !== 0 || second.code !== 0 || after.code !== 0 || statusDoc.result?.version !== version || statusDoc.result?.pid === oldPid) throw new Error("the repaired service's observed state did not match its enablement");
       console.log("PASS repaired an owned missing program and checked its native start policy");
     }
+  } else if (legacyMarker) {
+    // An old updater died during its global install and left an ungated ambiguous marker.
+    const markerPath = join(prefix, "lib/node_modules/.cotal-update-child");
+    writeFileSync(markerPath, JSON.stringify({ phase: "ambiguous", owner: 2_147_483_646, nonce: "0".repeat(24), operation: "global install", reason: "interrupted before this cell" }), { mode: 0o600 });
+    const markerBytes = readFileSync(markerPath, "utf8");
+    const child = spawn(process.execPath, [installedEntry, "update", "--self"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.on("data", b => output += String(b)); child.stderr.on("data", b => output += String(b));
+    const code = await new Promise(resolve => child.once("exit", resolve));
+    const after = await status();
+    const markerKept = existsSync(markerPath) && readFileSync(markerPath, "utf8") === markerBytes;
+    console.log("legacy marker repair", JSON.stringify({ code, calls, markerKept, output }));
+    if (code !== 2 || !output.includes("the interrupted update can be recovered only while the background service is stopped; no service was stopped and the interrupted update record was kept") || calls.length || !markerKept || after.result.pid !== oldPid)
+      throw new Error(`legacy marker repair did not refuse a live daemon before acting: ${JSON.stringify({ code, calls, markerKept, output })}`);
+    console.log("PASS legacy marker repair refuses while the recorded daemon runs, with no native call and the marker kept");
   } else {
   const generationRace = process.argv.includes("--generation-race");
   const generationTimeout = process.argv.includes("--generation-timeout");

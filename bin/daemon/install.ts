@@ -749,6 +749,14 @@ export function linuxMissingProgram(paths: Pick<DaemonPaths, "state">): boolean 
   return source !== undefined && missingSystemdProgram(source.toString("utf8"));
 }
 
+/** Whether the recorded unit or LaunchAgent names a program that is gone. Read-only; no native call. */
+export function recordedProgramMissing(paths: Pick<DaemonPaths, "state">): boolean {
+  if (process.platform === "linux") return linuxMissingProgram(paths);
+  if (process.platform !== "darwin") return false;
+  const receipt = readReceipt(paths);
+  return receipt !== undefined && missingLaunchAgentProgram(receipt);
+}
+
 /** Replace only a verified native unit whose program is gone. Keep sign-in and hosting records. */
 export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHome?: string, report?: (line: string) => void): Promise<boolean> {
   const linux = process.platform === "linux";

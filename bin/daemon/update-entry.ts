@@ -5,14 +5,13 @@ import { createInterface } from "node:readline/promises";
 import { execFileSync } from "node:child_process";
 import { globalConfigDir, registry, type Command } from "@cotal-ai/core";
 import { claimGlobalNpmUpdateLock } from "@cotal-ai/workspace";
-import { submitSystemdUnitControl } from "@cotal-ai/cli";
 import { update, updateRuntime, installedCliVersion, localUpdateManagers, readManagerContinuity, readUpdateManagerContinuity, updateManagerPin, repairInstallModes, verifyGlobalEntry } from "@cotal-ai/cli/update";
 import { withIdpSessionDir, withRemoteExchangeRetry } from "@cotal-ai/auth";
 import { brokerAddressKey, assertRecordIdentity, CommandFailure, homeCotalDir, isWaitingRestore, readUpdateRecovery, claimUpdateClosureAccess, recordUpdateActivation, writeUpdateRecovery, resolveControlTarget, type UpdateAdmission } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { daemonPaths, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { managerViaDaemon, pendingHostedWorkflow, queryDaemon } from "./client.js";
-import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
+import { installedDaemonIdentity, linuxMissingProgram, planUninstall, preflightInstalledDaemon, reconcileInstalledSystemdOomPolicy, reconcileMissingShellRuntime, recordedProgramMissing, repairMissingInstalledProgram, restartInstalled, startEnabledInstalled, unitReceiptFile } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { hostedContinuitySettled, isDaemonStatusInterrupted, waitForInstalledDaemonGeneration } from "./update-generation.js";
 import { cleanupExecutionStore } from "../execution-store.js";
@@ -266,7 +265,10 @@ async function repairUpdateDaemonProgram(): Promise<void> {
     if (process.platform !== "linux" || !(error instanceof EndpointRefusal) || error.code !== "NO_RUNTIME_DIR") throw error;
     if (linuxMissingProgram({ state: join(homeCotalDir(), "daemon") })) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded daemon program is missing and this session cannot reach the user service", { remedy: "run `cotal daemon install` from a logged-in session using the working Cotal installation" });
   }
-  if (paths && await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
+  if (!paths) return;
+  // The repair replaces the service, so a daemon still running from the missing program is left alone.
+  if (hasUpdateDaemonLifetime(paths) && recordedProgramMissing(paths)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the recorded daemon program is missing while its background service is still running; the update did not stop it", { remedy: "stop the background service with `cotal daemon stop` when its agents can end, then run `cotal update --self` again to repair it" });
+  if (await repairMissingInstalledProgram(paths, undefined, line => console.log(line))) console.log("The recorded service's missing program was replaced with this Cotal installation. An operator-disabled service remains stopped.");
 }
 
 async function preflightUpdateReplacement(): Promise<void> {
@@ -383,7 +385,6 @@ const composed: Command = { ...command, async run(args) {
   let reconcileDaemonObserved = false;
   let recoveryFence = false;
   let repairService: DaemonPaths | undefined;
-  let repairServiceStopped = false;
   let interruptedChildRoot: string | undefined;
   let legacyRepair = false;
   let admission: UpdateAdmission | undefined;
@@ -460,15 +461,9 @@ const composed: Command = { ...command, async run(args) {
         const paths = daemonPaths();
         if (existsSync(unitReceiptFile(paths))) {
           if (!installedDaemonIdentity(paths).same) throw new Error("ambiguous update repair cannot stop another installation's daemon");
-          try {
-            const reply = await queryDaemon({ paths });
-            if (!reply.ok) throw new Error("daemon status unavailable for ambiguous update repair");
-            await managerViaDaemon({ paths }, { op: "managers-prepare-restart" });
-            repairService = paths;
-          } catch (error) {
-            if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") throw error;
-            repairService = paths;
-          }
+          // A running daemon blocks this repair. The record stays until the service has stopped.
+          if (hasUpdateDaemonLifetime(paths)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the interrupted update can be recovered only while the background service is stopped; no service was stopped and the interrupted update record was kept", { remedy: "stop the background service with `cotal daemon stop` when its agents can end, then run `cotal update --self` again" });
+          repairService = paths;
         }
       }
     }
@@ -492,8 +487,7 @@ const composed: Command = { ...command, async run(args) {
       if (repairService) {
         const plan = planUninstall(repairService, undefined);
         if (!installedDaemonIdentity(repairService).same || plan.mechanism !== "systemd-user") throw new Error("daemon installation changed before repair");
-        submitSystemdUnitControl("stop", plan.unit, daemonUserServiceEnv());
-        repairServiceStopped = true;
+        if (hasUpdateDaemonLifetime(repairService)) throw new Error("the background service started during repair; no service was stopped and the interrupted update record was kept");
       }
       for (let pid = process.pid; pid > 1 && !ancestors.has(pid);) {
         ancestors.add(pid);
@@ -894,11 +888,6 @@ const composed: Command = { ...command, async run(args) {
     releaseCurrentReconciliation?.();
     closeWindowsGeneration();
     await releaseWorkflowHold?.();
-    if (repairService) {
-      if (repairServiceStopped) await startEnabledInstalled(repairService, undefined);
-      try { await managerViaDaemon({ paths: repairService }, { op: "managers-abort-restart" }); }
-      catch (error) { if (!(error instanceof EndpointRefusal) || error.code !== "NOT_RUNNING") throw error; }
-    }
     if (recoveryFence) await managerViaDaemon({ paths: daemonPaths() }, { op: "managers-abort-restart" });
   }
 } };
