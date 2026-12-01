@@ -1,20 +1,21 @@
 # Access rules for every entity
 
-Status: design draft, revision 26, for the owner's decision. Nothing here is decided unless it is listed
+Status: design draft, revision 27, for the owner's decision. Nothing here is decided unless it is listed
 under "Decided". Base: draft PR 11280 at 72bec54967 (SPEC §15, "Tags and access rules"), which has the
 management actions `tags` and `access`, a person as a rule target, the audit trail (§15.6) and the eight
 changes that its plan author confirmed on 1 Dec and that are listed under "Whose tags a rule reads".
 Code citations are at main 5cd2165efe, those added since revision 7 at 5b7297cb8b and those added in
-revisions 12 to 18 at cfecdb5af9 and those added in revisions 19 to 26 at ec42adcf98. The owner asked
-for a general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have
-entities and we have access, and somehow it needs to be general."
+revisions 12 to 18 at cfecdb5af9 and those added in revisions 19 to 26 at ec42adcf98. Citations
+re-pinned in revision 27, the `AGENT_COMMANDS` range included, are at aa8c6ee6d2. The owner asked for a
+general model on 1 Dec 2026: "I want everything to be able to be scoped access. Like we have entities
+and we have access, and somehow it needs to be general."
 
-Revision 26 answers the twenty-fifth review round. The earlier revisions are in the pull request's
-history. What happens when a space turns scoped discovery on, in short: an agent's event posts move to a
-rail of their own that no channel pattern covers, retained reads under a channel pattern and of event
-channels go through the trusted history reader, and the size bound is on before any change that alters a
-compiled row. Hiding a member's agent then needs no deny row and no history grant on any other member's
-credential.
+Revision 27 answers the confirming read of revision 26 against main. The earlier revisions are in the
+pull request's history. What happens when a space turns scoped discovery on, in short: an agent's event
+posts move to a rail of their own that no channel pattern covers, retained reads under a channel pattern
+and of event channels go through the trusted history reader, and the size bound is on before any change
+that alters a compiled row. Hiding a member's agent then needs no deny row and no history grant on any
+other member's credential.
 
 ## Why
 
@@ -122,6 +123,9 @@ else's agents may message mine"), and proven systems have both (Cedar's unscoped
 | `endpoint` | `discover`, `call` | Its proved service owner (§13.1, §13.15) | `discover`, and `call` inside the service owner's own authority and the existing request forms |
 | `template` | `launch` | The space owner | `launch` |
 
+The last column is the recommended answer to an owner decision (10): an admission originates
+access. "Ceilings" under "Where a grant comes from" says what consent only would change.
+
 The space owner controls every agent and person as an object, as §15.2 already lets the space owner
 write rules for all of them as subjects. Space ownership gives no control of an endpoint: `call` and an
 endpoint's `discover` stay with the proved service owner (§15.2).
@@ -131,9 +135,11 @@ sender names the queue to use it, and its holders are agents, so hiding a holder
 SPEC has no read that lists templates. Either kind gains `discover` together with the read that would
 show it, under the rule for later kinds above.
 
-A rule carries one action, as in §15.1. `call` keeps the base's exact form, one command on one
-instance, and gains two: a list of 1 to 32 command names, and `"*"`. A list or `"*"` is a way to select
-among call forms that are each authorized by themselves. It is not a third kind of permission.
+A rule carries one action, as in §15.1. `call` keeps the base's exact form, one command on one instance,
+and gains two: a list of 1 to 32 command names, and `"*"`. Whether `"*"` ships in the first release is
+an owner decision (1), and what this design says about `"*"` holds only if it does. A list or `"*"` is a
+way to select among call forms that are each authorized by themselves. It is not a third kind of
+permission.
 
 `message` is one action on three destinations. To an agent or a person it is a direct message. To a role
 it is a request to the role's queue. It grants entry to the queue and no right to address a particular
@@ -158,7 +164,7 @@ lifetime of its own (§13.6). Its input is a `message` path and its output is a 
 change that takes either away closes the attachment and refuses its pending redemptions before the
 change is reported as applied. Narrowing one direction of an open attachment is not attempted. The
 Manager's `input` command is decided as `message`
-(`implementations/manager/src/command-dispatch.ts:436-449`). Neither is the terminal a person uses by
+(`implementations/manager/src/command-dispatch.ts:437-450`). Neither is the terminal a person uses by
 hand.
 
 A record that belongs to an exchange already allowed is not a new message. That is a reply
@@ -561,47 +567,52 @@ Seven rules hold for every row:
    the credential the change would issue, the same one the authority then issues. An issuance fills the
    credential in one fixed order. Each step is a group that comes in whole or not at all, in the room
    the steps before it leave, and no step takes room from an earlier one. First come the rows the
-   credential holds that are still allowed, kept pins included, together with the rows a write adds. A
-   held row that an activation newly charges to others, or that a loss nobody wrote narrows, is not
-   among them. Second, the exact rows that replace the held rows narrowed by losses nobody wrote since
-   the subject's last accepted issuance, every such replacement as one group, so a retirement that
-   narrows two patterns at once, or two retirements while the subject was away, replace both or neither.
-   A target or name whose held row this step replaces is in no later step of that issuance, even when
-   the group is left out, so an acting target the wildcard covered does not come back through the third
-   step. Third, the acting list's other eligible targets, as the principal-route item of "How a scoped
-   principal reads" says. Fourth, the other rows earlier issuances left out for size or for the share
-   that the subject's owner or the space owner supports. Fifth, at an alias's activation, that alias's
-   event-post and payload rows that the activation adds or newly charges to others (rule 7), which must
-   also fit the share. Last, the other rows left out before that someone else causes, which must also
-   fit the share. A row that also waits under the rate of rule 7 is in no group before the viewer's own
-   scheduled renewal. So no row someone else causes takes room from the owner's rows left out before,
-   except what the first two steps place, and leaving a group out is always an answer that fits. A write
-   never makes room for itself by leaving out a row the credential holds for another reason: it is
-   refused instead. Only a loss of access that nobody wrote can leave such a row out, as below. A change
-   that takes a row or a pin away without writing anything new therefore never fails the check, and the
-   room it frees goes to whatever then fits. A change that takes access away by writing it differently,
-   such as a forbid that turns a wildcard into a list, can make the credential larger, and it is refused
-   when the result would not fit. A compiled path keeps the precommit refusal of §15.5, against the
-   bound of 65,024 B that the owner chose ("Decided"), once it is on for the space: when the rows a rule
-   needs would not fit the credential, the write is refused, nothing is stored, and the writer is told
-   why. A compiled set is lowered as the smaller of an allow list and a wildcard with deny rows, which
-   §15.4 permits when every bound is kept. One bound is about later members: a wildcard is kept only
-   where a target that appears later would be allowed by the rules as they stand, which takes a grant as
-   well as the absence of a forbid. A name a rule already covers, such as an absent channel's, is not a
-   later target. It is in the compiled rows now. A loss of access that nobody wrote, such as a
-   retirement or a lapse, has no write to refuse and is never left in force. Where its exact rows would
-   not fit, the authority issues a credential that fits and allows nothing the decision forbids, by
-   leaving out every row those losses narrow, the second step's group, and never a subset chosen by
-   order. That principal then holds less than its rules allow. The reduced credential is issued only
-   once the loss itself is confirmed as §15.5 requires, with the old credential revoked, its connections
-   evicted and its consumers fenced. Until then nothing is issued. After that the principal is recorded
-   as confirmed with reduced access, which is a different state from not confirmed, and what it lost is
-   shown to its owner and the space owner, projected like any other answer, until someone makes room. A
-   hide is the exception: it is lowered by omission wherever the allowed set can be listed, as "Hidden
-   and absent at the broker" says, even when deny rows would be smaller. Instance admission may narrow a
-   broker route the ceiling already holds. It cannot create a missing route or widen the ceiling.
-   Denial, omission of a row and mediation are three different things and the SPEC text keeps them
-   apart. How many rows fit was measured on main for Cotal issue
+   credential holds that are still allowed, kept pins included. A held row that an activation newly
+   charges to others, or that a loss nobody wrote narrows, is not among them. Second, the exact rows
+   that replace the held rows narrowed by losses nobody wrote since the subject's last accepted
+   issuance, every such replacement as one group, so a retirement that narrows two patterns at once, or
+   two retirements while the subject was away, replace both or neither. A target or name whose held row
+   this step replaces is in no later step of that issuance, even when the group is left out, so an
+   acting target the wildcard covered does not come back through the third step. Then come the rows a
+   write adds, except a new acting pin, which the third step checks with the other waiting targets. A
+   write whose rows do not fit there is refused, so it never takes room from held access or from the
+   replacements a loss nobody wrote needs. Third, the acting list's other eligible targets, as the
+   principal-route item of "How a scoped principal reads" says. Fourth, the other rows earlier issuances
+   left out for size or for the share that the subject's owner or the space owner supports. Fifth, at an
+   alias's activation, that alias's event-post and payload rows that the activation adds or newly
+   charges to others (rule 7), which must also fit the share. Last, the other rows left out before that
+   someone else causes, which must also fit the share. A row that also waits under the rate of rule 7 is
+   in no group before the viewer's own scheduled renewal. So no row someone else causes takes room from
+   the owner's rows left out before, except what the first two steps place, and leaving a group out is
+   always an answer that fits. Put plainly: what the credential already holds, and the exact
+   replacements for what a loss nobody wrote narrowed, come before anything new, and the owner's own
+   rows come before rows someone else causes. A write never makes room for itself by leaving out a row
+   the credential holds for another reason: it is refused instead. Only a loss of access that nobody
+   wrote can leave such a row out, as below. A change that takes a row or a pin away without writing
+   anything new therefore never fails the check, and the room it frees goes to whatever then fits. A
+   change that takes access away by writing it differently, such as a forbid that turns a wildcard into
+   a list, can make the credential larger, and it is refused when the result would not fit. A compiled
+   path keeps the precommit refusal of §15.5, against the bound of 65,024 B that the owner chose
+   ("Decided"), once it is on for the space: when the rows a rule needs would not fit the credential,
+   the write is refused, nothing is stored, and the writer is told why. A compiled set is lowered as the
+   smaller of an allow list and a wildcard with deny rows, which §15.4 permits when every bound is kept.
+   One bound is about later members: a wildcard is kept only where a target that appears later would be
+   allowed by the rules as they stand, which takes a grant as well as the absence of a forbid. A name a
+   rule already covers, such as an absent channel's, is not a later target. It is in the compiled rows
+   now. A loss of access that nobody wrote, such as a retirement or a lapse, has no write to refuse and
+   is never left in force. Where its exact rows would not fit, the authority issues a credential that
+   fits and allows nothing the decision forbids, by leaving out every row those losses narrow, the
+   second step's group, and never a subset chosen by order. That principal then holds less than its
+   rules allow. The reduced credential is issued only once the loss itself is confirmed as §15.5
+   requires, with the old credential revoked, its connections evicted and its consumers fenced. Until
+   then nothing is issued. After that the principal is recorded as confirmed with reduced access, which
+   is a different state from not confirmed, and what it lost is shown to its owner and the space owner,
+   projected like any other answer, until someone makes room. A hide is the exception: it is lowered by
+   omission wherever the allowed set can be listed, as "Hidden and absent at the broker" says, even when
+   deny rows would be smaller. Instance admission may narrow a broker route the ceiling already holds.
+   It cannot create a missing route or widen the ceiling. Denial, omission of a row and mediation are
+   three different things and the SPEC text keeps them apart. How many rows fit was measured on main for
+   Cotal issue
    11670. A managed agent with no explicit grant already carries a signed credential of 14,781 B. The
    16,384 B of §13.9 is a reference figure that the callout path does not check: a credential of 16,385
    B was issued and its client connected. What refuses today is the sealed callout response at 263,168 B
@@ -787,7 +798,8 @@ anyone evaluated them. Nothing is delivered unchecked. Something can be lost or 
 today. What one daemon carries, and what bound a mediated space should set on intake, are part of
 measurement 1. More than one daemon per space is not designed here.
 
-**What the sender learns.** The broker acknowledges the publish. That acknowledgement means stored,
+**What the sender learns.** This is the recommended answer to an owner decision (3). The broker
+acknowledges the publish. That acknowledgement means stored,
 as it does today, and never means received. After evaluating, the daemon sends an outcome only for a
 message it did not deliver:
 
@@ -806,7 +818,7 @@ own. It is bound to the sender lifecycle and to the identity of the original in 
 later agent under the same alias never receives it and an outcome for sequence 12 of one intake stream
 is never read as an answer about sequence 12 of the next. A person who sends from the web gets the
 same outcome. The
-CLI resolves a name before it publishes (`implementations/cli/src/commands/send.ts:317-336`) and
+CLI resolves a name before it publishes (`implementations/cli/src/commands/send.ts:331-353`) and
 answers "not found" by itself. In a scoped space that lookup reads the registry, so it gives the same
 answer for a hidden name.
 
@@ -1048,11 +1060,11 @@ callers removes that caller's `call` and `describe` rows, under §15.4 and §15.
   an issuance gets the list the rule above gives, so a forbid that takes one pinned target away also
   brings in the targets left out before, when all of them now fit. Measurement 4 tests the first
   issuance after such a forbid. Taking a pinned target out of a list follows the usual fence. By
-  estimate, not yet by measurement, one target costs eleven rows, one per acting command on main
-  (`packages/core/src/agent-endpoint-schema.ts:786-808`), of about 268 B signed, so about 16 targets fit
-  at 65,024 B and none at 16,384 B. A person with more agents than that cannot store such a forbid at
-  that bound, and the refusal says why. Agents launched after a list is full are left out as above. A
-  change to any of these rows reissues its caller, under the size rule.
+  estimate, not yet by measurement, one target costs one row per acting command the `agent` cluster
+  admits with `owner`, eleven on main (`packages/core/src/agent-endpoint-schema.ts:786-808`), of about
+  268 B signed, so about 16 targets fit at 65,024 B and none at 16,384 B. A person with more agents than
+  that cannot store such a forbid at that bound, and the refusal says why. Agents launched after a list
+  is full are left out as above. A change to any of these rows reissues its caller, under the size rule.
 
 **Hidden and absent at the broker.** The broker answers too. A publish with no row is refused, and a
 publish that a row allows and nobody serves gets "no responders" (§13.21). So on a compiled rail a
@@ -1144,7 +1156,7 @@ The second column is what makes one switch necessary:
 | A channel pattern's cover of event channels on the chat rail (`provision-permissions.ts:526-531`) | Agents | The cover of event posts is withdrawn. The pattern keeps covering the name for ordinary posts. Event posts ride a rail of their own in a scoped space. The own-owner pattern a principal's grants covered and grants by name carry over to it. A pattern in a grant gives nothing on another owner's agent's event channel. A person's session keeps its read of its own owner's ordinary posts under such names on the chat rail |
 | Channel membership feed read by the observer and admin profiles (SPEC §8) | Channels, agents | Projected for a governed person, or the profile is not issued |
 | The delivery daemon's answer to an agent about its own memberships, at boot and for one channel (`packages/core/src/endpoint-boot-memberships.ts:35-48`) | Channels | Projected before rows return. The daemon ends a membership in a channel hidden from that agent. The agent is not asked to |
-| Manager `run-status` and the run list, with a run's journal (`implementations/manager/src/command-dispatch.ts:550-551`, `implementations/runtime/src/run-host.ts:101-147`) | Agents and people: whom a held step asks and who answered it | An identity the caller may not discover is written as the fixed value for an unknown principal, before counts and paging. That the step was answered stays visible |
+| Manager `run-status` and the run list, with a run's journal (`implementations/manager/src/command-dispatch.ts:551-552`, `implementations/runtime/src/run-host.ts:101-147`) | Agents and people: whom a held step asks and who answered it | An identity the caller may not discover is written as the fixed value for an unknown principal, before counts and paging. That the step was answered stays visible |
 | Task `STREAM.INFO` for role holders (`:639`) | Who asked | Withdrawn |
 | Mention notice, wake and copy for a target that may not read the channel | Agents | A hidden target is treated as an unresolved name |
 | Holder list, request status and take notice | Agents | Projected |
@@ -1164,18 +1176,18 @@ the cost for a 200-agent and a 2,000-agent roster is to be measured.
 
 ### Endpoint calls
 
-A `call` rule selects among the commands that verified instance declarations declare. It is then
-limited by its recorded source, as "Where a grant comes from" says for each contributor: a delegated
-grant by the action, an admission by `access` on the endpoint.
-Either is limited by the proved service owner's authority and by the existing request-form ceiling:
-rail, route, target mode and instance. So when service owner Ana admits Bo's agent to a form that
-exists, the answer is yes although Bo holds no such call, and Bo's forbid still wins. A rule never
-creates a request form the ceiling lacks. A command list selects commands and nothing else: it does
-not turn a grant pinned to one instance into a class-wide one.
-`"*"` and a class-wide command cover later registrations only when the service owner's authority covers
-them. Otherwise the authority fences the new registration until the rule is evaluated for it. A command
-an instance declares later changes what an existing `"*"` covers, and the preview of a `"*"` rule says
-so.
+A `call` rule selects among the commands that verified instance declarations declare. It is then limited
+by its recorded source, as "Where a grant comes from" says for each contributor: a delegated grant by
+the action, an admission by `access` on the endpoint. Either is limited by the proved service owner's
+authority and by the existing request-form ceiling: rail, route, target mode and instance. So when
+service owner Ana admits Bo's agent to a form that exists, the answer is yes although Bo holds no such
+call, and Bo's forbid still wins. That is how endpoint caller grants work on main, and for the other
+kinds it is the recommended answer to decision 10. A rule never creates a request form the ceiling
+lacks. A command list selects commands and nothing else: it does not turn a grant pinned to one instance
+into a class-wide one. `"*"` and a class-wide command cover later registrations only when the service
+owner's authority covers them. Otherwise the authority fences the new registration until the rule is
+evaluated for it. A command an instance declares later changes what an existing `"*"` covers, and the
+preview of a `"*"` rule says so.
 
 Four limits follow from main and bind the lowering:
 
@@ -1512,7 +1524,9 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       that lapses two pattern grants at once, with room for the exact rows that replace either and not
       both, leaves both patterns' rows out, and when one of the two is the acting wildcard, no acting
       pin comes back through the acting list in that issuance. Two retirements while the subject is
-      away, with room for either set of replacements and not both, leave both out. A row kept out by
+      away, with room for either set of replacements and not both, leave both out. A write that lands
+      while a loss nobody wrote is pending, with room for either the write's rows or the loss's
+      replacements and not both, is refused, and the replacements are issued. A row kept out by
       both a full share and the alias owner's spent rate stays out through an unrelated reissue after
       room opens in the share and comes back at the viewer's scheduled renewal, and a protective write
       that fits only without the kept pins is refused. A viewer issued before an alias fell free keeps
@@ -1554,41 +1568,44 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
       names, and one that maps to nothing fails the check. A grant that bears no entity, such as a
       connection's own reply subject, is mapped to "no governed effect" with its reason, and so are the
       CLI's completion of `send --channel=` and `--role=` from locally declared persona values
-      (`implementations/cli/src/commands/send.ts:618-648`,
+      (`implementations/cli/src/commands/send.ts:619-649`,
       `implementations/cli/src/lib/personas.ts:143-158`) and the dashboard's browser-launch and
-      session-gate answers (`implementations/web/src/web.ts:267-271`, `:581-613`) and the named refusal
-      of a credentialed connection (`packages/workspace/src/connect.ts:682-696`, `:1118-1127`), which
-      carry no agent, channel or endpoint record. The check then stays in the gate, so a later read
-      cannot ship unlisted. It starts from the paths round 8 named that the lists do not carry yet: the
-      live message taps, the all-owner payload read and the direct-message history of an elevated
-      profile held by a governed person; the Manager's `goal-result`, launch results and
-      `run-submission-status`; the Manager's `interrupt`, `despawn` and `turn`; liveness probes; the
-      Direct Get of contract artifacts; the Manager's persona catalogue, whose answers carry an owner; a
-      privileged caller's read of registration records for a scatter call; the notices the Manager sends
-      on cancellation, expiry and retry of a turn, and the wakes it sends after its own restart; a
-      connector's read of the whole chat frontier at focus and recall; the fetch of a channel's
-      artifacts; the account's storage totals; the retention summary the CLI reads, which pairs sender
-      and channel with retained counts; the reply to `run-cancel`, whose repeated answer can carry the
-      first caller and the present holder; the history create and bind rows of the plugin channel
-      stream; the payload stream's limit read before an event payload is published and the loss check in
-      a focus recall, both of which read stream state a scoped client no longer holds; the operator,
-      channel-writer and channel-purger profiles of a governed person, the remaining user token views
-      and the agent-caller and manager-caller profiles, the purger, backup, restore, quiescence-reader,
-      teardown and deployer profiles and the run driver's channel seeding; the authority's refusal of a
-      renewal, which names a missing ancestor; the read of the delivery lease, which carries its holder;
-      the Manager's refusal of `run-answer`, which carries who revoked; the amendments of a run's
-      answer, each of which carries who amended it; the prompt desk's answers and late answers, which
-      carry the answerer's principal and lifecycle; the Manager's reply to `turn-participate`; the
-      guard's refusal when a checkpoint's binding does not match, which carries the recorded caller; the
-      `dm-reader` profile's fetch and acknowledgement on its own durable; the principal route's
-      `options`, which reads and needs visibility, and `set-option`, which acts and needs `message`
-      though its reply also returns the settings; its `steer`, `sent`, `sent-item`, `native-controls`,
-      `native-action-state` and `native-action`; the Manager's catalogue of saved harness sessions; the
-      Manager's `turn-pending`, which hands a target its pending brief and is a release check for the
-      recorded initiator; the Manager's `turn-unconfirmed`, whose answer belongs to the exchange the
-      reporting seat already holds; the web dashboard's DM page
-      (`implementations/web/src/web.ts:712-734`), a governed person's DM read whose answer and refusal
-      are projected; the owner session's composed transcript
+      session-gate answers (`implementations/web/src/web.ts:267-271`, `:581-613`), the presence record's
+      native-control field, kept only as a sequence number beside a true declaration flag
+      (`packages/core/src/endpoint-presence.ts:779-782`), the saved-session titles the Manager replaces
+      when they would show a session ID, a path or the store
+      (`implementations/manager/src/harness-sessions.ts:260`), and the named refusal of a credentialed
+      connection (`packages/workspace/src/connect.ts:682-696`, `:1118-1128`), which carry no agent,
+      channel or endpoint record. The check then stays in the gate, so a later read cannot ship
+      unlisted. It starts from the paths round 8 named that the lists do not carry yet: the live message
+      taps, the all-owner payload read and the direct-message history of an elevated profile held by a
+      governed person; the Manager's `goal-result`, launch results and `run-submission-status`; the
+      Manager's `interrupt`, `despawn` and `turn`; liveness probes; the Direct Get of contract
+      artifacts; the Manager's persona catalogue, whose answers carry an owner; a privileged caller's
+      read of registration records for a scatter call; the notices the Manager sends on cancellation,
+      expiry and retry of a turn, and the wakes it sends after its own restart; a connector's read of
+      the whole chat frontier at focus and recall; the fetch of a channel's artifacts; the account's
+      storage totals; the retention summary the CLI reads, which pairs sender and channel with retained
+      counts; the reply to `run-cancel`, whose repeated answer can carry the first caller and the
+      present holder; the history create and bind rows of the plugin channel stream; the payload
+      stream's limit read before an event payload is published and the loss check in a focus recall,
+      both of which read stream state a scoped client no longer holds; the operator, channel-writer and
+      channel-purger profiles of a governed person, the remaining user token views and the agent-caller
+      and manager-caller profiles, the purger, backup, restore, quiescence-reader, teardown and deployer
+      profiles and the run driver's channel seeding; the authority's refusal of a renewal, which names a
+      missing ancestor; the read of the delivery lease, which carries its holder; the Manager's refusal
+      of `run-answer`, which carries who revoked; the amendments of a run's answer, each of which
+      carries who amended it; the prompt desk's answers and late answers, which carry the answerer's
+      principal and lifecycle; the Manager's reply to `turn-participate`; the guard's refusal when a
+      checkpoint's binding does not match, which carries the recorded caller; the `dm-reader` profile's
+      fetch and acknowledgement on its own durable; the principal route's `options`, which reads and
+      needs visibility, and `set-option`, which acts and needs `message` though its reply also returns
+      the settings; its `steer`, `sent`, `sent-item`, `native-controls`, `native-action-state` and
+      `native-action`; the Manager's catalogue of saved harness sessions; the Manager's `turn-pending`,
+      which hands a target its pending brief and is a release check for the recorded initiator; the
+      Manager's `turn-unconfirmed`, whose answer belongs to the exchange the reporting seat already
+      holds; the web dashboard's DM page (`implementations/web/src/web.ts:712-734`), a governed person's
+      DM read whose answer and refusal are projected; the owner session's composed transcript
       (`packages/workspace/src/owner-session/live-mesh.ts:700-725`), whose merged view and its reason
       for unread payloads are projected apart from its two reads; the web dashboard's aggregate history
       page (`implementations/web/src/web.ts:687-710`), whose final page is projected for the governed
@@ -1627,7 +1644,7 @@ Each step is its own pull request. Each new name or SPEC sentence goes to the ow
    stream and of channel history under a pattern. Main's reader answers at most 200 records with no
    cursor, refuses a caller with no read ACL on record, as a person's session can be, and the history
    readers number eight (`packages/core/src/endpoint-delivery-plane.ts:61`, `:392-420`,
-   `packages/core/src/subjects.ts:1039`). This step gives it paged cursors, person sessions and more
+   `packages/core/src/subjects.ts:1043`). This step gives it paged cursors, person sessions and more
    than one worker, and a tail read across several channels in one call with the filtering done in the
    reader, as the dashboard's aggregate page reads today
    (`implementations/web/src/web-read.ts:502-524`).
