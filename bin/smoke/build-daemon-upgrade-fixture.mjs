@@ -14,7 +14,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { buildRetainedWorker } from '../../packages/lang/scripts/build-retained-worker.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const versions = ['0.151.2', '0.151.3'];
@@ -118,18 +118,7 @@ function copyTree(src, dst, skip = new Set()) {
 function writeJson(path, value) {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx' });
 }
-function retagRetainedWorker(dst, sourceVersion, version) {
-  const path = join(dst, 'dist/engine/worker-entry.retained.js');
-  const bytes = readFileSync(path);
-  const newline = bytes.indexOf(0x0a);
-  const code = bytes.subarray(newline + 1);
-  const digest = createHash('sha256').update(code).digest('hex');
-  if (newline < 0 || !code.length || bytes.subarray(0, newline).toString('utf8') !== `// retained worker ${JSON.stringify(sourceVersion)} ${digest}`)
-    throw new Error('The workspace retained workflow worker does not match its language package or build checksum');
-  // The fixture package manifest is relabeled below. Keep the verified worker code and checksum.
-  writeFileSync(path, Buffer.concat([Buffer.from(`// retained worker ${JSON.stringify(version)} ${digest}\n`), code]));
-}
-function copyPackage(src, dst, version, isRoot = false, nested = []) {
+async function copyPackage(src, dst, version, isRoot = false, nested = []) {
   const meta = json(join(src, 'package.json'));
   const local = workspace.get(meta.name);
   const freshDist = local && stat(join(local, 'dist'));
@@ -140,7 +129,8 @@ function copyPackage(src, dst, version, isRoot = false, nested = []) {
     copyTree(join(local, 'dist'), join(dst, 'dist'));
     const current = json(join(local, 'package.json'));
     if (current.exports !== undefined) meta.exports = current.exports;
-    if (meta.name === '@cotal-ai/lang') retagRetainedWorker(dst, current.version, version);
+    // Both the retained worker's header and its handshake must match the private fixture manifest.
+    if (meta.name === '@cotal-ai/lang') await buildRetainedWorker(version, join(dst, 'dist/engine/worker-entry.retained.js'));
   }
   delete meta.devDependencies;
   delete meta.scripts;
@@ -173,12 +163,12 @@ function copyPackage(src, dst, version, isRoot = false, nested = []) {
 const artifacts = [];
 for (const version of versions) {
   const build = join(out, `hoisted-fix2-${version}`);
-  copyPackage(deployed, build, version, true);
+  await copyPackage(deployed, build, version, true);
   mkdirSync(join(build, 'node_modules'));
   // Hoist one default per name, then materialize only conflicting edges under
   // their consumer. The inherited map models Node's nearest node_modules lookup.
   // Reusing an ancestor's identical copy also terminates dependency cycles.
-  function materialize(src, dst, inherited) {
+  async function materialize(src, dst, inherited) {
     const visible = new Map(inherited);
     const nested = [];
     for (const [name, dependency] of graph.get(src)) {
@@ -187,17 +177,17 @@ for (const version of versions) {
         visible.set(name, dependency);
       }
     }
-    copyPackage(src, dst, version, false, nested);
+    await copyPackage(src, dst, version, false, nested);
     for (const name of nested) {
       const child = join(dst, 'node_modules', name);
       mkdirSync(dirname(child), { recursive: true });
-      materialize(visible.get(name), child, visible);
+      await materialize(visible.get(name), child, visible);
     }
   }
   for (const [name, src] of closure) {
     const dst = join(build, 'node_modules', name);
     mkdirSync(dirname(dst), { recursive: true });
-    materialize(src, dst, closure);
+    await materialize(src, dst, closure);
   }
   run(process.execPath, [join(repo, 'node_modules/typescript/bin/tsc'), '-p', join(repo, 'bin/tsconfig.json'), '--outDir', join(build, 'dist')]);
   run('npm', ['pack', '--ignore-scripts', '--offline', '--pack-destination', out], build);
