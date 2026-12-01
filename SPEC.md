@@ -8436,8 +8436,11 @@ person key of the writer if the writer is a person, or of the agent's owner at t
 write. The authority MUST derive it from the authenticated identity and MUST NOT store more than
 64 assignments for one owner on one object. A person and their agents share that limit and share
 one assignment for the same tag. Separate owners' assignments do not use each other's quota.
-A repeated add by the same owner MUST NOT replace `addedBy` or `addedAt`. A tag remains on the
-object while any of its assignments remains, subject to the visibility rule in §15.2.
+A repeated add under the same owner MUST leave the record unchanged, except when the recorded
+writer is retired and the new writer is live. In that case the authority MUST check the add as
+specified in §15.2 and replace `addedBy` without changing the owner key. It MUST preserve `addedAt`, the time
+the assignment was created, and audit the replacement (§15.6). A tag remains on the object while
+any of its assignments remains, subject to the visibility rule in §15.2.
 
 A legacy assignment with no stored `writerOwner` keeps its recorded writer and timestamp. A
 reader of this revision MUST derive its key from that writer's verified owner at the original
@@ -8476,7 +8479,7 @@ the same alias. A new lifecycle inherits that ID's policy only through an author
 that ID from the authenticated lifecycle's committed active link under §13.1. It MUST NOT accept
 a caller-supplied ID or use a run, lifecycle, or alias in its place. Until the permanent-ID link
 is available and committed for the writing lifecycle, the authority MUST refuse agent tag and
-rule writes. The writer fields are not editable.
+rule writes. The writer fields are not editable except for the retired-writer replacement above.
 
 An agent-authored rule survives restarts and later lifecycles linked to the same permanent ID.
 Retirement here means permanent revocation of that ID, not the end of one lifecycle.
@@ -8486,8 +8489,8 @@ It remains in force within its recorded reach until a caller with `access` and a
 write that rule removes it. Retirement does not widen that authority. The authority MUST retain
 the rule's original delegation and reach after retirement. If it cannot verify that delegation,
 evaluation MUST fail closed, not skip the rule. The audit reader marks the retired author (§15.6).
-Retirement also leaves the agent's tag assignments on their objects. They can still match
-forbids but cannot supply the writer's authority for a grant.
+Retirement also leaves the agent's tag assignments on their objects. A rule reads them by
+assignment owner, not the current authority of the recorded tag writer (§15.3).
 
 `who` selects agents or people. `which` selects objects of one kind, including people. A person
 can be the target even when `who` selects an agent. The action MUST permit the selected target
@@ -8507,7 +8510,7 @@ and `access` on the people or agents the edited rule governs. A specification fo
 MUST define its target kind and access paths before a reader or writer accepts it. A rule MUST NOT
 change an object's identity, confer ownership, or bypass the action's existing admission checks.
 This revision defines rules written from the subject's side, by delegation. A separate
-specification defines rules written from the object's side and their assignment reads.
+specification defines rules written from the object's side, using the same tag trust rule (§15.3).
 
 Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
 Appendix B). This section does not govern them until a later revision specifies their actions
@@ -8571,12 +8574,10 @@ naming a permanent agent ID can be resolved only through its committed active li
 It does not let the old caller lifecycle use the command or grant any class-wide request form.
 
 Before adding or removing a tag assignment, the authority MUST check every stored rule that
-reads or would read that assignment, regardless of which side wrote the rule. A subject-side
-rule reads it only if a `who` or `which` tag selector of the edited object's kind names the tag
-and the assignment owner is within the rule's delegation reach (§15.3). A future object-side
-rule can read an assignment only if the assignment's actual writer could have written that rule.
-An assignment that a rule cannot read is not subject to that rule's edit check. The authority MUST check
-the same delegation authority to write each such rule as if the editor were its author,
+reads or would read that assignment, regardless of which side wrote the rule. The rule must
+reference that tag on the edited object kind, and the assignment owner must satisfy the tag trust
+rule in §15.3. An assignment a rule cannot read is not subject to that rule's edit check. The
+authority MUST check the same delegation authority to write each such rule as if the editor were its author,
 including `access`, reach, and any additional action-specific restriction. The check MUST cover
 the full scope of the existing rule within its recorded reach, including eligible subjects that
 could match later, not a copy whose reach is narrowed to the editor's. For example, an ordinary
@@ -8594,9 +8595,14 @@ agent Red `banned` and forbids agents they tagged `banned` from messaging Blue. 
 can see the tag and can request removal, but the authority refuses because Red's controller
 cannot write the rule on Blue. The assignment can stay on Red even if its controller wants to
 remove it. The rule narrows only access to Blue, and the space owner can remove the assignment
-under the same edit check. A third member's `banned` assignment does not count toward the rule
-or trigger its edit check if that member cannot write the rule. This example does not define or
+under the same edit check. A `banned` assignment from another owner does not count toward the rule
+or trigger its edit check unless that owner is the space owner. This example does not define or
 enable a message rule in this revision.
+
+If the space owner grants agents tagged `team:eng` read access to a channel, the rule does not
+read a member's `team:eng` assignment on their own agent. That rule neither grants access from
+the member's assignment nor blocks the member's write. The member can instead write a rule over
+their own tags for their own agents, capped by the access the member holds.
 
 If a rule blocks the edit for lack of delegation authority, the authority MUST refuse before
 changing the assignment. The later write interface MUST return an `EndpointReply` (§13.3) with
@@ -8622,23 +8628,24 @@ does not enforce it. The evaluator decides access for a concrete subject, action
 space. A direct grant is the `may` form with exact `who` and `which` and goes through the same
 policy decision. Access given at launch is also a grant input, not an exception.
 
-On either selector of a subject-side rule, the evaluator MUST read only assignments whose
-`writerOwner` falls within the rule's recorded delegation reach. A rule written under an
-own-agent delegation reads only assignments of that owner. A rule written under a space-wide
-delegation reads assignments of all owners in the space. The same scope applies regardless of
-which subjects match the rule at evaluation time.
+For every rule, regardless of which side wrote it, the evaluator MUST read a tag only from an
+assignment whose `writerOwner` is the rule author's owner or the space owner. A person author
+is their own owner for this test. The authority MUST retain the verified owner identity at the
+time of the rule write as part of the rule's recorded delegation. This test applies to `who`,
+`which`, and any tag-based exceptions a later revision defines. Other assignments remain labels
+for discovery but neither satisfy the rule nor trigger its tag edit check. The test is independent
+of which subjects match the rule and does not expand the rule's reach. A tag matches if the rule
+can read at least one assignment for that tag on the object.
 
 First determine the applicable forbids. A forbid matches using the stored selectors and reach,
-without testing whether its author or the tag writers hold the forbidden action. A tag in a
-forbid matches if the rule can read at least one assignment for that tag on the object. Then start
-with the space's independent grants, excluding forbidden access. An independent grant comes from the
+without testing whether its author holds the forbidden action. Then start with the space's
+independent grants, excluding forbidden access. An independent grant comes from the
 space's authority or membership and does not depend on any rule. Launch and other delegated
 grants retain their existing authority limits. Add a delegated rule's grant only if its author and,
-for an agent subject, the subject's owner hold the concrete access. For each required tag on
-either side, at least one assignment the rule can read MUST name a writer in `addedBy` who holds
-that access. An assignment from a writer who lacks access neither supplies nor invalidates another
-writer's authority. An exact selector adds no tag-writer check. Evaluate those caps against the
-same effective access, including forbids. Keep adding justified grants until there are no more.
+for an agent subject, the subject's owner hold the concrete access. The tag assignment is trusted
+by its owner key, not by the access held by the writer in `addedBy`. The rule author's access
+caps the grant whether or not its selectors use tags. Evaluate the caps against the same effective
+access, including forbids. Keep adding justified grants until there are no more.
 Rules that depend only on each other do not create authority. Loss of a prerequisite removes the
 access it supported.
 
@@ -8771,7 +8778,7 @@ fresh owner approval. This does not authorize a revoked principal to wake or rec
 ### 15.6 Audit trail
 
 The authority MUST append an audit record in the same store for every committed tag or rule
-creation or removal. The mutation and its audit record MUST
+creation or removal and every retired-writer replacement. The mutation and its audit record MUST
 commit atomically. A refusal that stores nothing creates no mutation record. A committed write
 whose enforcement is not confirmed still creates one.
 
@@ -8782,8 +8789,10 @@ shape of §15.1 and identifies who performed the mutation, not who authored the 
 `at` is the authority's commit time in Unix milliseconds as a positive safe integer. `before`
 and `after` describe the tag assignment or access rule before and after the mutation. On creation,
 `op` is `write`, `before` is `null`, and `after` is the full created record. On removal, `op` is
-`remove`, `before` is the full removed record, and `after` is `null`. The snapshots identify the
-record even after it is gone. This section does not define an in-place replacement.
+`remove`, `before` is the full removed record, and `after` is `null`. For a retired-writer
+replacement, `op` is `write` and `before` and `after` are full snapshots of the same assignment key
+with the old and new `addedBy`, respectively. The original audit entry remains. The snapshots
+identify the record even after it is gone. No other in-place replacement is defined.
 
 When a rule snapshot names an agent author whose permanent ID has been retired, the audit reader
 MUST mark that author as retired without changing the stored snapshot. The audit read interface
