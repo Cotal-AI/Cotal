@@ -516,6 +516,28 @@ async function checkControllerManagerBrokerScope(space: string, recorded: string
     { exit: confirmed.exit, endpoint: confirmed.report.stackManager?.endpoint });
 }
 
+function checkAbsentAlternateStreams(root: string, space: string, alternate: string): void {
+  const args = ["status", "--space", space, "--server", alternate];
+  const json = cliIn(root, [...args, "--json"]);
+  const { selected } = (JSON.parse(json.stdout) as { result: StatusResult }).result;
+  const streams = selected.resolved ? selected.spaceStreams : undefined;
+  check("the alternate broker is reachable and does not have the space streams",
+    json.status === 0 && selected.resolved && selected.server === alternate && selected.connection === "ok" && streams?.state === "absent",
+    { exit: json.status, streams: streams?.state });
+  check("the absent alternate streams have no local stack root or process state",
+    streams?.state === "absent" && streams.root === null && streams.stack === null,
+    { recordedRoot: streams?.root != null, stack: streams?.stack });
+  for (const style of [[], ["--verbose"]]) {
+    const shown = cliIn(root, [...args, "--plain", ...style]);
+    const text = shown.stdout.replace(/\s+/g, " ");
+    const reportsAbsence = text.includes("Space streams") && text.includes("not on the selected broker");
+    const stopAdvice = text.includes("down --yes") || text.includes("start it again; up creates");
+    check(`${style.length ? "verbose" : "compact"} status reports alternate stream absence without local repair advice`,
+      shown.status === 0 && reportsAbsence && text.includes("Check the selected broker's space configuration.") && !text.includes("space was deleted") && !stopAdvice,
+      { exit: shown.status, reportsAbsence, stopAdvice });
+  }
+}
+
 async function checkDeliveryBrokerScope(root: string, space: string, recorded: string): Promise<void> {
   const auth = loadSpaceAuth(authDir(root), space);
   assert.ok(auth, "the fixture stack created its own trust material");
@@ -528,6 +550,7 @@ async function checkDeliveryBrokerScope(root: string, space: string, recorded: s
   try {
     for (let i = 0; i < 100 && !(await portOpen(port)); i++) await sleep(50);
     check("the alternate authenticated broker starts", await portOpen(port));
+    checkAbsentAlternateStreams(root, space, alternate);
     const creds = await mintCreds(auth, newIdentity(), "provisioner");
     await setupSpaceStreams({ space, servers: alternate, creds });
     const json = (address: string) => {
@@ -539,6 +562,9 @@ async function checkDeliveryBrokerScope(root: string, space: string, recorded: s
     check("the owned delivery process is live and bound on its recorded broker", local.exit === 0 && typeof delivery === "number" && local.report.selected.resolved && local.report.selected.deliveryResponder === "bound",
       { exit: local.exit, state: local.report.selected.resolved ? local.report.selected.deliveryResponder : null, hasDelivery: typeof delivery === "number" });
     const other = json(alternate);
+    check("the recorded streams stayed present and the alternate streams become present after provisioning",
+      local.report.selected.resolved && local.report.selected.spaceStreams.state === "present" &&
+      other.report.selected.resolved && other.report.selected.spaceStreams.state === "present");
     check("status retains the owned process and says the alternate broker's responder is unbound",
       other.exit === 0 && other.report.selected.resolved && other.report.selected.server === alternate && other.report.selected.deliveryResponder === "unbound" && typeof delivery === "number" && pid(other.report) === delivery,
       { exit: other.exit, state: other.report.selected.resolved ? other.report.selected.deliveryResponder : null, sameDelivery: pid(other.report) === delivery });
