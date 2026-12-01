@@ -374,7 +374,7 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     });
     // Damage the space's broker on this machine logged since it started is named. A broker whose log
     // is not on this machine is not checked.
-    const damage = conn.root ? brokerStoreWrite(conn.root, conn.space) : undefined;
+    const damage = conn.root ? brokerStoreWrite(conn.root, conn.space, conn.server) : undefined;
     if (damage?.state === "damaged") warnings.push({ code: "STORE_DAMAGE_LOGGED", target, message: storeDamageNotice(damage) });
     // A channel the space lacks was read in full, and the stream was read as the broker serves it;
     // only the other warnings name a part not read.

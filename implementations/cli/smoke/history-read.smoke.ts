@@ -132,6 +132,22 @@ const shown = (r: { status: number; stdout: string; stderr: string }) => ({ stat
 const texts = (r: { envelope?: Envelope }) => (r.envelope?.result?.items ?? []).map((i) => i.text);
 const quotedChannel = (name: string) => process.platform === "win32" ? `"#${name}"` : `'#${name}'`;
 
+async function checkHistoryDamageScope(alternate: string[]): Promise<void> {
+  const root = mkdtempSync(join(home, "damage-root-")), machine = mkdtempSync(join(home, "damage-home-"));
+  mkdirSync(join(root, ".cotal"));
+  writeFileSync(join(root, ".cotal", "nats.pid"), `${openBroker.pid}\n`);
+  writeFileSync(join(root, ".cotal", "nats.log"), `[${openBroker.pid}] 2026/10/25 01:28:58.973104 [WRN] Filestore [CHAT_${openSpace}] indexCacheBuf corrupt fixture record\n`);
+  const prior = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = machine;
+  try { recordMesh({ space: openSpace, root, server: openServers, origin: "up", mode: "open", ts: new Date().toISOString() }); }
+  finally { if (prior === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prior; }
+  for (const [label, target, warned] of [["recorded address", ["--space", openSpace, "--server", `${openServers}/`], true], ["alternate address", alternate, false]] as const) {
+    const r = await run(["history", "general", "--json", ...target], root, { COTAL_HOME: machine });
+    check(`history at the ${label} ${warned ? "includes" : "excludes"} the local broker's damage warning`,
+      r.status === 0 && r.envelope?.result?.kind === "history" && r.envelope.warnings.some(w => w.code === "STORE_DAMAGE_LOGGED") === warned, shown(r));
+  }
+}
+
 async function checkHistoryReaderDial(): Promise<void> {
   let connections = 0;
   let forwarded = Infinity;
@@ -224,6 +240,8 @@ async function checkHistoryReaderDial(): Promise<void> {
       connections === 3 && plain.status === 2 && plain.stdout.includes(openSpace) &&
       plain.stderr.includes("Observer error: the observer's broker connection timed out") &&
       plain.stderr.includes("Observer ended. No agent stop request was sent."), { connections, ...shown(plain) });
+    forwarded = Infinity;
+    await checkHistoryDamageScope(target);
   } finally {
     for (const socket of peers) socket.destroy();
     await new Promise<void>(resolve => relay.close(() => resolve()));
