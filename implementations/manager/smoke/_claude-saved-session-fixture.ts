@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { startMockProvider } from "../../../packages/workspace/smoke/live-conformance/mock-provider.js";
@@ -17,6 +17,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   const source = randomUUID();
   const sourceToken = "CLAUDE-OWNER-SOURCE";
   const forkToken = "CLAUDE-OWNER-FORK";
+  const freshToken = "CLAUDE-OWNER-FRESH";
   await mkdir(profile);
   await writeFile(join(profile, ".claude.json"), JSON.stringify({ hasCompletedOnboarding: true, bypassPermissionsModeAccepted: true,
     mcpServers: { cotal: { command: "node", args: ["cotal-seat"] } } }), { mode: 0o600 });
@@ -41,23 +42,52 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     const sourcePath = join(project, `${source}.jsonl`);
     const hash = async () => createHash("sha256").update(await readFile(sourcePath)).digest("hex");
     const before = await hash();
-    Object.assign(process.env, profileEnv);
-    return {
-      model, profile, source, sourceToken, forkToken, close,
-      requestCount: () => provider.requests().length,
-      sourceUnchanged: async () => await hash() === before,
-      async hasFork() {
-        const files = (await readdir(project)).filter((name) => name.endsWith(".jsonl") && name !== `${source}.jsonl`);
-        if (files.length !== 1) return false;
-        const text = await readFile(join(project, files[0]!), "utf8");
-        const replies = text.split("\n").flatMap((line) => {
+    const copyWithMtime = async (target: string) => {
+      await copyFile(sourcePath, target);
+      await exec("touch", ["-r", sourcePath, target], { timeout: 10_000 });
+      assert.equal((await stat(target, { bigint: true })).mtimeNs, (await stat(sourcePath, { bigint: true })).mtimeNs);
+    };
+    const otherProfile = join(await realpath(root), "other-claude-profile");
+    const otherProject = join(otherProfile, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+    await mkdir(otherProject, { recursive: true });
+    await copyWithMtime(join(otherProject, `${source}.jsonl`));
+
+    const journals = async () => Promise.all((await readdir(project))
+      .filter((name) => name.endsWith(".jsonl") && name !== `${source}.jsonl`)
+      .map(async (name) => {
+        const text = await readFile(join(project, name), "utf8");
+        return text.split("\n").flatMap((line) => {
           try {
             const row = JSON.parse(line);
             return row.type === "assistant" && row.message !== undefined ? [JSON.stringify(row.message)] : [];
           } catch { return []; }
         });
+      }));
+    Object.assign(process.env, profileEnv);
+    return {
+      model, profile, source, sourceToken, forkToken, freshToken, close,
+      requestCount: () => provider.requests().length,
+      sourceUnchanged: async () => await hash() === before,
+      async withOtherProfile<T>(run: () => Promise<T>): Promise<T> {
+        process.env.CLAUDE_CONFIG_DIR = otherProfile;
+        try { return await run(); }
+        finally { process.env.CLAUDE_CONFIG_DIR = profile; }
+      },
+      async replaceSourceAtSameMtime() {
+        const replacement = `${sourcePath}.replacement`;
+        await copyWithMtime(replacement);
+        await rename(replacement, sourcePath);
+      },
+      async hasFork() {
+        const [replies, ...extra] = await journals();
+        if (!replies || extra.length) return false;
         const prefix = replies.findIndex((message) => message.includes(sourceToken));
         return prefix >= 0 && replies.findIndex((message) => message.includes(forkToken)) > prefix;
+      },
+      async hasFreshSession() {
+        const rows = await journals();
+        return rows.length === 2 && rows.some((messages) => messages.some((message) => message.includes(freshToken))
+          && messages.every((message) => !message.includes(sourceToken) && !message.includes(forkToken)));
       },
     };
   } catch (error) {

@@ -431,10 +431,36 @@ try {
     const launch = { name: "claude-fork", cwd, model: fixture.model, events: false, resume: handle };
     await refusedSpawn("Claude owner: a different caller cannot use the handle", second, launch, /issued to another caller/);
     await refusedSpawn("Claude owner: a different folder cannot use the handle", launcher, { ...launch, cwd: elsewhere }, /listed for another directory/);
-    const fork = await call(launcher, "spawn", { ...launch, prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
+    await refusedSpawn("Claude owner: an unknown handle cannot start a seat", launcher,
+      { ...launch, resume: `ncs1_${"B".repeat(32)}` }, /expired|not issued/i);
+    await fixture.withOtherProfile(async () => {
+      const otherList = await call(launcher, "harness-sessions", { agent: "claude", cwd });
+      const otherRows = otherList.kind === "answered" && otherList.data.sessions.supported ? otherList.data.sessions.items : [];
+      cell("Claude owner: the other launch profile independently lists the matching native record", otherRows.length === 1
+        && otherRows[0]?.updatedAt === rows[0]?.updatedAt && otherRows[0]?.handle !== handle);
+      await refusedSpawn("Claude owner: an identical native ID and mtime in another store cannot redeem the handle", launcher, launch, /store|profile/i);
+    });
+    await fixture.replaceSourceAtSameMtime();
+    await refusedSpawn("Claude owner: replacing the record at the same mtime invalidates the handle", launcher, launch, /changed|revision/i);
+    const relist = async (): Promise<string> => {
+      const result = await call(launcher, "harness-sessions", { agent: "claude", cwd });
+      const freshHandle = result.kind === "answered" && result.data.sessions.supported && result.data.sessions.items[0]?.handle;
+      assert.equal(typeof freshHandle, "string", "Claude did not issue a fresh saved-session handle");
+      return freshHandle;
+    };
+    await refusedSpawn("Claude owner: a raw native flag cannot redirect a handle fork", launcher,
+      { ...launch, resume: await relist(), launchOptions: { resume: "another-session" } }, /raw native launch options/);
+    await refusedSpawn("Claude owner: a saved handle cannot start a structured seat", launcher,
+      { ...launch, resume: await relist(), launchOptions: { "seat-mode": "structured" } }, /requires an interactive seat/);
+    cell("Claude owner: refused spawns made no provider requests", fixture.requestCount() === requests);
+    const fork = await call(launcher, "spawn", { ...launch, resume: await relist(), prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
     cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === "claude-fork", fork.kind);
     cell("Claude owner: the distinct fork has both assistant replies in order", fork.kind === "answered" && await until(() => fixture.hasFork(), 450));
     cell("Claude owner: the source transcript is byte-for-byte unchanged", await fixture.sourceUnchanged());
+    const fresh = await call(launcher, "spawn", { name: "claude-fork", identity: "claude-fresh", cwd, model: fixture.model, events: false,
+      prompt: `Reply with ${fixture.freshToken}. ECHO:${fixture.freshToken}` }, 90_000);
+    cell("Claude owner: a fresh launch answers without inheriting the saved prefix", fresh.kind === "answered"
+      && await until(() => fixture.hasFreshSession(), 450) && await fixture.sourceUnchanged());
   }
 } catch (error) {
   failed++; console.log(`FAIL fixture: ${(error as Error).stack}`);
