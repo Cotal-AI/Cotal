@@ -83,7 +83,7 @@ async function mcpRefresh(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const status = after.kind === "mcp" && after.items.find(r => r.title === "native-live-connected")?.connection;
   const updated = status === "failed" || status === "disconnected";
   const stale = await refused(p, "native-controls", { kind: "mcp", cursor: before.nextCursor });
-  const ok = updated && changed && stale === "failed-precondition/not-executed" && after.revision !== before.revision;
+  const ok = updated && changed && stale === "not-found/not-executed" && after.revision !== before.revision;
   return result(26, name, ok ? "pass" : "fail", `native connection closed ${updated}; owner counter advanced ${Boolean(changed)}; older cursor ${stale}`);
 }
 
