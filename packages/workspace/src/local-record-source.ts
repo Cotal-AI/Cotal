@@ -1,6 +1,22 @@
 import { accessSync, closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { CommandFailure } from "./output.js";
+import { localWriterGapWin32, writerGapThrough } from "./windows-writer-check.js";
+import type { WindowsSecurity } from "./windows-writer-gap.js";
+
+/** The reader a decision cell stands in for the shipped Windows binding. Production calls pass none. */
+export type WindowsWriterRead = (path: string) => WindowsSecurity;
+let windowsWriterRead: WindowsWriterRead | undefined;
+/** One cell at a time. The reader is restored when the cell returns, including on a throw. */
+export function withWindowsWriterRead<T>(read: WindowsWriterRead | undefined, body: () => T): T {
+  const previous = windowsWriterRead;
+  windowsWriterRead = read;
+  try { return body(); } finally { windowsWriterRead = previous; }
+}
+
+export function windowsGap(path: string): { path: string; reason: string } | undefined {
+  return windowsWriterRead ? writerGapThrough(path, windowsWriterRead, () => "S-1-5-21-1-2-3-1001") : localWriterGapWin32(path);
+}
 
 export const LOCAL_INPUT_LIMIT = 256 * 1024;
 
@@ -9,7 +25,8 @@ export const LOCAL_INPUT_LIMIT = 256 * 1024;
  * opens without following a link or blocking. `windows-acl` is the model Cotal already uses for
  * private files on Windows: a private file or directory gets an access list for this user, SYSTEM
  * and Administrators when Cotal creates it (core `hardenPrivate`). Windows has no POSIX owner or
- * mode, so that model checks neither and does not refuse a link.
+ * mode. A folder Cotal did not just create is checked by the Windows writer check, which refuses a
+ * link, another account that can write, and a folder it cannot read.
  */
 export type LocalRecordAccess = "posix" | "windows-acl";
 
@@ -43,10 +60,16 @@ export function unsearchableFolder(path: string): string | undefined {
 export const shellPath = (path: string) => /^[A-Za-z0-9_./+-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`;
 
 /** Establish a regular descriptor, then read only bounded bytes. POSIX opens nonblocking and
- *  without following a link, and checks a private file's owner and mode; Windows does neither. */
+ *  without following a link, and checks a private file's owner and mode. On Windows a private file
+ *  is refused when another local account could write it or the folders above it, or when that check
+ *  cannot be read. The open itself still follows the platform's own open. */
 export function readLocalRecordSource(path: string, limit = LOCAL_INPUT_LIMIT, privateFile = false): Buffer | undefined {
   const access = requireLocalRecordAccess();
   const posix = access === "posix";
+  if (privateFile && access === "windows-acl") {
+    const gap = windowsGap(path);
+    if (gap) throw new CommandFailure("refused", "PERMISSION_DENIED", `the saved local record ${gap.path || path} is not private to you: ${gap.reason}`, { remedy: "choose Reset folder", target: { path: gap.path || path } });
+  }
   let fd: number;
   try { fd = openSync(path, posix ? constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK : constants.O_RDONLY); }
   catch (error) {

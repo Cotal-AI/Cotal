@@ -1463,6 +1463,12 @@ el("recover").addEventListener("click", () => {
     if (!ready) throw new Error("The background service is not ready.");
     notice("");
   });
+  else if (recovery === "reset-folder") void action(async () => {
+    clearDetails();
+    await request({ op: "reset-folder" });
+    notice("The folder is private to you again.");
+    await refresh();
+  });
   else void action(async () => { if (!keepNotAnswering) clearDetails(); await refresh(); });
 });
 async function startStoppedService(): Promise<void> {

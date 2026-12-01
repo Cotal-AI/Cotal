@@ -134,6 +134,8 @@ pub enum DesktopRequest {
     AgentAppSignIn { name: String },
     #[serde(rename = "repair-plan")]
     RepairPlan {},
+    #[serde(rename = "reset-folder")]
+    ResetFolder {},
     #[serde(rename = "repair-apply")]
     RepairApply { digest: String, consent: Vec<String> },
 }
@@ -374,6 +376,8 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","path":"/foreign"}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"reset-folder"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"reset-folder","path":"/foreign"}"#).is_err());
         let digest = "a".repeat(64);
         for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 4], false)] {
             let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect() };

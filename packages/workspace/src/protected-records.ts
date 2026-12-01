@@ -8,8 +8,8 @@ import type { ProtectedLinkChecks } from "./protected-link-write.js";
 import { homeCotalDir } from "./cotal-home.js";
 import { spaceKey } from "./auth-paths.js";
 
-import { LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, requireLocalRecordAccess, unsearchableFolder, shellPath, type LocalRecordAccess } from "./local-record-source.js";
-export { LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, unsearchableFolder, shellPath, type LocalRecordAccess } from "./local-record-source.js";
+import { LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, requireLocalRecordAccess, unsearchableFolder, shellPath, windowsGap, type LocalRecordAccess } from "./local-record-source.js";
+export { LOCAL_INPUT_LIMIT, localRecordAccess, readLocalRecordSource, unsearchableFolder, shellPath, withWindowsWriterRead, type LocalRecordAccess, type WindowsWriterRead } from "./local-record-source.js";
 const RECORD_LIMIT = LOCAL_INPUT_LIMIT + 8192;
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
@@ -32,7 +32,11 @@ export function assertProtectedFileAccess(): void {
 
 function privateDirectory(path: string, access: LocalRecordAccess): void {
   if (access === "windows-acl") {
-    if (!statSync(path).isDirectory()) throw new CommandFailure("refused", "PERMISSION_DENIED", "the local-record store must use directories", { target: { path } });
+    // On Windows a junction is a directory, so the kind check follows nothing: the writer check
+    // refuses a reparse point, another account that can write, and a folder it cannot read.
+    if (!lstatSync(path).isDirectory()) throw new CommandFailure("refused", "PERMISSION_DENIED", "the local-record store must use directories", { target: { path } });
+    const gap = windowsGap(path);
+    if (gap) throw new CommandFailure("refused", "PERMISSION_DENIED", `the local-record store must be private to you: ${gap.path || path} ${gap.reason}`, { remedy: "choose Reset folder", target: { path: gap.path || path } });
     return;
   }
   const gap = privateDirectoryGap(path, lstatSync(path));
@@ -50,10 +54,11 @@ function privateDirectoryGap(path: string, stat: Stats): { reason: string; remed
 }
 
 /** Make the Cotal home ready for a write. While another local account could replace or write the
- *  home or a folder above it (the rule of {@link protectedLocalEntry}), the write is refused, naming
- *  each path with the chmod that fixes it, and nothing is written. Otherwise the home is created, or an
- *  owned home others can only read is tightened, to the private folder the record store requires.
- *  Windows keeps its access-list model, so only POSIX checks. */
+ *  home or a folder above it (the rule of {@link protectedLocalEntry} on POSIX, and
+ *  {@link localWriterGapWin32} on Windows), the write is refused and nothing is written. POSIX names
+ *  each path with the chmod that fixes it. Windows names the folder and the in-app reset. Otherwise
+ *  the home is created, or an owned home others can only read is tightened, to the private folder the
+ *  record store requires. */
 export function prepareCotalHomeForWrite(): void {
   const home = assertCotalHomeWriteProtection();
   mkSecretDir(home);
@@ -62,6 +67,14 @@ export function prepareCotalHomeForWrite(): void {
 /** Verify the Cotal home path for a write without creating or tightening any directory. */
 export function assertCotalHomeWriteProtection(): string {
   const home = homeCotalDir();
+  if (localRecordAccess() === "windows-acl") {
+    // A home that does not exist yet has nothing to reset. The first existing folder above it is
+    // checked, so a parent another account can replace is refused before anything is created.
+    let dir = home;
+    while (!lstatSync(dir, { throwIfNoEntry: false }) && dirname(dir) !== dir) dir = dirname(dir);
+    const gap = windowsGap(dir);
+    if (gap) throw new CommandFailure("refused", "PERMISSION_DENIED", `the Cotal home is not private to you: ${gap.path || dir} ${gap.reason}; nothing was written`, { remedy: "choose Reset folder", target: { path: gap.path || dir } });
+  }
   if (localRecordAccess() === "posix") {
     let dir = home;
     while (!lstatSync(dir, { throwIfNoEntry: false }) && dirname(dir) !== dir) dir = dirname(dir);
@@ -353,9 +366,13 @@ export function localWriterGap(path: string, stat: EntryStat, ancestor = false):
 
 /** Refuse an existing entry that another local account could replace or write; see
  *  {@link protectionGap} for the rule. `what` names the path the caller checks, for the refusal.
- *  These are POSIX owner, mode and link checks, so the Windows model skips them. */
+ *  On Windows the POSIX owner and mode are not the rule, but a junction or symbolic link is refused
+ *  wherever POSIX refuses a link. The access list is the writer check's own read. */
 export function assertProtectedEntry(what: string, path: string, stat: EntryStat, options: { ancestor?: boolean; policy?: ProtectedPathPolicy } = {}): void {
-  if (localRecordAccess() === "windows-acl") return;
+  if (localRecordAccess() === "windows-acl") {
+    if (stat.isSymbolicLink()) throw protectionRefusal(what, [{ path, reason: "is a symbolic link", fix: "physical" }]);
+    return;
+  }
   const gap = protectionGap(path, stat, options);
   if (gap) throw protectionRefusal(what, [gap]);
 }

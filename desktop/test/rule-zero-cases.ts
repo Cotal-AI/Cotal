@@ -1,7 +1,7 @@
 /** Rule 0's refusal-code table: the one action each error screen offers. A render sweep imports the
  *  same list, and status-field states (space-row sentences, Disk full, Service stopped and the rest)
  *  live in a second exported list beside it, so no state is written twice. */
-export type RuleZeroAction = "repair" | "login" | "install" | "connect" | "spaces" | "refresh" | "installer" | "none";
+export type RuleZeroAction = "repair" | "login" | "install" | "connect" | "spaces" | "refresh" | "installer" | "reset-folder" | "none";
 
 export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   // The service belongs to another installation, answers without a unit, or cannot be verified.
@@ -12,7 +12,7 @@ export const REFUSAL_CODES: Readonly<Record<string, RuleZeroAction>> = {
   NOT_ANSWERING: "repair", DAEMON_LOST: "repair", OPERATION_UNKNOWN: "repair", TARGET_UNAVAILABLE: "repair", TARGET_NOT_FOUND: "repair",
   // Generic computer-side failures the catch-all used to answer with a status re-read.
   OPERATION_FAILED: "repair", OPERATION_PARTIAL: "repair", DEPENDENCY_UNAVAILABLE: "repair", LIFECYCLE_BLOCKED: "repair",
-  MANAGER_UNAVAILABLE: "repair", GENERATION_PENDING: "repair", PERMISSION_DENIED: "repair", NO_RUNTIME_DIR: "repair",
+  MANAGER_UNAVAILABLE: "repair", GENERATION_PENDING: "repair", PERMISSION_DENIED: "reset-folder", NO_RUNTIME_DIR: "repair",
   // A hosted Manager setup refused, for example because the agent app connectors could not be set up:
   // setup's refusal carries the Manager's state as its cause. Repair's connectors step fixes that one.
   REFUSED: "repair",

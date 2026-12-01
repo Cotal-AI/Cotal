@@ -1,11 +1,12 @@
 /** The desktop shell's bounded stdio adapter. It holds no login session or broker credentials. */
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import { CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { hardenPrivate } from "@cotal-ai/core";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
@@ -45,6 +46,7 @@ export type DesktopRequest =
   | { readonly op: "setup"; readonly space: string; readonly idp: string }
   | { readonly op: "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status"; readonly space: string }
   | { readonly op: "repair-plan" }
+  | { readonly op: "reset-folder" }
   | { readonly op: "repair-apply"; readonly digest: string; readonly consent: readonly RepairConsent[] }
   | AgentAppRequest;
 
@@ -56,9 +58,9 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (Object.keys(o).some(key => !["op", "space", "lifecycleUid"].includes(key)) || !isDaemonSpaceName(o.space) || !isAgentLifecycleUid(o.lifecycleUid)) throw new Error("invalid local agent selection");
     return { op: o.op, space: o.space, lifecycleUid: o.lifecycleUid };
   }
-  if (o.op === "repair-plan") {
+  if (o.op === "repair-plan" || o.op === "reset-folder") {
     if (Object.keys(o).some(key => key !== "op")) throw new Error("unknown operation or field");
-    return { op: "repair-plan" };
+    return { op: o.op };
   }
   if (o.op === "repair-apply") {
     if (Object.keys(o).some(key => !["op", "digest", "consent"].includes(key)) || typeof o.digest !== "string" || !/^[0-9a-f]{64}$/.test(o.digest)
@@ -572,6 +574,14 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
   return assets;
 }
 
+/** Reset the Cotal home to this user, SYSTEM and Administrators without following a link. */
+function resetFolder(): void {
+  const home = homeCotalDir();
+  const stat = lstatSync(home);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw new CommandFailure("refused", "PERMISSION_DENIED", "the Cotal home is a link, so it was not reset", { target: { path: home } });
+  hardenPrivate(home, "dir");
+}
+
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */
 export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
   const output = opts.output ?? process.stdout;
@@ -615,7 +625,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     }
     if (req.op === "service" || req.op === "restart" || req.op === "remove-service") { emit({ v: 1, event: "result", ok: true, result: await manageDesktopService(req, paths, home, opts) }); return; }
     if (req.op === "stop" || req.op === "start") { emit({ v: 1, event: "result", ok: true, result: await servicePower(req, paths, home, opts) }); return; }
-    if (req.op === "repair-plan" || req.op === "repair-apply") {
+    if (req.op === "repair-plan" || req.op === "repair-apply" || req.op === "reset-folder") {
+      if (req.op === "reset-folder") { resetFolder(); emit({ v: 1, event: "result", ok: true, result: { reset: true } }); return; }
       const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
       emit({ v: 1, event: "result", ok: true, result: req.op === "repair-plan" ? await planRepair(repair) : await applyRepair({ ...repair, digest: req.digest, consent: req.consent }) });
       return;
