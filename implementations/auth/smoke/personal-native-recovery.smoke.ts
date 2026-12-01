@@ -142,6 +142,22 @@ if (process.argv[2] === "child-renewal") {
     else child.kill(signal);
   });
 
+  async function checkManagedClaudeConflict(env: NodeJS.ProcessEnv): Promise<void> {
+    const { randomBytes } = await import("node:crypto");
+    const { fileURLToPath } = await import("node:url");
+    const entry = fileURLToPath(new URL("../../../extensions/connector-claude-code/dist/mcp.cjs", import.meta.url));
+    const host = spawn(process.execPath, [entry], { cwd: root, env: { ...nativeEnv, ...env,
+      COTAL_CONTROL_SOCKET: join(home, "claude.sock"), COTAL_CONTROL_KEY: randomBytes(32).toString("hex"),
+      COTAL_CONTROL_VERSION: "1", COTAL_MODEL: "claude-opus-5-5" }, stdio: ["pipe", "ignore", "pipe"] });
+    let stderr = "";
+    host.stderr.on("data", (data: Buffer) => { stderr += data; });
+    try {
+      const [code] = await once(host, "close", { signal: AbortSignal.timeout(20_000) });
+      check("managed Claude exits 1 on an event startup refusal",
+        code === 1 && /EventStateConflictError: Cannot start events .*no acknowledged transcript frontier/.test(stderr), stderr);
+    } finally { await stopped(host, "SIGKILL"); }
+  }
+
   async function checkManagedCodexConflict(env: NodeJS.ProcessEnv): Promise<void> {
     const { fileURLToPath } = await import("node:url");
     const { killAndAwaitExit } = await import("@cotal-ai/smoke-kit");
@@ -349,8 +365,9 @@ if (process.argv[2] === "child-renewal") {
       const { execFile } = await import("node:child_process");
       const { randomUUID } = await import("node:crypto");
       const { promisify } = await import("node:util");
-      const { eventChannel } = await import("@cotal-ai/core");
+      const { eventChannel, eventPrincipalLocation, principalKey } = await import("@cotal-ai/core");
       const { aguiFrame, runStarted, runFinished } = await import("../../../extensions/connector-core/src/agui.js");
+      const { FileSubjectFrontier } = await import("../../../extensions/connector-core/src/subject-frontier.js");
       const session = "recovery-session-1", name = "startup_conflict";
       const first = await gateway([session]);
       assert((await first.connect(name, session)).id, "an actor with a fresh state root and no retained events connects");
@@ -377,21 +394,35 @@ if (process.argv[2] === "child-renewal") {
         COTAL_OWNER: owner, COTAL_ACTOR: actor, COTAL_LIFECYCLE_UID: lifecycleUid,
         COTAL_SENTINEL_CREDS: join(dir, "sentinel.creds"), COTAL_BEARER_CMD: JSON.stringify(bearer), COTAL_ALLOW_PUBLISH: channel,
         COTAL_WORKSPACE_ROOT: workspaceRoot, COTAL_EVENTS: "1", COTAL_EVENTS_REQUIRED: "1" };
-      writeFileSync(cli, `console.log(JSON.stringify(process.argv[3] === "provision" ? ${JSON.stringify({ ok: true, env })} : { ok: true }));`);
+      const savedRoot = join(home, "acknowledged-event-state");
+      const principal = principalKey(owner, actor).key;
+      const location = eventPrincipalLocation({ workspaceRoot: savedRoot, space, principal });
+      mkdirSync(location.principalDir, { recursive: true });
+      const frontier = await FileSubjectFrontier.open(location.subjectPath, { space, principal });
+      await frontier.advance(ack.seq);
+      const selectRoot = (stateRoot: string) => writeFileSync(cli,
+        `console.log(JSON.stringify(process.argv[3] === "provision" ? ${JSON.stringify({ ok: true, env: { ...env, COTAL_WORKSPACE_ROOT: stateRoot } })} : { ok: true }));`);
       const failures: unknown[] = [];
       for (const native of ["claude", "codex"] as const) {
         try {
+          selectRoot(workspaceRoot);
           const g = await gateway([session], deviceHome, native, [process.execPath, cli]);
           const args = native === "claude" ? { name, context: session } : { name };
           const result = await g.call("cotal_connect", args);
           check(`${native}: connect returns the event startup error`, result.error && /Cannot start events .*no acknowledged transcript frontier/.test(result.text), result.text);
           const again = await g.call("cotal_connect", args);
           check(`${native}: the same gateway serves another call`, again.error && again.text === result.text, again.text);
+          selectRoot(savedRoot);
+          const recovered = await g.call("cotal_connect", args);
+          check(`${native}: the same gateway connects after restoring acknowledged state`,
+            !recovered.error && /connection_id: \S+/.test(recovered.text), recovered.text);
           await stopped(g.child, "stdin");
           assert.equal(g.child.exitCode, 0);
         } catch (error) { failures.push(error); }
       }
       if (process.platform !== "win32") {
+        try { await checkManagedClaudeConflict(env); }
+        catch (error) { failures.push(error); }
         try { await checkManagedCodexConflict(env); }
         catch (error) { failures.push(error); }
       }

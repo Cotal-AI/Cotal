@@ -434,6 +434,7 @@ export class MeshAgent extends EventEmitter {
    * advertises mesh readiness uses this bounded gate before making that claim. */
   async waitUntilConnected(timeoutMs = 15_000): Promise<void> {
     if (this._connected) return;
+    if (this.startupError) throw this.startupError;
     await new Promise<void>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
@@ -442,6 +443,7 @@ export class MeshAgent extends EventEmitter {
         settled = true;
         if (timer) clearTimeout(timer);
         this.off("connection", onConnection);
+        this.off("startup-refused", finish);
         if (error) reject(error);
         else resolve();
       };
@@ -449,11 +451,11 @@ export class MeshAgent extends EventEmitter {
         if (event.connected) finish();
       };
       this.on("connection", onConnection);
+      this.on("startup-refused", finish);
       timer = setTimeout(() => {
         const detail = this.connectionIssue ? ` Last error: ${this.connectionIssue}` : "";
         finish(new Error(`mesh did not become ready at ${this.config.servers} within ${timeoutMs}ms.${detail}`));
       }, Math.max(1, timeoutMs));
-      void this.connectFlight?.catch(finish);
       // Close the check→listen race if the endpoint connected between the first guard and handler bind.
       if (this._connected) finish();
     });
@@ -478,17 +480,12 @@ export class MeshAgent extends EventEmitter {
       timer.unref();
       this.once("stopping", () => clearInterval(timer));
     }
-    if (!this.connectFlight) {
-      this.connectFlight = this.connectLoop(retryMs);
-      // Background callers can serve tools before the mesh is ready. Observe their refusal
-      // here without changing the original promise's result for callers that await it.
-      void this.connectFlight.catch(() => {});
-    }
-    return this.connectFlight;
+    return this.connectFlight ??= this.connectLoop(retryMs);
   }
 
   private consumerClaim?: HeldLock;
   private connectFlight?: Promise<void>;
+  private startupError?: EventStateConflictError;
   private agentEndpoint?: AgentEndpoint;
   private agentEndpointOpened = false;
   private eventStartupChecked = false;
@@ -523,7 +520,8 @@ export class MeshAgent extends EventEmitter {
           await this.ep.stop();
           this.consumerClaim?.release();
           this.consumerClaim = undefined;
-          this.log(error.message);
+          this.startupError = error;
+          this.emit("startup-refused", error);
           throw error;
         }
         // #1356: "mesh unreachable" was asserted unconditionally, including while this same object

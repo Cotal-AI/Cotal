@@ -325,7 +325,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       // so it must not acquire a second delivery hold for context that nobody can receive.
       hooks = binding ? createClaudeHandle({ env, events: () => plane?.events, delivery: false, turns: true, idle: () => turns?.idle() }) : undefined;
       hooks?.adoptTranscript(binding!.path, "resume");
-      void agent.start();
+      void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
       held.set(conn.id, { conn, dir, resumable: !!config.userAuth, session: binding?.session, hooks, plane,

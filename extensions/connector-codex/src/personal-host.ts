@@ -263,7 +263,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       if (eventPlaneArmed(config, env) && !facts.path) throw new Error("this mesh requires the conversation's activity, and Codex keeps no record of this conversation");
       agent = new MeshAgent(config, env, { withholdProcessCwd: true });
       agent.on("error", () => process.stderr.write("[cotal-codex] personal connection error; inspect cotal_connection_status\n"));
-      void agent.start();
+      void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       await agent.waitUntilConnected(JOIN_MS);
       if (eventPlaneArmed(config, env)) events = startCodexPersonalEvents(agent, config, env, thread, facts.path!, start!);
       const conn: GatewayConnection = { id: randomUUID(), agent, config, ...(reply.grant ? { tools: grantedTools(reply.grant) } : {}) };
