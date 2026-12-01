@@ -13,7 +13,7 @@ import { applyInstall, installationOwner, installedDaemonIdentity, personStopped
 import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
-import { nativeDaemonLog, previousNativeDaemonLog } from "./native-log.js";
+import { nativeDaemonLog, nativeDaemonLogBytes, previousNativeDaemonLog } from "./native-log.js";
 import { encode, isAgentLifecycleUid, isDaemonSpaceName, type AgentRowRequest, type DaemonResponse } from "./protocol.js";
 import { runSetup } from "./setup.js";
 import { applyRepair, planRepair, REPAIR_CONSENTS, type RepairConsent } from "./repair.js";
@@ -183,7 +183,7 @@ function intentionalStop(target: ReturnType<DesktopBridgeOptions["resolveTarget"
 /** Read only a startup refusal line written during this install attempt, never an earlier launch's log. */
 function attemptStartupRefusal(state: string, attemptStartedAt: number): string | undefined {
   let bytes: Buffer | undefined;
-  try { bytes = readLocalRecordSource(nativeDaemonLog(state), 64 * 1024 + 128, true); }
+  try { bytes = readLocalRecordSource(nativeDaemonLog(state), nativeDaemonLogBytes, true); }
   catch { return undefined; }
   if (!bytes) return undefined;
   const lines = bytes.toString("utf8")

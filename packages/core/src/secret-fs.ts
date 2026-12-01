@@ -66,9 +66,10 @@ const BROAD_SIDS = ["S-1-1-0", "S-1-5-11", "S-1-5-32-545"] as const;
  * membership — is the documented-safe pattern. Numeric SIDs are `*`-prefixed; the tools resolve from
  * `%SystemRoot%` and run shell-free. The target uses an absolute extended-length path so native
  * hardening does not depend on the machine's long-path policy. A directory grants `(OI)(CI)` so
- * children inherit the private ACE. FAIL-CLOSED: any `whoami`/`icacls` failure throws.
+ * children inherit the private ACE. FAIL-CLOSED: any `whoami`/`icacls` failure throws, and so does a
+ * call that passes `timeoutMs` and does not finish within it.
  */
-export function hardenPrivate(path: string, kind: "file" | "dir"): void {
+export function hardenPrivate(path: string, kind: "file" | "dir", timeoutMs?: number): void {
   if (!isWin) {
     if (kind === "file") closeSync(openPrivate(path, constants.O_RDONLY));
     else chmodSync(path, 0o700);
@@ -88,7 +89,7 @@ export function hardenPrivate(path: string, kind: "file" | "dir"): void {
         ...grant("S-1-5-18"),
         ...grant("S-1-5-32-544"),
       ],
-      { stdio: ["ignore", "ignore", "pipe"], windowsHide: true },
+      { stdio: ["ignore", "ignore", "pipe"], windowsHide: true, ...(timeoutMs === undefined ? {} : { timeout: timeoutMs, killSignal: "SIGKILL" as const }) },
     );
   } catch (e) {
     throw new Error(
