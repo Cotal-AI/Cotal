@@ -8474,17 +8474,20 @@ the same alias. A new lifecycle inherits that ID's policy only through an author
 `addedBy` and `author` are either `{ kind: "person", id }` using the person key above, or
 `{ kind: "agent", agentUid }` using the writer's permanent agent ID. The authority MUST derive
 that ID from the authenticated lifecycle's committed active link under §13.1. It MUST NOT accept
-a caller-supplied ID or use a run, lifecycle, or alias in its place. An agent cannot write a tag
-or rule until its permanent agent ID has been linked at launch. The writer fields are not editable.
+a caller-supplied ID or use a run, lifecycle, or alias in its place. Until the permanent-ID link
+is available and committed for the writing lifecycle, the authority MUST refuse agent tag and
+rule writes. The writer fields are not editable.
 
-An agent-authored rule survives restarts under the same permanent ID. Deleting the author for
-good removes the access that it holds, so its grants lapse through the grant cap in §15.3.
-Its forbids remain within their recorded reach until a writer with `access` and the required
-reach removes them. A forbid does not lapse because its author is offline, retired, or deleted.
-The authority MUST retain the rule's original delegation and reach even after deletion. If it
-cannot verify that authority, evaluation MUST fail closed, not skip the rule.
-The audit reader marks the deleted author (§15.6). An agent's deletion does not remove its tag
-assignments. They can still match forbids but cannot supply the writer's authority for a grant.
+An agent-authored rule survives restarts and later lifecycles linked to the same permanent ID.
+Retirement here means permanent revocation of that ID, not the end of one lifecycle.
+At each evaluation a grant is capped by the access its author holds (§15.3). When that permanent
+ID is retired, the author holds no access and its grants supply none. A forbid has no such cap.
+It remains in force within its recorded reach until a caller with `access` and authority to
+write that rule removes it. Retirement does not widen that authority. The authority MUST retain
+the rule's original delegation and reach after retirement. If it cannot verify that delegation,
+evaluation MUST fail closed, not skip the rule. The audit reader marks the retired author (§15.6).
+Retirement also leaves the agent's tag assignments on their objects. They can still match
+forbids but cannot supply the writer's authority for a grant.
 
 `who` selects agents or people. `which` selects objects of one kind, including people. A person
 can be the target even when `who` selects an agent. The action MUST permit the selected target
@@ -8504,7 +8507,7 @@ and `access` on the people or agents the edited rule governs. A specification fo
 MUST define its target kind and access paths before a reader or writer accepts it. A rule MUST NOT
 change an object's identity, confer ownership, or bypass the action's existing admission checks.
 This revision defines rules written from the subject's side, by delegation. A separate
-specification defines which assignments are read by rules written from the object's side.
+specification defines rules written from the object's side and their assignment reads.
 
 Direct messages, anycast, and the principal route retain their baseline grants (§4, §13.21 and
 Appendix B). This section does not govern them until a later revision specifies their actions
@@ -8534,6 +8537,7 @@ the authority recognizes as having control of that object, not merely visibility
 one full assignment key and MUST NOT remove another assignment as a side effect. A tag is visible
 only to a caller who can see the object it is on. `access` permits writing and removing access
 rules within the caller's authorized reach. Neither permission grants access to the target by itself.
+Authority over an assignment lets the caller request its removal, not bypass the rule edit check.
 The authority MUST check these actions against committed policy before applying the proposed
 write. For an `access` check, the caller MUST be allowed to manage rules for the entire scope
 of `who` that the write governs, not only the subjects that match at the time of the write.
@@ -8566,10 +8570,12 @@ retains the existing service-owner issuance, caller lifecycle, and instance chec
 naming a permanent agent ID can be resolved only through its committed active link (§13.1).
 It does not let the old caller lifecycle use the command or grant any class-wide request form.
 
-Before adding or removing a tag assignment, the authority MUST check every stored subject-side
-rule that reads that assignment (§15.3). This requires a `who` or `which` tag selector of the
-edited object's kind that names the tag, and an assignment owner within the rule's delegation
-reach. A rule does not block an edit of an assignment it cannot read. The authority MUST check
+Before adding or removing a tag assignment, the authority MUST check every stored rule that
+reads or would read that assignment, regardless of which side wrote the rule. A subject-side
+rule reads it only if a `who` or `which` tag selector of the edited object's kind names the tag
+and the assignment owner is within the rule's delegation reach (§15.3). A future object-side
+rule can read an assignment only if the assignment's actual writer could have written that rule.
+An assignment that a rule cannot read is not subject to that rule's edit check. The authority MUST check
 the same delegation authority to write each such rule as if the editor were its author,
 including `access`, reach, and any additional action-specific restriction. The check MUST cover
 the full scope of the existing rule within its recorded reach, including eligible subjects that
@@ -8578,18 +8584,30 @@ member cannot edit an assignment that an owner-wide rule reads. The check applie
 even when other required tags do not match or no principal's effective access would change. On a
 committed policy snapshot, an edit checks each distinct rule that reads the assignment once. A
 restart is not a reason to exclude a rule. A forbid remains subject to this check even after its
-author is deleted. The worst case is every rule in the space. The authority MUST refuse an edit
+author retires. The worst case is every rule in the space. The authority MUST refuse an edit
 if it cannot enumerate all rules that read the assignment or verify the editor's authority for
 each. The check and the write MUST use the same policy revision. If a concurrent write changes the
 candidate set or the editor's authority, the authority MUST recheck before commit.
 
+For example, under a future object-side message rule, Blue's controller tags another member's
+agent Red `banned` and forbids agents they tagged `banned` from messaging Blue. Red's controller
+can see the tag and can request removal, but the authority refuses because Red's controller
+cannot write the rule on Blue. The assignment can stay on Red even if its controller wants to
+remove it. The rule narrows only access to Blue, and the space owner can remove the assignment
+under the same edit check. A third member's `banned` assignment does not count toward the rule
+or trigger its edit check if that member cannot write the rule. This example does not define or
+enable a message rule in this revision.
+
 If a rule blocks the edit for lack of delegation authority, the authority MUST refuse before
 changing the assignment. The later write interface MUST return an `EndpointReply` (§13.3) with
-`ok: false`, `error.code` set to `permission-denied`, an `error.message` naming the blocking rule
-ID, and `error.outcome` set to `not-executed`. An entry of `error.details` MUST be
-`{ kind: "ai.cotal.access.tag-edit-rule", ruleId }`, naming one blocking rule by its stored ID.
-The detail MUST NOT include the rule's selectors, action, effect, or author. This reply does not
-grant access to the rule record.
+`ok: false`, `error.code` set to `permission-denied`, and `error.outcome` set to `not-executed`.
+If the editor may read a blocking rule, `error.message` MUST name one such rule by its stored ID
+and `error.details` MUST include `{ kind: "ai.cotal.access.tag-edit-rule", ruleId }` for that same
+rule. The reply MUST NOT identify any blocking rule the editor may not read. If the editor may
+not read any blocking rule, the reply MUST omit the rule-ID detail and say that a rule the editor
+cannot see uses the tag and to ask the space owner. A reply MUST NOT disclose a blocking rule's
+selectors, action, effect, or author.
+This refusal does not grant access to any rule record.
 
 The authority authenticates and authorizes the caller at the write. A stored rule is the recorded
 decision. Evaluation, renewal, and reissue MUST NOT require the writer to be present, to give fresh
@@ -8704,11 +8722,10 @@ that would be affected or if the resulting credential for any affected principal
 §13.9 budgets. A precommit refusal MUST tell the writer that nothing was stored and why.
 
 A tag, rule, direct grant, or membership change MUST be evaluated on the server, including when
-an agent writer is permanently deleted or otherwise loses authority. A parent change MUST
-reevaluate each dependent child and reissue each affected child separately. Replacing a parent's
-credential does not change a child's
-credential. The authority MUST NOT reissue or reconnect a principal whose effective access is
-unchanged as a result of the change.
+an agent writer's permanent ID is retired or the writer otherwise loses authority. A parent
+change MUST reevaluate each dependent child and reissue each affected child separately. Replacing
+a parent's credential does not change a child's credential. The authority MUST NOT reissue or
+reconnect a principal whose effective access is unchanged as a result of the change.
 
 Before committing the change, the authority MUST fence issuance and renewal under the previous
 policy for affected principals, including any issuance already in progress. The authority MUST
@@ -8768,8 +8785,8 @@ and `after` describe the tag assignment or access rule before and after the muta
 `remove`, `before` is the full removed record, and `after` is `null`. The snapshots identify the
 record even after it is gone. This section does not define an in-place replacement.
 
-When a rule snapshot names an agent author whose permanent ID has been revoked, the audit reader
-MUST mark that author as deleted without changing the stored snapshot. The audit read interface
+When a rule snapshot names an agent author whose permanent ID has been retired, the audit reader
+MUST mark that author as retired without changing the stored snapshot. The audit read interface
 defines how to present the mark.
 
 Only a current space owner acting as an authenticated person may read the audit trail. Holding
