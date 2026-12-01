@@ -6466,8 +6466,10 @@ An open broker provides no such isolation. A writer may publish only its own pri
 Publication is on by default where the connector maps payloads. Withholding MUST preserve the
 ordinary tool start, end and result-status events. A space policy requiring withholding MUST NOT
 be weakened by a seat. Cotal's registered tool inputs and results MUST be excluded by tool identity,
-not by scanning their text. Native connector mapping and qualification determine which other tools
-are supported; this revision does not claim complete connector coverage.
+not by scanning their text. Exclusion uses the bare tool name regardless of the MCP server name, so
+tools that share a registered Cotal tool's name are excluded as well. Native connector mapping and
+qualification determine which other tools are supported; this revision does not claim complete
+connector coverage.
 
 The reference emitter bounds the encoded frame by the live broker maximum and the positive
 `max_msg_size` and `max_bytes` limits of the payload stream, which requires one replica. If a frame

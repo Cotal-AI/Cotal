@@ -201,6 +201,7 @@ console.log("PASS registered Cotal tools publish metadata only across host name 
 const unregistered = await viewRun({ label: "unregistered", limit: 100000, name: "mcp__other__cotal_unregistered", argsView: view });
 assert.deepEqual(unregistered.rails.map(r => r.rail), ["payload", "public"]);
 assert.deepEqual(unregistered.payload.map(e => e.type), ["TOOL_CALL_ARGS", "TOOL_CALL_RESULT"]);
+console.log("PASS unregistered tools with Cotal-style names still publish payloads");
 
 // The shared builders every connector's mapper calls: each answers a view inside core's shape.
 {

@@ -436,8 +436,10 @@ and tool starts and ends on `events.<owner>.<actor>`. Mapped tool arguments and 
 default on the separate `cotal.<space>.evp.<owner>.<actor>` payload rail. The ordinary channel
 remains metadata-only for tools. Pass `--no-event-payloads`, or set `eventPayloads: false` in the
 persona, to withhold payloads while retaining tool activity. Space policy can require withholding.
-Registered Cotal tool inputs and results are excluded by identity, without scanning other tools
-for secrets. Payload readers can see local content that their chat grants do not otherwise expose.
+Registered Cotal tool inputs and results are excluded by bare tool name, regardless of which server
+registered the tool. A deferred MCP call publishes the called tool's MCP-qualified name as public
+metadata. Other tools are not scanned for secrets. Payload readers can see local content that their
+chat grants do not otherwise expose.
 The arguments of `bash`, `read`, `ls`, `agentgrep`, `write`, `edit`, `apply_patch`, `webfetch` and
 `websearch` carry a `cotal.view` on the payload rail: the call's kind, a one-line title, the file it
 touches and, for an edit, a write or a patch, its diff
