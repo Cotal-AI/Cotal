@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { hostname, userInfo } from "node:os";
+import { isAbsolute, resolve } from "node:path";
 import { closeSync, fstatSync, openSync, read } from "node:fs";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -341,7 +342,10 @@ async function directPeer({ ep, space, readOnce }: Awaited<ReturnType<typeof ope
     }
   }
   const output = presentationOf(values);
-  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
+  // Preserve the POSIX path walk: collapsing `..` across a symlink can select a different file.
+  const file = values.creds;
+  const creds = file === undefined ? undefined : process.platform === "win32" ? resolve(file) : isAbsolute(file) ? file : `${process.cwd()}/${file}`;
+  const roster = [displayCmd({ fromAnyFolder: true }), "who --all", ...targetOptions({ ...values, space, creds }), ...(output === "rich" ? [] : [`--${output}`])].join(" ");
   if (!readOnce) {
     const { state } = ep.presenceView();
     if (state !== "current") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the live participant list is ${state}, so the recipient could not be confirmed; nothing was sent`, { target: { space, name }, remedy: `check the participant list with ${codeSpan(roster)}, then retry when it is current` });
