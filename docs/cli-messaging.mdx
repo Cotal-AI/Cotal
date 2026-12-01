@@ -226,6 +226,8 @@ session still opens and warns on stderr, naming that participant, because a dire
 refuses as ambiguous while both are present.
 
 The mesh is resolved once, and its recorded auth mode picks the admission. No other mode is tried.
+If you interrupt `chat` during the broker check, it opens no session and keeps the signal exit code,
+even if the check fails. For example, `SIGTERM` gives exit 143.
 
 | Mode | Admission | Lifetime |
 |---|---|---|
