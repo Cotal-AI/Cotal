@@ -68,6 +68,7 @@
   },
   "dependencies": {
     "@cotal-ai/core": "workspace:*",
+    "@cotal-ai/owner-session": "workspace:*",
     "@cotal-ai/seat": "workspace:*",
     "@cotal-ai/workspace": "workspace:*",
     "@nats-io/jetstream": "3.4.0",
