@@ -28,6 +28,7 @@ import { natsServerLabel } from "../lib/nats-bin.js";
 import { defaultLaunchBlock } from "../lib/status.js";
 import { readCursor } from "../seed/lock.js";
 import { responderText } from "./status-delivery.js";
+import { usesRecordedBroker } from "./status-legacy.js";
 import { type PersonaCatalog, type ProcessRow, type OwnedServiceStatus, type StatusResult, type SelectedResult } from "./status-model.js";
 
 // ---- the report ------------------------------------------------------------------------------
@@ -175,12 +176,29 @@ function meshesSections(m: StatusResult["meshes"], currentJournalUnreadable: boo
   return sections;
 }
 
-/** The pid of the selected space's running stack delivery member, from its owned service record. */
+function selectedUsesRecordedBroker(r: StatusResult): boolean {
+  const selected = r.selected;
+  return selected.resolved && usesRecordedBroker({
+    source: selected.source, server: selected.server,
+    recordedServer: r.meshes.items.find((mesh) => mesh.space === selected.space)?.server,
+  });
+}
+
+/** The PID of the selected space's running Delivery member, from its local owned service record. */
 function stackDeliveryPid(r: StatusResult): number | undefined {
   return r.services?.instances?.find((item) => item.definition === STACK_DEFINITION.delivery && item.observedProcess === "running")?.pid ?? undefined;
 }
 
-function selectedSection(s: SelectedResult, folder: StatusResult["folder"], deliveryPid?: number, storeFull = false): Section {
+function selectedResponder(r: StatusResult, s: Extract<SelectedResult, { resolved: true }>) {
+  const recordedBroker = selectedUsesRecordedBroker(r);
+  return responderText(s.deliveryResponder, s.mode, {
+    stackBlocked: Boolean(servedStack(r.folder, s) && r.folder.stackBlock), deliveryPid: recordedBroker ? stackDeliveryPid(r) : undefined,
+    storeFull: r.store?.state === "full", recordedBroker,
+  });
+}
+
+function selectedSection(r: StatusResult): Section {
+  const s = r.selected;
   if (!s.resolved) return { title: "Selected Mesh", blocks: [{ kind: "fields", rows: [["target", cell(s.code, "failed")]] }] };
   const rows: [string, Cell][] = [
     ["space", s.space],
@@ -208,7 +226,7 @@ function selectedSection(s: SelectedResult, folder: StatusResult["folder"], deli
     }
   } else {
     rows.push(["connection", s.connection === "ok" ? cell("ok", "ok") : cell(`${s.connection}${s.staleRecord ? " (stale registry entry)" : ""}`, "failed")]);
-    const responder = responderText(s.deliveryResponder, s.mode, Boolean(servedStack(folder, s) && folder.stackBlock), deliveryPid, storeFull);
+    const responder = selectedResponder(r, s);
     if (responder) rows.push(["delivery responder", cell(responder.text, responder.tone)]);
   }
   if (s.snapshot.state === "unavailable" || (s.mode === "user" && s.snapshot.state === "skipped")) rows.push(["live snapshot", cell(`${s.snapshot.state === "unavailable" ? "unavailable" : "not read"} (${s.snapshot.reason})`, s.snapshot.state === "unavailable" ? "failed" : "hint")]);
@@ -429,7 +447,7 @@ function selectedOverview(r: StatusResult, stackStarting: boolean, selectedStart
   ] };
   // A broker named with `--server` is reported even when nothing on this machine is registered.
   if (s.source !== "flag-server" && !r.meshes.items.length && !r.meshes.currentPrepared && r.folder.auth.state === "none" && !r.folder.processes?.some((item) => item.pid !== null)) return undefined;
-  const responder = responderText(s.deliveryResponder, s.mode, Boolean(servedStack(r.folder, s) && r.folder.stackBlock), stackDeliveryPid(r), r.store?.state === "full");
+  const responder = selectedResponder(r, s);
   const rows: [string, Cell][] = [
     ["Broker", s.server ?? stateCell("address unavailable", "failed")],
     ["Connection", connectionCell(s)],
@@ -583,9 +601,7 @@ function nextActions(r: StatusResult, seedFailed: boolean, interactive: boolean,
   // A connection to a `--server` address other than the recorded one does not say whether the stack
   // answers; the hint `readSelected` adds names that address. A user-auth space is probed on its own path.
   const dialed = r.selected.resolved ? r.selected : undefined;
-  const recordedServer = r.meshes.items.find((m) => m.space === dialed?.space)?.server;
-  const elsewhere = dialed !== undefined && dialed.mode !== "user" && (dialed.source === "flag-server" || dialed.source === "flag-space-override")
-    && (recordedServer == null || dialed.server === null ? recordedServer !== dialed.server : brokerUrlKey(recordedServer) !== brokerUrlKey(dialed.server));
+  const elsewhere = dialed !== undefined && dialed.mode !== "user" && !selectedUsesRecordedBroker(r);
   const stack = servedStack(r.folder, r.selected), own = stack !== undefined;
   const seedBlocksRestart = r.selected.channelSeedBlocksRestart;
   // This folder's own stack is blocked the same way under another selection, and its block leads too.
@@ -653,7 +669,7 @@ function nextActions(r: StatusResult, seedFailed: boolean, interactive: boolean,
   if (r.selected.resolved && r.selected.rootGone) items.unshift({ command: `${cmd} down --space ${shellWord(r.selected.space)} --yes`, description: "Stop the stack whose folder is gone and free its name" });
   if (r.selected.resolved && r.selected.mode === "user" && r.selected.login && !r.selected.login.subject) items.unshift({ command: `${cmd} login --idp ${r.selected.login.idp}`, description: "Sign in to the selected space" });
   // A delivery member that runs with no lease is not replaced by `up`; `down` kills one that does not exit.
-  const deliveryPid = stackDeliveryPid(r);
+  const deliveryPid = elsewhere ? undefined : stackDeliveryPid(r);
   if (r.selected.resolved && r.selected.deliveryResponder === "unbound" && deliveryPid !== undefined)
     items.unshift(
       { command: `${cmd} service status stack-delivery${own ? "" : ` --space ${shellWord(r.selected.space)}`}`, description: `Read the delivery member's record: pid ${deliveryPid} is alive but holds no lease, so it is starting or not responding` },
@@ -762,7 +778,7 @@ export function statusView(r: StatusResult, verbose = false, wide = false, { int
   const attempts = bootAttemptOverview(r.bootAttempts);
   const maintenance = maintenanceOverview(r.maintenance);
   const sections = [machineOverview(r, wide, interactive, seed, beyondService), spacesOverview(r, wide, Boolean(seed), currentJournalUnreadable), ...(selected ? [selected] : []), ...(heldSection ? [heldSection] : []), ...(maintenance ? [maintenance] : []), ...(attempts ? [attempts] : []), ...(owned ? [owned] : [])];
-  if (verbose) sections.push(machineSection(r.machine), extensionsSection(r.extensions), folderSection(r.folder, r.selected), ...meshesSections(r.meshes, currentJournalUnreadable), selectedSection(r.selected, r.folder, stackDeliveryPid(r), r.store?.state === "full"));
+  if (verbose) sections.push(machineSection(r.machine), extensionsSection(r.extensions), folderSection(r.folder, r.selected), ...meshesSections(r.meshes, currentJournalUnreadable), selectedSection(r));
   sections.push(nextActions(r, Boolean(seed), interactive, recovery, preparedHarness, stoppedForeignListener, stackStarting, selectedStarting));
   return { sections };
 }
