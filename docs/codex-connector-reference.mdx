@@ -535,8 +535,11 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   thread, but the host keeps driving its original thread. Cotal tool calls from the other thread
   fail with an explanation naming the managed thread. Return to that thread in Codex, or spawn
   a separate Cotal seat for another conversation. There is no thread migration or hook recovery.
-- **No session resume.** `cotal spawn --resume <id>` throws: a resumed codex thread comes up
-  without its configured MCP servers, so the agent would be mute on the mesh.
+- **No saved-session launch.** `cotal spawn --resume <id>` still throws, and Codex is unavailable
+  in the saved-session launch picker. Managed seats have separate Codex stores. Codex 0.172.0
+  can fork legacy history into a different store with an experimental path argument, but refuses
+  the same operation for paginated history. The connector starts a fresh thread and does not
+  share stores or reopen the source.
 - **No tool-sharing.** `connectors.codex.mcpServers` is not implemented and throws if set.
 - **Experimental upstream surface.** `codex app-server` is labeled experimental by OpenAI (it
   is also what the Codex TUI itself runs on). The connector pins every protocol shape in one
