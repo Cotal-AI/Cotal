@@ -8465,17 +8465,14 @@ means asking the authority to start an agent from that configuration. It does no
 admission requirements for starting an agent. This section defines neither the configuration
 format nor a way to write a template or request its launch.
 
-When storing an assignment or rule, the authority MUST resolve an exact reference to an existing
-object in this space. For policy writes and evaluation, a retained channel name is a channel
-object even while the channel is absent. A reference to any other deleted object does not match
-while that object is absent.
-
-Channel assignments and exact rules are keyed by channel name. Deleting a channel does not remove
-its policy records. A retained tagged name remains in every selector its tags satisfy, including
-for tag-edit checks and compiled permission rows. The name does not appear in channel listings
-while the channel is absent. The channel's return under that name does not by itself change any
-policy decision or cause credential reissue. To change the tag-based policy for a returning
-name, change its assignments through the ordinary authorized and fenced tag write (§15.2, §15.5).
+When storing an assignment or rule, the authority MUST resolve exact non-channel references to
+existing objects in this space. Valid channel names are policy objects whether or not a channel
+exists under that name. A channel name stays under every rule that names it by ID or pattern,
+and in every tag selector its retained assignments satisfy, for tag-edit checks and compiled
+permission rows. Deleting a channel does not remove its policy records. The name does not appear
+in channel listings while the channel is absent. The channel's return under that name does not by
+itself change any policy decision or cause credential reissue. To change tag-based policy for
+the name, change its assignments through the ordinary authorized and fenced tag write (§15.2, §15.5).
 A revoked permanent agent ID cannot pass tags or exact access rules to an agent that later uses
 the same alias. A new lifecycle inherits that ID's policy only through an authorized link under
 §13.1.
