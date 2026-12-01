@@ -363,6 +363,26 @@ function checkConfigScope(live: string): void {
     readFileSync(project, "utf8") === "replacement file\n", shown(forgot));
 }
 
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const space = "access-roster", parent = mkdtempSync(join(home, "roster-parent-")), project = join(parent, "project");
+  mkdirSync(project, { mode: 0o700 });
+  recordMesh({ space, root: project, server: DEAD, mode: "open", origin: "up", ts: new Date().toISOString() });
+  const saved = registryFiles();
+  for (const blocked of [project, parent]) {
+    chmodSync(blocked, 0o000);
+    try {
+      const denied = json(["ps", "--space", space]);
+      check("denied traversal during broker PID lookup is a permission refusal and preserves the registration",
+        denied.status === 2 && denied.env?.error?.code === "PERMISSION_DENIED" && denied.env.error.cause?.code === "EACCES" &&
+        denied.env.target?.space === space && denied.env.error.message.includes(join(project, ".cotal", "nats.pid")) &&
+        denied.env.error.remedy.includes("enter its parent directories") && JSON.stringify(registryFiles()) === JSON.stringify(saved), shown(denied));
+    } finally { chmodSync(blocked, 0o700); }
+  }
+  const restored = json(["ps", "--space", space]);
+  check("restoring directory access gives the usual stopped-broker advice", restored.status === 2 && restored.env?.error?.code === "TARGET_UNAVAILABLE" && restored.env.error.remedy.includes("cotal up"), shown(restored));
+  removeMesh(space);
+}
+
 const brokerPort = await freePort();
 const LIVE = `nats://127.0.0.1:${brokerPort}`;
 const broker = spawn("nats-server", ["-a", "127.0.0.1", "-p", String(brokerPort), "-sd", mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN))], { stdio: "ignore" });

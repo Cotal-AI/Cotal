@@ -1199,7 +1199,16 @@ export async function preflightOrThrow(target: MeshTarget, probeCreds?: string, 
     // Liveness only. The refusal is the shared unreachable one, which branches on origin.
     throw workspaceRefusal({ kind: "preflight", failure: "unreachable", target, pruned: false }, { kind: "transient", code: "TARGET_UNAVAILABLE" });
   }
-  const r = await preflightTarget(target, probeCreds);
+  const r = await preflightTarget(target, probeCreds, (path, error, code) => {
+    if (code === "EISDIR") throw error;
+    const parts = {
+      message: `cannot read the local broker PID file at ${path}`,
+      remedy: "check that this account can read the PID file and enter its parent directories, then retry",
+    };
+    throw new ConnectRefusal(`✗ ${parts.message}`, `  ${parts.remedy}`, {
+      code: "PERMISSION_DENIED", cause: error, native: { code }, parts, target: { space: target.space, root: target.root },
+    });
+  });
   if (r.ok) return;
   // The classifier says whether this failure is a stale-entry signal; `pruneMesh` says whether the
   // record is one an automatic sweep may delete. Liveness (`unreachable`) keeps an `up` record as
