@@ -39,7 +39,12 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   native MCP request metadata identifies that thread, including turns typed in the attached TUI.
   Cotal tool calls from a second root thread are refused, rather than speaking with the managed
   conversation's identity. Native filesystem tools are not serialized across threads by Cotal.
-  An app-server restart binds the replacement thread without creating a second mesh lifecycle.
+  If the app-server crashes after the thread is established, the replacement resumes the same
+  thread in the seat's private `CODEX_HOME`, even if startup had not yet reported ready.
+  If Codex cannot resume the recorded thread, the seat fails without starting another conversation.
+  The connector refuses to quiesce while a turn, command, approval or workflow delivery is active.
+  On an idle seat it waits for its attached TUI to exit and checks the thread is still idle before
+  pausing delivery. Unquiescing restores delivery and reattaches the TUI if the seat uses one.
 - **Ready means on the mesh.** The host announces `ready` and hands the terminal to Codex only
   after the app-server, MCP surface, and mesh endpoint are all live (including the initial
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the
@@ -56,9 +61,9 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   restarts but not a host-process restart. An empty message id has no cross-delivery identity and
   cannot share a retry budget across broker copies. An unknown terminal
   outcome (a missing or unrecognized status) leaves the batch un-acked with no retry of its own. If
-  the Codex app-server itself dies, the host restarts it in place (same mesh identity, credential,
-  and durable) and re-drives the un-acked batch into the new thread; a crash *loop* (more than 3 in
-  2 minutes) is fatal rather than an endless respawn. A retirement (the host shutting itself down)
+  the app-server dies during a turn, the host keeps its mesh identity, credential and durable
+  consumer. It retries the unacknowledged batch on the resumed thread. More than three crashes in
+  two minutes stop the seat. A retirement (the host shutting itself down)
   interrupts any live turn too, but that batch stays un-acked and redelivery to it is not promised:
   a later same-name spawn is a successor with its own delivery frontier. (The shared bounded-inbox
   overflow rule applies: under extreme bursts an evicted in-flight id cannot redeliver.)
@@ -151,8 +156,8 @@ URL, as T3 Code sends them. A turn of images alone sends no text. When Codex ref
 turn ends `refused` with `failed-precondition`. `usage` answers the thread's context use from
 Codex's last `thread/tokenUsage/updated`: `used` is the last model call's total tokens, which is what
 Codex's own context meter counts, and `size` is the model's context window. It has no context until
-Codex reported both, and none again after an app-server restart starts a new thread. Codex reports
-no cost.
+Codex reports both. After an app-server restart, the meter is empty until Codex reports usage
+again for the resumed thread. Codex reports no cost.
 
 The connector does not offer a generic `command` target for Codex slash commands or custom prompts.
 It also does not offer Compact. In Codex 0.172.0, `thread/compact/start` interrupts an active turn
@@ -200,8 +205,8 @@ then on.
 
 The switch applies from the next turn, and a turn already running keeps its model. Codex tells
 every client attached to the thread, so turns typed into the attached TUI follow it. After an
-app-server restart the host sends the same update to the new thread before that thread runs a
-turn, and a new thread that refuses it stops the agent. The host does not see a model picked with
+app-server restart the host reapplies the update to the resumed thread before its next turn.
+If Codex refuses the update, restart fails. The host does not see a model picked with
 `/model` in the attached TUI, so a `set-model` without a model keeps the model the host launched
 with or last switched to. `thread/settings/update` belongs to Codex's experimental app-server API,
 which the host already turns on.
@@ -224,8 +229,8 @@ thread's settings to every attached client. The thread takes the mode from its n
 answer shows `plan` as `pending` with `default` still in force, and `plan` is in force once a turn
 starts with it. Plan mode adds instructions that keep Codex planning with you before it changes
 anything, and `default` removes them. A mode Codex does not list is refused as `bad-request`. A
-`set-model` keeps the mode, and an app-server restart sends the owner's mode to the new thread
-before it runs a turn.
+`set-model` keeps the mode. After a restart the host reapplies the owner's mode before the
+resumed thread runs its next turn.
 
 The host reads every settings report Codex sends, so a mode picked in the attached TUI shows at the
 next read, and each report moves presence `options.seq`.
@@ -236,8 +241,8 @@ Manager keeps with the launch for every resume and restart. A setting the launch
 every setting on a seat launched without the map or under a role's `modelPolicy`, is `locked` and
 keeps the value it launched with. A write outside the allowed values is refused as
 `failed-precondition` before Codex is asked; an allowed one is sent with `thread/settings/update`
-and applies from the next turn, and an app-server restart sends it to the new thread before it runs
-a turn. A launch whose own approval policy or sandbox (its `--opt`, `askPermissions`, or the
+and applies from the next turn. After an app-server restart the host reapplies the setting to the
+resumed thread before its next turn. A launch whose own approval policy or sandbox (its `--opt`, `askPermissions`, or the
 `never` and `workspace-write` defaults) is outside the values it names is refused, and a thread that
 starts outside them fails its start. No launch command names `fixedOptions` yet. Set the launch's
 own values with `--opt` (see [Sandbox options](#sandbox-options)).
@@ -418,15 +423,10 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   `<workspace>/.cotal/codex/<space>-<name>-<hash>/sessions/<yyyy>/<mm>/<dd>/rollout-<stamp>-<thread>.jsonl`.
   Reading the file rather than the stream is what lets the seat resume a thread's stream where it
   stopped after its own process restarts, rather than reopening it from the top.
-- **A restarted app-server is a NEW thread, and its stream is a new one.** When the child dies and
-  the seat brings up a replacement, Codex starts a fresh thread with a fresh rollout. The seat
-  finishes the old one first, publishing what it had and closing any run left open, then begins
-  publishing the new thread under its own write-ahead log. A reader sees one stream end and another
-  begin, never one stream silently continuing under a different thread. If the new thread's file is
-  slow to appear the order is the other way round: the seat spends its whole bounded look for the new
-  file first, and the old stream ends when that look gives up, not at the moment of the restart. From
-  the give-up on it publishes nothing until the new thread binds at a later turn boundary; it does not
-  keep reporting the dead thread's activity in the meantime.
+- **An app-server restart preserves the established thread's event stream.** If a turn was open
+  when the app-server died, the host closes the interrupted run. The replacement resumes the
+  thread and appends to the same rollout. The host keeps its event cursor and write-ahead log,
+  so a reader can follow later turns without seeing previously published events a second time.
 - **The stream starts where the seat binds to the file.** `thread/start` writes nothing to disk; the
   file appears when the thread is primed. The seat binds to it then, and publishes from that point
   forward. If the file is slow to appear the seat says so in its log and looks again at each turn
@@ -539,11 +539,10 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   thread, but the host keeps driving its original thread. Cotal tool calls from the other thread
   fail with an explanation naming the managed thread. Return to that thread in Codex, or spawn
   a separate Cotal seat for another conversation. There is no thread migration or hook recovery.
-- **No saved-session launch.** `cotal spawn --resume <id>` still throws, and Codex is unavailable
-  in the saved-session launch picker. Managed seats have separate Codex stores. Codex 0.172.0
-  can fork legacy history into a different store with an experimental path argument, but refuses
-  the same operation for paginated history. The connector starts a fresh thread and does not
-  share stores or reopen the source.
+- **No saved-session fork at launch.** `cotal spawn --resume <id>` requires a fork. Codex is
+  unavailable in the saved-session launch picker: Codex 0.172.0 can fork legacy history into
+  a different store but refuses that operation for paginated history. Resuming a managed seat's
+  own recorded thread uses its existing private store and does not fork a conversation.
 - **No tool-sharing.** `connectors.codex.mcpServers` is not implemented and throws if set.
 - **Experimental upstream surface.** `codex app-server` is labeled experimental by OpenAI (it
   is also what the Codex TUI itself runs on). The connector pins every protocol shape in one
