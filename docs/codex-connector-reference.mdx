@@ -300,6 +300,11 @@ A background process can exit without a notification. When the task list changes
 an earlier Tasks page is refused and the client must read from the first page again.
 A read Codex refuses or does not answer is `unavailable`, never an empty list.
 
+Background commands are read-only in Cloud Session. Codex 0.172.0 lists both a command's item ID
+and its process ID, but the native Stop request only accepts the thread and process ID. Codex
+can reuse the process ID after a command exits, so a fresh list read cannot guarantee that Stop
+will reach the command the owner selected.
+
 MCP sign-in is unavailable in Cloud Session. In Codex 0.172.0, the default OAuth callback listens
 on the agent's loopback address, which a browser on another computer cannot reach directly.
 Codex reports completion for the named attempt and thread, but a successful sign-in can change the
