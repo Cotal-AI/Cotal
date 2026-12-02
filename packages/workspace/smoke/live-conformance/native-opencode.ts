@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
@@ -161,12 +161,39 @@ async function ownHistory(p: SeatProbe, ctx: RunCtx, resourceId: string, foreign
     !assistant.actions.length && !user.actions.length && refusedForeign === "not-found/not-executed" && p.providerSaw?.(start).length === 0);
 }
 
-async function settings(p: SeatProbe): Promise<CellResult> {
+async function settings(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const [accounts, rules, settings] = await Promise.all([read(p, "accounts"), read(p, "rules"), read(p, "settings")]);
-  if (route() !== "mock") return result(22, "native settings and permissions", "no-evidence", "the operator route has no disposable settings or account fixture");
+  const name = "native settings and permissions";
+  if (route() !== "mock") return result(22, name, "no-evidence", "the operator route has no disposable settings or account fixture");
   const ok = accounts.kind === "accounts" && accounts.items.length === 0 && rules.kind === "rules" && rules.items.every((r) => !r.editable) &&
-    settings.kind === "settings" && settings.items.some((r) => r.setting === "auto-update" && r.value === "disable" && !r.editable);
-  return result(22, "native settings and permissions", ok ? "pass" : "fail", `account rows ${accounts.items.length}; session rules ${rules.items.length}; settings ${settings.items.length}; readonly fixture ${ok}`);
+    settings.kind === "settings" && settings.items.some((r) => r.setting === "auto-update" && r.value === "disable" && !r.editable) &&
+    !settings.items.some((r) => r.setting === "auto-compaction");
+  if (!ok) return result(22, name, "fail", "read-only account, rules, auto-update, or omitted compaction did not match the fixture");
+  const disabled = await compactionPreference(ctx, false);
+  const enabled = ctx.openCode243 ? await compactionPreference(ctx, true) : undefined;
+  const matched = disabled === (ctx.openCode243 ? false : "absent") && (!ctx.openCode243 || enabled === true);
+  return result(22, name, matched ? "pass" : "fail",
+    `omitted compaction absent; explicit false ${disabled}; explicit true ${enabled ?? "not run"}; read-only account, rules and auto-update preserved`);
+}
+
+async function compactionPreference(ctx: RunCtx, auto: boolean): Promise<boolean | string> {
+  const path = join(ctx.cwd, "opencode.json");
+  const original = readFileSync(path, "utf8");
+  const keep = 41871;
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(original), compaction: { auto, keep: { tokens: keep } } }));
+  try {
+    const p = await ctx.respawn({ name: `opencode-compaction-${auto ? "on" : "off"}` });
+    try {
+      const since = Date.now();
+      const view = await read(p, "settings");
+      if (view.kind !== "settings" || p.providerSaw?.(since).length !== 0 || JSON.stringify(view).includes(path) || JSON.stringify(view).includes(String(keep))) {
+        return "wrong view, inference, or exposed configuration";
+      }
+      const row = view.items.find(r => r.setting === "auto-compaction");
+      if (!row) return "absent";
+      return row.scope === "session" && !row.editable && !row.actions.length && typeof row.value === "boolean" ? row.value : "invalid row";
+    } finally { await p.mesh.despawn(p.seat); }
+  } finally { writeFileSync(path, original); }
 }
 
 type TaskPage = Extract<NativeControlsOutput, { kind: "tasks" }>;

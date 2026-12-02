@@ -21,7 +21,7 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | `history` | Text messages from the listed current session, newest first. It omits tool payloads, reasoning and native IDs. Read `sessions` first and pass its row ID as `resourceId`. The read refuses a running session or a view over the connector's 1,024-record bound. |
 | `accounts` | On a local static-auth seat, credential presence without identity or values. User-auth seats do not serve this kind because the execution host can share one credential profile across owners. An empty inventory does not establish that every provider is signed out. |
 | `rules` | Rules on the current session, without raw matchers or project-wide saved permissions. |
-| `settings` | The configured auto-update setting when the returned documents agree. No provider, agent or permission config is returned. |
+| `settings` | Configured auto-update when the documents agree. On 2.4.3, also the configured automatic compaction preference for the launch location. No raw configuration is returned. |
 | `tasks` | On 2.4.3 only, the current session's goal, direct background subagents, and background commands. Foreground commands and jobs owned by other sessions are excluded. Rows omit objectives, prompts, commands, output, paths, descriptions and native IDs. |
 | `checkpoints` | On 2.4.3 only, saved prompt boundaries in the current idle session, newest first. The same 1,024-record bound applies. A staged revert makes the view unavailable. Rows omit prompt text and native IDs, and do not offer file restore, revert or fork. |
 
@@ -32,6 +32,9 @@ OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplem
 On OpenCode 2.4.3, an MCP connection or skill inventory change in the launch directory advances
 the native controls counter. A goal or listed job change on the launch session also advances it.
 The hint tells the client to read again and carries no server, skill or task details.
+
+Automatic compaction uses the highest-priority document that sets `compaction.auto`. When no
+document sets it, Settings omits the row. This read does not change automatic or manual compaction.
 
 An active, paused or complete goal reads `running`, `stopped` or `completed`. The task list shows
 running jobs and finished ones until OpenCode consumes their reports. A cancelled job reads

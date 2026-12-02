@@ -49,7 +49,7 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
   const version = QUALIFIED_VERSION.exec(deps.version?.trim() ?? "")?.[1];
   const header = nativeHeaders();
-  const readers = nativeReaders(deps, header);
+  const readers = nativeReaders(deps, header, version === "2.4.3");
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
   if (version) kinds.add("history");
   if (version === "2.4.3") {
@@ -117,7 +117,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
 
 type Get = (path: string) => Promise<unknown>;
 
-function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
+function nativeReaders(deps: Deps, header: Header, compactionSetting: boolean): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
     mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
     extensions: async (get) => {
@@ -126,7 +126,7 @@ function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => P
     },
     sessions: async (get) => sessionRows(header, deps, get),
     rules: async (get) => rules(header, await ownedSession(deps, get, ROUTES.rules[0])),
-    settings: async (get) => settings(header, await get(ROUTES.settings[0])),
+    settings: async (get) => settings(header, await get(ROUTES.settings[0]), compactionSetting),
     accounts: async (get) => accounts(header, await get(ROUTES.accounts[0])),
   };
 }
@@ -259,20 +259,29 @@ function rules(header: Header, session: Record<string, unknown>): NativeRows["ru
   }).sort(byTitle);
 }
 
-function settings(header: Header, value: unknown): NativeRows["settings"][] {
+function settings(header: Header, value: unknown, compactionSetting: boolean): NativeRows["settings"][] {
   const values = new Set<"disable" | "notify" | "auto">();
+  let autoCompaction: boolean | undefined;
   for (const raw of array(value)) {
     const entry = object(raw);
     if (entry.type === "directory") continue;
     if (entry.type !== "document") throw new Error("OpenCode returned an invalid config entry");
-    const setting = object(entry.info).update;
-    if (setting === "disable" || setting === "notify" || setting === "auto") values.add(setting);
-    else if (setting !== undefined) throw new Error("OpenCode returned an invalid auto-update setting");
+    const info = object(entry.info);
+    if (info.update === "disable" || info.update === "notify" || info.update === "auto") values.add(info.update);
+    else if (info.update !== undefined) throw new Error("OpenCode returned an invalid auto-update setting");
+    if (compactionSetting && info.compaction !== undefined) {
+      const auto = object(info.compaction).auto;
+      if (typeof auto === "boolean") autoCompaction = auto;
+      else if (auto !== undefined) throw new Error("OpenCode returned an invalid automatic compaction setting");
+    }
   }
   if (values.size > 1) throw new Error("OpenCode config documents disagree on auto-update");
-  if (values.size === 0) return [];
-  const autoUpdate = values.values().next().value!;
-  return [{ ...header("settings", "auto-update", "Auto-update", "profile"), setting: "auto-update", value: autoUpdate, editable: false }];
+  const rows: NativeRows["settings"][] = [];
+  const autoUpdate = values.values().next().value;
+  if (autoUpdate !== undefined) rows.push({ ...header("settings", "auto-update", "Auto-update", "profile"), setting: "auto-update", value: autoUpdate, editable: false });
+  // 2.4.3 returns documents from lowest to highest priority for the server's launch location.
+  if (autoCompaction !== undefined) rows.push({ ...header("settings", "auto-compaction", "Automatic compaction", "session"), setting: "auto-compaction", value: autoCompaction, editable: false });
+  return rows;
 }
 
 function accounts(header: Header, value: unknown): NativeRows["accounts"][] {
