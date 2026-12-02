@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { AGENT_NATIVE_COUNT_MAX, type NativeKind, type NativeMcpConnection, type NativeMcpTransport, type NativeRow } from "@cotal-ai/core";
-import type { NativeDispatcher, NativeReadPage, NativeReadQuery } from "@cotal-ai/connector-core";
+import { NativeRefused, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
 import type { AskClaude } from "./claude-initialize.js";
 import { CLAUDE_EFFORT_LEVELS } from "./models.js";
 import { readMode } from "./structured-commands.js";
@@ -91,7 +91,7 @@ function nativePage(query: NativeReadQuery, items: readonly NativeRow[]): Native
     ...(end < items.length ? { next: String(end) } : {}) };
 }
 
-/** Read effective state from the running binary. This dispatcher does not offer native writes. */
+/** Read effective state from the running binary and stop a confirmed live background command. */
 export function structuredNative(ask: AskClaude, permissionMode: () => unknown, sessions?: StructuredSessionReads,
   extensions?: ReturnType<typeof structuredExtensions>, tasks?: ReturnType<typeof structuredTasks>): NativeDispatcher & { changed(): void } {
   const salt = randomBytes(32);
@@ -99,7 +99,14 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
   const kinds = new Set(READ_KINDS);
   if (sessions) { kinds.add("sessions"); kinds.add("history"); kinds.add("checkpoints"); }
   if (tasks) kinds.add("tasks");
-  return { get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
+  const writes: Pick<NativeDispatcher, "actions" | "act"> = tasks ? {
+    actions: new Set(["task-stop"]),
+    async act(request, settle) {
+      if (request.action !== "task-stop") throw new NativeRefused("This action is not supported.", "unimplemented");
+      return tasks.stop(request.resourceId, (taskId) => ask({ subtype: "stop_task", task_id: taskId }), settle);
+    },
+  } : {};
+  return { ...writes, get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
     changed() { notify?.(); },
     watchNative(changed) { notify = changed; extensions?.watch(changed); tasks?.watch(changed); }, async read(query) {
     let items: NativeRow[];

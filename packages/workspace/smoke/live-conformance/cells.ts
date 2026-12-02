@@ -5,7 +5,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
-import { AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type SentItem, type SentItemOutput, type SentOutput, type UsageOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentItemOutput, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
 import { HERMES_NATIVE_CELLS } from "./native-hermes.js";
@@ -537,14 +537,14 @@ async function compactFixture(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     `empty without effect ${noEffect}; delayed Compact confirmed in ${elapsed} ms; native view changed ${Boolean(refreshed)}; no event run ${privateRun}; next turn replied ${successor.replied}`);
 }
 
-async function taskViewAfter(p: SeatProbe, seq: number, live: boolean): Promise<{ seq: number; view: PiRead<"tasks"> } | undefined> {
+async function taskViewAfter(p: SeatProbe, seq: number, count: number): Promise<{ seq: number; view: PiRead<"tasks"> } | undefined> {
   const end = Date.now() + 15_000;
   while (Date.now() < end) {
     const next = await until(() => nativeSeq(p) > seq ? nativeSeq(p) : false, Math.max(0, end - Date.now()));
     if (next === undefined) return undefined;
     seq = next;
     const view = await nativeRead(p, "tasks");
-    if (view.ok && (view.data.items.length > 0) === live) return { seq, view: view.data };
+    if (view.ok && view.data.items.length === count) return { seq, view: view.data };
   }
   return undefined;
 }
@@ -556,21 +556,40 @@ export async function claudeTasksProof(p: SeatProbe): Promise<CellResult> {
   const seq = nativeSeq(p);
   const [discovery, before] = await Promise.all([nativeRead(p, "catalog"), nativeRead(p, "tasks")]);
   const quiet = p.providerSaw(now).length === 0;
-  if (seq < 0 || !discovery.ok || !discovery.data.items.some((r) => r.kind === "tasks" && !r.writable) || !before.ok || before.data.items.length) {
-    return cell(23, name, "fail", "the fresh seat did not serve an empty read-only task view");
+  if (seq < 0 || !discovery.ok || !discovery.data.items.some((r) => r.kind === "tasks" && r.writable) || !before.ok || before.data.items.length) {
+    return cell(23, name, "fail", "the fresh seat did not serve an empty task view with targeted stop");
   }
   const marker = "private-claude-task-fixture-description";
-  const args = { command: "sleep 8", description: marker, run_in_background: true, timeout: 15_000 };
-  const turn = await call(p, "turn", { text: p.harness.prompt("Start the background fixture.", `TOOL:Bash:${JSON.stringify(args)} ECHO:TASK-FIXTURE`) });
-  if (!turn.ok) return cell(23, name, "fail", "the background fixture turn was refused");
-  const live = await taskViewAfter(p, seq, true);
-  if (!live) return cell(23, name, "fail", "no live background task reached the owner");
-  const empty = await taskViewAfter(p, live.seq, false);
+  const start = (ordinal: number) => {
+    const args = { command: "sleep 45", description: `${marker}-${ordinal}`, run_in_background: true };
+    return call(p, "turn", { text: p.harness.prompt("Start the background fixture.", `TOOL:Bash:${JSON.stringify(args)} ECHO:TASK-${ordinal}`) });
+  };
+  if (!(await start(1)).ok) return cell(23, name, "fail", "the first background turn was refused");
+  const first = await taskViewAfter(p, seq, 1);
+  const target = first?.view.items[0]?.id;
+  if (!first || !target || !(await start(2)).ok) return cell(23, name, "fail", "the second background turn could not start");
+  const live = await taskViewAfter(p, first.seq, 2);
+  if (!live) return cell(23, name, "fail", "the owner did not see two live background commands");
   const rows = live.view.items;
-  const safe = rows.length === 1 && rows[0]?.taskType === "background" && rows[0].state === "running" && !rows[0].actions.length &&
-    !JSON.stringify([live.view, p.mesh.presence(p.seat)]).includes(marker);
-  const revisions = live.view.revision !== before.data.revision && empty && empty.view.revision !== live.view.revision;
-  return cell(23, name, safe && quiet && revisions ? "pass" : "fail", `one read-only running task ${safe}; completion cleared it ${Boolean(empty)}; changed revisions ${Boolean(revisions)}; discovery quiet ${quiet}`);
+  const sibling = rows.find(row => row.id !== target);
+  const safe = !!sibling && new Set(rows.map(row => row.title)).size === 2 && rows.every(row => row.taskType === "background" && row.state === "running" &&
+    row.actions.some(offer => offer.action === "task-stop" && offer.availability === "enabled")) && !JSON.stringify([live.view, p.mesh.presence(p.seat)]).includes(marker);
+  if (!safe || !sibling) return cell(23, name, "fail", "task offers or privacy did not match the two live commands");
+  const stop = (view: PiRead<"tasks">, resourceId: string, key = steerKey()) =>
+    call<NativeActionOutput>(p, "native-action", { runtimeId: view.runtime.id, revision: view.revision, resourceId, key, action: "task-stop", args: {} });
+  const key = steerKey();
+  const ended = await stop(live.view, target, key);
+  const state = await call<NativeActionOutput>(p, "native-action-state", { runtimeId: live.view.runtime.id, key });
+  const remaining = await taskViewAfter(p, live.seq, 1);
+  const scoped = remaining?.view.items[0]?.id === sibling.id && remaining.view.revision !== live.view.revision;
+  const stale = await stop(live.view, target);
+  if (ended.ok && ended.data.state.status === "applied" && state.ok && state.data.state.status === "applied" && scoped && remaining) {
+    const last = await stop(remaining.view, sibling.id);
+    const empty = last.ok && last.data.state.status === "applied" && await taskViewAfter(p, remaining.seq, 0);
+    if (quiet && !stale.ok && stale.code === "failed-precondition" && empty)
+      return cell(23, name, "pass", "two opaque stop offers; exact task stopped and read back; sibling preserved; stale request refused; discovery quiet");
+  }
+  return cell(23, name, "fail", `target stop ${ended.ok ? ended.data.state.status : ended.code}; outcome ${state.ok ? state.data.state.status : state.code}; sibling preserved ${scoped}`);
 }
 
 async function piReadOnlyProof(ctx: RunCtx): Promise<CellResult> {
@@ -723,7 +742,8 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
       settingsView.items.some((row) => row.setting === id && row.value === value && !row.editable && !row.actions.length && row.scope === "session")) &&
     !JSON.stringify([settingsView, p.mesh.presence(p.seat), p.frames()]).includes("private-claude-settings-fixture"));
   const write = server && mcpView && await call(p, "native-action", { runtimeId, revision: mcpView.revision, key: steerKey(), action: "mcp-disable", resourceId: server.id, args: {} });
-  const readOnly = Boolean(write && !write.ok && write.code === "unimplemented" && items.every((entry) => !entry.writable));
+  const readOnly = Boolean(write && !write.ok && write.code === "unimplemented" && items.some(entry => entry.kind === "tasks" && entry.writable) &&
+    items.every(entry => entry.writable === (entry.kind === "tasks")));
   const second = await ctx.connectOwner();
   let sameServer = false;
   try {
@@ -737,7 +757,7 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const quiet = p.providerSaw?.(started).length === 0 || p.providerSaw === undefined;
   const saved = p.providerSaw ? await structuredSavedReadProof(p, ctx, runtimeId, items.map(({ kind }) => kind)) : { ok: true, detail: "not observed outside fixture" };
   const extensions = p.providerSaw ? await structuredExtensionsProof(p, ctx, runtimeId) : true;
-  const ok = serves?.nativeControls === true && serves.nativeActions !== true && available && pinnedCatalog && server && context && limitsRefused && mode && preferences && readOnly && sameServer && staleRefused && quiet && policy && saved.ok && unobserved && extensions;
+  const ok = serves?.nativeControls === true && serves.nativeActions === true && available && pinnedCatalog && server && context && limitsRefused && mode && preferences && readOnly && sameServer && staleRefused && quiet && policy && saved.ok && unobserved && extensions;
   return cell(16, "native discovery", ok ? "pass" : "fail", `owner settings ${p.providerSaw ? preferences : "not observed"}; owner policy reads ${p.providerSaw ? policy : "not observed"}; catalog ${available}, pinned ${pinnedCatalog}, MCP ${Boolean(server)}, context ${context}, limits refused ${limitsRefused}, mode ${mode}, write refused ${readOnly}, second owner ${sameServer}, stale refused ${staleRefused}, quiet ${p.providerSaw ? quiet : "not observed"}; saved: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
 }
 
