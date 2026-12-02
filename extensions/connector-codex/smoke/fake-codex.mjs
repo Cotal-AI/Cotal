@@ -21,6 +21,7 @@
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { WebSocketServer } from "ws";
 
 const logPath = process.env.FAKE_CODEX_LOG;
@@ -32,6 +33,20 @@ const journal = (entry) => {
   if (logPath) appendFileSync(logPath, JSON.stringify(entry) + "\n");
 };
 const argv = process.argv.slice(2);
+
+if (argv.length === 1 && argv[0] === "app-server") {
+  // The installed CLI checks persona model/effort over stdio before spawning a WS host.
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method } = JSON.parse(line);
+    if (id === undefined) continue;
+    const result = method === "initialize" ? { userAgent: "fake-codex" } : method === "model/list" ? { data: [{
+      id: "fake-model", model: "fake-model", isDefault: true, defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
+    }] } : undefined;
+    process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...(result ? { result } : { error: { code: -32601, message: `unhandled: ${method}` } }) })}\n`);
+  }
+  process.exit(0);
+}
 journal({ ev: "argv", argv, pid: process.pid });
 
 /** Model the marketplace registration and the cache Codex exposes to later plugin commands. */

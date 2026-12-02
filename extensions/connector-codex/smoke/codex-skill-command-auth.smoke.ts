@@ -17,7 +17,7 @@
  * a data URL, and live Codex puts both into the model request. `usage` answers no context until
  * Codex reports token usage, then the last call's total tokens in the model's window. Presence says
  * the agent serves interrupt, turn, images, usage and set-model, and reads native controls: the
- * catalog names Codex's eight kinds, none writable, the skills and the seat's Cotal MCP server read
+ * catalog names Codex's native kinds, only sessions writable. The skills and the seat's Cotal MCP server read
  * with no path or URL, `checkpoints` and an action Codex does not carry out are `unimplemented`, and
  * presence carries the native controls counter.
  *
@@ -265,8 +265,8 @@ try {
   const runtimeId = cody?.runtimeId;
   const nativeCatalog = await call("native-controls", { runtimeId, kind: "catalog" });
   const catalogKinds = nativeCatalog.ok && nativeCatalog.value.ok ? (nativeCatalog.value.data as { items: { kind: string; writable: boolean }[] }).items : undefined;
-  check("native-controls lists Codex's eight kinds, only sessions writable",
-    same(catalogKinds?.map((r) => r.kind), ["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks"]) && same(catalogKinds?.filter((r) => r.writable).map((r) => r.kind), ["sessions"]), nativeCatalog.ok ? nativeCatalog.value : verdict(nativeCatalog));
+  check("native-controls lists Codex's nine kinds, only sessions writable",
+    same(catalogKinds?.map((r) => r.kind), ["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]) && same(catalogKinds?.filter((r) => r.writable).map((r) => r.kind), ["sessions"]), nativeCatalog.ok ? nativeCatalog.value : verdict(nativeCatalog));
   const skillRows = await call("native-controls", { runtimeId, kind: "extensions" });
   const skillTitles = skillRows.ok && skillRows.value.ok ? (skillRows.value.data as { items: { title: string; category: string; enabled?: boolean }[] }).items : undefined;
   // Every entry `skills/list` names is a row, a disabled and a shadowed skill included.
