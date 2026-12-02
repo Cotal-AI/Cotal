@@ -38,7 +38,7 @@ const root = mkdtempSync(join(home, "project-"));
 process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
-const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, "registry"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: "1", XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, "registry"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
 const run = (args: string[], cwd = root) => {
   const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
   let envelope: Envelope | undefined;
@@ -470,5 +470,6 @@ for (const fix of [[], ["--fix"]]) {
     namedJson.envelope.error.message?.includes(record) === true && namedJson.envelope.error.remedy === recovery, [bareJson, namedJson].map(shown));
 }
 
+check("prepared-space checks create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
 finish();
 process.exit(process.exitCode ?? 0);
