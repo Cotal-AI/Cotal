@@ -38,7 +38,7 @@ export const BRIDGE_RECOVERY_WINDOW_MS = 60_000;
  *  serve the marked history view. Probe the same binary without waiting past the launch budget. */
 export function qualifiedJcodeHistory(binary: string, remaining?: number): Promise<boolean> {
   return new Promise((resolve) => execFile(binary, ["--version"], {
-    env: { ...noCotalEnv(), JCODE_NO_AUTO_UPDATE: "1" }, timeout: Math.min(2_000, remaining ?? 2_000), maxBuffer: 4096,
+    env: { ...noCotalEnv(), JCODE_NO_AUTO_UPDATE: "1" }, timeout: Math.min(2_000, remaining ?? 2_000), maxBuffer: 4096, windowsHide: true,
   }, (error, stdout) => resolve(!error && /^jcode v(?:0\.99\.0|1\.3\.2)(?: \([0-9a-f]+\))?$/.test(stdout.trim()))));
 }
 
