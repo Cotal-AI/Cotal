@@ -37,7 +37,8 @@ const RID = "jcode-native-runtime-0001";
 type Info = { session_id: string; working_dir?: string; title?: string; status: string; archived?: boolean; transcript_bytes?: number };
 const calls: unknown[][] = [];
 let sessions: Info[] = [];
-let history: { role: string; content: string }[] = [];
+let history: { role: string; content: string; response_stats?: Record<string, unknown> }[] = [];
+let historySession: string | undefined;
 let capabilities = ["sessions", "streaming", "runtime_commands"];
 let renameAnswer: (id: string, title?: string) => Promise<void> = async (id, title) => {
   const s = sessions.find((x) => x.session_id === id);
@@ -61,6 +62,11 @@ const client = {
   },
   renameSession: async (id: string, title?: string) => { calls.push(["renameSession", id, title]); return renameAnswer(id, title); },
   request: async (req: { req: string; command?: string; session_id?: string; args?: string[] }) => {
+    if (req.req === "get_history") {
+      calls.push([req.req, req.session_id]);
+      if (reconnectOnStatus) host.reconnecting = true;
+      return { v: 1, ev: "history", session_id: historySession ?? req.session_id, messages: history };
+    }
     calls.push([req.req, req.command, ...(req.args ? [req.session_id, req.args] : [])]);
     if (req.req === "runtime_command" && req.command === "skills") return { v: 1, ev: "runtime_command_result", data: skills, message: "## Loaded skills" };
     if (req.req === "runtime_command" && req.command === "overnight") {
@@ -77,7 +83,7 @@ const client = {
   compact: async (id: string) => { calls.push(["compact", id]); return "compaction scheduled"; },
   rewind: async (id: string, n: number) => { calls.push(["rewind", id, n]); },
 };
-type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting">;
+type Host = Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "historyPoints">;
 const host = { client, sessionId: "session_mine", turnActive: false, driving: false, reconnecting: false } as unknown as Host;
 let idles = 0;
 const dispatcher = jcodeCommands(host as never, async () => { throw new Error("no turn in this smoke"); }, () => { idles++; }, CWD);
@@ -99,6 +105,47 @@ const act = async (revision: string, resourceId: string, title: unknown) =>
 const state = (r: { ok: boolean; data?: NativeActionOutput; code?: string }) => (r.ok ? r.data!.state.status + ("code" in r.data!.state ? `/${r.data!.state.code}` : "") : `wire ${r.code}`);
 const json = (v: unknown) => JSON.stringify(v);
 
+async function verifyPoints(): Promise<void> {
+  host.historyPoints = true;
+  const c = await read("catalog");
+  const empty = await read("checkpoints");
+  check("qualified conversation points are read-only and an empty native transcript is empty",
+    c.ok && c.data.items.some((r) => r.kind === "checkpoints" && !r.writable) && empty.ok && empty.data.items.length === 0);
+  const stats = { input_tokens: 7, output_tokens: 5 };
+  history = [
+    { role: "user", content: "private first prompt" }, { role: "assistant", content: "private first reply", response_stats: stats },
+    { role: "tool", content: "private tool result", response_stats: stats }, { role: "user", content: "private second prompt" },
+    { role: "assistant", content: "private intermediate reply", response_stats: { input_tokens: 3 } },
+    { role: "assistant", content: "private second reply", response_stats: stats },
+  ];
+  const at = calls.length;
+  const first = await read("checkpoints", { limit: 1 });
+  const second = first.ok && first.data.nextCursor ? await read("checkpoints", { cursor: first.data.nextCursor }) : undefined;
+  check("only two marked assistant replies page as closed, private points on the attached session",
+    first.ok && second?.ok && first.data.revision === second.data.revision && !second.data.nextCursor &&
+      [...first.data.items, ...second.data.items].length === 2 &&
+      [...first.data.items, ...second.data.items].every((r) => r.title === "Conversation point" && r.scope === "session" && !r.actions.length) &&
+      !/private|session_mine|input_tokens/.test(json([first, second])) && json(calls.slice(at)) === json([["get_history", "session_mine"], ["get_history", "session_mine"]]));
+  history[0] = { role: "user", content: "replacement private prefix" };
+  const stale = first.ok && first.data.nextCursor ? await read("checkpoints", { cursor: first.data.nextCursor }) : undefined;
+  check("a rewritten prefix invalidates the old page even without a notification", stale?.ok === false && stale.code === "failed-precondition", stale);
+  host.turnActive = true;
+  const busyCalls = calls.length;
+  const busy = await read("checkpoints");
+  host.turnActive = false;
+  check("a busy seat sends no checkpoint request", !busy.ok && busy.code === "unavailable" && calls.length === busyCalls, busy);
+  historySession = "other-session";
+  const foreign = await read("checkpoints");
+  historySession = undefined;
+  reconnectOnStatus = true;
+  const moved = await read("checkpoints");
+  reconnectOnStatus = false;
+  host.reconnecting = false;
+  check("an answer from another session or a reconnecting bridge is not a view", !foreign.ok && foreign.code === "unavailable" && !moved.ok && moved.code === "unavailable");
+  history = [];
+  host.historyPoints = false;
+}
+
 const run = async (): Promise<void> => {
   // ── catalog and negotiation ──
   let c = await read("catalog");
@@ -114,6 +161,8 @@ const run = async (): Promise<void> => {
     const r = await read(kind);
     check(`${kind} is not served: unimplemented, not an empty page`, !r.ok && r.code === "unimplemented" && r.outcome === "not-executed", r);
   }
+
+  await verifyPoints();
 
   // ── settings ──
   const callsBefore = calls.length;

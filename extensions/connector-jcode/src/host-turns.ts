@@ -37,6 +37,7 @@ export interface HostTurnState {
   eventJournal: string | undefined;
   instance: LaunchedInstance | undefined;
   client: JcodeClient | undefined;
+  historyPoints?: boolean;
   tui: ChildProcess | undefined;
   stopping: boolean;
   reconnecting: boolean;

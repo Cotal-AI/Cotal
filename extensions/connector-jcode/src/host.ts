@@ -51,6 +51,7 @@ import {
   TUI_STOP_GRACE_MS,
   readinessTurnTimeoutMs,
   requestTimeoutOverrideMs,
+  qualifiedJcodeHistory,
   privateAgentHome,
   assertNoProjectMcpConfig,
   inboundQueueActivity,
@@ -455,6 +456,7 @@ export async function runJcodeHost(): Promise<void> {
     // created. The next launch of this home reads it to tell an orphan from a live seat (#1211).
     recordLaunch(home, { identity: launchBound.value, host: captureProcessIdentity(process.pid) });
     if (onceUid) recordOnceLaunch(home, onceUid, { identity: launchBound.value, host: captureProcessIdentity(process.pid) });
+    const historyPoints = qualifiedJcodeHistory(binary, remaining());
     hostState.instance = await launchInstance({
       binary,
       jcodeHome: socketHome.jcodeHome,
@@ -492,7 +494,9 @@ export async function runJcodeHost(): Promise<void> {
     // The recovery deadline still wins when one is set: it bounds the whole replacement window, and
     // a fixture knob must not be able to extend it past that.
     const perRequestMs = remaining() ?? requestTimeoutMs;
-    return connectSteerClient(hostState.instance.socketPath, perRequestMs);
+    const client = await connectSteerClient(hostState.instance.socketPath, perRequestMs);
+    hostState.historyPoints = await historyPoints;
+    return client;
   };
 
   const onTuiExit = (code: number | null): void => void shutdown(code ?? 0);

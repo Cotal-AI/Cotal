@@ -48,7 +48,8 @@ function jcodeNativeCells(): Record<number, Cell> {
       try {
         const again = await k.read({ ...p, mesh: other }, "catalog");
         const served = p.mesh.served(p.seat);
-        const ok = kinds === "extensions,sessions+,history,tasks,settings" && served?.nativeControls === true && served.nativeActions === true &&
+        const expected = `extensions,sessions+,history,${catalog.data.items.some((r) => r.kind === "checkpoints") ? "checkpoints," : ""}tasks,settings`;
+        const ok = kinds === expected && served?.nativeControls === true && served.nativeActions === true &&
           again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items);
         return k.cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds} (+ writable); presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection ${again.ok ? "same catalog" : again.code}`);
       } finally { await other.close(); }
@@ -99,7 +100,7 @@ function jcodeNativeCells(): Record<number, Cell> {
       const ok = found && user && pages > 1 && !forkless.ok && forkless.code === "unimplemented" && tools.ok;
       return k.cell(20, "native history", ok ? "pass" : "fail", `${pages} one-row pages under one revision; owner prompt ${user}, assistant token ${found}; ${tools.detail}; no session archive or fork action (${forkless.ok ? "answered" : forkless.code}); launch resume stays fork-only`);
     },
-    21: (p) => k.kindRefusal(p, 21, "checkpoints"),
+    21: (p, ctx) => jcodeCheckpointProof(p, ctx),
     22: async (p) => {
       const started = Date.now();
       const settings = await k.read(p, "settings");
@@ -134,7 +135,7 @@ function jcodeNativeCells(): Record<number, Cell> {
 const NAMES: Record<number, string> = {
   16: "Jcode native discovery and second owner connection", 17: "Jcode native controls answer only the owner caller",
   18: "Jcode serves no MCP view", 19: "Jcode lists its loaded skills", 20: "Jcode pages the running session's history",
-  21: "Jcode serves no checkpoints", 22: "Jcode reads selected settings without a turn",
+  21: "Jcode lists confirmed read-only conversation points", 22: "Jcode reads selected settings without a turn",
   23: "Jcode reads the current session’s Overnight status", 24: "Jcode renames its running session and fences stale requests",
 };
 
@@ -142,6 +143,39 @@ const NAMES: Record<number, string> = {
 export const JCODE_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]>> = Object.fromEntries(
   Object.entries(jcodeNativeCells()).map(([n, run]) => [Number(n), [NAMES[Number(n)]!, run] as const]),
 );
+
+async function jcodeCheckpointProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "native checkpoints";
+  const supported = await k.read(p, "checkpoints");
+  if (!supported.ok) return k.unavailable(21, name, supported);
+  if (!p.providerSaw) return k.cell(21, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
+  const fresh = await ctx.respawn({ name: "jcode-checkpoint-proof" });
+  try { return await jcodePointFixture(fresh, ctx, name); }
+  finally { await fresh.mesh.despawn(fresh.seat); }
+}
+
+async function jcodePointFixture(p: SeatProbe, ctx: RunCtx, name: string): Promise<CellResult> {
+  const blank = await k.read(p, "checkpoints");
+  if (!blank.ok || blank.data.items.length) return k.cell(21, name, "fail", "the fresh seat did not return an empty view");
+  const tokens = [k.token("PRIVATE-FIRST"), k.token("PRIVATE-SECOND")];
+  for (const token of tokens) {
+    const turn = await k.turnFor(p, p.harness.prompt(`Reply with ${token}.`, `ECHO:${token}`), token, ctx.turnMs);
+    if (!turn.replied || !await k.until(() => k.idle(p), 30_000)) return k.cell(21, name, "fail", "fixture turn did not finish");
+  }
+  const at = p.providerSaw?.(0).length;
+  const sessions = await k.read(p, "sessions");
+  const sessionId = sessions.ok ? sessions.data.items.find((r) => r.current === true)?.id : undefined;
+  const first = await k.read(p, "checkpoints", { limit: 1 });
+  if (!first.ok || !first.data.nextCursor) return k.cell(21, name, "fail", "two native replies did not produce two paged points");
+  const second = await k.read(p, "checkpoints", { cursor: first.data.nextCursor });
+  if (!second.ok || second.data.nextCursor) return k.cell(21, name, "fail", "the continuation did not finish the view");
+  const rows = [...first.data.items, ...second.data.items];
+  const closed = typeof sessionId === "string" && rows.length === 2 && new Set(rows.map((r) => r.id)).size === 2 && rows.every((r) =>
+    r.sessionId === sessionId && r.title === "Conversation point" && r.checkpointType === "conversation" && r.scope === "session" && !r.actions.length && r.filesAffected === undefined);
+  const quiet = at !== undefined && at === p.providerSaw?.(0).length && tokens.every((token) => !JSON.stringify(rows).includes(token));
+  const paged = first.data.revision === second.data.revision && first.data.revision !== blank.data.revision;
+  return k.cell(21, name, closed && quiet && paged ? "pass" : "fail", `fresh empty; two private conversation points ${closed}; consistent pages ${paged}; no text or inference ${quiet}`);
+}
 
 async function toolOutputStaysOut(p: SeatProbe, ctx: RunCtx, k: NativeCellKit): Promise<{ ok: boolean; detail: string }> {
   if (!p.providerSaw) return { ok: true, detail: "tool output check needs the scripted provider" };

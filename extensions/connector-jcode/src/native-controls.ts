@@ -1,6 +1,6 @@
 /**
  * The Jcode seat's native controls (SPEC 13.22, revision 11): the saved sessions of the seat's own
- * private instance, the history, Overnight status and selected settings of the running session,
+ * private instance, the history, conversation points, Overnight status and settings of the running session,
  * the skills Jcode has loaded, and a rename of the seat's session. The seat uses its existing Harness API connection
  * and returns closed typed rows that carry no native id, path or working dir.
  *
@@ -10,7 +10,8 @@
  * `restore_session` reach every session of the instance, but archiving is not offered: an archived
  * session is one a restarting seat does not come back to. Skills, settings, and Overnight status
  * use `runtime_commands`. Settings and Overnight pass explicit `status` arguments.
- * No live MCP read, checkpoint list, seat account, rate limit, rule or hook view is served.
+ * Conversation points use the live history's explicit final-assistant markers. No live MCP read,
+ * seat account, rate limit, rule or hook view is served.
  *
  * Jcode announces none of these changes to another connection. The connector reports the changes
  * its own session commands make (`rename`, `rewind`, `compact`); for any other change the owner
@@ -27,7 +28,7 @@ import {
 import type { HostTurnState } from "./host-turns.js";
 
 type Client = Pick<JcodeClient, "listSessions" | "getHistory" | "renameSession" | "supports" | "request"> & { on?: JcodeClient["on"] };
-type Host = Pick<HostTurnState, "sessionId" | "turnActive" | "driving" | "reconnecting" | "nativeWatch"> & { client?: Client };
+type Host = Pick<HostTurnState, "sessionId" | "turnActive" | "driving" | "reconnecting" | "nativeWatch" | "historyPoints"> & { client?: Client };
 
 /** A title is one line of at most 120 code points, as the row schema takes it. */
 const TITLE_MAX = 120;
@@ -83,6 +84,31 @@ async function overnightPage(query: NativeReadQuery, host: Host, attached: Attac
   const rows: NativeRows["tasks"][] = [{ id: idOf("overnight", sessionId, data.run_id), title: "Overnight run",
     scope: "session", taskType: "background", state: status === "cancel_requested" ? "unknown" : status, actions: [] }];
   return page(query, digest(rows), rows);
+}
+
+/** Only the last assistant row of a stored turn carries native response statistics. Bound the
+ *  projection, and bind each point's id to its transcript prefix. */
+async function checkpointsPage(query: NativeReadQuery, host: Host, attached: Attached, idOf: (...parts: string[]) => string): Promise<NativeReadPage> {
+  const { client, sessionId } = attached;
+  if (!host.historyPoints || !idleAndCurrent(host, attached)) throw new Error("Jcode has no qualified idle conversation to read");
+  const reply = await client.request({ req: "get_history", session_id: sessionId });
+  if (!idleAndCurrent(host, attached) || reply.ev !== "history" || reply.session_id !== sessionId ||
+      !Array.isArray(reply.messages) || reply.messages.length > 4096) throw new Error("Jcode did not return a bounded current history");
+  const sessionRow = idOf("session", sessionId);
+  const prefix = createHash("sha256");
+  const rows: NativeRows["checkpoints"][] = [];
+  for (const [index, m] of reply.messages.entries()) {
+    if (!m || typeof m.role !== "string" || typeof m.content !== "string") throw new Error("Jcode returned a malformed history row");
+    prefix.update(JSON.stringify([m.role, m.content]));
+    // SDK 1.1.0 forwards this optional history field but does not yet declare it.
+    const stats: Record<string, unknown> = "response_stats" in m && m.response_stats && typeof m.response_stats === "object" ? m.response_stats as Record<string, unknown> : {};
+    const { input_tokens, output_tokens } = stats;
+    if (m.role !== "assistant" || !m.content.trim() || ![input_tokens, output_tokens].every((n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0)) continue;
+    rows.push({ id: idOf("point", sessionId, String(index), prefix.copy().digest("base64url")), title: "Conversation point",
+      scope: "session", checkpointType: "conversation", sessionId: sessionRow, actions: [] });
+  }
+  const recent = rows.slice(-256).reverse();
+  return page(query, digest([sessionRow, recent]), recent);
 }
 
 /** One line with every control, format or separator character made a space, bounded to `max` code
@@ -177,6 +203,7 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
   const readers: Partial<Record<NativeKind, (query: NativeReadQuery) => Promise<NativeReadPage>>> = {
     sessions: readSessions,
     history: readHistory,
+    checkpoints: (query) => checkpointsPage(query, host, ready(), idOf),
     extensions: readSkills,
     settings: (query) => settingsPage(query, host, ready(), idOf),
     tasks: (query) => overnightPage(query, host, ready(), idOf),
@@ -237,7 +264,9 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
   return {
     /** `extensions`, `settings`, and `tasks` depend on negotiated runtime commands. */
     get kinds(): ReadonlySet<NativeKind> {
-      return new Set<NativeKind>(host.client?.supports("runtime_commands") ? ["extensions", "sessions", "history", "settings", "tasks"] : ["sessions", "history"]);
+      const kinds = new Set<NativeKind>(host.client?.supports("runtime_commands") ? ["extensions", "sessions", "history", "settings", "tasks"] : ["sessions", "history"]);
+      if (host.client && host.historyPoints) kinds.add("checkpoints");
+      return kinds;
     },
     actions: new Set<NativeActionName>(["session-rename"]),
     watchNative(changed) {
