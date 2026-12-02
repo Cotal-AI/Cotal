@@ -926,6 +926,7 @@ without `--creds`, on the operator credential this machine records.
 cotal pending <agent> [--durable <exact-dm-durable>] [--limit <1..100>] [--space <s>] [--server <url>] [--creds <private-file>] [--json|--plain]
 ```
 
+Use `--space` to select the mesh. `pending` has no `-s` shorthand.
 The finite read reports the selected DM durable's native pending count, ack
 floor, delivered sequence, frontier, retention limits and up to 20 candidate
 IDs by default. JSON and plain output use the common one-document result. A

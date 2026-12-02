@@ -167,6 +167,12 @@ for (const args of [
     refusal.status === 1 && refusal.stderr === "" && error?.code === "USAGE_INVALID"
     && error.message === "Unknown option '--no-such-option'" && error.remedy === "drop the unknown option", shown(refusal));
 }
+{
+  const refusal = run(["pending", "sample", "-s", "another-space", "--limit", "1", "--json"]);
+  const error = parsed(refusal)?.error;
+  check("pending names the space option without discarding its value", refusal.status === 1 && error?.code === "USAGE_INVALID"
+    && error.message === "Unknown option '-s'" && error.remedy?.includes("use --space <space> and keep the recipient name") === true, shown(refusal));
+}
 for (const body of [["sample"], ["--file", "sample.txt"], ["--stdin"]]) {
   const refusal = run(["send", "-c", "general", ...body, "--dry-run", "--json"]);
   const error = parsed(refusal)?.error;
