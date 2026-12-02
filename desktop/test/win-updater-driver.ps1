@@ -1,7 +1,9 @@
 param(
   [Parameter(Mandatory = $true)][string]$AppPath,
-  [Parameter(Mandatory = $true)][ValidateSet('describe', 'text', 'click', 'settings', 'close', 'quit', 'dump')][string]$Operation,
-  [string]$TargetId = ''
+  [Parameter(Mandatory = $true)][ValidateSet('describe', 'text', 'click', 'fill', 'settings', 'close', 'quit', 'dump')][string]$Operation,
+  [string]$TargetId = '',
+  [string]$Value = '',
+  [switch]$DirectControl
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -171,7 +173,7 @@ switch ($Operation) {
     if (!$visible) { throw 'Cotal window is not visible for text read' }
     if (!$TargetId) { throw 'Missing TargetId for text operation' }
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
-    $wait = Wait-MainScreen $root
+    $wait = if (!$DirectControl) { Wait-MainScreen $root }
     $el = Find-ById $root $TargetId
     @{ text = (Read-ElementText $el); mainScreenWait = $wait } | ConvertTo-Json -Compress
   }
@@ -179,11 +181,20 @@ switch ($Operation) {
     if (!$visible) { throw 'Cotal window is not visible for click' }
     if (!$TargetId) { throw 'Missing TargetId for click operation' }
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
-    $wait = Wait-MainScreen $root
+    $wait = if (!$DirectControl) { Wait-MainScreen $root }
     $el = Find-ById $root $TargetId
     $pressed = Press-Element $root $el $TargetId
     $pressed['mainScreenWait'] = $wait
     $pressed | ConvertTo-Json -Compress
+  }
+  'fill' {
+    if (!$visible) { throw 'Cotal window is not visible for text entry' }
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+    $el = Find-ById $root $TargetId
+    $pattern = $null
+    if (!$el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) { throw 'The input does not support text entry.' }
+    $pattern.SetValue($Value)
+    $true | ConvertTo-Json -Compress
   }
   'settings' {
     if (!$visible) { throw 'Cotal window is not visible for settings navigation' }
