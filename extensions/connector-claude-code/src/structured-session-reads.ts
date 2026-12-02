@@ -8,7 +8,7 @@ import type { NativeRow, NativeRows } from "@cotal-ai/core";
 import type { NativeReadPage, NativeReadQuery } from "@cotal-ai/connector-core";
 import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot, hasClaudeProjectOverride, type ClaudeLocalStore } from "./saved-session-record.js";
 import { projectClaudeSavedSessions } from "./saved-sessions.js";
-import { claudeHistoryRow } from "./structured-history-rows.js";
+import { claudeCheckpointRow, claudeHistoryRow } from "./structured-history-rows.js";
 
 const exec = promisify(execFile);
 const MAX_HISTORY_ROWS = 256;
@@ -59,7 +59,8 @@ async function isolatedHistory(reader: string, cwd: string, store: ClaudeLocalSt
 }
 
 /** Admit only the profile captured before the native child starts. A changed store never rebinds. */
-export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.ProcessEnv, reader: string, currentId: string): Promise<StructuredSessionReads | undefined> {
+export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.ProcessEnv, reader: string, currentId: string,
+  checkpointInputs: () => ReadonlySet<string> | undefined): Promise<StructuredSessionReads | undefined> {
   if (!isAbsolute(reader) || hasClaudeProjectOverride(childEnv) || await realpath(cwd) !== cwd) return undefined;
   const env = { HOME: childEnv.HOME, CLAUDE_CONFIG_DIR: childEnv.CLAUDE_CONFIG_DIR, DO_NOT_TRACK: "1" };
   const store = await claudeLocalStore(cwd, env);
@@ -77,7 +78,13 @@ export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.P
     if (reading) throw new Error("A Claude session read is already running");
     reading = true;
     try {
+      const inputs = query.kind === "checkpoints" ? checkpointInputs() : undefined;
+      if (query.kind === "checkpoints" && !inputs) throw new Error("The structured seat is not idle");
       await checkStore();
+      if (inputs?.size === 0) {
+        if (checkpointInputs() !== inputs) throw new Error("The structured seat changed during the read");
+        return page(query, coordinate("checkpoints", currentId, "empty"), []);
+      }
       const records = await projectClaudeSavedSessions(cwd, store, await runReader(reader, cwd, env, "sessions"));
       records.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       const resources = new Map(records.map((record) => [coordinate("session", record.id, record.revision), record]));
@@ -89,17 +96,23 @@ export async function bindStructuredSessionReads(cwd: string, childEnv: NodeJS.P
         await checkStore();
         return page(query, coordinate("sessions", JSON.stringify(rows)), rows);
       }
-      if (query.kind !== "history" || !query.resourceId) throw new Error("Unsupported Claude session read");
-      const record = resources.get(query.resourceId);
-      if (!record) throw new Error("The requested Claude session is not in this view");
+      const sessionId = inputs ? [...resources].find(([, record]) => record.id === currentId)?.[0]
+        : query.kind === "history" ? query.resourceId : undefined;
+      const record = sessionId ? resources.get(sessionId) : undefined;
+      if (!sessionId || !record) throw new Error("The requested Claude session is not in this view");
       const raw = await isolatedHistory(reader, cwd, store, record.id, record.revision);
       const rows = raw.flatMap((message) => {
-        const row = claudeHistoryRow(message, record.id, (uuid) => coordinate("message", record.id, uuid));
+        const row = inputs ? claudeCheckpointRow(message, record.id, inputs, sessionId, (uuid) => coordinate("checkpoint", record.id, uuid))
+          : claudeHistoryRow(message, record.id, (uuid) => coordinate("message", record.id, uuid));
         return row ? [row] : [];
       });
       if (new Set(rows.map(({ id }) => id)).size !== rows.length) throw new Error("Claude history returned duplicate message identities");
       await checkStore();
-      return page(query, coordinate("history", record.revision, JSON.stringify(rows)), rows);
+      if (inputs) {
+        if (checkpointInputs() !== inputs) throw new Error("The structured seat changed during the read");
+        rows.reverse();
+      }
+      return page(query, coordinate(query.kind, record.revision, JSON.stringify(rows)), rows);
     } catch {
       // Fail without exposing native stderr, source contents or paths.
       throw new Error("Claude Code did not provide a usable structured session read");

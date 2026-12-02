@@ -330,6 +330,10 @@ Structured sessions start in `default` permission mode. You can launch in `plan`
 
 On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP connection status and selected applied settings without starting a model turn. These reads do not include MCP configuration, credential data, or raw native errors. Context token counts and cost remain on `usage`. The structured seat does not offer native rate limits or `native-action` writes. Interactive seats do not serve these native reads.
 
+When the seat can read its launch-owned local transcript, Checkpoints lists the inputs of completed
+turns in the current idle session. Each point refers to a saved message without showing its text or
+native ID. The view does not show file snapshots or offer restore or fork actions.
+
 ## Resume a session [#resume-a-session]
 
 Use a session ID to create a new meshed Claude session from an existing transcript:
