@@ -341,7 +341,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // The manager's lifecycle verbs and guarded maintenance over the hidden `reconcile-gate` and `seats`
   // command objects below. The CLI runs `manager <verb>` as `service <verb> manager`, with the service
   // flags and the manager preset's options, so the group itself declares only maintenance flags.
-  manager: { flags: ["drain:boolean", "dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "plain:boolean", "server:string", "space:string:s", "yes:boolean:y"], positionals: true },
+  manager: { flags: ["drain:boolean", "dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "max-agents:string", "plain:boolean", "server:string", "space:string:s", "yes:boolean:y"], positionals: true },
 
   // ---- Hidden entries the design keeps --------------------------------------------------------
   // The four deprecated daemon entries keep their pre-cut parsers for persisted callers (OS units,
