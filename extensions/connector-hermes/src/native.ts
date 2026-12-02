@@ -92,13 +92,15 @@ function mcpRows(data: Raw, id: Id, scope: NativeScope): NativeRows["mcp"][] {
 
 function extensionRows(data: Raw, id: Id, scope: NativeScope): NativeRows["extensions"][] {
   return list(data, "extension").map((e): NativeRows["extensions"] => {
-    const description = label(e.description, "", 240);
-    const version = label(e.version, "", 80);
     const plugin = e.category === "plugin";
+    const failed = plugin && e.enabled === false && e.loadFailed === true;
+    const description = failed ? "Failed to load" : label(e.description, "", 240);
+    const version = label(e.version, "", 80);
     return {
       id: id("extension", String(e.key)), title: label(e.name, plugin ? "Plugin" : "Skill"), scope, actions: [],
       ...(description ? { description } : {}), category: plugin ? "plugin" : "skill",
-      ...(plugin ? { enabled: e.enabled === true, origin: e.source === "bundled" ? "builtin" as const : "installed" as const } : {}),
+      ...(plugin && !failed ? { enabled: e.enabled === true } : {}),
+      ...(plugin ? { origin: e.source === "bundled" ? "builtin" as const : "installed" as const } : {}),
       ...(plugin && version ? { version } : {}),
     };
   }).sort((a, b) => a.category.localeCompare(b.category) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
