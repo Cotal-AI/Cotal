@@ -226,7 +226,7 @@ export async function service(args: ParsedArgs, commandName = "service"): Promis
     const presetWarnings = presets.filter((row) => row.problem).map((row) => ({ ...row.problem!, target: { space, name: row.name, adapter: row.adapter } }));
     const supervisorWarnings = instances.filter((row) => ["missing", "modified", "unreadable", "foreign-host"].includes(row.supervisorRecord.fileObservation)).map((row) => ({ code: "SUPERVISOR_OBSERVATION_UNAVAILABLE", target: { space, instanceId: row.instanceId, unit: row.supervisorRecord.unit }, message: "The recorded supervisor file is missing, modified, unreadable or on another host. It was not treated as uninstalled, stopped or safe for direct process control." }));
     const warnings = [...unread, ...presetWarnings, ...supervisorWarnings, ...(catalogFailure ? [catalogFailure] : []), ...(attempts.length ? [{ code: "RETAINED_NATIVE_ATTEMPT", target: { space, count: attempts.length }, message: "Retained native attempts may have changed service state; inspect their exact instance IDs before any new action." }] : [])];
-    const onSpace = args.values.space !== undefined ? ` --space ${oneLine(space)}` : "";
+    const onSpace = targetWords({ space });
     const services = serviceRows(space, root, catalog.map((row) => row.preset), store.list(), instances, onSpace);
     writeResult(presentation, { command: "service", target, result: { kind: "service-inventory", services, definitions, instances, attempts, processes, presets, presetCompleteness: catalogFailure ? "unavailable" : presetWarnings.length ? "partial" : "complete-cached-inventory", presetCatalogUnavailable: catalogFailure?.message ?? null, instanceCompleteness: "complete-local-process-records", remoteRegistrations: "not-checked" }, ...(warnings.length ? { completeness: "partial", partial: { message: "Some local component records, preset metadata or supervisor-file observations were unavailable, or a native attempt remains unsettled. The inventory is not a settled service state." } } : {}), warnings: [...warnings, ...await readinessAddressSurvivors(space)] }, (result): Report => ({ sections: [
       { title: "Services", blocks: [
@@ -392,12 +392,12 @@ function serviceRows(space: string, root: string, catalog: readonly ServicePrese
     const action = running ? "status" : "start";
     // One a forgotten space of this name left in another root does not start here; forgetting it is the step.
     if (!running && definitionRootMatch(row.record.value, root) === "inherited") {
-      rows.push({ name: row.name, preset, definition: row.name, state: `inherited from ${row.record.value.root}`, needs: [], next: `cotal service remove ${row.name} --space ${space} --yes` });
+      rows.push({ name: row.name, preset, definition: row.name, state: `inherited from ${row.record.value.root}`, needs: [], next: `cotal service remove ${row.name}${onSpace} --yes` });
       continue;
     }
     // A stack member starts and stops with the stack. Starting one by itself leaves its process
     // running and the space unregistered, which no command except down then accepts.
-    const next = !running && isStackMember(space, row.name) ? `cotal up --root ${shellWord(root)}${targetWords({ space })}` : preset === "manager" && managers === 1 ? `cotal manager ${action}${onSpace}` : `cotal service ${action} ${row.name}${onSpace}`;
+    const next = !running && isStackMember(space, row.name) ? `cotal up --root ${shellWord(root)}${onSpace}` : preset === "manager" && managers === 1 ? `cotal manager ${action}${onSpace}` : `cotal service ${action} ${row.name}${onSpace}`;
     rows.push({ name: row.name, preset, definition: row.name, state, needs: [], next });
   }
   for (const preset of catalog) {
@@ -413,7 +413,7 @@ function serviceRows(space: string, root: string, catalog: readonly ServicePrese
     // A preset that runs many instances is added under a name of your own; any other starts by its name.
     const line = several ? `cotal service add <name> --preset ${preset.name}` : preset.name === "manager" ? "cotal manager start" : `cotal service start ${preset.name}`;
     rows.push({ name: preset.name, preset: preset.name, definition: null, state: recorded ? `running, pid ${recorded.pid}, started by \`cotal up\`` : "not started", needs,
-      next: recorded ? "cotal status" : `${[line, ...needs].join(" ")}${onSpace}` });
+      next: recorded ? `cotal status${onSpace}` : `${[line, ...needs].join(" ")}${onSpace}` });
   }
   return rows;
 }
