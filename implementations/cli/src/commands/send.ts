@@ -163,7 +163,7 @@ function targetOptions(values: ConnectFlags): string[] {
 }
 
 /** A remedy that replaces the body without changing where or as whom the message is sent. */
-function sendAgain(destination: Pick<SendInput, "mode">, values: Values, body: string): string {
+function sendAgain(destination: Pick<SendInput, "mode">, values: Values, body: string, knownSpace?: string): string {
   // Body grammar is also checked before the dispatcher validates --server. Never echo an unchecked URL.
   if (values.server !== undefined) {
     const checked = checkServer(values.server, "--server");
@@ -173,7 +173,9 @@ function sendAgain(destination: Pick<SendInput, "mode">, values: Values, body: s
   // Replay the selected option as typed: parsing the retry strips its address prefix again.
   const address = values.to ?? values.channel ?? values.role!;
   const recipient = address.startsWith("-") ? option(long, address) : `${short} ${shellWord(address)}`;
-  const options = targetOptions(values);
+  // An explicit broker or credential selects its own connection path; do not add a space to it.
+  const options = targetOptions(values.space === undefined && values.server === undefined && values.creds === undefined
+    ? { ...values, space: knownSpace ?? connectSpace(values) } : values);
   options.push(...(values.mention ?? []).map((name) => option("mention", name)));
   if (values["reply-to"] !== undefined) options.push(option("reply-to", values["reply-to"]));
   if (values.verbose) options.push("--verbose");
@@ -187,10 +189,8 @@ type FileRefusal = (file: string) => { target: { space?: string; file: string };
 function fileRefusal(input: SendInput, values: Values): FileRefusal {
   return (file) => {
     const space = values.space || connectSpace(values);
-    // Adding --space to an explicit broker or credential can select a different connection path.
-    const options = values.server === undefined && values.creds === undefined ? { ...values, space } : values;
     const output = values.json ? "--json " : values.plain ? "--plain " : "";
-    return { target: { file, ...(space === undefined ? {} : { space }) }, instead: `or ${sendAgain(input, options, `${output}"<message>"`)}` };
+    return { target: { file, ...(space === undefined ? {} : { space }) }, instead: `or ${sendAgain(input, values, `${output}"<message>"`, space)}` };
   };
 }
 
