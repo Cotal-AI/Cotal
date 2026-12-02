@@ -163,6 +163,7 @@ try {
   if (hermesUv) {
     await import("../../../extensions/connector-hermes/dist/index.js");
     nativeHermes = await hermesSavedSessionFixture(hermesUv, fx.dir, cwd, realpathSync(elsewhere));
+    writeFileSync(join(root, ".cotal", "config.json"), JSON.stringify({ spawn: { env: ["HERMES_INFERENCE_PROVIDER", "CUSTOM_BASE_URL", "CUSTOM_API_KEY"] } }));
     writeFileSync(join(root, ".cotal", "agents", `${hermesFork}.md`), `---\nname: ${hermesFork}\nagent: hermes\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
   } else console.log("SKIP Hermes saved-session owner smoke: COTAL_SMOKE_HERMES_SAVED_SESSIONS is unset or empty");
   await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
@@ -518,7 +519,7 @@ try {
       const marker = "HERMES-SAVED-FORK";
       const fork = await call(launcher, "spawn", { ...launch, resume: freshHandle, prompt: `Reply with ${marker}. ECHO:${marker}` }, 90_000);
       cell("Hermes owner: the saved handle starts a new seat and carries the saved prefix", fork.kind === "answered" &&
-        fork.data.name === hermesFork && await until(() => fixture.sawPrefix(marker), 450), fork);
+        fork.data.name === hermesFork && await until(() => fixture.sawPrefix(marker), 450), { kind: fork.kind, providerRequests: fixture.requestCount() - requests });
       const inspected = await call(launcher, "inspect", { name: hermesFork });
       cell("Hermes owner: inspection reports only a local fork reference", inspected.kind === "answered" &&
         /^hfr1_[A-Za-z0-9_-]{24}$/.test(inspected.data.resume?.source) && !JSON.stringify(inspected.data.resume).includes(fixture.nativeId), inspected);
