@@ -4,6 +4,9 @@
  * against what the seat's own Codex holds, the refusals for what it does not serve, and the rename
  * against Codex's own session index on disk.
  */
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { NativeActionOutput } from "@cotal-ai/core";
 import { call, cell, idle, nativeRead, nativeUnavailable, notServed, steerKey, token, turnFor, until, type Cell, type CellResult, type PiRead, type SeatProbe } from "./cells.js";
 
@@ -60,15 +63,58 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
   20: ["Codex sessions and the seat's saved history", async (p, ctx) => codexHistoryProof(p, ctx)],
   21: ["Codex read-only conversation points", codexCheckpointProof],
   22: ["Codex account, limits and hooks read honestly; no native setting widens a lock", async (p) => codexAccountProof(p)],
-  23: ["Codex tasks of the seat's thread", async (p) => {
+  23: ["Codex tasks of the seat's thread", async (p, ctx) => {
     const tasks = await nativeRead(p, "tasks");
     if (!tasks.ok) return nativeUnavailable(23, "native tasks", tasks);
     const rows = tasks.data.items;
     const ok = rows.every((r) => r.actions.length === 0 && (r.taskType === "terminal" || r.taskType === "goal"));
+    if (ok && p.providerSaw && ctx.codexCheckpointsExpected) return codexTaskCursorProof(p, ctx);
     return cell(23, "native tasks", ok ? "pass" : "fail", `${rows.length} tasks (${rows.map((r) => `${r.taskType}:${r.state}`).join(", ") || "a genuine empty list"}); no stop offer ${ok}`);
   }],
   24: ["Codex native reads fence a stale runtime, revision and cursor; the seat renames its own session once", async (p, ctx) => codexFenceProof(p, ctx)],
 };
+
+async function codexTaskCursorProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {
+  const name = "native task cursor";
+  const fresh = await ctx.respawn({ name: "codex-task-cursor-proof" });
+  const gates = [token("CODEx-EXIT"), token("CODEx-EXIT")];
+  try { return await taskCursorFixture(fresh, ctx, gates, name); }
+  finally {
+    for (const gate of gates) writeFileSync(join(ctx.cwd, gate), "");
+    await fresh.mesh.despawn(fresh.seat);
+  }
+}
+
+async function taskCursorFixture(p: SeatProbe, ctx: Parameters<Cell>[1], gates: readonly string[], name: string): Promise<CellResult> {
+  for (const gate of gates) {
+    const cmd = `for i in $(seq 1 400); do test -f ${gate} && exit 0; sleep 0.1; done`;
+    const directive = `TOOL:exec_command:${JSON.stringify({ cmd, yield_time_ms: 1000 })}`;
+    const turn = await turnFor(p, p.harness.prompt("Start a disposable background process.", directive), "TOOL-DONE", ctx.turnMs);
+    if (!turn.replied || !await until(() => idle(p), ctx.turnMs)) return cell(23, name, "fail", "a fixture turn did not finish");
+  }
+  const first = await nativeRead(p, "tasks", { limit: 1 });
+  if (!first.ok) return nativeUnavailable(23, name, first);
+  if (!first.data.nextCursor) return cell(23, name, "fail", "the fixture did not produce two background rows");
+  const second = await nativeRead(p, "tasks", { cursor: first.data.nextCursor });
+  if (!second.ok || second.data.nextCursor || second.data.revision !== first.data.revision) return cell(23, name, "fail", "the populated tasks did not page under one revision");
+  const rows = [...first.data.items, ...second.data.items];
+  const closed = rows.length === 2 && new Set(rows.map((r) => r.id)).size === 2 && rows.every((r) =>
+    r.title === "Background terminal" && r.taskType === "terminal" && r.state === "running" && r.scope === "session" && !r.actions.length) &&
+    gates.every((gate) => !JSON.stringify(rows).includes(gate));
+  if (!closed) return cell(23, name, "fail", "the two private terminal rows were not both running");
+  const before = p.providerSaw?.(0).length;
+  writeFileSync(join(ctx.cwd, gates[0]!), "");
+  for (const end = Date.now() + 10_000; Date.now() < end; await sleep(250)) {
+    const now = await nativeRead(p, "tasks");
+    if (!now.ok || now.data.items.length !== 1) continue;
+    const stale = await nativeRead(p, "tasks", { cursor: first.data.nextCursor });
+    const changed = now.data.revision !== first.data.revision;
+    const retired = !stale.ok && stale.code === "failed-precondition";
+    const quiet = before !== undefined && before === p.providerSaw?.(0).length;
+    return cell(23, name, changed && retired && quiet ? "pass" : "fail", `one process exited; revision changed ${changed}; previous cursor ${stale.ok ? "answered" : stale.code}; no new model request ${quiet}`);
+  }
+  return cell(23, name, "fail", "the signalled process did not leave the native task list");
+}
 
 async function codexCheckpointProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {
   const name = "native checkpoints";
