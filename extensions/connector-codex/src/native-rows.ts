@@ -128,6 +128,9 @@ export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: st
     }
   }
   for (const entry of list(record(skills)?.data, "skills/list").map(record)) {
+    if (list(entry?.errors, "skills/list errors").length > 0) {
+      throw new Error("Codex did not load the complete skill inventory");
+    }
     for (const s of list(entry?.skills ?? [], "skills/list").map(record)) {
       const name = str(s?.name);
       if (!s || !name) continue;

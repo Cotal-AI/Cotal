@@ -334,9 +334,9 @@ native version check protects the profile config file. A project can replace the
 without changing that file's version. Reloading can then change another thread's server while
 the selected server stays connected.
 
-Extensions is unavailable if Codex reports a plugin marketplace load error. The owner read does
-not include the marketplace path or error details. Cloud Session does not offer Remove for Codex
-plugins. In Codex 0.173.0, uninstall accepts a plugin ID without an expected version. A request
+Extensions is unavailable if Codex reports a plugin marketplace load error or a skill discovery
+error. The owner read does not include paths or native error details. Cloud Session does not offer
+Remove for Codex plugins. In Codex 0.173.0, uninstall accepts a plugin ID without an expected version. A request
 for an earlier installation can remove its replacement, and an absent plugin returns the same
 acknowledgment as a successful removal.
 
