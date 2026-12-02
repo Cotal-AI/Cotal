@@ -41,6 +41,7 @@ if (!existsSync(BIN)) {
 
 const { check, finish } = createSuite();
 const home = mkdtempSync(join(tmpdir(), "cotal-service-hint-"));
+const node = realpathSync(process.execPath);
 const neutral = join(home, "neutral");
 mkdirSync(neutral);
 mkdirSync(join(home, ".cotal"), { mode: 0o700 });
@@ -81,7 +82,7 @@ check("help service remove lists --instance <full-id> in its usage and options",
 {
   const definition = (space: string, cwd: string) => {
     const path = join(home, `${space}.json`);
-    writeFileSync(path, JSON.stringify({ schemaVersion: 1, space, launch: { type: "process", executable: "/bin/sleep", args: ["300"], cwd }, readiness: { type: "process", timeoutMs: 5000 } }));
+    writeFileSync(path, JSON.stringify({ schemaVersion: 1, space, launch: { type: "process", executable: node, args: ["--version"], cwd }, readiness: { type: "process", timeoutMs: 5000 } }));
     return path;
   };
   const [a, b] = [join(home, "a"), join(home, "b")];
@@ -180,7 +181,7 @@ check("help service remove lists --instance <full-id> in its usage and options",
   const config = join(a, ".cotal", "broker.conf");
   writeFileSync(config, "", { mode: 0o600 });
   const broker = join(home, "broker.json");
-  writeFileSync(broker, JSON.stringify({ schemaVersion: 1, space: "sa", launch: { type: "adapter", adapter: "nats-broker", options: { root: a, config, binary: realpathSync("/bin/sleep"), server: "hallo welt" } }, readiness: { type: "adapter", timeoutMs: 30_000 } }));
+  writeFileSync(broker, JSON.stringify({ schemaVersion: 1, space: "sa", launch: { type: "adapter", adapter: "nats-broker", options: { root: a, config, binary: node, server: "hallo welt" } }, readiness: { type: "adapter", timeoutMs: 30_000 } }));
   const word = run(["service", "add", "word", "--file", broker, "--json"], a);
   let wordRefusal: { error?: { code?: string; message?: string; remedy?: string } } | undefined;
   try { wordRefusal = JSON.parse(word.stdout) as typeof wordRefusal; } catch { wordRefusal = undefined; }
@@ -191,7 +192,7 @@ check("help service remove lists --instance <full-id> in its usage and options",
 
   // A preset's own --server and --root describe the service. They used to pick the target too, so in
   // this prepared, unstarted space the add went to "main", and with --space it was refused as not started.
-  const presetArgs = ["--preset", "broker", "--root", a, "--config", config, "--binary", realpathSync("/bin/sleep"), "--server", "nats://127.0.0.1:4999"];
+  const presetArgs = ["--preset", "broker", "--root", a, "--config", config, "--binary", node, "--server", "nats://127.0.0.1:4999"];
   for (const [name, extra] of [["viafolder", []], ["viaspace", ["--space", "sa"]]] as const) {
     const added = run(["service", "add", name, ...presetArgs, ...extra, "--json"], a);
     check(`service add --preset broker ${extra.length ? "with --space sa" : "in sa's folder"} saves into sa`, added.status === 0 && added.stdout.includes('"target":{"space":"sa"'), shown(added));
@@ -204,7 +205,7 @@ check("help service remove lists --instance <full-id> in its usage and options",
   const retryFlags = /^cotal service add retry --exec "<command>" (--space sb --json)$/.exec(addReceipt.error?.remedy)?.[1];
   check("add without a launch source refuses before resolving space and keeps the selector and JSON in its retry",
     noSource.status === 1 && addReceipt.target === null && addReceipt.error?.code === "USAGE_INVALID" && retryFlags !== undefined, shown(noSource));
-  const retried = retryFlags === undefined ? undefined : run(["service", "add", "retry", "--exec", "/bin/sleep 300", ...retryFlags.split(" ")]);
+  const retried = retryFlags === undefined ? undefined : run(["service", "add", "retry", "--exec", "node --version", ...retryFlags.split(" ")]);
   check("following the add retry saves in sb instead of the selected sa",
     retried?.status === 0 && JSON.parse(retried.stdout).target?.space === "sb" &&
     run(["service", "show", "retry", "--json"]).status === 2, retried && shown(retried));
@@ -261,7 +262,7 @@ if (example) {
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const l = join(home, "l"), path = join(home, "printer.json");
   mkdirSync(l);
-  writeFileSync(path, JSON.stringify({ schemaVersion: 1, space: "sl", launch: { type: "process", executable: "/bin/sh", args: ["-c", "echo tick; exec sleep 300"], cwd: l }, readiness: { type: "process", timeoutMs: 5000 } }));
+  writeFileSync(path, JSON.stringify({ schemaVersion: 1, space: "sl", launch: { type: "process", executable: node, args: ["-e", "console.log('tick'); setTimeout(() => {}, 300000)"], cwd: l }, readiness: { type: "process", timeoutMs: 5000 } }));
   // sa stays selected, and a prepared folder's service commands target the selection, so each names sl.
   const started = run(["space", "create", "sl"], l).status === 0 && run(["service", "add", "printer", "--file", path, "--space", "sl"], l).status === 0 ? run(["service", "start", "printer", "--space", "sl", "--json"], l) : undefined;
   let instanceId: string | undefined;
