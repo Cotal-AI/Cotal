@@ -50,7 +50,7 @@ export function bearerEntryArgv(): string[] {
 }
 
 interface PreparedResume {
-  spec: LaunchSpec;
+  spec?: LaunchSpec;
   /** The retained manifest declaration says `continuity: exact`. */
   exact?: boolean;
   /** Set once the spec is handed to runtime.spawn, which owns its launch artifacts from then on. A
@@ -61,6 +61,8 @@ interface PreparedResume {
   creds?: string;
   userAuth?: UserAuthLaunch;
 }
+
+type MaterializedResume = PreparedResume & { spec: LaunchSpec };
 
 /** What {@link PreservedResume} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -659,10 +661,9 @@ export class PreservedResume {
       for (const name of batchReservations) {
         this.namesCapacity.release(name);
       }
-      // Preflight builds every launch before any child starts, so a refused batch, a failed launch,
-      // or the agents skipped after it leave built specs no runtime ever received.
+      // Only a spec built during launch and not handed to the runtime is still ours to discard.
       for (const { spec, spawned } of prepared.values()) {
-        if (spawned) continue;
+        if (spawned || !spec) continue;
         try {
           discardLaunchArtifacts(spec.artifacts);
         } catch (e) {
@@ -901,7 +902,7 @@ export class PreservedResume {
   /** Re-verify retained authority, connector executable availability and the seat mode against the
    *  connector and runtime as they are now, before launching a prepared batch entry across earlier
    *  seats' sequential readiness waits. */
-  private async recheckPreparedResume(entry: ManagerResumeAgent, prepared: PreparedResume): Promise<string | undefined> {
+  private async recheckPreparedResume(entry: ManagerResumeAgent, prepared: PreparedResume): Promise<Connector | string> {
     let connector: Connector;
     try {
       await this.validateRetainedAuthority(entry);
@@ -913,10 +914,28 @@ export class PreservedResume {
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return harness.refusal;
     try {
-      return seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries);
+      return seatModeRefusal(connector, this.runtimeFor(entry.launch.runtime), prepared.launchOpts.launchOptions, harness.binaries) ?? connector;
     } catch (e) {
       return rejectionText(e);
     }
+  }
+
+  private async launchCachedResume(entry: ManagerResumeAgent, cached: PreparedResume, batchReserved: boolean, supervised?: SupervisedRestart): Promise<ControlReply> {
+    try {
+      const connector = await this.recheckPreparedResume(entry, cached);
+      if (typeof connector === "string") return { ok: false, error: connector };
+      const config = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
+      const materialized = this.materializeResume(connector, cached, config);
+      return this.launchPreparedResume(entry, materialized, batchReserved, supervised);
+    } catch (e) {
+      return { ok: false, error: rejectionText(e) };
+    }
+  }
+
+  private materializeResume(connector: Connector, prepared: PreparedResume, config: ReturnType<typeof loadCotalConfig>): MaterializedResume {
+    const spec = connector.buildLaunch(prepared.launchOpts);
+    spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, prepared.launchOpts.role) };
+    return Object.assign(prepared, { spec });
   }
 
   /** Validate/relaunch one retained inventory entry. Called through resumePreserved so all records
@@ -947,11 +966,7 @@ export class PreservedResume {
       if (this.agents.has(entry.name) || (!batchReserved && this.namesCapacity.isReserved(entry.name)))
         return { ok: false, error: `retained agent "${entry.name}" is already managed or reserved; same-principal resume never auto-numbers` };
       const cached = prepared?.get(entry.name);
-      if (!preflightOnly && cached) {
-        const refusal = await this.recheckPreparedResume(entry, cached);
-        if (refusal !== undefined) return { ok: false, error: refusal };
-        return this.launchPreparedResume(entry, cached, batchReserved, supervised);
-      }
+      if (!preflightOnly && cached) return this.launchCachedResume(entry, cached, batchReserved, supervised);
       try {
         const cwd = lstatSync(entry.launch.cwd);
         if (!cwd.isDirectory() || cwd.isSymbolicLink())
@@ -1071,12 +1086,16 @@ export class PreservedResume {
           ...launchFixedOptions(entry.launch),
           cwd: entry.launch.cwd,
         };
-        const spec = connector.buildLaunch(launchOpts);
-        spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(config, entry.role) };
-        const value = { spec, launchOpts, ...authority, exact } satisfies PreparedResume;
-        prepared?.set(entry.name, value);
-        if (preflightOnly) return { ok: true, data: { name: entry.name, preflight: true } };
-        return this.launchPreparedResume(entry, value, batchReserved, supervised);
+        const value = { launchOpts, ...authority, exact } satisfies PreparedResume;
+        if (preflightOnly) {
+          if (connector.supportsLaunchValidation) {
+            const preflightSpec = connector.buildLaunch({ ...launchOpts, validateOnly: true });
+            discardLaunchArtifacts(preflightSpec.artifacts);
+          }
+          prepared?.set(entry.name, value);
+          return { ok: true, data: { name: entry.name, preflight: true } };
+        }
+        return this.launchPreparedResume(entry, this.materializeResume(connector, value, config), batchReserved, supervised);
       } catch (e) {
         return { ok: false, error: rejectionText(e) };
       }
@@ -1087,7 +1106,7 @@ export class PreservedResume {
 
   private async launchPreparedResume(
     entry: ManagerResumeAgent,
-    prepared: PreparedResume,
+    prepared: MaterializedResume,
     batchReserved: boolean,
     supervised?: SupervisedRestart,
   ): Promise<ControlReply> {
