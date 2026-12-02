@@ -61,7 +61,7 @@ import { AgentManagerUnsettled, managerPin, managerRosterHint, noLiveManager } f
 import { openTransient } from "../lib/transient.js";
 import { attachSeat as attachSeatWith, detachKey, type AttachTarget, type AttachVerdict } from "@cotal-ai/workspace/attach";
 import { completingFlagValue } from "../lib/completion.js";
-import { displayCmd } from "../lib/self-exec.js";
+import { crossFolderRemedy, displayCmd } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { targetWords } from "../lib/confirmation-required.js";
 import { legacyBrokerPidfileBlock, readStackJournal, runningStackManagerPid, stackManagerAbsent, stackManagerStarting, unusableStackJournal } from "../lib/stack-journal.js";
@@ -1256,7 +1256,7 @@ function seatCensus(target: SeatCensus["target"], slots: readonly ScatterInstanc
           ? `Managers in this space serve different ps contracts. ${mismatches.join("; ")}. Align the manager versions and retry.`
           : target.scope === "your-managers" && silent.length
             ? silentManagersNext(silent, target.space)
-            : pinnedRead ? `retry, or read one manager with ${codeSpan(pinnedRead)}` : "retry, or add --on <instance> to the original read to ask one manager",
+            : pinnedRead ? `retry, or read one manager with ${crossFolderRemedy(codeSpan(pinnedRead))}` : "retry, or add --on <instance> to the original read to ask one manager",
       }
     : undefined;
   return { target, items, managers, warnings, rowsOf, mode, ...(partial ? { partial } : {}) };

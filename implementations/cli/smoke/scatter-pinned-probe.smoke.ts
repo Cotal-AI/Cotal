@@ -28,7 +28,9 @@
  * Run: pnpm smoke:scatter-pinned-probe   (needs nats-server + node on PATH; boots its own JWT broker)
  */
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { execWords } from "../src/lib/exec-words.js";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
@@ -375,15 +377,19 @@ try {
         { events: events.length, code: event?.errorCode, blank: event?.errorMessage === null });
     }
   } finally { await new Promise<void>(resolve => partialIntake.server.close(() => resolve())); }
-  const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"]);
+  const noLauncher = { PATH: join(dir, "empty-path") };
+  mkdirSync(noLauncher.PATH);
+  const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"], noLauncher);
   const slotReport = JSON.parse(slotRead.stdout);
-  // All fixture arguments are single shell words after substituting the answering instance ID.
-  const next = /`cotal ps ([^`]+)`/.exec(slotReport.error?.remedy ?? "")?.[1].replace(/'?<instance>'?/, IID_LIVE);
-  const pinned = next && await cli(["ps", ...next.split(" ")]);
-  let view: { result?: { kind?: string }; target?: { managerInstanceId?: string } } | undefined;
-  if (pinned && pinned.status === 0) try { view = JSON.parse(pinned.stdout); } catch { /* a text retry is the regression */ }
-  check("the partial JSON slot read's suggested command retrieves JSON slots from the answering manager at the same broker",
-    slotRead.status === 4 && next?.includes(`--space ${SPACE} --server ${SERVERS}`) === true && view?.result?.kind === "slots" && view.target?.managerInstanceId === IID_LIVE, slotReport.error);
+  const next = /read one manager with `([^`]+)`/.exec(slotReport.error?.remedy ?? "")?.[1].replace("<instance>", IID_LIVE);
+  const [file, ...args] = next ? execWords(next) : [];
+  let view: { result?: { kind?: string }; target?: { managerInstanceId?: string; space?: string } } | undefined;
+  if (file) try {
+    const pinned = await promisify(execFile)(file, args, { cwd: rootLive, env: { ...cliEnv, ...noLauncher }, timeout: 45_000 });
+    view = JSON.parse(pinned.stdout);
+  } catch { /* a missing launcher or a non-JSON answer fails the assertion below */ }
+  check("the partial JSON slot read's printed retry works off PATH and reads the answering manager at the same broker",
+    slotRead.status === 4 && args.includes(SERVERS) && view?.result?.kind === "slots" && view.target?.space === SPACE && view.target.managerInstanceId === IID_LIVE);
   const legacy = await cli(["deregister-instance", "--instance", IID_CORPSE]);
   check("deregister-instance refuses naming endpoint deregister and the static authority it needs, and prints no usage after it",
     legacy.status === 1 && legacy.stderr.includes("the legacy deregistration spelling no longer executes") && legacy.stderr.includes("cotal endpoint deregister <class> <full-instance-id>") &&
