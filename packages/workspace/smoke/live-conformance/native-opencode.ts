@@ -158,6 +158,27 @@ async function observeTasks(p: SeatProbe, ms: number, accept: (page: TaskPage) =
   return undefined;
 }
 
+async function backgroundCommandTask(ctx: RunCtx): Promise<string | undefined> {
+  const p = await ctx.respawn({ name: "opencode-native-shell-proof" });
+  const marker = token("PRIVATE-SHELL");
+  const release = () => writeFileSync(join(ctx.cwd, `${marker}.release`), "");
+  try {
+    const command = `touch ${marker}.started; for i in $(seq 1 540); do if test -f ${marker}.release; then touch ${marker}.done; exit 0; fi; sleep 0.1; done; exit 42`;
+    await p.mesh.agentCall(p.seat, "turn", { text: p.harness.prompt("Start one disposable background command.", `TOOL:shell:${JSON.stringify({ command, background: true })}`) });
+    if (!await until(() => ctx.fileExists(`${marker}.started`), ctx.turnMs)) return "the normal shell tool did not start a fixture process";
+    const running = await observeTasks(p, 4_000, () => true);
+    const row = running?.items[0];
+    if (running?.items.length !== 1 || row?.taskType !== "terminal" || row.state !== "running" || row.scope !== "session" ||
+        row.actions.length !== 0 || row.title !== "Background command" || JSON.stringify(running).includes(marker))
+      return "an actual running background command was missing from the private owner Tasks view";
+    release();
+    if (!await until(() => ctx.fileExists(`${marker}.done`), ctx.turnMs)) return "the background command did not finish";
+    const done = await observeTasks(p, ctx.turnMs, page => page.revision !== running.revision &&
+      page.items.every(item => item.id === row.id && item.state === "completed"));
+    return done ? undefined : "the background command did not settle or retire from Tasks";
+  } finally { release(); await p.mesh.despawn(p.seat); }
+}
+
 async function subagentTask(ctx: RunCtx): Promise<string | undefined> {
   const childSeat = await ctx.respawn({ name: "opencode-native-task-proof" });
   try { return await observeSubagentTask(childSeat, ctx); }
@@ -188,7 +209,9 @@ async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     const answer = await refused(p, "native-controls", { kind: "tasks" });
     return result(23, name, answer === absent ? "not-served" : "fail", `tasks ${answer}`);
   }
-  if (route() !== "mock") return result(23, name, "no-evidence", "the operator route has no disposable goal or subagent fixture");
+  if (route() !== "mock") return result(23, name, "no-evidence", "the operator route has no disposable task fixtures");
+  const commandError = await backgroundCommandTask(ctx);
+  if (commandError) return result(23, "native OpenCode Tasks", "fail", commandError);
   const subagentError = await subagentTask(ctx);
   if (subagentError) return result(23, "native OpenCode Tasks", "fail", subagentError);
   const before = await observeTasks(p, ctx.turnMs, () => true);
@@ -223,7 +246,7 @@ async function clearedGoalRefresh(p: SeatProbe, ctx: RunCtx, name: string, goalI
   const after = await observeTasks(p, ctx.turnMs, () => true);
   const cleared = after !== undefined && after.items.length === 0 && after.revision !== paused.revision;
   const quiet = p.providerSaw?.(quietAt).length === 0;
-  return result(23, name, cleared && changed && quiet ? "pass" : "fail", `private running subagent appeared and settled; active then stopped goal; idle clear removed row ${cleared}; owner counter advanced ${Boolean(changed)}; no inference on clear ${quiet}`);
+  return result(23, name, cleared && changed && quiet ? "pass" : "fail", `private background command and subagent appeared and settled; active then stopped goal; idle clear removed row ${cleared}; owner counter advanced ${Boolean(changed)}; no inference on clear ${quiet}`);
 }
 
 async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

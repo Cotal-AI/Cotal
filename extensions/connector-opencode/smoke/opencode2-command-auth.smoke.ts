@@ -89,11 +89,12 @@ async function checkNativeGoal(): Promise<void> {
   let current = sessionId, changeSession = false;
   let output: unknown = { id: "private-native-goal", status: "active", objective: "private objective", reason: "private reason" };
   let jobs: unknown = [];
+  let shells: unknown = [];
   const calls: unknown[] = [];
   const { dispatcher, event } = opencodeNative2({
     api: async <T>(path: string, init?: RequestInit): Promise<T> => {
       calls.push([path, init?.method, init?.body]);
-      if (path.startsWith("/api/experimental/job?")) return { data: jobs } as T;
+      if (path.startsWith("/api/experimental/job?")) return { data: path.includes("&kind=shell&") ? shells : jobs } as T;
       if (init?.method === "GET") return { data: { id: sessionId } } as T;
       if (changeSession) current = "ses_other";
       return { output } as T;
@@ -103,10 +104,11 @@ async function checkNativeGoal(): Promise<void> {
   });
   const query = { kind: "tasks", limit: 1 } as const;
   const active = await dispatcher.read(query);
-  check("OpenCode reads the goal and direct subagents only on the launch-owned session",
+  check("OpenCode reads the goal and both job kinds only on the launch-owned session",
     JSON.stringify(calls) === JSON.stringify([[`/api/session/${sessionId}`, "GET", undefined],
       ["/api/rpc/opencode.goal/get", "POST", JSON.stringify({ input: { sessionID: sessionId } })],
-      [`/api/experimental/job?sessionID=${sessionId}&kind=subagent&descendants=false`, "GET", undefined]]));
+      [`/api/experimental/job?sessionID=${sessionId}&kind=subagent&descendants=false`, "GET", undefined],
+      [`/api/experimental/job?sessionID=${sessionId}&kind=shell&descendants=false`, "GET", undefined]]));
   const row = active.items[0];
   check("the goal row is schema-closed and contains no native goal or session data",
     active.items.length === 1 && row !== undefined && "taskType" in row && row.taskType === "goal" && row.state === "running" && !row.actions.length &&
@@ -138,16 +140,33 @@ async function checkNativeGoal(): Promise<void> {
     cancelled !== undefined && cancelled.id !== agent?.id && "state" in cancelled && cancelled.state === "unknown");
   jobs = [{ ...job, sessionID: "ses_other" }];
   check("a foreign job in the scoped inventory refuses the view", await dispatcher.read(query).then(() => false, () => true));
+  const shell = { ...job, kind: "shell", shellID: "private-shell", command: "private command", output: "private output" };
+  jobs = [job];
+  shells = [shell];
+  const mixed = await dispatcher.read({ ...query, limit: 2 });
+  const command = mixed.items[1];
+  check("scoped shell and subagent rows coexist without raw command data or ID collisions", command !== undefined && "taskType" in command &&
+    command.taskType === "terminal" && command.state === "running" && command.title === "Background command" && !command.actions.length &&
+    mixed.items[0]?.id === agent?.id && command.id !== agent?.id && !JSON.stringify(mixed).includes("private") &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "tasks", revision: "test-revision-1234", items: mixed.items }));
+  shells = [{ ...shell, status: "error" }];
+  const failed = (await dispatcher.read({ ...query, limit: 2 })).items[1];
+  check("a failed background command keeps its opaque ID", failed !== undefined && "state" in failed && failed.state === "failed" && failed.id === command?.id);
+  shells = [{ ...shell, sessionID: "ses_other" }];
+  check("foreign shell jobs cannot enter the scoped task view", await dispatcher.read(query).then(() => false, () => true));
   jobs = [];
+  shells = [];
   let hints = 0;
   dispatcher.watchNative?.(() => { hints++; });
   const jobEvent = { type: "experimental.job.updated", data: { info: job } };
-  event({ ...jobEvent, data: { info: { ...job, sessionID: "ses_other" } } });
-  event({ ...jobEvent, data: { info: { ...job, kind: "shell" } } });
+  event({ ...jobEvent, data: { info: { ...shell, sessionID: "ses_other" } } });
+  event({ ...jobEvent, data: { info: { ...job, kind: "video" } } });
   event({ ...jobEvent, location: { directory: "/work/other" } });
   check("foreign, other-kind, or different-location jobs do not send a native view hint", hints === 0);
   event(jobEvent);
   check("a native job event for the direct subagent sends one view hint", Number(hints) === 1);
+  event({ ...jobEvent, data: { info: shell }, location: { directory: "/work/fixture" } });
+  check("an owned shell event sends a view hint without a command or output", Number(hints) === 2);
   changeSession = true;
   check("a replaced session invalidates a task read already in flight", await dispatcher.read(query).then(() => false, () => true));
 }

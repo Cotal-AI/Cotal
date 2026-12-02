@@ -33,6 +33,11 @@ const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
 const GOAL_STATUS = "/api/rpc/opencode.goal/get";
 const JOBS = "/api/experimental/job";
 const JOB_EVENT = "experimental.job.updated";
+const TASK_JOBS = {
+  subagent: { title: "Background subagent", taskType: "agent" },
+  shell: { title: "Background command", taskType: "terminal" },
+} as const;
+type TaskJobKind = keyof typeof TASK_JOBS;
 const READ_MS = 8500;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 
@@ -64,13 +69,14 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
         if (query.kind === "tasks") {
           const sessionID = identity((await ownedSession(deps, readNative, ROUTES.sessions[0])).id);
           // Only the launch-owned root, never its descendants or jobs from the whole server.
-          const jobs = new URLSearchParams({ sessionID, kind: "subagent", descendants: "false" });
-          const [goal, subagents] = await Promise.all([
+          const jobs = (kind: TaskJobKind) => readNative(`${JOBS}?${new URLSearchParams({ sessionID, kind, descendants: "false" })}`);
+          const [goal, subagents, shells] = await Promise.all([
             readNative(GOAL_STATUS, { method: "POST", body: JSON.stringify({ input: { sessionID } }) }),
-            readNative(`${JOBS}?${jobs}`),
+            jobs("subagent"), jobs("shell"),
           ]);
           if (deps.session() !== sessionID) throw new Error("the OpenCode session changed during the task read");
-          return page([...goalRows(header, sessionID, goal), ...subagentRows(header, sessionID, subagents)], query);
+          return page([...goalRows(header, sessionID, goal),
+            ...jobRows(header, sessionID, "subagent", subagents), ...jobRows(header, sessionID, "shell", shells)], query);
         }
         return page(await readers[query.kind as Kind](readNative), query);
       },
@@ -85,9 +91,9 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
       const viewChanged = local && (ev.type === "mcp.status.changed" ||
         (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session));
-      const subagentChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
-        ev.type === JOB_EVENT && isSubagentJob(ev.data?.info, session);
-      if (sessionChanged || viewChanged || subagentChanged) {
+      const jobChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
+        ev.type === JOB_EVENT && isTaskJob(ev.data?.info, session);
+      if (sessionChanged || viewChanged || jobChanged) {
         generation++;
         changed?.();
       }
@@ -120,26 +126,27 @@ function goalRows(header: Header, sessionId: string, value: unknown): NativeRows
   return [{ ...header("tasks", JSON.stringify([sessionId, identity(goal.id)]), "Goal", "session"), taskType: "goal", state }];
 }
 
-function isSubagentJob(value: unknown, sessionID: string): value is Record<string, unknown> {
+function isTaskJob(value: unknown, sessionID: string): value is Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const job = value as Record<string, unknown>;
-  return job.kind === "subagent" && job.sessionID === sessionID;
+  return (job.kind === "subagent" || job.kind === "shell") && job.sessionID === sessionID;
 }
 
-const SUBAGENT_STATES = new Map<unknown, NativeRows["tasks"]["state"]>([
+const JOB_STATES = new Map<unknown, NativeRows["tasks"]["state"]>([
   // The job can be marked cancelled before the worker drains.
   ["running", "running"], ["completed", "completed"], ["error", "failed"], ["cancelled", "unknown"],
 ]);
 
-function subagentRows(header: Header, sessionID: string, value: unknown): NativeRows["tasks"][] {
+function jobRows(header: Header, sessionID: string, kind: TaskJobKind, value: unknown): NativeRows["tasks"][] {
+  const { title, taskType } = TASK_JOBS[kind];
   return array(object(value).data).map((job): NativeRows["tasks"] => {
-    if (!isSubagentJob(job, sessionID)) throw new Error("OpenCode returned a job outside the requested session and kind");
-    const state = SUBAGENT_STATES.get(job.status);
+    if (!isTaskJob(job, sessionID) || job.kind !== kind) throw new Error("OpenCode returned a job outside the requested session and kind");
+    const state = JOB_STATES.get(job.status);
     const startedAt = time(object(job.time).started);
-    if (!state || !startedAt) throw new Error("OpenCode did not report a valid subagent state and start time");
-    // OpenCode can reuse the child session ID for another run. Native start time splits generations.
-    const key = JSON.stringify(["subagent", sessionID, identity(job.id), startedAt]);
-    return { ...header("tasks", key, "Background subagent", "session"), taskType: "agent", state, startedAt };
+    if (!state || !startedAt) throw new Error("OpenCode did not report a valid job state and start time");
+    // OpenCode can reuse a job ID for another run. Native start time splits generations.
+    const key = JSON.stringify([kind, sessionID, identity(job.id), startedAt]);
+    return { ...header("tasks", key, title, "session"), taskType, state, startedAt };
   }).sort(byTitle);
 }
 
