@@ -292,6 +292,13 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [] });
   const healthy = await page(lane, "extensions");
   check("extensions: a healthy empty plugin inventory still returns skills", healthy.items.length === 6 && healthy.items.every(r => r.category === "skill"));
+  host.calls.length = 0;
+  const first = await page(lane, "extensions", { limit: 1 });
+  if (!first.nextCursor) throw new Error("fixture must include an Extensions continuation");
+  const next = await page(lane, "extensions", { cursor: first.nextCursor });
+  const skillCalls = host.calls.filter(c => c.method === "skills/list").map(c => c.params);
+  check("extensions: only the first page forces skill discovery and an unchanged continuation keeps its revision",
+    JSON.stringify(skillCalls) === JSON.stringify([{ cwds: [CWD], forceReload: true }, { cwds: [CWD] }]) && next.revision === first.revision, skillCalls);
   host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [{ marketplacePath: CWD, message: "private fixture error" }] });
   const broken = await read(lane, "extensions");
   check("extensions: a marketplace load failure refuses the inventory without private details", !broken.ok && broken.code === "unavailable" &&

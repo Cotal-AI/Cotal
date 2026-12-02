@@ -103,9 +103,14 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       return pageOf(rows, q, idOf(snapshot("mcp"), JSON.stringify(rows)));
     },
     async extensions(q) {
-      const [plugins, skills] = await Promise.all([ask("plugin/installed", { cwds: [host().cwd] }), ask("skills/list", { cwds: [host().cwd] })]);
+      const cwds = [host().cwd];
+      const [plugins, skills] = await Promise.all([
+        ask("plugin/installed", { cwds }),
+        // In-place skill edits may not notify. Reload discovery on the first page, not every continuation.
+        ask("skills/list", { cwds, ...(q.position === undefined ? { forceReload: true } : {}) }),
+      ]);
       const rows = extensionRows(plugins, skills, (k, n) => idOf(`extensions:${k}`, n));
-      // A config refresh can change the inventory without a skills/changed notification.
+      // A reload can change the inventory without a skills/changed notification.
       return pageOf(rows, q, idOf(snapshot("extensions"), JSON.stringify(rows)));
     },
     sessions: (q) => readSessions(q),

@@ -346,10 +346,10 @@ path inherits the setting. The catalog can show a skill as disabled while an alr
 thread still loads it when explicitly selected through Codex.
 
 On Codex 0.172.0 and 0.173.0, adding or removing a skill in the managed project's watched directory
-refreshes the open Extensions view. Editing an existing `SKILL.md` in place can leave its old
-metadata visible even after rereading Extensions. Codex may keep that metadata cached without
-sending a change notification. When the inventory does change, a cursor from the earlier
-inventory is refused and the client must start again from the first page.
+refreshes the open Extensions view. An in-place edit to `SKILL.md` may not send a change
+notification. Use **Refresh** in Extensions and skills to read its current metadata. The first
+page reloads skill discovery without running any skill. If the inventory changes, a cursor from
+an earlier inventory is refused and the client must start again from the first page.
 
 ## Sandbox options
 
