@@ -145,15 +145,37 @@ def history(runner: Any, key: Any, offset: int, limit: int) -> dict:
     return {"total": len(visible), "version": f"{len(messages)}:{last}", "rows": visible[offset:offset + limit]}
 
 
-def settings() -> dict:
-    """The settings the owner may read: how Hermes asks before a dangerous command."""
+def settings(runner: Any, source: Any) -> dict:
+    """Project command approvals and the current native agent's applied compression switch."""
     from tools.approval import _get_approval_mode
 
-    return {"rows": [{"setting": "approval-mode", "value": _get_approval_mode()}]}
+    rows = [{"setting": "approval-mode", "value": _get_approval_mode()}]
+    if managed_inventory_available():
+        enabled = _automatic_compression(runner, source)
+        if enabled is not None:
+            rows.append({"setting": "auto-compression", "value": enabled})
+    return {"rows": rows}
+
+
+def _automatic_compression(runner: Any, source: Any) -> Optional[bool]:
+    """Read the same cached AIAgent that the 0.19.0 gateway constructed for this chat."""
+    session = _current(runner, source)
+    if session is None:
+        return None
+    key = runner._session_key_for_source(source)
+    with runner._agent_cache_lock:
+        entry = runner._agent_cache.get(key)
+        if not isinstance(entry, tuple) or len(entry) != 4 or entry[3] != session:
+            return None
+        agent = entry[0]
+        if getattr(agent, "session_id", None) != session:
+            return None
+        enabled = getattr(agent, "compression_enabled", None)
+    return enabled if type(enabled) is bool and _current(runner, source) == session else None
 
 
 def managed_inventory_available() -> bool:
-    """Only the managed 0.19.0 gateway has qualified task and transcript inventories."""
+    """Only the managed 0.19.0 gateway has these qualified runtime reads."""
     if os.environ.get(MANAGED_ENV) != "1":
         return False
     try:
@@ -238,7 +260,7 @@ def read(runner: Any, source: Any, frame: dict) -> dict:
     if kind == "history":
         return history(runner, frame.get("key"), int(frame.get("offset") or 0), int(frame.get("limit") or 20))
     if kind == "settings":
-        return settings()
+        return settings(runner, source)
     raise NativeRefused("bad-request", f"the seat reads no native {kind!r}")
 
 
