@@ -179,6 +179,20 @@ try {
       const ps = runStack(["ps", "--plain"]);
       const whoami = runStack(["whoami", "--space", "missing", "--plain"]);
       const permanent = runStack(["status", "--plain"], `${runnerPath}:${env.COTAL_BIN_DIR}`);
+      const sourceRoster = () => spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ps", "--space", "runner-project", "--json"], { cwd: outside, env, encoding: "utf8", timeout: 60_000 });
+      const refused = sourceRoster();
+      const refusal = JSON.parse(refused.stdout);
+      const restart = /run `([^`]+ up)` there to restart/.exec(refusal.error?.remedy ?? "")?.[1];
+      if (refused.status !== 2 || refusal.target?.root !== runnerRoot || !restart) throw new Error("missing recorded roster restart");
+      try {
+        const followed = spawnSync("/bin/sh", ["-c", restart], { cwd: runnerRoot, env, encoding: "utf8", timeout: 90_000 });
+        const again = sourceRoster();
+        suite.check("the checkout roster restart runs from the recorded root without a global CLI", followed.status === 0 && again.status === 0 && JSON.parse(again.stdout).target?.space === "runner-project");
+      } finally {
+        assertSmokeSandboxDown(runnerAnchor, down, { cwd: runnerRoot, env: { ...env, PATH: runnerPath, ...runner } });
+        const stoppedAgain = runStack(down);
+        if (stoppedAgain.status !== 0) throw new Error("runner stack did not stop after the roster restart");
+      }
       // Check the prepared-space view, then leave the remaining runner checks a clean selection.
       const forgotten = runStack(["space", "forget", "runner-project"]);
       if (forgotten.status !== 0) throw new Error(`runner stack registration was not removed: ${forgotten.stdout}${forgotten.stderr}`);
