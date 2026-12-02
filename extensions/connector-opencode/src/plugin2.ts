@@ -58,7 +58,7 @@ import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
 import { continuationTargetFromEnv, lookupSession, persistSessionState, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
-import { sessionRecordIdle } from "./native-idle.js";
+import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
 
 function log(msg: string): void {
@@ -755,6 +755,15 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   return teardown;
 }
 
+/** The 2.x idle proof, in the order upstream documents: the live active map first, then the
+ *  session's own record. A transport failure on either route refuses (never reads as idle); a
+ *  rejected `GET /api/session/:id` propagates so the gate answers it by name. */
+async function confirmSessionIdle2(opencodeApi: OpenCodeApi, id: string): Promise<boolean> {
+  const active = await opencodeApi<unknown>("/api/session/active", undefined, 10_000).catch(() => undefined);
+  const info = await opencodeApi<unknown>(`/api/session/${encodeURIComponent(id)}`, undefined, 10_000);
+  return sessionRecordIdle(activeSessionsOf(active), info, id);
+}
+
 /** The authenticated control server 2.x never had. The shared gate wires the op set. This adapter
  *  supplies teardown, the session, the in-flight predicates, and the unquiesce wake. */
 function startOpencode2Control(seat: {
@@ -781,7 +790,7 @@ function startOpencode2Control(seat: {
       sessionId: seat.sessionId,
       inFlight: () => reasonWhenInFlight(seat.agent, { turnOrBatch: seat.turnOrBatch(), submitting: seat.submitting(), bootPending: seat.bootPending(), nativeHook: seat.nativeHook() }),
       nativeHook: seat.nativeHook,
-      confirmIdle: async (id) => sessionRecordIdle(await seat.opencodeApi<unknown>(`/api/session/${encodeURIComponent(id)}`, undefined, 10_000), id),
+      confirmIdle: (id) => confirmSessionIdle2(seat.opencodeApi, id),
       tui: tuiCaller(seat.tuiEndpoint),
       quiescing: seat.quiescing,
     },

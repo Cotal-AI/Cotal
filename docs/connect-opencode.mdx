@@ -117,7 +117,7 @@ On a space that permits opting out, add `--no-events` to disable publication.
 ## Check the limits [#limits]
 
 - Operator `cotal spawn --resume <id>` is unsupported.
-- A manager can continue or reopen the exact recorded session, and can sleep and wake the seat, on 1.x and 2.x. The session state lives under `<workspace>/.cotal/opencode/<name>/`. On 1.x a `/new` cutover is tracked. A wake continues the recorded session and does not run the boot prompt again.
+- A manager can continue or reopen the recorded session, and can sleep and wake the seat, on 1.x and 2.x. The per-lifecycle checkpoint lives under `<workspace>/.cotal/opencode-sessions/`. On 1.x a `/new` cutover updates the checkpoint. Waking does not run the boot prompt again.
 - `connectors.opencode.mcpServers` is unsupported. Agents inherit the operator's MCP servers through the config merge, without a Cotal filter for selecting a subset.
 - Spawned agents use `permission: "allow"` unless the launch sets `askPermissions`. Without it, tool calls do not wait for human approval.
 - OpenCode 2.x has no `/new` session handoff.

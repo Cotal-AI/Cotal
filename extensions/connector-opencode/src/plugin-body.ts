@@ -1,4 +1,3 @@
-import type { Hooks } from "@opencode-ai/plugin";
 import { loadAgentFile, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
 import {
   configFromEnv,
@@ -9,16 +8,7 @@ import {
   fmtFrom,
   fmtChannel,
   briefing,
-  AguiEmitter,
   AguiEmitterHolder,
-  eventPlaneStopped,
-  BoundStartSource,
-  DeltaMergedSource,
-  streamSeed,
-  EventWal,
-  FileSubjectFrontier,
-  ensureEventWalDir,
-  resolveEventsStateRoot,
   controlFromEnv,
   scrubLaunchMaterial,
   registerOnceExit,
@@ -26,12 +16,10 @@ import {
   type Merged,
   type PrincipalLock,
 } from "@cotal-ai/connector-core";
-import { principalKey } from "@cotal-ai/core";
-import { randomUUID } from "node:crypto";
-import { OpenCodeSessionSource, type OpenCodeMessageWithParts, type OpenCodeRecord } from "./agui-source.js";
-import { OwnerMessages, withAnswerRunOpened } from "./sent-runs.js";
 import { OpenCode1DeltaStream } from "./stream1.js";
-import type { Hooks, ToolDefinition } from "@opencode-ai/plugin";
+import { OwnerMessages } from "./sent-runs.js";
+import type { OpenCodeRecord } from "./agui-source.js";
+import type { Hooks, ToolDefinition, ToolResult } from "@opencode-ai/plugin";
 import { buildCotalTools } from "./tools.js";
 import { opencode1FailureCondition } from "./failure-condition.js";
 import { opencode1Commands } from "./commands1.js";
@@ -140,10 +128,11 @@ class CotalSeat {
   // tools this seat runs from here on inherit no reference to its credential or control token.
   scrubLaunchMaterial();
   this.config.connector = "opencode";
-  this.serverUrl = process.env.COTAL_OPENCODE_SERVER_URL?.trim();
+  const serverUrl = process.env.COTAL_OPENCODE_SERVER_URL?.trim();
   const serverUsername = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
   const serverPassword = process.env.OPENCODE_SERVER_PASSWORD?.trim();
-  if (!this.serverUrl || !serverPassword) throw new Error("opencode connector: missing COTAL_OPENCODE_SERVER_URL/OPENCODE_SERVER_PASSWORD");
+  if (!serverUrl || !serverPassword) throw new Error("opencode connector: missing COTAL_OPENCODE_SERVER_URL/OPENCODE_SERVER_PASSWORD");
+  this.serverUrl = serverUrl;
   this.serverAuth = `Basic ${Buffer.from(`${serverUsername}:${serverPassword}`).toString("base64")}`;
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
@@ -899,13 +888,16 @@ class CotalSeat {
   });
   this.agent.on("command", () => void this.drive());
 
-    const fence = <T extends Record<string, (...args: never[]) => Promise<unknown>>>(intake: T): T =>
+    // The fence wraps the INTAKE hooks (event, permission, chat.message, ...) whose OpenCode
+    // signatures all resolve `Promise<void>`, so `Partial<Hooks>` maps onto it through a widened
+    // entry type: the object it returns keeps the same keys, each answered or skipped on a stop.
+    const fence = (intake: Partial<Hooks>): Partial<Hooks> =>
     Object.fromEntries(
       Object.entries(intake).map(([name, hook]) => [
         name,
-        async (...args: never[]): Promise<unknown> => (this.stopping ? undefined : await hook(...args)),
+        async (...args: unknown[]): Promise<unknown> => (this.stopping ? undefined : await (hook as (...a: unknown[]) => Promise<unknown>)(...args)),
       ]),
-    ) as T;
+    ) as Partial<Hooks>;
 
     const fenceTools = (tools: Record<string, ToolDefinition>): Record<string, ToolDefinition> =>
     Object.fromEntries(
@@ -913,7 +905,10 @@ class CotalSeat {
         name,
         {
           ...def,
-          execute: async (...args: Parameters<ToolDefinition["execute"]>): Promise<string> =>
+          // `execute` returns OpenCode's ToolResult (a string or a structured body), never a bare
+          // string: the refusal branch returns a string and the passthrough keeps the tool's own
+          // shape, both valid ToolResults.
+          execute: async (...args: Parameters<ToolDefinition["execute"]>): Promise<ToolResult> =>
             this.stopping ? `⚠ ${name} was not run: this seat is shutting down` : await this.track(def.execute(...args)),
         },
       ]),

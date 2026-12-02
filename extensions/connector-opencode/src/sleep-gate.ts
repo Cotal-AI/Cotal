@@ -69,24 +69,28 @@ function localRefusal(agent: MeshAgent, stopping: boolean, seat: QuiesceSeatStat
   return undefined;
 }
 
-/** One quiesce at a time. A second call waits on the first rather than detaching twice. */
-let quiescing: Promise<QuiesceReply> | undefined;
-
-/** The `onQuiesce` body both plugin lines share. See the module note for the ordering. */
+/** The `onQuiesce` body both plugin lines share. See the module note for the ordering. `stopping`
+ *  is a live read: teardown can begin while the gate is between two awaits (the TUI detach, the
+ *  server's idle answer), and a value captured before those awaits would let `finishQuiesce` write
+ *  `status:"running"` over a quit already recorded and latch a seat that is going away. */
 export function quiesceSeat(
   agent: MeshAgent,
-  stopping: boolean,
+  stopping: () => boolean,
   seat: QuiesceSeatState,
   statePath: string | undefined,
+  quiescing?: { promise?: Promise<QuiesceReply> },
 ): QuiesceReply | Promise<QuiesceReply> {
-  if (stopping) return { ok: false, reason: "this opencode seat is shutting down" };
+  if (stopping()) return { ok: false, reason: "this opencode seat is shutting down" };
   if (agent.quiesced) {
     const id = seat.sessionId();
     return id ? { ok: true, sessionId: id } : { ok: false, reason: "opencode session is not ready" };
   }
-  if (quiescing) return quiescing;
-  quiescing = finishQuiesce(agent, () => stopping, seat, statePath).finally(() => { quiescing = undefined; });
-  return quiescing;
+  if (quiescing?.promise) return quiescing.promise;
+  const running = finishQuiesce(agent, stopping, seat, statePath).finally(() => {
+    if (quiescing) quiescing.promise = undefined;
+  });
+  if (quiescing) quiescing.promise = running;
+  return running;
 }
 
 async function finishQuiesce(
@@ -104,12 +108,18 @@ async function finishQuiesce(
   try {
     if (seat.tui) {
       await seat.tui.call("detach", id);
+      // Live read: teardown may have begun while the detach was awaited. A stale false would let
+      // the steps below overwrite a quit already recorded and latch a seat that is going away.
+      if (stopping()) return { ok: false, reason: "this opencode seat is shutting down" };
       detached = true;
     }
     const again = localRefusal(agent, stopping(), seat);
     if (again) return again;
     if (seat.sessionId() !== id) return { ok: false, reason: "the opencode session changed during quiesce" };
     if (!await seat.confirmIdle(id)) return { ok: false, reason: "OpenCode did not confirm an idle session" };
+    // Live read again: the shutdown path may have opened the state file's "quit" marker while
+    // the server was answering the idle probe, and the persist below must never bury it.
+    if (stopping()) return { ok: false, reason: "this opencode seat is shutting down" };
     const last = localRefusal(agent, stopping(), seat);
     if (last) return last;
     if (seat.sessionId() !== id) return { ok: false, reason: "the opencode session changed during quiesce" };
@@ -131,13 +141,18 @@ async function finishQuiesce(
 }
 
 /** The `onUnquiesce` body both plugin lines share. A wake that races a quiesce still in flight is
- *  refused. Otherwise the gate lifts, the TUI comes back, and whatever waited is dispatched. */
-export async function unquiesceSeat(agent: MeshAgent, stopping: boolean, seat: QuiesceSeatState, dispatch: () => void): Promise<UnquiesceReply> {
-  if (stopping) return { ok: false, reason: "this opencode seat is shutting down" };
-  if (quiescing) return { ok: false, reason: "opencode quiesce is still in progress" };
+ *  refused. Otherwise the gate lifts, the TUI comes back, and whatever waited is dispatched. The
+ *  stopping check is a live read on both sides of every await, for the same reason as quiesce. */
+export async function unquiesceSeat(agent: MeshAgent, stopping: () => boolean, seat: QuiesceSeatState, dispatch: () => void): Promise<UnquiesceReply> {
+  if (stopping()) return { ok: false, reason: "this opencode seat is shutting down" };
+  if (seat.quiescing?.value) return { ok: false, reason: "opencode quiesce is still in progress" };
   await agent.unquiesce();
+  if (stopping()) return { ok: false, reason: "this opencode seat is shutting down" };
   const id = seat.sessionId();
-  if (seat.tui && id) await seat.tui.call("attach", id);
+  if (seat.tui && id) {
+    await seat.tui.call("attach", id);
+    if (stopping()) return { ok: false, reason: "this opencode seat is shutting down" };
+  }
   dispatch();
   return { ok: true };
 }
@@ -170,6 +185,9 @@ export function startSleepControl(
     wake(): void;
   },
 ): ReturnType<typeof startControlServer> {
+  // Per-seat, per-server: one promise this seat's concurrent quiesce calls share, so a second
+  // seat in the same process can neither see this seat's flight nor leak its reply across.
+  const quiescing: { promise?: Promise<QuiesceReply> } = {};
   const handle = async (): Promise<Record<string, unknown>> => ({
     ok: false,
     error: "opencode runs cotal hooks in-process; only the control operations are supported",
@@ -178,8 +196,8 @@ export function startSleepControl(
     fatalBind: true,
     onShutdown: opts.shutdown,
     onSession: () => opts.stopping() ? undefined : opts.seat.sessionId(),
-    onQuiesce: () => quiesceSeat(agent, opts.stopping(), opts.seat, opts.statePath),
-    onUnquiesce: () => unquiesceSeat(agent, opts.stopping(), opts.seat, opts.wake),
+    onQuiesce: () => quiesceSeat(agent, opts.stopping, opts.seat, opts.statePath, quiescing),
+    onUnquiesce: () => unquiesceSeat(agent, opts.stopping, opts.seat, opts.wake),
   });
 }
 

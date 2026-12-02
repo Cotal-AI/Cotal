@@ -14,10 +14,11 @@ import { randomBytes } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { mkdirSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import {
   CONTROL_PROTOCOL_VERSION,
   controlCall,
+  mkSecretDir,
   serverExchange,
   type ControlEndpoint,
 } from "@cotal-ai/core";
@@ -38,8 +39,11 @@ export function mintTuiEndpoint(): ControlEndpoint {
   if (process.platform === "win32") {
     return { path: `\\\\.\\pipe\\cotal-tui-${randomBytes(12).toString("hex")}`, token, version: CONTROL_PROTOCOL_VERSION };
   }
+  // mkSecretDir, never a bare mkdirSync: the socket dir holds the control token's exchange, so it
+  // must be born private (and hardened on win32, which POSIX never reaches here) rather than be
+  // created world-readable under the shared /tmp and hardened later, if ever.
   const dir = join(tmpdir(), `cotal-tui-${randomBytes(8).toString("hex")}`);
-  mkdirSync(dir, { mode: 0o700 });
+  mkSecretDir(dir);
   return { path: join(dir, "tui.sock"), token, version: CONTROL_PROTOCOL_VERSION };
 }
 
@@ -137,7 +141,15 @@ export function startTuiControl(host: TuiControlHost): { server: Server; attach(
   const server = createServer((sock: Socket) => {
     sock.on("error", () => undefined);
     serverExchange(sock, host.endpoint, ({ request, seal }) => {
-      const frame = JSON.parse(request) as { op?: string; session?: string };
+      // A malformed frame answers as a refusal rather than throwing: the exchange has already
+      // proven both ends, so a body that is not JSON is a client bug to name, not a launcher crash.
+      let frame: { op?: string; session?: string };
+      try {
+        frame = JSON.parse(request) as { op?: string; session?: string };
+      } catch {
+        try { sock.end(seal(JSON.stringify({ ok: false, reason: "malformed TUI control frame" })).line); } catch { /* client gone */ }
+        return;
+      }
       const answer = (body: { ok: boolean; reason?: string }): void => {
         try { sock.end(seal(JSON.stringify(body)).line); } catch { /* client gone */ }
       };

@@ -2,4 +2,4 @@
 "@cotal-ai/connector-opencode": patch
 ---
 
-Support exact-session sleep continuation for the OpenCode connector: a continued or reopened launch reopens the seat's recorded OpenCode session by id (never creating a stand-in), writes a per-lifecycle session-state file next to the workspace, and serves the authenticated `session`, `quiesce` and `unquiesce` control operations from the live plugin. Quiesce refuses a shutting-down seat first, answers an already-quiesced seat read-only, refuses while a turn, batch, command, ask or boot prompt is in flight, and persists the session state before raising the gate so a failed write leaves the gate down.
+Managed OpenCode seats can sleep and wake on both 1.x and 2.x without rerunning the boot prompt. The connector checkpoints the session ID per lifecycle and requires that session to exist on a reopen. Before sleeping, it detaches the viewer, confirms the session is idle, and persists the checkpoint. A clean shutdown records `quit`.

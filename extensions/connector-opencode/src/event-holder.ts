@@ -5,7 +5,6 @@
  */
 import { randomUUID } from "node:crypto";
 import {
-  AguiEmitter,
   AguiEmitterHolder,
   BoundStartSource,
   DeltaMergedSource,
@@ -20,6 +19,7 @@ import {
   type MeshAgent,
   type PrincipalLock,
 } from "@cotal-ai/connector-core";
+import { AguiEmitter } from "@cotal-ai/connector-core";
 import { principalKey } from "@cotal-ai/core";
 import { OpenCode1DeltaStream } from "./stream1.js";
 import { withAnswerRunOpened } from "./sent-runs.js";
@@ -45,24 +45,31 @@ export function newEventHolder(deps: EventHolderDeps): AguiEmitterHolder<Merged<
   let source: BoundStartSource<Merged<OpenCodeRecord>> | undefined;
   let merged: DeltaMergedSource<OpenCodeRecord> | undefined;
   const stream = new OpenCode1DeltaStream(deps.config.reasoningEvents === true);
+  // The plane bindings are a mutable cell shared by the start closure below, which is why the
+  // holder itself is passed in as a THUNK ((): holder) rather than captured directly: a direct
+  // capture would make the holder's own initializer reference itself, which tsc reports as a
+  // circular inferred type (TS7022). The thunk breaks the cycle at one line of indirection.
+  let holderRef: AguiEmitterHolder<Merged<OpenCodeRecord>> | undefined;
+  const bindings: PlaneBindings = {
+    stream,
+    get start() { return start; },
+    set start(value) { start = value; },
+    get source() { return source; },
+    set source(value) { source = value; },
+    get merged() { return merged; },
+    set merged(value) { merged = value; },
+    set mapper(value: OpenCodeMapper) { mapper = value; },
+    holder: () => holderRef!,
+  };
   const holder = new AguiEmitterHolder<Merged<OpenCodeRecord>>(
-    (id) => bindEventPlane(deps, id, {
-      stream,
-      get start() { return start; },
-      set start(value) { start = value; },
-      get source() { return source; },
-      set source(value) { source = value; },
-      get merged() { return merged; },
-      set merged(value) { merged = value; },
-      set mapper(value) { mapper = value; },
-      holder: () => holder,
-    }),
+    (id) => bindEventPlane(deps, id, bindings),
     {
       onError: eventPlaneStopped({ log: deps.log }),
       sourceEnd: (sessionId) => endEventSource(deps, sessionId, merged, stream),
       onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
     },
   );
+  holderRef = holder;
   deps.deltaStreams.set(holder, stream);
   return holder;
 }
@@ -76,7 +83,7 @@ interface PlaneBindings {
   holder(): AguiEmitterHolder<Merged<OpenCodeRecord>>;
 }
 
-async function bindEventPlane(deps: EventHolderDeps, id: string, plane: PlaneBindings): Promise<ReturnType<typeof AguiEmitter.start<Merged<OpenCodeRecord>>>> {
+async function bindEventPlane(deps: EventHolderDeps, id: string, plane: PlaneBindings): Promise<AguiEmitter<Merged<OpenCodeRecord>>> {
   const at = plane.start ?? (plane.start = await captureStart(deps, id));
   await deps.agent.whenConnected(20_000);
   const workspaceRoot = resolveEventsStateRoot(process.env);
