@@ -26,8 +26,8 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (!receipt) return undefined;
   if (receipt.phase === "failed") return `Desktop update failed: ${receipt.reason ?? "Installation did not complete"}. Run the installer or try again.`;
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Run the installer or check again.`;
-  const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
-  if (generation?.waiting) return /^The new Cotal version is waiting for /.test(generation.waiting) ? generation.waiting : `Cotal ${receipt.target} is installed. Background service activation: ${generation.waiting}`;
+  const generation = status?.generation as { waiting?: unknown; reason?: string } | undefined;
+  if (generation?.waiting) return heldSummary(receipt.target, status!.version, generation.waiting);
   if (generation?.reason) return `Cotal ${receipt.target} is installed. Background service activation is unavailable: ${generation.reason}`;
   if (!status || status.state !== "ready" || status.version !== receipt.target) return `Cotal ${receipt.target} is installed. Waiting for the background service at this version.`;
   const inventory = agentInventory(status);
@@ -35,6 +35,16 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (inventory.agents.some(agent => !Array.isArray(status.managers) || !status.managers.some(manager => manager?.space === agent.space && launchReady(manager)))) return `Cotal ${receipt.target} is installed. Waiting for its agent Managers to be ready.`;
   if (!Array.isArray(status.managers) || !status.managers.every(launchReady)) return `Cotal ${receipt.target} is installed. Waiting for agent applications to be ready.`;
   return `Updated to Cotal ${receipt.target}.`;
+}
+
+/** The running service still holds the previous release. Only versions are shown, the running one from the status
+ *  itself: the service's wait text names space ids and commands, so it is never app copy. A workflow wait is
+ *  recognised by its fixed opening only to choose the app's own sentence. */
+function heldSummary(target: string, version: unknown, waiting: unknown): string {
+  const running = typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version) && version !== target ? version : undefined;
+  if (!running) return `Cotal ${target} is installed. Waiting for the background service to use it.`;
+  const workflow = typeof waiting === "string" && waiting.startsWith("The new Cotal version is waiting for ");
+  return `Cotal ${target} is installed. The background service is still running Cotal ${running}.${workflow ? " It waits for a workflow to finish first, which can take days if the workflow is paused." : ""}`;
 }
 
 export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;

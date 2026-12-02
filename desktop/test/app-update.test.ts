@@ -43,9 +43,7 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", ready), "Updated to Cotal 0.164.9.");
   assert.match(appliedUpdateSummary(receipt, "0.164.9", undefined)!, /Waiting for the background service/);
   assert.match(appliedUpdateSummary(receipt, "0.164.8", ready)!, /has not been confirmed/);
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, /activation: 1 seat\(s\) in team/);
-  const workflow = "The new Cotal version is waiting for workflow run run-11111111111111111111111111111111 in space team to finish, which can take days if the run is paused.";
-  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } }), workflow);
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { installed: "0.164.9", running: "0.164.8", waiting: "1 seat(s) in team" } }), "Cotal 0.164.9 is installed. The background service is still running Cotal 0.164.8.");
   assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] })!, /readable agent inventory/);
   assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] })!, /agent applications to be ready/);
   assert.match(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready)!, /Permission denied/);
