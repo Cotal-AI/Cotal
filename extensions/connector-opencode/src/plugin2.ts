@@ -57,7 +57,9 @@ import { OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "./openc
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
 import { continuationTargetFromEnv, lookupSession, persistSessionState, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
-import { startSleepControl, persistQuitState, reasonWhenInFlight } from "./sleep-gate.js";
+import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
+import { sessionRecordIdle } from "./native-idle.js";
+import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -178,12 +180,9 @@ async function createRootSession(api: OpenCodeApi, title: string) {
   return { id: data?.id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined };
 }
 
-/** A session the launch asked to continue or reopen: GET the recorded id in this seat's
- *  store, adopt it (with its recorded directory); a `continueSession` that finds nothing creates a
- *  fresh session (a seat that never took a turn, whose fresh id the manager's session proof then
- *  holds to), while an unknown `reopenSession` id THROWS — never a silent fresh session, which
- *  would hijack the exact continuation asked for. Same `resolveContinuation` as 1.x, so the two
- *  plugin lines cannot drift on what "reopen the recorded session" means. */
+/** A session the launch asked to continue or reopen: GET the recorded id in this seat's store and
+ *  adopt it. A miss throws. It never creates a different session. A launch that named nothing
+ *  creates the root session, which is the only create path. */
 async function resolveRootSession(api: OpenCodeApi, title: string) {
   const target = continuationTargetFromEnv();
   if (!target) return createRootSession(api, title);
@@ -195,11 +194,10 @@ async function resolveRootSession(api: OpenCodeApi, title: string) {
         (sid) => `/api/session/${encodeURIComponent(sid)}`,
         id,
       );
-      if (found?.data?.id !== id) return undefined; // a reply that does not name the id is no proof
+      if (found?.data?.id !== id) return undefined;
       const directory = found.data?.location?.directory;
       return { id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined };
     },
-    () => createRootSession(api, title),
   );
 }
 
@@ -211,6 +209,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // The control endpoint and state path, read BEFORE the scrub (their tokens ride the launch
   // material; same ordering as 1.x).
   const control = controlFromEnv();
+  const tuiEndpoint = tuiEndpointFromEnv();
+  scrubTuiEndpoint();
   const sessionStatePath = sessionStatePathFromEnv();
   // Both readers of the launch material have now read it (the same rule as 1.x — see plugin.ts).
   scrubLaunchMaterial();
@@ -225,6 +225,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   })();
 
   const controller = new AbortController(); // aborted when teardown begins
+  let quiescing = false;
+  let activeNativeHooks = 0;
   // The session's mode, served when the launch installed the cotal agents (options2.ts).
   const modes = process.env.COTAL_OPENCODE_MODES === "1" ? opencodeOptions({ api: opencodeApi, ensureSession, session: () => sessionID }) : undefined;
   const commands = opencode2Commands({
@@ -404,11 +406,11 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
    *  out as a bare nudge body (a focus @mention pull); it surfaces nothing to ack. */
   async function drive(): Promise<void> {
     // A turn driven once teardown has begun would outlive the seat, and its batch would never be acked.
-    if (execution || submitting || controller.signal.aborted) return;
+    if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return;
     const id = await ensureSession();
     if (!id) return; // no visible session yet — the boot task above retries via sessionReady
     await turnEnd;
-    if (execution || submitting || controller.signal.aborted) return; // rechecked after the await, same reason as plugin.ts's `drive`
+    if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return; // rechecked after the await, same reason as plugin.ts's `drive`
     // The floor: while boot text exists and its gate is closed, nothing else goes out (the 1.x
     // boot floor in `drive` without the `pendingWake` slot, which 2.x does not have).
     const boot = bootPending() ? bootPrompt : undefined;
@@ -539,25 +541,6 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     if (!execution) void drive();
   }
 
-  /** Whether an execution event is a replay: at or before `mark`, by default the last turn's end, in
-   *  the same session's durable log. 2.x gives every execution event that position. One that is missing,
-   *  or whose aggregate is not a non-empty string or whose sequence is not a finite number, cannot be
-   *  ordered, so it is refused the same way a missing position is. */
-  function replayed(ev: OpenCode2Event, mark = ended): boolean {
-    if (!positioned(ev)) {
-      log(`${ev.type} carries no durable log position; ignored`);
-      return true;
-    }
-    return ev.durable.aggregateID === mark?.aggregateID && ev.durable.seq <= mark.seq;
-  }
-
-  /** Whether an execution event carries its durable log position: a non-empty aggregate and a finite
-   *  sequence. */
-  function positioned(ev: OpenCode2Event): ev is OpenCode2Event & { durable: { aggregateID: string; seq: number } } {
-    const at = ev.durable;
-    return typeof at?.aggregateID === "string" && at.aggregateID.length > 0 && typeof at.seq === "number" && Number.isFinite(at.seq);
-  }
-
   /** A turn ended: release `execution`, settle the batch it carried, then drive whatever waited
    *  behind it, as 1.x's `completeTurn` does. The incoming handler and the boot task decline while a
    *  turn runs, so nothing else would. The carried batch is left out of the wake count: after a failed
@@ -571,7 +554,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     // An end with no log position closes nothing, but a submission in flight cannot order itself
     // against it, so it counts as a turn end for that submission's once task.
     if (!positioned(ev)) unorderedEnds += 1;
-    if (replayed(ev) || (execution === "running" && replayed(ev, started))) return;
+    if (replayed(ev, ended) || (execution === "running" && replayed(ev, started))) return;
     ended = ev.durable;
     if (execution !== "running") return;
     execution = undefined;
@@ -621,10 +604,16 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // requests it will carry first; OpenCode 2.x awaits this hook before it stores the prompt (measured).
   await ctx.session.hook("prompt", async (e) => {
     if (sessionID && e.sessionID !== sessionID) return;
+    if (controller.signal.aborted || quiescing || agent.quiesced) throw new Error("opencode is asleep");
+    activeNativeHooks++;
+    try {
     await turnEnd;
     if (!batch.open) await agent.takeChosen("automatic", (preview) => preview);
     const prefix = batch.inject();
     if (prefix !== undefined) e.prompt.text = `${prefix}\n\n${e.prompt.text}`;
+    } finally {
+      activeNativeHooks--;
+    }
   });
 
   // Measured: `model.request` fires `{model:{id,providerID}, kind:"primary"|"title", agent}` with
@@ -702,89 +691,17 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // `session.execution.*`, `permission.asked`, `form.created`, their replies and session lifecycle
   // events to presence and turn-end/ack the same way plugin.ts's own event switch does, trimmed to
   // this adapter's single-session scope (no swap, no `/new` reset), and wakes the event plane.
-  const eventLoop = (async () => {
-    try {
-      for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
-        const data = ev.data ?? {};
-        // Only a durable event of the session changes its message list, and the list already holds
-        // the change when the event arrives (measured), so each one is the wake to read it again.
-        if (events?.path !== undefined && ev.durable?.aggregateID === events.path) events.flush(events.path);
-        commands.event(ev.type);
-        modes?.event(ev.type, data);
-        native.event(ev);
-        plane?.stream.event(ev);
-        asks.event(ev.type, data);
-        switch (ev.type) {
-          case "session.created": {
-            // Adopt the first session id we see if none is set yet (mirrors `ours()` in plugin.ts);
-            // this adapter owns exactly one top-level session, created above, so there is normally
-            // nothing to adopt here — this only covers a session created before ours resolved.
-            if (data.parentID) break;
-            const id = data.sessionID as string | undefined;
-            if (id && !sessionID) {
-              sessionID = id;
-              agent.setContextId(id);
-            }
-            break;
-          }
-          case "session.execution.started": {
-            // A replayed start belongs to a turn whose end already came, so it would hold the session for good.
-            // One at or before the last start is a late copy: taking it would let an earlier end pass as this execution's.
-            // Until our own session id is known, no execution can be ours: our turns need it to be
-            // submitted, and a session created before it resolves is adopted above. Taking another
-            // session's start here would set `execution` for an end this guard then drops (#3848).
-            if (data.sessionID !== sessionID || replayed(ev) || replayed(ev, started)) break;
-            agent.noteActivity();
-            execution = "running";
-            started = ev.durable;
-            workAt = ev.durable;
-            await safeStatus("working");
-            break;
-          }
-          case "session.step.ended": {
-            if (data.sessionID !== sessionID || execution !== "running" || replayed(ev) || replayed(ev, workAt)) break;
-            workAt = ev.durable;
-            agent.noteActivity();
-            break;
-          }
-          case "session.execution.succeeded": {
-            if (data.sessionID !== sessionID) break;
-            await completeTurn(ev, () => batch.ack(), true); // our driven turn ended cleanly: ack the surfaced batch (the sole ack site)
-            break;
-          }
-          case "session.execution.failed": {
-            if (data.sessionID !== sessionID) break;
-            await completeTurn(ev, () => batch.abandon(), false, opencode2FailureCondition(data)); // leave the inbox unacked so the batch can retry on a later safe turn
-            break;
-          }
-          case "session.execution.interrupted": {
-            if (data.sessionID !== sessionID) break;
-            await completeTurn(ev, () => batch.ack(), false); // explicit user Stop: treat the surfaced batch as dismissed, not failed
-            break;
-          }
-          case "permission.asked":
-          case "form.created": { // a form, such as the question tool's, waits on a person as an ask does
-            const p = (ev.type === "form.created" ? data.form : data) as { sessionID?: string; title?: string } | undefined;
-            if (p && (!p.sessionID || !sessionID || p.sessionID === sessionID)) await safeStatus("waiting", p.title);
-            break;
-          }
-          case "permission.replied":
-          case "form.replied":
-          case "form.cancelled": { // an answered ask leaves its turn running until the execution ends
-            if (data.sessionID === sessionID && execution === "running") await safeStatus("working");
-            break;
-          }
-          case "session.deleted": {
-            const id = (data as { info?: { id?: string } }).info?.id;
-            if (id && (!sessionID || id === sessionID)) await safeStatus("offline");
-            break;
-          }
-        }
-      }
-    } catch (e) {
-      if (!controller.signal.aborted) log(`event loop ended: ${(e as Error).message}`);
-    }
-  })();
+  const eventLoop = runOpencode2Events(ctx, controller, {
+    agent, commands, modes, native, plane, asks, events, safeStatus, completeTurn,
+    ack: () => batch.ack(), abandon: () => batch.abandon(),
+    state: {
+      get sessionID() { return sessionID; }, set sessionID(v) { sessionID = v; },
+      get execution() { return execution; }, set execution(v) { execution = v; },
+      get ended() { return ended; }, set ended(v) { ended = v; },
+      get started() { return started; }, set started(v) { started = v; },
+      get workAt() { return workAt; }, set workAt(v) { workAt = v; },
+    },
+  });
 
   // Opens the boot floor once the session exists and the mesh link is up, then lets `drive`
   // carry and clear the text. Orders the connector's own submissions against each other, not
@@ -803,18 +720,12 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     await drive();
   })();
 
-  // The AUTHENTICATED control server 2.x never had: the shared `startSleepControl`
-  // (sleep-gate.ts) wires the op set; this adapter supplies teardown, its session, in-flight
-  // predicates and the unquiesce wake path.
-  const controlServer = control && startSleepControl(agent, control, {
-    statePath: sessionStatePath,
-    stopping: () => controller.signal.aborted,
-    shutdown: () => void teardown().finally(() => process.exit(0)),
-    seat: {
-      sessionId: () => sessionID,
-      inFlight: () => reasonWhenInFlight(agent, { turnOrBatch: execution !== undefined || batch.open, submitting: submitting !== undefined, bootPending: bootPending() }),
-    },
-    // The same wake a turn end runs: whatever waited under the gate goes out now.
+  const controlServer = control && startOpencode2Control({
+    agent, control, sessionStatePath, sessionId: () => sessionID, tuiEndpoint, opencodeApi,
+    stopping: () => controller.signal.aborted, shutdown: () => void teardown().finally(() => process.exit(0)),
+    turnOrBatch: () => execution !== undefined || batch.open, submitting: () => submitting !== undefined,
+    bootPending, nativeHook: () => activeNativeHooks > 0,
+    quiescing: { get value() { return quiescing; }, set value(v) { quiescing = v; } },
     wake: () => {
       if (bootPending() || pendingMention || replyCheck.pending || agent.queuedCommands > 0 || agent.pendingWake() > 0) void drive();
     },
@@ -842,4 +753,154 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // teardown and then exits; the host is not asked.
   registerOnceExit(() => void teardown().finally(() => process.exit(1)));
   return teardown;
+}
+
+/** The authenticated control server 2.x never had. The shared gate wires the op set. This adapter
+ *  supplies teardown, the session, the in-flight predicates, and the unquiesce wake. */
+function startOpencode2Control(seat: {
+  agent: MeshAgent;
+  control: NonNullable<ReturnType<typeof controlFromEnv>>;
+  sessionStatePath: ReturnType<typeof sessionStatePathFromEnv>;
+  sessionId(): string | undefined;
+  tuiEndpoint: ReturnType<typeof tuiEndpointFromEnv>;
+  opencodeApi: OpenCodeApi;
+  stopping(): boolean;
+  shutdown(): void;
+  turnOrBatch(): boolean;
+  submitting(): boolean;
+  bootPending(): boolean;
+  nativeHook(): boolean;
+  quiescing: { value: boolean };
+  wake(): void;
+}): ReturnType<typeof startSleepControl> {
+  return startSleepControl(seat.agent, seat.control, {
+    statePath: seat.sessionStatePath,
+    stopping: seat.stopping,
+    shutdown: seat.shutdown,
+    seat: {
+      sessionId: seat.sessionId,
+      inFlight: () => reasonWhenInFlight(seat.agent, { turnOrBatch: seat.turnOrBatch(), submitting: seat.submitting(), bootPending: seat.bootPending(), nativeHook: seat.nativeHook() }),
+      nativeHook: seat.nativeHook,
+      confirmIdle: async (id) => sessionRecordIdle(await seat.opencodeApi<unknown>(`/api/session/${encodeURIComponent(id)}`, undefined, 10_000), id),
+      tui: tuiCaller(seat.tuiEndpoint),
+      quiescing: seat.quiescing,
+    },
+    wake: seat.wake,
+  });
+}
+
+interface Opencode2LoopState {
+  sessionID?: string;
+  execution?: "submitted" | "running";
+  ended?: OpenCode2Event["durable"];
+  started?: OpenCode2Event["durable"];
+  workAt?: OpenCode2Event["durable"];
+}
+
+/** The 2.x event stream. Setup returns without awaiting it. */
+async function runOpencode2Events(ctx: OpenCode2Context, controller: AbortController, seat: {
+  agent: MeshAgent;
+  commands: { event(type: string): void };
+  modes?: { event(type: string, data: Record<string, unknown>): void };
+  native: { event(ev: OpenCode2Event): void };
+  plane?: { stream: { event(ev: OpenCode2Event): void } };
+  asks: { event(type: string, data: Record<string, unknown>): void };
+  events?: { path?: string; flush(id: string): void };
+  safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
+  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
+  ack(): void;
+  abandon(): void;
+  state: Opencode2LoopState;
+}): Promise<void> {
+  const { state } = seat;
+  try {
+    for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
+      const data = ev.data ?? {};
+      if (seat.events?.path !== undefined && ev.durable?.aggregateID === seat.events.path) seat.events.flush(seat.events.path);
+      seat.commands.event(ev.type);
+      seat.modes?.event(ev.type, data);
+      seat.native.event(ev);
+      seat.plane?.stream.event(ev);
+      seat.asks.event(ev.type, data);
+      await dispatchOpencode2Event(ev, data, seat, state);
+    }
+  } catch (e) {
+    if (!controller.signal.aborted) log(`event loop ended: ${(e as Error).message}`);
+  }
+}
+
+/** One 2.x event: adopt a session, track an execution, or report presence. */
+async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, unknown>, seat: {
+  agent: MeshAgent;
+  safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
+  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
+  ack(): void;
+  abandon(): void;
+}, state: Opencode2LoopState): Promise<void> {
+  switch (ev.type) {
+    case "session.created": {
+      if (data.parentID) break;
+      const id = data.sessionID as string | undefined;
+      if (id && !state.sessionID) {
+        state.sessionID = id;
+        seat.agent.setContextId(id);
+      }
+      break;
+    }
+    case "session.execution.started": {
+      if (data.sessionID !== state.sessionID || replayed(ev, state.ended) || replayed(ev, state.started)) break;
+      seat.agent.noteActivity();
+      state.execution = "running";
+      state.started = ev.durable;
+      state.workAt = ev.durable;
+      await seat.safeStatus("working");
+      break;
+    }
+    case "session.step.ended": {
+      if (data.sessionID !== state.sessionID || state.execution !== "running" || replayed(ev, state.ended) || replayed(ev, state.workAt)) break;
+      state.workAt = ev.durable;
+      seat.agent.noteActivity();
+      break;
+    }
+    case "session.execution.succeeded":
+      if (data.sessionID === state.sessionID) await seat.completeTurn(ev, seat.ack, true);
+      break;
+    case "session.execution.failed":
+      if (data.sessionID === state.sessionID) await seat.completeTurn(ev, seat.abandon, false, opencode2FailureCondition(data));
+      break;
+    case "session.execution.interrupted":
+      if (data.sessionID === state.sessionID) await seat.completeTurn(ev, seat.ack, false);
+      break;
+    case "permission.asked":
+    case "form.created": {
+      const p = (ev.type === "form.created" ? data.form : data) as { sessionID?: string; title?: string } | undefined;
+      if (p && (!p.sessionID || !state.sessionID || p.sessionID === state.sessionID)) await seat.safeStatus("waiting", p.title);
+      break;
+    }
+    case "permission.replied":
+    case "form.replied":
+    case "form.cancelled":
+      if (data.sessionID === state.sessionID && state.execution === "running") await seat.safeStatus("working");
+      break;
+    case "session.deleted": {
+      const id = (data as { info?: { id?: string } }).info?.id;
+      if (id && (!state.sessionID || id === state.sessionID)) await seat.safeStatus("offline");
+      break;
+    }
+  }
+}
+
+/** Whether an execution event is a replay at or before `mark` in the same durable log. */
+function replayed(ev: OpenCode2Event, mark: OpenCode2Event["durable"]): boolean {
+  if (!positioned(ev)) {
+    log(`${ev.type} carries no durable log position; ignored`);
+    return true;
+  }
+  return ev.durable.aggregateID === mark?.aggregateID && ev.durable.seq <= mark.seq;
+}
+
+/** Whether an execution event carries a non-empty aggregate and a finite sequence. */
+function positioned(ev: OpenCode2Event): ev is OpenCode2Event & { durable: { aggregateID: string; seq: number } } {
+  const at = ev.durable;
+  return typeof at?.aggregateID === "string" && at.aggregateID.length > 0 && typeof at.seq === "number" && Number.isFinite(at.seq);
 }

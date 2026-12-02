@@ -11,12 +11,10 @@
  * that the manager's proof then refuses.
  *
  * OpenCode mints session ids itself (POST /session takes no client id on either line, measured
- * against 1.19.6 and 2.2.5 SDK types), so continuation is a GET-then-adopt: the recorded session
- * exists in the seat's isolated store because the seat created it there, and a store without it
- * cannot be re-pinned to the old id. `reopenSession` fails loud on a missing id
- * (never creates), and `continueSession` falls back to creating a fresh session ONLY because
- * every ready seat wrote its session before readiness: a continue that finds nothing is a seat
- * that never took a turn, whose fresh id the manager's session proof then holds to.
+ * against 1.19.6 and 2.2.5 SDK types), so continuation is a GET-then-adopt of the recorded id.
+ * Both `continueSession` and `reopenSession` require that GET to return the same id. A missing,
+ * malformed, or different body creates nothing: a seat that never recorded an id has nothing to
+ * continue, and substituting another id would be a different session.
  */
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { rmSync } from "node:fs";
@@ -68,13 +66,23 @@ export function logFailedPersist(log: (line: string) => void, e: unknown, at: st
   log(`session state could not be persisted at ${at}: ${e instanceof Error ? e.message : String(e)}`);
 }
 
-/** The launch's continuation target, read once at boot from the env the connector set. */
+/** The launch's continuation target, read once at boot from the env the connector set.
+ *  A key that is present is a request, even when its value is empty or whitespace: that is a
+ *  refusal, not a plain launch. */
 export function continuationTargetFromEnv(env: NodeJS.ProcessEnv = process.env): { continueSession: string } | { reopenSession: string } | undefined {
-  const cont = env.COTAL_OPENCODE_CONTINUE_SESSION?.trim();
-  const reopen = env.COTAL_OPENCODE_REOPEN_SESSION?.trim();
-  if (cont && reopen) throw new Error("opencode connector: COTAL_OPENCODE_CONTINUE_SESSION and COTAL_OPENCODE_REOPEN_SESSION are both set; one launch continues or reopens one session");
-  if (cont) return { continueSession: cont };
-  if (reopen) return { reopenSession: reopen };
+  const hasContinue = "COTAL_OPENCODE_CONTINUE_SESSION" in env;
+  const hasReopen = "COTAL_OPENCODE_REOPEN_SESSION" in env;
+  if (hasContinue && hasReopen) throw new Error("opencode connector: COTAL_OPENCODE_CONTINUE_SESSION and COTAL_OPENCODE_REOPEN_SESSION are both set; one launch continues or reopens one session");
+  if (hasContinue) {
+    const cont = env.COTAL_OPENCODE_CONTINUE_SESSION ?? "";
+    assertSessionIdField(cont, "COTAL_OPENCODE_CONTINUE_SESSION");
+    return { continueSession: cont };
+  }
+  if (hasReopen) {
+    const reopen = env.COTAL_OPENCODE_REOPEN_SESSION ?? "";
+    assertSessionIdField(reopen, "COTAL_OPENCODE_REOPEN_SESSION");
+    return { reopenSession: reopen };
+  }
   return undefined;
 }
 
@@ -98,16 +106,18 @@ export function assertContinuationLaunch(opts: {
   resume?: string;
   prompt?: string;
 }): void {
-  const kind = opts.continueSession ? "continueSession" : opts.reopenSession ? "reopenSession" : undefined;
+  const continuing = opts.continueSession !== undefined;
+  const reopening = opts.reopenSession !== undefined;
+  const kind = continuing ? "continueSession" : reopening ? "reopenSession" : undefined;
   if (!kind) return;
-  if (opts.continueSession && opts.reopenSession)
+  if (continuing && reopening)
     throw new Error("opencode connector: continueSession and reopenSession are mutually exclusive — one launch continues or reopens one session");
   if (opts.resume)
     throw new Error(`opencode connector: ${kind} and resume are mutually exclusive — continuing this seat's own session is not forking a foreign transcript`);
   assertSessionIdField(opts.continueSession, "continueSession");
   assertSessionIdField(opts.reopenSession, "reopenSession");
   if (opts.prompt !== undefined)
-    throw new Error(`opencode connector: a ${opts.continueSession ? "continued" : "reopened"} launch carries no initial prompt — the session already exists and its first turn ran`);
+    throw new Error(`opencode connector: a ${continuing ? "continued" : "reopened"} launch carries no initial prompt — the session already exists and its first turn ran`);
 }
 
 /** GET a session by id. Returns `undefined` on 404 (the session is gone). Throws on other failures. */
@@ -124,28 +134,25 @@ export async function lookupSession<T>(
   }
 }
 
-/** Resolve the session this launch must run: the recorded one when the store still has it, or —
- *  `continueSession` only — a freshly created one when it does not (a seat that never took a turn,
- *  or a store wiped between runs). `reopenSession` never reaches the create call: a missing id is
- *  a refusal the caller reports loud, because a silently fresh session would hijack the exact
- *  continuation the manager asked for. */
-export async function resolveContinuation<T>(
+/** Resolve the session this launch must run. Both `continueSession` and `reopenSession` require a
+ *  successful GET whose body names that id. A missing, malformed, or different id is a refusal.
+ *  Nothing is created: a fresh id would be a different session from the one the manager asked for,
+ *  and the manager's proof would only notice after the replacement had already started. */
+export async function resolveContinuation<T extends { id?: string }>(
   target: { continueSession: string } | { reopenSession: string },
   lookup: (id: string) => Promise<T | undefined>,
-  create: () => Promise<T>,
 ): Promise<T> {
-  const id = "continueSession" in target ? target.continueSession : target.reopenSession;
+  const field = "continueSession" in target ? "continueSession" : "reopenSession";
+  const id = (target as { continueSession?: string; reopenSession?: string })[field];
+  if (!id) throw new Error(`opencode connector: ${field} is missing — refusing rather than create a session`);
   const found = await lookup(id);
-  if (found !== undefined) return found;
-  if ("reopenSession" in target) {
-    throw new Error(`opencode connector: reopenSession ${JSON.stringify(id)} is not in this seat's OpenCode store — refusing rather than create a session under an id it never had`);
-  }
-  return create();
+  if (found?.id === id) return found;
+  throw new Error(`opencode connector: ${field} ${JSON.stringify(id)} is not in this seat's OpenCode store — refusing rather than create a session under an id it never had`);
 }
 
 /** The 1.x plugin's whole session-resolution step: the plain launch creates its session; a
- *  continued/reopened launch resolves through {@link resolveContinuation} over the 1.x routes
- *  (`GET /session/:id`, `POST /session`). `reason` says which arm answered, for the adopt log. */
+ *  continued/reopened launch resolves through {@link resolveContinuation} over `GET /session/:id`
+ *  and creates nothing. A reply that does not name the requested id is not a match. */
 export async function resolve1xSession(
   api: <T>(path: string, init?: RequestInit, timeoutMs?: number) => Promise<T>,
   title: string,
@@ -157,21 +164,20 @@ export async function resolve1xSession(
   }, 10_000);
   const session = await resolveContinuation(
     target,
-    (id) => lookupSession(api<{ id?: string }>, (sid) => `/session/${encodeURIComponent(sid)}`, id),
-    () => api<{ id?: string }>("/session", {
-      method: "POST",
-      body: JSON.stringify({ title }),
-    }, 10_000),
+    async (id) => {
+      const found = await lookupSession<{ id?: string }>(api, (sid) => `/session/${encodeURIComponent(sid)}`, id);
+      return found?.id === id ? found : undefined;
+    },
   );
   return { ...session, reason: "continued launch" };
 }
 
 /** The managed-session promise both plugin lines share: await the mesh, resolve the
- *  session (plain create or continuation), let the line adopt it, persist the state file, and
- *  write the `[cotal-session]` handshake line LAST — so the id the shim attaches to and the id
- *  the manager reads are one write. A failure is LOGGED, never thrown: the session that never
- *  readies is the launch failure, and this promise resolves to whatever the line adopted (or
- *  undefined) either way. */
+ *  session (plain create or continuation), persist the state file, THEN let the line adopt it,
+ *  and write the `[cotal-session]` handshake line LAST. The id is not visible to `onSession` or
+ *  `quiesce` until the running checkpoint has landed, and a resolve that returns after teardown
+ *  has begun writes nothing. A failure is logged and `fail` runs: a seat with no checkpoint must
+ *  not stay up. */
 export function resolveManagedSession<S>(opts: {
   meshReady: Promise<unknown>;
   aborted(): boolean;
@@ -180,20 +186,28 @@ export function resolveManagedSession<S>(opts: {
   sessionReady(): string | undefined;
   statePath: string | undefined;
   log(line: string): void;
+  fail(reason: string): void;
 }): () => Promise<string | undefined> {
   return async () => {
     try {
       await opts.meshReady;
       if (opts.aborted()) return opts.sessionReady();
       const session = await opts.resolve();
+      if (opts.aborted()) return opts.sessionReady();
       const id = (session as { id?: string }).id;
-      if (id) {
-        opts.adopt(session);
-        persistSessionState(opts.statePath, id, "running");
-        process.stderr.write(`[cotal-session] ${id}\n`);
-      } else opts.log("session.create returned no id");
+      if (!id) {
+        opts.log("session.create returned no id");
+        opts.fail("session.create returned no id");
+        return opts.sessionReady();
+      }
+      persistSessionState(opts.statePath, id, "running");
+      if (opts.aborted()) return opts.sessionReady();
+      opts.adopt(session);
+      process.stderr.write(`[cotal-session] ${id}\n`);
     } catch (e) {
-      opts.log(`session.create failed: ${e instanceof Error ? e.message : String(e)}`);
+      const reason = e instanceof Error ? e.message : String(e);
+      opts.log(`session.create failed: ${reason}`);
+      opts.fail(reason);
     }
     return opts.sessionReady();
   };

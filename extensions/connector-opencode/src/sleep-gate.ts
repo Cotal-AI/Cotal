@@ -8,42 +8,69 @@
  *  1. A seat that has begun its teardown REFUSES FIRST, before the already-quiesced fast path, so
  *     a late frame can never rewrite a `quit` session-state marker back to `running`.
  *  2. An already-quiesced seat answers read-only (`{ok:true,sessionId}`), with no second write of
- *     the state file — the gate is already held, the id already proven.
- *  3. A held workflow turn or an in-flight turn pull refuses: a trapped turn under a gated seat has
+ *     the state file. The gate is already held and the id already proven.
+ *  3. A held workflow turn or an in-flight turn pull refuses. A trapped turn under a gated seat has
  *     no yield path until `unquiesce`, which a refusal never triggers.
- *  4. The seat-local in-flight checks (turn, batch, submission, command, ask, boot prompt) refuse
- *     and leave the seat live and answering — one callback per plugin line, because what "a turn is
- *     in flight" means is that line's own state.
- *  5. The session state is PERSISTED BEFORE the gate rises, so a failed write answers `{ok:false}`
- *     with the gate down (connector-core's `resolveQuiesceReply` also unlatches a half-raised gate
- *     on any throw).
+ *  4. The seat-local in-flight checks (turn, batch, submission, command, ask, boot prompt, a native
+ *     hook still inside its await) refuse and leave the seat live.
+ *  5. The attached TUI is detached, then the native server is asked whether the session is idle.
+ *     Local state alone can return success after a prompt was admitted and before the busy event.
+ *  6. Every local check is read again. A refusal reattaches the TUI and leaves the gate down.
+ *  7. The session state is PERSISTED BEFORE the gate rises, so a failed write answers `{ok:false}`
+ *     with the gate down.
  */
 import { startControlServer, type MeshAgent, type QuiesceReply, type UnquiesceReply } from "@cotal-ai/connector-core";
 import type { ControlEndpoint } from "@cotal-ai/core";
 import { persistSessionState } from "./session-continuation.js";
+import { callTuiControl, type TuiControlOp } from "./tui-control.js";
 
-/** What a plugin line reports about its own in-flight work: its OpenCode session id (undefined
- *  when the session is not ready yet — itself a refusal), and a sentence for why a turn, batch,
- *  submission, command, ask or boot prompt is still in flight (undefined when idle). */
+/** What a plugin line reports about its own in-flight work. */
 export interface QuiesceSeatState {
+  /** The OpenCode session id, undefined when the session is not ready yet. */
   sessionId(): string | undefined;
+  /** A sentence for a turn, batch, submission, command, ask or boot prompt still in flight. */
   inFlight(): string | undefined;
+  /** True while a native prompt or command hook is inside its own await. */
+  nativeHook(): boolean;
+  /** The server's own view, after the TUI is gone. False means the server did not confirm idle. */
+  confirmIdle(sessionId: string): Promise<boolean>;
+  /** Ask the launcher to take the TUI off, or put it back. Absent on a headless launch. */
+  tui?: { call(op: TuiControlOp, sessionId: string): Promise<void> };
+  /** Held true from the first idle check until the gate is up or the refusal is answered. */
+  quiescing?: { value: boolean };
 }
 
-/** The in-flight refusal sentence for a line whose "busy" is one boolean per source (the 1.x
- *  shape): turn-or-batch, a connector-submitted prompt, queued owner commands, an open permission
- *  ask, and the not-yet-submitted boot prompt. First true reason wins; undefined when all idle. */
+/** The in-flight refusal sentence for a line whose "busy" is one boolean per source. First true
+ *  reason wins. Undefined when all idle. */
 export function reasonWhenInFlight(
   agent: MeshAgent,
-  sources: { turnOrBatch: boolean; submitting: boolean; bootPending: boolean },
+  sources: { turnOrBatch: boolean; submitting: boolean; bootPending: boolean; nativeHook?: boolean },
 ): string | undefined {
   return sources.turnOrBatch ? "an opencode turn is still in flight"
     : sources.submitting ? "a connector-submitted prompt is still in flight"
     : agent.queuedCommands > 0 ? "an owner command is in flight"
     : (agent.prompts?.waiting ?? 0) > 0 ? "a permission ask is still open"
     : sources.bootPending ? "the launch prompt has not been submitted yet"
+    : sources.nativeHook ? "a native prompt is still being admitted"
     : undefined;
 }
+
+/** Why this seat cannot sleep right now. Undefined when the local checks are clear. */
+function localRefusal(agent: MeshAgent, stopping: boolean, seat: QuiesceSeatState): QuiesceReply | undefined {
+  if (stopping) return { ok: false, reason: "this opencode seat is shutting down" };
+  const id = seat.sessionId();
+  if (agent.quiesced) return id ? { ok: true, sessionId: id } : { ok: false, reason: "opencode session is not ready" };
+  const turnRefusal = agent.quiesceTurnRefusalReason();
+  if (turnRefusal) return { ok: false, reason: turnRefusal };
+  if (!id) return { ok: false, reason: "opencode session is not ready" };
+  const inFlight = seat.inFlight();
+  if (inFlight) return { ok: false, reason: inFlight };
+  if (seat.nativeHook()) return { ok: false, reason: "a native prompt is still being admitted" };
+  return undefined;
+}
+
+/** One quiesce at a time. A second call waits on the first rather than detaching twice. */
+let quiescing: Promise<QuiesceReply> | undefined;
 
 /** The `onQuiesce` body both plugin lines share. See the module note for the ordering. */
 export function quiesceSeat(
@@ -51,33 +78,72 @@ export function quiesceSeat(
   stopping: boolean,
   seat: QuiesceSeatState,
   statePath: string | undefined,
-): QuiesceReply {
+): QuiesceReply | Promise<QuiesceReply> {
   if (stopping) return { ok: false, reason: "this opencode seat is shutting down" };
-  if (agent.quiesced) return { ok: true, sessionId: seat.sessionId()! };
-  const turnRefusal = agent.quiesceTurnRefusalReason();
-  if (turnRefusal) return { ok: false, reason: turnRefusal };
-  const id = seat.sessionId();
-  if (!id) return { ok: false, reason: "opencode session is not ready" };
-  const inFlight = seat.inFlight();
-  if (inFlight) return { ok: false, reason: inFlight };
-  persistSessionState(statePath, id, "running");
-  agent.quiesce();
-  return { ok: true, sessionId: id };
+  if (agent.quiesced) {
+    const id = seat.sessionId();
+    return id ? { ok: true, sessionId: id } : { ok: false, reason: "opencode session is not ready" };
+  }
+  if (quiescing) return quiescing;
+  quiescing = finishQuiesce(agent, () => stopping, seat, statePath).finally(() => { quiescing = undefined; });
+  return quiescing;
 }
 
-/** The `onUnquiesce` body both plugin lines share: lift the gate, then dispatch whatever waited
- *  through the line's own wake path — the same dispatch a turn end does, so a wake after unquiesce
- *  is not lost to a seat that believes nothing is pending. */
-export async function unquiesceSeat(agent: MeshAgent, dispatch: () => void): Promise<UnquiesceReply> {
+async function finishQuiesce(
+  agent: MeshAgent,
+  stopping: () => boolean,
+  seat: QuiesceSeatState,
+  statePath: string | undefined,
+): Promise<QuiesceReply> {
+  const first = localRefusal(agent, stopping(), seat);
+  if (first?.ok !== true && first) return first;
+  if (first?.ok) return first;
+  const id = seat.sessionId()!;
+  let detached = false;
+  if (seat.quiescing) seat.quiescing.value = true;
+  try {
+    if (seat.tui) {
+      await seat.tui.call("detach", id);
+      detached = true;
+    }
+    const again = localRefusal(agent, stopping(), seat);
+    if (again) return again;
+    if (seat.sessionId() !== id) return { ok: false, reason: "the opencode session changed during quiesce" };
+    if (!await seat.confirmIdle(id)) return { ok: false, reason: "OpenCode did not confirm an idle session" };
+    const last = localRefusal(agent, stopping(), seat);
+    if (last) return last;
+    if (seat.sessionId() !== id) return { ok: false, reason: "the opencode session changed during quiesce" };
+    persistSessionState(statePath, id, "running");
+    agent.quiesce();
+    detached = false;
+    return { ok: true, sessionId: id };
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+  } finally {
+    if (seat.quiescing) seat.quiescing.value = false;
+    if (detached && !stopping() && !agent.quiesced && seat.tui) {
+      await seat.tui.call("attach", seat.sessionId() ?? id).catch((e: unknown) => {
+        const reason = e instanceof Error ? e.message : String(e);
+        process.stderr.write(`[cotal-connector] the OpenCode TUI did not reattach after a refused quiesce: ${reason}\n`);
+      });
+    }
+  }
+}
+
+/** The `onUnquiesce` body both plugin lines share. A wake that races a quiesce still in flight is
+ *  refused. Otherwise the gate lifts, the TUI comes back, and whatever waited is dispatched. */
+export async function unquiesceSeat(agent: MeshAgent, stopping: boolean, seat: QuiesceSeatState, dispatch: () => void): Promise<UnquiesceReply> {
+  if (stopping) return { ok: false, reason: "this opencode seat is shutting down" };
+  if (quiescing) return { ok: false, reason: "opencode quiesce is still in progress" };
   await agent.unquiesce();
+  const id = seat.sessionId();
+  if (seat.tui && id) await seat.tui.call("attach", id);
   dispatch();
   return { ok: true };
 }
 
-/** The final `status:"quit"` write at teardown, both plugin lines share: after the departure
- *  attempts, best-effort (logged, never thrown — the teardown still exits), because the next
- *  launch's GET-and-adopt checks the recorded id against the live store rather than trusting the
- *  file. */
+/** The final `status:"quit"` write at teardown. Best-effort: a failed write is logged and the
+ *  stop goes on, because the next launch checks the recorded id against the live store. */
 export function persistQuitState(
   statePath: string | undefined,
   sessionId: string | undefined,
@@ -91,10 +157,8 @@ export function persistQuitState(
   }
 }
 
-/** The whole authenticated control server a sleep-gated line serves: `session`, `quiesce`,
- *  `unquiesce` and a cooperative `shutdown` that runs the line's own teardown. The hook-frame
- *  handle stays a refusal — both lines serve hooks in-process, so the control plane is lifecycle
- *  only. Returned for the teardown to close. */
+/** The authenticated control server a sleep-gated line serves. The hook-frame handle stays a
+ *  refusal: both lines serve hooks in-process, so the control plane is lifecycle only. */
 export function startSleepControl(
   agent: MeshAgent,
   control: ControlEndpoint,
@@ -113,8 +177,14 @@ export function startSleepControl(
   return startControlServer(agent, control, handle, {
     fatalBind: true,
     onShutdown: opts.shutdown,
-    onSession: () => opts.seat.sessionId(),
+    onSession: () => opts.stopping() ? undefined : opts.seat.sessionId(),
     onQuiesce: () => quiesceSeat(agent, opts.stopping(), opts.seat, opts.statePath),
-    onUnquiesce: () => unquiesceSeat(agent, opts.wake),
+    onUnquiesce: () => unquiesceSeat(agent, opts.stopping(), opts.seat, opts.wake),
   });
+}
+
+/** The seat's TUI caller, when the launch published one. A missing endpoint is a headless launch. */
+export function tuiCaller(endpoint: ControlEndpoint | undefined): QuiesceSeatState["tui"] {
+  if (!endpoint) return undefined;
+  return { call: (op, sessionId) => callTuiControl(endpoint, op, sessionId) };
 }

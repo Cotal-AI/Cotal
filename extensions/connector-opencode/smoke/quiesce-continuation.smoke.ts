@@ -24,7 +24,7 @@
  */
 import { spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,6 +159,10 @@ const oc = createHttpServer((req, res) => {
   req.setEncoding("utf8");
   req.on("data", (d) => (raw += d));
   req.on("end", () => {
+    if (req.method === "GET" && req.url === "/session/status") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ [RECORDED]: { type: "idle" } }));
+      return;
+    }
     const get = req.method === "GET" && req.url?.match(/^\/session\/([^/]+)$/);
     if (get) {
       gets.push(decodeURIComponent(get[1]));
@@ -284,6 +288,8 @@ try {
     stderrOf.push(String(chunk));
     return savedStderr(chunk);
   }) as typeof process.stderr.write;
+  const savedExit = process.exit;
+  process.exit = (() => undefined) as typeof process.exit;
   const savedHooks = (globalThis as { __cotalOpencodeHooks?: unknown }).__cotalOpencodeHooks;
   const savedEnv = { ...process.env };
   delete (globalThis as { __cotalOpencodeHooks?: unknown }).__cotalOpencodeHooks;
@@ -314,6 +320,7 @@ try {
     /* the loud refusal is graded from the log and the never-ready session, not a throw */
   } finally {
     process.stderr.write = savedStderr;
+    process.exit = savedExit;
   }
   for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
   for (const [k, v] of Object.entries(savedEnv)) if (v !== undefined) process.env[k] = v;
@@ -341,6 +348,14 @@ try {
     idleQuiesce.ok === true && idleQuiesce.sessionId === RECORDED, idleQuiesce);
   check("the idle quiesce persisted the session id in the state file",
     JSON.parse(readFileSync(statePath("Sleeper"), "utf8")).sessionId === RECORDED);
+
+  let nativeRefused = false;
+  try {
+    await sleeperHooks["chat.message"]?.({ sessionID: RECORDED } as never, { message: { model: {} }, parts: [] } as never);
+  } catch (e) {
+    nativeRefused = (e as Error).message.includes("asleep");
+  }
+  check("a native 1.x prompt is refused while the seat is quiesced", nativeRefused && prompts.length === 0);
 
   // A real peer endpoint sends the DMs, resolved from the roster the way a peer would. Its TTL is
   // raised so its own presence record does not expire mid-test; the SLEEPER's record may lapse
@@ -376,9 +391,11 @@ try {
 
   // A second quiesce while gated is read-only: it must not rewrite the state file.
   const stateBeforeRetry = readFileSync(statePath("Sleeper"), "utf8");
+  const mtimeBeforeRetry = statSync(statePath("Sleeper")).mtimeMs;
   const again = await sendControl(sleeperControl.path, sleeperControl.token, { op: "quiesce" });
   check("a repeated 1.x quiesce while gated is idempotent and read-only",
-    again.ok === true && again.sessionId === RECORDED && readFileSync(statePath("Sleeper"), "utf8") === stateBeforeRetry, again);
+    again.ok === true && again.sessionId === RECORDED && readFileSync(statePath("Sleeper"), "utf8") === stateBeforeRetry &&
+    statSync(statePath("Sleeper")).mtimeMs === mtimeBeforeRetry, again);
 
   // A reconnect window with a second DM: the gate must hold across it. The claim graded is only
   // what the seat shows (no presence move, no prompt, the DM unacked); the transport itself is
@@ -454,7 +471,7 @@ try {
       if (get) {
         gets2.push(decodeURIComponent(get[1]));
         if (get[1] === RECORDED2) {
-          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: RECORDED2 } }));
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: RECORDED2, status: "idle" } }));
           return;
         }
         res.writeHead(404).end();
@@ -542,6 +559,13 @@ try {
     const idle2 = await sendControl(control2.path, control2.token, { op: "quiesce" });
     check("an idle 2.x quiesce returns { ok:true, sessionId }",
       idle2.ok === true && idle2.sessionId === RECORDED2, idle2);
+    let native2 = false;
+    try {
+      await ctx.sessionHooks.get("prompt")?.({ sessionID: RECORDED2, prompt: { text: "typed while asleep" } } as never);
+    } catch (e) {
+      native2 = (e as Error).message.includes("asleep");
+    }
+    check("a native 2.x prompt is refused while the seat is quiesced", native2 && prompts2.length === 0);
     const retry2 = await sendControl(control2.path, control2.token, { op: "quiesce" });
     const stateBefore2 = readFileSync(state2, "utf8");
     check("a repeated 2.x quiesce while gated is idempotent and read-only",
@@ -599,6 +623,8 @@ try {
       stderr3.push(String(chunk));
       return savedStderr3(chunk);
     }) as typeof process.stderr.write;
+    const savedExit3 = process.exit;
+    process.exit = (() => undefined) as typeof process.exit;
     try {
       await awaitBrokerReady(() => isReachable(servers3), { servers: servers3, attempts: 50, delayMs: 200 });
       for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
@@ -626,6 +652,7 @@ try {
         { log: stderr3.join("").slice(-400), created2: created2.slice(beforeCreated2), gets2 });
     } finally {
       process.stderr.write = savedStderr3;
+      process.exit = savedExit3;
       nats3.kill("SIGKILL");
       oc3.close();
       await sleep(150);
