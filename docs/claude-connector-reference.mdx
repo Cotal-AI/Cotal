@@ -1456,8 +1456,8 @@ the files Claude loads. Running sessions keep the code they loaded. When a newer
 in the plugin folder, the command hook shows a restart reminder on your next prompt and adds it to
 the conversation so the agent sees it too. The reminder appears once per Claude Code process. Resuming
 in a new process loads the update without a reminder. If the hook cannot identify the Claude Code
-process, it skips the reminder. Existing tools stay available. Reload plugins or reopen Claude to
-load the update.
+process, it skips the reminder. Existing tools stay available. A plugin reload can show the new
+plugin version while its MCP server still runs the previous release.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that
