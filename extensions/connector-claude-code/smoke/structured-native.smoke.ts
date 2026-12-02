@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
 import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "../src/saved-session-record.js";
-import { claudeHistoryRow } from "../src/structured-history-rows.js";
+import { claudeCheckpointRow, claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
 import { structuredTasks } from "../src/structured-tasks.js";
@@ -224,6 +224,26 @@ const long = projectHistory(message("🙂".repeat(AGENT_NATIVE_HISTORY_TEXT_MAX 
 assert.ok(long?.cut);
 assert.equal([...long.text].length, AGENT_NATIVE_HISTORY_TEXT_MAX);
 checkRows("history", [long]);
+
+const witnessedInput = { ...message(hidden), type: "user", parent_tool_use_id: null, parent_agent_id: null,
+  message: { role: "user", content: [{ type: "text", text: hidden }] } };
+const savedInputs = new Set([messageId]);
+const opaqueSessionId = "opaque-current-session";
+const projectPoint = (raw: unknown) => claudeCheckpointRow(raw, sessionId, savedInputs, opaqueSessionId, (uuid) => {
+  assert.equal(uuid, messageId);
+  return "opaque-conversation-point";
+});
+const point = projectPoint(witnessedInput);
+assert.ok(point);
+assert.deepEqual(point, { id: "opaque-conversation-point", title: "Conversation point", scope: "session", actions: [],
+  checkpointType: "conversation", sessionId: opaqueSessionId });
+checkRows("checkpoints", [point]);
+assert.equal(projectPoint({ ...witnessedInput, uuid: sessionId }), undefined);
+assert.throws(() => projectPoint({ ...witnessedInput, session_id: messageId }), /expected session/);
+assert.throws(() => projectPoint({ ...witnessedInput, parent_agent_id: "subagent" }), /invalid conversation point/);
+assert.throws(() => projectPoint({ ...witnessedInput, parent_tool_use_id: "tool-use" }), /invalid conversation point/);
+assert.throws(() => projectPoint(message(hidden)), /invalid conversation point/);
+
 if (process.platform === "linux") {
   const root = await realpath(await mkdtemp(join(tmpdir(), "claude-history-custody-")));
   try {
