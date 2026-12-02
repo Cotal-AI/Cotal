@@ -31,6 +31,8 @@ type Header = ReturnType<typeof nativeHeaders>;
 
 const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
 const GOAL_STATUS = "/api/rpc/opencode.goal/get";
+const JOBS = "/api/experimental/job";
+const JOB_EVENT = "experimental.job.updated";
 const READ_MS = 8500;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 
@@ -61,10 +63,14 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
         if (query.kind === "history" || query.kind === "checkpoints") return historyPage(deps, header, readNative, query, () => generation);
         if (query.kind === "tasks") {
           const sessionID = identity((await ownedSession(deps, readNative, ROUTES.sessions[0])).id);
-          // OpenCode's plugin RPC uses POST for reads. Neither method nor session comes from the caller.
-          const reply = await readNative(GOAL_STATUS, { method: "POST", body: JSON.stringify({ input: { sessionID } }) });
-          if (deps.session() !== sessionID) throw new Error("the OpenCode session changed during the goal read");
-          return page(goalRows(header, sessionID, reply), query);
+          // Only the launch-owned root, never its descendants or jobs from the whole server.
+          const jobs = new URLSearchParams({ sessionID, kind: "subagent", descendants: "false" });
+          const [goal, subagents] = await Promise.all([
+            readNative(GOAL_STATUS, { method: "POST", body: JSON.stringify({ input: { sessionID } }) }),
+            readNative(`${JOBS}?${jobs}`),
+          ]);
+          if (deps.session() !== sessionID) throw new Error("the OpenCode session changed during the task read");
+          return page([...goalRows(header, sessionID, goal), ...subagentRows(header, sessionID, subagents)], query);
         }
         return page(await readers[query.kind as Kind](readNative), query);
       },
@@ -79,7 +85,9 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
       const viewChanged = local && (ev.type === "mcp.status.changed" ||
         (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session));
-      if (sessionChanged || viewChanged) {
+      const subagentChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
+        ev.type === JOB_EVENT && isSubagentJob(ev.data?.info, session);
+      if (sessionChanged || viewChanged || subagentChanged) {
         generation++;
         changed?.();
       }
@@ -110,6 +118,29 @@ function goalRows(header: Header, sessionId: string, value: unknown): NativeRows
   const state = goal.status === "active" ? "running" : goal.status === "paused" ? "stopped" : goal.status === "complete" ? "completed" : undefined;
   if (!state) throw new Error("OpenCode did not report a valid goal state");
   return [{ ...header("tasks", JSON.stringify([sessionId, identity(goal.id)]), "Goal", "session"), taskType: "goal", state }];
+}
+
+function isSubagentJob(value: unknown, sessionID: string): value is Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const job = value as Record<string, unknown>;
+  return job.kind === "subagent" && job.sessionID === sessionID;
+}
+
+const SUBAGENT_STATES = new Map<unknown, NativeRows["tasks"]["state"]>([
+  // The job can be marked cancelled before the worker drains.
+  ["running", "running"], ["completed", "completed"], ["error", "failed"], ["cancelled", "unknown"],
+]);
+
+function subagentRows(header: Header, sessionID: string, value: unknown): NativeRows["tasks"][] {
+  return array(object(value).data).map((job): NativeRows["tasks"] => {
+    if (!isSubagentJob(job, sessionID)) throw new Error("OpenCode returned a job outside the requested session and kind");
+    const state = SUBAGENT_STATES.get(job.status);
+    const startedAt = time(object(job.time).started);
+    if (!state || !startedAt) throw new Error("OpenCode did not report a valid subagent state and start time");
+    // OpenCode can reuse the child session ID for another run. Native start time splits generations.
+    const key = JSON.stringify(["subagent", sessionID, identity(job.id), startedAt]);
+    return { ...header("tasks", key, "Background subagent", "session"), taskType: "agent", state, startedAt };
+  }).sort(byTitle);
 }
 
 function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
