@@ -967,7 +967,8 @@ candidate IDs and refusals in one receipt. Without `--json`, it keeps its earlie
 folder's space, else the selected one. It takes no channel argument. `--dms` also requests DM
 history under the existing purger authority. In a terminal, confirmation names the space, broker
 and space-wide scope and defaults to cancellation. Scripts and `--json` require `--yes`. The refusal
-for a missing `--yes` keeps your target, scope and output format in both suggested commands. If
+for a missing `--yes` keeps your target, scope and output format in both suggested commands.
+When local selection supplies the target, both commands name that space so changing folders or switching spaces does not redirect them. If local records cannot resolve the space, the refusal asks you to name it before confirming. If
 terminal output would escape characters in an argument, the refusal instead tells you to add
 `--dry-run` or `--yes` to your original command and keep its other arguments.
 If you passed `--force` to confirm a purge, replace it with `--yes` and keep the target and scope

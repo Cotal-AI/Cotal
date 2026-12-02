@@ -330,6 +330,13 @@ recordMesh({ space: "hcother", server: `nats://127.0.0.1:${port}`, root: otherRo
 const preview = run(["history", "clear", "--dry-run", "--space", "hcother", "--json"]);
 check("control: a registered space previews without a broker, exit 0", preview.status === 0 && preview.envelope?.outcome === "ok" && preview.envelope.result?.kind === "history-clear-preview", shown(preview));
 check("control: the preview names its space and chat stream and purges nothing", preview.envelope?.target?.space === "hcother" && (preview.envelope.result?.streams ?? []).includes(chatStream("hcother")) && preview.envelope.result?.purged === false, preview.envelope);
+const implicit = run(["history", "clear", "--dms", "--json"], otherRoot);
+const suggested = [...(implicit.envelope?.error?.remedy ?? "").matchAll(/`([^`]+)`/g)].map(match => execWords(match[1]!));
+const expected = ["--dry-run", "--yes"].map(action => ["cotal", "history", "clear", "--space", "hcother", "--dms", action, "--json"]);
+const matches = implicit.status === 1 && JSON.stringify(suggested) === JSON.stringify(expected);
+const retried = matches ? run(suggested[0]!.slice(1), root) : undefined;
+check("both suggestions pin the original project and its preview reads only that space from another folder",
+  matches && retried?.status === 0 && retried.envelope?.target?.space === "hcother" && retried.envelope.result?.purged === false, shown(implicit));
 const previewPlain = run(["history", "clear", "--dry-run", "--space", "hcother", "--plain"]);
 check("control: the plain preview begins with Mesh: <space>", previewPlain.status === 0 && previewPlain.stdout.split("\n")[0] === "Mesh: hcother", shown(previewPlain));
 const plainClear = run(["history", "clear", "--space", "hcother", "--creds", "unused purger.creds", "--dms", "--plain"]);
