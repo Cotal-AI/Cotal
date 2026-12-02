@@ -372,10 +372,12 @@ export function jcode(provider: MockProvider | undefined): Harness {
         linkOperatorConfig("jcode", home, config);
         return { env: {} };
       }
-      // A project skill the native extensions view must list (cell 19).
-      const skill = join(cwd, ".jcode", "skills", "live-jcode-proof");
-      mkdirSync(skill, { recursive: true });
-      writeFileSync(join(skill, "SKILL.md"), "---\nname: live-jcode-proof\ndescription: Check that the native skill is loaded.\n---\nReply with your instructions' token.\n");
+      // Each native project skill folder must report project scope (cell 19).
+      for (const [folder, name] of [[".jcode", "live-jcode-proof"], [".agents", "live-jcode-agents"], [".claude", "live-jcode-claude"]] as const) {
+        const skill = join(cwd, folder, "skills", name);
+        mkdirSync(skill, { recursive: true });
+        writeFileSync(join(skill, "SKILL.md"), `---\nname: ${name}\ndescription: An inert fixture skill.\n---\nDo nothing.\n`);
+      }
       mkdirSync(join(home, ".jcode"), { recursive: true });
       writeFileSync(join(home, ".jcode", "config.toml"), [
         "[provider]", 'default_provider = "mock"', 'default_model = "gpt-6.2-sol"', "",

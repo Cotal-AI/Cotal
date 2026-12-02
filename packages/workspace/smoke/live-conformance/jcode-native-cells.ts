@@ -68,10 +68,11 @@ function jcodeNativeCells(): Record<number, Cell> {
       const found = await k.read(p, "extensions");
       if (!found.ok) return k.unavailable(19, "native extensions", found);
       const rows = found.data.items;
-      const fixture = !p.providerSaw || rows.some((r) => r.category === "skill" && r.title === "live-jcode-proof" && r.scope === "project");
+      const scopes = ["live-jcode-proof", "live-jcode-agents", "live-jcode-claude"].map(name => rows.find(r => r.title === name)?.scope ?? "absent");
+      const fixture = !p.providerSaw || scopes.every(scope => scope === "project");
       const closed = rows.every((r) => r.category === "skill" && r.actions.length === 0 && r.origin === undefined && r.version === undefined);
       const noPath = !JSON.stringify(rows).includes("SKILL.md");
-      return k.cell(19, "native extensions", fixture && closed && noPath ? "pass" : "fail", `${rows.length} loaded skills; project fixture present ${fixture}; skills only, no install or reload offers ${closed}; no path ${noPath}`);
+      return k.cell(19, "native extensions", fixture && closed && noPath ? "pass" : "fail", `${rows.length} loaded skills; project fixture scopes ${scopes.join(",")}; skills only, no install or reload offers ${closed}; no path ${noPath}`);
     },
     20: async (p, ctx) => {
       const first = await current(p);
