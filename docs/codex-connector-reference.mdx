@@ -277,6 +277,9 @@ The host reads each kind from the agent's own app-server, on its own Codex home.
 No field copies a native path, URL, command, thread id, email address or workspace name.
 Free text is shown as Codex or the user wrote it: a session title from Codex's preview of the session's first message, a goal's objective, and a skill's or plugin's description.
 An MCP server or hook whose config layer the agent cannot place is not listed.
+On Codex 0.172.0, Hooks shows what the running thread has loaded. Editing `hooks.json` alone
+does not change that view. After Codex reloads its configuration, read from the first page again
+if the previous cursor is refused.
 A session's id stays the same across reads while the agent runs, and a history read names a session from the latest list.
 Goal changes on the agent's current thread advance the native controls counter. Other threads' goal events
 leave the current Tasks view and its pages unchanged. On Codex 0.172.0, Tasks also lists subagents
