@@ -63,7 +63,7 @@ export function findRollout(codexHome: string, threadId: string): string | undef
       // same tree. Refusing costs nothing real: codex writes regular files and regular directories.
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) stack.push(p);
-      else if (name.startsWith("rollout-") && name.endsWith(suffix)) return p;
+      else if (entry.isFile() && name.startsWith("rollout-") && name.endsWith(suffix)) return p;
     }
   }
   return undefined;

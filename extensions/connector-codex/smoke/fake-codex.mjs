@@ -108,7 +108,7 @@ if (argv[0] === "resume") {
     const remote = argv[argv.indexOf("--remote") + 1];
     const { WebSocket } = await import("ws");
     const sock = new WebSocket(remote, { headers: { Authorization: `Bearer ${process.env[tokenEnv] ?? ""}` } });
-    sock.on("open", () => journal({ ev: "tuiAttached" }));
+    sock.on("open", () => journal({ ev: "tuiAttached", threadId: argv.at(-1), pid: process.pid }));
     sock.on("close", () => {
       journal({ ev: "tuiTransportGone" });
       process.exit(0);
@@ -244,7 +244,7 @@ const serverRequest = (method, params) =>
 // is precisely what made the existing crash cell blind to the emitter defect, so the id has to move
 // for the same reason the real one does.
 const ROLLOUT = process.env.FAKE_CODEX_ROLLOUT ?? "";
-const THREAD = ROLLOUT === "" ? "t_fake" : randomUUID();
+let THREAD = ROLLOUT === "" ? "t_fake" : randomUUID();
 /** `late` withholds the file until the SECOND turn, so the host's bounded first look misses it and
  *  only a later retry can bind. A seat whose file appeared late must still publish what it wrote
  *  before the bind, which is why turn one's records are appended to the file when it is created.
@@ -282,6 +282,15 @@ function materializeRollout() {
   rolloutPath = p;
   journal({ ev: "rollout", path: p, thread: THREAD });
   for (const line of pendingRecords.splice(0)) appendFileSync(p, line);
+}
+
+function resumeRollout(threadId) {
+  const dir = join(process.env.CODEX_HOME, "sessions", "2026", "08", "19");
+  const file = join(dir, `rollout-2026-08-19T00-00-00-${threadId}.jsonl`);
+  if (!existsSync(file)) return false;
+  THREAD = threadId;
+  rolloutPath = file;
+  return true;
 }
 /** A TURN THE SUITE HAS TO ORDER AGAINST SOMETHING THIS PROCESS CANNOT SEE.
  *
@@ -648,6 +657,27 @@ function onChunk(d) {
         break;
       case "initialized":
         break; // notification
+      case "thread/resume":
+        if (!resumeRollout(params?.threadId)) {
+          write({ jsonrpc: "2.0", id, error: { code: -32600, message: `no rollout found for thread ${params?.threadId}` } });
+          break;
+        }
+        if (process.env.FAKE_CODEX_WRONG_RESUME === "1") {
+          reply(id, { thread: { id: randomUUID() }, model: "fake-model" });
+          break;
+        }
+        // A resumed thread starts its MCP servers with the new app-server's configuration.
+        reply(id, { thread: { id: THREAD }, model: "fake-model" });
+        notify("mcpServer/startupStatus/updated", { threadId: THREAD, name: "cotal", status: "ready", error: null });
+        break;
+      case "thread/read":
+        if (process.env.FAKE_CODEX_SLEEP_TEST === "1") {
+          const lateTurn = process.env.FAKE_CODEX_LATE_TURN && existsSync(process.env.FAKE_CODEX_LATE_TURN);
+          reply(id, { thread: { id: THREAD, status: { type: activeTurn || lateTurn ? "active" : "idle" } } });
+        } else {
+          write({ jsonrpc: "2.0", id, error: { code: -32601, message: `unhandled: ${method}` } });
+        }
+        break;
       case "thread/start":
         reply(id, { thread: { id: THREAD }, model: "fake-model" });
         notify("thread/started", { thread: { id: THREAD } });
@@ -864,6 +894,10 @@ function onChunk(d) {
         if (process.env.FAKE_CODEX_DIE_ON_INTERRUPT === "1") {
           journal({ ev: "died", turnId: activeTurn });
           process.exit(7);
+        }
+        if (process.env.FAKE_CODEX_INTERRUPT_DELAY) {
+          setTimeout(() => reply(id, {}), Number(process.env.FAKE_CODEX_INTERRUPT_DELAY));
+          break;
         }
         reply(id, {});
         if (interruptWaiter) interruptWaiter();

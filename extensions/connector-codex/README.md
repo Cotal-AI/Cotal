@@ -14,3 +14,17 @@ See [docs/connect-codex.mdx](../../docs/connect-codex.mdx) for the integration g
 The host, dist, installed-path and events-lifecycle smokes are POSIX-only. On Windows they emit
 `skipSuite`'s canonical skip sentinel, so the shard records a skip with no passing cells and
 continues to its next suite; this is not Windows connector coverage.
+
+A managed seat can reopen its recorded thread in its private `CODEX_HOME`. If Codex cannot
+reopen that thread, the launch fails. Operator `resume`, which requires a fork, is still
+unsupported. The Manager reads a private, per-lifecycle checkpoint and verifies the thread ID
+through the authenticated control socket.
+
+Quiesce refuses while a turn, approval, command, or workflow delivery is active. For an idle
+seat with a TUI, the host detaches its TUI and confirms the thread is idle before pausing.
+Unquiesce restores delivery, presence, and the TUI. The connector does not control separately
+launched clients that have access to the private app-server token.
+
+Run the continuation smoke with `pnpm smoke:quiesce-continuation` from this
+package. Set `SMOKE_NATIVE_CODEX_BIN` to an absolute path to Codex to run the credential-free
+native reopen and continuation cells. The native cells do not start a model turn.
