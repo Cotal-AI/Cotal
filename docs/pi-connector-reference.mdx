@@ -218,6 +218,10 @@ and 1.7.0, a second Pi process can rename the same journal without updating the 
 title. Pi's title setter cannot check the current saved title before writing, so Cotal does not
 offer a remote rename. Pi's own `/name` command is unchanged.
 
+In Pi 1.7.0, changing automatic compaction or retry in Pi updates the profile. A trusted project
+setting can still override it. Pi sends no settings change notification to the extension for these
+switches. Read Settings again from the first page to see the running session's effective values.
+
 Pi's resource reload can replace the Cotal extension.
 `native-controls` does not expose host provider accounts, other configuration, tasks, permission
 rules, hooks, or rate limits. Use `usage` for context and cost, and `options` for `ask-before-tools`.
