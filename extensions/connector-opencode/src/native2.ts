@@ -11,6 +11,8 @@ interface Deps {
   version?: string;
   signal: AbortSignal;
   profileOwned: boolean;
+  /** Stable row identity for the same launch across a host plugin reload. */
+  header?: Header;
   /** Verified default local directory shared by the root session and its native events. */
   localDirectory?(): string | undefined;
   session(): string | undefined;
@@ -48,7 +50,7 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
 
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
   const version = QUALIFIED_VERSION.exec(deps.version?.trim() ?? "")?.[1];
-  const header = nativeHeaders();
+  const header = deps.header ?? nativeHeaders();
   const readers = nativeReaders(deps, header, version === "2.4.3");
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
   if (version) kinds.add("history");
