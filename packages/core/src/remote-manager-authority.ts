@@ -6,7 +6,7 @@ import { assertDerivedOwnerToken, assertLifecycleToken, assertValidChannel, asse
 
 /** The manager-service authority operations. The request type and the host parser both read this
  *  list, so an operation added here is admitted by the parser too. */
-export const REMOTE_MANAGER_AUTHORITY_OPERATIONS = Object.freeze(["prepare", "activate", "renew", "session", "retire", "renewStandingBundle", "renewRunDriver", "transferReader"] as const);
+export const REMOTE_MANAGER_AUTHORITY_OPERATIONS = Object.freeze(["prepare", "activate", "renew", "session", "retire", "keepPresence", "renewStandingBundle", "renewRunDriver", "transferReader"] as const);
 
 /** The host-owned manager-service maintenance operations. The request type, the host parser, and
  *  the result check all read this list, so an operation added here is admitted by the parser too
@@ -57,6 +57,9 @@ export interface RemoteManagerAuthorityRequest {
     opId: string;
     serveEpoch: number;
   };
+  /** Keep presence only: the current Manager serve epoch and a fresh nkey for one target alias. */
+  serveEpoch?: number;
+  keeper?: { id: string; target: { owner: string; actor: string; lifecycleUid: string } };
   /** Transfer reader only: one fresh caller-generated nkey for one `transcript-receive` or sweep over
    * this instance's own transfer bucket (docs/design/resume-transfer.md section 6). */
   transferReader?: { id: string };
@@ -105,6 +108,8 @@ export interface RemoteManagerAuthorityMaterial {
   processEpoch?: number;
   run?: RemoteManagerAuthorityRequest["run"];
   retirement?: RemoteManagerAuthorityRequest["retirement"];
+  serveEpoch?: number;
+  keeper?: RemoteManagerAuthorityRequest["keeper"];
   issuedAt: number;
   /** Earliest `exp` among the envelope's credentials, in milliseconds, as the issuer computes it.
    * The manager never compares it with a clock: each credential is a signed JWT whose `exp` the
@@ -127,6 +132,7 @@ export interface RemoteManagerAuthorityMaterial {
     runMediator: RemoteManagerCredential;
     sessionServing: RemoteManagerCredential;
     retirementRequester: RemoteManagerCredential;
+    presenceKeeper: RemoteManagerCredential;
     transferReader: RemoteManagerCredential;
   }>;
 }
@@ -541,6 +547,16 @@ export function remoteManagerActors(instanceId: string): RemoteManagerActors {
 /** Serialize a remote manager's serve principal through the shared owner/actor token validator. */
 export function remoteManagerServePrincipal(owner: string, instanceId: string): string {
   return principalKey(owner, remoteManagerActors(instanceId).serve).key;
+}
+
+/** Derive a keeper actor separate from serve and every other target alias of this Manager. */
+export function remoteManagerKeeperActor(instanceId: string, targetActor: string): string {
+  return `manager_keep_${rawDigest(`${assertLifecycleToken(instanceId)}:${assertValidOwnerToken(targetActor)}`).slice("sha256:".length, "sha256:".length + 32)}`;
+}
+
+/** The Manager credential family holder to verify-evict for this target's keeper. */
+export function remoteManagerKeeperPrincipal(owner: string, instanceId: string, targetActor: string): string {
+  return principalKey(owner, remoteManagerKeeperActor(instanceId, targetActor)).key;
 }
 
 /** Deterministic proof binding one remote Manager lifecycle to its owner, identities, and artifacts.
