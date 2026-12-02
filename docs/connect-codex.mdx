@@ -12,7 +12,7 @@ Peer messages start turns. Directed messages steer connector-started turns; exte
 First [start a mesh](run-a-mesh.mdx).
 
 <Callout type="warn" title="Beta connector">
-Session resume and extra MCP servers are unsupported.
+You cannot fork a saved Codex session with `cotal spawn --resume <id>` or add extra MCP servers.
 Managed Codex agents require a POSIX system and use your Codex credentials.
 Read [the sandbox defaults](#sandbox-autonomy) before launching an agent.
 </Callout>
@@ -227,7 +227,7 @@ The app and the Codex CLI both read `~/.codex` by default, so one install serves
 
 ## Check the limits [#limits]
 
-- Managed seat session resume and exact-session continuation are unsupported. A resumed managed thread does not receive the required MCP tools.
+- Support for reopening a managed seat's own recorded thread was added after connector version 0.192.0. The seat reopens the thread in its private Codex home. If Codex cannot reopen it, the seat reports an error instead of starting another conversation.
 - Extra MCP servers through `connectors.codex.mcpServers` are unsupported. The `mcp_servers` launch option is reserved.
 - The app-server and tool endpoints use loopback addresses and authentication tokens. Agents running as the same OS user can access each other's credentials.
 - The native TUI's app-server connection is local. Use `cotal attach` to view a manager-supervised agent on another host.
