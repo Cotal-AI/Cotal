@@ -16,7 +16,7 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | Kind | What the seat returns |
 | --- | --- |
 | `mcp` | Configured servers and their native connection state. No endpoints, commands, headers or authentication details. |
-| `extensions` | Plugins loaded by the private server and its discovered skills, kept separate. No install catalog or plugin source paths. |
+| `extensions` | Plugins reported by the private server and its discovered skills, kept separate. A plugin that fails to load says **Failed to load**. No install catalog, plugin source paths or native error text. |
 | `sessions` | The current seat's own OpenCode session with an opaque ID. On 2.4.3, the owner sees the native title on one line, up to 120 characters. A missing title and 2.0.20 use a generic label. The seat does not enumerate earlier launches, unrelated sessions or other worktrees. |
 | `history` | Text messages from the listed current session, newest first. It omits tool payloads, reasoning and native IDs. Read `sessions` first and pass its row ID as `resourceId`. The read refuses a running session or a view over the connector's 1,024-record bound. |
 | `accounts` | On a local static-auth seat, credential presence without identity or values. User-auth seats do not serve this kind because the execution host can share one credential profile across owners. An empty inventory does not establish that every provider is signed out. |
