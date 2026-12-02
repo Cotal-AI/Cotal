@@ -559,11 +559,17 @@ the readiness proof passes. An inbound peer message then wakes a Harness API tur
 that arrives while the Harness session is busy (a Cotal-owned `run()`, a TUI-owned turn, or an
 advisory idle pulse between tool rounds of a still-open Cotal-owned run) enters Jcode's session-owned
 soft-interrupt queue. Ambient channel traffic stays buffered for the next turn. The host marks
-presence working while the session is busy, publishes `activity` naming the automatic queue depth and
-the time the oldest item arrived while anything remains uncommitted, for example
-`inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z` (the time is left out when it is
-unknown), and acknowledges every initial or soft-interrupted inbox id only
-after that containing turn succeeds. It holds the batch in flight and restarts its native JetStream
+presence working while the session is busy. In Jcode connector 0.192.0, the host’s queue activity
+shows the number of uncommitted messages and the oldest item’s age in seconds when the host publishes it.
+Two changes to that activity were added after 0.192.0:
+
+- The host reports the oldest item’s arrival time instead of its age, for example
+  `inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z`. It omits the time when unknown.
+- If a Cotal-owned turn fails while work remains queued, the host adds `previous Cotal turn failed`.
+  A successful Cotal-owned turn clears the note.
+
+The host acknowledges each initial or soft-interrupted inbox id only after the turn containing it
+succeeds. It holds the batch in flight and restarts its native JetStream
 ack wait while the handover or containing turn is active, so a healthy long turn does not hand the
 same role request to another peer. A failed handover, failed turn, stop or private Harness replacement
 releases that hold without acknowledging the batch. Delivery remains at-least-once if ownership
@@ -573,9 +579,7 @@ provider `rate_limit`, the host relays its error code as the presence `condition
 `cotal ps` read `waiting (rate_limit for 2m)`. A turn the TUI owns is covered too: its failure arrives as an
 unsolicited Harness error frame, and the host relays that the same way. A code outside the closed
 vocabulary reads `failed` with the native code in `condition.source`. The next turn clears it when it
-starts, whether the host or the TUI owns that turn. If the previous Cotal-owned turn failed, the
-queue activity says `previous Cotal turn failed` while work remains queued. A successful Cotal-owned
-turn clears that note.
+starts, whether the host or the TUI owns that turn.
 
 Compare `activeAt` across two `cotal who --json` samples for the same seat. It advances when
 Jcode reports work such as streamed text or a tool result, whether the host or the TUI owns the
