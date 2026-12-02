@@ -39,6 +39,7 @@ import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, s
 /** The kinds the Codex seat reads. */
 export const CODEX_NATIVE_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]);
 const WITH_CHECKPOINTS: ReadonlySet<NativeKind> = new Set([...CODEX_NATIVE_KINDS, "checkpoints"]);
+const MAX_MCP_SERVERS = 256;
 /** The one action the Codex seat carries out. */
 export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename"> = new Set(["session-rename"]);
 
@@ -89,10 +90,14 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
 
   const readers: Record<string, (q: NativeReadQuery) => Promise<NativeReadPage>> = {
     async mcp(q) {
-      const [status, config] = await Promise.all([
-        ask("mcpServerStatus/list", { threadId: thread(), detail: "toolsAndAuthOnly", limit: 100 }),
+      const [answer, config] = await Promise.all([
+        ask("mcpServerStatus/list", { threadId: thread(), detail: "toolsAndAuthOnly", limit: MAX_MCP_SERVERS }),
         ask("config/read", { includeLayers: false, cwd: host().cwd }),
       ]);
+      const status = answer as { data?: unknown; nextCursor?: unknown } | undefined;
+      if (!Array.isArray(status?.data) || status.data.length > MAX_MCP_SERVERS || status.nextCursor !== null) {
+        throw new Error("Codex did not return a complete bounded MCP inventory");
+      }
       return pageOf(mcpRows(status, config, (name) => idOf("mcp", name)), q, snapshot("mcp"));
     },
     async extensions(q) {
