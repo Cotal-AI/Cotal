@@ -260,6 +260,20 @@ function pidExited(pid: number): boolean {
   return false;
 }
 
+async function exercisePrimerCrash(): Promise<void> {
+  const first = journal().length;
+  const seat = launch({ ...opts, name: "primercrash", id: "primercrash" }, { FAKE_CODEX_DIE_ON_PRIMER: join(dir, "primer-crash") });
+  const thread = await ready(seat);
+  const rpc = journal().slice(first);
+  const died = rpc.findIndex((row) => row.ev === "diedDuringPrimer");
+  const original = rpc[died]?.thread;
+  check("a crash after the rollout write but before the primer reply resumes that rollout",
+    died > 0 && thread === original && rpc.slice(0, died).some((row) => row.ev === "rollout" && row.thread === original) &&
+      rpc.slice(died).some((row) => row.method === "thread/resume" && row.params?.threadId === original) &&
+      rpc.filter((row) => row.method === "thread/inject_items").length === 1, { original, recovered: thread });
+  await cleanStop(seat, thread);
+}
+
 async function exerciseTui(): Promise<void> {
   const first = journal().length;
   const lateTurn = join(dir, "late-tui-turn");
@@ -341,6 +355,7 @@ try {
   if (!nativeBin) {
     await refusesTarget({ ...opts, continueSession: thread }, /returned thread.*expected/, { FAKE_CODEX_WRONG_RESUME: "1" });
     await exerciseAppServerCrash();
+    await exercisePrimerCrash();
     await exerciseTui();
     await exerciseStubbornTui("slowtui", "1800");
     await exerciseStubbornTui("ignoringtui", "ignore");

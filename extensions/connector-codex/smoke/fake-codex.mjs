@@ -735,6 +735,11 @@ function onChunk(d) {
         // The host primes the thread at start so a rollout exists for the TUI to resume. That is
         // also when the REAL app-server first writes the file: `thread/start` alone writes nothing.
         if (!ROLLOUT_LATE) materializeRollout();
+        if (process.env.FAKE_CODEX_DIE_ON_PRIMER && !existsSync(process.env.FAKE_CODEX_DIE_ON_PRIMER)) {
+          writeFileSync(process.env.FAKE_CODEX_DIE_ON_PRIMER, THREAD);
+          journal({ ev: "diedDuringPrimer", thread: THREAD });
+          process.exit(7);
+        }
         reply(id, {});
         break;
       case "account/read":

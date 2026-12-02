@@ -72,7 +72,7 @@ const settingsNow = () => ({
 function seen(msg) {
   if (msg.method === "turn/start")
     return { input: msg.params?.input, model: msg.params?.model, effort: msg.params?.effort, runs: { model: msg.params?.model ?? thread.model, effort: msg.params?.effort ?? thread.effort, mode: thread.mode } };
-  if (msg.method === "thread/settings/update" || msg.method === "model/list") return { params: msg.params };
+  if (["thread/resume", "thread/settings/update", "model/list"].includes(msg.method)) return { params: msg.params };
   return {};
 }
 
@@ -119,7 +119,10 @@ function onMessage(msg) {
     reply(msg.id, { userAgent: "fake-skills", codexHome: process.env.CODEX_HOME ?? null });
     notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
   } else if (msg.method === "account/read") reply(msg.id, { account: { type: "fake" }, requiresOpenaiAuth: true });
-  else if (msg.method === "thread/start") {
+  else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    if (msg.method === "thread/resume" && msg.params?.threadId !== THREAD) {
+      return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "thread not found" } });
+    }
     thread.mode = "default";
     reply(msg.id, { thread: { id: THREAD }, model: thread.model, reasoningEffort: thread.effort, approvalPolicy: "never", sandbox: { type: "workspaceWrite", networkAccess: true } });
   }

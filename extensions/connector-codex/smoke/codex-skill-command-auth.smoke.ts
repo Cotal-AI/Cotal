@@ -404,14 +404,14 @@ try {
     check("a switch Codex refuses with an error answer is failed-precondition",
       verdict(codexSaidNo) === "failed-precondition/not-executed" && updates().length === sent + 1 && updates().at(-1)?.model === "fake-refused", [verdict(codexSaidNo), updates().slice(sent)]);
 
-    // An app-server restart starts a new thread on the launch config. The switch goes to it first.
+    // The restarted app-server resumes the thread and reapplies the switch before taking a turn.
     const kept = await call("set-model", { model: "fake-next", variant: "low" });
     const mark = fakeEntries().length;
     writeFileSync(`${fakeLog}.crash`, "");
     await until(() => fakeEntries().slice(mark).some((e) => e.method === "thread/settings/update"), 30_000);
     const tail = fakeEntries().slice(mark);
     const died = tail.findIndex((e) => e.ev === "died");
-    const restarted = tail.findIndex((e, i) => i > died && e.method === "thread/start");
+    const restarted = tail.findIndex((e, i) => i > died && e.method === "thread/resume" && e.params?.threadId === "t_skills");
     const reapplied = tail.findIndex((e, i) => i > restarted && e.method === "thread/settings/update");
     const firstTurn = tail.findIndex((e, i) => i > restarted && e.method === "turn/start");
     check("after the app-server crashes, the host sends the switch to the restarted thread before any turn/start",
@@ -479,16 +479,16 @@ try {
     check("a mode chosen at the TUI shows as pending plan on the next read, and moves options.seq",
       opt(tui, "collaboration-mode")?.pending === "plan" && (seqOf() ?? -1) > (seqBeforeTui ?? -1), [tui, seqBeforeTui, seqOf()]);
 
-    // The owner's mode survives an app-server restart: it is sent to the new thread before any turn.
+    // The owner's mode survives an app-server restart: it is reapplied before any turn.
     await call("set-option", { id: "collaboration-mode", value: "plan" });
     const mark2 = fakeEntries().length;
     writeFileSync(`${fakeLog}.crash`, "");
     await until(() => fakeEntries().slice(mark2).filter((e) => e.method === "thread/settings/update").length >= 2, 30_000);
     const tail2 = fakeEntries().slice(mark2);
-    const restarted2 = tail2.findIndex((e) => e.method === "thread/start");
+    const restarted2 = tail2.findIndex((e) => e.method === "thread/resume" && e.params?.threadId === "t_skills");
     const modeAgain = tail2.findIndex((e, i) => i > restarted2 && e.method === "thread/settings/update" && (e.params as { collaborationMode?: unknown })?.collaborationMode !== undefined);
     const firstTurn2 = tail2.findIndex((e, i) => i > restarted2 && e.method === "turn/start");
-    check("after a restart, the host sends the plan mode to the new thread before any turn/start",
+    check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
       restarted2 >= 0 && modeAgain > restarted2 && (firstTurn2 < 0 || firstTurn2 > modeAgain), tail2.map((e) => e.method ?? e.ev));
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
     const reborn2 = await optionsNow();

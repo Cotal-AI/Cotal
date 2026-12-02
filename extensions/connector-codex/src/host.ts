@@ -71,7 +71,7 @@ import { codexCommands } from "./commands.js";
 import { createCodexPrompts, followDriver, type CodexPrompts } from "./prompts.js";
 import type { CodexRecord } from "./agui-map.js";
 import { codexEventBindings, type CodexEventBinding } from "./codex-events.js";
-import { waitForRollout } from "./agui-rollout.js";
+import { findRollout, waitForRollout } from "./agui-rollout.js";
 import { startCotalMcp, MCP_SERVER_NAME, MCP_TOKEN_ENV, type CotalMcpEndpoint } from "./mcp.js";
 import { ASKING_THREAD, configOverrides, mcpOverrides, reasoningTurn } from "./codex-config.js";
 import { guardWidening, startRefusal } from "./fixed-options.js";
@@ -818,6 +818,9 @@ export async function runCodexHost(): Promise<void> {
     // death is our own SIGTERM coming back. Recovering from either would spawn a REPLACEMENT
     // app-server while the caller is exiting, and that listening child would outlive us.
     if (shuttingDown || driver.stopped) return;
+    // The primer can save the rollout before its reply reaches driver.start().
+    const openingThread = driver.thread;
+    if (!establishedThread && openingThread && findRollout(codexHome, openingThread)) establishedThread = openingThread;
     // FIRST, synchronously: the UI was attached to a listener that no longer exists, so its own
     // exit is imminent and is NOT an operator quit. Retiring it here (rather than after the
     // replacement is up) is what stops that exit from racing recovery into a full shutdown and
