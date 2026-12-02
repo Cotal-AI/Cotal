@@ -14,6 +14,7 @@ import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
 import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork } from "./saved-session-fork.js";
+import { reopenClaudePickerFork, retainClaudePickerFork } from "./retained-picker-fork.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
 import { buildStructuredLaunch, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
@@ -42,6 +43,7 @@ const PLUGIN_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SEAT_ENTRY = resolve(PLUGIN_ROOT, "dist", "seat.cjs");
 const STRUCTURED_ENTRY = resolve(PLUGIN_ROOT, "dist", "structured-host.cjs");
 const SAVED_SESSION_READER = resolve(PLUGIN_ROOT, "dist", "saved-session-reader.mjs");
+const ISOLATED_SESSION_HELPER = resolve(PLUGIN_ROOT, "dist", "structured-session-reader.mjs");
 /** Preserve the operator's documented native MCP switches without choosing new values. */
 const CLAUDE_MCP_KEYS = ["ENABLE_CLAUDEAI_MCP_SERVERS", "ENABLE_TOOL_SEARCH", "MCP_TIMEOUT", "MCP_CONNECTION_NONBLOCKING"] as const;
 
@@ -294,6 +296,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
     const approvedSnapshot = captureClaudeSavedSessionFork(opts, env);
+    const retainedPath = reopenClaudePickerFork(opts, env);
     // The private files this launch writes. The launcher that spawns the spec removes them once the
     // child has exited (core launch-artifacts).
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, so the
@@ -345,11 +348,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       args.push(...chosen.args);
       Object.assign(env, chosen.env);
 
-      // The picker uses the approved snapshot. Resolving by UUID in the native child could pick
-      // up a later save. Explicit ID and carried resumes still use the original native lookup.
-      const forkSource = approvedSnapshot === undefined ? opts.resume :
-        writeLaunchArtifact(artifacts, "cotal-claude-fork-", "snapshot.jsonl", approvedSnapshot);
-      if (forkSource) args.push("--resume", forkSource, "--fork-session");
+      if (opts.resume && approvedSnapshot === undefined && retainedPath === undefined)
+        args.push("--resume", opts.resume, "--fork-session");
       if (opts.carried) Object.assign(env, placeCarried(opts.carried.home, opts.carried.transcript, opts.resume, opts.carried.cwd, mcpServers[MCP_SERVER_NAME]!));
 
       // Opaque connector options → native `claude` flags, RAW passthrough: `key=value` renders
@@ -362,6 +362,10 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
         if (val === "") args.push(`--${k}`);
         else args.push(`--${k}`, val);
       }
+      // Publish only after launch setup has succeeded. Reopen the already-created native copy.
+      const fork = approvedSnapshot === undefined ? undefined : retainClaudePickerFork(opts, env, ISOLATED_SESSION_HELPER, approvedSnapshot);
+      const nativePath = fork?.path ?? retainedPath;
+      if (nativePath) args.push("--resume", nativePath);
 
       return {
         command: binary,
@@ -381,6 +385,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
         ...(opts.cwd ? { confirmBefore: CLAUDE_WORKSPACE_TRUST_REPLIES } : {}),
         control,
         ...(opts.carried ? { resumeRecordPath: carriedForkRecord(opts.carried.home) } : {}),
+        ...(fork ? { resumeRecordSource: fork.ref } : {}),
         ...(artifacts.length > 0 ? { artifacts } : {}),
       };
     } catch (e) {

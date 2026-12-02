@@ -31,6 +31,11 @@ export interface ClaudeLocalStore {
   readonly initialized: boolean;
 }
 
+/** A picker destination may be written only inside a project directory the host user controls. */
+export function ownsClaudeProject(info: BigIntStats): boolean {
+  return info.isDirectory() && Number(info.uid) === process.getuid?.() && (info.mode & 0o022n) === 0n;
+}
+
 /** Resolve only the pinned Linux layout with a plain project key. A custom key or a truncated
  * project key may resolve more than one directory. Do not guess which file Claude would open. */
 export function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeLocalStore | undefined {

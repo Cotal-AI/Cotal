@@ -444,6 +444,8 @@ try {
   if (nativeClaude) {
     const fixture = nativeClaude;
     const requests = fixture.requestCount();
+    const unsafe = await fixture.withGroupWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
+    cell("Claude owner: a group-writable project does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
     const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
     const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
     const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
@@ -494,6 +496,72 @@ try {
       prompt: `Reply with ${fixture.freshToken}. ECHO:${fixture.freshToken}` }, 90_000);
     cell("Claude owner: a fresh launch answers without inheriting the saved prefix", fresh.kind === "answered"
       && await until(() => fixture.hasFreshSession(), 450) && fixture.providerSawPrefix(fixture.freshToken, false) && await fixture.sourceUnchanged());
+    const idleName = "claude_idle_fork";
+    const beforeIdle = fixture.requestCount();
+    await call(launcher, "spawn", { ...launch, identity: idleName, resume: await relist() }, 90_000);
+    async function retainedRef(name: string): Promise<string> {
+      const out = await call(launcher, "inspect", { name });
+      const ref = out.kind === "answered" ? out.data.resume?.source : undefined;
+      assert.match(ref ?? "", /^cfr1_[A-Za-z0-9_-]{24}$/);
+      assert.ok(!JSON.stringify(out).includes(fixture.source));
+      return ref;
+    }
+    const usedRef = await retainedRef(claudeFork), idleRef = await retainedRef(idleName);
+    const idleText = await fixture.retainedText(idleRef);
+    cell("Claude recovery: the idle fork is on disk before a first turn", idleRef !== usedRef && idleText.length > 0 && fixture.requestCount() === beforeIdle);
+    const rejected = await core.submitAndFollowGoal(launcher.nc, a.space, "manager", launcher.issued, 45_000,
+      (signal) => invokeCommand(launcher.nc, a.space, launcher.service, "spawn",
+        { ...launch, identity: "claude_unrelated", resume: usedRef }, { deadlineMs: 30_000, signal }));
+    cell("Claude recovery: a new lifecycle cannot use the retained reference", !rejected.reply.ok &&
+      rejected.reply.error?.code === "failed" && /retained Claude fork.*missing or changed/.test(rejected.reply.error.message), rejected.reply.error);
+    const attempt = "retained-claude-cut";
+    const plan = await participant.manager.preparePreservation(attempt);
+    const entries = plan.inventory.agents.filter((row) => row.name === claudeFork || row.name === idleName);
+    assert.ok(plan.ok && entries.length === 2, "preservation did not prepare both Claude copies");
+    cell("Claude recovery: inventory records just the two new opaque references", entries.every(row =>
+      row.launch.forkSource === (row.name === claudeFork ? usedRef : idleRef)));
+    const watching = control.manager["ep"];
+    await watching.waitForPresenceSnapshot();
+    const live = (name: string) => watching.getRoster().some((row) => row.card.id === `${owner}.${name}` && row.status !== "offline");
+    assert.ok(await until(() => entries.every(({ name }) => live(name))), "both predecessor seats must be observed before the cut");
+    assert.ok((await participant.manager.commitPreservation(attempt)).ok, "fixture did not stop the original Manager children");
+    await fixture.hideOriginals();
+    await participant.manager.stop();
+    // The forced cut proves process exit but does not publish logical leave. Let the real broker
+    // presence age out instead of asking recovery to disregard a still-live row.
+    assert.ok(await until(() => entries.every(({ name }) => !live(name))), "predecessor presence did not expire after the cut");
+    participant = await nativeRemoteManager({ space: a.space, servers: fx.servers, root, exchangeUrl: service.publicUrl!, execution: "runtime", call: humanCall(token) });
+    const inventory = { ...plan.inventory, agents: entries };
+    const ownerAgain = await open("launcher");
+    for (const replace of [false, true]) {
+      const result = await fixture.withChangedFork(idleRef, replace, () => participant!.manager.resumePreserved(inventory));
+      const state = await call(ownerAgain, "inspect", { name: claudeFork });
+      cell(`Claude recovery: ${replace ? "replaced" : "missing"} native copy refuses without launching the batch`,
+        !result.ok && /retained Claude fork.*missing or changed/.test(result.error ?? "") && state.kind !== "answered" &&
+          entries.every(({ name }) => !live(name)), { error: result.error, state });
+    }
+    const restored = await participant.manager.resumePreserved(inventory);
+    cell("Claude recovery: Manager reopens both copies with the original profile history absent", restored.ok, { error: restored.error });
+    if (restored.ok) {
+      for (const entry of entries) {
+        const wasIdle = entry.name === idleName;
+        const ref = wasIdle ? idleRef : usedRef;
+        const state = await call(ownerAgain, "inspect", { name: entry.name });
+        cell(`Claude recovery: ${entry.name} keeps the same lifecycle and reference`, state.kind === "answered" &&
+          state.data.lifecycleUid === entry.identity.lifecycleUid && state.data.resume?.source === ref);
+        const marker = wasIdle ? "CLAUDE-OWNER-FIRST" : "CLAUDE-OWNER-CONTINUED";
+        const input = await invokeCommand(ownerAgain.nc, a.space, ownerAgain.service, "input", { text: `ECHO:${marker}` },
+          { deadlineMs: 30000, target: { mode: "owner", owner, actor: entry.name, lifecycleUid: entry.identity.lifecycleUid } });
+        cell(`Claude recovery: ${entry.name} writes a reply to the same native fork`, input.reply.ok &&
+          await until(() => fixture.retainedReply(ref, marker), 400) && (wasIdle || fixture.providerSawPrefix(marker, true)), input.reply.error);
+      }
+    }
+    await fixture.restoreSource();
+    const explicitMarker = "CLAUDE-OWNER-EXPLICIT";
+    const explicit = await call(ownerAgain, "spawn", { ...launch, identity: "claude_explicit", resume: fixture.source,
+      prompt: `ECHO:${explicitMarker}` }, 90_000);
+    cell("Claude owner: explicit native resume still forks the current source", explicit.kind === "answered" &&
+      await until(() => fixture.sawEditedPrefix(explicitMarker), 450) && await fixture.sourceUnchanged(), explicit.kind);
   }
   if (nativeHermes) {
     const fixture = nativeHermes;
