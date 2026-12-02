@@ -301,7 +301,7 @@ The envelope below applies to finite JSON output.
 ```
 
 This example shows a fresh installation before setup. `result.update` is a text summary of
-the local update state, such as `update status unknown` when no update check has been recorded.
+the local update state. It reads `update status unknown` when no check has been recorded or the cached version is malformed.
 The command does not check the registry. `result.reconciliation` describes whether local update
 records or extension versions need attention. It is `{"kind":"none"}` when there is nothing to
 reconcile. Other kinds include an `instruction` with the next step. `result.extensions` lists
