@@ -149,7 +149,18 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
         await rename(sourcePath, `${sourcePath}.held`);
         await rename(otherSourcePath, `${otherSourcePath}.held`);
       },
+      async restoreSource() { await rename(`${sourcePath}.held`, sourcePath); },
       async retainedText(ref: string) { return readFile(await retainedPath(ref), "utf8"); },
+      async retainedReply(ref: string, marker: string) {
+        const text = await readFile(await retainedPath(ref), "utf8");
+        return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).some((line) => {
+          const row = JSON.parse(line);
+          return row.type === "assistant" && JSON.stringify(row.message ?? null).includes(marker);
+        });
+      },
+      sawEditedPrefix(turn: string) {
+        return provider.requests().some((request) => request.last.includes(`ECHO:${turn}`) && request.text.includes(laterToken));
+      },
       async withChangedFork<T>(ref: string, replacement: boolean, run: () => Promise<T>): Promise<T> {
         const path = await retainedPath(ref), held = `${path}.held`;
         await rename(path, held);
