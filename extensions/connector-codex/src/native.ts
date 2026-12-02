@@ -94,7 +94,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     },
     async extensions(q) {
       const [plugins, skills] = await Promise.all([ask("plugin/installed", { cwds: [host().cwd] }), ask("skills/list", { cwds: [host().cwd] })]);
-      return pageOf(extensionRows(plugins, skills, (k, n) => idOf(`extensions:${k}`, n)), q, snapshot("extensions"));
+      const rows = extensionRows(plugins, skills, (k, n) => idOf(`extensions:${k}`, n));
+      // A config refresh can change the inventory without a skills/changed notification.
+      return pageOf(rows, q, idOf(snapshot("extensions"), JSON.stringify(rows)));
     },
     sessions: (q) => readSessions(q),
     async history(q) {

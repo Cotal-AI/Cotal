@@ -314,7 +314,9 @@ Codex OAuth callbacks.
 Skills are read-only in Cloud Session. Codex 0.172.0 stores enable and disable settings for a path
 in the Codex home. It can accept a write after the skill is removed, and a replacement at that
 path inherits the setting. The catalog can show a skill as disabled while an already attached
-thread still loads it when explicitly selected through Codex.
+thread still loads it when explicitly selected through Codex. Codex can refresh the inventory
+without a skill change notification. If the Extension rows change, a cursor from the earlier
+inventory is refused and the client must start again from the first page.
 
 ## Sandbox options
 

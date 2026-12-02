@@ -95,7 +95,7 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits`, `hooks` and `settings`. Codex 0.172.0 also lists `checkpoints`. Only `sessions` is writable, and a second owner connection reads the same.
 17. A restricted static observer cannot read Codex's native controls.
 18. The seat's own Cotal MCP server reads connected over HTTP with its tools, and no URL or token.
-19. The skills Codex lists match the skills `commands` runs, with no path, action or catalog plugin.
+19. The skills Codex lists match the skills `commands` runs, with no path, action or catalog plugin. On scripted Codex 0.172.0, Extensions pages share a revision until a disposable profile edit changes the inventory without a native notification. A fresh read has a new revision and the old cursor is refused, without a model request.
 20. The seat's own thread is the one current session, and its history pages back from the reply to the user's words. An unlisted session is `not-found`.
 21. Codex 0.172.0 starts with no conversation points, then lists two private points over two pages after two turns. Reads make no model request and offer no actions. Other builds refuse the view.
 22. The account carries no identity, limits are a percent or refused without a login, hooks and the selected configured settings are read-only, `rules` is refused, and a locked option still refuses a wider value. Reading the settings starts no turn.
