@@ -233,12 +233,23 @@ async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   if (!baseline.ok) return result(21, name, baseline.code === "unimplemented" ? "not-served" : "fail", refusal(baseline));
   if (!p.providerSaw) return result(21, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
   const tokens = [token("HERMES-POINT"), token("HERMES-POINT")];
-  for (const t of tokens) {
+  let refreshed = true;
+  const deltas: number[] = [];
+  for (const [i, t] of tokens.entries()) {
+    const before = p.mesh.nativeCounter?.(p.seat);
+    if (!before) return result(21, name, "fail", "the seat did not publish its native counter");
     const cursor = p.frames().length;
     const sent = await call(p, "turn", { text: p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`) });
     if (!sent.ok) return result(21, name, "fail", `fixture turn ${refusal(sent)}`);
     const reply = await until(() => p.frames().slice(cursor).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TEXT_MESSAGE_CONTENT" && String(e.delta ?? "").includes(t))), ctx.turnMs);
     if (!reply || !await until(() => idle(p), ctx.turnMs)) return result(21, name, "fail", "the turn did not reply and settle");
+    const advanced = await until(() => {
+      const after = p.mesh.nativeCounter?.(p.seat);
+      return after?.runtime === before.runtime && after.seq > before.seq ? after.seq : false;
+    }, 5_000);
+    const fresh = await read(p, "checkpoints");
+    refreshed &&= advanced === before.seq + 1 && fresh.ok && fresh.data.items.length === baseline.data.items.length + i + 1;
+    deltas.push((p.mesh.nativeCounter?.(p.seat)?.seq ?? -1) - before.seq);
   }
   const since = Date.now();
   const first = await read(p, "checkpoints", { limit: 1 });
@@ -255,8 +266,8 @@ async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     r.scope === "session" && r.sessionId === current.id && !r.actions.length && r.filesAffected === undefined) &&
     !tokens.some((t) => JSON.stringify(all.data).includes(t));
   const quiet = p.providerSaw(since).length === 0;
-  return result(21, name, paged && added && closed && quiet ? "pass" : "fail",
-    `two additional points ${added}; consistent pages ${paged}; closed current session rows ${closed}; no inference ${quiet}`);
+  return result(21, name, refreshed && paged && added && closed && quiet ? "pass" : "fail",
+    `two additional points ${added}; refresh counter increments ${deltas.join(",")}; consistent pages ${paged}; closed current session rows ${closed}; no inference ${quiet}`);
 }
 
 async function settingsAndWidening(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

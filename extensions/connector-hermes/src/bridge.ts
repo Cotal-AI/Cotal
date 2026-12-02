@@ -176,6 +176,8 @@ export interface BridgeServer {
   readonly nativeTasks?: boolean;
   /** The subscribed adapter confirmed it can read native Checkpoints. */
   readonly nativeCheckpoints?: boolean;
+  /** Watch the subscribed adapter for a completed operator turn once Checkpoints can be read. */
+  watchCheckpoints(changed: () => void): void;
   /** Send the owner's answer to an approval or a question to the subscribed adapter. False when
    *  none is. */
   answerPrompt(answer: { t: "approval_answer"; id: string; choice: string; reason?: string } | { t: "clarify_answer"; id: string; response: string }): boolean;
@@ -366,7 +368,16 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     });
   };
 
-  const desk = createTurnDesk(() => adapter, sendFrame, () => events.onIdle?.());
+  let checkpointChanged: (() => void) | undefined, checkpointPending = false;
+  const idle = (): boolean => adapter !== undefined && busy === 0 && desk.pending() === 0;
+  const maybeIdle = (): void => {
+    if (checkpointPending && idle()) {
+      checkpointPending = false;
+      checkpointChanged?.();
+    }
+    events.onIdle?.();
+  };
+  const desk = createTurnDesk(() => adapter, sendFrame, maybeIdle);
 
   agent.on("incoming", () => pump());
   // The Stop→idle batch flush (see the hook handle): an idle gateway has nothing in flight, so a
@@ -415,6 +426,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
         adapter = sock;
         adapterNativeTasks = frame.nativeTasks === true;
         adapterNativeCheckpoints = frame.nativeCheckpoints === true;
+        checkpointPending = false;
         awaitingId = undefined;
         busy = 0;
         pushes++;
@@ -434,7 +446,8 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
       case "busy":
         if (sock !== adapter || typeof frame.count !== "number") return;
         busy = frame.count;
-        if (busy === 0) events.onIdle?.();
+        if (adapterNativeCheckpoints && frame.checkpointsChanged === true) checkpointPending = true;
+        if (busy === 0) maybeIdle();
         return;
       case "answer":
       case "turn_taken":
@@ -527,9 +540,8 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     shutdownGateway() {
       if (adapter) sendFrame(adapter, { t: "shutdown" });
     },
-    idle() {
-      return adapter !== undefined && busy === 0 && desk.pending() === 0;
-    },
+    idle,
+    watchCheckpoints(changed) { checkpointChanged = changed; },
     answerPrompt(answer) {
       if (!adapter) return false;
       sendFrame(adapter, answer);

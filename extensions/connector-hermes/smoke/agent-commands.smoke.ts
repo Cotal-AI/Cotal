@@ -16,7 +16,7 @@ import { skipSuite } from "@cotal-ai/smoke-kit";
 import { startBridgeServer, type BridgeServer } from "../src/bridge.js";
 import { drainWhileIdle, hermesCommands } from "../src/commands.js";
 import { gatewayIdle } from "../src/hermes-hooks.js";
-import { bridgeKey, openBridge } from "./bridge-open.js";
+import { bridgeKey, openBridge, subscribeFrame } from "./bridge-open.js";
 
 if (process.platform === "win32") skipSuite("the Hermes connector is Unix-only");
 
@@ -109,7 +109,7 @@ interface Adapter {
 const FRAME_MS = 5_000;
 
 /** Connect and subscribe as the adapter; read the frames the sidecar sends, one at a time. */
-async function adapter(): Promise<Adapter> {
+async function adapter(nativeCheckpoints = false): Promise<Adapter> {
   const sock = connect(socketPath);
   await once(sock, "connect");
   const frames: Record<string, unknown>[] = [];
@@ -124,7 +124,8 @@ async function adapter(): Promise<Adapter> {
     }
     waiter?.();
   });
-  await openBridge(sock, key);
+  if (nativeCheckpoints) send(sock, { ...JSON.parse(subscribeFrame(key)), nativeCheckpoints: true });
+  else await openBridge(sock, key);
   const next = async (): Promise<Record<string, unknown>> => {
     const deadline = Date.now() + FRAME_MS;
     while (read >= frames.length) {
@@ -342,6 +343,33 @@ async function disconnect(a: Adapter): Promise<void> {
   check("with no adapter subscribed, the bridge is not idle", bridge!.idle() === false);
 }
 
+async function checkpointHints(a: Adapter): Promise<void> {
+  const atIdle: boolean[] = [];
+  bridge!.watchCheckpoints(() => atIdle.push(bridge!.idle()));
+  send(a.sock, { t: "busy", count: 0, checkpointsChanged: true });
+  await tick();
+  check("an adapter without Checkpoints cannot advance its hint", atIdle.length === 0);
+  const qualified = await adapter(true);
+  await tick();
+  try {
+    send(a.sock, { t: "busy", count: 0, checkpointsChanged: true });
+    const turn = settled(commands.turn!({ text: "pending", images: [] }));
+    const frame = await qualified.next();
+    send(qualified.sock, { t: "busy", count: 1, checkpointsChanged: true });
+    send(qualified.sock, { t: "busy", count: 0 });
+    await tick();
+    check("a superseded adapter cannot notify and an owned hint waits for the pending turn", atIdle.length === 0);
+    send(qualified.sock, { t: "turn_taken", id: frame.id });
+    await turn;
+    send(qualified.sock, { t: "busy", count: 0 });
+    await tick();
+    check("the dirty Checkpoints view notifies once when it is readable", atIdle.join() === "true", atIdle);
+    await disconnect(qualified);
+  } finally {
+    qualified.sock.destroy();
+  }
+}
+
 /** Run one section; one that throws, such as on a frame that never came, fails by name. */
 async function section(name: string, run: () => Promise<void>): Promise<void> {
   try {
@@ -365,7 +393,7 @@ try {
   await section("command dispatch", () => commandDispatch(a));
   await section("the busy gate", () => busyGate(a));
   await section("a turn the gateway gave up on", () => gaveUp(a));
-  await section("disconnect", () => disconnect(a));
+  await section("scoped checkpoint hints and disconnect", () => checkpointHints(a));
 } finally {
   await bridge.close();
   rmSync(dir, { recursive: true, force: true });

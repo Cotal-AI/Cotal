@@ -295,6 +295,7 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
     ...(opts.managedProfile ? { actions: WRITES, act } : {}),
     watchNative(changed) {
       notify = changed;
+      if (opts.managedProfile) bridge()?.watchCheckpoints(changed);
     },
     read(query) {
       const reader = readers[query.kind];

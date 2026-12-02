@@ -275,12 +275,14 @@ class CotalAdapter(BasePlatformAdapter):
         chat_id = str(getattr(event.source, "chat_id", ""))
         streams.turn_done(self._client, chat_id)
         clarify.turn_done(self._client, chat_id)
-        wake = getattr(event.source, "chat_id", None) == OPERATOR_CHAT and journal.operator_done(ended)
+        operator = chat_id == OPERATOR_CHAT
+        wake = operator and journal.operator_done(ended)
         if key and journal.processing_done(key, ended):
             wake = True
         if wake:
             await asyncio.to_thread(hooks.journal_wake)
-        self._client.busy(len(self._busy))
+        # Hermes has persisted this turn before calling the processing completion hook.
+        self._client.busy(len(self._busy), checkpoints_changed=entry is not None and operator and ended == "success")
 
     def _set_busy(self, event: MessageEvent, key: Optional[str]) -> None:
         self._busy[id(event)] = (event.source, key)
