@@ -209,6 +209,10 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   }
   if (args.values["recreate-membership-store"] === true && (args.values.file !== undefined || args.values.restore !== undefined))
     throw new CommandFailure("refused", "USAGE_INVALID", `--recreate-membership-store cannot be combined with ${args.values.file !== undefined ? "--file/-f" : "--restore"}; nothing was started`, { remedy: "run `cotal up --space <space> --recreate-membership-store` on its own first" });
+  validateUpRootAndStore(args, presentation, beforeRestore);
+}
+
+function validateUpRootAndStore(args: ParsedArgs, presentation: ReturnType<typeof presentationOf>, beforeRestore: boolean): void {
   if (args.values.root !== undefined) preparedUpRoot(String(args.values.root));
   else if (!(args.values.file && args.values["dry-run"] === true)) {
     const omitFormat = args.values.file && presentation !== "rich" ? `, but omit --${presentation}` : "";
