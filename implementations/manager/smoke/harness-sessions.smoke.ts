@@ -444,6 +444,8 @@ try {
   if (nativeClaude) {
     const fixture = nativeClaude;
     const requests = fixture.requestCount();
+    const unsafe = await fixture.withGroupWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
+    cell("Claude owner: a group-writable project does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
     const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
     const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
     const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];

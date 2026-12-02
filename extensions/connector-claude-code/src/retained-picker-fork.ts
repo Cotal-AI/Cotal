@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, ope
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly, type LaunchOpts } from "@cotal-ai/core";
-import { claudeLocalStore, isClaudeSessionId, MAX_CLAUDE_FORK_BYTES } from "./saved-session-record.js";
+import { claudeLocalStore, isClaudeSessionId, MAX_CLAUDE_FORK_BYTES, ownsClaudeProject } from "./saved-session-record.js";
 
 const RETAINED_REF = /^cfr1_[A-Za-z0-9_-]{24}$/;
 const READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -57,8 +57,7 @@ function withProject<T>(opts: LaunchOpts, env: NodeJS.ProcessEnv,
   if (!store?.initialized) throw new Error("missing Claude project store");
   const fd = openSync(store.project, READ_FLAGS | constants.O_DIRECTORY);
   try {
-    const info = fstatSync(fd, { bigint: true });
-    if (Number(info.uid) !== process.getuid?.() || (info.mode & 0o022n) !== 0n) throw new Error("unowned Claude project store");
+    if (!ownsClaudeProject(fstatSync(fd, { bigint: true }))) throw new Error("unowned Claude project store");
     const pinned = `/proc/self/fd/${fd}`;
     const assertCurrent = () => {
       if (realpathSync(pinned) !== store.project || realpathSync(cwd) !== cwd || claudeLocalStore(cwd, env)?.identity !== store.identity)

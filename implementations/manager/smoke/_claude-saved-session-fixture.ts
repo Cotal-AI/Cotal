@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { copyFile, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import type { Connector } from "@cotal-ai/core";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -77,6 +77,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   };
   try {
     await seedInteractiveClaude({ bin, cwd, profile, model, id: source, token: sourceToken, env: { ...childEnv, ...profileEnv } });
+    await chmod(project, 0o700);
     const sourcePath = join(project, `${source}.jsonl`);
     const hash = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
     const before = await hash(sourcePath);
@@ -90,7 +91,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     };
     const otherProfile = join(await realpath(root), "other-claude-profile");
     const otherProject = join(otherProfile, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
-    await mkdir(otherProject, { recursive: true });
+    await mkdir(otherProject, { recursive: true, mode: 0o700 });
     const otherSourcePath = join(otherProject, `${source}.jsonl`);
     await copyWithMtime(otherSourcePath);
 
@@ -164,6 +165,11 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
         const dirs = await Promise.all([readdir(project), readdir(otherProject)]);
         return dirs.every((names) => names.filter((name) => name.endsWith(".jsonl")).join() === `${source}.jsonl`)
           && await hash(sourcePath) === before && await hash(otherSourcePath) === before;
+      },
+      async withGroupWritableProject<T>(run: () => Promise<T>): Promise<T> {
+        await chmod(project, 0o770);
+        try { return await run(); }
+        finally { await chmod(project, 0o700); }
       },
       async withOtherProfile<T>(run: () => Promise<T>): Promise<T> {
         process.env.CLAUDE_CONFIG_DIR = otherProfile;

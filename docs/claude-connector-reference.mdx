@@ -1237,7 +1237,8 @@ into the mesh. It **forks**: Claude mints a *new* session id from that transcrip
 original is untouched.
 
 The local saved-session picker on Linux with Claude Code 2.1.332 lists sessions with transcripts
-up to 4 MiB. The connector checks the approved directory, store and revision, then creates the
+up to 4 MiB from a project store writable only by the host user. The connector checks the
+approved directory, store and revision, then creates the
 new native fork before any model turn. If the source changed before copying, list it again.
 Manager recovery reopens that fork, including one that never took a turn. A missing or replaced
 copy is refused without forking the original again.
