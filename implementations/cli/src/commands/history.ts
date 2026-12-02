@@ -42,7 +42,7 @@ import { brokerStoreWrite, storeDamageNotice } from "../lib/broker-store-health.
 import { scriptLine } from "../watch-data.js";
 import { registryFailure } from "../lib/registry-errors.js";
 import { displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { terminalText } from "../lib/terminal-text.js";
 
 const dmsFlag = { name: "dms", type: "boolean", description: "read all accessible channels and DMs (needs a DM read grant). With clear, also clear DMs" } as const;
@@ -716,7 +716,10 @@ function openLive(ep: CotalEndpoint, conn: Connection, channel: string | undefin
         process.exitCode = exitCode(failure.outcome, failure.code);
       }
       if (presentation === "json") writeStreamRecord(streamRecord("history", "end", target, { reason: failure ? "refused" : ended ?? "stopped" }));
-      if (!failure && ended) process.exitCode = ended === "interrupted" ? 130 : 143;
+      if (!failure && ended) {
+        process.exitCode = ended === "interrupted" ? 130 : 143;
+        recordTelemetryError(ended === "interrupted" ? "history follow ended after SIGINT" : "history follow ended after SIGTERM");
+      }
     },
   };
 }

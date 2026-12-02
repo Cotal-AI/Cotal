@@ -55,7 +55,7 @@ import {
   unicastSubject,
   type ChannelRegistryRead,
 } from "@cotal-ai/core";
-import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
+import { awaitBrokerReady, createSuite, killAndAwaitExit, openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, clearCurrent, recordMesh, removeMesh, saveSpaceAuth, setCurrent } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
@@ -476,8 +476,8 @@ async function checkGreekSigmaHistory(): Promise<void> {
 }
 
 /** A follow child: its stdout lines as they arrive, and a way to wait for one. */
-function follow(args: string[]) {
-  const child = spawn(process.execPath, [BIN, ...args], { cwd: shell, env: isolatedEnv, stdio: ["ignore", "pipe", "pipe"] });
+function follow(args: string[], env = isolatedEnv) {
+  const child = spawn(process.execPath, [BIN, ...args], { cwd: shell, env, stdio: ["ignore", "pipe", "pipe"] });
   const lines: string[] = [];
   let buffered = "";
   let stderr = "";
@@ -572,6 +572,7 @@ async function checkFollowResume(alice: CotalEndpoint, bob: CotalEndpoint, times
 
 const endpoints: CotalEndpoint[] = [];
 let provisioner: CotalEndpoint | undefined;
+let signalIntake: Awaited<ReturnType<typeof openTelemetryIntake>> | undefined;
 try {
   for (const s of [servers, openServers]) {
     let ready = false;
@@ -895,7 +896,9 @@ try {
   }
 
   // ── --follow ────────────────────────────────────────────────────────────────────────────────────
-  const f = follow(["history", "general", "--since", "0", "--follow", "--json"]);
+  signalIntake = await openTelemetryIntake();
+  const measured = { ...isolatedEnv, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: signalIntake.url };
+  const f = follow(["history", "general", "--since", "0", "--follow", "--json"], measured);
   const snap = await f.until((l) => l.includes('"type":"snapshot"'));
   const records = () => f.lines.map((l) => JSON.parse(l) as { schemaVersion: number; stream: string; type: string; data: { text?: string; reason?: string; items?: Item[] } });
   check("--follow --json starts with one snapshot record of the window", snap && records()[0]?.type === "snapshot" && records()[0]?.stream === "history" && records()[0]?.schemaVersion === 1 && records()[0]?.data.items?.length === 3, { lines: f.lines.slice(0, 2), stderr: f.stderr() });
@@ -943,13 +946,18 @@ try {
     timedSnap && timedEvent && timedEvents.map((r) => r.data.text).join() === "after the cutoff", timed.lines);
   await checkFollowResume(alice, bob, midpoint);
 
-  const fp = follow(["history", "--follow", "--plain", "--grep", "plain"]);
+  const fp = follow(["history", "--follow", "--plain", "--grep", "plain"], measured);
   await fp.until((l) => /replay to new members/.test(l));
   await bob.multicast("a plain line", { channel: "ops" });
   await alice.multicast("filtered out", { channel: "general" });
   const shownLine = await fp.until((l) => l.includes("a plain line"));
-  fp.child.kill("SIGINT");
-  await fp.exited;
+  fp.child.kill("SIGTERM");
+  const plainExit = await fp.exited;
+  for (const [signal, status, expected] of [["SIGINT", code, 130], ["SIGTERM", plainExit, 143]] as const) {
+    const event = signalIntake.received.find(row => row.event === "command" && row.command === "history" && row.exitCode === expected);
+    check(`history follow records its handled ${signal} without a stack`, status === expected && event?.outcome === "error" && event.errorCode === null &&
+      event.errorMessage === `history follow ended after ${signal}` && event.errorStack === null);
+  }
   // A followed line is written as watch --plain writes one: [space] time, sender, destination, text.
   const scriptShape = (l: string, sender: string, destination: string, text: string) => new RegExp(`^\\[${space}\\] \\d\\d:\\d\\d:\\d\\d  ${sender}  ${destination}  ${text}$`).test(l);
   check("--follow --plain appends each matching message as a line in watch --plain's form", shownLine && fp.lines.some((l) => scriptShape(l, "bob", "#ops", "a plain line")) && !fp.lines.some((l) => l.includes("filtered out")), fp.lines.slice(-4));
@@ -1836,6 +1844,7 @@ try {
   await checkEventShapedChannelHistory();
   await checkGreekSigmaHistory();
 } finally {
+  signalIntake?.server.close();
   for (const ep of endpoints) await ep.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});
   await killAndAwaitExit(broker);
