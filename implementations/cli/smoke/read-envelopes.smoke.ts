@@ -158,7 +158,7 @@ const generalTargetRemedy = "sign in to Cotal Cloud with `cotal login`, run `cot
   check("JSON watch offers a runnable JSON inventory for an unknown space before ending the stream",
     watch.status === 2 && records.length === 2 && records[0]?.type === "error" && records[0].data.code === "TARGET_NOT_FOUND" &&
     records[1]?.type === "end" && records[1].data.reason === "setup-failed" && listed?.status === 0 && listed.envelope?.command === "space", shown(watch));
-  for (const request of [["space", "show", "nope"], ["who", "--space", "nope"], ["send", "-t", "peer", "message", "--space", "nope"]]) {
+  for (const request of [["space", "show", "nope"], ["who", "--space", "nope"], ["send", "-t", "peer", "message", "--space", "nope"], ["service", "remove", "fixture", "--space", "nope", "--yes"]]) {
     const refusal = run([...request, "--json"], noLauncher);
     const printed = /`([^`]+ space --json)`$/.exec(refusal.envelope?.error?.remedy ?? "")?.[1];
     const list = printed && run(printed, noLauncher);
