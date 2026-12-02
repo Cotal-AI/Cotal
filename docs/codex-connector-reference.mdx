@@ -300,6 +300,11 @@ A background process can exit without a notification. When the task list changes
 an earlier Tasks page is refused and the client must read from the first page again.
 A read Codex refuses or does not answer is `unavailable`, never an empty list.
 
+Cloud Session does not offer Archive or Unarchive for Codex 0.172.0. Codex applies these
+operations to the selected thread and its spawned descendants. Archiving can interrupt an
+active child that the ordinary session list does not show. The request cannot limit either
+operation to the selected thread.
+
 Background commands are read-only in Cloud Session. Codex 0.172.0 lists both a command's item ID
 and its process ID, but the native Stop request only accepts the thread and process ID. Codex
 can reuse the process ID after a command exits, so a fresh list read cannot guarantee that Stop
