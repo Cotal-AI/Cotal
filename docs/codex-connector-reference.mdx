@@ -278,7 +278,8 @@ No field copies a native path, URL, command, thread id, email address or workspa
 Free text is shown as Codex or the user wrote it: a session title from Codex's preview of the session's first message, a goal's objective, and a skill's or plugin's description.
 An MCP server or hook whose config layer the agent cannot place is not listed. The MCP view reads
 up to 256 native server entries. If Codex reports more entries, the read fails rather than showing
-a partial list.
+a partial list. A local config edit can change the MCP rows without sending a refresh hint. If
+that happens, the next read using an earlier cursor is refused. Read from the first page again.
 On Codex 0.172.0, Hooks shows what the running thread has loaded. Editing `hooks.json` alone
 does not change that view. After Codex reloads its configuration, read from the first page again
 if the previous cursor is refused.
