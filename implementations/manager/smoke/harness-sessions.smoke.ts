@@ -35,6 +35,7 @@ const { startHostedAuthFixture } = await import("../../auth/smoke/_hosted-auth-f
 const { bootDeliveryDaemon } = await import("./_boot-delivery.js");
 const { nativeRemoteManager } = await import("./_native-remote-manager.js");
 const { claudeSavedSessionFixture } = await import("./_claude-saved-session-fixture.js");
+const { hermesSavedSessionFixture } = await import("./_hermes-saved-session-fixture.js");
 const { remoteManagerClient, managerClusterArtifacts } = await import("../dist/index.js");
 const managerClusterDocument = () => managerClusterArtifacts().document;
 await import("../../runtime/dist/index.js");
@@ -65,6 +66,7 @@ const project = join(fx.dir, "project"), elsewhere = join(fx.dir, "elsewhere"), 
 for (const dir of [join(root, ".cotal", "agents"), controlRoot, join(otherRoot, ".cotal", "agents"), project, elsewhere, store]) mkdirSync(dir, { recursive: true });
 const cwd = realpathSync(project);
 const claudeFork = "claude_fork", claudeFresh = "claude_fresh";
+const hermesFork = "hermes_saved_fork";
 writeFileSync(join(root, ".cotal", "agents", "forker.md"), "---\nname: forker\nagent: sessions-probe\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 writeFileSync(join(root, ".cotal", "agents", "plainer.md"), "---\nname: plainer\nagent: sessions-plain\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n");
 
@@ -146,6 +148,7 @@ let participant: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let other: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let control: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let nativeClaude: Awaited<ReturnType<typeof claudeSavedSessionFixture>> | undefined;
+let nativeHermes: Awaited<ReturnType<typeof hermesSavedSessionFixture>> | undefined;
 const callers: Awaited<ReturnType<typeof connect>>[] = [];
 try {
   const claudeBin = process.env.COTAL_SMOKE_CLAUDE_SAVED_SESSIONS;
@@ -156,6 +159,12 @@ try {
   } else {
     console.log("SKIP Claude saved-session owner smoke: COTAL_SMOKE_CLAUDE_SAVED_SESSIONS is unset or empty");
   }
+  const hermesUv = process.env.COTAL_SMOKE_HERMES_SAVED_SESSIONS;
+  if (hermesUv) {
+    await import("../../../extensions/connector-hermes/dist/index.js");
+    nativeHermes = await hermesSavedSessionFixture(hermesUv, fx.dir, cwd, realpathSync(elsewhere));
+    writeFileSync(join(root, ".cotal", "agents", `${hermesFork}.md`), `---\nname: ${hermesFork}\nagent: hermes\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
+  } else console.log("SKIP Hermes saved-session owner smoke: COTAL_SMOKE_HERMES_SAVED_SESSIONS is unset or empty");
   await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
   delivery = await bootDeliveryDaemon({ space: a.space, servers: fx.servers, auth: a.auth, reloadStoreIdentity: a.store.identity });
   service = await startAuthService({ context: { accountPublicKey: a.accountPublicKey, lifecycleUid: mintLifecycleUid() }, space: a.space, servers: fx.servers, stateDir: a.stateDir, store: a.store, storeIdentity: a.store.identity, publicFace: { port: 0, trustedProxy: false }, platformControl: { observeAssignment: async () => assignment } });
@@ -482,6 +491,40 @@ try {
     cell("Claude owner: a fresh launch answers without inheriting the saved prefix", fresh.kind === "answered"
       && await until(() => fixture.hasFreshSession(), 450) && fixture.providerSawPrefix(fixture.freshToken, false) && await fixture.sourceUnchanged());
   }
+  if (nativeHermes) {
+    const fixture = nativeHermes;
+    const list = (dir = cwd) => call(launcher, "harness-sessions", { agent: "hermes", cwd: dir });
+    const rowsOf = (listed: Outcome) => listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
+    const read = await list();
+    const rows = rowsOf(read);
+    const handle = rows[0]?.handle;
+    const offered = typeof handle === "string" && /^ncs1_[A-Za-z0-9_-]{24,96}$/.test(handle);
+    cell("Hermes owner: exact directory lists only one closed session under an opaque handle", offered && rows.length === 1 &&
+      rows[0].title === "Saved Hermes session" && Object.keys(rows[0]).sort().join() === "handle,state,title,updatedAt" &&
+      ![fixture.nativeId, fixture.profile, fixture.sourceText, cwd, "Fixture source prompt"].some((secret) => JSON.stringify(read).includes(secret)), read);
+    if (offered) {
+      const foreign = rowsOf(await list(elsewhere));
+      cell("Hermes owner: the other directory independently lists its own session", foreign.length === 1 && foreign[0].title === "Foreign fixture");
+      const launch = { name: hermesFork, cwd, model: fixture.model, events: false, resume: handle };
+      const requests = fixture.requestCount();
+      await refusedSpawn("Hermes owner: another caller cannot redeem the handle", second, launch, /issued to another caller/);
+      await refusedSpawn("Hermes owner: another directory cannot redeem the handle", launcher, { ...launch, cwd: elsewhere }, /listed for another directory/);
+      await fixture.changeSource();
+      await refusedSpawn("Hermes owner: a stale record cannot be forked", launcher, launch, /changed or is gone since it was listed/);
+      const source = await fixture.fingerprint();
+      const relisted = rowsOf(await list());
+      const freshHandle = relisted[0]?.handle;
+      cell("Hermes owner: refusing and listing starts no model", typeof freshHandle === "string" && freshHandle !== handle && fixture.requestCount() === requests);
+      const marker = "HERMES-SAVED-FORK";
+      const fork = await call(launcher, "spawn", { ...launch, resume: freshHandle, prompt: `Reply with ${marker}. ECHO:${marker}` }, 90_000);
+      cell("Hermes owner: the saved handle starts a new seat and carries the saved prefix", fork.kind === "answered" &&
+        fork.data.name === hermesFork && await until(() => fixture.sawPrefix(marker), 450), { kind: fork.kind, providerRequests: fixture.requestCount() - requests });
+      const inspected = await call(launcher, "inspect", { name: hermesFork });
+      cell("Hermes owner: inspection reports only a local fork reference", inspected.kind === "answered" &&
+        /^hfr1_[A-Za-z0-9_-]{24}$/.test(inspected.data.resume?.source) && !JSON.stringify(inspected.data.resume).includes(fixture.nativeId), inspected);
+      cell("Hermes owner: the approved source database stayed unchanged by the fork", await fixture.fingerprint() === source);
+    }
+  }
 } catch (error) {
   failed++; console.log(`FAIL fixture: ${(error as Error).stack}`);
 } finally {
@@ -489,8 +532,10 @@ try {
   try {
     await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
   } finally {
-    try { await nativeClaude?.close(); } finally {
-      try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
+    try { await nativeHermes?.close(); } finally {
+      try { await nativeClaude?.close(); } finally {
+        try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
+      }
     }
   }
 }

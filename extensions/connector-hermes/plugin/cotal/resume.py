@@ -25,8 +25,9 @@ import sqlite3
 import stat
 import sys
 import uuid
-from datetime import datetime
-from importlib.metadata import version
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -36,6 +37,7 @@ SOURCE_CHANGED = "the Hermes saved session changed; list it again"
 DESTINATION_OWNED = "this Hermes seat already holds a database; choose a fresh name"
 RETAINED_MISSING = "the retained Hermes fork is missing or changed; launch a fresh fork"
 FORK_REF = re.compile(r"hfr1_[A-Za-z0-9_-]{24}\Z")
+SOURCE_SESSIONS_MAX = 16
 SOURCE_ROWS_MAX = 1024
 SOURCE_BYTES_MAX = 4 * 1024 * 1024
 
@@ -122,38 +124,74 @@ def _revision(src: Any, source_id: str, row: dict) -> str:
     return revision.hexdigest()
 
 
-def read_bound_source(source_home: str, source_id: str, cwd: str, approved: dict | None = None) -> tuple[dict, dict, list]:
-    """Read an exact directory and revision in the same SQLite snapshot as the copied transcript."""
+@contextmanager
+def _bound_database(source_home: str, cwd: str):
+    try:
+        qualified = sys.platform == "linux" and version("hermes-agent") == "0.19.0"
+    except PackageNotFoundError:
+        qualified = False
+    if not qualified:
+        raise LookupError("this Hermes build does not support a bound saved-session fork")
     from hermes_state import SessionDB
 
-    if sys.platform != "linux" or version("hermes-agent") != "0.19.0":
-        raise LookupError("this Hermes build does not support a bound saved-session fork")
-    if not Path(cwd).is_absolute():
+    if not Path(cwd).is_absolute() or not Path(source_home).is_absolute():
         raise LookupError(SOURCE_CHANGED)
     path = Path(source_home) / "state.db"
     try:
         resolved, store = _source_identity(path)
-        if approved is not None and approved.get("store") != store:
-            raise LookupError(SOURCE_CHANGED)
         # SessionDB builds a file URI internally. Encode the filename before handing it over.
         src = SessionDB(db_path=quote(str(resolved), safe="/"), read_only=True)
         try:
             src._conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SOURCE_BYTES_MAX)
             src._conn.execute("BEGIN")
-            row = src.get_session(source_id)
-            if not row or row.get("cwd") != cwd:
+            yield src, store
+            if _source_identity(path) != (resolved, store):
                 raise LookupError(SOURCE_CHANGED)
-            binding = {"cwd": cwd, "store": store, "revision": _revision(src, source_id, row)}
-            if approved is not None and binding != approved:
-                raise LookupError(SOURCE_CHANGED)
-            history = src.get_messages_as_conversation(source_id)
-            if not history or _source_identity(path) != (resolved, store):
-                raise LookupError(SOURCE_CHANGED)
-            return binding, row, history
         finally:
             src.close()
     except (OSError, sqlite3.Error) as exc:
         raise LookupError(SOURCE_CHANGED) from exc
+
+
+def list_bound_sources(source_home: str, cwd: str) -> dict:
+    """List closed CLI records without the workspace match or previews of Hermes's CLI list."""
+    with _bound_database(source_home, cwd) as (src, store):
+        rows = src._conn.execute(
+            "SELECT * FROM sessions WHERE source = 'cli' AND cwd = ? AND ended_at IS NOT NULL "
+            "AND archived = 0 AND message_count > 0 ORDER BY ended_at DESC, id LIMIT ?",
+            (cwd, SOURCE_SESSIONS_MAX),
+        )
+        sessions = []
+        for raw in rows:
+            row = dict(raw)
+            try:
+                rev = _revision(src, row["id"], row)
+            except LookupError:
+                continue  # Too large or no active transcript. It cannot be selected.
+            item = {"id": row["id"], "title": row["title"] or "Untitled session", "revision": rev, "state": "saved"}
+            try:
+                item["updatedAt"] = datetime.fromtimestamp(row["ended_at"], timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+            sessions.append(item)
+        return {"supported": True, "store": store, "sessions": sessions}
+
+
+def read_bound_source(source_home: str, source_id: str, cwd: str, approved: dict | None = None) -> tuple[dict, dict, list]:
+    """Read an exact directory and revision in the same SQLite snapshot as the copied transcript."""
+    with _bound_database(source_home, cwd) as (src, store):
+        if approved is not None and approved.get("store") != store:
+            raise LookupError(SOURCE_CHANGED)
+        row = src.get_session(source_id)
+        if not row or row.get("cwd") != cwd:
+            raise LookupError(SOURCE_CHANGED)
+        binding = {"cwd": cwd, "store": store, "revision": _revision(src, source_id, row)}
+        if approved is not None and binding != approved:
+            raise LookupError(SOURCE_CHANGED)
+        history = src.get_messages_as_conversation(source_id)
+        if not history:
+            raise LookupError(SOURCE_CHANGED)
+        return binding, row, history
 
 
 def reopen_fork(seat_home: str, reference: str, cwd: str) -> dict:
@@ -313,6 +351,8 @@ def seed_chat(store: Any, source: Any, fork_id: str) -> bool:
 
 
 def _launch_request(args: list[str]) -> dict:
+    if len(args) == 3 and args[0] == "list-bound":
+        return list_bound_sources(args[1], args[2])
     if len(args) != 4:
         raise LookupError("invalid Hermes fork request")
     mode, home, source, target = args
