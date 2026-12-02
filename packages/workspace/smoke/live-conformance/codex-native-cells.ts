@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { NativeActionOutput } from "@cotal-ai/core";
 import { call, cell, idle, nativeRead, nativeUnavailable, notServed, steerKey, token, turnFor, until, type Cell, type CellResult, type PiRead, type SeatProbe } from "./cells.js";
+import { codexExtensionCursorProof } from "./codex-extension-cells.js";
 
 const KINDS = "mcp,extensions,sessions,history,tasks,accounts,limits,hooks,settings";
 
@@ -58,6 +59,7 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
     const text = JSON.stringify(ext.data);
     const noPaths = !text.includes(ctx.cwd) && !text.includes(".cotal") && !text.includes("SKILL.md");
     const ok = skills.length > 0 && commands === skills.filter((s) => s.enabled !== false).length && closed && noPaths;
+    if (ok && p.providerSaw && ctx.codexCheckpointsExpected) return codexExtensionCursorProof(ctx);
     return cell(19, "native extensions", ok ? "pass" : "fail", `${skills.length} skills (commands lists ${commands}), ${rows.length - skills.length} installed plugins; no action or catalog row ${closed}; no path ${noPaths}`);
   }],
   20: ["Codex sessions and the seat's saved history", async (p, ctx) => codexHistoryProof(p, ctx)],
