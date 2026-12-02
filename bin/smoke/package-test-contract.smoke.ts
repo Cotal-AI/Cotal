@@ -33,6 +33,7 @@ const WORKSPACE_PACKAGE_DIRS = {
   "@cotal-ai/connector-opencode": "extensions/connector-opencode",
   "@cotal-ai/herdr": "extensions/herdr",
   "@cotal-ai/orca": "extensions/orca",
+  "@cotal-ai/paseo": "extensions/paseo",
   "@cotal-ai/smoke-kit": "packages/smoke-kit",
   "@cotal-ai/tmux": "extensions/tmux",
   "@cotal-ai/delivery": "implementations/delivery",
