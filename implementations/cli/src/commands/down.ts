@@ -144,7 +144,9 @@ export function validateDownArguments(args: ParsedArgs): void {
   for (const flag of ["file", "run"] as const) {
     const value = args.values[flag];
     if (typeof value === "string" && !value.trim())
-      throw new CommandFailure("refused", "USAGE_INVALID", `--${flag} is empty, so it names no ${flag === "file" ? "manifest" : "deployment run"}; nothing was stopped or written`, { remedy: `name a ${flag === "file" ? "manifest with --file <cotal.yaml>" : "deployment with --run <id>"}, or omit --${flag} to stop the folder's stack` });
+      throw new CommandFailure("refused", "USAGE_INVALID", `--${flag} is empty, so it names no ${flag === "file" ? "manifest" : "deployment run"}; nothing was stopped or written`, {
+        remedy: `name a ${flag === "file" ? "manifest with --file <cotal.yaml>" : "deployment with --run <id>"}${args.values["dry-run"] === true ? "; keep --dry-run to preview it" : ""}`,
+      });
   }
   if (args.positionals.length) {
     for (const name of args.positionals) localRecordName(name);

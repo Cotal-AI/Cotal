@@ -497,6 +497,8 @@ cotal down -f <cotal.yaml> | --run <id> [--dry-run]
 
 On a legacy stack, `down` refuses `--store-dir` or `--session-store` without `--preserve-state` in text, plain, and JSON output. Nothing is stopped.
 
+If `--file` or `--run` has an empty value, supply the intended manifest path or run ID. Keep `--dry-run` on a preview. Dropping the selector can target the whole stack.
+
 A legacy ledger preview selects the saved ledger by the manifest's source hash. If a ledger preview or teardown refuses `--json` or `--plain`, omit only the output flag. Keep the original file or run ID and keep `--dry-run` on a preview.
 It does not reload launch-time persona files, so a missing persona does not prevent that preview. When this
 root records a stack without an additive ledger, file-form apply refuses `UNSUPPORTED` and
