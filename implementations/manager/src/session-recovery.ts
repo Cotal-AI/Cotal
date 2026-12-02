@@ -106,10 +106,32 @@ export class SessionRecovery {
   }
 
   /** Upgrade bridge: inventories written before sessionId existed can still resume exactly after
-   *  the old Pi seat has loaded the new extension once and written its lifecycle-keyed state file. */
+   *  the old Pi seat has loaded the new extension once and written its lifecycle-keyed state file.
+   *  It is Pi's bridge, keyed on the connector's own name: a continuation-capable connector that
+   *  keeps no pointer of its own has no session to prove, so it refuses rather than resume fresh.
+   *  A connector's recorded pointer file is consulted first, because it is the seat's own proof
+   *  of the session it ran. */
   retainedSessionId(entry: ManagerResumeAgent, connector: Connector): string | undefined {
     if (entry.launch.sessionId) return entry.launch.sessionId;
     if (!connector.supportsSessionContinuation) return undefined;
+    const statePath = entry.launch.sessionStatePath;
+    if (statePath) {
+      try {
+        const state = this.readSessionStatePath(statePath);
+        if (state.status === "prompt")
+          throw new Error(`${state.connector} is waiting at prompt ${JSON.stringify(state.prompt)} for directory ${JSON.stringify(state.cwd)}`);
+        return state.sessionId;
+      } catch (error) {
+        throw new Error(
+          `retained ${connector.name} agent ${entry.name} recorded session state ${statePath} that cannot be read ` +
+            `(${rejectionText(error)}); refusing to resume fresh and lose its context`,
+        );
+      }
+    }
+    if (connector.name !== "pi" && connector.name !== "smoke-pi-recovery")
+      throw new Error(
+        `retained ${connector.name} agent ${entry.name} has no sessionId in its older inventory; refusing to resume fresh and lose its context`,
+      );
     const path = join(this.config.workspaceRoot, ".cotal", "pi-sessions", `${entry.name}-${entry.identity.lifecycleUid}.json`);
     try {
       const state = this.readSessionStatePath(path);
