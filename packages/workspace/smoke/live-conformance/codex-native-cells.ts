@@ -10,6 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { NativeActionOutput } from "@cotal-ai/core";
 import { call, cell, idle, nativeRead, nativeUnavailable, notServed, steerKey, token, turnFor, until, type Cell, type CellResult, type PiRead, type SeatProbe } from "./cells.js";
 import { codexExtensionCursorProof } from "./codex-extension-cells.js";
+import { codexSubagentProof } from "./codex-subagent-cells.js";
 
 const KINDS = "mcp,extensions,sessions,history,tasks,accounts,limits,hooks,settings";
 
@@ -69,8 +70,13 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
     const tasks = await nativeRead(p, "tasks");
     if (!tasks.ok) return nativeUnavailable(23, "native tasks", tasks);
     const rows = tasks.data.items;
-    const ok = rows.every((r) => r.actions.length === 0 && (r.taskType === "terminal" || r.taskType === "goal"));
-    if (ok && p.providerSaw && ctx.codexCheckpointsExpected) return codexTaskCursorProof(p, ctx);
+    const ok = rows.every((r) => r.actions.length === 0 && (r.taskType === "terminal" || r.taskType === "goal" || r.taskType === "agent"));
+    if (ok && p.providerSaw && ctx.codexCheckpointsExpected) {
+      const subagent = await codexSubagentProof(p, ctx);
+      if (subagent.verdict !== "pass") return subagent;
+      const terminals = await codexTaskCursorProof(p, ctx);
+      return cell(23, terminals.cell, terminals.verdict, `${subagent.detail}; ${terminals.detail}`);
+    }
     return cell(23, "native tasks", ok ? "pass" : "fail", `${rows.length} tasks (${rows.map((r) => `${r.taskType}:${r.state}`).join(", ") || "a genuine empty list"}); no stop offer ${ok}`);
   }],
   24: ["Codex native reads fence a stale runtime, revision and cursor; the seat renames its own session once", async (p, ctx) => codexFenceProof(p, ctx)],

@@ -114,7 +114,7 @@ const MCP_DEAD = "\u0000dead";
 /** The app-server methods the native controls may send (native.ts): reads only. Each was measured to
  *  change nothing on codex-cli 0.172.0. `account/read` is sent without a token refresh. */
 export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
-  "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/items/list", "thread/turns/list",
+  "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/loaded/list", "thread/items/list", "thread/turns/list",
   "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list",
 ]);
 /** How long a native read waits for Codex: the native lane's own bound, so the read is given up
@@ -448,6 +448,11 @@ export class AppServerDriver extends EventEmitter {
 
   /** Only the measured build supplies the turn summaries used by Checkpoints. */
   get supportsCheckpoints(): boolean {
+    return !this.terminal && this.threadBuild === "0.172.0";
+  }
+
+  /** Only the measured build supplies the qualified loaded direct-worker inventory. */
+  get supportsSubagentTasks(): boolean {
     return !this.terminal && this.threadBuild === "0.172.0";
   }
 
