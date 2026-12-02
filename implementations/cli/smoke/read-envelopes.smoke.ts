@@ -179,6 +179,13 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
       space: "offline", root: project, server: `nats://127.0.0.1:${await freePort()}`,
       mode: "open", origin: "up", ts: new Date(0).toISOString(),
     }));
+    const noLauncher = { PATH: "" };
+    const badLabel = run(["send", "--to", "reader/role", "message", "--space", "offline", "--json"], noLauncher);
+    const lookup = /`([^`]+ who --all --json --space offline)`/.exec(badLabel.envelope?.error?.remedy ?? "")?.[1];
+    const roster = lookup ? run(lookup, noLauncher) : undefined;
+    check("a pasted roster label offers a runnable JSON lookup without a global CLI",
+      badLabel.envelope?.error?.code === "USAGE_INVALID" && roster?.status === 2 && roster.envelope?.command === "who" &&
+      roster.envelope.error?.code === "TARGET_UNAVAILABLE", shown(badLabel));
   } else {
     mkdirSync(store, { recursive: true });
     const issuer = `http://127.0.0.1:${await freePort()}`, idpUrl = `${issuer}/api/auth`, sub = "smoke-account";
