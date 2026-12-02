@@ -192,7 +192,8 @@ On a per-user mesh, the seat serves `commands`, `command`, `turn`, `interrupt` a
 gateway command Hermes offers on a messaging platform, with its argument hint, each plugin command,
 and each skill command as a skill named without its `/`. Once an operator turns on Hermes's slash
 access for the platform, a gateway command the operator chat may not run is left out, as the
-gateway would refuse it. `command` checks the name against that list at the moment it runs, ends
+gateway would refuse it. Skills disabled on Cotal are also left out. `command` checks the name
+against that list at the moment it runs, ends
 `refused` with `not-found` for a name the list lacks, and otherwise runs `/<name> <args>` in the
 operator chat as a turn. A command's reply shows on the event plane, and a skill runs the model.
 
@@ -252,7 +253,7 @@ command, URL or path leaves the seat. The catalog lists these kinds:
 | Kind | What Hermes reads |
 | --- | --- |
 | `mcp` | Each MCP server the profile configures, with the state Hermes's registry reports: `connected` with its tool count, `connecting`, `failed`, `disabled`, or `unknown` for a server the gateway has not started. An empty list means the profile configures none. |
-| `extensions` | The plugins the gateway discovered, with their enabled state and version, and the skill commands it lists, as skills. A bundled plugin reads `builtin`. |
+| `extensions` | The plugins the gateway discovered, with their enabled state and version, and the skills in the gateway's command inventory. A discovered skill disabled on Cotal shows Off and is absent from the runnable command catalog. A bundled plugin reads `builtin`. |
 | `sessions` | The gateway's sessions for this platform, archived ones included, newest activity first. The one the operator chat runs now is `current`. |
 | `history` | Text from the user and assistant messages of one session the latest `sessions` view names, oldest first. Tool calls, tool results, images and reasoning are not returned. A text longer than 4096 characters is cut and marked. |
 | `checkpoints` | On a managed Hermes 0.19.0 seat, up to 256 recent conversation points from the current idle session. Each point marks a stored assistant reply that ended normally after a user message. The view is unavailable if the active transcript has more than 4096 entries. It includes no message text or file snapshots and offers no actions. |
