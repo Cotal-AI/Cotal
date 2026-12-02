@@ -223,7 +223,8 @@ own `.cotal` holds no stack, such as one a failed start left, answers for itself
 names another folder's stack. In a folder with its own controller stack, a `--space` that names
 another space refuses with `CONFLICT`, exit 2, and names this folder's stack. Each refusal names
 the space and, when this machine started it elsewhere, its root, and its next step runs the same
-`down` from that root. A preserve retry keeps the broker store and every transcript store you named.
+`down` from that root. If the requested project folder is unknown, locate it and repeat the original
+preview there with the same space and output options. A preserve retry keeps the broker store and every transcript store you named.
 Relative store paths become absolute so changing folders selects the same directories. If a path cannot
 be quoted safely, the refusal asks you to supply the same absolute paths yourself.
 If the project folder or its stack record paths cannot be accessed, `down`
