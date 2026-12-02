@@ -87,8 +87,8 @@ health before retrying. A timeout does not show whether a preparation write reac
 
 On an open mesh, `ps` lists the registered managers and reads their seats on the same broker
 connection. On a static-auth mesh, the second connection uses a credential scoped to the registered
-managers. If a connection times out before opening, `ps` exits 2 with `TARGET_UNAVAILABLE` and
-names the selected space. No manager was asked. Check the broker connection before retrying.
+managers. If the broker connection times out or the socket closes before the NATS greeting,
+`ps` exits 2 with `TARGET_UNAVAILABLE` and names the selected space. No manager was asked. Check the broker connection before retrying.
 
 On any other static or open space, such as a legacy stack started with `--no-manager`, a manager
 registry that lists no live manager makes `ps` refuse `TARGET_UNAVAILABLE`, exit 2: no manager is
