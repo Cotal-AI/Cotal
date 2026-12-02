@@ -3,7 +3,7 @@
 // re-exports the ones other modules import, so their import paths are unchanged.
 import { spaceDeletionStreams } from "./space-deletion-targets.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
-import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant, isTransferStream } from "./subjects.js";
+import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant, isTransferStream } from "./subjects.js";
 import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, type EpCapability } from "./endpoint-grants.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
@@ -126,6 +126,42 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
       ],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`, ...rows.sub, ...listing.sub] },
+  };
+}
+
+/** PRESENCE-KEEPER — the one-shot heartbeat for ONE sleeping agent's `asleep` record (the
+ *  static/local half of sleep & wake step 4). The manager mints it while a seat sleeps and
+ *  re-mints before each expiry; apart from the JetStream API read it needs to connect (`$JS.API.INFO`),
+ *  its ONLY publish row is that agent's exact presence key: a KV put is a publish to the key's own
+ *  subject, so an exact-key grant is the same shape a seat's own credential carries. Nothing else:
+ *  no bucket wildcard (that would forge every agent's presence), no roster read of any kind
+ *  (no DIRECT.GET, no watch-consumer create, no STREAM.INFO), no chat/inst/svc publish, no DM or
+ *  DLV bind, no ACK (it never consumes or replies), no stream admin verb. A leaked keeper cred can
+ *  keep one sleeping agent's record alive — the thing its holder was already doing — and nothing
+ *  else. The target is DERIVED inside the profile from the validated (owner, actor, lifecycleUid)
+ *  triple, never a caller-supplied literal, so the pin is coherent by construction and a replayed
+ *  or re-aimed mint cannot name another agent's key. Its subscribe surface is the connection's own
+ *  reply inbox and nothing else, so a JetStream request it makes can hear its reply. */
+export function presenceKeeperPermissions(space: string, pr: MintPrincipal, target: { owner?: unknown; actor?: unknown; lifecycleUid?: unknown }): Record<string, unknown> {
+  // Validate the WHOLE shape, not just its presence: each field is a subject token, and a missing
+  // one would otherwise surface as a raw "cannot read properties of undefined" from deep inside
+  // the subject builder, which tells the operator nothing about WHICH field it owes. The
+  // lifecycleUid is grant-PINNED so a replayed mint for a recycled alias cannot aim the keeper at
+  // a successor incarnation's key.
+  const owner = target.owner, actor = target.actor, lifecycleUid = target.lifecycleUid;
+  for (const [k, v] of [["owner", owner], ["actor", actor], ["lifecycleUid", lifecycleUid]] as const)
+    if (typeof v !== "string" || v.length === 0)
+      throw new Error(`presence-keeper requires the sleeping agent's ${k} (the target triple is <owner>.<actor>.<lifecycleUid> of the ONE agent whose asleep record this credential keeps)`);
+  const ownerTok = owner as string, actorTok = actor as string;
+  assertLifecycleToken(lifecycleUid as string, "presenceKeeper.lifecycleUid");
+  return {
+    pub: {
+      allow: [
+        "$JS.API.INFO",
+        presenceAsleepKeySubject(space, ownerTok, actorTok),
+      ],
+    },
+    sub: { allow: [`_INBOX_${pr.connId}.>`] },
   };
 }
 

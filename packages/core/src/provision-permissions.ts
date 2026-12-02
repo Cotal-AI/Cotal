@@ -16,7 +16,7 @@ import { backupProfilePermissions, restoreProfilePermissions } from "./backup.js
 import type { MintOpts, MintPrincipal } from "./provision-jwt.js";
 import { channelRoute } from "./plugin-channel-route.js";
 import { channelHistoryRows, withLegacyPluginChannelDeny } from "./provision-permission-builders.js";
-import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, deliveryPermissions, membershipRwPermissions } from "./provision-permission-builders.js";
+import { managerCallerPermissions, agentCallerPermissions, supervisorPermissions, remoteManagerPermissions, operatorPermissions, probePermissions, channelWriterPermissions, channelPurgerPermissions, teardownPermissions, membershipStoreRecreatePermissions, issuedStoreRecreatePermissions, controlCallerPermissions, issuedCallerFor, listingGrantRows, deployerPermissions, purgerPermissions, provisionerPermissions, issuerPermissions, registryReaderPermissions, runAdmitterPermissions, lifecycleExecutorPermissions, goalWriterPermissions, sessionCallerPermissions, dmReaderPermissions, sessionServingPermissions, sessionLedgerPermissions, endpointServeExecutorPermissions, deprovisionerPermissions, deliveryPermissions, membershipRwPermissions, presenceKeeperPermissions } from "./provision-permission-builders.js";
 
 
 /** Cred profiles. Each profile has an explicit permission arm and a lifetime classification. */
@@ -29,6 +29,7 @@ export type Profile =
   | "provisioner"
   | "deprovisioner" // ephemeral, TARGET-PINNED teardown of ONE departed agent's id-keyed footprint
   | "retirement-requester" // ephemeral request+reply on the auth-admin rail: asks the AUTH plane to retire a lifecycle; holds NO executing right
+  | "presence-keeper" // ephemeral, TARGET-PINNED presence heartbeat for ONE sleeping agent's key: publish row is exactly that key; no messaging, read, consume or reply
   | "lifecycle-executor" // ephemeral, LIFECYCLE-PINNED §13.1 state writes for the STATIC manager: exactly ONE incarnation's head/uid/gate/cred-row/slot keys
   | "endpoint-serve-executor" // ephemeral, ENDPOINT-INSTANCE-PINNED §13.1 endpoint-serve writes: exactly ONE (endpoint, instanceId)'s epgate + epcred family + eprepair cursor
   | "operator"
@@ -296,6 +297,13 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
       },
       sub: { allow: [epCallerReplyFilter(space, caller), `_INBOX_${pr.connId}.>`] },
     };
+  }
+  // presence-keeper (ephemeral, TARGET-PINNED heartbeat for ONE sleeping agent, sleep & wake
+  // step 4's static/local mint): guard plus delegation to the validating builder.
+  if (profile === "presence-keeper") {
+    if (!opts.presenceKeeper)
+      throw new Error("permissionsFor: presence-keeper requires opts.presenceKeeper ({owner, actor, lifecycleUid} of the ONE sleeping agent whose `asleep` record this credential keeps)");
+    return presenceKeeperPermissions(space, pr, opts.presenceKeeper);
   }
   if (profile === "manager-service" as Profile)
     throw new Error('permissionsFor: "manager-service" is not a generic profile; use the typed remote manager authority protocol');
@@ -784,4 +792,4 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
 }
 
 export { INSTRUMENT_PROFILES };
-export { connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, listingGrantRows } from "./provision-permission-builders.js";
+export { connectionEvictorPermissions, endpointServePermissions, membershipObserverPermissions, listingGrantRows, presenceKeeperPermissions } from "./provision-permission-builders.js";

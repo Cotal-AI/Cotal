@@ -96,6 +96,7 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   provisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "setup/spawn provisioning window only" },
   deprovisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "target-pinned teardown window only" },
   "retirement-requester": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one despawn's retirement request window; request+reply only" },
+  "presence-keeper": { class: "one-shot", defaultTtlSeconds: 60 * 60, note: "one sleeping agent's `asleep` heartbeat window; the holding manager re-mints before each expiry for as long as the seat sleeps" },
   "lifecycle-executor": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one static lifecycle operation's 13.1 state-write window (activation / terminal / renewal ledger append)" },
   "endpoint-serve-executor": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one endpoint registration/serve-mint window (13.1 epgate CAS + epcred stage/revoke + eprepair cursor for one (endpoint, instanceId))" },
   operator: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "send/dm/join/probe-style operator command" },
@@ -512,6 +513,13 @@ export interface MintOpts {
      *  `handle` target, so the grant pins it: a leaked requester cannot be re-aimed. */
     target: { owner: string; actor: string; lifecycleUid: string };
   };
+  /** `presence-keeper` profile only (sleep & wake step 4, the static/local mint): the ONE
+   *  sleeping agent whose `asleep` presence record this credential may keep alive. REQUIRED for
+   *  that profile (it throws without one); ignored by every other. The single publish row is
+   *  DERIVED inside the profile from this triple — that agent's exact presence key — so a leaked
+   *  or replayed keeper cred cannot be re-aimed at another agent's key or the bucket wildcard.
+   *  The minting manager re-mints a fresh one before each expiry for as long as the seat sleeps. */
+  presenceKeeper?: { owner: string; actor: string; lifecycleUid: string };
   /** `lifecycle-executor` profile only (the static §13.1 executor): the ONE incarnation
    *  whose lifecycle-state keys this credential may write — the head `lifecycle.<owner>.<actor>`,
    *  the reservation `uid.<lifecycleUid>`, the gate `gate.<lifecycleUid>`, the ledger family

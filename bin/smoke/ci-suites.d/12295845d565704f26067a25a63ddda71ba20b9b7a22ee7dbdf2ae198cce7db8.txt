@@ -1,0 +1,4 @@
+# The presence-keeper credential's broker confinement (sleep & wake step 4, cell 10): the
+# one-shot keeper mints, writes `asleep` on exactly its one target key, and is denied every
+# other presence key, message plane, consumer verb and stream admin verb on a real JWT broker.
+smoke:presence-keeper
