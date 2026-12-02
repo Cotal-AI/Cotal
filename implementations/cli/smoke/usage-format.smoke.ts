@@ -173,6 +173,12 @@ for (const args of [
   check("pending names the space option without discarding its value", refusal.status === 1 && error?.code === "USAGE_INVALID"
     && error.message === "Unknown option '-s'" && error.remedy?.includes("use --space <space> and keep the recipient name") === true, shown(refusal));
 }
+for (const recipient of [["--to", "general"], ["--to=general"]]) {
+  const refusal = run(["history", ...recipient, "--limit", "4", "--json"]);
+  const error = parsed(refusal)?.error;
+  check(`history ${recipient[0]} points to filters without treating the recipient as a channel`, refusal.status === 1 && error?.code === "USAGE_INVALID"
+    && /^history cannot filter by recipient\. See `(?:pnpm )?cotal history --help` for supported filters$/.test(error.remedy ?? ""), shown(refusal));
+}
 for (const body of [["sample"], ["--file", "sample.txt"], ["--stdin"]]) {
   const refusal = run(["send", "-c", "general", ...body, "--dry-run", "--json"]);
   const error = parsed(refusal)?.error;
