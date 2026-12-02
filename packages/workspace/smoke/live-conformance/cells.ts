@@ -117,6 +117,7 @@ export interface RunCtx {
   readonly nativeExpected: boolean | undefined;
   readonly openCode243?: boolean;
   readonly piSettingsExpected?: boolean;
+  readonly codexCheckpointsExpected?: boolean;
   /** The second model cell 8 switches to: the harness's own, or another its catalog lists. */
   readonly otherModel?: string;
   /** The first turn's token and reply text, for history replay (cell 9). */
