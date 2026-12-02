@@ -6,10 +6,11 @@
  * Teardown takes the lease out of the registry before any upstream call, so no command can reach a
  * session while it is being stopped. A lease the caller stops calling lapses after `leaseMs`: its run
  * is cancelled and its browser stopped. A caller whose grant was removed cannot call, so its lease
- * lapses. Shutdown stops every browser this server opened.
+ * lapses. A teardown that fails is tried again on every sweep until it succeeds. Shutdown stops every
+ * browser this server opened.
  */
 import { EpEnvelopeError, type EpErrorCode } from "@cotal-ai/core";
-import type { BrowserUseApi, PolicyId, RunId, RunSummary, SessionId } from "./api.js";
+import { BrowserUseError, type BrowserUseApi, type PolicyId, type RunId, type RunSummary, type SessionId } from "./api.js";
 
 /** The broker-authenticated principal a request came from. */
 export interface Caller { readonly owner: string; readonly actor: string }
@@ -54,6 +55,9 @@ const sameCaller = (a: Caller, b: Caller) => a.owner === b.owner && a.actor === 
 
 export class BrowserUseSessions {
   readonly #leases = new Map<SessionId, SessionLease>();
+  /** Leases out of the registry whose teardown failed. Each sweep tries them again, and shutdown
+   *  includes them, so a browser is never left running because one stop call failed. */
+  readonly #unstopped = new Set<SessionLease>();
   readonly #inflight = new Set<Promise<unknown>>();
   readonly #sweep: NodeJS.Timeout;
   #opening = 0;
@@ -65,7 +69,7 @@ export class BrowserUseSessions {
     readonly limits: SessionLimits,
     readonly log: (line: string) => void = (line) => console.error(line),
   ) {
-    this.#sweep = setInterval(() => void this.#expire(), Math.min(15_000, Math.max(100, limits.leaseMs / 4)));
+    this.#sweep = setInterval(() => this.#expire(), Math.min(15_000, Math.max(100, limits.leaseMs / 4)));
     this.#sweep.unref();
   }
 
@@ -85,7 +89,7 @@ export class BrowserUseSessions {
     return this.#command(async () => {
       const lease = this.#own(caller, sessionId);
       this.#leases.delete(sessionId);
-      return { sessionId, stoppedBrowsers: await this.#teardown(lease) };
+      return { sessionId, stoppedBrowsers: await this.#retire(lease) };
     });
   }
 
@@ -107,8 +111,9 @@ export class BrowserUseSessions {
     this.#stopping = true;
     clearInterval(this.#sweep);
     await Promise.allSettled([...this.#inflight]);
-    const leases = [...this.#leases.values()];
+    const leases = [...this.#leases.values(), ...this.#unstopped];
     this.#leases.clear();
+    this.#unstopped.clear();
     let stopped = 0;
     for (const result of await Promise.allSettled(leases.map((lease) => this.#teardown(lease)))) {
       if (result.status === "fulfilled") stopped += result.value;
@@ -184,26 +189,42 @@ export class BrowserUseSessions {
   }
 
   /** Cancel the run, stop the session's browsers, then delete its policy. A failed cancel does not
-   *  keep the browser running; a failed stop keeps the policy, so the browser never loses its limits. */
+   *  keep the browser running; a failed stop keeps the policy, so the browser never loses its limits.
+   *  Running it again after a partial failure finishes the rest: a policy Browser Use answers 404 for
+   *  counts as deleted. */
   async #teardown(lease: SessionLease): Promise<number> {
     await this.api.cancelRun(lease.runId).catch((e: unknown) => this.log(`cancelling run ${lease.runId} failed: ${(e as Error).message}`));
     const browsers = await this.api.liveBrowsers(lease.sessionId);
     await Promise.all(browsers.map((browser) => this.api.stopBrowser(browser.id)));
-    if (lease.policyId) await this.api.deletePolicy(lease.policyId);
+    if (lease.policyId) await this.api.deletePolicy(lease.policyId).catch((e: unknown) => {
+      if (!(e instanceof BrowserUseError && e.status === 404)) throw e;
+    });
     return browsers.length;
   }
 
-  async #expire(): Promise<void> {
-    const now = Date.now();
-    for (const lease of [...this.#leases.values()]) {
-      if (now - lease.lastCallAt < this.limits.leaseMs || this.#leases.get(lease.sessionId) !== lease) continue;
-      this.#leases.delete(lease.sessionId);
-      const done = this.#teardown(lease).then(
-        (stopped) => this.log(`session ${lease.sessionId} lapsed after ${this.limits.leaseMs / 1000}s without a call; its run was cancelled and ${stopped} browser(s) stopped`),
-        (e: unknown) => this.log(`session ${lease.sessionId} lapsed, and stopping it failed: ${(e as Error).message}`),
+  /** Teardown that is never dropped: a failure queues the lease for the next sweep. */
+  async #retire(lease: SessionLease): Promise<number> {
+    try { return await this.#teardown(lease); }
+    catch (e) { this.#unstopped.add(lease); throw e; }
+  }
+
+  #expire(): void {
+    const teardown = (lease: SessionLease, what: string) => {
+      const done = this.#retire(lease).then(
+        (stopped) => this.log(`${what} stopped ${stopped} browser(s)`),
+        (e: unknown) => this.log(`${what} failed: ${(e as Error).message}; the next sweep tries again`),
       );
       this.#inflight.add(done);
       void done.finally(() => this.#inflight.delete(done));
+    };
+    const retried = [...this.#unstopped];
+    this.#unstopped.clear();
+    for (const lease of retried) teardown(lease, `session ${lease.sessionId}: a retried teardown`);
+    const now = Date.now();
+    for (const lease of [...this.#leases.values()]) {
+      if (now - lease.lastCallAt < this.limits.leaseMs) continue;
+      this.#leases.delete(lease.sessionId);
+      teardown(lease, `session ${lease.sessionId} lapsed after ${this.limits.leaseMs / 1000}s without a call; its teardown`);
     }
   }
 }

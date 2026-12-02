@@ -1,7 +1,8 @@
 /**
  * The session registry and key file against a loopback stand-in for Browser Use (no network, no
- * key, no broker): ownership refusals, the session limit, lease expiry, close and shutdown, the
- * per-run cost cap and the allowed-domains policy. Every upstream effect is counted on the stand-in.
+ * key, no broker): ownership refusals, the session limit, lease expiry, a failed teardown retried
+ * until it stops its browser, close and shutdown, the per-run cost cap and the allowed-domains
+ * policy. Every upstream effect is counted on the stand-in.
  *
  * Run: pnpm --filter @cotal-ai/browser-use test   (needs `pnpm build` of core and workspace first)
  */
@@ -142,6 +143,36 @@ async function leaseExpiry(): Promise<void> {
   await s.shutdown();
 }
 
+/** The session's browser on the stand-in and how many stop calls reached it, failed ones included. */
+function browserOf(sessionId: string) {
+  const browser = [...fake.browsers.values()].find((b) => b.sessionId === sessionId)!;
+  return { browser, stopCalls: () => fake.calls.filter((c) => c === `PATCH /browsers/${browser.id}`).length, stops: () => fake.stops.filter((id) => id === browser.id).length };
+}
+
+async function failedTeardownRetried(): Promise<void> {
+  const s = registry({ leaseMs: 1000 });
+  const opened = await s.run(alice, { task: "left alone during an outage" });
+  const { browser, stopCalls, stops } = browserOf(opened.sessionId);
+  fake.failStops = 1;
+  const logged = (text: string) => logs.some((l) => l.startsWith(`session ${opened.sessionId}`) && l.includes(text));
+  for (let i = 0; i < 50 && !logged("a retried teardown stopped"); i++) await wait(100);
+  check("a lapse whose stop call fails is logged as failed and queued", logged("without a call; its teardown failed: Browser Use answered 503") && logged("the next sweep tries again"));
+  check("the next sweep stops the browser: 2 stop calls, exactly 1 successful stop", stopCalls() === 2 && stops() === 1 && !browser.active && logged("a retried teardown stopped 1 browser(s)"), { calls: stopCalls(), stops: stops() });
+  check("a stopped retry is not tried again", (await s.shutdown()) === 0 && stopCalls() === 2);
+}
+
+async function shutdownStopsQueued(): Promise<void> {
+  const s = registry({ leaseMs: 2000 });
+  const opened = await s.run(alice, { task: "outage until shutdown" });
+  const { browser, stopCalls, stops } = browserOf(opened.sessionId);
+  fake.failStops = 1;
+  const failed = () => logs.some((l) => l.startsWith(`session ${opened.sessionId} lapsed`) && l.includes("its teardown failed"));
+  for (let i = 0; i < 500 && !failed(); i++) await wait(10);
+  // The sweep runs every 500 ms here, so shutdown begins while the failed teardown waits in the queue.
+  const stopped = await s.shutdown();
+  check("shutdown stops a browser whose failed lapse teardown is still queued (1 of 1)", failed() && stopped === 1 && stopCalls() === 2 && stops() === 1 && !browser.active, { stopped, calls: stopCalls(), stops: stops() });
+}
+
 async function shutdown(): Promise<void> {
   const s = registry({ maxSessions: 3 });
   await s.run(alice, { task: "one" });
@@ -168,6 +199,8 @@ try {
   await sessionLimit();
   await costModelAndDomains();
   await leaseExpiry();
+  await failedTeardownRetried();
+  await shutdownStopsQueued();
   await shutdown();
   await wrongKey();
   const active = [...fake.browsers.values()].filter((b) => b.active).length;

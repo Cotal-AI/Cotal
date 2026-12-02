@@ -24,6 +24,8 @@ export interface FakeBrowserUse {
   readonly cancels: string[];
   readonly deletedPolicies: string[];
   badKey: number;
+  /** The next this many stop calls are answered 503 and stop nothing, as an outage would. */
+  failStops: number;
   close(): Promise<void>;
 }
 
@@ -32,7 +34,7 @@ const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 export async function startFakeBrowserUse(key: string): Promise<FakeBrowserUse> {
   const fake = {
     runs: new Map<string, FakeRun>(), browsers: new Map<string, FakeBrowser>(), policies: new Map<string, string[]>(),
-    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0,
+    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0,
   };
   const server = createServer((req, res) => void answer(fake, key, req, res));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -79,6 +81,7 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string
   }
   const browser = segments[0] === "browsers" ? fake.browsers.get(segments[1] ?? "") : undefined;
   if (req.method === "PATCH" && browser && body.action === "stop") {
+    if (fake.failStops > 0) { fake.failStops--; return send(503, { detail: "service unavailable" }); }
     browser.active = false;
     fake.stops.push(browser.id);
     return send(200, { id: browser.id, status: "stopped", liveUrl: null, cdpUrl: null });

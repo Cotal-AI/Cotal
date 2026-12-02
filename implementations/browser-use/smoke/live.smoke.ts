@@ -73,7 +73,7 @@ async function leaseLapses(): Promise<void> {
   const lapsed = () => logs.find((l) => l.startsWith(`session ${started.sessionId} lapsed`));
   while (!lapsed() && Date.now() - quietSince < 90_000) await wait(1000);
   console.log(`  OBSERVED after ${Math.round((Date.now() - quietSince) / 1000)}s quiet: ${lapsed() ?? "no lapse"}`);
-  check("the quiet session lapsed and the server stopped its one browser", lapsed()?.endsWith("1 browser(s) stopped") === true, lapsed());
+  check("the quiet session lapsed and the server stopped its one browser", lapsed()?.endsWith("its teardown stopped 1 browser(s)") === true, lapsed());
   const active = await activeAfterSettling();
   check("after the lapse, GET /browsers?filterBy=active lists zero browsers", active === 0, active);
   await s.shutdown();
