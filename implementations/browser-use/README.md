@@ -54,4 +54,5 @@ person's own app, never to an agent.
 ## Tests
 
 `pnpm --filter @cotal-ai/browser-use test` runs the sessions against a loopback stand-in for Browser
-Use. `pnpm smoke:browser-use-mesh` runs the real CLI on a local broker.
+Use. `pnpm smoke:browser-use-mesh` runs the real CLI on a local broker. `pnpm smoke:browser-use:live
+--key-file <path>` uses the real API and spends well under a cent.
