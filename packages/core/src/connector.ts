@@ -543,6 +543,9 @@ export interface Connector extends Extension {
   /** Whether this connector can reopen the exact host session named by
    *  {@link LaunchOpts.continueSession} after a supervised process crash. Default-deny. */
   readonly supportsSessionContinuation?: boolean;
+  /** Whether a seat on this connector can sleep and continue the same conversation on wake,
+   *  serving `quiesce` and `unquiesce` on its control endpoint from its driver state. Default-deny. */
+  readonly supportsSleep?: boolean;
   /** Whether this connector honors {@link LaunchOpts.reopenSession}: it reopens that existing host
    *  session or fails the launch when it does not exist. Default-deny. */
   readonly supportsSessionReopen?: boolean;
