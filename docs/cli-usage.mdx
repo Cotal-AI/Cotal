@@ -339,7 +339,8 @@ The version command does not repair the manifest itself.
 | `error` | Present when the outcome is not `ok` or `no-op`: `{code, message, remedy, cause}`. `remedy` is the step to take, present when the refusal names one, and the text report prints it under Next. `cause` keeps an endpoint's own code, outcome and safe detail |
 | `changed` | What a command that did not succeed changed anyway |
 
-Diagnostics stay on stderr. A command with finite JSON output reports a refusal or failure with the
+Diagnostics stay on stderr. If stderr cannot accept a classified text failure report, the CLI keeps
+that failure's exit code and leaves stdout alone. A command with finite JSON output reports a refusal or failure with the
 envelope alone and writes no text report on stderr. If the reader closes stdout early, the command
 keeps its exit code without printing a text report. Other failures to write the envelope send the
 text report to stderr and keep the same exit code. If that write stops partway into a regular file,

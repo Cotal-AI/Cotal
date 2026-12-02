@@ -248,8 +248,10 @@ function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain
     const shown = message === failure.message && remedy === failure.remedy ? failure : new CommandFailure(failure.outcome, failure.code, message, { ...failure, remedy });
     return renderReport(commandFailureReport(shown), plain ? "plain" : "rich", process.stderr);
   };
-  const writeReport = () => writeSync(2, `${scope ? runOperation(scope, report) : report()}
-`);
+  const writeReport = () => {
+    const line = `${scope ? runOperation(scope, report) : report()}\n`;
+    try { writeSync(2, line); } catch { /* stderr is unavailable; preserve the classified exit code */ }
+  };
   // Under --json the envelope alone reports the failure. Its text report goes to stderr only when the
   // envelope cannot be written for a reason other than a closed pipe. The exit status stands either way.
   if (!json) writeReport();
