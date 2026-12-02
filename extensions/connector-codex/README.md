@@ -27,4 +27,6 @@ launched clients that have access to the private app-server token.
 
 Run the continuation smoke with `pnpm smoke:quiesce-continuation` from this
 package. Set `SMOKE_NATIVE_CODEX_BIN` to an absolute path to Codex to run the credential-free
-native reopen and continuation cells. The native cells do not start a model turn.
+native reopen and continuation cells. On Linux, also set `SMOKE_NATIVE_CODEX_TUI=1` to
+exercise the real TUI in a pseudo-terminal using util-linux `script`. These cells do not start
+a model turn.

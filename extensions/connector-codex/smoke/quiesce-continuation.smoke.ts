@@ -54,18 +54,23 @@ async function waitFor<T>(description: string, probe: () => T | undefined | Prom
   throw new Error(`timeout waiting for ${description}\n${output}`);
 }
 
-function launch(target: LaunchOpts = opts, extra: NodeJS.ProcessEnv = {}) {
+function launch(target: LaunchOpts = opts, extra: NodeJS.ProcessEnv = {}, terminal = false) {
   const spec = codexConnector.buildLaunch(target);
   artifacts.push(...(spec.artifacts ?? []));
   output = "";
-  child = spawn(spec.command, nativeBin ? spec.args : [fixtureHost], {
+  const shellQuote = (part: string) => `'${part.replaceAll("'", "'\\''")}'`;
+  const command = terminal ? "script" : spec.command;
+  const args = terminal ? ["-eqc", `stty rows 40 cols 120 && exec ${[spec.command, ...spec.args].map(shellQuote).join(" ")}`, "/dev/null"]
+    : nativeBin ? spec.args : [fixtureHost];
+  child = spawn(command, args, {
     cwd: dir,
     env: {
       ...spec.env, COTAL_CODEX_BIN: bin, COTAL_CODEX_TUI: "0", COTAL_HOME: join(dir, "mesh-home"),
       CODEX_HOME: join(dir, "no-operator-auth"), OPENAI_API_KEY: "test-placeholder", OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
-      FAKE_CODEX_ROLLOUT: "1", FAKE_CODEX_LOG: log, FAKE_CODEX_END_MARK: turnEnd, FAKE_CODEX_SLEEP_TEST: "1", ...extra,
+      FAKE_CODEX_ROLLOUT: "1", FAKE_CODEX_LOG: log, FAKE_CODEX_END_MARK: turnEnd, FAKE_CODEX_SLEEP_TEST: "1",
+      ...(terminal ? { TERM: "xterm-256color", COTAL_CODEX_TUI: "1" } : {}), ...extra,
     },
-    stdio: ["ignore", "pipe", "pipe", "ipc"],
+    stdio: [terminal ? "pipe" : "ignore", "pipe", "pipe", "ipc"],
   });
   child.stdout?.on("data", (chunk) => { output += String(chunk); });
   child.stderr?.on("data", (chunk) => { output += String(chunk); });
@@ -244,6 +249,19 @@ async function exerciseTui(): Promise<void> {
   await cleanStop(seat, thread);
 }
 
+async function exerciseNativeTui(): Promise<void> {
+  const seat = launch({ ...opts, name: "native_tui", id: "native_tui" }, {}, true);
+  const thread = await ready(seat);
+  const entries = () => output.split("\x1b[?1049h").length - 1;
+  await waitFor("native Codex TUI entering the alternate screen", () => entries() === 1 || undefined);
+  const sleeping = await control(seat.control, "quiesce");
+  check("native idle attached TUI can quiesce with the exact persisted thread", sleeping.ok === true && sleeping.sessionId === thread && typeof sleeping.sessionFile === "string" && existsSync(sleeping.sessionFile) && seat.child.exitCode === null, sleeping);
+  check("native attached seat unquiesces", (await control(seat.control, "unquiesce")).ok === true);
+  await waitFor("native Codex TUI re-entering the alternate screen", () => entries() === 2 || undefined);
+  check("reattached native TUI keeps the thread", (await control(seat.control, "session")).sessionId === thread);
+  await cleanStop(seat, thread);
+}
+
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
   await sender.start();
@@ -257,8 +275,11 @@ try {
   }
   const thread = await ready(seat);
   check("ready thread has an owner-private Manager checkpoint", readFileSync(seat.state, "utf8") === `${JSON.stringify(state(thread, "running"))}\n` && (statSync(seat.state).mode & 0o777) === 0o600);
-  if (nativeBin) await cleanStop(seat, thread);
-  else {
+  if (nativeBin) {
+    const sleeping = await control(seat.control, "quiesce");
+    check("native idle quiesce returns the exact thread and rollout", sleeping.ok === true && sleeping.sessionId === thread && typeof sleeping.sessionFile === "string" && existsSync(sleeping.sessionFile), sleeping);
+    await cleanStop(seat, thread);
+  } else {
     await exerciseGate(seat, thread);
     await exerciseShutdown(seat, thread);
   }
@@ -268,7 +289,7 @@ try {
   if (!nativeBin) {
     await refusesTarget({ ...opts, continueSession: thread }, /returned thread.*expected/, { FAKE_CODEX_WRONG_RESUME: "1" });
     await exerciseTui();
-  }
+  } else if (process.env.SMOKE_NATIVE_CODEX_TUI === "1") await exerciseNativeTui();
 } finally {
   if (child) await killAndAwaitExit(child);
   await observer?.close();
