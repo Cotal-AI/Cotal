@@ -9,6 +9,7 @@
     "packages/workspace",
     "implementations/acp",
     "implementations/auth",
+    "implementations/browser-use",
     "implementations/cli",
     "implementations/delivery",
     "implementations/linear",
