@@ -445,6 +445,12 @@ const homeUp = run(["up", "--server", "nats://127.0.0.1:1", "--json"], home);
 check("up in the home folder is one CONFLICT refusal, exit 2, naming a project folder", homeUp.status === 2 && homeUp.envelope?.error?.code === "CONFLICT" && /is your home folder/.test(homeUp.envelope.error.message ?? "") && /space create <space> --root <dir>/.test(homeUp.stdout), shown(homeUp));
 check("the home refusal keeps the startup options and the invoking folder", homeUp.envelope?.error?.remedy?.includes("repeat your original startup command from here with `--root <dir>`") === true && !homeUp.envelope.error.remedy.includes("run `cotal up` there"), shown(homeUp));
 check("it wrote no persona, pidfile or store in the home's .cotal", !existsSync(join(home, ".cotal", "agents")) && !existsSync(join(home, ".cotal", "nats.pid")) && !existsSync(join(home, ".cotal", "nats")), existsSync(join(home, ".cotal")) ? readdirSync(join(home, ".cotal")) : []);
+for (const flag of ["--json", "--plain"]) {
+  const refused = run(["up", "-f", "relative.yaml", flag], home);
+  const advice = refused.envelope?.error?.remedy ?? refused.stderr;
+  check(`home-folder manifest recovery keeps the invoking folder and drops ${flag}`,
+    refused.status === 2 && advice.includes("from here with `--root <dir>`") && advice.includes(`omit ${flag}`), shown(refused));
+}
 // With no stack there and none started or registered on this machine, down and its preview say
 // there is nothing to stop or preview, and name `cotal up` in a project as status does.
 sandbox(home);
