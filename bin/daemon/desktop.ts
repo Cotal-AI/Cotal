@@ -3,14 +3,14 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
-import { arch, platform, release, totalmem } from "node:os";
+import { arch, homedir, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import { CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
-import { InvalidServiceReceipt } from "./install-receipt.js";
+import { InvalidServiceReceipt, readReceipt } from "./install-receipt.js";
 import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
@@ -22,6 +22,7 @@ import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
+import { adoptInstallerCommand, linuxAppCommand } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import { withAppMutation } from "./agent-app-admission.js";
@@ -33,7 +34,7 @@ export type DesktopRequest =
   | { readonly op: "update-check" }
   | { readonly op: "update-latest" }
   | { readonly op: "update-release"; readonly version: string }
-  | { [K in "about" | "status" | "status-watch" | "install" | "log" | "service" | "start"]: { readonly op: K } }["about" | "status" | "status-watch" | "install" | "log" | "service" | "start"]
+  | { [K in "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]: { readonly op: K } }["about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]
   | { readonly op: "stop"; readonly confirm?: boolean; readonly agents?: readonly string[] }
   | { readonly op: "restart"; readonly confirm?: boolean; readonly agents?: readonly string[] }
   | { readonly op: "remove-service"; readonly confirm?: boolean; readonly agents?: readonly string[] }
@@ -66,7 +67,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])] };
   }
-  const simple = ["about", "status", "status-watch", "install", "log", "service", "update-check", "update-latest", "start"].includes(String(o.op));
+  const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-check", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
   const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-policy" ? ["op", "auto"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
@@ -593,6 +594,14 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     }
     if (req.op === "about") {
       emit({ v: 1, event: "result", ok: true, result: { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() } });
+      return;
+    }
+    if (req.op === "command-line") {
+      const app = linuxAppCommand();
+      if (!app) { emit({ v: 1, event: "result", ok: true, result: { state: "app" } }); return; }
+      const { paths, home } = opts.resolveTarget();
+      const serviceEntry = readReceipt(paths) ? installedDaemonIdentity(paths, home).installedEntry : undefined;
+      emit({ v: 1, event: "result", ok: true, result: adoptInstallerCommand(homedir(), app, serviceEntry) });
       return;
     }
     // Answered here, before the service is looked up, so Check now works with it stopped or not set up.

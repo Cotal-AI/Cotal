@@ -3,4 +3,4 @@
 "@cotal-ai/cli": patch
 ---
 
-On Linux, the shell installer no longer installs a second Cotal when the Cotal app is installed. It checks the app's `cotal` command and reports that the command updates with the app.
+On Linux, the terminal and the Cotal app now run the same Cotal whichever was installed first. The shell installer no longer adds a second copy when the app is installed, and the app points an earlier shell install's `cotal` command at its own installation when it starts. If the background service still runs from the earlier copy, that copy stays in place.
