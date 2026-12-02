@@ -18,6 +18,8 @@ import os
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Optional
 
+from .commands import operator_skills
+
 # The source the gateway's session store records for a chat on this platform.
 SOURCE = "cotal"
 # How many sessions one read lists, newest activity first.
@@ -101,9 +103,8 @@ def _plugin_load_failed(plugin: dict) -> bool:
     )
 
 
-def extensions() -> dict:
-    """The plugins the gateway discovered and the skill commands it lists."""
-    from agent.skill_commands import get_skill_commands
+def extensions(source: Any) -> dict:
+    """The gateway's plugins and the skills it knows for the operator platform."""
     from hermes_cli.plugins import get_plugin_manager
 
     qualified = _qualified_inventory_version()
@@ -120,8 +121,11 @@ def extensions() -> dict:
         }
         for p in get_plugin_manager().list_plugins()
     ]
-    for slash, info in sorted(get_skill_commands().items()):
-        rows.append({"key": f"skill:{slash}", "category": "skill", "name": slash.lstrip("/"), "description": str(info.get("description") or "") or None})
+    for slash, description, disabled in operator_skills(source):
+        rows.append({
+            "key": f"skill:{slash}", "category": "skill", "name": slash.lstrip("/"),
+            "description": description or None, **({"enabled": False} if disabled else {}),
+        })
     return {"rows": rows}
 
 
@@ -271,7 +275,7 @@ def read(runner: Any, source: Any, frame: dict) -> dict:
     if kind == "mcp":
         return mcp()
     if kind == "extensions":
-        return extensions()
+        return extensions(source)
     if kind == "sessions":
         return sessions(runner, source)
     if kind == "history":

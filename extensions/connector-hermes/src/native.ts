@@ -100,6 +100,7 @@ function extensionRows(data: Raw, id: Id, scope: NativeScope): NativeRows["exten
       id: id("extension", String(e.key)), title: label(e.name, plugin ? "Plugin" : "Skill"), scope, actions: [],
       ...(description ? { description } : {}), category: plugin ? "plugin" : "skill",
       ...(plugin && !failed ? { enabled: e.enabled === true } : {}),
+      ...(e.category === "skill" && e.enabled === false ? { enabled: false } : {}),
       ...(plugin ? { origin: e.source === "bundled" ? "builtin" as const : "installed" as const } : {}),
       ...(plugin && version ? { version } : {}),
     };
