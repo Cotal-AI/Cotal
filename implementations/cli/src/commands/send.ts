@@ -115,7 +115,7 @@ export function sendArguments(args: ParsedArgs): SendInput {
   if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target)) {
     // Do not copy unchecked broker or credential arguments into an early usage refusal.
     const space = values.server === undefined && values.creds === undefined ? connectSpace(values) : undefined;
-    const lookup = space ? `run ${codeSpan(`cotal who --all --json ${option("space", space)}`)}`
+    const lookup = space ? `run ${codeSpan(`${displayCmd({ fromAnyFolder: true })} who --all --json ${option("space", space)}`)}`
       : "list all participants with who --all --json in the intended space, using the original broker and credential options";
     throw new CommandFailure("refused", "USAGE_INVALID", "use an agent name or full instance id, not a roster label", {
       remedy: `${lookup}. Find the intended participant in result.items and use its id as the recipient in the original send`,
