@@ -115,9 +115,15 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       return checkpointPage(host(), t, q, `${snapshot("checkpoints")}:${sessionId}`, sessionId, (turn) => idOf("checkpoints", `${t}\u0000${turn}`));
     },
     async tasks(q) {
-      const t = thread();
-      const [terminals, goal] = await Promise.all([ask("thread/backgroundTerminals/list", { threadId: t, limit: 100 }), ask("thread/goal/get", { threadId: t })]);
-      return pageOf(taskRows(terminals, goal, (k, n) => idOf(`tasks:${k}`, n)), q, snapshot("tasks"));
+      const live = host(), t = thread();
+      const [terminals, goal] = await Promise.all([
+        live.nativeRequest("thread/backgroundTerminals/list", { threadId: t, limit: 100 }),
+        live.nativeRequest("thread/goal/get", { threadId: t }),
+      ]);
+      if (host() !== live || live.thread !== t) throw new Error("the Codex thread changed during the tasks read");
+      const rows = taskRows(terminals, goal, (k, n) => idOf(`tasks:${k}`, n));
+      // A background process can exit without a native view notification. Bind pages to the rows.
+      return pageOf(rows, q, idOf(snapshot("tasks"), JSON.stringify([t, rows])));
     },
     async accounts() {
       return { snapshot: snapshot("accounts"), items: accountRows(await ask("account/read", { refreshToken: false }), idOf("accounts", "codex")) };

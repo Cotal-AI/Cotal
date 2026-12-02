@@ -297,14 +297,25 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
 
 // ---- tasks, accounts, limits, hooks -------------------------------------------------------------
 {
+  let terminalOpen = true, cpuPercent = 1;
   const host = new FakeHost({ ...base(),
-    "thread/backgroundTerminals/list": () => ({ data: [{ itemId: "i", processId: "p1", command: "sleep 100 && /bin/true", cwd: "/var/tmp/x", osPid: 4242, cpuPercent: null, rssKb: null }], nextCursor: null }),
+    "thread/backgroundTerminals/list": () => ({ data: terminalOpen ? [{ itemId: "i", processId: "p1", command: "sleep 100 && /bin/true", cwd: "/var/tmp/x", osPid: 4242, cpuPercent, rssKb: null }] : [], nextCursor: null }),
     "thread/goal/get": () => ({ goal: { threadId: THREAD, objective: "Ship the release notes", status: "budgetLimited", tokenBudget: 10, tokensUsed: 10, timeUsedSeconds: 3, createdAt: 1796113493, updatedAt: 1796113494 } }) });
-  const t = await page(laneFor(host), "tasks");
+  const tasksLane = laneFor(host);
+  const t = await page(tasksLane, "tasks");
   check("tasks: a background terminal shows no command, cwd or pid", t.items.some((r) => r.taskType === "terminal" && r.state === "running" && r.title === "Background terminal") && !JSON.stringify(t).includes("sleep") && !JSON.stringify(t).includes("4242"), t.items);
   check("tasks: a goal stopped at its budget is a stopped goal with its objective", t.items.some((r) => r.taskType === "goal" && r.state === "stopped" && r.description === "Ship the release notes" && r.startedAt === "2026-12-01T08:24:53.000Z"), t.items);
   const empty = await page(laneFor(new FakeHost(base())), "tasks");
   check("tasks: no terminal and no goal is a genuine empty page", empty.items.length === 0 && valid(empty));
+  const first = await page(tasksLane, "tasks", { limit: 1 });
+  cpuPercent++;
+  const same = await page(tasksLane, "tasks", { cursor: first.nextCursor });
+  check("tasks: private native telemetry does not move the revision", !!first.nextCursor && same.revision === first.revision && same.items[0]?.taskType === "goal", same.items);
+  terminalOpen = false;
+  const earlier = await read(tasksLane, "tasks", { cursor: first.nextCursor });
+  const remaining = await page(tasksLane, "tasks");
+  check("tasks: a silent terminal exit refuses the old cursor and leaves the goal", !earlier.ok && earlier.code === "failed-precondition" &&
+    remaining.revision !== first.revision && remaining.items.length === 1 && remaining.items[0]?.taskType === "goal", earlier);
 
   const out = await page(laneFor(new FakeHost(base())), "accounts");
   check("accounts (recorded): a seat on a model provider that needs no OpenAI login reads unknown", out.items.length === 1 && out.items[0]?.state === "unknown", out.items);

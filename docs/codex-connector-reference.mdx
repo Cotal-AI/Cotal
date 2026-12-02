@@ -289,6 +289,8 @@ No other row offers an action, and any other action answers `unimplemented`.
 A rename changes the session's title, never the agent's name on the mesh.
 A Codex notification that changes a view moves presence `nativeControls.seq`.
 Such notifications include a thread that starts, ends a turn, is renamed or archived, and an MCP server that starts.
+A background process can exit without a notification. When the task list changes, a cursor from
+an earlier Tasks page is refused and the client must read from the first page again.
 A read Codex refuses or does not answer is `unavailable`, never an empty list.
 
 ## Sandbox options
