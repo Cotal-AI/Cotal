@@ -20,13 +20,21 @@ import hashlib
 import inspect
 import json
 import os
+import sqlite3
+import stat
 import sys
 import uuid
 from datetime import datetime
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 MARKER = "cotal-resume.json"
+SOURCE_CHANGED = "the Hermes saved session changed; list it again"
+DESTINATION_OWNED = "this Hermes seat already holds a database; choose a fresh name"
+SOURCE_ROWS_MAX = 1024
+SOURCE_BYTES_MAX = 4 * 1024 * 1024
 
 
 def _new_session_id() -> str:
@@ -76,13 +84,85 @@ def _fork_title(db: Any, title: str) -> str:
         n += 1
 
 
-def fork(source_home: str, source_id: str, seat_home: str) -> dict:
+def _source_identity(path: Path) -> tuple[Path, str]:
+    resolved = path.resolve(strict=True)
+    record = resolved.stat()
+    if not stat.S_ISREG(record.st_mode) or record.st_uid != os.geteuid():
+        raise LookupError(SOURCE_CHANGED)
+    identity = json.dumps([str(resolved), record.st_dev, record.st_ino]).encode()
+    return resolved, hashlib.sha256(identity).hexdigest()
+
+
+def _revision(src: Any, source_id: str, row: dict) -> str:
+    revision = hashlib.sha256()
+    size = 0
+
+    def add(data: dict) -> None:
+        nonlocal size
+        encoded = json.dumps(data, sort_keys=True, default=lambda blob: {"hex": blob.hex()}).encode()
+        size += len(encoded)
+        if size > SOURCE_BYTES_MAX:
+            raise LookupError(SOURCE_CHANGED)
+        revision.update(encoded)
+        revision.update(b"\n")
+
+    add(row)
+    active = False
+    rows = src._conn.execute("SELECT * FROM messages WHERE session_id = ? ORDER BY id LIMIT ?", (source_id, SOURCE_ROWS_MAX + 1))
+    for i, message in enumerate(rows):
+        if i >= SOURCE_ROWS_MAX:
+            raise LookupError(SOURCE_CHANGED)
+        active = active or message["active"] == 1
+        add(dict(message))
+    if not active:
+        raise LookupError(SOURCE_CHANGED)
+    return revision.hexdigest()
+
+
+def read_bound_source(source_home: str, source_id: str, cwd: str, approved: dict | None = None) -> tuple[dict, dict, list]:
+    """Read an exact directory and revision in the same SQLite snapshot as the copied transcript."""
+    from hermes_state import SessionDB
+
+    if sys.platform != "linux" or version("hermes-agent") != "0.19.0":
+        raise LookupError("this Hermes build does not support a bound saved-session fork")
+    if not Path(cwd).is_absolute():
+        raise LookupError(SOURCE_CHANGED)
+    path = Path(source_home) / "state.db"
+    try:
+        resolved, store = _source_identity(path)
+        if approved is not None and approved.get("store") != store:
+            raise LookupError(SOURCE_CHANGED)
+        # SessionDB builds a file URI internally. Encode the filename before handing it over.
+        src = SessionDB(db_path=quote(str(resolved), safe="/"), read_only=True)
+        try:
+            src._conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SOURCE_BYTES_MAX)
+            src._conn.execute("BEGIN")
+            row = src.get_session(source_id)
+            if not row or row.get("cwd") != cwd:
+                raise LookupError(SOURCE_CHANGED)
+            binding = {"cwd": cwd, "store": store, "revision": _revision(src, source_id, row)}
+            if approved is not None and binding != approved:
+                raise LookupError(SOURCE_CHANGED)
+            history = src.get_messages_as_conversation(source_id)
+            if not history or _source_identity(path) != (resolved, store):
+                raise LookupError(SOURCE_CHANGED)
+            return binding, row, history
+        finally:
+            src.close()
+    except (OSError, sqlite3.Error) as exc:
+        raise LookupError(SOURCE_CHANGED) from exc
+
+
+def fork(source_home: str, source_id: str, seat_home: str, approved: dict | None = None) -> dict:
     """Fork ``source_id`` from ``source_home`` into ``seat_home``, or return the seat's existing
-    fork of it. Raises ``LookupError`` with the whole diagnosis when it cannot."""
+    explicit fork. A bound fork must open the approved source and cannot reuse an old destination."""
     from hermes_state import SessionDB
 
     seat = Path(seat_home)
     marker_path = seat / MARKER
+    destination = seat / "state.db"
+    if approved is not None and (destination.exists() or destination.is_symlink() or marker_path.exists() or marker_path.is_symlink()):
+        raise LookupError(DESTINATION_OWNED)
     if marker_path.exists():
         # A relaunch continues the seat's own fork and does not read the source again, so the
         # fork outlives the source it came from.
@@ -103,23 +183,32 @@ def fork(source_home: str, source_id: str, seat_home: str) -> dict:
             db.close()
         return {**marker, "created": False}
 
-    source_db = Path(source_home) / "state.db"
-    if not source_db.is_file():
-        raise LookupError(f"cannot resume Hermes session {source_id!r}: {source_db} does not exist")
-    src = SessionDB(db_path=source_db, read_only=True)
-    try:
-        row = src.get_session(source_id)
-        history = src.get_messages_as_conversation(source_id) if row else []
-        title = src.get_session_title(source_id) if row else None
-    finally:
-        src.close()
-    if not row:
-        raise LookupError(f"cannot resume Hermes session {source_id!r}: no such session in {source_db}")
-    if not history:
-        raise LookupError(f"cannot resume Hermes session {source_id!r}: it has no messages in {source_db}")
+    if approved is not None:
+        _, row, history = read_bound_source(source_home, source_id, approved["cwd"], approved)
+        title = row.get("title")
+    else:
+        source_db = Path(source_home) / "state.db"
+        if not source_db.is_file():
+            raise LookupError(f"cannot resume Hermes session {source_id!r}: {source_db} does not exist")
+        src = SessionDB(db_path=source_db, read_only=True)
+        try:
+            row = src.get_session(source_id)
+            history = src.get_messages_as_conversation(source_id) if row else []
+            title = src.get_session_title(source_id) if row else None
+        finally:
+            src.close()
+        if not row:
+            raise LookupError(f"cannot resume Hermes session {source_id!r}: no such session in {source_db}")
+        if not history:
+            raise LookupError(f"cannot resume Hermes session {source_id!r}: it has no messages in {source_db}")
 
+    if approved is not None:
+        try:
+            destination.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            raise LookupError(DESTINATION_OWNED) from None
     fork_id = _new_session_id()
-    db = SessionDB(db_path=seat / "state.db")
+    db = SessionDB(db_path=destination)
     try:
         db.create_session(
             session_id=fork_id,
@@ -189,9 +278,19 @@ def seed_chat(store: Any, source: Any, fork_id: str) -> bool:
 
 
 if __name__ == "__main__":
-    # fork <source_home> <source_id> <seat_home>: one JSON line on stdout, or the reason on stderr.
+    # Both modes take source home, native ID and destination home. Bound mode reads its approval on stdin.
     try:
-        print(json.dumps(fork(sys.argv[2], sys.argv[3], sys.argv[4])))
+        approved = None
+        if len(sys.argv) != 5 or sys.argv[1] not in {"fork", "fork-bound"}:
+            raise LookupError("invalid Hermes fork request")
+        if sys.argv[1] == "fork-bound":
+            try:
+                approved = json.loads(sys.stdin.read(16385))
+            except ValueError:
+                raise LookupError(SOURCE_CHANGED) from None
+            if not isinstance(approved, dict) or set(approved) != {"cwd", "store", "revision"} or not all(isinstance(v, str) for v in approved.values()):
+                raise LookupError(SOURCE_CHANGED)
+        print(json.dumps(fork(sys.argv[2], sys.argv[3], sys.argv[4], approved)))
     except LookupError as e:
         print(str(e), file=sys.stderr)
         sys.exit(3)

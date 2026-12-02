@@ -316,14 +316,14 @@ interface HermesFork {
  * opened read-only, and the fork is a new session the way the gateway's `/branch` makes one. A
  * session that cannot be found or read is a {@link LaunchRefused} naming it.
  */
-function forkHermesSession(opts: { sourceHome: string; source: string; seatHome: string; env?: NodeJS.ProcessEnv }): HermesFork {
+function forkHermesSession(opts: { sourceHome: string; source: string; seatHome: string; approved?: string; env?: NodeJS.ProcessEnv }): HermesFork {
   const env = opts.env ?? process.env;
   mkdirSync(opts.seatHome, { recursive: true });
   // `-P` keeps the plugin directory off sys.path: its tools.py would shadow Hermes' own `tools`.
   const r = spawnSync(
     hermesUvCommand(env),
-    ["run", "--project", PKG_DIR, "--quiet", "python", "-P", join(PLUGIN_SRC, "resume.py"), "fork", opts.sourceHome, opts.source, opts.seatHome],
-    { encoding: "utf8", env: { ...env, HERMES_HOME: opts.seatHome }, windowsHide: true },
+    ["run", "--project", PKG_DIR, "--quiet", "python", "-P", join(PLUGIN_SRC, "resume.py"), opts.approved === undefined ? "fork" : "fork-bound", opts.sourceHome, opts.source, opts.seatHome],
+    { encoding: "utf8", env: { ...env, HERMES_HOME: opts.seatHome }, input: opts.approved, windowsHide: true },
   );
   if (r.error) throw new Error(`could not run the Hermes session fork via uv: ${r.error.message}`);
   if (r.status === 3) throw new LaunchRefused(r.stderr.trim());
@@ -386,8 +386,10 @@ async function main(): Promise<void> {
   // Managed (default): a disposable profile under tmp, regenerated every launch and removed when the
   // seat stops, unless it holds a `--resume` fork. Adopted (opt-in): the operator's own profile, into
   // which only this connector's plugin directory is written, and which is never removed.
+  const approved = process.env.COTAL_HERMES_RESUME_SOURCE;
+  delete process.env.COTAL_HERMES_RESUME_SOURCE;
   const persistent = adopt ? undefined : hermesSeatHome(config.space, config.name);
-  const moved = process.platform !== "win32" && persistent && moveLegacyHermesFork(config.space, config.name);
+  const moved = approved === undefined && process.platform !== "win32" && persistent && moveLegacyHermesFork(config.space, config.name);
   const disposableHome = process.env.COTAL_HERMES_SEAT_HOME;
   const disposableRoot = disposableHome && dirname(dirname(disposableHome));
   if (persistent && disposableRoot && (dirname(disposableRoot) !== tmpdir()
@@ -423,7 +425,7 @@ async function main(): Promise<void> {
     if (process.env.COTAL_HERMES_RESUME_RECORD !== join(home, HERMES_FORK_RECORD))
       throw new Error(`the seat's Hermes profile ${home} is not where the launch records its fork (${process.env.COTAL_HERMES_RESUME_RECORD ?? "unset"})`);
     assertHermesVersion();
-    fork = forkHermesSession({ sourceHome, source: resume, seatHome: home });
+    fork = forkHermesSession({ sourceHome, source: resume, seatHome: home, ...(approved === undefined ? {} : { approved }) });
     log(`${fork.created ? "forked" : "continuing the fork of"} Hermes session ${fork.source}${fork.title ? ` ${JSON.stringify(fork.title)}` : ""} as ${fork.fork} (${fork.messages} messages, transcript sha256:${fork.transcriptSha256})`);
   }
 

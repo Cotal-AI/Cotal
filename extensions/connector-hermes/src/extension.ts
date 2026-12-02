@@ -1,6 +1,6 @@
 import { existsSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, registry, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { aclEnv, nameEnv, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
@@ -24,6 +24,15 @@ const LAUNCH_COMMAND = FROM_BUILD || process.platform === "win32"
 /** A Hermes session id as its own store mints them (`20261003_010101_ab12cd`), with room for older
  *  shapes. It reaches a SQL parameter only, but a path or a flag is never a session. */
 const HERMES_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const SOURCE_DIGEST = /^[a-f0-9]{64}$/;
+
+function checkResumeSource(opts: LaunchOpts): void {
+  const source = opts.resumeSource;
+  if (source === undefined && opts.resumeFromHandle !== true) return;
+  if (process.platform !== "linux" || !source || !opts.resume || opts.resumeFromHandle !== true ||
+      source.cwd !== opts.cwd || !isAbsolute(source.cwd) || !SOURCE_DIGEST.test(source.store) || !SOURCE_DIGEST.test(source.revision))
+    throw new Error("a Hermes saved-session fork needs the approved local directory, store and revision");
+}
 
 export function hermesLaunchUnavailable(opts: Pick<LaunchOpts, "cwd" | "resume"> = {}): string | undefined {
   if (process.platform !== "win32") return undefined;
@@ -82,6 +91,7 @@ export const hermesConnector: Connector = {
     const unavailable = hermesLaunchUnavailable(opts);
     if (unavailable) throw new Error(unavailable);
     if (opts.continueSession) throw new Error("the Hermes connector does not support exact-session continuation");
+    checkResumeSource(opts);
     // Resume forks: the launcher copies the named session out of the operator's Hermes profile into
     // the seat's own before the seat joins the mesh, and refuses there, by name, a session it cannot
     // find (see plugin/cotal/resume.py). The adopted profile already holds the session, so it is
@@ -145,6 +155,7 @@ export const hermesConnector: Connector = {
       env.COTAL_HERMES_RESUME = opts.resume;
       env.COTAL_HERMES_RESUME_HOME = process.env.HERMES_HOME?.trim() || join(homedir(), ".hermes");
       env.COTAL_HERMES_RESUME_RECORD = resumeRecordPath!;
+      if (opts.resumeSource) env.COTAL_HERMES_RESUME_SOURCE = JSON.stringify(opts.resumeSource);
     }
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
