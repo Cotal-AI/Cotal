@@ -298,7 +298,7 @@ export class SeatStart {
     // here too, before the spawn is accepted, so a sharing selection that names an undeclared server
     // is refused while there is nothing to roll back.
     let cotalConfig: CotalConfig;
-    let hostFields: ReturnType<Manager["hostLaunchFields"]>;
+    let hostFields: ReturnType<Manager["hostLaunchFields"]> & Pick<LaunchOpts, "resumeSource">;
     try {
       cotalConfig = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
       hostFields = this.hostLaunchFields(cotalConfig, agent, opts.shareTools, harness);

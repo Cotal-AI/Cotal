@@ -10,7 +10,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
-import { EpEnvelopeError, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type Connector, type EpCaller, type SavedSessionInfo, type SeatModeInfo } from "@cotal-ai/core";
+import { EpEnvelopeError, loadCotalConfig, ProjectConfigTrustError, rejectionText, SEAT_MODE_OPTION, spawnEnvAllow, type Connector, type EpCaller, type SavedSessionInfo, type SavedSessionSource, type SeatModeInfo } from "@cotal-ai/core";
 import { isCommandFailure, isTrustedProject } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
 import type { Runtime } from "./runtime/index.js";
@@ -314,7 +314,7 @@ export class HarnessSessions {
    *  that failed releases a claim this request made, so a later request may try again; a record that
    *  changed, left or moved store revokes the handle. A refusal never falls back to reading the value
    *  as a session id. */
-  async resolve(handle: string, opts: { caller: EpCaller | undefined; connector: Connector; cwd: string; requestId: string | undefined; resolvedBinaries?: Readonly<Record<string, string>>; envAllow?: readonly string[] }): Promise<{ sessionId: string } | { refusal: string }> {
+  async resolve(handle: string, opts: { caller: EpCaller | undefined; connector: Connector; cwd: string; requestId: string | undefined; resolvedBinaries?: Readonly<Record<string, string>>; envAllow?: readonly string[] }): Promise<{ sessionId: string; source: SavedSessionSource } | { refusal: string }> {
     this.sweep();
     const bound = this.handles.get(handle);
     const stale = "resume: the saved-session handle has expired or was not issued by this Manager; list the saved sessions again (harness-sessions)";
@@ -354,6 +354,6 @@ export class HarnessSessions {
         ? "resume: the saved session changed or is gone since it was listed; list the saved sessions again (harness-sessions)"
         : "resume: the saved session can no longer be read from the store it was listed from; list the saved sessions again (harness-sessions)" };
     }
-    return { sessionId: bound.sessionId };
+    return { sessionId: bound.sessionId, source: Object.freeze({ cwd: bound.cwd, store: bound.store, revision: bound.revision }) };
   }
 }
