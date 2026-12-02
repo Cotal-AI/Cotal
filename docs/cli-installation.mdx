@@ -1377,7 +1377,7 @@ cotal completion script powershell | Out-String | Invoke-Expression
 The stable hidden `__complete` entry reads registered command specifications, the spaces
 registered or prepared on this machine, the extension manifest, the bundled docs index and local
 persona files. It does not contact the mesh or refresh extensions. Every `--space` offers the spaces
-`cotal use` offers. When the shell passes `--space=` as one word, the candidates keep that prefix.
+`cotal use` offers. Completion also recognizes flags before the command: `cotal --json watch --space` offers the same spaces as `cotal watch --json --space`. When the shell passes `--space=` as one word, the candidates keep that prefix.
 Every `--creds` lets the shell complete a file name. `space show`, `forget`
 and `delete` offer the spaces registered or prepared here. `config` offers its keys, and `config set color` and `config set harness` the
 values a write accepts. `docs` offers its pages and `space add --mode` its modes. `watch --view`

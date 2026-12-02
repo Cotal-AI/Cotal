@@ -863,6 +863,10 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("bash does not offer paths for the daemon's provider URL", idp.status === 0 && idp.stdout.trim() === "", { status: idp.status, stdout: idp.stdout });
   const prepared = s.run(["space", "create", "completion-check", "--root", work]);
   check("fixture: prepare a space for bash persona completion", prepared.status === 0, shown(prepared));
+  const leadingSpace = bash("cotal --json watch --space completion-ch");
+  check("bash offers the target space after a leading JSON flag", leadingSpace.status === 0 && leadingSpace.stdout === "completion-check\n", shown(leadingSpace));
+  const leadingView = bash("cotal --no-color -j -- w --view ro");
+  check("bash finds the watch alias after leading flags and their separator", leadingView.status === 0 && leadingView.stdout === "roster\n", shown(leadingView));
   const role = "cotal send --space completion-check --role";
   for (const suffix of ["", "d"]) {
     const attached = bash(`${role} = ${suffix}`, "", `${role}=${suffix}`);
