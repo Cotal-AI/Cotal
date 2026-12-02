@@ -72,6 +72,8 @@ type Reply = { ok: true; env: Record<string, string>; retire?: { dir: string }; 
 interface Watch {
   watchOnly?: true;
   name: string;
+  space?: string;
+  selection?: ConversationSelection;
   args: string[];
   cwd: string;
   approval: ConversationApprovalPending;
@@ -228,6 +230,11 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
       catch (error) { throw new Error(`this conversation's previous identity cleanup is not finished: ${reason(error)}. Call cotal_connect again to retry it`); }
       pending.delete(thread);
     }
+    // Restore omitted choices only for the request whose decision reached this thread.
+    if (approvalId !== undefined && watched && facts.cwd === watched.cwd) {
+      space ??= watched.space;
+      selection ??= watched.selection;
+    }
     const args = ["provision", "--require-approval", "--name", name, ...(space === undefined ? [] : ["--space", space]), "--session", thread,
       ...(facts.path ? ["--events"] : []), ...(selection ? ["--selection", JSON.stringify(selection)] : [])];
     if (watched && JSON.stringify(watched.args) !== JSON.stringify(args)) {
@@ -243,7 +250,7 @@ export function createCodexPersonalHost(o: CodexPersonalHostOptions): CodexPerso
     const reply = await plumbing(args, facts.cwd);
     if (!reply.ok) {
       if (reply.pending) {
-        startWatch(thread, { name, args, cwd: facts.cwd, approval: reply.approval, watchOnly: reply.watchOnly });
+        startWatch(thread, { name, args, space, selection, cwd: facts.cwd, approval: reply.approval, watchOnly: reply.watchOnly });
         throw new ApprovalRequired({ requestId: reply.requestId, approval: reply.approval, proposed: reply.proposed }, space, reply.error);
       }
       if (reply.refused || reply.retryable === false) stopWatch(thread);
