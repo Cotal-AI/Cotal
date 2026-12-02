@@ -3,4 +3,4 @@
 "cotal-ai": patch
 ---
 
-When a roster connection closes before the broker greeting, report that the broker was unavailable before any manager was asked. Do not retry the read.
+Report an unavailable broker when a roster read or static manager access preparation loses its connection before the broker greeting. Name the selected space and do not retry the manager request.
