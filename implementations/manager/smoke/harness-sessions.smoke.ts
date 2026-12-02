@@ -163,7 +163,6 @@ try {
   if (hermesUv) {
     await import("../../../extensions/connector-hermes/dist/index.js");
     nativeHermes = await hermesSavedSessionFixture(hermesUv, fx.dir, cwd, realpathSync(elsewhere));
-    writeFileSync(join(root, ".cotal", "config.json"), JSON.stringify({ spawn: { env: ["HERMES_INFERENCE_PROVIDER", "CUSTOM_BASE_URL", "CUSTOM_API_KEY"] } }));
     writeFileSync(join(root, ".cotal", "agents", `${hermesFork}.md`), `---\nname: ${hermesFork}\nagent: hermes\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
   } else console.log("SKIP Hermes saved-session owner smoke: COTAL_SMOKE_HERMES_SAVED_SESSIONS is unset or empty");
   await setupSpaceStreams({ space: a.space, servers: fx.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });

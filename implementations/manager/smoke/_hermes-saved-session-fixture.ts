@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,11 +41,14 @@ export async function hermesSavedSessionFixture(uv: string, root: string, cwd: s
   assert.ok(isAbsolute(uv), "the Hermes picker smoke requires an absolute uv binary");
   const profile = join(root, "hermes-picker-source");
   const temp = await mkdtemp(join(tmpdir(), "hf-"));
+  const configHome = join(temp, "config");
+  await mkdir(join(configHome, "cotal"), { recursive: true });
+  await writeFile(join(configHome, "cotal", "config.json"), JSON.stringify({ spawn: { env: ["HERMES_INFERENCE_PROVIDER", "CUSTOM_BASE_URL", "CUSTOM_API_KEY"] } }));
   await mkdir(profile);
   const model = "mock-model";
   const provider = await startMockProvider([model]);
   const vars = { HERMES_HOME: profile, HERMES_INFERENCE_PROVIDER: "custom", CUSTOM_BASE_URL: provider.url,
-    CUSTOM_API_KEY: "mock", PATH: [dirname(uv), process.env.PATH].join(delimiter), TMPDIR: temp };
+    CUSTOM_API_KEY: "mock", PATH: [dirname(uv), process.env.PATH].join(delimiter), TMPDIR: temp, XDG_CONFIG_HOME: configHome };
   const previous = Object.fromEntries(Object.keys(vars).map((key) => [key, process.env[key]]));
   const close = async () => {
     for (const [k, v] of Object.entries(previous)) {
