@@ -35,7 +35,7 @@ let child: ChildProcess | undefined;
 let observer: NatsConnection | undefined;
 let output = "";
 
-interface JournalRow { ev: string; pid?: number; threadId?: string; method?: string; params?: { input?: { text?: string }[]; threadId?: string } }
+interface JournalRow { ev: string; pid?: number; threadId?: string; thread?: string; argv?: string[]; method?: string; params?: { input?: { text?: string }[]; threadId?: string } }
 function journal(): JournalRow[] {
   if (!existsSync(log)) return [];
   return readFileSync(log, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line) as JournalRow);
@@ -226,6 +226,40 @@ async function refusesTarget(target: LaunchOpts, reason: RegExp, extra: NodeJS.P
   if (!nativeBin) check("refusal never falls back to thread/start", journal().slice(first).some((row) => row.method === "thread/resume") && !journal().slice(first).some((row) => row.method === "thread/start"));
 }
 
+async function exerciseAppServerCrash(): Promise<void> {
+  const first = journal().length;
+  const events = () => journal().slice(first);
+  const seat = launch({ ...opts, name: "crash", id: "crash" }, { FAKE_CODEX_DIE_ON_ACCOUNT: join(dir, "startup-crash") });
+  const thread = await ready(seat);
+  const boot = events();
+  const died = boot.findIndex((row) => row.ev === "diedBeforeReady");
+  const original = boot[died]?.thread;
+  const resumes = (rpc: JournalRow[]) => rpc.some((row) => row.method === "thread/resume" && row.params?.threadId === thread);
+  const checkpointMatches = () => readFileSync(seat.state, "utf8") === `${JSON.stringify(state(thread, "running"))}\n`;
+  check("startup crash happened after the initial rollout was saved, before recovery",
+    died > 0 && !!original && boot.slice(0, died).some((row) => row.ev === "rollout" && row.thread === original));
+  check("a crash before readiness resumes the primed thread and checkpoints its ID",
+    thread === original && checkpointMatches() && resumes(boot) && boot.filter((row) => row.method === "thread/start").length === 1,
+    { original, recovered: thread });
+
+  const app = events().findLast((row) => row.ev === "argv" && row.argv?.[0] === "app-server");
+  assert(app?.pid);
+  const cursor = journal().length;
+  process.kill(app.pid, "SIGKILL");
+  await waitFor("live app-server replacement to open a thread", () => journal().slice(cursor).find((row) => row.method === "thread/resume" || row.method === "thread/start"));
+  await waitFor("replacement Codex host ready", () => (output.match(/app-server restarted — thread/g)?.length === 2) || undefined);
+  const rpc = journal().slice(cursor);
+  check("a crash after readiness keeps the checkpoint and resumes without starting or priming again",
+    await ready(seat) === thread && checkpointMatches() && resumes(rpc) && !rpc.some((row) => row.method === "thread/start" || row.method === "thread/inject_items"));
+  await cleanStop(seat, thread);
+}
+
+function pidExited(pid: number): boolean {
+  try { process.kill(pid, 0); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
+  return false;
+}
+
 async function exerciseTui(): Promise<void> {
   const first = journal().length;
   const lateTurn = join(dir, "late-tui-turn");
@@ -240,12 +274,30 @@ async function exerciseTui(): Promise<void> {
   check("refusal restored the TUI to the same thread", ui.threadId === thread);
   rmSync(lateTurn);
   const reply = await control(seat.control, "quiesce");
-  let tuiExited = false;
-  try { process.kill(ui.pid!, 0); } catch (error) { tuiExited = (error as NodeJS.ErrnoException).code === "ESRCH"; }
-  check("idle attached TUI exits before the gate latches", reply.ok === true && tuiExited && (await ipc(seat, "latch")).quiesced === true && journal().slice(first).some((row) => row.method === "thread/read"));
+  check("idle attached TUI exits before the gate latches", reply.ok === true && pidExited(ui.pid!) && (await ipc(seat, "latch")).quiesced === true && journal().slice(first).some((row) => row.method === "thread/read"));
   check("attached seat unquiesces", (await control(seat.control, "unquiesce")).ok === true);
   const replacement = await waitFor("TUI reattached", () => attached()[2]);
   check("reattached TUI uses the same native thread", replacement.threadId === thread);
+  await cleanStop(seat, thread);
+}
+
+async function exerciseStubbornTui(label: string, term: string): Promise<void> {
+  const first = journal().length;
+  const seat = launch({ ...opts, name: label, id: label }, { COTAL_CODEX_TUI: "1", FAKE_CODEX_TUI_ATTACH: "1", FAKE_CODEX_TUI_TERM: term });
+  const thread = await ready(seat);
+  const events = () => journal().slice(first);
+  const attached = () => events().filter((row) => row.ev === "tuiAttached");
+  const tui = await waitFor(`${label} TUI attached`, () => attached()[0]);
+  assert(tui.pid);
+  const reply = await control(seat.control, "quiesce");
+  check(`${label} TUI is reaped before quiesce succeeds`,
+    events().some((row) => row.ev === "tuiTerm" && row.pid === tui.pid) && reply.ok === true && pidExited(tui.pid) &&
+      (await ipc(seat, "latch")).quiesced === true && events().some((row) => row.method === "thread/read"), reply);
+  check(`${label} TUI can unquiesce`, (await control(seat.control, "unquiesce")).ok === true && (await ipc(seat, "latch")).quiesced === false);
+  if (reply.ok === true) {
+    const restored = await waitFor(`${label} TUI reattached`, () => attached()[1]);
+    check(`${label} TUI returns to the same thread with a different process`, restored.threadId === thread && restored.pid !== tui.pid && attached().length === 2);
+  }
   await cleanStop(seat, thread);
 }
 
@@ -288,7 +340,10 @@ try {
   await refusesTarget({ ...opts, reopenSession: randomUUID() }, /no rollout|not found|not exist/i);
   if (!nativeBin) {
     await refusesTarget({ ...opts, continueSession: thread }, /returned thread.*expected/, { FAKE_CODEX_WRONG_RESUME: "1" });
+    await exerciseAppServerCrash();
     await exerciseTui();
+    await exerciseStubbornTui("slowtui", "1800");
+    await exerciseStubbornTui("ignoringtui", "ignore");
   } else if (process.env.SMOKE_NATIVE_CODEX_TUI === "1") await exerciseNativeTui();
 } finally {
   if (child) await killAndAwaitExit(child);

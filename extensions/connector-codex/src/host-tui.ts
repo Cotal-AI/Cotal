@@ -12,19 +12,17 @@ interface TuiHost {
   quit(code: number | null): void;
 }
 
+const TUI_TERM_GRACE_MS = 1_500;
+const TUI_REAP_GRACE_MS = 500;
+
 /** Own the only writable TUI that the connector starts. A sleep detach must observe its exit
  *  before relying on the driver's idle check. A restart can instead discard that dead listener. */
 export function codexHostTui(host: TuiHost) {
   let child: ChildProcess | undefined;
   let closing = false;
-  let restore = false;
 
   function start(): void {
-    if (!host.enabled) return;
-    if (child) {
-      if (closing) restore = true;
-      return;
-    }
+    if (!host.enabled || child) return;
     const ready = host.ready();
     if (!ready) return;
     const { remote, threadId } = ready;
@@ -38,10 +36,6 @@ export function codexHostTui(host: TuiHost) {
       const expected = closing;
       closing = false;
       if (!expected) host.quit(code);
-      else if (restore) {
-        restore = false;
-        start();
-      }
     });
   }
 
@@ -51,7 +45,7 @@ export function codexHostTui(host: TuiHost) {
     stop(): void {
       const tui = child;
       child = undefined;
-      restore = closing = false;
+      closing = false;
       tui?.kill("SIGTERM");
     },
     detach(): Promise<boolean> {
@@ -59,14 +53,22 @@ export function codexHostTui(host: TuiHost) {
       if (!tui) return Promise.resolve(true);
       closing = true;
       return new Promise((resolve) => {
+        let timer: ReturnType<typeof setTimeout>;
         const done = (exited: boolean): void => {
           clearTimeout(timer);
           tui.off("close", closed);
+          // A failed detach leaves the current TUI live. A later exit is an operator quit.
+          if (!exited && child === tui) closing = false;
           resolve(exited);
         };
         const closed = (): void => done(true);
-        const timer = setTimeout(() => done(false), 1_500);
         tui.once("close", closed);
+        timer = setTimeout(() => {
+          if (child !== tui) return done(false);
+          timer = setTimeout(() => done(false), TUI_REAP_GRACE_MS);
+          try { tui.kill("SIGKILL"); }
+          catch { done(false); }
+        }, TUI_TERM_GRACE_MS);
         try { tui.kill("SIGTERM"); }
         catch { done(false); }
       });

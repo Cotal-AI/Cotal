@@ -827,13 +827,13 @@ try {
   await waitFor("app-server death recorded", () => logEntries().find((e) => e.ev === "died"));
   await waitFor("app-server respawned (second boot)", () => (boots() > bootsBefore ? true : undefined));
   check("host SURVIVES the app-server crash (lifecycle preserved)", hostExited === "alive", hostExited);
-  // The un-acked batch re-drives into the NEW thread — this is the redelivery the docs promise.
+  // The un-acked batch re-drives after the app-server resumes the thread.
   await waitFor(
     "crashed batch re-driven on the restarted thread",
     () => (turnStarts().filter((t) => t.includes("DIE now")).length > startsBefore ? true : undefined),
   );
   check("un-acked crashed batch redelivers to the SAME incarnation", true);
-  // ...and the loop is healthy afterwards: a fresh DM still drives a turn on the new thread.
+  // A fresh DM still drives a turn after recovery.
   await dm("post-crash");
   const t8 = await waitFor("post-crash turn", () => turnStarts().find((t) => t.includes("post-crash")));
   check("turn loop healthy after the restart", t8 !== undefined);

@@ -323,6 +323,7 @@ export async function runCodexHost(): Promise<void> {
   const { safeStatus, safeCondition } = hostPresence(agent);
 
   let ready = false; // thread up — never drive before then
+  let establishedThread: string | undefined;
   let checkpointedThread: string | undefined;
   /** Shared across app-server incarnations: a crash during launch must make the replacement await
    * the SAME mesh-readiness gate, not see a boolean and race ahead to a false `ready`. */
@@ -563,8 +564,7 @@ export async function runCodexHost(): Promise<void> {
 
   // ---- events --------------------------------------------------------------
 
-  /** The thread the plane should be publishing. Set at every `comeOnline`, so a restart's new
-   *  thread is what a retry binds to rather than the dead one. */
+  /** The thread the plane should publish, set by the current incarnation in `comeOnline`. */
   let eventsThread: string | undefined;
   /** One bind at a time. `bindEvents` awaits a file that may not exist yet, and every turn
    *  boundary can call it, so without this a slow resolve would be re-entered per boundary. */
@@ -590,15 +590,9 @@ export async function runCodexHost(): Promise<void> {
 
   /** Bind the plane to a thread's rollout, DRAINING and REPLACING any previous binding.
    *
-   *  A holder binds one path and dies on a second, so a restarted app-server, which always brings
-   *  up a NEW thread and therefore a new rollout, cannot be handed to the old holder: that killed
-   *  the plane for the rest of the process, and a recovery mechanism that permanently disables what
-   *  it recovers is worse than none, because the first crash is survivable and looks survived.
-   *
-   *  DRAIN THEN SWAP, the same order the OpenCode connector uses when a `/new` session replaces the
-   *  one it was publishing: flush what the old thread settled, close the run it left open, wait for
-   *  both to land, and only then start a new holder with its own write-ahead log keyed to the new
-   *  thread. Closing first would terminate a run the flushed records still belong to.
+   *  A holder owns one path. An in-place restart of the same thread keeps that holder and its
+   *  cursor. Before binding a different path, flush and close the old holder in order so its
+   *  remaining records still belong to its own run and write-ahead log.
    *
    *  `attempts` is the resolve budget. The launch spends the full one because `thread/start` writes
    *  nothing to disk and the primer inject is what materializes the file; a turn boundary spends
@@ -762,11 +756,8 @@ export async function runCodexHost(): Promise<void> {
     checkpointedThread = threadId;
     agent.setContextId(threadId);
     // Bind the thread's rollout as the event plane's durable source. `thread/start` writes
-    // nothing to disk, so the file only exists once the driver's primer inject has landed; the
-    // wait is bounded, and giving up is not final, because an emitter with no source publishes
-    // nothing and would otherwise do so silently for the rest of the process. A RESTART ARRIVES
-    // HERE TOO, with a new thread, and `bindEvents` drains the old binding rather than adopting a
-    // second path into a holder that would die on it.
+    // nothing to disk, so wait for the primer or a later write. An in-place restart keeps the
+    // existing holder and cursor when it finds the same rollout.
     if (eventsArmed) {
       eventsThread = threadId;
       void bindEvents(threadId, ROLLOUT_ATTEMPTS);
@@ -813,8 +804,8 @@ export async function runCodexHost(): Promise<void> {
   // with its own delivery frontier. So exiting here would strand the un-acked in-flight batch.
   // The host owns the child, so it restarts the CHILD instead: the mesh endpoint stays connected
   // on the SAME lifecycle, credential, and durable, the batch's ids are still un-acked in this
-  // agent's inbox, and clearing `surfaced` (never acking it) is what makes them re-drive into the
-  // new thread. Bounded — a crash LOOP is fatal, never an endless silent respawn.
+  // agent's inbox. Clearing `surfaced` without acking it lets the same thread re-drive the batch.
+  // A crash loop is fatal after the restart budget.
   let restartAt: number[] = [];
   driver.on("closed", (code: number) => {
     // During a cooperative shutdown the child's death is EXPECTED — `shutdown()` killed it — and
@@ -835,9 +826,14 @@ export async function runCodexHost(): Promise<void> {
     ready = false;
     driving = false;
     awaitingTurnEnd = false;
-    surfaced = []; // deliberately NOT acked — these ids re-drive on the new thread
+    surfaced = []; // deliberately NOT acked so these ids re-drive
     boundaryGen++; // the dead turn's async tail must not drive or re-present the new one
     clearErrorRetry(true);
+    // The restarted thread can append a new turn to this same rollout. Close the interrupted
+    // run at the crash position without resetting the event cursor or reopening its WAL.
+    events?.abandon();
+    if (rollout !== undefined) events?.holder.flush(rollout);
+    void events?.holder.closeRun(Date.now(), { message: "Codex app-server exited before the turn completed" });
     const now = Date.now();
     restartAt = restartAt.filter((t) => now - t < RESTART_WINDOW_MS);
     restartAt.push(now);
@@ -851,11 +847,13 @@ export async function runCodexHost(): Promise<void> {
       // This replacement's own incarnation id. Every await below is a point where IT can die and
       // a further restart can overtake this tail; from there on nothing here may touch host state
       // or tear anything down, or it would act on — and `die()` over — its own successor.
-      const launch = driver.start(exactTarget?.threadId ?? (checkpoint ? checkpointedThread : undefined));
+      const launch = driver.start(exactTarget?.threadId ?? establishedThread);
       const gen = driver.gen;
       let tid: string;
       try {
         tid = await launch;
+        if (superseded(gen)) return;
+        establishedThread = tid;
       } catch (e) {
         if (superseded(gen)) return;
         // A respawn that never comes up is terminal (a crashed child re-emits `closed` and is
@@ -882,7 +880,6 @@ export async function runCodexHost(): Promise<void> {
         return;
       }
       if (superseded(gen)) return;
-      if (!checkpoint && !exactTarget) briefed = false;
       ready = true;
       log(`app-server restarted — thread ${tid}`);
       // The old UI was retired synchronously above; bring one up on the new listener.
@@ -1073,6 +1070,9 @@ export async function runCodexHost(): Promise<void> {
     const launch = driver.start(exactTarget?.threadId);
     gen = driver.gen;
     const threadId = await launch;
+    if (superseded(gen)) return;
+    // Recovery can start while readiness is still probing the account and MCP server.
+    establishedThread = threadId;
     // Auth honesty: `thread/start` succeeds even UNAUTHENTICATED (Codex builds the session
     // locally), so without this probe the peer would advertise online, soak deliveries, and only
     // fail on its first model turn. A definitive "no credentials" is fatal NOW, before presence.

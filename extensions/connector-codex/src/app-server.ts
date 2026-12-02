@@ -592,11 +592,11 @@ export class AppServerDriver extends EventEmitter {
       this.liveTurns.clear();
       this.ownedTurns.clear();
       // Held terminals die with the thread that produced them: the host resets its own delivery
-      // accounting on `closed` and re-drives the un-acked batch into the new thread, so emitting
-      // a boundary for a turn on a dead thread could only close accounting the restart owns.
+      // accounting on `closed` and re-drives the un-acked batch, so emitting a terminal for the
+      // dead incarnation here would race the restart's accounting.
       this.pendingStarts.clear();
       this.buffered = [];
-      this.finishedTurns.clear(); // a new thread cannot reuse this one's turn ids
+      this.finishedTurns.clear();
       // Whoever is awaiting MCP readiness is awaiting THIS child's. Releasing them here (rather
       // than leaving them armed) is what stops the NEXT incarnation's `ready` from resolving a
       // dead generation's continuation, which would run two recovery tails over one host.
