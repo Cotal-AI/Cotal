@@ -45,7 +45,7 @@ on its own line.
 
 ### Control credentials
 
-When a named agent command refuses an invalid `--on`, its suggested roster lookup keeps the selected space, broker and JSON or plain output. A `ps` retry also keeps `--wide` or `--slots` if you supplied it.
+When a named agent command refuses an invalid `--on`, its suggested roster lookup keeps the selected space, broker and JSON or plain output. When `ps` refuses an invalid Manager pin, its suggested lookup and retry name the locally selected space if you supplied neither a space nor a broker. The retry also keeps `--wide` or `--slots` if you supplied it.
 `status` without an agent name checks infrastructure. It refuses `--on` with any value, including an empty one.
 If `stop` or `attach` refuses multiple agent names, keep just one name in your original command so its space and Manager selector stay the same.
 If `stop`, `attach`, `input` or named `status` refuses an empty pin or a roster principal ID, look up
