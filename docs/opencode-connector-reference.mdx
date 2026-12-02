@@ -41,7 +41,11 @@ running jobs and finished ones until OpenCode consumes their reports. A cancelle
 On 2.4.3, the owner can stop one running background command from the current session.
 Cotal confirms the stop only when the matching native shell record shows a verified exit.
 If the exit is unconfirmed, check the existing action's status. Cotal does not send Stop again.
-Foreground commands, subagents, and goals do not offer this action.
+Foreground commands and goals do not offer this action.
+
+Background subagents stay read-only. OpenCode 2.4.3 reuses the same job ID when a child session
+runs again. Neither native job cancel nor session interrupt can require the run shown in the
+row. A delayed Stop can interrupt newer work in the same child session.
 
 Cotal does not offer MCP reconnect. In OpenCode 2.4.3 the native reconnect route can restart a
 replacement with the same name or undo a disable made from another client. It cannot require the
