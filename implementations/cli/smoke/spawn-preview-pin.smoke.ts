@@ -13,7 +13,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { countedAssert, emitSentinel, killAndAwaitExit, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
@@ -226,6 +226,17 @@ try {
     check.equal(retry.envelope.result?.cwd, realpathSync(join(root, "project")));
     check.equal(retry.envelope.result?.allocated, false);
     check.equal(retry.envelope.result?.launched, false);
+  }
+  const preparedRoot = join(root, "other-project");
+  renameSync(preparedRoot, join(root, "moved-project"));
+  for (const reason of ["no longer exists", "is not a directory"]) {
+    if (reason === "is not a directory") writeFileSync(preparedRoot, "fixture", { flag: "wx" });
+    for (const route of ["--foreground", "--detach"]) {
+      const refused = preview(["spawn", "absent", route, "--space", "preview-cwd", "--dry-run", "--json"]);
+      check.deepEqual([refused.status, refused.envelope.error?.code, refused.envelope.result], [2, "TARGET_UNAVAILABLE", null]);
+      check.ok(refused.envelope.error?.message?.includes(reason));
+      check.match(refused.envelope.error?.remedy ?? "", /restore the original project folder/);
+    }
   }
 } finally {
   for (const child of children) {
