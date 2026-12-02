@@ -10,7 +10,7 @@
  * On Windows the owner-only pipe runs the control exchange using the derived key before subscribe.
  *
  *   Python → sidecar
- *     {t:"subscribe", token}                   adapter: start receiving inbound pushes
+ *     {t:"subscribe", token, nativeTasks?}     adapter: start receiving inbound pushes
  *     {t:"delivered", recvKey}                 adapter: turn accepted delivery <recvKey> → ack it on the stream
  *     {t:"deferred", recvKey}                  adapter: the host would not take delivery <recvKey> →
  *                                              leave it unacked, offer it again after DEFER_MS
@@ -172,6 +172,8 @@ export interface BridgeServer {
   /** An adapter is subscribed, the gateway has no Cotal message or turn in progress, and no turn
    *  waits for its answer. */
   idle(): boolean;
+  /** The subscribed adapter confirmed it can read native Tasks. */
+  readonly nativeTasks?: boolean;
   /** Send the owner's answer to an approval or a question to the subscribed adapter. False when
    *  none is. */
   answerPrompt(answer: { t: "approval_answer"; id: string; choice: string; reason?: string } | { t: "clarify_answer"; id: string; response: string }): boolean;
@@ -268,14 +270,14 @@ function readFrames(sock: Socket, digest: Buffer | undefined, onFrame: (frame: R
   sock.on("close", () => clearTimeout(deadline));
 }
 
-function readWindowsFrames(sock: Socket, control: ControlEndpoint, subscribe: () => void, onFrame: (frame: Record<string, unknown>) => void): void {
+function readWindowsFrames(sock: Socket, control: ControlEndpoint, subscribe: (frame: Record<string, unknown>) => void, onFrame: (frame: Record<string, unknown>) => void): void {
   serverExchange(sock, { ...control, token: bridgeToken(control) }, ({ request, seal }) => {
-    let frame: { t?: unknown } | undefined;
+    let frame: Record<string, unknown> | undefined;
     try { frame = JSON.parse(request); } catch { /* A malformed request cannot subscribe. */ }
     if (frame?.t !== "subscribe") { sock.destroy(); return; }
     sock.write(seal("{}").line);
     readFrames(sock, undefined, (next) => { if (next.t !== "subscribe") onFrame(next); });
-    subscribe();
+    subscribe(frame);
   });
 }
 
@@ -321,6 +323,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
 
   /** The single subscribed adapter connection, and the id we're currently awaiting an ack for. */
   let adapter: Socket | undefined;
+  let adapterNativeTasks = false;
   let awaitingId: string | undefined;
   /** Counts pushes, so a take that answers after a fresh `subscribe` sends nothing. */
   let pushes = 0;
@@ -407,6 +410,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     switch (frame.t) {
       case "subscribe":
         adapter = sock;
+        adapterNativeTasks = frame.nativeTasks === true;
         awaitingId = undefined;
         busy = 0;
         pushes++;
@@ -492,7 +496,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     accepted.add(sock);
     sock.once("close", () => accepted.delete(sock));
     const onFrame = (frame: Record<string, unknown>): void => { void handleFrame(sock, frame); };
-    if (listenPipe) readWindowsFrames(sock, control, () => onFrame({ t: "subscribe" }), (frame) => { if (sock === adapter) onFrame(frame); });
+    if (listenPipe) readWindowsFrames(sock, control, onFrame, (frame) => { if (sock === adapter) onFrame(frame); });
     else readFrames(sock, digest, onFrame);
     sock.on("close", () => {
       if (sock === adapter) {
@@ -514,6 +518,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   return {
     submitTurn: desk.submitTurn,
     ask: desk.ask,
+    get nativeTasks() { return adapter !== undefined && adapterNativeTasks; },
     shutdownGateway() {
       if (adapter) sendFrame(adapter, { t: "shutdown" });
     },

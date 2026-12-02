@@ -256,6 +256,7 @@ command, URL or path leaves the seat. The catalog lists these kinds:
 | `sessions` | The gateway's sessions for this platform, archived ones included, newest activity first. The one the operator chat runs now is `current`. |
 | `history` | Text from the user and assistant messages of one session the latest `sessions` view names, oldest first. Tool calls, tool results, images and reasoning are not returned. A text longer than 4096 characters is cut and marked. |
 | `settings` | `approval-mode`, how Hermes asks before a dangerous command, as the launch set it. It is read-only. |
+| `tasks` | On a managed Hermes 0.19.0 seat, the current session's running and recently finished background delegations. Reads return state and opaque ids. No goals, output, or actions are returned. |
 
 On a managed profile, `native-action` offers `session-rename`, `session-archive` and
 `session-unarchive` on a session row. Hermes's own session database writes the change, and the action
@@ -272,8 +273,9 @@ The seat serves no other kind and no other write:
   not one, and the profile's configuration is not edited.
 - Plugin and skill install, enable, disable, remove and reload, which change code the gateway loads.
 - `checkpoints`. Hermes's `/rollback` and `/undo` have no preview the seat can confirm.
-- `tasks`, `accounts`, `limits`, `rules` and `hooks`. The gateway keeps no confirmable state for
-  them that the seat may read, and provider credentials stay on the host.
+- `accounts`, `limits`, `rules` and `hooks`. Provider credentials stay on the host.
+- `tasks` on an adopted profile or any other Hermes version. The view does not list gateway-wide
+  `/agents` activity, `/background` chats, terminal processes, or scheduled jobs.
 - Any change to the approval mode. `/yolo` and its aliases are refused as described above.
 
 Hermes keeps no change signal for these views, so a client reads a view again when it opens a

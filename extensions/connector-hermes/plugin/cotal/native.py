@@ -15,6 +15,7 @@ approval mode reader.
 from __future__ import annotations
 
 import os
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Optional
 
 # The source the gateway's session store records for a chat on this platform.
@@ -151,8 +152,46 @@ def settings() -> dict:
     return {"rows": [{"setting": "approval-mode", "value": _get_approval_mode()}]}
 
 
+def tasks_available() -> bool:
+    """Only the managed 0.19.0 gateway has a qualified delegation snapshot."""
+    if os.environ.get(MANAGED_ENV) != "1":
+        return False
+    try:
+        return version("hermes-agent") == "0.19.0"
+    except PackageNotFoundError:
+        return False
+
+
+def tasks(runner: Any, source: Any) -> dict:
+    """A bounded view of this durable session's async delegations, not the gateway's /agents list."""
+    if not tasks_available():
+        raise NativeRefused("bad-request", "the gateway does not serve native tasks")
+    from tools.async_delegation import list_async_delegations
+
+    session = _current(runner, source)
+    if session is None:
+        return {"session": None, "rows": []}
+    routing_key = runner._session_key_for_source(source)
+    rows = []
+    states = {"running": "running", "completed": "completed", "success": "completed",
+              "error": "failed", "failed": "failed", "interrupted": "stopped"}
+    for row in list_async_delegations():
+        if row.get("parent_session_id") != session or row.get("session_key") != routing_key:
+            continue
+        key = row.get("delegation_id")
+        status = row.get("status")
+        if not isinstance(key, str) or not key or len(key) > 128 or not isinstance(status, str) or len(rows) == 128:
+            raise RuntimeError("Hermes returned a malformed or oversized delegation snapshot")
+        rows.append({"key": key, "state": states.get(status, "unknown")})
+    if _current(runner, source) != session:
+        raise NativeRefused("failed-precondition", "the gateway changed sessions during the task read")
+    return {"session": session, "rows": rows}
+
+
 def read(runner: Any, source: Any, frame: dict) -> dict:
     kind = frame.get("kind")
+    if kind == "tasks":
+        return tasks(runner, source)
     if kind == "mcp":
         return mcp()
     if kind == "extensions":
