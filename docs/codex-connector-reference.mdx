@@ -273,6 +273,8 @@ No field copies a native path, URL, command, thread id, email address or workspa
 Free text is shown as Codex or the user wrote it: a session title from Codex's preview of the session's first message, a goal's objective, and a skill's or plugin's description.
 An MCP server or hook whose config layer the agent cannot place is not listed.
 A session's id stays the same across reads while the agent runs, and a history read names a session from the latest list.
+Goal changes on the agent's current thread advance the native controls counter. Other threads' goal events
+leave the current Tasks view and its pages unchanged.
 Conversation points carry no file data and offer no restore or fork. Other Codex builds do not
 serve `checkpoints`. The app-server lists no permission rules. The read-only `settings` rows omit values and scopes Codex
 has not reported or the connector does not recognize. They do not replace the thread's

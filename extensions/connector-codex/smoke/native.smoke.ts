@@ -311,11 +311,21 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   cpuPercent++;
   const same = await page(tasksLane, "tasks", { cursor: first.nextCursor });
   check("tasks: private native telemetry does not move the revision", !!first.nextCursor && same.revision === first.revision && same.items[0]?.taskType === "goal", same.items);
+  const goalHint = tasksLane.seq;
+  host.emit("native", "thread/goal/updated", { threadId: "another-thread", goal: { objective: "another goal" } });
+  host.emit("native", "thread/goal/cleared", { threadId: "another-thread" });
+  host.emit("native", "thread/goal/updated", {});
+  const afterForeign = await page(tasksLane, "tasks", { cursor: first.nextCursor });
+  check("tasks: foreign and unscoped goal events leave the counter and existing page unchanged",
+    tasksLane.seq === goalHint && afterForeign.revision === first.revision && afterForeign.items[0]?.id === same.items[0]?.id);
   terminalOpen = false;
   const earlier = await read(tasksLane, "tasks", { cursor: first.nextCursor });
   const remaining = await page(tasksLane, "tasks");
   check("tasks: a silent terminal exit refuses the old cursor and leaves the goal", !earlier.ok && earlier.code === "failed-precondition" &&
     remaining.revision !== first.revision && remaining.items.length === 1 && remaining.items[0]?.taskType === "goal", earlier);
+  host.emit("native", "thread/goal/updated", { threadId: THREAD });
+  host.emit("native", "thread/goal/cleared", { threadId: THREAD });
+  check("tasks: both goal events on the current thread advance the counter", tasksLane.seq === goalHint + 2);
 
   const out = await page(laneFor(new FakeHost(base())), "accounts");
   check("accounts (recorded): a seat on a model provider that needs no OpenAI login reads unknown", out.items.length === 1 && out.items[0]?.state === "unknown", out.items);

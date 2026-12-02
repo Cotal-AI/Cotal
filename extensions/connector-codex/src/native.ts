@@ -193,8 +193,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     watchNative(changed) {
       host().on("native", (method, params) => {
         if (method === "thread/name/updated") naming.observe(params);
-        const checkpointChange = (method === "thread/reverted" || method === "turn/started") &&
-          typeof params?.threadId === "string" && params.threadId === host().thread && host().supportsCheckpoints;
+        const currentThread = typeof params?.threadId === "string" && params.threadId === host().thread;
+        if ((method === "thread/goal/updated" || method === "thread/goal/cleared") && !currentThread) return;
+        const checkpointChange = (method === "thread/reverted" || method === "turn/started") && currentThread && host().supportsCheckpoints;
         if (!CODEX_NATIVE_CHANGES.has(method) && !checkpointChange) return;
         // A deleted thread is gone from Codex's store, and its row id is forgotten with it.
         if (method === "thread/deleted" && typeof params?.threadId === "string") threads.delete(idOf("sessions", params.threadId));
