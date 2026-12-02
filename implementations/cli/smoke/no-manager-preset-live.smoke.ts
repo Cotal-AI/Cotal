@@ -191,6 +191,7 @@ try {
         && diagnostic?.errorStack === null && !privateTextSeen, { privateTextSeen });
     }
 
+    const unpinned = cotal("stop", "--name", absent, "--json");
     const lookups = {
       stop: cotal("stop", absent, "--on", answered, "--json"),
       input: cotal("input", absent, "fixture text", "--on", answered, "--json"),
@@ -204,6 +205,10 @@ try {
       check("the second project needs the original space to read this Manager",
         unscoped.status === 2 && unscoped.env?.error?.code === "TARGET_UNAVAILABLE" && scoped.status === 0,
         { unscoped: unscoped.status, unscopedCode: unscoped.env?.error?.code, scoped: scoped.status });
+      const censusRetry = /`cotal ps ([^`]+)`/.exec(unpinned.env?.error?.remedy ?? "")?.[1];
+      check("an unpinned absence keeps the original space and does not invent a Manager pin",
+        unpinned.status === 2 && unpinned.env?.error?.code === "TARGET_NOT_FOUND" && censusRetry === `--json --space ${space}`
+        && from(other, "ps", ...censusRetry.split(" ")).status === 0, shown(unpinned));
       for (const [command, lookup] of Object.entries(lookups)) {
         const error = lookup.env?.error;
         const recovery = /`cotal ps ([^`]+)`/.exec(error?.remedy ?? "")?.[1];
