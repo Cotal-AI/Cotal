@@ -201,6 +201,24 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
 }
 
 {
+  const config = structuredClone(fixtures["config/read"]) as { config: { mcp_servers: Record<string, { url?: string; enabled?: boolean }> } };
+  const web = config.config.mcp_servers.web!;
+  const lane = laneFor(new FakeHost({ ...base(), "config/read": () => config }));
+  const first = await page(lane, "mcp", { limit: 1 });
+  if (!first.nextCursor) throw new Error("missing MCP fixture cursor");
+  const seq = lane.seq;
+  web.url = "http://127.0.0.1:1/unprojected";
+  const same = await page(lane, "mcp", { cursor: first.nextCursor });
+  check("mcp: an unprojected endpoint change does not invalidate a page", same.revision === first.revision && !leaks(same).length);
+  web.enabled = false;
+  const stale = await read(lane, "mcp", { cursor: first.nextCursor });
+  const fresh = await page(lane, "mcp");
+  const row = fresh.items.find(r => r.title === "web");
+  check("mcp: a changed row invalidates an earlier cursor without a native notification", !stale.ok && stale.code === "failed-precondition" &&
+    fresh.revision !== first.revision && row?.origin === "configured" && row.enabled === false && lane.seq === seq && !leaks(fresh).length);
+}
+
+{
   const data = Array.from({ length: 105 }, (_, i) => ({ name: `fixture_${String(i + 1).padStart(3, "0")}`, runtimeStatus: "disabled" }));
   const host = new FakeHost({ ...base(), "mcpServerStatus/list": ({ limit }) => ({
     data: data.slice(0, Number(limit)), nextCursor: Number(limit) < data.length ? "native-cursor" : null,

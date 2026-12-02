@@ -98,7 +98,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       if (!Array.isArray(status?.data) || status.data.length > MAX_MCP_SERVERS || status.nextCursor !== null) {
         throw new Error("Codex did not return a complete bounded MCP inventory");
       }
-      return pageOf(mcpRows(status, config, (name) => idOf("mcp", name)), q, snapshot("mcp"));
+      const rows = mcpRows(status, config, (name) => idOf("mcp", name));
+      // A local config edit can change the projected rows without a native notification.
+      return pageOf(rows, q, idOf(snapshot("mcp"), JSON.stringify(rows)));
     },
     async extensions(q) {
       const [plugins, skills] = await Promise.all([ask("plugin/installed", { cwds: [host().cwd] }), ask("skills/list", { cwds: [host().cwd] })]);
