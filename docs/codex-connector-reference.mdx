@@ -328,6 +328,11 @@ Codex reports completion for the named attempt and thread, but a successful sign
 MCP login state of other threads in the same Codex home. Cotal does not configure or forward
 Codex OAuth callbacks.
 
+Cloud Session does not offer Enable or Disable for Codex MCP servers. In Codex 0.173.0, the
+native version check protects the profile config file. A project can replace the selected server
+without changing that file's version. Reloading can then change another thread's server while
+the selected server stays connected.
+
 Skills are read-only in Cloud Session. Codex 0.172.0 stores enable and disable settings for a path
 in the Codex home. It can accept a write after the skill is removed, and a replacement at that
 path inherits the setting. The catalog can show a skill as disabled while an already attached
