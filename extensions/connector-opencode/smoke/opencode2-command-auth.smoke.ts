@@ -503,15 +503,15 @@ try {
     advanced && same(Object.keys(nativeHint() ?? {}), ["seq"]));
 
   const beforeGoal = nativeHint();
-  const goal = { type: "rpc.opencode.goal.changed", data: { sessionID: SID, goal: { objective: "private-native-objective" } } };
-  ctx.feed({ ...goal, location, data: { ...goal.data, sessionID: "ses_sibling" } });
-  ctx.feed({ ...goal, location: { directory: "/work/other" } });
-  ctx.feed({ ...goal, location: { ...location, workspaceID: "another-workspace" } });
-  ctx.feed(goal);
+  const goalEvent = { type: "rpc.opencode.goal.changed", data: { sessionID: SID, goal: { objective: "private-native-objective" } } };
+  ctx.feed({ ...goalEvent, location, data: { ...goalEvent.data, sessionID: "ses_sibling" } });
+  ctx.feed({ ...goalEvent, location: { directory: "/work/other" } });
+  ctx.feed({ ...goalEvent, location: { ...location, workspaceID: "another-workspace" } });
+  ctx.feed(goalEvent);
   await sleep(250);
   check("OpenCode goal events without the launch session and location do not advance the counter",
     beforeGoal !== undefined && same(nativeHint(), beforeGoal));
-  ctx.feed({ ...goal, location });
+  ctx.feed({ ...goalEvent, location });
   const goalChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeGoal?.seq ?? -1), 5_000);
   check("OpenCode goal changes for the launch session publish only the owner counter",
     goalChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
