@@ -50,3 +50,27 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] })!, /agent applications to be ready/);
   assert.match(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready)!, /Permission denied/);
 });
+
+test("a release the running service still holds is described with versions only, never the service's wait text", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.191.0", target: "0.192.0", phase: "installed", reopen: true };
+  const held = (waiting: string) => appliedUpdateSummary(receipt, "0.192.0", { state: "ready", version: "0.191.0", generation: { installed: "0.192.0", running: "0.191.0", waiting } })!;
+  const plain = "Cotal 0.192.0 is installed. The background service is still running Cotal 0.191.0.";
+  assert.equal(held("waiting for 1 seat(s) on u_joseph-rizk-c973"), plain, "the released seat wait");
+  for (const waiting of ["verifying the installed entry", "entry verification did not confirm its version (exit 1)", "activation authority is unreadable; current generation remains loaded"]) assert.equal(held(waiting), plain, waiting);
+  const workflow = "The new Cotal version is waiting for workflow run run-11111111111111111111111111111111 in space u_joseph-rizk-c973 to finish, which can take days if the run is paused, and you can use `cotal run show run-11111111111111111111111111111111 --space u_joseph-rizk-c973` to find an open checkpoint to answer with `cotal run answer`.";
+  const waitingForWorkflow = held(workflow);
+  assert.equal(waitingForWorkflow, `${plain} It waits for a workflow to finish first, which can take days if the workflow is paused.`);
+  for (const text of [held("waiting for 1 seat(s) on u_joseph-rizk-c973"), waitingForWorkflow]) assert.doesNotMatch(text, /u_joseph|seat|activation|cotal run|run-1/);
+});
+
+test("a wait with no known running version says so in the app's own words", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.191.0", target: "0.192.0", phase: "installed", reopen: true };
+  for (const version of [undefined, "not a version", "0.192.0"]) {
+    assert.equal(appliedUpdateSummary(receipt, "0.192.0", { state: "ready", ...(version ? { version } : {}), generation: { installed: "0.192.0", running: "0.191.0", waiting: "waiting for 1 seat(s) on u_joseph-rizk-c973" } }), "Cotal 0.192.0 is installed. Waiting for the background service to use it.", `status version ${version}`);
+  }
+});
+
+test("the running version is the one the status reports, not a conflicting generation field", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.191.0", target: "0.192.0", phase: "installed", reopen: true };
+  assert.equal(appliedUpdateSummary(receipt, "0.192.0", { state: "ready", version: "0.191.0", generation: { installed: "0.192.0", running: "0.190.0", waiting: "verifying the installed entry" } }), "Cotal 0.192.0 is installed. The background service is still running Cotal 0.191.0.");
+});

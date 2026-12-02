@@ -2444,6 +2444,15 @@ export const scenarios = [
     assert.equal(await row.locator("button").count(), 1);
     assert.equal(await row.getByRole("button", { name: /Restart background service/ }).isVisible(), true);
   } },
+  { name: "update-held-by-old-service", state: { installed: true, signedIn: true, connected: true, version: "0.155.0",
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
+    generation: { installed: "0.156.0", running: "0.155.0", waiting: "waiting for 1 seat(s) on acme-team" },
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] },
+    agents: [{ space: "acme-team", state: "read", agents: [{ name: "writer-1", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" }] }],
+  }, expect: async page => {
+    await page.waitForFunction(() => !document.querySelector("#applied-update")?.hidden);
+    assert.equal(await page.locator("#applied-update").textContent(), "Cotal 0.156.0 is installed. The background service is still running Cotal 0.155.0.");
+  } },
   { name: "welcome", state: {} },
   { name: "four-steps", state: {}, expect: async page => assert.equal(await page.locator('#connection-view #journey li').count(), 4) },
   { name: "link", state: { link } },
