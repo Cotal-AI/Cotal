@@ -454,8 +454,20 @@ for (const fix of [[], ["--fix"]]) {
     const explicit = run([...command, "--space", space, "--plain"], workshop);
     check(`${command.join(" ")} --space ${space} reports the unchecked mode without claiming what the broker enforces`,
       explicit.status === 0 && explicit.stdout.includes("Credential check skipped") && explicit.stdout.replace(/\s+/g, " ").includes(`Space: ${space}`) &&
-      !explicit.stdout.includes("authenticates no one") && explicit.stderr.includes(`cotal space show ${space}`), shown(explicit));
+      !explicit.stdout.includes("authenticates no one") && explicit.stderr.includes(`space show ${space} --plain`), shown(explicit));
   }
+}
+
+{
+  const shared = mkdtempSync(join(home, "dash-open-"));
+  for (const [i, space] of ["-open-a", "-open-b"].entries()) {
+    const added = run(["space", "add", "--mode", "open", "--server", `nats://127.0.0.1:${43028 + i}`, "--root", ".", "--force", "--yes", "--", space], shared);
+    check(`rig: register ${space} at the shared root`, added.status === 0, shown(added));
+  }
+  const ambiguous = run(["doctor", "auth", "--json"], shared);
+  const command = /`cotal (doctor auth --space=(-open-[ab]) --json)`/.exec(ambiguous.envelope?.error?.remedy ?? "");
+  const retry = command ? run(command[1]!.split(" "), shared) : undefined;
+  check("following the JSON retry for a dash-prefixed open space reads its local diagnostic", ambiguous.envelope?.error?.code === "TARGET_AMBIGUOUS" && retry?.status === 0 && retry.envelope?.target?.space === command?.[2] && retry.envelope?.result?.credentialScope === "open-space");
 }
 
 {
