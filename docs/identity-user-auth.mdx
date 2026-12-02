@@ -501,6 +501,12 @@ recomputes that id from the broker-pinned target before any durable access. A ca
 substitute another valid operation identity for the same target, and retries plus auth-service
 boot recovery finish the same terminal barrier. It never exposes the barrier executor or a general mint surface.
 
+The `keepPresence` operation issues a separate one-shot credential for a sleeping seat's presence
+key. The host checks the registration proof, current serve epoch, and active same-owner lifecycle
+head before recording the credential under the Manager's family. The platform control door
+supports the same operation for its assigned Manager. See [control lifecycle](control-lifecycle.mdx#grants)
+for the keeper's broker permissions and the limits of eviction.
+
 Registration maintenance stays on the host. One eviction request carries up to 256 holders, and the
 host accepts it only when its single sealed scan of the caller instance's
 `epcred.manager.<instanceId>.*` family finds every one of them. Reconciliation may

@@ -355,3 +355,14 @@ answers whether to upload and hands back a one-time claim for `spawn`, and the b
 the target instance's own transfer bucket under two one-shot credentials: a writer the operator
 mints for that one transcript, and a reader the target instance mints for its own bucket, or that
 the host issues a remote manager through its `transferReader` authority operation.
+
+For sleeping-seat presence, a Manager with local signing authority can mint a one-hour
+`presence-keeper` credential. A signerless Manager can request one through the host's
+`keepPresence` operation. The broker allows writes to the target alias's presence key and does
+not inspect the KV header, status, or lifecycle in the record. The holding Manager checks that
+the seat is asleep and writes its `asleep` status. The keeper cannot read presence, consume
+messages, or reply for the seat.
+
+Closing or evicting the keeper connection does not revoke its preloaded JWT. Before waking,
+retiring, or handing off the alias, the Manager and authority need expiry evidence or confirmed
+revocation and eviction for the keeper credentials that could still write the key.

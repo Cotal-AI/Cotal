@@ -1190,6 +1190,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 | `dm-reader` | `CONSUMER.INFO` and `CONSUMER.MSG.NEXT` on its own lifecycle-scoped `dm_…`, and its `$JS.ACK` subtree | own `_INBOX_<connId>.>` | no message publish, presence, channel, CHAT, `dlv_`, `$JS.API.INFO` or stream INFO row; bound to the bearer's expiry |
 | `agent-caller` | the principal-route `owner` row for each command the `agent` cluster admits with `owner`, over the agents under its own owner (§13.21) | own `_INBOX_<connId>.>` and its own principal-route reply read | static mint only, with a lifecycle UID; no presence, channel, delivery or serve row |
 | `transfer-reader` | the stock delete marker on its own transfer bucket's meta subjects | its own `OBJ_cotal_xfer_<space>_<instanceId>` stream: info, message get, its push consumer, purge | one-shot per `transcript-receive` or sweep; no other instance's bucket |
+| `presence-keeper` | `$KV.cotal_presence_<space>.<owner>.<actor>` for one target alias and `$JS.API.INFO` | own `_INBOX_<connId>.>` only | one-shot, one-hour default; the broker checks the subject, not the KV operation, payload, or target lifecycle (§13.6, Appendix B) |
 | scoped host profiles | least-privilege per function | least-privilege per function | The former allow-all `manager` is **deleted**; its host duties split into scoped, single-function creds (`supervisor`, `provisioner`, `delivery`, `membership-rw`, `operator`, `purger`, `teardown`, `channel-writer`, …). No allow-all credential exists. Appendix B summarizes them; the concrete grant lists are **generated from the §13.9 ownership matrix** into `provision.ts` (the matrix is the single oracle; `provision.ts` is its artifact, Appendix B its summary). |
 
 A Manager with explicit `execution: "none"` MUST construct no Runtime or connector workload.
@@ -3902,9 +3903,32 @@ family expires or is revoked, the host's verified revocation path closes it; a l
 requires a new successful prepare/activate operation. Same-owner descendant provisioning is
 host-validated at every request, and loss of that validation also refuses a new start or restart.
 
+`keepPresence` is a one-shot `manager-service-authority` operation for a remote Manager to keep a
+sleeping seat's presence. In the closed version 1 registration envelope it MUST carry
+`{ registrationProof, serveEpoch, keeper: { id, target: { owner, actor, lifecycleUid } } }`.
+`serveEpoch` is a non-negative safe integer. `keeper.id` is a fresh public user nkey distinct from
+the standing identity keys. Other operations MUST NOT carry top-level `serveEpoch` or `keeper`.
+
+The host MUST verify the registration proof for the authenticated owner and Manager lifecycle,
+require `target.owner` to equal that owner, and check that the Manager's serve gate is open for its
+server-derived serve principal at `serveEpoch`. It MUST read the target's `lifecycleHeadKey(owner, actor)`
+from the records stream leader and require an active head with the supplied `lifecycleUid`. The
+environment-manager authority family cannot use this operation. The host checks the active lifecycle;
+the holding Manager is responsible for checking that the seat is asleep and writing `status: "asleep"`.
+
+The host signs the one-shot `presence-keeper` JWT for `keeper.id`. Before releasing it, it MUST
+commit a sibling issuance under the observed gate in `epcred.manager.<instanceId>.<credentialId>`.
+The ledger holder's actor is `remoteManagerKeeperActor(instanceId, target.actor)`, separate for each
+Manager instance and target alias and distinct from the serve actor. The result echoes `serveEpoch`
+and `keeper` and contains only `credentials.presenceKeeper: { jwt, exp }` in its credential set.
+The JWT does not give the keeper the seat's own credential or broaden the Manager's standing grants.
+`evict-family-principal` can verify disconnection of the keeper holder without evicting the serve
+principal. For a preloaded JWT, a verified disconnect proves connection absence at the end of the
+scan. It does not revoke the JWT or prevent it from reconnecting before expiry.
+
 **Platform control registration.** A platform-run control manager registers, activates, renews,
 and retires through the same typed `prepare → activate → renew` protocol and operations as the
-remote manager service above: `session`, `retire`, `transferReader`, `renewStandingBundle`, `renewRunDriver`, the
+remote manager service above: `session`, `retire`, `keepPresence`, `transferReader`, `renewStandingBundle`, `renewRunDriver`, the
 host-owned maintenance operations, retained-agent validation, the goal-index scan, admin
 authorization, and run admission and attempt. Each request rides inside one closed
 `platform-control-authority` envelope that adds only the space, the assigned account, and the
@@ -9050,6 +9074,15 @@ single-function profiles, each granting only the verbs its function needs and no
   five minutes; its own transfer bucket's stream and nothing of any other instance. A remote manager
   receives it from the host's `transferReader` authority operation, which binds it to the
   authenticated manager's own instance.
+- `presence-keeper`: one-shot, with a one-hour default lifetime. A holding Manager with local signing
+  authority mints it locally, or a remote Manager obtains it through `keepPresence` (§13.6). Its
+  only publish rows are `$KV.cotal_presence_<space>.<owner>.<actor>` for the target alias and
+  `$JS.API.INFO`. Its only subscription is its own `_INBOX_<connId>.>`. It has no grant to read
+  presence, consume messages, reply as the seat, or administer streams. NATS KV operations on the
+  allowed key share the same subject. The broker does not inspect the KV header or payload or bind
+  the grant to the seat's `lifecycleUid`. The holding Manager and issuing authority enforce the
+  lifecycle and writer checks. Closing a connection or verifying its eviction does not revoke a
+  preloaded keeper JWT before expiry.
 - `manager-service` is NOT a generic host profile: on a per-user-auth space only the
   loopback/operator exchange may issue this closed, one-owner/one-fixed-manager-actor/one-instance
   view to a signed-in user with ledger scope `supervise` (§13.1/§13.6). It reaches exactly the
