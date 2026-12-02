@@ -483,7 +483,7 @@ class CotalSeat {
         // Messages went first after a command turn, and a command still waits when they sent nothing.
         if (boot === undefined && !this.busy && this.agent.queuedCommands > 0) void this.drive();
       }
-    
+
     }
 
   private takeCommandTurn(boot: string | undefined, carried: string | undefined): boolean {
