@@ -108,8 +108,12 @@ const SKILL_SCOPE: Record<string, NativeScope> = { user: "profile", repo: "proje
 /** The installed plugins (`plugin/installed`) and the skills Codex finds for the seat's working
  *  directory (`skills/list`). A catalog plugin that is not installed is not listed. */
 export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): NativeExtensionRow[] {
+  const inventory = record(plugins);
+  if (list(inventory?.marketplaceLoadErrors, "plugin/installed load errors").length > 0) {
+    throw new Error("Codex did not load the complete plugin inventory");
+  }
   const rows: NativeExtensionRow[] = [];
-  for (const m of list(record(plugins)?.marketplaces, "plugin/installed").map(record)) {
+  for (const m of list(inventory?.marketplaces, "plugin/installed").map(record)) {
     for (const p of list(m?.plugins ?? [], "plugin/installed").map(record)) {
       const id = str(p?.id);
       if (!p || !id || p.installed !== true) continue;
