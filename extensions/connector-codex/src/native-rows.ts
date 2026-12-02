@@ -266,7 +266,7 @@ export function limitRows(limits: unknown, idOf: (native: string) => string): Na
       });
     }
   }
-  return rows;
+  return rows.sort(byTitle);
 }
 
 // ---- hooks --------------------------------------------------------------------------------------

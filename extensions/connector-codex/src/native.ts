@@ -147,7 +147,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       return { snapshot: snapshot("accounts"), items: accountRows(await ask("account/read", { refreshToken: false }), idOf("accounts", "codex")) };
     },
     async limits(q) {
-      return pageOf(limitRows(await ask("account/rateLimits/read", { excludeResetCreditDetails: true }), (n) => idOf("limits", n)), q, snapshot("limits"));
+      const rows = limitRows(await ask("account/rateLimits/read", { excludeResetCreditDetails: true }), (n) => idOf("limits", n));
+      // An explicit quota read can change the visible windows without a native notification.
+      return pageOf(rows, q, idOf(snapshot("limits"), JSON.stringify(rows)));
     },
     async hooks(q) {
       return pageOf(hookRows(await ask("hooks/list", { threadId: thread() }), (n) => idOf("hooks", n)), q, snapshot("hooks"));
