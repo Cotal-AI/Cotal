@@ -47,6 +47,7 @@ import { AgentChannels, isLocalServer } from "./agent-channels.js";
 import { AgentMessaging } from "./agent-messaging.js";
 import { AgentTurns, type ActiveTurn, type SettledTurn } from "./agent-turns.js";
 import { AgentPresence } from "./agent-presence.js";
+import { AgentQuiesce } from "./agent-quiesce.js";
 import {
   AUTOMATIC_QUEUE_STALL_MS,
   buildMeta,
@@ -148,6 +149,7 @@ export class MeshAgent extends EventEmitter {
   private _stopping = false;
   /** Labelling from the first message, while the seat's launch asked for it and its connector can. */
   private readonly naming?: AutoNaming;
+  private readonly quiesceGate: AgentQuiesce;
 
   /** An explicit env scopes launch metadata and bearer subprocesses. Omitted preserves process inheritance. */
   constructor(config: AgentConfig, env?: NodeJS.ProcessEnv, options: MeshAgentOptions = {}) {
@@ -237,10 +239,28 @@ export class MeshAgent extends EventEmitter {
       });
     else if (config.autoName)
       this.log(`COTAL_AUTO_NAME is set, but ${config.connector ? `the ${config.connector}` : "this"} connector cannot ask its model for a label, so the seat shows no label`);
+    this.quiesceGate = new AgentQuiesce({
+      ep: () => this.ep,
+      connected: () => this._connected,
+      transportConnected: () => this._transportConnected,
+      stopping: () => this._stopping,
+      cancelTurnRetry: () => {
+        if (this.turnRetryTimer !== undefined) {
+          clearTimeout(this.turnRetryTimer);
+          this.turnRetryTimer = undefined;
+        }
+      },
+      inOrder: (write) => this.inOrder(write),
+      ingestMessage: (m, d, meta) => this.ingestEndpointMessage(m, d, meta),
+      onResume: () => {
+        this.turns.onUnquiesce();
+        if (this.queuedCommands > 0) this.emit("command");
+        if (this.pendingWake() > 0) this.requestWake();
+      },
+    });
     this.ep.on("message", (m: CotalMessage, d: Delivery, meta?: MessageMeta) => {
-      const notice = meta?.kind === "dm" ? deliveryNoticeOf(m) : undefined;
-      if (notice !== undefined) void this.inboxState.ingestNotice(m, d, meta!, notice);
-      else this.inboxState.ingest(m, d, meta);
+      if (this.quiesceGate.onMessage(m, d, meta)) return;
+      void this.ingestEndpointMessage(m, d, meta);
     });
     this.ep.on("error", (e: Error) => this.handleEndpointError(e));
     // A warning is a condition the endpoint is already surviving. Log it through the same bounded
@@ -371,6 +391,27 @@ export class MeshAgent extends EventEmitter {
    *  `stop()` clears readiness and transport together, so those two read identically in both cases. */
   get stopping(): boolean {
     return this._stopping;
+  }
+
+  /** Whether the cooperative sleep quiesce gate is currently raised. */
+  get quiesced(): boolean {
+    return this.quiesceGate.quiesced;
+  }
+
+  /** Raise the sleep quiesce gate: hold incoming deliveries unacked and block presence writes. */
+  quiesce(): void {
+    this.quiesceGate.quiesce();
+  }
+
+  /** Lift the sleep quiesce gate: replay held deliveries and resume presence writes. */
+  async unquiesce(): Promise<void> {
+    await this.quiesceGate.unquiesce();
+  }
+
+  private async ingestEndpointMessage(m: CotalMessage, d: Delivery, meta?: MessageMeta): Promise<void> {
+    const notice = meta?.kind === "dm" ? deliveryNoticeOf(m) : undefined;
+    if (notice !== undefined) await this.inboxState.ingestNotice(m, d, meta!, notice);
+    else this.inboxState.ingest(m, d, meta);
   }
 
   /** How many times this session's stored copies reached their limit since a cotal_inbox reply last
@@ -563,14 +604,16 @@ export class MeshAgent extends EventEmitter {
         policed: this.config.modelPolicy,
         authed: isAuthed(this.config),
         dispatcher: this.options.commands,
-        onQueued: () => this.emit("command"),
+        onQueued: () => {
+          if (!this.quiesced) this.emit("command");
+        },
         first: takeFirstCommand(),
       });
       if (this._stopping) return void served.close();
       this.agentEndpoint = served;
       // A command that arrived before the broker confirmed the serve was announced to a connector
       // that could not take it yet.
-      if (served.commands.queued > 0) this.emit("command");
+      if (served.commands.queued > 0 && !this.quiesced) this.emit("command");
     } catch (e) {
       this.log(`the agent endpoint is not served: ${(e as Error).message}`);
     }
@@ -617,6 +660,7 @@ export class MeshAgent extends EventEmitter {
     this._stopping = true;
     this.emit("stopping");
     this.inboxState.stop();
+    this.quiesceGate.stop();
     this.managerCalls.clear();
     if (this.turnRetryTimer !== undefined) {
       clearTimeout(this.turnRetryTimer);
@@ -707,6 +751,7 @@ export class MeshAgent extends EventEmitter {
    *  A role request whose take is not yet recorded is never returned (SPEC §8.1): a host shows one
    *  only through {@link takeChosen}. */
   peekInbox(scope: InboxScope = "all"): InboxItem[] {
+    if (this.quiesced) return [];
     return this.inboxState.peekInbox(scope);
   }
 
@@ -714,11 +759,13 @@ export class MeshAgent extends EventEmitter {
    *  that may be asked about now are taken, in that order. It is for choosing what to show, never for
    *  showing: hand the choice to {@link takeChosen}. */
   inboxPreview(scope: InboxScope = "all"): InboxItem[] {
+    if (this.quiesced) return [];
     return this.inboxState.inboxPreview(scope);
   }
 
   /** Read the buffered items and a held role request count without taking, pruning or recalling. */
   overviewInbox(): { items: InboxItem[]; heldRoles: number } {
+    if (this.quiesced) return { items: [], heldRoles: 0 };
     return this.inboxState.overviewInbox();
   }
 
@@ -733,6 +780,7 @@ export class MeshAgent extends EventEmitter {
     choose: (preview: InboxItem[]) => readonly InboxItem[],
     waitMs?: number,
   ): Promise<InboxItem[]> {
+    if (this.quiesced) return [];
     return this.inboxState.takeChosen(scope, choose, waitMs);
   }
 
@@ -775,6 +823,7 @@ export class MeshAgent extends EventEmitter {
 
   /** Return scoped pending messages and ack them — call only when they're actually surfaced. */
   drainInbox(limit?: number, scope: InboxScope = "all"): InboxItem[] {
+    if (this.quiesced) return [];
     return this.inboxState.drainInbox(limit, scope);
   }
 
@@ -786,6 +835,7 @@ export class MeshAgent extends EventEmitter {
    *  requested key whose item is present is acked and (for a real id) marked handled, including an
    *  item overflow-evicted during the turn. */
   drainInboxDeliveries(keys: readonly string[]): ExactDrainResult {
+    if (this.quiesced) return { items: [], missingKeys: [...new Set(keys)] };
     return this.inboxState.drainInboxDeliveries(keys);
   }
 
@@ -928,6 +978,7 @@ export class MeshAgent extends EventEmitter {
    *  equals the directed count; in `open` it adds normal ambient but excludes quiet-channel ambient.
    *  `skip` leaves out items the caller has already woken the session for. */
   pendingWake(skip?: (item: InboxItem) => boolean): number {
+    if (this.quiesced) return 0;
     // An unsurfaced run turn is directed-strength: it wakes regardless of attention, exactly like
     // a DM — a run is waiting on this seat, and holding it costs the run its deadline.
     const turns = [...this.activeTurns.values()].filter((t) => !t.surfaced && this.offerable(t)).length;
@@ -938,6 +989,7 @@ export class MeshAgent extends EventEmitter {
    *  turns. A surface that cannot surface a run turn, such as the remote gateway, waits on this, so
    *  a turn it can never clear does not end every wait at once. */
   inboxWake(skip?: (item: InboxItem) => boolean): number {
+    if (this.quiesced) return 0;
     return this.inboxState.inboxWake(skip);
   }
 
@@ -946,6 +998,7 @@ export class MeshAgent extends EventEmitter {
    *  or drains. Ack sites are now two: {@link drainInbox} (surfaced items) and the focus ingest
    *  ack-drop (ambient/@mentions a focus agent chose not to receive into context). */
   requestWake(): void {
+    if (this.quiesced) return;
     this.emit("wake");
   }
 
@@ -1356,6 +1409,7 @@ export class MeshAgent extends EventEmitter {
   private readonly turns = new AgentTurns({
     _connected: () => this._connected,
     _stopping: () => this._stopping,
+    quiesced: () => this.quiesced,
     activeTurns: () => this.activeTurns,
     claimTurns: (...args) => this.claimTurns(...args),
     config: () => this.config,
@@ -1383,6 +1437,8 @@ export class MeshAgent extends EventEmitter {
   async participateInTurns(): Promise<NativeTurnParticipationLease> { return this.turns.participateInTurns(); }
   nativeTurnParticipationExpiresAt(): number | undefined { return this.turns.nativeTurnParticipationExpiresAt(); }
   activeTurnCount(): number { return this.turns.activeTurnCount(); }
+  /** Why a quiesce must be refused right now: a held workflow turn or a turn pull in flight. */
+  quiesceTurnRefusalReason(): string | undefined { return this.turns.quiesceRefusalReason(); }
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
   protected async pollTurns(): Promise<void> { return this.turns.pollTurns(); }
@@ -1400,6 +1456,7 @@ export class MeshAgent extends EventEmitter {
     _status: () => this._status,
     set_status: (value) => { this._status = value; },
     _stopping: () => this._stopping,
+    quiesced: () => this.quiesced,
     activeTurns: () => this.activeTurns,
     config: () => this.config,
     ep: () => this.ep,

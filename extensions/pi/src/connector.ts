@@ -124,6 +124,7 @@ export const piConnector: Connector = {
   },
   supportsResume: true,
   supportsSessionContinuation: true,
+  supportsSleep: true,
   supportsSessionReopen: true,
   supportsPrompt: true, // pi takes the prompt as its positional initial message — see buildLaunch
   interruptKey: "\x1b", // Escape aborts the live turn ("Operation aborted")

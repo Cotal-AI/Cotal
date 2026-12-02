@@ -195,7 +195,17 @@ function createRuntime(
       {
         fatalBind: true,
         onShutdown: () => driver.requestShutdown(),
-        onSession: () => runtime.sessionId,
+        onSession: () => runtime?.sessionId,
+        onQuiesce: () => {
+          const sessionId = runtime?.session?.sessionManager.getSessionId().trim() || runtime?.sessionId?.trim();
+          if (!sessionId) return { ok: false, reason: "Pi session is not ready" };
+          const sessionFile = runtime?.session?.sessionManager.getSessionFile()?.trim() || undefined;
+          const gated = driver.quiesce(() => persistSessionId(sessionId));
+          if (!gated.ok) return gated;
+          runtime.sessionId = sessionId;
+          return { ok: true, sessionId, ...(sessionFile ? { sessionFile } : {}) };
+        },
+        onUnquiesce: () => driver.unquiesce(),
       },
     );
   }
