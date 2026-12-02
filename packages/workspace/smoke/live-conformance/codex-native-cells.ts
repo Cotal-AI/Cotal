@@ -13,6 +13,7 @@ import { codexExtensionCursorProof } from "./codex-extension-cells.js";
 import { codexSubagentProof } from "./codex-subagent-cells.js";
 
 const KINDS = "mcp,extensions,sessions,history,tasks,accounts,limits,hooks,settings";
+const checkpointsExpected = (version?: string) => version === "codex-cli 0.172.0" || version === "codex-cli 0.173.0";
 
 /** The Codex native cells, by number, each with its name. */
 export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]>> = {
@@ -25,7 +26,7 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
       const again = await nativeRead({ ...p, mesh: other }, "catalog");
       const served = p.mesh.served(p.seat);
       const writable = catalog.data.items.filter((row) => row.writable).map((row) => row.kind).join(",");
-      const expected = ctx.codexCheckpointsExpected ? KINDS.replace("history,", "history,checkpoints,") : KINDS;
+      const expected = checkpointsExpected(ctx.codexVersion) ? KINDS.replace("history,", "history,checkpoints,") : KINDS;
       const ok = kinds === expected && writable === "sessions" && served?.nativeControls === true && served.nativeActions === true &&
         again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data);
       return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; writable ${writable || "none"}; presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection identical ${again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data)}`);
@@ -60,7 +61,7 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
     const text = JSON.stringify(ext.data);
     const noPaths = !text.includes(ctx.cwd) && !text.includes(".cotal") && !text.includes("SKILL.md");
     const ok = skills.length > 0 && commands === skills.filter((s) => s.enabled !== false).length && closed && noPaths;
-    if (ok && p.providerSaw && ctx.codexCheckpointsExpected) return codexExtensionCursorProof(ctx);
+    if (ok && p.providerSaw && ctx.codexVersion === "codex-cli 0.172.0") return codexExtensionCursorProof(ctx);
     return cell(19, "native extensions", ok ? "pass" : "fail", `${skills.length} skills (commands lists ${commands}), ${rows.length - skills.length} installed plugins; no action or catalog row ${closed}; no path ${noPaths}`);
   }],
   20: ["Codex sessions and the seat's saved history", async (p, ctx) => codexHistoryProof(p, ctx)],
@@ -71,7 +72,7 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
     if (!tasks.ok) return nativeUnavailable(23, "native tasks", tasks);
     const rows = tasks.data.items;
     const ok = rows.every((r) => r.actions.length === 0 && (r.taskType === "terminal" || r.taskType === "goal" || r.taskType === "agent"));
-    if (ok && p.providerSaw && ctx.codexCheckpointsExpected) {
+    if (ok && p.providerSaw && (ctx.codexVersion === "codex-cli 0.172.0" || ctx.codexVersion === "codex-cli 0.173.0")) {
       const subagent = await codexSubagentProof(p, ctx);
       if (subagent.verdict !== "pass") return subagent;
       const terminals = await codexTaskCursorProof(p, ctx);
@@ -126,7 +127,7 @@ async function taskCursorFixture(p: SeatProbe, ctx: Parameters<Cell>[1], gates: 
 
 async function codexCheckpointProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {
   const name = "native checkpoints";
-  if (!ctx.codexCheckpointsExpected) {
+  if (!checkpointsExpected(ctx.codexVersion)) {
     const r = await nativeRead(p, "checkpoints");
     return !r.ok && r.code === "unimplemented" ? notServed(21, name, r.error) : cell(21, name, "fail", r.ok ? "returned a view" : `${r.code}: ${r.error}`);
   }
