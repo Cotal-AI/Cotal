@@ -625,6 +625,19 @@ try {
   check("OpenCode MCP status events in the launch location publish only the owner counter",
     advanced && same(Object.keys(nativeHint() ?? {}), ["seq"]));
 
+  const beforeSkill = nativeHint();
+  const skillEvent = { type: "skill.updated", data: {} };
+  ctx.feed({ ...skillEvent, location: { directory: "/work/other" } });
+  ctx.feed({ ...skillEvent, location: { ...location, workspaceID: "another-workspace" } });
+  ctx.feed(skillEvent);
+  await sleep(250);
+  check("OpenCode skill events outside the launch location do not advance the owner counter",
+    beforeSkill !== undefined && same(nativeHint(), beforeSkill));
+  ctx.feed({ ...skillEvent, location });
+  const skillChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeSkill?.seq ?? -1), 5_000);
+  check("OpenCode skill changes in the launch location publish only the owner counter",
+    skillChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
   const beforeGoal = nativeHint();
   const goalEvent = { type: "rpc.opencode.goal.changed", data: { sessionID: SID, goal: { objective: "private-native-objective" } } };
   ctx.feed({ ...goalEvent, location, data: { ...goalEvent.data, sessionID: "ses_sibling" } });
