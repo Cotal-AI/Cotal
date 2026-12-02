@@ -563,8 +563,10 @@ try {
       const doc = JSON.parse(preview.stdout) as { result?: { serviceChecks?: typeof checks }; warnings?: typeof warnings };
       checks = doc.result?.serviceChecks ?? []; warnings = doc.warnings ?? [];
     } catch { /* the cell reports the output */ }
-    check("bare down --dry-run lists the running service, warns that the real stop would refuse, and changes nothing",
-      preview.status === 4 && checks.length === 1 && checks[0]?.definition === "mgr" && checks[0].instanceId === live?.name && checks[0].action === "stop-first"
+    const stoppedManager = serviceInstances(SPACE, "manager").find(row => row.record.value.nativeStop?.nativeStop === "returned");
+    check("bare down --dry-run distinguishes the stopped Manager and running service, warns that the real stop would refuse, and changes nothing",
+      preview.status === 4 && checks.length === 2 && !!stoppedManager && checks.some(row => row.definition === "manager" && row.instanceId === stoppedManager.name && row.action === "already-stopped")
+        && checks.some(row => row.definition === "mgr" && row.instanceId === live?.name && row.action === "stop-first")
         && warnings.some((w) => w.code === "LIFECYCLE_BLOCKED" && w.message?.startsWith("the real stop would refuse: ") && w.message.includes(stopCommand))
         && liveState() === "running" && await isReachable(SERVER), out(preview));
     const preserve = cotal(["down", "--preserve-state"]);
