@@ -41,7 +41,7 @@ const TSX_LOADER = import.meta.resolve("tsx");
 const BIN = join(import.meta.dirname, "..", "cotal.ts");
 const env: NodeJS.ProcessEnv = { ...process.env };
 for (const key of Object.keys(env)) if (key.startsWith("COTAL_")) delete env[key];
-Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1" });
+Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: xdg, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Run the real binary without blocking this process, which hosts the manager that must answer. */
