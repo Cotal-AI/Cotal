@@ -2,6 +2,7 @@ import { writeSync } from "node:fs";
 import { chatWildcard, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { colorEnabled, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, isConnectRefusal, jsonFlag, plainFlag, presentationOf, recordOperationSpace, writeStreamRecord, userViewAuth, targetFlags } from "@cotal-ai/workspace";
 import { MeshView, openObserver } from "@cotal-ai/workspace/view";
+import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { completingFlagValue } from "../lib/completion.js";
 import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
 import { watchSetupFailureRecords } from "../lib/stream-setup-failure.js";
@@ -51,7 +52,8 @@ export async function watch(args: ParsedArgs): Promise<void> {
     // generic sentence below under OPERATION_FAILED. Any other failure keeps that sentence, because
     // its message is not written for an operator.
     const refusal = isConnectRefusal(error) ? error : undefined;
-    const failure = isCommandFailure(error) ? error : refusal?.failure();
+    const remedy = refusal && spaceChoiceRemedy(refusal.cause, "watch", args, args.raw);
+    const failure = isCommandFailure(error) ? error : refusal?.failure(remedy === undefined ? undefined : () => remedy);
     if (failure) recordTelemetryFailure(failure.outcome, failure.code);
     const refusedSpace = refusal?.target?.space;
     const space = resolved.space ?? (typeof refusedSpace === "string" ? refusedSpace : undefined);
