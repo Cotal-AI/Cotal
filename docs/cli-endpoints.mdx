@@ -558,7 +558,7 @@ Existing names are not silently overwritten.
 `endpoint remove <name>` defaults to cancel, or takes `--yes` for scripted confirmation. It
 compares the held revision and content under the private writer lock before forgetting metadata.
 It never deregisters a native endpoint, stops a process, removes credential files or revokes grants.
-The confirmation command keeps `--json` or `--plain` if you passed it.
+The confirmation command names the space that holds the reference, even if you did not pass `--space`. You can change folders or select another space before running it. It keeps `--json` or `--plain` if you passed it.
 If several spaces match, Next lists a retry for each space in the same output format without
 `--yes`. Choose a space before confirming removal.
 
