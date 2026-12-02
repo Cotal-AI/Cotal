@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
@@ -89,7 +89,7 @@ async function mcpRefresh(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   return result(26, name, ok ? "pass" : "fail", `native connection closed ${updated}; owner counter advanced ${Boolean(changed)}; older cursor ${stale}`);
 }
 
-async function extensions(p: SeatProbe): Promise<CellResult> {
+async function extensions(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   if (route() !== "mock") return result(19, "native extensions", "no-evidence", "the operator route has no disposable skill fixture");
   const first = await read(p, "extensions", { limit: 1 });
   if (first.kind !== "extensions" || !first.nextCursor) return result(19, "native extensions", "fail", "fixture did not yield a second one-row page");
@@ -99,7 +99,33 @@ async function extensions(p: SeatProbe): Promise<CellResult> {
     first.items[0]?.id !== second.items[0]?.id && all.kind === "extensions" &&
     all.items.some((r) => r.category === "skill" && r.title === "native-live-skill") && all.items.some((r) => r.category === "plugin") &&
     all.items.every((r) => !r.actions.length && r.origin !== "catalog");
-  return result(19, "native extensions", ok ? "pass" : "fail", `stable pages, skill separated from plugins, and no catalog or writes: ${ok}`);
+  if (!ok || !ctx.openCode243) {
+    return result(19, "native extensions", ok ? "pass" : "fail", `stable pages, skill separated from plugins, and no catalog or writes: ${ok}`);
+  }
+  return skillRefresh(p, ctx, first);
+}
+
+async function skillRefresh(p: SeatProbe, ctx: RunCtx, before: Extract<NativeControlsOutput, { kind: "extensions" }>): Promise<CellResult> {
+  const initial = p.mesh.nativeCounter?.(p.seat);
+  if (!initial) return result(19, "native extensions", "fail", "the owner did not receive a native counter");
+  const started = Date.now();
+  const name = "native-live-added-skill";
+  const marker = token("PRIVATE-SKILL-BODY");
+  const dir = join(ctx.cwd, ".opencode", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Disposable skill.\n---\n${marker}\n`);
+  const changed = await until(() => {
+    const counter = p.mesh.nativeCounter?.(p.seat);
+    return counter?.runtime === initial.runtime && counter.seq > initial.seq;
+  }, 5_000);
+  const after = await read(p, "extensions");
+  const added = after.kind === "extensions" && after.items.some(r => r.category === "skill" && r.title === name && !r.actions.length);
+  const stale = await refused(p, "native-controls", { kind: "extensions", cursor: before.nextCursor });
+  const privateRows = !JSON.stringify(after).includes(marker) && !JSON.stringify(after).includes(dir);
+  const quiet = p.providerSaw?.(started).length === 0;
+  const ok = added && changed && stale === "not-found/not-executed" && after.revision !== before.revision && privateRows && quiet;
+  return result(19, "native extensions", ok ? "pass" : "fail",
+    `new skill present ${added}; owner counter advanced ${Boolean(changed)}; older cursor ${stale}; private rows ${privateRows}; no inference ${quiet}`);
 }
 
 async function session(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

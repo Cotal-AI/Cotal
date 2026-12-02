@@ -29,9 +29,9 @@ This dispatcher does not serve limits or hooks. Stop for a running background co
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
-On OpenCode 2.4.3, an MCP connection change in the launch directory or a goal or listed job
-change on the launch session advances the native controls counter. The hint tells the client to
-read again and carries no server or task details.
+On OpenCode 2.4.3, an MCP connection or skill inventory change in the launch directory advances
+the native controls counter. A goal or listed job change on the launch session also advances it.
+The hint tells the client to read again and carries no server, skill or task details.
 
 An active, paused or complete goal reads `running`, `stopped` or `completed`. The task list shows
 running jobs and finished ones until OpenCode consumes their reports. A cancelled job reads
