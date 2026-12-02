@@ -34,7 +34,7 @@ import { constants } from "node:fs";
 import { createConnection } from "node:net";
 import { processStartToken } from "@cotal-ai/core";
 import { lockExclusiveNb, processStartTime } from "@cotal-ai/seat";
-import { codeSpan, shellPath, win32ProcessBinding } from "@cotal-ai/workspace";
+import { CommandFailure, codeSpan, isDiskFull, shellPath, win32ProcessBinding } from "@cotal-ai/workspace";
 import { EndpointRefusal } from "./endpoint.js";
 
 export interface DaemonPeerLifetime {
@@ -128,6 +128,20 @@ export function excludeLifetime(path: string): { release(): void } {
   return { release() { if (!released) { released = true; closeSync(fd); } } };
 }
 
+/** Keep the locked inode. A write that transfers nothing leaves the predecessor intact;
+ * after the first byte changes, readers must reject the record until even its tail is complete. */
+function writeRecord(fd: number, record: LockRecord): void {
+  const bytes = Buffer.from(`${JSON.stringify(record)}\n`);
+  bytes[0] = 0; // Invalid JSON until the opening brace is committed below.
+  for (let offset = 0; offset < bytes.length;) {
+    const n = writeSync(fd, bytes, offset, bytes.length - offset, offset);
+    if (!n) throw new Error("no progress writing the daemon lifetime record");
+    offset += n;
+  }
+  ftruncateSync(fd, bytes.length);
+  if (writeSync(fd, "{", 0) !== 1) throw new Error("could not finish the daemon lifetime record");
+}
+
 /**
  * Take the lifetime lock at `path`, or refuse `LOCK_HELD`. The file is created 0600 if absent and
  * is never replaced, so the descriptor every holder locks is the same inode.
@@ -159,17 +173,21 @@ export function holdLifetime(path: string): HeldLifetime {
     if (size > 0 && size <= 4096) previous = parse(readFileSync(path, "utf8"));
   } catch { /* an unreadable record names no generation, so nothing is recovered */ }
 
-  const startedAt = new Date().toISOString();
-  const token = processBirth(process.pid);
-  const identity = { v: 1 as const, pid: process.pid, ...(token !== undefined ? { start: token } : {}), startedAt };
+  let identity: LockRecord;
+  try {
+    const startedAt = new Date().toISOString();
+    const token = processBirth(process.pid);
+    identity = { v: 1, pid: process.pid, ...(token !== undefined ? { start: token } : {}), startedAt };
+    writeRecord(fd, identity);
+  } catch (error) {
+    closeSync(fd);
+    if (!isDiskFull(error)) throw error;
+    throw new CommandFailure("failed", "OPERATION_FAILED", "the daemon could not save its lifetime record because the disk is full or its quota was reached; it did not start", {
+      remedy: "free space on the daemon state filesystem or raise its quota, then retry",
+    });
+  }
   let released = false;
   let recoverable = previous;
-  const write = (record: LockRecord): void => {
-    const bytes = `${JSON.stringify(record)}\n`;
-    ftruncateSync(fd, 0);
-    writeSync(fd, bytes, 0);
-  };
-  write(identity);
   return {
     previous,
     discardPrevious() {
@@ -177,7 +195,7 @@ export function holdLifetime(path: string): HeldLifetime {
     },
     publishing(generation) {
       recoverable = undefined;
-      write({ ...identity, socket: generation });
+      writeRecord(fd, { ...identity, socket: generation });
     },
     release(opts = {}) {
       if (released) return;
@@ -185,7 +203,7 @@ export function holdLifetime(path: string): HeldLifetime {
       // A startup preflight failure has not consumed the dead socket. Keep its evidence under
       // the lock so another attempt can recover it. Clean shutdown still leaves no generation.
       try {
-        if (opts.preservePrevious && recoverable?.socket) write(recoverable);
+        if (opts.preservePrevious && recoverable?.socket) writeRecord(fd, recoverable);
         else {
           try { ftruncateSync(fd, 0); } catch { /* closing still releases the lock */ }
         }

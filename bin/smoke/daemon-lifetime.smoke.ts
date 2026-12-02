@@ -90,6 +90,7 @@ import { flockExclusiveNb, peerCredentials } from "@cotal-ai/seat";
 import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
+import { checkLifetimeWrite } from "./_daemon-lifetime-write.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-lifetime smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();
@@ -252,6 +253,10 @@ try {
     const st = await cli("status", "--json");
     check("L0 the unchanged CLI serves and authenticates the bootstrap process", st.status === 0 && st.doc.result?.pid === d.pid);
     await kill(d.proc, "SIGTERM");
+  });
+  await cell("startup record under a full disk or short write", async () => {
+    checkLifetimeWrite(root);
+    check("a failed write releases the lock and only complete records identify sockets", true);
   });
   await cell("L1 the lifetime lock serializes serve", async () => {
     const first = await serveChild();

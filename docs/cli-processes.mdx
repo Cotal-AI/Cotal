@@ -1703,6 +1703,11 @@ including closing the terminal, leaves a stale socket. On Linux, a `serve` in a 
 directory also removes the recorded stale socket if it can verify the old private path and that
 nothing listens there. A missing, inaccessible or foreign endpoint there does not block the start.
 
+If the filesystem runs out of space or quota while `serve` writes its initial lifetime record,
+it exits 5 (`OPERATION_FAILED`) before publishing an endpoint. Free space on the daemon state
+filesystem or raise its quota, then retry. If the write transferred no bytes, the previous record
+is still available for socket recovery. An incomplete replacement cannot identify a socket.
+
 That recovery rests on the lifetime lock below. Each `serve` holds a kernel lock on its lock file
 (`flock` on Linux and macOS, `LockFileEx` on Windows), which the system releases when the holder
 dies, SIGKILL included, and records the socket it
