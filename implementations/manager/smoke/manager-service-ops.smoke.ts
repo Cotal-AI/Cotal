@@ -836,6 +836,18 @@ try {
     const rShow = await A.call("show-persona", { name: "eppersona" });
     check("show-persona returns the owned card body",
       rShow.reply.ok === true && (rShow.reply.data as { persona?: string }).persona?.includes("widened by the operator") === true, rShow.reply);
+    check("show-persona omits effort on an unpinned template",
+      rShow.reply.ok === true && !Object.hasOwn(rShow.reply.data as object, "variant"), rShow.reply);
+    saveAgentFile(join(workspaceRoot, ".cotal", "agents", "pinned_effort.md"), {
+      name: "pinned_effort", owner: A.principal, subscribe: [], model: "m9", variant: "high",
+    });
+    const rShowPinned = await A.call("show-persona", { name: "pinned_effort" });
+    const pinned = rShowPinned.reply.data as { model?: string; variant?: string } | undefined;
+    check("show-persona returns the model and pinned effort of an owned template",
+      rShowPinned.reply.ok === true && pinned?.model === "m9" && pinned.variant === "high", rShowPinned.reply);
+    const rShowPinnedB = await B.call("show-persona", { name: "pinned_effort" });
+    check("show-persona does not disclose a foreign template's pinned effort",
+      rShowPinnedB.reply.ok === false && rShowPinnedB.reply.error?.code === "not-found", rShowPinnedB.reply);
     M.userMode = staticUserMode;
     registry.unregister("auth-provider", "smoke-every-channel");
     const rShowMiss = await A.call("show-persona", { name: "ghost-persona" });

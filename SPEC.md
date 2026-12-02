@@ -1274,6 +1274,9 @@ Revision 59 adds the `harness-sessions` launch read, defined with the agent's co
 saved sessions before launch), and the connector-owned `launchOptions["seat-mode"]` value it lists.
 Every revision 58 command keeps its schemas, digests and capability. `spawn`'s schema is unchanged:
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
+Revision 62 adds the optional `variant` to the closed `show-persona` output. It is the stored
+template's variant, not the connector's default. The Manager MUST omit it if the template has no
+variant. The command keeps its existing visibility rules, and `list-personas` is unchanged.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
