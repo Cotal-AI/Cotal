@@ -358,8 +358,8 @@ export function failedCopy(error: unknown, step?: RepairStepName): string {
   if (code === "MOVE_UNCONFIRMED") return "Repair could not confirm the other copy's service stopped. Choose Repair again to check this computer.";
   if (code === "SPACE_NOT_STARTED") return "A space's agent host didn't start. Details shows what it said. If it names a permission, ask the space owner.";
   if (code === "CLEANUP_UNFINISHED") return (error as Error).message;
-  // The daemon's own refusal of a connector repair carries its code; only a bare lifecycle block is another change.
-  if (step === "connectors" && code !== undefined) return "Cotal couldn't set up the agent app connectors. Details shows what the background service said.";
+  // The daemon's connector refusal carries its own code. Local admission can also report a typed busy lock.
+  if (step === "connectors" && code !== undefined && code !== "APP_MUTATION_BUSY") return "Cotal couldn't set up the agent app connectors. Details shows what the background service said.";
   if ((error as { code?: unknown } | undefined)?.code === "LIFECYCLE_BLOCKED") return "Another change is running on this computer. Wait for it to finish, then choose Repair again.";
   return "Repair could not finish this step. Details shows what the background service said.";
 }
@@ -428,9 +428,8 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
   if (missing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Repair needs your approval for this step; nothing was changed", { native: { code: "CONSENT_REQUIRED", detail: { step: missing.step } } });
   let failure: unknown;
-  // The agent-app admission gate covers every step that changes the service, so no agent-app install,
-  // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
-  // goes through the agent-app routing, which takes the same gate itself, so it runs between them.
+  // The agent-app admission gate covers every step that changes the service. The agent-apps step
+  // only observes the current inventory and independently verifies the service owner.
   const done = await runSteps(plan.steps, step => fix(opts, step, probe.service), opts.report, error => { failure = error; },
     run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.

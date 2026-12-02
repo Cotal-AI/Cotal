@@ -37,7 +37,7 @@ export class ConnectorInventory {
   private claudeWakeRecheck?: Promise<void>;
   private applicationPath?: string;
   private applicationPathFailure?: string;
-  private pathRead?: Promise<void>;
+  private pathRead?: Promise<boolean>;
   /** The boot inventory's warnings, printed once start completes, so a refused start prints none. */
   bootNotes: string[] = [];
 
@@ -128,27 +128,44 @@ export class ConnectorInventory {
   }
 
   /** Share a read in flight, but do not freeze a successful PATH for the Manager's lifetime. */
-  private readApplicationPath(): Promise<void> | undefined {
+  private readApplicationPath(): Promise<boolean> | undefined {
     const read = this.settings.readApplicationPath;
     if (!read) return undefined;
     return this.pathRead ??= Promise.resolve().then(read).then(result => {
       if ("unavailableReason" in result) {
         this.applicationPathFailure = result.unavailableReason;
-        return;
+        return false;
       }
       const entries = result.path.split(delimiter).filter(isAbsolute);
       if (!entries.length) {
         this.applicationPathFailure = APPLICATION_PATH_EMPTY;
-        return;
+        return false;
       }
       // The retained service PATH remains authoritative even if the login profile changes.
       const key = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
       const servicePath = process.env.PATH ?? (process.platform === "win32" ? process.env.Path : undefined) ?? "";
       const serviceEntries = servicePath.split(delimiter).filter(isAbsolute);
       const seen = new Set<string>();
-      this.applicationPath = [...serviceEntries, ...entries].filter(dir => !seen.has(key(dir)) && !!seen.add(key(dir))).join(delimiter);
+      this.applicationPath = [...serviceEntries, ...entries].filter(dir => {
+        const value = key(dir);
+        if (seen.has(value)) return false;
+        seen.add(value);
+        return true;
+      }).join(delimiter);
       this.applicationPathFailure = undefined;
-    }, () => { this.applicationPathFailure = APPLICATION_PATH_UNREADABLE; }).finally(() => { this.pathRead = undefined; });
+      return true;
+    }, () => {
+      this.applicationPathFailure = APPLICATION_PATH_UNREADABLE;
+      return false;
+    }).finally(() => { this.pathRead = undefined; });
+  }
+
+  /** A stalled account read still returns diagnostic rows, but cannot acknowledge pickup. */
+  async observeConnectors(setupClaude: boolean): Promise<{ connectors: ManagerConnectorStatus[]; fresh: boolean }> {
+    if (this.settings.execution === "none") return { connectors: [], fresh: true };
+    const fresh = await this.readApplicationPath() !== false;
+    void this.recheckConnectors(undefined, setupClaude);
+    return { connectors: servedConnectorStatuses(this.connectorStatuses), fresh };
   }
 
   /** Recheck on explicit status and launch. Synchronous internal views use the last PATH snapshot. */

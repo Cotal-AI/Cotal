@@ -136,7 +136,7 @@ export interface Live {
   exited?: Promise<void>;
   starting?: Promise<HostedManager>;
   refreshing?: Promise<HostedManager>;
-  refreshingConnectors?: Promise<boolean>;
+  refreshingConnectors?: Promise<{ changed: boolean; fresh: boolean }>;
   probeSession?: ProbeSession;
   probeOpening?: Promise<ProbeSession>;
   exchangeFailedUntil?: number;
@@ -427,11 +427,7 @@ async function staleCleanupDeps(home: string, space: string, live: {
   };
 }
 
-export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver) {
-  const notify = () => { try { onChange?.(); } catch {} };
-  const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
-  const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
-  const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve|service-disconnect)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
+function hostedConnectorMaintenance(version: string) {
   let reconcileTask: Promise<void> | undefined;
   const reconcile = () => reconcileTask ??= reconcileHostedConnectors(version).finally(() => { reconcileTask = undefined; });
   // One connector writer at a time: a repair waits for a running reconcile, and a start waits for the repair.
@@ -441,6 +437,35 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     reconcileTask = task;
     await task;
   };
+  return { reconcile, repairConnectors };
+}
+
+/** Refresh only connector snapshots over the retained child channel. */
+async function refreshHostedConnectors(live: ReadonlyMap<string, Live>, blocked: () => boolean, notify: () => void): Promise<boolean> {
+  if (blocked()) return false;
+  const unavailable = { changed: false, fresh: false };
+  const observed = await Promise.all([...live.values()].map(l => {
+    const child = l.child, instance = l.view.instanceId;
+    if (!child) return l.starting ? unavailable : { changed: false, fresh: true };
+    if (l.stopping || l.starting || l.view.state !== "answering") return unavailable;
+    return l.refreshingConnectors ??= readHostedConnectors(child).then(({ connectors, fresh }) => {
+      if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || blocked()) return unavailable;
+      const old = l.view.connectors?.map(({ agent, state, reason }) => ({ agent, state, ...(reason === undefined ? {} : { reason }) }));
+      const changed = JSON.stringify(old) !== JSON.stringify(connectors);
+      if (changed) l.view = { ...l.view, connectors };
+      return { changed, fresh };
+    }, () => unavailable).finally(() => { l.refreshingConnectors = undefined; });
+  }));
+  if (observed.some(result => result.changed)) notify();
+  return observed.every(result => result.fresh);
+}
+
+export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver) {
+  const notify = () => { try { onChange?.(); } catch {} };
+  const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
+  const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
+  const command = (text: string) => homeArg === undefined ? text : text.replace(/cotal daemon (setup|status|login|serve|service-disconnect)\b(?! --daemon-home)/g, (match) => `${match} --daemon-home ${homeArg}`);
+  const { reconcile, repairConnectors } = hostedConnectorMaintenance(version);
   let runtimeTask: Promise<string> | undefined;
   const retainAppRuntime = (source: string): Promise<string> => runtimeTask ??= new Promise<string>((resolve, reject) => {
     const worker = new Worker(new URL("./manager-runtime-worker.js", import.meta.url), { workerData: { home, source }, execArgv: [] });
@@ -1098,21 +1123,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   return {
     start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
-    async refreshConnectors(): Promise<void> {
-      if (closed || generationPending) return;
-      const changed = await Promise.all([...live.values()].map(l => {
-        const child = l.child, instance = l.view.instanceId;
-        if (!child || l.stopping || l.starting || l.view.state !== "answering") return false;
-        return l.refreshingConnectors ??= readHostedConnectors(child).then(connectors => {
-          if (l.child !== child || l.view.instanceId !== instance || l.stopping || l.view.state !== "answering" || closed || generationPending) return false;
-          const old = l.view.connectors?.map(({ agent, state, reason }) => ({ agent, state, ...(reason === undefined ? {} : { reason }) }));
-          if (JSON.stringify(old) === JSON.stringify(connectors)) return false;
-          l.view = { ...l.view, connectors };
-          return true;
-        }, () => false).finally(() => { l.refreshingConnectors = undefined; });
-      }));
-      if (changed.some(Boolean)) notify();
-    },
+    refreshConnectors: () => refreshHostedConnectors(live, () => closed || generationPending, notify),
     async agents(cachedOnly = false): Promise<HostedAgents[]> {
       const observations = await Promise.all([...live.values()].filter(l => l.view.state !== "stopped").map(async l => {
         if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;

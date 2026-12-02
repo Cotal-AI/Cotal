@@ -3,7 +3,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { DaemonRefusal, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
-import { appManagementMessages, appManagementRefusals, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
+import { appManagementMessages, appManagementRefusals, installedMessage, installerDisclosure, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type RowView, type ServiceOwner } from "./agent-apps-model";
+import { retainedAppInstall, retainedAppList, type AppResult } from "./agent-app-native";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -28,17 +29,13 @@ function logo(name: string): HTMLElement {
   return box;
 }
 
-export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
-
 /** One bridge request; progress lines arrive through `onLine`. */
-export async function appRequest(request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install" | "agent-app-sign-in"; name: string }, onLine?: (line: string) => void): Promise<AppResult> {
+async function appSignIn(name: string, onLine: (line: string) => void): Promise<AppResult> {
   const events = new Channel<Frame & { name?: string }>();
   events.onmessage = frame => { if ((frame.event as string) === "agent-app-progress" && typeof frame.line === "string") onLine?.(frame.line); };
-  const result = requireResult(await invoke<Frame>("daemon_request", { request, onEvent: events }));
-  if (request.op === "agent-apps" && result.management !== "local" && result.management !== "service" && (typeof result.management !== "string" || !Object.hasOwn(appManagementMessages, result.management))) {
-    throw new Error("Cotal could not confirm how this copy can manage agent apps.");
-  }
-  return { ...result, serviceOwner: serviceOwnerOf(result.serviceOwner), ...(Array.isArray(result.apps) ? { apps: parseApps(result) } : {}), ...(result.app ? { app: parseApps({ apps: [result.app] })[0] } : {}) } as AppResult;
+  const result = requireResult(await invoke<Frame>("daemon_request", { request: { op: "agent-app-sign-in", name }, onEvent: events }));
+  const app = result.app ? parseApps({ apps: [result.app] })[0] : undefined;
+  return app ? { app } : {};
 }
 
 /** Render one row into `row`, reusing its nodes so a progress line does not rebuild it. */
@@ -66,6 +63,11 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
     status.dataset.text = `${mark}:${view.status}`;
     status.replaceChildren(...(mark ? [icon(mark)] : []), document.createTextNode(view.status));
   }
+  let updateReason = copy.querySelector<HTMLElement>(".app-update-reason");
+  if (view.updateReason) {
+    if (!updateReason) { updateReason = document.createElement("p"); updateReason.className = "app-update-reason"; status.after(updateReason); }
+    if (updateReason.textContent !== view.updateReason) updateReason.textContent = view.updateReason;
+  } else updateReason?.remove();
   let line = copy.querySelector<HTMLElement>(".app-line");
   if (view.line || view.tone === "busy") {
     if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); const bar = document.createElement("div"); bar.className = "app-bar"; bar.setAttribute("aria-hidden", "true"); copy.append(bar); }
@@ -151,7 +153,7 @@ export class AgentApps {
     const observeOnly = this.unknownChange;
     this.loading = (async () => {
       try {
-        const result = await appRequest({ op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) });
+        const result = await retainedAppList(!observeOnly && (refresh || this.waitingForAgents));
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
@@ -183,12 +185,13 @@ export class AgentApps {
     return line => {
       const current = this.activity.get(name);
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
-      this.activity.set(name, { kind, line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
+      const currentLine = current?.kind === kind ? current.line : undefined;
+      this.activity.set(name, { kind, line: url ? currentLine : line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
       this.host.changed();
     };
   }
 
-  private recheckAfterRefusal(name: string, error: unknown): boolean {
+  private recheckAfterRefusal(name: string, error: unknown, fromNativeInstall = false): boolean {
     if (!(error instanceof DaemonRefusal)) return false;
     const management = error.native ? appManagementRefusals[error.native] : undefined;
     if (error.code === "OPERATION_UNKNOWN") this.unknownChange = true;
@@ -198,19 +201,23 @@ export class AgentApps {
     }
     else return false;
     this.activity.delete(name);
-    this.message = this.unknownChange ? unknownAppChange : "";
+    this.message = this.unknownChange ? (fromNativeInstall ? error.message : unknownAppChange) : "";
     if (this.unknownChange) this.host.announce(this.message);
     return true;
   }
 
   async install(name: string): Promise<void> {
     if (this.busy || this.readOnly) return;
-    const title = this.apps?.find(app => app.name === name)?.title ?? name;
+    const app = this.apps?.find(app => app.name === name);
+    const title = app?.title ?? name;
+    // Echo the checked row's declaration identifier. The native host rechecks it before running anything.
+    const confirmation = app?.package ? installerDisclosure(app)?.confirmation : undefined;
+    if (app?.package && !confirmation) return;
     this.activity.set(name, { kind: "installing" }); this.message = ""; this.host.changed();
     this.lastIdlePickup = -Infinity;
     this.host.announce(`Installing ${title}.`);
     try {
-      const result = await appRequest({ op: "agent-app-install", name }, this.progress(name, "installing"));
+      const result = await retainedAppInstall(name, this.progress(name, "installing"), confirmation);
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.serviceOwner) {
@@ -225,26 +232,30 @@ export class AgentApps {
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
       this.message = installedMessage(title, result);
       this.host.announce(this.message);
-      if (result.app?.state === "signed-out") await this.signIn(name, result);
     } catch (error) {
-      if (this.recheckAfterRefusal(name, error)) return;
+      if (this.recheckAfterRefusal(name, error, true)) return;
       this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
       this.host.announce(`${title} could not be installed.`);
     } finally { this.host.changed(); }
   }
 
-  /** `installed` is the install this sign-in follows, whose service state the message keeps. */
-  async signIn(name: string, installed: AppResult = {}): Promise<void> {
+  async signIn(name: string): Promise<void> {
     if (this.busy || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
     this.activity.set(name, { kind: "signing-in" }); this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
-      const result = await appRequest({ op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
+      const result = await appSignIn(name, this.progress(name, "signing-in"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });
-      else { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
+      else if (result.app?.state === "signed-in") {
+        const serviceRefresh = this.servicePending ? { state: "pending" as const, reason: this.waitingForAgents ? "agents-running" as const : "unconfirmed" as const } : undefined;
+        this.message = installedMessage(title, { serviceRefresh }, true);
+        this.host.announce(this.message);
+      } else {
+        this.activity.set(name, { kind: "failed", action: "sign-in", message: "Cotal couldn’t confirm that you signed in" });
+      }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });

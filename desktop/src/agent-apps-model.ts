@@ -2,9 +2,11 @@
 import { DaemonRefusal } from "./model";
 
 export type AgentAppState = "signed-in" | "installed" | "signed-out" | "missing";
+type AgentAppUpdate = { state: "available"; version: string } | { state: "current" } | { state: "unknown"; reason?: string };
 export interface AgentApp {
   name: string; title: string; maker?: string; state: AgentAppState; version?: string;
-  missing?: string[]; install?: { source: string; needs?: string[] }; signIn?: true;
+  update?: AgentAppUpdate;
+  missing?: string[]; install?: { source: string; needs?: string[]; address?: string; confirmation?: string }; signIn?: true;
   /** Set only for a connector that is not Cotal's own: the npm package that declared the installer. */
   package?: string;
 }
@@ -27,18 +29,42 @@ export function parseApps(result: Record<string, unknown>): AgentApp[] {
   return result.apps.map(raw => {
     const app = raw as AgentApp;
     if (!app || typeof app.name !== "string" || typeof app.title !== "string" || !["signed-in", "installed", "signed-out", "missing"].includes(app.state)) throw new Error("The agent app list is unsupported.");
-    return app;
+    const update = app.update;
+    if (update?.state === "current") return { ...app, update: { state: "current" } };
+    if (update?.state === "available" && typeof update.version === "string" && /^v?\d{1,6}\.\d{1,6}(?:\.\d{1,6})?(?:-(?:alpha|beta|rc|preview)(?:[.-]?\d{1,6})?)?$/.test(update.version)) return { ...app, update: { state: "available", version: update.version } };
+    const reason = update?.state === "unknown" ? update.reason : undefined;
+    const singleSentence = typeof reason === "string" && reason.length <= 240 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason) ? reason.trim() : "";
+    return { ...app, update: { state: "unknown", ...(singleSentence ? { reason: singleSentence } : {}) } };
   });
 }
 
 export const isReady = (app: AgentApp) => app.state === "signed-in" || app.state === "installed";
 
+export function installerDisclosure(app: AgentApp): { address: string; confirmation: string } | undefined {
+  const { address, confirmation } = app.install ?? {};
+  if (!app.package || typeof address !== "string" || typeof confirmation !== "string" || confirmation.length !== 64 || /[^a-f0-9]/.test(confirmation)) return;
+  try {
+    const url = new URL(address);
+    if (url.protocol === "https:" && !url.username && !url.password) return { address, confirmation };
+  } catch { /* No confirmation until the host supplies a valid declaration. */ }
+}
+
 export interface RowView {
   tone: "ready" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
   line?: string;
+  updateReason?: string;
   action?: { kind: "install" | "sign-in" | "open-page"; label: string; primary?: boolean };
   detail?: string;
+}
+
+/** Only the computer running the application can say whether an update is available. */
+export function appUpdateLabel(app: AgentApp): string | undefined {
+  if (app.state === "missing") return undefined;
+  if (app.update?.state === "available") return `Version ${app.update.version} is available`;
+  if (app.update?.state === "current") return "Up to date";
+  if (app.update?.state === "unknown") return "Update unknown";
+  return undefined;
 }
 
 /** What one row says and offers. Pure, so every state is tested without a window. */
@@ -46,12 +72,16 @@ export function rowView(app: AgentApp, activity: Activity | undefined, platform:
   if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
   const version = app.version ? ` · version ${app.version}` : "";
+  const update = appUpdateLabel(app);
+  const noted = (status: string) => update ? `${status} · ${update}` : status;
+  const reason = app.update?.state === "unknown" && app.update.reason ? { updateReason: app.update.reason } : {};
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
-  if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}` };
-  if (app.state === "installed") return { tone: "ready", status: `Installed${version}` };
-  if (app.state === "signed-out") return { tone: "warn", status: `Installed${version}, not signed in`, action: { kind: "sign-in", label: "Sign in", primary: true } };
+  if (app.state === "signed-in") return { tone: "ready", status: noted(`Signed in${version}`), ...reason };
+  if (app.state === "installed") return { tone: "ready", status: noted(`Installed${version}`), ...reason };
+  if (app.state === "signed-out") return { tone: "warn", status: noted(`Installed${version}, not signed in`), ...reason, action: { kind: "sign-in", label: "Sign in", primary: true } };
   if (!app.install) return { tone: "off", status: SYSTEM_NAMES[platform] && app.maker ? `No installer for ${SYSTEM_NAMES[platform]}` : "Not installed" };
   if (app.install.needs?.length) return { tone: "off", status: `Needs ${new Intl.ListFormat("en", { type: "conjunction" }).format(app.install.needs)} installed first` };
+  if (app.package && !installerDisclosure(app)) return { tone: "off", status: "Cotal can’t confirm who provides this installer, so it won’t run it from here." };
   return { tone: "missing", status: `Not installed · ${installsFrom(app)}`, action: { kind: "install", label: "Install" } };
 }
 

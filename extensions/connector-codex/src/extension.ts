@@ -170,6 +170,7 @@ export const codexConnector: Connector = {
       win32: { script: "https://chatgpt.com/codex/install.ps1", env: { CODEX_NON_INTERACTIVE: "1" }, binDir: "%LOCALAPPDATA%\\Programs\\OpenAI\\Codex\\bin" },
     },
     signIn: { status: ["codex", "login", "status"], login: ["codex", "login"] },
+    maintenance: { signOut: ["codex", "logout"] },
   },
   readinessTimeoutMs: 35_000, // leave room for the app-server's 30s listen timeout and teardown
   supportsModelVariant: true, // variant = Codex reasoning effort, as model/list names it for each model

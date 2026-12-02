@@ -29,6 +29,9 @@ on:
       - 'bin/cotal.ts'
       - 'bin/daemon/**'
       - 'bin/smoke/daemon-install-*.smoke.*'
+      - 'bin/smoke/daemon-desktop-agent-apps*.smoke.*'
+      - 'bin/smoke/agent-app-operations.test.ts'
+      - 'bin/smoke/fixtures/daemon-agent-apps-windows.preload.mjs'
       - 'packages/seat/**'
       - 'packages/workspace/native/**'
       - '.github/workflows/desktop.yml'
@@ -177,6 +180,9 @@ jobs:
       - name: Agent apps through the desktop bridge
         if: runner.os != 'Windows'
         run: pnpm smoke:daemon-desktop-agent-apps
+      - name: Agent apps through the Windows desktop bridge
+        if: runner.os == 'Windows'
+        run: pnpm exec tsx bin/smoke/daemon-desktop-agent-apps-windows.smoke.ts
       # Notarization refuses unsigned nested code, and Tauri does not sign Mach-O files under Resources, so a
       # release build signs the runtime's own before prepare:runtime hashes them. This keychain exists only for
       # that step; Tauri imports the certificate again for the bundle.

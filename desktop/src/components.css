@@ -176,6 +176,7 @@ details pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .app-row[data-state=ready] .app-status, .app-pill { color: var(--green); }
 .app-row[data-state=warn] .app-status, .app-badge.warn { color: var(--amber); }
 .app-row[data-state=failed] .app-status { color: var(--red); }
+.app-update-reason { margin: 2px 0 0; color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
 .app-line { margin: 2px 0 0; color: var(--dim); font-size: 11px; overflow-wrap: anywhere; }
 .app-bar { height: 4px; margin-top: 4px; border-radius: 4px; background: var(--rule); overflow: hidden; }
 .app-bar::before { content: ""; display: block; width: 35%; height: 100%; border-radius: 4px; background: var(--ink); animation: app-bar 1.4s linear infinite; }

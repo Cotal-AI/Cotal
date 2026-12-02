@@ -41,7 +41,7 @@ function installerFor(system: (typeof SYSTEMS)[number], raw: unknown, problem: (
 export function checkedHarnessInstall(connector: string, requires: readonly string[], raw: unknown): HarnessInstall {
   const problem = (what: string): never => { throw new Error(`connector ${connector} declares an invalid install: ${what}`); };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) problem("it is not an object");
-  const { title, maker, installers, signIn, ...rest } = raw as Record<string, unknown>;
+  const { title, maker, installers, signIn, maintenance, ...rest } = raw as Record<string, unknown>;
   if (Object.keys(rest).length) problem(`unknown fields: ${Object.keys(rest).join(", ")}`);
   if (!plain(title, 60) || !plain(maker, 60)) problem("title and maker must be short plain text");
   if (!requires.length) problem("a connector that requires no executable has nothing to install");
@@ -54,11 +54,24 @@ export function checkedHarnessInstall(connector: string, requires: readonly stri
     if (value !== undefined) checked[system] = installerFor(system, value, problem);
   }
   let sign: HarnessInstall["signIn"];
+  const command = (value: unknown): value is string[] => Array.isArray(value) && value.length > 1 && value.length <= 8 && Array.from(value).every(arg => plain(arg, 100)) && requires.includes(value[0]);
   if (signIn !== undefined) {
     const { status, login, ...extra } = (signIn && typeof signIn === "object" ? signIn : {}) as Record<string, unknown>;
-    const command = (value: unknown): value is string[] => Array.isArray(value) && value.length > 1 && value.length <= 8 && value.every(arg => plain(arg, 100)) && requires.includes(value[0]);
     if (Object.keys(extra).length || !command(status) || !command(login)) problem("signIn needs a status and a login command, each starting with an executable the connector requires");
     sign = Object.freeze({ status: Object.freeze([...(status as string[])]), login: Object.freeze([...(login as string[])]) });
   }
-  return Object.freeze({ title: title as string, maker: maker as string, installers: Object.freeze(checked), ...(sign ? { signIn: sign } : {}) });
+  let actions: HarnessInstall["maintenance"];
+  if (maintenance !== undefined) {
+    if (!maintenance || typeof maintenance !== "object" || Array.isArray(maintenance)) problem("maintenance is not an object");
+    const { update, remove, signOut, ...extra } = maintenance as Record<string, unknown>;
+    if (Object.keys(extra).length || [update, remove, signOut].every(value => value === undefined)) problem("maintenance must name one or more of update, remove, and signOut");
+    const checkedActions: Partial<Record<"update" | "remove" | "signOut", readonly string[]>> = {};
+    for (const [name, argv] of Object.entries({ update, remove, signOut }) as [keyof typeof checkedActions, unknown][]) {
+      if (argv === undefined) continue;
+      if (!command(argv)) problem(`maintenance ${name} needs a static command starting with an executable the connector requires`);
+      checkedActions[name] = Object.freeze([...(argv as string[])]);
+    }
+    actions = Object.freeze(checkedActions);
+  }
+  return Object.freeze({ title: title as string, maker: maker as string, installers: Object.freeze(checked), ...(sign ? { signIn: sign } : {}), ...(actions ? { maintenance: actions } : {}) });
 }

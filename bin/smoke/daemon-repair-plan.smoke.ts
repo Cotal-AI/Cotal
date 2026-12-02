@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { dirname, join, sep } from "node:path";
 import { homedir } from "node:os";
+import { CommandFailure } from "@cotal-ai/workspace";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
@@ -24,7 +25,9 @@ const MOUNTS = parseDarwinMounts([
 ].join("\n"));
 
 const failed: string[] = [];
+let cells = 0;
 async function cell(name: string, run: () => Promise<void> | void): Promise<void> {
+  cells++;
   try { await run(); console.log(`PASS ${name}`); }
   catch (error) { failed.push(name); console.log(`FAIL ${name}: ${(error as Error).message.split("\n")[0]}`); }
 }
@@ -188,6 +191,20 @@ await cell("W7: every step that changes the service runs inside the admission ga
   ], "a held gate fails the first step and changes nothing");
 });
 
+await cell("W7b: an app mutation blocks connector repair with the wait-and-retry sentence", async () => {
+  const steps: RepairStep[] = (["agent-apps", "connectors", "spaces"] as const).map(step => ({ step, outcome: "fix", found: "f", change: step }));
+  const ran: string[] = [];
+  const busy = new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Wait for the current change to finish, then try again.", { native: { code: "APP_MUTATION_BUSY" } });
+  const result = await runSteps(steps, async step => { ran.push(step.step); return "checked"; }, undefined, undefined,
+    async () => { throw busy; }, step => step.step === "agent-apps");
+  assert.deepEqual(ran, ["agent-apps"], "the guarded steps never run");
+  assert.deepEqual(result.map(item => [item.step, item.changed, item.failed, item.detail]), [
+    ["agent-apps", "checked", undefined, undefined],
+    ["connectors", undefined, "Another change is running on this computer. Wait for it to finish, then choose Repair again.", busy.message],
+    ["spaces", undefined, undefined, undefined],
+  ], "the failed connector step must say another change is running, not that connector setup failed");
+});
+
 await cell("W8: a rolled-back move and a failed restore each get their own next step, never the same Repair", () => {
   const rolled = failedCopy({ native: { code: "MOVE_ROLLED_BACK" } });
   assert.match(rolled, /Keep using the other copy for now, and update this app before trying again\./);
@@ -255,5 +272,4 @@ await cell("one table for a temporary copy: translocation and a read-only volume
   assert.deepEqual(readMounts("linux"), [], "no Mac, no disk images");
 });
 
-const CELLS = 17;
-if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }
+if (failed.length) { console.log(`${failed.length} of ${cells} cells failed`); process.exit(1); }

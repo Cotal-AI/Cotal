@@ -61,6 +61,49 @@ export function nativeStub(scenario) {
         if (state.browserOpens === state.browserFailureAt) throw "The browser could not be opened.";
         return null;
       }
+      if (command === "agent_app_request" && state.retainedInstall) {
+        const { request } = args;
+        (state.retainedRequests ??= []).push(request);
+        const apps = state.agentApps ?? defaultApps;
+        if (request.op === "list") return { kind: "list", management: state.appManagement ?? "local", apps: apps.map(app => ({ ...app, actions: app.state === "missing" ? ["install"] : [] })) };
+        if (request.op === "install") {
+          if (request.app !== "claude") throw new Error("Expected the Claude fixture");
+          return { kind: "operation", state: "running", operationId: "claude-install", app: apps.find(app => app.name === "claude"), events: [{ seq: 1, stage: "downloading", line: "private fixture output" }] };
+        }
+        if (request.operationId !== "claude-install") throw new Error("Unexpected fixture operation handle");
+        if (state.retainedInstall === "lost") throw "fixture reply lost with private output";
+        const app = { ...apps.find(app => app.name === "claude"), state: "signed-out", version: "2.1.332" };
+        delete app.missing;
+        state.agentApps = apps.map(item => item.name === app.name ? app : item);
+        return { kind: "operation", state: "succeeded", operationId: "claude-install", app, events: [{ seq: 2, stage: "finished" }] };
+      }
+      if (command === "agent_app_request") {
+        const { request } = args;
+        const apps = state.agentApps ?? defaultApps;
+        if (request.op === "list") {
+          (state.appsRequests ??= []).push(request.refresh === true);
+          if (state.appsHold) await new Promise(() => {});
+          return { kind: "list", apps, management: state.appManagement ?? (state.installed ? "service" : "local"), serviceOwner: state.serviceOwner,
+            ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) };
+        }
+        const app = apps.find(item => item.name === (request.app ?? request.operationId));
+        if (request.op === "install") {
+          (state.appActions ??= []).push(`install:${request.app}`);
+          if (app?.package) (state.installConfirmations ??= []).push(request.confirmation);
+          return { kind: "operation", state: "running", operationId: request.app, app, events: [{ seq: 1, stage: "downloading" }] };
+        }
+        if (request.op !== "operation" || !app) throw new Error(`Unexpected agent app request: ${request.op}`);
+        if (state.appInstallHold) await new Promise(() => {});
+        if (state.appInstallUnknown) throw "The request did not finish.";
+        const snapshot = { kind: "operation", operationId: request.operationId, events: [] };
+        if (state.appInstallFails) return { ...snapshot, state: "failed", app, reason: { code: "failed", detail: "Connection reset by peer" } };
+        const installed = { ...app, state: app.name === "claude" ? "signed-out" : "installed", version: "2.1.332" };
+        delete installed.missing;
+        state.agentApps = apps.map(item => item.name === app.name ? installed : item);
+        if (state.ownerChangesOnInstall) { state.appManagement = "other-copy"; state.serviceOwner = { kind: "app" }; }
+        return { ...snapshot, state: "succeeded", app: installed, result: { serviceOwner: state.serviceOwner, pathAdded: state.pathAdded,
+          serviceRefresh: state.ownerChangesOnInstall ? { state: "pending", reason: "unconfirmed" } : state.appService } };
+      }
       if (command.startsWith("plugin:")) return null;
       if (command !== "daemon_request") throw new Error(`Unexpected native command: ${command}`);
       const request = args.request; let index = 0;
@@ -100,7 +143,11 @@ export function nativeStub(scenario) {
       if (request.op === "agent-app-install" || request.op === "agent-app-sign-in") {
         state.appActions = [...(state.appActions ?? []), `${request.op}:${request.name}`];
         const installing = request.op === "agent-app-install";
-        for (const line of installing ? state.installLines ?? ["Downloading the installer from its maker", "Installing native build latest…"] : ["Opening browser to sign in…", "If the browser didn't open, visit:", "https://claude.ai/oauth/authorize?code=true"]) send({ v: 1, event: "agent-app-progress", name: request.name, line });
+        for (const line of installing ? state.installLines ?? [] : ["Waiting for the application to finish sign-in."]) send({ v: 1, event: "agent-app-progress", name: request.name, line });
+        if (!installing && state.signInApproval) {
+          await new Promise(resolve => { window.__releaseAppApproval = resolve; });
+          send({ v: 1, event: "agent-app-progress", name: request.name, line: state.signInApproval });
+        }
         if (installing ? state.appInstallHold : state.signInHold) await new Promise(() => {});
         if (installing && state.appInstallUnknown) return fail("OPERATION_UNKNOWN", "The service disconnected before returning the install result.");
         if (installing && state.appInstallFails) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message: "the installer stopped with exit code 1", native: { code: "INSTALLER_FAILED", detail: "curl: (56) Recv failure: Connection reset by peer\nerror: the download did not finish" } } };
@@ -451,6 +498,8 @@ const openApps = async page => { await page.click("#view-apps"); await page.loca
 const installClaude = async page => { await openApps(page); await appButton(page, "Install: Claude Code").click(); };
 const appButton = (page, label) => page.getByRole("button", { name: label, exact: true });
 const noApps = ["claude", "codex", "opencode", "pi", "jcode", "hermes"].map(name => appState(name, "missing"));
+const thirdPartyApp = { name: "thing", title: "Thing", maker: "Thing Co", state: "missing", missing: ["thing"],
+  install: { source: "thing.example", address: "https://thing.example/install.sh", confirmation: "a".repeat(64) }, package: "cotal-connector-thing" };
 const viewTab = (page, name) => page.getByRole("tab", { name, exact: true });
 async function openAppsDuringSetup(page) {
   const tab = viewTab(page, "Agent apps");
@@ -480,6 +529,36 @@ const appOwnerRefusals = [
   ["no-user-services", "Cotal can't reach this Linux session's user services. Open Cotal from a desktop session, then choose Check again.", "Check again"],
 ];
 const appsScenarios = [
+  { name: "agent-apps-update-unknown-reason", state: { ...accountOnly, platform: "win32", agentApps: [
+    appState("claude", "installed", { update: { state: "unknown", reason: "Cotal can't confirm this Claude Code install on Windows yet, so it won't update it from here." } }),
+  ] }, act: openApps, expect: async page => {
+    const row = page.locator('[data-app="claude"]');
+    const reason = row.getByText("Cotal can't confirm this Claude Code install on Windows yet, so it won't update it from here.", { exact: true });
+    assert.equal(await reason.isVisible(), true, "show the host's unknown-update reason as its own sentence");
+    assert.match(await row.locator(".app-status").textContent(), /Update unknown/);
+    assert.equal(await row.getByRole("button").count(), 0, "no row button when Cotal can't update it here");
+    assert.equal(await reason.evaluate(node => node.scrollWidth <= node.clientWidth), true, "reason fits within the row");
+  } },
+  ...["success", "lost"].map(outcome => ({
+    name: `agent-apps-retained-install-${outcome}`,
+    state: { ...accountOnly, agentApps: noApps, retainedInstall: outcome },
+    act: installClaude,
+    expect: async page => {
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), [], "the Desktop install must never use or replay the legacy command");
+      await page.waitForFunction(() => window.__renderState.retainedRequests?.some(request => request.op === "operation"), null, { timeout: 3000 });
+      const requests = () => page.evaluate(() => window.__renderState.retainedRequests);
+      assert.deepEqual((await requests()).filter(request => request.op !== "list"), [{ op: "install", app: "claude" }, { op: "operation", operationId: "claude-install", after: 1 }]);
+      assert.doesNotMatch(await page.locator("#apps-panel").textContent(), /private (?:fixture )?output/);
+      if (outcome === "success") await appButton(page, "Sign in: Claude Code").waitFor();
+      else {
+        await page.waitForFunction(() => /Choose Check again/.test(document.querySelector("#apps-message").textContent));
+        const reads = (await requests()).length;
+        await page.click("#apps-refresh");
+        await page.waitForFunction(count => window.__renderState.retainedRequests.length > count && !document.querySelector("#apps-refresh").disabled, reads);
+        assert.deepEqual((await requests()).slice(reads), [{ op: "list" }], "recovery observes without replaying the mutation");
+      }
+    },
+  })),
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
     await page.locator("#sign-in-panel:not([hidden])").waitFor();
     const title = await page.locator("#connection-title").textContent();
@@ -487,7 +566,7 @@ const appsScenarios = [
     assert.equal(await page.locator("#apps-local").isVisible(), true);
     await appButton(page, "Install: Jcode").click();
     await page.locator('[data-app="jcode"] .app-status').getByText(/Installed.*version/).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"]);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:jcode"]);
     assert.deepEqual(await page.evaluate(() => window.__renderState.connectionActions ?? []), [], "installing an app never starts Cotal setup");
     await viewTab(page, "Settings").click();
     assert.equal(await page.locator("#settings-panel").isVisible(), true);
@@ -504,7 +583,7 @@ const appsScenarios = [
     await page.waitForFunction(() => window.__renderState.appsRequests?.includes(true));
     await appButton(page, "Install: Jcode").click();
     await page.locator('[data-app="jcode"] .app-status').getByText(/Installed.*version/).waitFor();
-    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"]);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:jcode"]);
     assert.equal(await viewTab(page, "Agent apps").getAttribute("aria-selected"), "true");
     assert.deepEqual(await page.evaluate(() => window.__renderState.connectionActions), ["login"]);
     await viewTab(page, "Connection").click();
@@ -546,7 +625,7 @@ const appsScenarios = [
     await recovery.click();
     await page.locator('[data-app="jcode"] .app-status').getByText(/Installed.*version/).waitFor();
     assert.deepEqual(await page.evaluate(() => window.__renderState.appsRequests), [false], "Check again reads inventory without requesting a service refresh");
-    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:jcode"], "Check again does not replay the install or start sign-in");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:jcode"], "Check again does not replay the install or start sign-in");
   } },
   { name: "agent-apps-checking-owner", state: { appManagement: "checking", agentApps: noApps, trackOwnerTimer: true }, act: openAppsDuringSetup, expect: async page => {
     assert.match(await page.locator("#apps-owner").textContent(), /checking the background service/i);
@@ -576,31 +655,59 @@ const appsScenarios = [
     assert.equal(await page.locator('#app-list [data-state="missing"]').count(), 6);
     assert.equal(await appButton(page, "Install: Claude Code").isVisible(), true);
   } },
-  { name: "agent-apps-provenance", state: { ...accountOnly, agentApps: [appState("claude", "missing"), appState("hermes", "missing"), { name: "thing", title: "Thing", maker: "Thing Co", state: "missing", missing: ["thing"], install: { source: "thing.example" }, package: "cotal-connector-thing" }] }, act: openApps, expect: async page => {
+  { name: "agent-apps-provenance", state: { ...accountOnly, agentApps: [appState("claude", "missing"), appState("hermes", "missing"), thirdPartyApp] }, act: openApps, expect: async page => {
     assert.equal(await page.locator('[data-app="claude"] .app-status').textContent(), "Not installed · installs from claude.ai");
     assert.equal(await page.locator('[data-app="hermes"] .app-status').textContent(), "Not installed · installs uv from astral.sh");
     assert.equal(await page.locator('[data-app="thing"] .app-status').textContent(), "Not installed · installs from thing.example · package cotal-connector-thing");
     assert.equal(await appButton(page, "Install: Thing").isVisible(), true);
   } },
-  { name: "agent-apps-only-third-party", state: { ...accountOnly, agentApps: [{ name: "thing", title: "Thing", maker: "Thing Co", state: "missing", missing: ["thing"], install: { source: "thing.example" }, package: "cotal-connector-thing" }] }, act: openApps, expect: async page => {
+  { name: "agent-apps-only-third-party", state: { ...accountOnly, agentApps: [thirdPartyApp] }, act: openApps, expect: async page => {
     assert.equal(await page.locator("#app-list .app-row").count(), 1);
-    assert.equal(await appButton(page, "Install: Thing").isVisible(), true);
+    await appButton(page, "Install: Thing").click();
+    assert.equal(await page.locator("#apps-panel dialog[open]").count(), 0, "Install must not open another dialog");
+    await page.locator('[data-app="thing"][data-state="ready"]').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:thing"]);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.installConfirmations), [thirdPartyApp.install.confirmation]);
+  } },
+  { name: "agent-apps-unconfirmed-installer", state: { ...accountOnly, agentApps: [{ ...thirdPartyApp, install: { source: thirdPartyApp.install.source } }] }, act: openApps, expect: async page => {
+    const row = page.locator('[data-app="thing"]');
+    assert.match(await row.textContent(), /can’t confirm who provides this installer/);
+    assert.equal(await appButton(page, "Install: Thing").count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions ?? []), []);
   } },
   { name: "agent-apps-none-install", state: { ...accountOnly, agentApps: noApps, appInstallHold: true }, act: async page => { await installClaude(page); await page.locator('[data-app="claude"][data-state="busy"]').waitFor(); }, expect: async page => {
     assert.equal(await page.locator("#apps-panel").isVisible(), true);
     assert.match(await page.locator('[data-app="claude"] .app-status').textContent(), /Installing from claude\.ai/);
-    assert.match(await page.locator('[data-app="claude"] .app-line').textContent(), /Installing native build latest/);
+    assert.match(await page.locator('[data-app="claude"] .app-line').textContent(), /Downloading and running the maker’s installer/);
     assert.equal(await appButton(page, "Install: Codex").isDisabled(), true);
-    assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["agent-app-install:claude"]);
+    assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["install:claude"]);
   } },
-  { name: "agent-apps-install-signs-in", state: { ...accountOnly, agentApps: noApps, signInHold: true }, act: async page => { await installClaude(page); await page.locator('[data-app="claude"] .app-status:has-text("Finish signing in")').waitFor(); }, expect: async page => {
-    assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["agent-app-install:claude", "agent-app-sign-in:claude"]);
-    assert.equal(await appButton(page, "Open sign-in page: Claude Code").isVisible(), true);
+  { name: "agent-apps-install-asks-before-sign-in", state: { ...accountOnly, agentApps: noApps, signInHold: true }, act: async page => { await installClaude(page); await appButton(page, "Sign in: Claude Code").waitFor(); }, expect: async page => {
+    assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["install:claude"]);
+    await appButton(page, "Sign in: Claude Code").click();
+    await page.locator('[data-app="claude"] .app-status:has-text("Finish signing in")').waitFor();
+    assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["install:claude", "agent-app-sign-in:claude"]);
+    assert.equal(await appButton(page, "Open sign-in page: Claude Code").count(), 0, "no invented link before the host reports a validated URL");
+  } },
+  { name: "agent-apps-sign-in-validated-link", state: {
+    ...accountOnly, agentApps: [appState("claude", "signed-out")], signInHold: true,
+    signInApproval: `https://claude.ai/oauth/authorize?client_id=fixture&response_type=code&redirect_uri=https%3A%2F%2Fclaude.ai%2Foauth%2Fcode%2Fcallback&code_challenge_method=S256&code_challenge=${"a".repeat(43)}&state=${"b".repeat(64)}&code=true`,
+  }, act: async page => {
+    await openApps(page);
+    await appButton(page, "Sign in: Claude Code").click();
+    await page.waitForFunction(() => typeof window.__releaseAppApproval === "function");
+    assert.equal(await appButton(page, "Open sign-in page: Claude Code").count(), 0);
+    await page.evaluate(() => window.__releaseAppApproval());
+    await appButton(page, "Open sign-in page: Claude Code").waitFor();
+  }, expect: async page => {
+    assert.equal(await page.locator('[data-app="claude"] .app-line').textContent(), "Waiting for the application to finish sign-in.");
     await appButton(page, "Open sign-in page: Claude Code").click();
+    await page.waitForFunction(() => window.__renderState.openedUrls?.length === 1);
+    assert.equal(await page.evaluate(() => window.__renderState.openedUrls[0] === window.__renderState.signInApproval), true);
   } },
-  { name: "agent-apps-install-signs-in-service-failed", state: { ...accountOnly, agentApps: noApps, appService: { state: "pending", reason: "unconfirmed" } }, act: async page => { await installClaude(page); await page.locator('[data-app="claude"][data-state="ready"]').waitFor(); }, expect: async page => {
-    // The automatic sign-in keeps the reason the service has not picked Claude Code up; only a refresh that ran clears it.
-    assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["agent-app-install:claude", "agent-app-sign-in:claude"]);
+  { name: "agent-apps-sign-in-keeps-service-check", state: { ...accountOnly, agentApps: noApps, appService: { state: "pending", reason: "unconfirmed" } }, act: async page => { await installClaude(page); await appButton(page, "Sign in: Claude Code").click(); await page.locator('[data-app="claude"][data-state="ready"]').waitFor(); }, expect: async page => {
+    // Signing in does not confirm the service can use the app. Only a fresh observation clears it.
+    assert.deepEqual((await page.evaluate(() => window.__renderState.appActions)), ["install:claude", "agent-app-sign-in:claude"]);
     const reason = "Claude Code is signed in. Cotal couldn't confirm that the background service can use it. Choose Check again.";
     assert.equal(await page.locator("#apps-message").textContent(), reason);
     // An inventory response without a pickup result cannot clear the warning.
@@ -634,7 +741,7 @@ const appsScenarios = [
     const warning = "Claude Code is installed. Another copy of Cotal runs the background service (the Cotal app), so Claude Code can't be used yet.";
     const action = await expectAppRecovery(page, warning, "Fix in Connection");
     assert.equal(await page.locator("#apps-owner.warning").count(), 1);
-    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:claude"], "no sign-in replay to a new owner");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:claude"], "no sign-in replay to a new owner");
     const reads = await page.evaluate(() => window.__renderState.appsRequests.length);
     await page.evaluate(() => { const now = Date.now; Date.now = () => now() + 45_000; window.__pushStatus(); });
     await page.waitForTimeout(100);
@@ -645,11 +752,14 @@ const appsScenarios = [
     await page.waitForFunction(() => document.querySelector("#apps-owner").hidden);
     assert.deepEqual((await page.evaluate(() => window.__renderState.appsRequests)).slice(reads), [false], "explicit re-entry reads inventory only");
   } },
-  { name: "agent-apps-install-failed", state: { ...connectedApps, appInstallFails: true }, act: async page => { await openApps(page); await appButton(page, "Install: Jcode").click(); await page.locator('[data-app="jcode"][data-state="failed"]').waitFor(); }, expect: async page => {
-    assert.match(await page.locator('[data-app="jcode"] .app-status').textContent(), /Couldn’t install: The installer stopped with exit code 1/);
-    await page.locator('[data-app="jcode"] summary').click();
-    assert.match(await page.locator('[data-app="jcode"] pre').textContent(), /Connection reset by peer/);
-    assert.equal(await appButton(page, "Try again: Jcode").isEnabled(), true);
+  { name: "agent-apps-install-failed", state: { ...connectedApps, appInstallFails: true }, act: async page => { await openApps(page); await appButton(page, "Install: Jcode").click(); await page.locator("#apps-message").filter({ hasText: /The installer may have left files/ }).waitFor(); }, expect: async page => {
+    assert.match(await page.locator("#apps-message").textContent(), /couldn’t finish the installation.*may have left files or changed your application search path/);
+    assert.doesNotMatch(await page.locator("#apps-panel").textContent(), /Connection reset by peer/);
+    assert.equal(await page.locator('[data-app="jcode"] button').count(), 0);
+    const reads = await page.evaluate(() => window.__renderState.appsRequests.length);
+    await page.click("#apps-refresh");
+    await page.waitForFunction(count => window.__renderState.appsRequests.length > count && !document.querySelector("#apps-refresh").disabled, reads);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:jcode"], "check again did not run the installer a second time");
   } },
   { name: "agent-apps-installed-path", state: { ...connectedApps, pathAdded: "~/.zshrc" }, act: async page => { await openApps(page); await appButton(page, "Install: OpenCode").click(); await page.locator('[data-app="opencode"][data-state="ready"]').waitFor(); }, expect: async page => {
     assert.match(await page.locator("#apps-message").textContent(), /OpenCode is installed\. Cotal added its folder to PATH in ~\/\.zshrc\./);
@@ -672,7 +782,7 @@ const appsScenarios = [
     });
     await page.waitForFunction(() => document.querySelector("#apps-message").textContent === "", null, { timeout: 8000 });
     assert.deepEqual(await page.evaluate(() => window.__renderState.appsRequests), [true], "status push triggers one inventory refresh");
-    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:pi"], "pickup does not replay install");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["install:pi"], "pickup does not replay install");
   } },
   { name: "agent-apps-signed-out-needs", state: { ...connectedApps, platform: "win32", agentApps: [appState("claude", "signed-in"), appState("codex", "signed-out"), { ...appState("opencode", "missing"), install: undefined }, appState("pi", "missing", { install: { source: "pi.dev", needs: ["node", "npm"] } }), appState("jcode", "installed"), appState("hermes", "missing")] }, act: openApps, expect: async page => {
     assert.equal(await appButton(page, "Sign in: Codex").isVisible(), true);
@@ -2322,6 +2432,24 @@ export const scenarios = [
     assert.equal(await page.locator("#restart-service").isHidden(), true);
     assert.equal(await page.locator("#stop-service").isVisible(), false);
   } },
+  ...["restart", "remove"].map(action => ({ name: `service-${action}-agent-app-busy`, state: {
+    installed: true, connected: true, signedIn: true, serviceManageFails: true,
+    serviceManageCode: "LIFECYCLE_BLOCKED", serviceManageNative: "APP_MUTATION_BUSY",
+    serviceManageMessage: "Wait for the current change to finish, then try again.",
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.click(`#${action}-service`);
+    if (action === "remove") await page.click("#service-manage-confirm");
+    await page.locator("#service-portrait").filter({ hasText: "Wait for the current change to finish, then try again." }).waitFor();
+  }, expect: async page => {
+    const recovery = page.locator("#service-manage-action");
+    assert.equal(await recovery.textContent(), "Check again");
+    const before = await page.evaluate(() => window.__renderState.serviceRequests.length);
+    await recovery.click();
+    await page.waitForFunction(count => window.__renderState.serviceRequests.length > count, before);
+    assert.deepEqual(await page.evaluate(count => window.__renderState.serviceRequests.slice(count), before), [{ op: "service" }]);
+    assert.equal(await page.locator("#repair-panel").isHidden(), true);
+  } })),
   { name: "service-restart-still-on", state: {
     installed: true, connected: true, signedIn: true, serviceManageFails: true, serviceManageNative: "RESTART_FAILED",
     serviceManageMessage: "The background service could not be restarted. Automatic start is still on.",

@@ -95,6 +95,12 @@ test("a restart that is still running keeps its sentence and check again", () =>
   assert.deepEqual(serviceFix(still.native), { label: "Check again", fix: "check" });
 });
 
+test("an agent app mutation in progress offers a read-only recheck", () => {
+  const busy = new DaemonRefusal("LIFECYCLE_BLOCKED", "Wait for the current change to finish, then try again.", "APP_MUTATION_BUSY");
+  assert.equal(serviceSentence(busy, "The background service could not be changed."), busy.message);
+  assert.deepEqual(serviceFix(busy.native ?? busy.code), { label: "Check again", fix: "check" });
+});
+
 test("a plain refusal is shown and a command or path is not", () => {
   const plain = new DaemonRefusal("CONFLICT", "Another copy of Cotal runs the background service, so it was not restarted.", "SERVICE_KEPT");
   assert.equal(serviceSentence(plain, "The background service could not be restarted."), plain.message);
