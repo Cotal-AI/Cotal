@@ -1,6 +1,6 @@
 /**
  * Cells 16 to 24 for Codex (revision 11 native controls), against the real `codex app-server` the
- * seat runs. The Codex seat reads nine kinds and renames its own session; each cell observes a read
+ * seat runs. The Codex seat reads typed views and renames its own session; each cell observes a read
  * against what the seat's own Codex holds, the refusals for what it does not serve, and the rename
  * against Codex's own session index on disk.
  */
@@ -20,7 +20,8 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
       const again = await nativeRead({ ...p, mesh: other }, "catalog");
       const served = p.mesh.served(p.seat);
       const writable = catalog.data.items.filter((row) => row.writable).map((row) => row.kind).join(",");
-      const ok = kinds === KINDS && writable === "sessions" && served?.nativeControls === true && served.nativeActions === true &&
+      const expected = ctx.codexCheckpointsExpected ? KINDS.replace("history,", "history,checkpoints,") : KINDS;
+      const ok = kinds === expected && writable === "sessions" && served?.nativeControls === true && served.nativeActions === true &&
         again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data);
       return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; writable ${writable || "none"}; presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection identical ${again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data)}`);
     } finally { await other.close(); }
@@ -57,10 +58,7 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
     return cell(19, "native extensions", ok ? "pass" : "fail", `${skills.length} skills (commands lists ${commands}), ${rows.length - skills.length} installed plugins; no action or catalog row ${closed}; no path ${noPaths}`);
   }],
   20: ["Codex sessions and the seat's saved history", async (p, ctx) => codexHistoryProof(p, ctx)],
-  21: ["Codex lists no checkpoints", async (p) => {
-    const r = await nativeRead(p, "checkpoints");
-    return !r.ok && r.code === "unimplemented" ? notServed(21, "native checkpoints", r.error) : cell(21, "native checkpoints", "fail", r.ok ? "returned a view" : `${r.code}: ${r.error}`);
-  }],
+  21: ["Codex read-only conversation points", codexCheckpointProof],
   22: ["Codex account, limits and hooks read honestly; no native setting widens a lock", async (p) => codexAccountProof(p)],
   23: ["Codex tasks of the seat's thread", async (p) => {
     const tasks = await nativeRead(p, "tasks");
@@ -71,6 +69,44 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
   }],
   24: ["Codex native reads fence a stale runtime, revision and cursor; the seat renames its own session once", async (p, ctx) => codexFenceProof(p, ctx)],
 };
+
+async function codexCheckpointProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {
+  const name = "native checkpoints";
+  if (!ctx.codexCheckpointsExpected) {
+    const r = await nativeRead(p, "checkpoints");
+    return !r.ok && r.code === "unimplemented" ? notServed(21, name, r.error) : cell(21, name, "fail", r.ok ? "returned a view" : `${r.code}: ${r.error}`);
+  }
+  if (!p.providerSaw) return cell(21, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
+  const fresh = await ctx.respawn({ name: "codex-checkpoint-proof" });
+  try { return await checkpointFixture(fresh, ctx, name); }
+  finally { await fresh.mesh.despawn(fresh.seat); }
+}
+
+async function checkpointFixture(p: SeatProbe, ctx: Parameters<Cell>[1], name: string): Promise<CellResult> {
+  const blank = await nativeRead(p, "checkpoints");
+  if (!blank.ok) return nativeUnavailable(21, name, blank);
+  if (blank.data.items.length) return cell(21, name, "fail", "a fresh thread had a conversation point");
+  const markers = [token("PRIVATE-FIRST"), token("PRIVATE-SECOND")];
+  for (const t of markers) {
+    const run = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
+    if (!run.replied || !await until(() => idle(p), ctx.turnMs)) return cell(21, name, "fail", "fixture turn did not finish");
+  }
+  const before = p.providerSaw?.(0).length;
+  const own = await nativeRead(p, "sessions", { limit: 1 });
+  const first = await nativeRead(p, "checkpoints", { limit: 1 });
+  if (!first.ok) return nativeUnavailable(21, name, first);
+  if (!first.data.nextCursor) return cell(21, name, "fail", "the first checkpoint page did not offer a cursor");
+  const next = await nativeRead(p, "checkpoints", { cursor: first.data.nextCursor });
+  if (!next.ok) return nativeUnavailable(21, name, next);
+  const rows = [...first.data.items, ...next.data.items];
+  const sessionId = own.ok && own.data.items[0]?.current ? own.data.items[0].id : undefined;
+  const closed = rows.length === 2 && new Set(rows.map((r) => r.id)).size === 2 && !!sessionId && rows.every((r) =>
+    r.sessionId === sessionId && r.title === "Conversation point" && r.checkpointType === "conversation" &&
+    r.scope === "session" && Boolean(r.at) && !r.actions.length && !r.description && r.filesAffected === undefined);
+  const paged = first.data.revision === next.data.revision && first.data.revision !== blank.data.revision && !next.data.nextCursor;
+  const quiet = before !== undefined && p.providerSaw?.(0).length === before && markers.every((t) => !JSON.stringify(rows).includes(t));
+  return cell(21, name, closed && paged && quiet ? "pass" : "fail", `fresh empty; two private conversation points ${closed}; consistent pages ${paged}; no text or inference ${quiet}`);
+}
 
 async function codexHistoryProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {
   const name = "native history";

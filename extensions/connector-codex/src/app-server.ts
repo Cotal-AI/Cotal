@@ -114,7 +114,7 @@ const MCP_DEAD = "\u0000dead";
 /** The app-server methods the native controls may send (native.ts): reads only. Each was measured to
  *  change nothing on codex-cli 0.172.0. `account/read` is sent without a token refresh. */
 export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
-  "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/items/list",
+  "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/items/list", "thread/turns/list",
   "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list",
 ]);
 /** How long a native read waits for Codex: the native lane's own bound, so the read is given up
@@ -291,6 +291,7 @@ export class AppServerDriver extends EventEmitter {
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
   private threadId?: string;
+  private threadBuild?: string;
   /** Every turn currently running on the thread — OURS and the attached TUI's alike. The
    *  app-server broadcasts turn lifecycle to every client, so with a UI attached this host sees
    *  turns it did not start. A single "the active turn" slot cannot model that: a foreign turn
@@ -430,6 +431,11 @@ export class AppServerDriver extends EventEmitter {
     return this.liveTurns.size > 0;
   }
 
+  /** Only the measured build supplies the turn summaries used by Checkpoints. */
+  get supportsCheckpoints(): boolean {
+    return !this.terminal && this.threadBuild === "0.172.0";
+  }
+
   /** The current turn: prefer ours, otherwise return an externally started turn. The host's
    *  automatic-batch steering requires an open connector-started turn; observing an external
    *  turn here does not make it eligible to acknowledge the host's batch. */
@@ -499,6 +505,7 @@ export class AppServerDriver extends EventEmitter {
     // fence every later step against a restart that overtook it.
     this.generation++;
     this.terminal = false;
+    this.threadBuild = undefined;
     this.mcpStatus.clear();
     // A fresh capability token per incarnation: a restarted app-server invalidates the old one,
     // so a stale TUI (or anything that scraped the previous token) cannot drive the new child.
@@ -641,9 +648,10 @@ export class AppServerDriver extends EventEmitter {
       cwd: this.opts.cwd,
       ...(this.opts.developerInstructions ? { developerInstructions: this.opts.developerInstructions } : {}),
       ...this.opts.threadSettings,
-    })) as { thread?: { id?: string }; model?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; sandbox?: { type?: unknown } };
+    })) as { thread?: { id?: string; cliVersion?: string }; model?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; sandbox?: { type?: unknown } };
     const id = started.thread?.id;
     if (!id) throw new Error("thread/start returned no thread id");
+    this.threadBuild = started.thread?.cliVersion;
     this.threadId = id;
     this.context = undefined;
     this.startedModel = started.model;
