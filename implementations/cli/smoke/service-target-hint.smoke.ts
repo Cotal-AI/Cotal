@@ -87,8 +87,11 @@ check("help service remove lists --instance <full-id> in its usage and options",
   const [a, b] = [join(home, "a"), join(home, "b")];
   for (const dir of [a, b]) mkdirSync(dir);
   const [forA, forB] = [definition("sa", a), definition("sb", b)];
-  check("rig: prepare sa with a service tick, prepare sb, select sa",
-    run(["space", "create", "sa"], a).status === 0 && run(["service", "add", "tick", "--file", forA], a).status === 0 && run(["space", "create", "sb"], b).status === 0 && run(["use", "sa"], b).status === 0);
+  check("rig: prepare sa", run(["space", "create", "sa"], a).status === 0);
+  const added = run(["service", "add", "tick", "--file", forA, "--plain"], a);
+  check("add retains the implicit space on the saved service's inspection and start commands", added.status === 0 &&
+    added.stdout.includes("svc show tick --space sa") && added.stdout.includes("svc start tick --space sa"), shown(added));
+  check("rig: prepare sb and select sa", run(["space", "create", "sb"], b).status === 0 && run(["use", "sa"], b).status === 0);
   const pidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: b, space: "sb" });
   const badRecords: [string, string][] = [["", "is empty"], ["private-record-marker", "valid PID"]];
   if (process.platform === "linux") badRecords.push([String(process.pid), "not the Manager"]);
