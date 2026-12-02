@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, canonicalLocalProcessPath, CommandFailure, maintenancePaths, MANAGER_PIDFILE, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -104,6 +104,26 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
     check(`foreground model policy reports a refusal without policy details at ${level}`, events.length === 1 && event?.command === "spawn" && event.exitCode === 1 && event.outcome === "refused" &&
       (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "USAGE_INVALID" && event.errorMessage === "the local model policy refused the foreground launch" && event.errorStack === null) &&
       ![file, space, role, allowed, model].some(value => JSON.stringify(r.sent).includes(value)));
+  }
+}
+
+{
+  const s = sandbox("private-inventory-root"), space = "private-inventory-space";
+  const prepared = await s.run(["space", "create", space, "--root", s.project, "--json"], { COTAL_TELEMETRY: "off" });
+  const args = ["service", "list", "--space", space, "--json"];
+  const clean = await s.run(args, { COTAL_TELEMETRY: "regular" });
+  const [cleanEvent] = clean.sent.filter(row => row.event === "command");
+  check("readable service inventory has no failure diagnostic", prepared.status === 0 && clean.status === 0 && clean.envelope?.completeness === "complete" && cleanEvent?.errorCode === null && cleanEvent.errorMessage === null);
+  const record = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: s.project, space });
+  mkdirSync(record, { recursive: true });
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(args, { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    check(`unreadable service inventory remains partial at ${level}`, r.status === 4 && r.envelope?.completeness === "partial" &&
+      (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" && (r.envelope.warnings as Body[] | undefined)?.some(w => w.code === "LOCAL_PROCESS_UNREADABLE") === true && lstatSync(record).isDirectory());
+    check(`unreadable service inventory sends no local details at ${level}`, events.length === 1 && event?.command === "service" && event.exitCode === 4 && event.outcome === "error" &&
+      ![s.project, space].some(value => JSON.stringify(r.sent).includes(value)) && (level === "minimal" ? sameKeys(event, MINIMAL) :
+        event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "a local process record could not be read for the service inventory" && event.errorStack === null));
   }
 }
 
