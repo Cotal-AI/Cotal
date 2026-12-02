@@ -8,6 +8,7 @@ import { openCodeCommandCatalog } from "./command-catalog.js";
 import { opencodeLine } from "./opencode-line.js";
 import { MODE_AGENTS, planAgentConfig } from "./options2.js";
 import { RECONNECT_COMMAND } from "./reconnect-command.js";
+import { assertContinuationLaunch, mintSessionStatePath } from "./session-continuation.js";
 import { OPENCODE_READINESS_TIMEOUT_MS } from "./startup.js";
 
 /** The bundled in-process plugin (esbuild → `dist/plugin/index.js`). A DIRECTORY target, not a
@@ -158,6 +159,12 @@ export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
   supportsFreshStart: true,
+  // Exact-session sleep continuation: the plugin reopens the recorded session
+  // id from the seat's isolated store (session-continuation.ts) and the control endpoint serves
+  // `session`, `quiesce` and `unquiesce` from live plugin state. Default-deny, as Pi's declarations.
+  supportsSessionContinuation: true,
+  supportsSessionReopen: true,
+  supportsSleep: true,
   requires: ["opencode"],
   // OpenCode publishes no Windows installer, only zips and an npm package.
   install: {
@@ -196,7 +203,9 @@ export const opencodeConnector: Connector = {
   supportsReasoningEvents: true,
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
-    if (opts.continueSession) throw new Error("opencode connector does not support exact-session continuation");
+    // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
+    // holds the one definition of a legal continued/reopened launch.
+    assertContinuationLaunch(opts);
     // Resuming an existing session isn't wired for opencode: the connector runs `opencode serve` +
     // a plugin that CREATES its own session then attaches a TUI, so a fork must plumb into
     // session-creation (SDK fork / the serve attach), not argv. Throw rather than spawn fresh
@@ -330,6 +339,15 @@ export const opencodeConnector: Connector = {
 
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
 
+    // Continuation carriers: the ids ride the child ENV (never argv or the opencode
+    // config layer, OpenCode's schema).
+    if (opts.continueSession) env.COTAL_OPENCODE_CONTINUE_SESSION = opts.continueSession;
+    if (opts.reopenSession) env.COTAL_OPENCODE_REOPEN_SESSION = opts.reopenSession;
+
+    // The per-lifecycle session-state file: `mintSessionStatePath`
+    // (session-continuation.ts) mints, removes stale, and carries it on the env.
+    const sessionStatePath = mintSessionStatePath(env, opts);
+
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a signal-less
     // runtime (ConPTY/Windows), where a hard kill skips cleanup and the agent lingers until its
     // presence TTL expires. The plugin (in the opencode server process) starts the control server and
@@ -359,6 +377,7 @@ export const opencodeConnector: Connector = {
       args: [SERVE_SHIM],
       env,
       control,
+      ...(sessionStatePath ? { sessionStatePath } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
   },

@@ -18,6 +18,7 @@ import { isAbsolute } from "node:path";
 import { loadAgentFile, principalKey, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
 import {
   configFromEnv,
+  controlFromEnv,
   eventPlaneArmed,
   hasIdentity,
   MeshAgent,
@@ -55,6 +56,8 @@ import { opencodeNative2 } from "./native2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
+import { continuationTargetFromEnv, lookupSession, persistSessionState, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
+import { startSleepControl, persistQuitState, reasonWhenInFlight } from "./sleep-gate.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -175,11 +178,40 @@ async function createRootSession(api: OpenCodeApi, title: string) {
   return { id: data?.id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined };
 }
 
+/** A session the launch asked to continue or reopen: GET the recorded id in this seat's
+ *  store, adopt it (with its recorded directory); a `continueSession` that finds nothing creates a
+ *  fresh session (a seat that never took a turn, whose fresh id the manager's session proof then
+ *  holds to), while an unknown `reopenSession` id THROWS — never a silent fresh session, which
+ *  would hijack the exact continuation asked for. Same `resolveContinuation` as 1.x, so the two
+ *  plugin lines cannot drift on what "reopen the recorded session" means. */
+async function resolveRootSession(api: OpenCodeApi, title: string) {
+  const target = continuationTargetFromEnv();
+  if (!target) return createRootSession(api, title);
+  return resolveContinuation(
+    target,
+    async (id) => {
+      const found = await lookupSession<{ data?: { id?: string; location?: { directory?: unknown } } } | undefined>(
+        (path) => api(path, undefined, 10_000),
+        (sid) => `/api/session/${encodeURIComponent(sid)}`,
+        id,
+      );
+      if (found?.data?.id !== id) return undefined; // a reply that does not name the id is no proof
+      const directory = found.data?.location?.directory;
+      return { id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined };
+    },
+    () => createRootSession(api, title),
+  );
+}
+
 /** Validate and register one session before queuing its agent start. */
 async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>> {
   const config = configFromEnv();
   // Read before anything is queued, so an unreadable COTAL_EVENTS refuses with nothing started.
   const eventsArmed = eventPlaneArmed(config);
+  // The control endpoint and state path, read BEFORE the scrub (their tokens ride the launch
+  // material; same ordering as 1.x).
+  const control = controlFromEnv();
+  const sessionStatePath = sessionStatePathFromEnv();
   // Both readers of the launch material have now read it (the same rule as 1.x — see plugin.ts).
   scrubLaunchMaterial();
   config.connector = "opencode";
@@ -637,17 +669,20 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     process.exit(1);
   });
 
-  /** Announce a managed session only after admission. 2.x wraps its id in `{data:...}`. */
+  /** Announce a managed session only after admission. 2.x wraps its id in `{data:...}`.
+   *  A continued/reopened launch resolves through `resolveRootSession`, and the state
+   *  file is persisted BEFORE the handshake line — same one-write rule as 1.x. */
   const sessionReady: Promise<string | undefined> = (async () => {
     try {
       await meshReady;
       if (controller.signal.aborted) return undefined;
-      const { id, directory } = await createRootSession(opencodeApi, `cotal:${config.space}:${config.name}`);
-      if (id) {
-        createdSession = sessionID = id;
-        createdDirectory = directory;
-        agent.setContextId(id);
-        process.stderr.write(`[cotal-session] ${id}\n`);
+      const session = await resolveRootSession(opencodeApi, `cotal:${config.space}:${config.name}`);
+      if (session.id) {
+        createdSession = sessionID = session.id;
+        createdDirectory = session.directory;
+        agent.setContextId(session.id);
+        persistSessionState(sessionStatePath, session.id, "running");
+        process.stderr.write(`[cotal-session] ${session.id}\n`);
       } else log("session.create returned no id");
     } catch (e) {
       log(`session.create failed: ${(e as Error).message}`);
@@ -768,14 +803,39 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     await drive();
   })();
 
+  // The AUTHENTICATED control server 2.x never had: the shared `startSleepControl`
+  // (sleep-gate.ts) wires the op set; this adapter supplies teardown, its session, in-flight
+  // predicates and the unquiesce wake path.
+  const controlServer = control && startSleepControl(agent, control, {
+    statePath: sessionStatePath,
+    stopping: () => controller.signal.aborted,
+    shutdown: () => void teardown().finally(() => process.exit(0)),
+    seat: {
+      sessionId: () => sessionID,
+      inFlight: () => reasonWhenInFlight(agent, { turnOrBatch: execution !== undefined || batch.open, submitting: submitting !== undefined, bootPending: bootPending() }),
+    },
+    // The same wake a turn end runs: whatever waited under the gate goes out now.
+    wake: () => {
+      if (bootPending() || pendingMention || replyCheck.pending || agent.queuedCommands > 0 || agent.pendingWake() > 0) void drive();
+    },
+  });
+
   const teardown = async (): Promise<void> => {
     controller.abort();
     clearTimeout(turnStartBound);
+    try {
+      controlServer?.close();
+    } catch {
+      /* ignore — same rule as 1.x's teardown close */
+    }
     await settleWithin(eventLoop, EVENT_QUIESCE_MS, "opencode 2.x event loop at teardown");
     // The reads already queued still publish while the endpoint is up; the lock goes back after them.
     await settleWithin(events?.close(), EVENT_QUIESCE_MS, "event holder at teardown");
     plane?.stream.close();
     await eventLock?.release().catch((e: Error) => log(`event WAL lock release failed: ${e.message}`));
+    // The final session-state write: `status: "quit"`, after the settle bounds; see
+    // sleep-gate.ts for the shared shape.
+    persistQuitState(sessionStatePath, sessionID, log);
     await agent.stop();
   };
   // A once seat that must end itself, because its task's handoff could not be reported, runs the

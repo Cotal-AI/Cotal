@@ -42,7 +42,6 @@ import {
   eventPlaneArmed,
   hasIdentity,
   MeshAgent,
-  startControlServer,
   formatInjection,
   fmtFrom,
   fmtChannel,
@@ -85,6 +84,9 @@ import {
 } from "./plugin-seams.js";
 import { pluginIo } from "./plugin-io.js";
 import { opencode1Asks } from "./prompt-asks.js";
+import { resolve1xSession, resolveManagedSession, sessionStatePathFromEnv } from "./session-continuation.js";
+import { startSleepControl, persistQuitState, reasonWhenInFlight } from "./sleep-gate.js";
+
 export {
   SESSION_RETIRED,
   SETTLE_ABANDONED,
@@ -409,6 +411,8 @@ export const cotal: Plugin = async () => {
   let errorRetryMs = ERROR_RETRY_INITIAL_MS;
   let interruptIntent: { sessionID?: string; expires: number } | undefined;
   let stopping = false; // dispose/shutdown ran — stop waiting on anything that may never arrive
+  // The launch's session-state file (buildLaunch mints the path; session-continuation.ts).
+  const sessionStatePath = sessionStatePathFromEnv();
   // The auto-submitted boot turn (`cotal spawn --prompt`), handed over by the connector in the
   // child env. Undelivered, it HOLDS THE FLOOR in drive(): peer traffic that lands during boot stays
   // buffered (completeTurn drives it when the boot turn ends), so the operator's prompt is the first
@@ -524,7 +528,7 @@ export const cotal: Plugin = async () => {
   // shutdown op is used — the handle path is inert. fatalBind: a managed agent MUST own its control
   // endpoint, so a squatter (or a runtime that can't host the pipe) fails loud rather than running a
   // hijacked or absent control plane.
-  let controlServer: ReturnType<typeof startControlServer> | undefined;
+  let controlServer: ReturnType<typeof startSleepControl> | undefined;
   /**
    * THE ONE TEARDOWN, because a running seat stops in more than one way and an invariant that holds
    * on only some of them is not an invariant. Every way it stops goes through `shutdown` and so
@@ -620,6 +624,8 @@ export const cotal: Plugin = async () => {
       agent.abandonPresenceWrites();
     }
     await safeStatus("offline");
+    // The final session-state write: `status: "quit"`; the shared shape is sleep-gate.ts.
+    persistQuitState(sessionStatePath, sessionID, log);
     await settleWithin(swapChain, SWAP_SETTLE_MS, "swap chain at teardown");
     await settleWithin(closeHolder(events), SWAP_SETTLE_MS, "event holder at teardown");
     await releaseEventLock();
@@ -642,14 +648,19 @@ export const cotal: Plugin = async () => {
   // A once seat that must end itself, because its task's handoff could not be reported, leaves
   // through the same teardown as every other stop.
   registerOnceExit(() => void shutdown(1));
+  // The sleep gate: the shared wiring is sleep-gate.ts; `seat` is this line's view.
   if (control) {
-    const handle = async (): Promise<Record<string, unknown>> => ({
-      ok: false,
-      error: "opencode runs cotal hooks in-process; only the shutdown control op is supported",
-    });
-    controlServer = startControlServer(agent, control, handle, {
-      fatalBind: true,
-      onShutdown: () => void shutdown(),
+    controlServer = startSleepControl(agent, control, {
+      statePath: sessionStatePath,
+      stopping: () => stopping,
+      shutdown: () => void shutdown(),
+      seat: {
+        sessionId: () => sessionID,
+        inFlight: () => reasonWhenInFlight(agent, { turnOrBatch: busy || batch.open, submitting: driving, bootPending: bootPending() }),
+      },
+      wake: () => {
+        if (workPending()) void drive();
+      },
     });
   }
 
@@ -756,23 +767,22 @@ export const cotal: Plugin = async () => {
   /** Create the session this agent owns and announce its id to the serve shim, which attaches the
    *  foreground TUI to it. The handshake line on stderr (`[cotal-session] <id>`) is how the shim
    *  learns *which* session to open — by exact id, so a stale same-titled session from a prior run
-   *  can't be picked. Awaited by ensureSession before the first drive. */
-  const sessionReady: Promise<string | undefined> = (async () => {
-    try {
-      await meshReady;
-      const res = await opencodeApi<{ id?: string }>("/session", {
-        method: "POST",
-        body: JSON.stringify({ title: `cotal:${config.space}:${config.name}` }),
-      }, 10_000);
-      const id = res.id;
-      if (id) {
-        adoptSession(id, "boot");
-        process.stderr.write(`[cotal-session] ${id}\n`);
-      } else log("session.create returned no id");
-    } catch (e) {
-      log(`session.create failed: ${(e as Error).message}`);
-    }
-    return sessionID;
+   *  can't be picked. Awaited by ensureSession before the first drive. A continued/reopened
+   *  launch resolves through `resolve1xSession` (session-continuation.ts), whose shared
+   *  `resolveManagedSession` body persists the state file BEFORE the handshake line. */
+  const sessionReady: Promise<string | undefined> = resolveManagedSession({
+    meshReady,
+    aborted: () => stopping,
+    resolve: () => resolve1xSession(
+      opencodeApi as <T>(path: string, init?: RequestInit, timeoutMs?: number) => Promise<T>,
+      `cotal:${config.space}:${config.name}`,
+    ),
+    adopt: (session: { id?: string; reason?: string }) => {
+      adoptSession(session.id!, session.reason ?? "boot");
+    },
+    sessionReady: () => sessionID,
+    statePath: sessionStatePath,
+    log,
   })();
 
   /** The session to drive — the one we created and the TUI is attached to. */
