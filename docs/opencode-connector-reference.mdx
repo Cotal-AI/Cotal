@@ -476,7 +476,7 @@ on 1.x and 2.x, as one `REASONING_*` message with its text, ahead of the text th
   forking into an existing session needs session-creation plumbing, not an argv flag
   ([issue #154](https://github.com/Cotal-AI/Cotal/issues/154)). Connectors that support
   resume are listed in [the matrix](connectors.mdx).
-- **Manager continuation and sleep.** Both lines save a checkpoint at `<workspace>/.cotal/opencode-sessions/<name>-<lifecycleUid>.json`. On 1.x a `/new` cutover updates the checkpoint. A reopen requires the recorded session to exist. A continuation uses the recorded session when it exists and never reruns the boot prompt. Sleep detaches the viewer before asking OpenCode to confirm the session is idle. If OpenCode cannot confirm, the seat stays awake. A clean shutdown records `quit`.
+- **Manager continuation and sleep.** Both lines save a checkpoint at `<workspace>/.cotal/opencode-sessions/<name>-<lifecycleUid>.json`. On 1.x a `/new` cutover updates the checkpoint. Reopen and continuation require the recorded session to exist and never rerun the boot prompt. If the lookup cannot confirm the recorded session, startup exits with an error without creating a session. Sleep detaches the viewer before asking OpenCode to confirm the session is idle. If OpenCode cannot confirm, the seat stays awake. A clean shutdown records `quit`.
 - **No tool-sharing.** `connectors.opencode.mcpServers` is not implemented and throws if set.
   OpenCode agents currently inherit the operator's MCP servers wholesale through the config merge
   layer; narrowing that to a chosen subset is a separate feature.

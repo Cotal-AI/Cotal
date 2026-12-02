@@ -51,6 +51,7 @@ import { opencodeConnector } from "../src/extension.js";
 import { resolve1xSession } from "../src/session-continuation.js";
 import { activeSessionsOf, sessionRecordIdle } from "../src/native-idle.js";
 import { bootPlugin, bootPlugin2, disposeInProcess, fakeOpenCode2Context } from "./_boot-plugin.js";
+import { checkPlugin2Startup } from "./_plugin2-startup.js";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -968,70 +969,18 @@ try {
     releaseBroker2();
   }
 
-  // An unknown reopenSession id fails the 2.x setup, creating no session: its own broker arm AND
-  // its own fake OpenCode server (the main arm's oc2 is closed by the time this runs). The refusal
-  // is graded from the log and the never-created session, the same as 1.x.
+  // Startup and disposal run through the plugin entry point in a child that can really exit.
   {
     const PORT3 = await freePort();
     const servers3 = `nats://127.0.0.1:${PORT3}`;
     const dir3 = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
     const nats3 = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(PORT3), "-sd", join(dir3, "js")], { stdio: "ignore" });
     const releaseBroker3 = teardownOnSignal(nats3, dir3);
-    const oc3 = createHttpServer((req, res) => {
-      let raw = "";
-      req.setEncoding("utf8");
-      req.on("data", (d) => (raw += d));
-      req.on("end", () => {
-        const get = req.method === "GET" && req.url?.match(/^\/api\/session\/([^/]+)$/);
-        if (get) {
-          gets2.push(decodeURIComponent(get[1]));
-          res.writeHead(404).end();
-          return;
-        }
-        res.writeHead(404).end();
-      });
-    });
-    oc3.listen(0, "127.0.0.1");
-    await once(oc3, "listening");
-    const ocPort3 = (oc3.address() as { port: number }).port;
-    const stderr3: string[] = [];
-    const savedStderr3 = process.stderr.write.bind(process.stderr);
-    process.stderr.write = ((chunk: string | Uint8Array) => {
-      stderr3.push(String(chunk));
-      return savedStderr3(chunk);
-    }) as typeof process.stderr.write;
-    const savedExit3 = process.exit;
-    process.exit = (() => undefined) as typeof process.exit;
     try {
       await awaitBrokerReady(() => isReachable(servers3), { servers: servers3, attempts: 50, delayMs: 200 });
-      for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
-      const spec3 = opencodeConnector.buildLaunch({
-        space: space2, name: "Reopener2", workspaceRoot: ROOT, lifecycleUid: LIFECYCLE, events: false, reopenSession: "ses2_missing", servers: servers3,
-      } as never) as { env?: Record<string, string>; sessionStatePath?: string };
-      Object.assign(process.env, spec3.env, {
-        COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${ocPort3}`,
-        OPENCODE_SERVER_USERNAME: "opencode",
-        OPENCODE_SERVER_PASSWORD: "test-secret-2",
-        COTAL_NAME: "Reopener2",
-        COTAL_ID: "reopener2",
-      });
-      const beforeCreated2 = created2.length;
-      clearSetupGuard();
-      try {
-        await bootPlugin2(fakeOpenCode2Context());
-        await sleep(1500);
-      } catch {
-        /* the loud refusal is graded from the log and the never-created session */
-      }
-      check("an unknown reopenSession id fails the 2.x setup loud, creating no session",
-        created2.length === beforeCreated2 && gets2.includes("ses2_missing") &&
-        !existsSync(spec3.sessionStatePath!) && stderr3.some((l) => l.includes("ses2_missing") && l.includes("refusing")),
-        { log: stderr3.join("").slice(-400), created2: created2.slice(beforeCreated2), gets2 });
+      await checkPlugin2Startup(check, { root: ROOT, lifecycle: LIFECYCLE, space: space2, servers: servers3 });
     } finally {
-      process.stderr.write = savedStderr3;
-      process.exit = savedExit3;
       nats3.kill("SIGKILL");
-      oc3.close();
       await sleep(150);
       rmSync(dir3, { recursive: true, force: true });
       releaseBroker3();

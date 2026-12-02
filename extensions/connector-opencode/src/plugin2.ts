@@ -56,7 +56,7 @@ import { opencodeNative2 } from "./native2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
-import { continuationTargetFromEnv, lookupSession, persistSessionState, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
+import { continuationTargetFromEnv, lookupSession, resolveContinuation, resolveManagedSession, sessionStatePathFromEnv } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
@@ -225,6 +225,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   })();
 
   const controller = new AbortController(); // aborted when teardown begins
+  let stopping: Promise<void> | undefined;
   let quiescing = false;
   let activeNativeHooks = 0;
   // The session's mode, served when the launch installed the cotal agents (options2.ts).
@@ -658,25 +659,19 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     process.exit(1);
   });
 
-  /** Announce a managed session only after admission. 2.x wraps its id in `{data:...}`.
-   *  A continued/reopened launch resolves through `resolveRootSession`, and the state
-   *  file is persisted BEFORE the handshake line — same one-write rule as 1.x. */
-  const sessionReady: Promise<string | undefined> = (async () => {
-    try {
-      await meshReady;
-      if (controller.signal.aborted) return undefined;
-      const session = await resolveRootSession(opencodeApi, `cotal:${config.space}:${config.name}`);
-      if (session.id) {
-        createdSession = sessionID = session.id;
-        createdDirectory = session.directory;
-        agent.setContextId(session.id);
-        persistSessionState(sessionStatePath, session.id, "running");
-        process.stderr.write(`[cotal-session] ${session.id}\n`);
-      } else log("session.create returned no id");
-    } catch (e) {
-      log(`session.create failed: ${(e as Error).message}`);
-    }
-    return sessionID;
+  const sessionReady: Promise<string | undefined> = resolveManagedSession({
+    meshReady,
+    aborted: () => stopping !== undefined || controller.signal.aborted,
+    resolve: () => resolveRootSession(opencodeApi, `cotal:${config.space}:${config.name}`),
+    adopt: (session) => {
+      createdSession = sessionID = session.id!;
+      createdDirectory = session.directory;
+      agent.setContextId(sessionID);
+    },
+    sessionReady: () => sessionID,
+    statePath: sessionStatePath,
+    log,
+    fail: () => shutdown(1),
   })();
   // The event plane is bound here for the same reason: a refused setup must leave no emitter waiting
   // on an agent that never starts. The source reads the session from its first record and the flush
@@ -722,7 +717,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   const controlServer = control && startOpencode2Control({
     agent, control, sessionStatePath, sessionId: () => sessionID, tuiEndpoint, opencodeApi,
-    stopping: () => controller.signal.aborted, shutdown: () => void teardown().finally(() => process.exit(0)),
+    stopping: () => controller.signal.aborted, shutdown: () => shutdown(0),
     turnOrBatch: () => execution !== undefined || batch.open, submitting: () => submitting !== undefined,
     bootPending, nativeHook: () => activeNativeHooks > 0,
     quiescing: { get value() { return quiescing; }, set value(v) { quiescing = v; } },
@@ -731,7 +726,13 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     },
   });
 
-  const teardown = async (): Promise<void> => {
+  const teardown = () => stopping ??= stopSession();
+
+  function shutdown(code: number): void {
+    if (!controller.signal.aborted) void teardown().finally(() => process.exit(code));
+  }
+
+  async function stopSession(): Promise<void> {
     controller.abort();
     clearTimeout(turnStartBound);
     try {
@@ -748,10 +749,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     // sleep-gate.ts for the shared shape.
     persistQuitState(sessionStatePath, sessionID, log);
     await agent.stop();
-  };
+  }
   // A once seat that must end itself, because its task's handoff could not be reported, runs the
   // teardown and then exits; the host is not asked.
-  registerOnceExit(() => void teardown().finally(() => process.exit(1)));
+  registerOnceExit(() => shutdown(1));
   return teardown;
 }
 
