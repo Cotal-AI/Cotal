@@ -328,11 +328,16 @@ Send text and images, stop a running turn, or answer an approval through the age
 
 Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
 
-On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP connection status and selected applied settings without starting a model turn. These reads do not include MCP configuration, credential data, or raw native errors. Context token counts and cost remain on `usage`. The structured seat does not offer native rate limits or `native-action` writes. Interactive seats do not serve these native reads.
+On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP connection status and selected applied settings without starting a model turn. These reads do not include MCP configuration, credential data, or raw native errors. Context token counts and cost remain on `usage`. The structured seat does not report native rate limits. Interactive seats do not serve these native reads.
 
 Extensions and skills shows what the running seat loaded after Claude Code reports its initial inventory.
 Claude Code 2.1.332 reloads plugins across the session and cannot reload one selected plugin.
 The SDK's prompt-cache check does not limit the reload to one plugin. The panel stays read-only.
+
+The owner can stop a top-level Bash command running in the background through the native task action.
+The task view numbers those commands without exposing their text or output. The action waits for
+Claude Code to confirm that the selected run stopped. Other background work and the foreground turn
+are left alone. Subagents, nested work and background watchers do not offer Stop.
 
 When the seat can read its launch-owned local transcript, Checkpoints lists the inputs of completed
 turns in the current idle session. Each point refers to a saved message without showing its text or
