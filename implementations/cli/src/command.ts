@@ -1438,10 +1438,11 @@ async function executeDispatchedCommand(
       const spaceRemedy = spaceChoiceRemedy(targetError, cmd.name, parsed, rest);
       const historyRead = cmd.name === "history" && !["clear", "limit"].includes(parsed.positionals[0] ?? "");
       const recordedRestart = (cmd.name === "ps" || historyRead) && isConnectRefusal(e) && e.parts?.restartRoot !== undefined;
-      const preparedRosterStart = cmd.name === "ps" && isWorkspaceTargetError(targetError) && targetError.code === "not-started" && typeof targetError.details.firstStartServer === "string";
+      const rosterRecovery = cmd.name === "ps" && ((isConnectRefusal(e) && e.kind === "transient" && e.code === "TARGET_UNAVAILABLE") ||
+        (isWorkspaceTargetError(targetError) && targetError.code === "not-started" && typeof targetError.details.firstStartServer === "string"));
       const explicitWhoDial = cmd.name === "who" && target.space !== undefined && target.server !== undefined;
       const renderRemedy = spaceRemedy !== undefined ? () => spaceRemedy
-        : recordedRestart || preparedRosterStart || explicitWhoDial ? crossFolderRemedy
+        : recordedRestart || rosterRecovery || explicitWhoDial ? crossFolderRemedy
         : hasMovedStackRemedy(targetError) || ["status", "ps", "space", "whoami"].includes(cmd.name) ? displayRemedy : undefined;
       if (isConnectRefusal(e)) {
         const failure = e.failure(renderRemedy), cause = e.cause;
