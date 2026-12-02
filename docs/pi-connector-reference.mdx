@@ -207,7 +207,7 @@ On an authenticated mesh, a managed pi seat running 0.84.3 or later can serve `n
 
 | Kind | What pi reads |
 | --- | --- |
-| `extensions` | Skills available in the active session and loaded extensions that register commands. This is not a package catalog. Paths and package metadata are not returned. |
+| `extensions` | Skills available in the active session and loaded extensions that register commands. Each extension row lists up to three short command names. Paths, command descriptions and package metadata are not returned. |
 | `sessions` | The session pinned by the launcher, while it is open. Other sessions in the same pi profile or working directory are not listed. |
 | `history` | Text from user and assistant messages on the active conversation branch of that session. Tool payloads, extension messages, images, and reasoning are not returned. |
 | `checkpoints` | Conversation points on that branch. They do not represent file snapshots or undo operations. |

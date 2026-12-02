@@ -36,6 +36,7 @@ function timestamp(value: string): string {
  * command names nor source paths identify a package catalog. */
 function resources(host: Pick<ExtensionAPI, "getCommands">, id: Id): NativeRows["extensions"][] {
   const rows = new Map<string, NativeRows["extensions"]>();
+  const commands = new Map<string, Set<string>>();
   for (const command of host.getCommands()) {
     const source = command.sourceInfo;
     const scope = source?.scope === "project" ? "project" : source?.scope === "user" ? "profile" : "session";
@@ -46,7 +47,16 @@ function resources(host: Pick<ExtensionAPI, "getCommands">, id: Id): NativeRows[
     } else if (command.source === "extension" && source?.path) {
       const key = id("extension", source.path);
       rows.set(key, { id: key, title: "Extension", scope, category: "extension", actions: [] });
+      // A command can have a path-like name. Only short command identifiers are suitable labels.
+      if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(command.name)) {
+        const names = commands.get(key) ?? new Set<string>();
+        names.add(command.name);
+        commands.set(key, names);
+      }
     }
+  }
+  for (const [key, names] of commands) {
+    rows.get(key)!.description = `Commands: ${[...names].sort().slice(0, 3).map(name => `/${name}`).join(", ")}`;
   }
   return [...rows.values()].sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
 }
