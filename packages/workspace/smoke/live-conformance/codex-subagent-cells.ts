@@ -1,4 +1,3 @@
-import { setTimeout as sleep } from "node:timers/promises";
 import { cell, idle, nativeRead, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
 import { CODEX_HELD_TEST_WORKER } from "./mock-provider.js";
 
@@ -11,10 +10,13 @@ export async function codexSubagentProof(peer: SeatProbe, ctx: RunCtx): Promise<
   try {
     const first = await nativeRead(p, "tasks");
     if (!first.ok || first.data.items.length) return fail("the fresh fixture has no empty Tasks view");
+    const initial = p.mesh.nativeCounter?.(p.seat);
+    if (!initial) return fail("the fixture has no native presence counter");
     const child = { message: `Reply with ${privateText}`, task_name: CODEX_HELD_TEST_WORKER, fork_turns: "none" };
     if (!await toolTurn(p, ctx, "spawn_agent", JSON.stringify(child))) return fail("the parent did not finish the native spawn turn");
     if (!await until(() => p.nativeInput?.(CODEX_HELD_TEST_WORKER).some(request => request.last.startsWith("Message Type: NEW_TASK\n")) && idle(p), ctx.turnMs))
       return fail("the native child never reached the fixture provider while its parent was idle");
+    if (!await until(() => advanced(p, initial), 5_000)) return fail("the parent turn did not publish its own native hint");
     return await ownedSubagentRow(p, peer, ctx, privateText, first.data.revision);
   } finally { await p.mesh.despawn(p.seat); }
 }
@@ -32,12 +34,22 @@ async function ownedSubagentRow(p: SeatProbe, peer: SeatProbe, ctx: RunCtx, priv
   const isolated = foreign.ok && foreign.data.items.every(row => row.taskType !== "agent");
   const quiet = before !== undefined && before === p.providerSaw?.(0).length;
   if (!isolated || !quiet || running.data.revision === firstRevision) return fail("the Tasks read started inference, mixed roots, or did not change revision");
-  for (const end = Date.now() + ctx.turnMs; Date.now() < end; await sleep(250)) {
-    const retired = await nativeRead(p, "tasks");
-    if (retired.ok && retired.data.items.length === 0 && retired.data.revision !== running.data.revision)
-      return cell(23, name, "pass", "owned active subagent shown with no native fields or action; other seat excluded; no inference on reads; row retired when its native turn ended");
-  }
-  return fail("the settled subagent stayed in Tasks");
+  const counter = p.mesh.nativeCounter?.(p.seat);
+  if (!counter) return fail("the owned worker view has no native presence counter");
+  const peerCounter = peer.mesh.nativeCounter?.(peer.seat);
+  const hint = await until(() => advanced(p, counter), ctx.turnMs);
+  const retired = await nativeRead(p, "tasks");
+  if (!retired.ok || retired.data.items.length || retired.data.revision === running.data.revision)
+    return fail("the settled subagent stayed in Tasks after its native hint or deadline");
+  if (!hint) return fail("the direct worker retired without a native presence hint");
+  if (!peerCounter || advanced(peer, peerCounter) || before !== p.providerSaw?.(0).length)
+    return fail("the worker retirement moved another seat or started inference");
+  return cell(23, name, "pass", "owned active worker shown without native fields or actions; retirement advanced its presence hint before a new read, spared the other seat and needed no inference");
+}
+
+function advanced(p: SeatProbe, initial: { runtime: string; seq: number }): boolean {
+  const now = p.mesh.nativeCounter?.(p.seat);
+  return now?.runtime === initial.runtime && now.seq > initial.seq;
 }
 
 async function toolTurn(p: SeatProbe, ctx: RunCtx, tool: string, json: string): Promise<boolean> {
