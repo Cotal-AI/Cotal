@@ -53,7 +53,7 @@ const assert: typeof nodeAssert = new Proxy(nodeAssert, {
  * guarantee is the false-green shape this package keeps being bitten by. Pinning the floor turns a
  * smaller green into a red. Raise it deliberately when you add a cell; a drop means one vanished.
  */
-const EXPECTED_CELLS = process.platform === "linux" ? 200 : 195;
+const EXPECTED_CELLS = process.platform === "linux" ? 205 : 195;
 const EXPECTED_WINDOWS_CELLS = 29;
 
 if (process.platform === "win32") {
@@ -204,8 +204,16 @@ if (process.platform === "linux") {
   assert.throws(() => buildLaunch({ ...launch, resumeFromHandle: true }), /approved local directory, store and revision/);
   assert.throws(() => buildLaunch({ ...launch, resumeSource: approved }), /approved local directory, store and revision/);
   assert.throws(() => buildLaunch({ ...launch, cwd: "/srv/other", resumeFromHandle: true, resumeSource: approved }), /approved local directory, store and revision/);
-  assert.deepEqual(JSON.parse(buildLaunch({ ...launch, resumeFromHandle: true, resumeSource: approved }).env!.COTAL_HERMES_RESUME_SOURCE!), approved);
+  const bound = buildLaunch({ ...launch, resumeFromHandle: true, resumeSource: approved });
+  const reference = bound.resumeRecordSource!;
+  assert.match(reference, /^hfr1_[A-Za-z0-9_-]{24}$/);
+  assert.deepEqual(JSON.parse(bound.env!.COTAL_HERMES_RESUME_SOURCE!), { ...approved, reference });
   assert.equal(buildLaunch(launch).env!.COTAL_HERMES_RESUME_SOURCE, undefined);
+  const restored = buildLaunch({ ...launch, resume: reference });
+  assert.equal(restored.env!.COTAL_HERMES_RESUME, reference);
+  assert.equal(restored.env!.COTAL_HERMES_RESUME_HOME, undefined);
+  assert.equal(restored.env!.COTAL_HERMES_RESUME_SOURCE, undefined);
+  assert.throws(() => buildLaunch({ space: launch.space, name: launch.name, resume: reference }), /original local launch directory/);
 }
 assert.notEqual(env.COTAL_CONTROL_SOCKET, process.env.COTAL_CONTROL_SOCKET, "the child receives its own socket");
 assert.notEqual(env.COTAL_LAUNCH_MATERIAL, process.env.COTAL_LAUNCH_MATERIAL, "the child receives its own carrier");

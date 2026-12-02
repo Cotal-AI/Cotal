@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -33,6 +34,8 @@ from urllib.parse import quote
 MARKER = "cotal-resume.json"
 SOURCE_CHANGED = "the Hermes saved session changed; list it again"
 DESTINATION_OWNED = "this Hermes seat already holds a database; choose a fresh name"
+RETAINED_MISSING = "the retained Hermes fork is missing or changed; launch a fresh fork"
+FORK_REF = re.compile(r"hfr1_[A-Za-z0-9_-]{24}\Z")
 SOURCE_ROWS_MAX = 1024
 SOURCE_BYTES_MAX = 4 * 1024 * 1024
 
@@ -153,7 +156,29 @@ def read_bound_source(source_home: str, source_id: str, cwd: str, approved: dict
         raise LookupError(SOURCE_CHANGED) from exc
 
 
-def fork(source_home: str, source_id: str, seat_home: str, approved: dict | None = None) -> dict:
+def reopen_fork(seat_home: str, reference: str, cwd: str) -> dict:
+    """Recover only the local copy. No source path or native source ID is accepted here."""
+    try:
+        record = Path(seat_home) / MARKER
+        if not FORK_REF.fullmatch(reference) or record.is_symlink():
+            raise LookupError(RETAINED_MISSING)
+        info = record.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise LookupError(RETAINED_MISSING)
+        with record.open() as file:
+            marker = json.loads(file.read(16385))
+        if not isinstance(marker, dict) or marker.get("source") != reference or not isinstance(marker.get("fork"), str):
+            raise LookupError(RETAINED_MISSING)
+        retained = marker.get("retained")
+        if not isinstance(retained, dict) or set(retained) != {"store", "revision"}:
+            raise LookupError(RETAINED_MISSING)
+        read_bound_source(seat_home, marker["fork"], cwd, {"cwd": cwd, **retained})
+    except (OSError, ValueError, LookupError) as exc:
+        raise LookupError(RETAINED_MISSING) from exc
+    return {**marker, "created": False}
+
+
+def fork(source_home: str, source_id: str, seat_home: str, approved: dict | None = None, reference: str | None = None) -> dict:
     """Fork ``source_id`` from ``source_home`` into ``seat_home``, or return the seat's existing
     explicit fork. A bound fork must open the approved source and cannot reuse an old destination."""
     from hermes_state import SessionDB
@@ -161,6 +186,8 @@ def fork(source_home: str, source_id: str, seat_home: str, approved: dict | None
     seat = Path(seat_home)
     marker_path = seat / MARKER
     destination = seat / "state.db"
+    if (approved is None) != (reference is None) or (reference is not None and not FORK_REF.fullmatch(reference)):
+        raise LookupError(SOURCE_CHANGED)
     if approved is not None and (destination.exists() or destination.is_symlink() or marker_path.exists() or marker_path.is_symlink()):
         raise LookupError(DESTINATION_OWNED)
     if marker_path.exists():
@@ -217,6 +244,7 @@ def fork(source_home: str, source_id: str, seat_home: str, approved: dict | None
             # The parent lives in another profile's database, so it cannot be parent_session_id
             # (a foreign key into this one). The provenance rides model_config, as /branch does.
             model_config={"_branched_from": source_id, "_cotal_source_home": str(source_home)},
+            **({"cwd": approved["cwd"]} if approved is not None else {}),
         )
         _copy_messages(db, fork_id, history)
         if title:
@@ -225,11 +253,18 @@ def fork(source_home: str, source_id: str, seat_home: str, approved: dict | None
         db.close()
 
     digest = hashlib.sha256(json.dumps(history, sort_keys=True, default=str).encode()).hexdigest()
-    marker = {"source": source_id, "fork": fork_id, "title": title, "messages": len(history), "transcriptSha256": digest}
+    marker = {"source": reference or source_id, "fork": fork_id, "title": title, "messages": len(history), "transcriptSha256": digest}
+    if approved is not None:
+        retained, _, _ = read_bound_source(seat_home, fork_id, approved["cwd"])
+        marker["retained"] = {key: retained[key] for key in ("store", "revision")}
     # Published by rename after the fork is committed, so a torn write never leaves a marker that
     # names a fork, or parses to nothing.
     tmp = marker_path.with_name(f".{MARKER}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(marker))
+    if approved is None:
+        tmp.write_text(json.dumps(marker))
+    else:
+        with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as file:
+            json.dump(marker, file)
     os.replace(tmp, marker_path)
     return {**marker, "created": True}
 
@@ -277,20 +312,29 @@ def seed_chat(store: Any, source: Any, fork_id: str) -> bool:
     return True
 
 
-if __name__ == "__main__":
-    # Both modes take source home, native ID and destination home. Bound mode reads its approval on stdin.
+def _launch_request(args: list[str]) -> dict:
+    if len(args) != 4:
+        raise LookupError("invalid Hermes fork request")
+    mode, home, source, target = args
+    if mode == "fork-retained":
+        return reopen_fork(home, source, target)
+    if mode == "fork" and not FORK_REF.fullmatch(source):
+        return fork(home, source, target)
+    if mode != "fork-bound" or FORK_REF.fullmatch(source):
+        raise LookupError("invalid Hermes fork request")
     try:
-        approved = None
-        if len(sys.argv) != 5 or sys.argv[1] not in {"fork", "fork-bound"}:
-            raise LookupError("invalid Hermes fork request")
-        if sys.argv[1] == "fork-bound":
-            try:
-                approved = json.loads(sys.stdin.read(16385))
-            except ValueError:
-                raise LookupError(SOURCE_CHANGED) from None
-            if not isinstance(approved, dict) or set(approved) != {"cwd", "store", "revision"} or not all(isinstance(v, str) for v in approved.values()):
-                raise LookupError(SOURCE_CHANGED)
-        print(json.dumps(fork(sys.argv[2], sys.argv[3], sys.argv[4], approved)))
+        approved = json.loads(sys.stdin.read(16385))
+    except ValueError:
+        raise LookupError(SOURCE_CHANGED) from None
+    if not isinstance(approved, dict) or set(approved) != {"cwd", "store", "revision", "reference"} or not all(isinstance(v, str) for v in approved.values()):
+        raise LookupError(SOURCE_CHANGED)
+    reference = approved.pop("reference")
+    return fork(home, source, target, approved, reference)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(_launch_request(sys.argv[1:])))
     except LookupError as e:
         print(str(e), file=sys.stderr)
         sys.exit(3)
