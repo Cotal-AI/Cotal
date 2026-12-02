@@ -18,10 +18,10 @@ import { rmSync } from "node:fs";
 import {
   CONTROL_PROTOCOL_VERSION,
   controlCall,
-  mkSecretDir,
   serverExchange,
   type ControlEndpoint,
-} from "@cotal-ai/core";
+} from "@cotal-ai/core/control-exchange";
+import { mkSecretDir } from "@cotal-ai/core/secret-fs";
 
 /** How long a detach waits after SIGTERM before SIGKILL. Matches `terminate` in launch.ts. */
 const TUI_TERM_GRACE_MS = 3_000;

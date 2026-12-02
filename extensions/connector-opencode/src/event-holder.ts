@@ -5,6 +5,7 @@
  */
 import { randomUUID } from "node:crypto";
 import {
+  AguiEmitter,
   AguiEmitterHolder,
   BoundStartSource,
   DeltaMergedSource,
@@ -19,7 +20,6 @@ import {
   type MeshAgent,
   type PrincipalLock,
 } from "@cotal-ai/connector-core";
-import { AguiEmitter } from "@cotal-ai/connector-core";
 import { principalKey } from "@cotal-ai/core";
 import { OpenCode1DeltaStream } from "./stream1.js";
 import { withAnswerRunOpened } from "./sent-runs.js";
@@ -45,11 +45,6 @@ export function newEventHolder(deps: EventHolderDeps): AguiEmitterHolder<Merged<
   let source: BoundStartSource<Merged<OpenCodeRecord>> | undefined;
   let merged: DeltaMergedSource<OpenCodeRecord> | undefined;
   const stream = new OpenCode1DeltaStream(deps.config.reasoningEvents === true);
-  // The plane bindings are a mutable cell shared by the start closure below, which is why the
-  // holder itself is passed in as a THUNK ((): holder) rather than captured directly: a direct
-  // capture would make the holder's own initializer reference itself, which tsc reports as a
-  // circular inferred type (TS7022). The thunk breaks the cycle at one line of indirection.
-  let holderRef: AguiEmitterHolder<Merged<OpenCodeRecord>> | undefined;
   const bindings: PlaneBindings = {
     stream,
     get start() { return start; },
@@ -58,10 +53,10 @@ export function newEventHolder(deps: EventHolderDeps): AguiEmitterHolder<Merged<
     set source(value) { source = value; },
     get merged() { return merged; },
     set merged(value) { merged = value; },
-    set mapper(value: OpenCodeMapper) { mapper = value; },
-    holder: () => holderRef!,
+    setMapper(value) { mapper = value; },
+    flush: (id) => holder.flush(id),
   };
-  const holder = new AguiEmitterHolder<Merged<OpenCodeRecord>>(
+  const holder: AguiEmitterHolder<Merged<OpenCodeRecord>> = new AguiEmitterHolder(
     (id) => bindEventPlane(deps, id, bindings),
     {
       onError: eventPlaneStopped({ log: deps.log }),
@@ -69,7 +64,6 @@ export function newEventHolder(deps: EventHolderDeps): AguiEmitterHolder<Merged<
       onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
     },
   );
-  holderRef = holder;
   deps.deltaStreams.set(holder, stream);
   return holder;
 }
@@ -79,8 +73,8 @@ interface PlaneBindings {
   start: { session: OpenCodeSessionSource; boundary: string } | undefined;
   source: BoundStartSource<Merged<OpenCodeRecord>> | undefined;
   merged: DeltaMergedSource<OpenCodeRecord> | undefined;
-  mapper: OpenCodeMapper | undefined;
-  holder(): AguiEmitterHolder<Merged<OpenCodeRecord>>;
+  setMapper(mapper: OpenCodeMapper): void;
+  flush(id: string): void;
 }
 
 async function bindEventPlane(deps: EventHolderDeps, id: string, plane: PlaneBindings): Promise<AguiEmitter<Merged<OpenCodeRecord>>> {
@@ -95,7 +89,7 @@ async function bindEventPlane(deps: EventHolderDeps, id: string, plane: PlaneBin
   if (!plane.source) {
     plane.stream.open(id, {
       path: paths.deltaJournalPath,
-      onWrite: () => plane.holder().flush(id),
+      onWrite: () => plane.flush(id),
       onError: (e) => deps.log(`AG-UI: streamed text could not be journaled, the saved part carries it: ${e.message}`),
     });
     plane.merged = new DeltaMergedSource(at.session, paths.deltaJournalPath);
@@ -103,14 +97,15 @@ async function bindEventPlane(deps: EventHolderDeps, id: string, plane: PlaneBin
   }
   const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
   const seed = await streamSeed(paths.deltaJournalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, brackets);
-  plane.mapper = createOpenCodeMapper({ threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: deps.config.reasoningEvents, seed });
+  const mapper = createOpenCodeMapper({ threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: deps.config.reasoningEvents, seed });
+  plane.setMapper(mapper);
   return AguiEmitter.start<Merged<OpenCodeRecord>>({
     endpoint: deps.agent.ep,
     withholdPayloads: deps.config.eventPayloadsWithheld,
     wal,
     subjectFrontier,
     source: plane.source,
-    map: withAnswerRunOpened(plane.mapper.mapMerged, (messageId, runId) => deps.commands.owned?.opened(id, messageId, runId)),
+    map: withAnswerRunOpened(mapper.mapMerged, (messageId, runId) => deps.commands.owned?.opened(id, messageId, runId)),
     onUnreadable: (gap) => deps.log(`AG-UI source: skipped an unreadable ${gap.file ? "delta journal line" : "session record"} at offset ${gap.offset} (${gap.bytes} bytes): ${gap.reason}`),
   });
 }

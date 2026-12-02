@@ -28,7 +28,7 @@ import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
-import type { ControlEndpoint } from "@cotal-ai/core";
+import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
 import { opencodeLine } from "./opencode-line.js";
 import { freePort } from "./private-serve.js";

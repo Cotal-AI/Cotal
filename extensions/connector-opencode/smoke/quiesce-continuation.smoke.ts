@@ -40,7 +40,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, 
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JetStreamApiCodes, JetStreamApiError, StorageType, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { StorageType, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { createHmac, randomBytes } from "node:crypto";
 import { connect } from "node:net";
 import { connect as connectNats, type NatsConnection } from "@nats-io/transport-node";
@@ -302,13 +302,8 @@ const ENV_KEYS = ["COTAL_SPACE", "COTAL_NAME", "COTAL_ID", "COTAL_LIFECYCLE_UID"
 
 async function findPresence(observer: JetStreamManager, id: string): Promise<(Presence & { seq: number }) | null> {
   const bucket = presenceBucket(space);
-  try {
-    const msg = await observer.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${id}` });
-    return msg ? { ...msg.json<Presence>(), seq: msg.seq } : null;
-  } catch (error) {
-    if (error instanceof JetStreamApiError && error.code === JetStreamApiCodes.NoMessageFound) return null;
-    throw error;
-  }
+  const msg = await observer.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${id}` });
+  return msg ? { ...msg.json<Presence>(), seq: msg.seq } : null;
 }
 
 async function presenceRecord(id: string): Promise<Presence & { seq: number }> {
@@ -1152,11 +1147,18 @@ esac
         COTAL_OPENCODE_PORT: String(stubPort),
         OC_TEST_VIEWER_STARTED: viewerStarted,
       },
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let diagnostic = "";
+    child.stderr?.setEncoding("utf8").on("data", (text: string) => {
+      diagnostic = (diagnostic + text).slice(-4096);
     });
     const result = await Promise.race([once(child, "exit"), sleep(20_000).then(() => null)]);
     check("the launcher exits after its serve ends while a viewer control server is attached",
-      existsSync(viewerStarted) && result?.[0] === 23, { viewerStarted: existsSync(viewerStarted), code: result?.[0] });
+      existsSync(viewerStarted) && result?.[0] === 23, {
+        viewerStarted: existsSync(viewerStarted), code: result?.[0],
+        diagnostic: diagnostic.split("\n").find((line) => /^(?:\S*Error:|\[cotal-connector\])/.test(line)),
+      });
     if (!result) {
       child.kill("SIGKILL");
       await once(child, "exit");
