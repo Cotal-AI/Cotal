@@ -200,6 +200,30 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("mcp: a configured server whose layer is unreported or unknown is left out", JSON.stringify(placed) === JSON.stringify(["fixture"]), placed);
 }
 
+{
+  const data = Array.from({ length: 105 }, (_, i) => ({ name: `fixture_${String(i + 1).padStart(3, "0")}`, runtimeStatus: "disabled" }));
+  const host = new FakeHost({ ...base(), "mcpServerStatus/list": ({ limit }) => ({
+    data: data.slice(0, Number(limit)), nextCursor: Number(limit) < data.length ? "native-cursor" : null,
+  }) });
+  const lane = laneFor(host);
+  const seen: string[] = [];
+  let cursor: string | undefined, revision: string | undefined;
+  for (let n = 0; n < 4; n++) {
+    const out = await page(lane, "mcp", cursor ? { cursor } : { limit: 30 });
+    revision ??= out.revision;
+    if (out.revision !== revision || !valid(out)) throw new Error("invalid or inconsistent MCP page");
+    seen.push(...out.items.map(row => row.title));
+    cursor = out.nextCursor;
+    if (!cursor) break;
+  }
+  check("mcp: the signed view pages all rows beyond the old 100-server cutoff", !cursor && JSON.stringify(seen) === JSON.stringify(data.map(({ name }) => name)));
+  for (const answer of [{ data, nextCursor: "native-cursor" }, { data }, { data: Array(257).fill(data[0]), nextCursor: null }]) {
+    host.answers["mcpServerStatus/list"] = () => answer;
+    const out = await read(lane, "mcp");
+    check(`mcp: refuses an incomplete or oversized native response (${answer.data.length}, ${typeof answer.nextCursor})`, !out.ok && out.code === "unavailable");
+  }
+}
+
 // ---- settings ---------------------------------------------------------------------------------------
 {
   const config = { model_verbosity: "low", check_for_update_on_startup: false, web_search: "cached", model: CWD, auth_token: SECRETS[3] };
