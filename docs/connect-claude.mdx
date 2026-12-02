@@ -330,6 +330,10 @@ Structured sessions start in `default` permission mode. You can launch in `plan`
 
 On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP connection status and selected applied settings without starting a model turn. These reads do not include MCP configuration, credential data, or raw native errors. Context token counts and cost remain on `usage`. The structured seat does not report native rate limits. Interactive seats do not serve these native reads.
 
+MCP stays read-only in Cloud Session. Claude Code 2.1.332 reconnects by server name. The native
+request cannot check that the name still refers to the registration the owner inspected, even
+when the original server was configured at launch.
+
 Extensions and skills shows what the running seat loaded after Claude Code reports its initial inventory.
 Claude Code 2.1.332 reloads plugins across the session and cannot reload one selected plugin.
 The SDK's prompt-cache check does not limit the reload to one plugin. The panel stays read-only.
