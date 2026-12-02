@@ -127,8 +127,8 @@ cotal status --wide
 
 Under **This machine**, check that **Claude plugin** says `current (user scope)` and
 **Claude wake channel** says `user MCP entry cotal registered`.
-Reload plugins or reopen existing Claude sessions after setup or an update.
-Running sessions keep the code they already loaded.
+Start a new Claude Code process to use the installed connector. Reloading plugins in a running
+process can leave its Cotal tools on the previous version.
 
 </Step>
 </Steps>
@@ -147,7 +147,7 @@ If a file occupies the marketplace path, the update leaves it untouched and defe
 `cotal status` marks the plugin stale and names the file to move before you retry.
 Explicit `cotal setup` for Claude Code still fails at that path.
 Other failures to refresh a user-scope plugin still report an error unless the update explicitly defers the refresh.
-`cotal status` checks loaded payload contents and manifest versions, rather than trusting older installation metadata alone.
+`cotal status` checks the installed plugin files and their manifest versions. It does not report which version a running session is using.
 See [Plugin refresh](claude-connector-reference.mdx#plugin-refresh) for installation details.
 
 ## Enable channels for your organization [#enable-channels-for-your-organization]
@@ -497,7 +497,7 @@ See [Event plane](claude-connector-reference.mdx#event-plane) for grants, privac
 
 Run `cotal status` and follow the plugin row's remedy.
 On a daemon-connected computer, use the daemon setup command above for a missing wake entry.
-Otherwise, run setup for a missing installation, then reopen Claude or reload its plugins.
+Otherwise, run setup for a missing installation, then start a new Claude Code process.
 An update refreshes existing plugins but preserves disabled ones.
 
 ### A launch stalls at startup

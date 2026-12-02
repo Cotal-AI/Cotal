@@ -335,8 +335,8 @@ to answer from another session. This release removes that. Claude Code's own dia
 only way to answer a prompt.
 
 The removal reaches an agent once its connector runs this release. `cotal update` replaces the
-installed files. A running Claude session keeps the plugin it already loaded, so reload plugins
-or reopen the session. Until then the session runs the 0.165 connector. No shipped command or
+installed files. A running Claude Code process can keep the 0.165 connector after a plugin
+reload. Start a new Claude Code process to use the updated connector. No shipped command or
 dashboard answered a held prompt in 0.165, and none does now. Claude Code's own dialog answers
 the prompt as before.
 
