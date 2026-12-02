@@ -122,7 +122,7 @@ async function verifyPoints(): Promise<void> {
   const first = await read("checkpoints", { limit: 1 });
   const second = first.ok && first.data.nextCursor ? await read("checkpoints", { cursor: first.data.nextCursor }) : undefined;
   check("only two marked assistant replies page as closed, private points on the attached session",
-    first.ok && second?.ok && first.data.revision === second.data.revision && !second.data.nextCursor &&
+    first.ok && second?.ok === true && first.data.revision === second.data.revision && !second.data.nextCursor &&
       [...first.data.items, ...second.data.items].length === 2 &&
       [...first.data.items, ...second.data.items].every((r) => r.title === "Conversation point" && r.scope === "session" && !r.actions.length) &&
       !/private|session_mine|input_tokens/.test(json([first, second])) && json(calls.slice(at)) === json([["get_history", "session_mine"], ["get_history", "session_mine"]]));
