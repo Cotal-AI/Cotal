@@ -1,13 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
 import { registry, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
+import { aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
+import { applyOpenCodeConfig } from "./launch-config.js";
 import { opencodeLine } from "./opencode-line.js";
-import { MODE_AGENTS, planAgentConfig } from "./options2.js";
-import { RECONNECT_COMMAND } from "./reconnect-command.js";
+import { assertContinuationLaunch, mintSessionStatePath } from "./session-continuation.js";
 import { OPENCODE_READINESS_TIMEOUT_MS } from "./startup.js";
 
 /** The bundled in-process plugin (esbuild → `dist/plugin/index.js`). A DIRECTORY target, not a
@@ -22,33 +21,6 @@ const PLUGIN_DIR = fileURLToPath(new URL("./plugin", import.meta.url));
 /** The launcher shim (`dist/serve.js`): starts `opencode serve` with the plugin, then attaches a
  *  foreground `opencode` TUI to the exact session the plugin drives (see launch.ts). */
 const SERVE_SHIM = fileURLToPath(new URL("./serve.js", import.meta.url));
-
-/** The permission rules of a launch with `askPermissions`: T3 Code's OpenCode approval-required
- *  rules (`openCodePermissionRules`), in the config shape 1.x reads and 2.x translates. Every tool
- *  asks except the ones T3 always allows and the agent's own `cotal_*` tools, and reading an `.env`
- *  file asks. The last matching rule wins, so the catch-all comes first. */
-const ASKING_PERMISSION = {
-  "*": "ask",
-  question: "allow",
-  read: { "*": "allow", "*.env": "ask", "*.env.*": "ask", "*.env.example": "allow" },
-  glob: "allow",
-  grep: "allow",
-  lsp: "allow",
-  todowrite: "allow",
-  task: "allow",
-  skill: "allow",
-  "cotal_*": "allow",
-};
-
-/** The permission rules a launch runs under: everything allowed, so a supervised agent does not stall
- *  on an approval no one is there to give, or {@link ASKING_PERMISSION} for an `askPermissions`
- *  launch. Such a launch may not set `permission` in its launch options, which would override them. */
-function launchPermission(opts: LaunchOpts): unknown {
-  if (!opts.askPermissions) return "allow";
-  if (connectorLaunchOptions("opencode", opts.launchOptions).some(([k]) => k === "permission"))
-    throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
-  return ASKING_PERMISSION;
-}
 
 function discoveryEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -158,6 +130,12 @@ export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
   supportsFreshStart: true,
+  // Exact-session sleep continuation: the plugin reopens the recorded session
+  // id from the seat's isolated store (session-continuation.ts) and the control endpoint serves
+  // `session`, `quiesce` and `unquiesce` from live plugin state. Default-deny, as Pi's declarations.
+  supportsSessionContinuation: true,
+  supportsSessionReopen: true,
+  supportsSleep: true,
   requires: ["opencode"],
   // OpenCode publishes no Windows installer, only zips and an npm package.
   install: {
@@ -196,7 +174,9 @@ export const opencodeConnector: Connector = {
   supportsReasoningEvents: true,
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
-    if (opts.continueSession) throw new Error("opencode connector does not support exact-session continuation");
+    // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
+    // holds the one definition of a legal continued/reopened launch.
+    assertContinuationLaunch(opts);
     // Resuming an existing session isn't wired for opencode: the connector runs `opencode serve` +
     // a plugin that CREATES its own session then attaches a TUI, so a fork must plumb into
     // session-creation (SDK fork / the serve attach), not argv. Throw rather than spawn fresh
@@ -279,56 +259,16 @@ export const opencodeConnector: Connector = {
     // workspace → root it at the launch dir (this process's cwd, which the child inherits), the
     // prior behavior. launch.ts requires this env (no silent cwd fallback).
     env.COTAL_OPENCODE_HOME = opts.workspaceRoot ?? process.cwd();
+    applyOpenCodeConfig(env, opts, PLUGIN_DIR);
 
-    const config: Record<string, unknown> = {
-      $schema: "https://opencode.ai/config.json",
-      permission: launchPermission(opts),
-      plugin: [PLUGIN_DIR],
-      // `/reconnect`: see reconnect-command.ts.
-      command: { [RECONNECT_COMMAND.name]: { description: RECONNECT_COMMAND.description, template: RECONNECT_COMMAND.template } },
-    };
+    // Continuation carriers: a present field is a request, including an empty one, which
+    // assertContinuationLaunch has already refused. The ids ride the child ENV, never argv.
+    if (opts.continueSession !== undefined) env.COTAL_OPENCODE_CONTINUE_SESSION = opts.continueSession;
+    if (opts.reopenSession !== undefined) env.COTAL_OPENCODE_REOPEN_SESSION = opts.reopenSession;
 
-    // An agent file carries identity (read in-session via COTAL_AGENT_FILE) plus persona, which the
-    // plugin applies in-session (opencode has no `--append-system-prompt`).
-    if (opts.configPath) env.COTAL_AGENT_FILE = resolve(opts.configPath);
-    // The model/variant are config defaults (the session — and the attached TUI — use them). Pin
-    // them to a dedicated primary agent made the default, so an operator's own `default_agent` in
-    // ~/.config/opencode (with its own model) can't override what a Cotal spawn asks for — the session
-    // the plugin drives runs the persona's selectors, not the operator's default agent's.
-    const { model, variant } = opts;
-    const cotalAgent: Record<string, unknown> = { mode: "primary" };
-    if (model) {
-      config.model = model;
-      env.COTAL_MODEL = model;
-      cotalAgent.model = model;
-    }
-    if (variant) {
-      env.COTAL_VARIANT = variant;
-      cotalAgent.variant = variant;
-    }
-    // Opaque connector options → config for the cotal agent (the session the plugin drives), RAW
-    // passthrough: each option is merged into the agent config as-is and validated by opencode's own
-    // config schema. No deny-list — the spawn capability is the trust boundary (see
-    // connectorLaunchOptions), not the config keys. `mode`/`model`/`variant` are still set by the
-    // connector; an option of the same name simply overrides that default (last write wins), same as
-    // any other config field.
-    let hasLaunchOptions = false;
-    for (const [k, v] of connectorLaunchOptions("opencode", opts.launchOptions)) {
-      cotalAgent[k] = v;
-      hasLaunchOptions = true;
-    }
-    // The session's mode on OpenCode 2.x (options2.ts): `cotal` for default, and `cotal-plan`, a copy
-    // of it with a plan instruction and edit and bash denied. Installed with the cotal agent, so a
-    // switch never lands on an agent the launch did not make, and the plugin serves the mode only when
-    // they are (COTAL_OPENCODE_MODES). A launch that pins nothing keeps the operator's own default
-    // agent and serves no mode. OpenCode 1.x accepts and ignores the second agent.
-    if (model || variant || hasLaunchOptions) {
-      config.agent = { cotal: cotalAgent, [MODE_AGENTS.plan]: planAgentConfig(cotalAgent) };
-      config.default_agent = "cotal";
-      env.COTAL_OPENCODE_MODES = "1";
-    }
-
-    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+    // The per-lifecycle session-state file: `mintSessionStatePath`
+    // (session-continuation.ts) mints, removes stale, and carries it on the env.
+    const sessionStatePath = mintSessionStatePath(env, opts);
 
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a signal-less
     // runtime (ConPTY/Windows), where a hard kill skips cleanup and the agent lingers until its
@@ -359,6 +299,7 @@ export const opencodeConnector: Connector = {
       args: [SERVE_SHIM],
       env,
       control,
+      ...(sessionStatePath ? { sessionStatePath } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
   },
