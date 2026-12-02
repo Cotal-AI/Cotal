@@ -311,6 +311,11 @@ Codex reports completion for the named attempt and thread, but a successful sign
 MCP login state of other threads in the same Codex home. Cotal does not configure or forward
 Codex OAuth callbacks.
 
+Skills are read-only in Cloud Session. Codex 0.172.0 stores enable and disable settings for a path
+in the Codex home. It can accept a write after the skill is removed, and a replacement at that
+path inherits the setting. The catalog can show a skill as disabled while an already attached
+thread still loads it when explicitly selected through Codex.
+
 ## Sandbox options
 
 A spawned Codex agent is woken by peer messages, which arrive when nobody is watching the
