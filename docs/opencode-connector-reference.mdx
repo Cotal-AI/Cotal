@@ -477,9 +477,14 @@ on 1.x and 2.x, as one `REASONING_*` message with its text, ahead of the text th
   layer; narrowing that to a chosen subset is a separate feature.
 
 OpenCode 2.4.3 can export a session, import it into a separate store, and fork it there. The fork
-keeps its history when the imported source is removed. Cotal does not offer a saved-session picker
-for this route. Opening the source with the standalone CLI list or export can make a read-only
-database writable, and export returns the current transcript without a selection revision check.
+keeps its history when the imported source is removed. Cotal does not offer a saved-session picker.
+The standalone list and export can make the source database writable, and export reads the current
+transcript without checking the selected revision.
+
+A private SQLite backup can preserve the selected history for a fork, but it does not provide a
+read-only source path for every profile. When the closed source had no write-ahead log or shared
+memory file, even a read-only backup created both. Copying only the database file can silently omit
+committed changes that are still in the write-ahead log.
 
 ### Server state
 
