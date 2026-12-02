@@ -248,7 +248,10 @@ async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
       return after?.runtime === before.runtime && after.seq > before.seq ? after.seq : false;
     }, 5_000);
     const fresh = await read(p, "checkpoints");
-    refreshed &&= advanced === before.seq + 1 && fresh.ok && fresh.data.items.length === baseline.data.items.length + i + 1;
+    // A re-serve or another native change also advances this advisory counter. The bridge smoke
+    // isolates the one completion hint; this journey checks the owner's refresh and read-back.
+    refreshed &&= advanced !== undefined && fresh.ok && fresh.data.runtime.id === before.runtime &&
+      fresh.data.items.length === baseline.data.items.length + i + 1;
     deltas.push((p.mesh.nativeCounter?.(p.seat)?.seq ?? -1) - before.seq);
   }
   const since = Date.now();
