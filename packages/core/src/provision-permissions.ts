@@ -298,13 +298,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
       sub: { allow: [epCallerReplyFilter(space, caller), `_INBOX_${pr.connId}.>`] },
     };
   }
-  // presence-keeper (ephemeral, TARGET-PINNED heartbeat for ONE sleeping agent, sleep & wake
-  // step 4's static/local mint): guard plus delegation to the validating builder.
-  if (profile === "presence-keeper") {
-    if (!opts.presenceKeeper)
-      throw new Error("permissionsFor: presence-keeper requires opts.presenceKeeper ({owner, actor, lifecycleUid} of the ONE sleeping agent whose `asleep` record this credential keeps)");
-    return presenceKeeperPermissions(space, pr, opts.presenceKeeper);
-  }
+  if (profile === "presence-keeper") return presenceKeeperPermissions(space, pr, opts.presenceKeeper);
   if (profile === "manager-service" as Profile)
     throw new Error('permissionsFor: "manager-service" is not a generic profile; use the typed remote manager authority protocol');
   if (profile === "remote-manager") {

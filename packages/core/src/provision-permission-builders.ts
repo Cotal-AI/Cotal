@@ -129,29 +129,38 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
   };
 }
 
-/** PRESENCE-KEEPER — the one-shot heartbeat for ONE sleeping agent's `asleep` record (the
- *  static/local half of sleep & wake step 4). The manager mints it while a seat sleeps and
- *  re-mints before each expiry; apart from the JetStream API read it needs to connect (`$JS.API.INFO`),
- *  its ONLY publish row is that agent's exact presence key: a KV put is a publish to the key's own
- *  subject, so an exact-key grant is the same shape a seat's own credential carries. Nothing else:
- *  no bucket wildcard (that would forge every agent's presence), no roster read of any kind
- *  (no DIRECT.GET, no watch-consumer create, no STREAM.INFO), no chat/inst/svc publish, no DM or
- *  DLV bind, no ACK (it never consumes or replies), no stream admin verb. A leaked keeper cred can
- *  keep one sleeping agent's record alive — the thing its holder was already doing — and nothing
- *  else. The target is DERIVED inside the profile from the validated (owner, actor, lifecycleUid)
- *  triple, never a caller-supplied literal, so the pin is coherent by construction and a replayed
- *  or re-aimed mint cannot name another agent's key. Its subscribe surface is the connection's own
- *  reply inbox and nothing else, so a JetStream request it makes can hear its reply. */
-export function presenceKeeperPermissions(space: string, pr: MintPrincipal, target: { owner?: unknown; actor?: unknown; lifecycleUid?: unknown }): Record<string, unknown> {
-  // Validate the WHOLE shape, not just its presence: each field is a subject token, and a missing
-  // one would otherwise surface as a raw "cannot read properties of undefined" from deep inside
-  // the subject builder, which tells the operator nothing about WHICH field it owes. The
-  // lifecycleUid is grant-PINNED so a replayed mint for a recycled alias cannot aim the keeper at
-  // a successor incarnation's key.
+/** PRESENCE-KEEPER: the one-shot credential for one sleeping agent's presence key, minted and
+ *  re-minted before expiry by the holding Manager while the seat sleeps.
+ *
+ *  Broker boundary: publish allow carries only `$JS.API.INFO` and `$KV.cotal_presence_<space>.<owner>.<actor>`,
+ *  and subscribe allow carries only `_INBOX_${pr.connId}.>` (on NATS 2.14 an empty `sub.allow`
+ *  leaves subscriptions unrestricted when `sub.deny` is absent, whereas scoping `sub.allow` to the
+ *  keeper's own reply inbox denies every other subscription). The broker denies every other
+ *  presence key, the bucket wildcard, every chat/DM/anycast plane, native subscriptions, consumer
+ *  create/info/next/ack verbs, and JetStream stream-admin API verbs (`$JS.API.STREAM.*`).
+ *
+ *  Manager and authority boundary: NATS KV operations on that one `<owner>.<actor>` key (including
+ *  `kv.put` and native key-level `KV-Operation` delete/purge markers) all publish to the same
+ *  `$KV.cotal_presence_<space>.<owner>.<actor>` subject, and the broker JWT neither inspects KV
+ *  headers/payloads (`status: "asleep"` vs other KV writes on that key) nor binds to `lifecycleUid`
+ *  (`lifecycleUid` is syntax-validated on the mint pin). Verifying the `asleep` table or current
+ *  lifecycle head before minting, writing `status: "asleep"`, and closing and revoking the keeper
+ *  before wake, retirement, or alias handoff are enforced by the holding Manager and authority. */
+export function presenceKeeperPermissions(
+  space: string,
+  pr: MintPrincipal,
+  target: { owner?: unknown; actor?: unknown; lifecycleUid?: unknown } | undefined,
+): Record<string, unknown> {
+  if (!target)
+    throw new Error("permissionsFor: presence-keeper requires opts.presenceKeeper ({owner, actor, lifecycleUid} of the sleeping agent)");
+  // Validate all three fields on the mint pin so missing or malformed tokens fail loud with the
+  // field name; `owner` and `actor` derive the single `$KV` publish subject via
+  // `presenceAsleepKeySubject`, while `lifecycleUid` is syntax-checked here and enforced against
+  // the `asleep` table / lifecycle head by the Manager and issuing authority.
   const owner = target.owner, actor = target.actor, lifecycleUid = target.lifecycleUid;
   for (const [k, v] of [["owner", owner], ["actor", actor], ["lifecycleUid", lifecycleUid]] as const)
     if (typeof v !== "string" || v.length === 0)
-      throw new Error(`presence-keeper requires the sleeping agent's ${k} (the target triple is <owner>.<actor>.<lifecycleUid> of the ONE agent whose asleep record this credential keeps)`);
+      throw new Error(`presence-keeper requires the sleeping agent's ${k} (the target pin is {owner, actor, lifecycleUid})`);
   const ownerTok = owner as string, actorTok = actor as string;
   assertLifecycleToken(lifecycleUid as string, "presenceKeeper.lifecycleUid");
   return {

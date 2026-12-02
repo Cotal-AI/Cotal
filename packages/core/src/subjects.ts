@@ -552,11 +552,13 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
   return `$KV.${presenceBucket(space)}.${principalKey(owner, actor).key}`;
 }
 
-/** The publish subject one sleeping agent's presence key, exact-key form for a keeper credential:
- *  the same key a seat's own credential writes (`card.id` must equal the key), spelled by its own
- *  builder so the `presence-keeper` profile's single publish row and the subject grammar cannot
- *  drift. The token checks are `presenceKeySubject`'s (a `.`/`*`/`>`/`-` in an id is lane
- *  breakout, refused, never silently rewritten). */
+/** The publish subject of one sleeping agent's presence key (`$KV.cotal_presence_<space>.<owner>.<actor>`),
+ *  using `presenceKeySubject`'s strict `owner` and `actor` token checks (`.`/`*`/`>`/`-` refused,
+ *  never widened). Because NATS KV writes on a key (puts and key-level delete/purge markers) ride
+ *  this `<owner>.<actor>` subject without carrying `lifecycleUid`, broker permissions on it confine
+ *  the writer to this one actor key without inspecting KV headers/payloads or binding `lifecycleUid`;
+ *  verifying the `asleep` table or current lifecycle head before minting, writing `status: "asleep"`,
+ *  and closing/revoking the keeper before wake or handoff belong to the holding Manager and authority. */
 export function presenceAsleepKeySubject(space: string, owner: string, actor: string): string {
   return presenceKeySubject(space, owner, actor);
 }
