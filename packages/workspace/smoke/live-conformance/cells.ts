@@ -5,7 +5,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
-import { AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type SentItem, type SentItemOutput, type SentOutput, type UsageOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type SentItem, type SentItemOutput, type SentOutput, type UsageOutput } from "@cotal-ai/core";
 import { AgentCallFailed, type Mesh, type SeatFrame, type SeatRef } from "../../src/owner-session/index.js";
 import type { Harness } from "./harnesses.js";
 import { HERMES_NATIVE_CELLS } from "./native-hermes.js";
@@ -451,12 +451,12 @@ export const CELLS: [number, string, Cell][] = [
   [21, "pi checkpoints describe conversation points only", async (p, ctx) => piCheckpointProof(p, ctx)],
   [22, "pi native settings cannot widen launch permissions", async (_p, ctx) => piOptionProof(ctx)],
   [23, "pi stock tasks are not served", async (p) => nativeKindRefusal(p, 23, "tasks")],
-  [24, "pi native reads and rename fence stale requests", async (p, ctx) => {
+  [24, "pi native sessions stay read-only", async (p, ctx) => {
     const catalog = await nativeRead(p, "catalog");
     if (!catalog.ok) return nativeUnavailable(24, "native runtime fence", catalog);
     const stale = await nativeRead(p, "catalog", { runtimeId: `${catalog.data.runtime.id}-old` });
     if (stale.ok || stale.code !== "failed-precondition") return cell(24, "native runtime fence", "fail", `wrong runtime ${stale.ok ? "answered" : stale.code}`);
-    return piRenameProof(p, ctx);
+    return piReadOnlyProof(ctx);
   }],
   [25, "Claude Code structured launch, native images and terminal refusal", async (parent, ctx) => {
     if (!parent.harness.structured) return notServed(25, "structured launch", "this seat did not select structured Claude Code");
@@ -573,79 +573,32 @@ export async function claudeTasksProof(p: SeatProbe): Promise<CellResult> {
   return cell(23, name, safe && quiet && revisions ? "pass" : "fail", `one read-only running task ${safe}; completion cleared it ${Boolean(empty)}; changed revisions ${Boolean(revisions)}; discovery quiet ${quiet}`);
 }
 
-async function piRenameProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
-  const name = "native rename";
+async function piReadOnlyProof(ctx: RunCtx): Promise<CellResult> {
+  const name = "native sessions read-only";
   if (!ctx.piJournals) return cell(24, name, "no-evidence", "the real provider route does not inspect the operator's session store");
-  const peerToken = token("PI-UNRELATED");
-  const peerTurn = await turnFor(p, p.harness.prompt(`Reply with ${peerToken}.`, `ECHO:${peerToken}`), peerToken, ctx.turnMs);
-  if (!peerTurn.replied || !await until(() => idle(p), 30_000)) return cell(24, name, "fail", "unrelated fixture turn did not finish");
-  const peer = await nativeRead(p, "sessions");
-  const peerId = peer.ok && peer.data.items[0]?.id;
-  if (!peerId) return cell(24, name, "fail", "no unrelated native session row");
-  const target = await ctx.respawn({ name: "pi-native-rename" });
+  const p = await ctx.respawn({ name: "pi-native-read-only" });
   try {
-    const fresh = await nativeRead(target, "sessions");
-    if (!fresh.ok || fresh.data.items[0]?.actions[0]?.availability !== "locked") return cell(24, name, "fail", "unsaved session did not lock rename");
-    const row = fresh.data.items[0];
-    const act = (view: PiRead<"sessions">, title: string) => ({
-      runtimeId: view.runtime.id, revision: view.revision, resourceId: row.id, key: steerKey(), action: "session-rename", args: { title },
-    });
-    const locked = await call(target, "native-action", act(fresh.data, "Not saved"));
-    if (locked.ok || locked.code !== "failed-precondition") return cell(24, name, "fail", "unsaved rename did not refuse");
-    const t = token("PI-RENAME");
-    const turn = await turnFor(target, target.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
-    if (!turn.replied || !await until(() => idle(target), 30_000)) return cell(24, name, "fail", "fixture turn did not finish");
-    const saved = await nativeRead(target, "sessions");
-    if (!saved.ok || saved.data.items[0]?.actions[0]?.availability !== "enabled") return cell(24, name, "fail", "saved journal did not enable rename");
-    const title = token("Pi session title");
-    const wrongRow = await call(target, "native-action", { ...act(saved.data, title), resourceId: peerId });
-    const wrongTitle = await call<NativeActionOutput>(target, "native-action", act(saved.data, "/reload"));
-    const url = await call<NativeActionOutput>(target, "native-action", act(saved.data, "https://example.test/"));
-    const stale = await call(target, "native-action", act(fresh.data, title));
-    const invalid = [wrongTitle, url].every((r) => r.ok && r.data.state.status === "refused" && r.data.state.code === "bad-request");
-    const busy = await refuseBusyRename(target, (view) => act(view, title));
-    if (wrongRow.ok || wrongRow.code !== "not-found" || !invalid || stale.ok || stale.code !== "failed-precondition" || !busy)
-      return cell(24, name, "fail", "foreign row, slash title, or stale revision did not refuse without effects");
-    const ready = await nativeRead(target, "sessions");
+    const t = token("PI-READ-ONLY");
+    const turn = await turnFor(p, p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`), t, ctx.turnMs);
+    if (!turn.replied || !await until(() => idle(p), 30_000)) return cell(24, name, "fail", "fixture turn did not finish");
+    const catalog = await nativeRead(p, "catalog");
+    const sessions = await nativeRead(p, "sessions");
+    const row = sessions.ok && sessions.data.items[0];
     const before = ctx.piJournals();
-    const currentJournal = [...before].find(([, text]) => text.includes(t));
-    const unrelated = [...before].some(([file, text]) => file !== currentJournal?.[0] && text.includes(peerToken));
-    if (!ready.ok || !currentJournal || !unrelated || currentJournal[1].includes('"type":"session_info"'))
-      return cell(24, name, "fail", "rename refusals changed the journal or fixture journals are missing");
-    const other = await ctx.connectOwner();
-    try { return await piRenameResult(target, { ...target, mesh: other }, act(ready.data, title), title, ctx.piJournals, before, currentJournal[0]); }
-    finally { await other.close(); }
-  } finally { await target.mesh.despawn(target.seat).catch(() => {}); }
-}
-
-async function refuseBusyRename(p: SeatProbe, args: (view: PiRead<"sessions">) => Record<string, unknown>): Promise<boolean> {
-  const before = p.frames().length;
-  const started = await call(p, "turn", { text: p.harness.prompt("Start streaming a long answer.", "HOLD") });
-  if (!started.ok || !await until(() => runStarts(p, before).length > 0, 10_000)) return false;
-  const active = await nativeRead(p, "sessions");
-  const result = active.ok && await call<NativeActionOutput>(p, "native-action", args(active.data));
-  await call(p, "interrupt");
-  return Boolean(await until(() => idle(p), 30_000) && result && result.ok &&
-    result.data.state.status === "refused" && result.data.state.code === "failed-precondition");
-}
-
-async function piRenameResult(target: SeatProbe, other: SeatProbe, args: Record<string, unknown>, title: string,
-  journals: () => ReadonlyMap<string, string>, before: ReadonlyMap<string, string>, journal: string): Promise<CellResult> {
-  const [a, b] = await Promise.all([call<NativeActionOutput>(target, "native-action", args), call<NativeActionOutput>(other, "native-action", args)]);
-  const applied = [a, b].filter((r) => r.ok && r.data.state.status === "applied").length;
-  const repeat = [a, b].filter((r) => !r.ok && r.code === "failed-precondition").length;
-  const state = await call<NativeActionOutput>(other, "native-action-state", { runtimeId: args.runtimeId, key: args.key });
-  const latest = await nativeRead(other, "sessions");
-  const after = journals();
-  const old = before.get(journal)!;
-  const updated = after.get(journal);
-  const extra = updated?.startsWith(old) ? updated.slice(old.length).trim().split("\n") : [];
-  const entry = extra.length === 1 ? JSON.parse(extra[0]!) as { type?: string; name?: string } : undefined;
-  const unchanged = [...before].every(([file, text]) => file === journal || after.get(file) === text) && before.size === after.size;
-  const privateTitle = !JSON.stringify(target.frames()).includes(title) && !(await target.mesh.seats()).rows.some((seat) => seat.display === title);
-  const ok = applied === 1 && repeat === 1 && state.ok && state.data.state.status === "applied" && latest.ok && latest.data.items[0]?.title === title &&
-    entry?.type === "session_info" && entry.name === title && unchanged && privateTitle;
-  return cell(24, "native rename", ok ? "pass" : "fail", `applied ${applied}, repeat refused ${repeat}; one native journal entry ${entry?.name === title}; other journals unchanged ${unchanged}; second owner read-back ${latest.ok && latest.data.items[0]?.title === title}; title private ${privateTitle}`);
+    if (!catalog.ok || !sessions.ok || !row || !row.current || ![...before.values()].some(text => text.includes(t)))
+      return cell(24, name, "fail", "the launch's saved session did not reach the owner view");
+    const { runtime, revision } = sessions.data;
+    const key = steerKey();
+    const rename = await call(p, "native-action", { runtimeId: runtime.id, revision, resourceId: row.id,
+      key, action: "session-rename", args: { title: "Refused fixture title" } });
+    const state = await call(p, "native-action-state", { runtimeId: runtime.id, key });
+    const after = ctx.piJournals();
+    const unchanged = before.size === after.size && [...before].every(([file, text]) => after.get(file) === text);
+    const readOnly = catalog.data.items.some(item => item.kind === "sessions" && !item.writable) && row.actions.length === 0;
+    const refused = !rename.ok && rename.code === "unimplemented" && !state.ok && state.code === "not-found";
+    return cell(24, name, readOnly && refused && unchanged ? "pass" : "fail",
+      `current saved session read-only ${readOnly}; rename refused without binding a key ${refused}; native journals unchanged ${unchanged}`);
+  } finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
 
 export function nativeUnavailable(n: number, name: string, refusal: { code?: string; error: string }): CellResult {

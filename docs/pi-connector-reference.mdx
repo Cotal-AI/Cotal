@@ -213,9 +213,12 @@ On an authenticated mesh, a managed pi seat running 0.84.3 or later can serve `n
 | `checkpoints` | Conversation points on that branch. They do not represent file snapshots or undo operations. |
 | `settings` | The configured automatic compaction and automatic retry flags from Pi's merged settings. Missing values are omitted. Only served when the embedded extension API provides `getSettings()`. |
 
-`native-action` offers `session-rename` for a fresh managed session after pi saves it. The session must be idle and the action must name the current session row. Reopened sessions are read-only here.
+These views are read-only. The session title is what the running Pi process sees. In Pi 0.84.3
+and 1.7.0, a second Pi process can rename the same journal without updating the running process's
+title. Pi's title setter cannot check the current saved title before writing, so Cotal does not
+offer a remote rename. Pi's own `/name` command is unchanged.
 
-Cotal offers no other native writes for Pi. Pi's resource reload can replace the Cotal extension.
+Pi's resource reload can replace the Cotal extension.
 `native-controls` does not expose host provider accounts, other configuration, tasks, permission
 rules, hooks, or rate limits. Use `usage` for context and cost, and `options` for `ask-before-tools`.
 

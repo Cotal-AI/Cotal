@@ -145,7 +145,7 @@ function cleanPersonaFile(runtime: PiRuntime): void {
 
 function createRuntime(
   config: AgentConfig, control: ReturnType<typeof controlFromEnv>, piVersion: string,
-  custody?: { id: string; cwd: string; fresh: boolean },
+  custody?: { id: string; cwd: string },
 ): PiRuntime {
   let runtime: PiRuntime | undefined;
   // The seat's one session setting, asking before tools (options.ts), held across reloads.
@@ -165,7 +165,6 @@ function createRuntime(
     host: () => runtime?.commandHost,
     context: () => runtime?.session,
     custody,
-    idle: () => runtime?.driver.nativeIdle === true,
   }) : undefined;
   const mesh = new MeshAgent(config, undefined, { commands: { ...commands, options, native } });
   const driver = new PiDriver(mesh);
@@ -254,7 +253,7 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
     // over that, so there the version is the copy's.
     const { VERSION } = await import("@earendil-works/pi-coding-agent");
     const custody = config.lifecycleUid && control && expectedSessionId && supervisedCwd
-      ? { id: expectedSessionId, cwd: supervisedCwd, fresh: freshManagedSession } : undefined;
+      ? { id: expectedSessionId, cwd: supervisedCwd } : undefined;
     runtime = createRuntime(config, control, VERSION, custody);
     runtimes.set(key, runtime);
   }

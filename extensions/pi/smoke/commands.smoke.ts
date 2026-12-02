@@ -42,10 +42,10 @@ async function checkNativeSettings(): Promise<void> {
   let current = id, hasGetter = false;
   let raw: unknown = { compaction: { enabled: false, other: "/private-value" }, retry: { enabled: true }, private: "private-value" };
   const ctx = { cwd, sessionManager: { getCwd: () => cwd, getSessionId: () => current, getSessionFile: () => file } } as unknown as ExtensionContext;
-  const host = { getCommands: () => [], setSessionName: () => {} };
+  const host = { getCommands: () => [] };
   const native = piNativeControls({
     host: () => hasGetter ? { ...host, getSettings: () => raw } : host,
-    context: () => ctx, custody: { id, cwd, fresh: false }, idle: () => true,
+    context: () => ctx, custody: { id, cwd },
   });
   native.bind(ctx);
   check("legacy pi does not advertise settings without the embedded getter", !native.kinds.has("settings"));
