@@ -109,7 +109,7 @@ Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-ce
 18. Jcode refuses native MCP reads.
 19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
 20. The current session's history pages one row at a time under one revision through the owner's prompt and the assistant's token. After a bash tool turn, history holds the reply and not the tool's output. No archive or fork action is served.
-21. On a qualified Jcode release, a fresh view is empty. Two fixture turns then give two paged conversation points without text, file data, actions, or another model request. Other releases refuse the view.
+21. On a qualified Jcode release, the managed seat can have a point from its readiness turn. Two fixture turns add two paged points and preserve earlier ids. The view carries no text, file data or actions, and the reads start no inference. Other releases refuse the view.
 22. Jcode reports memory, automatic review, and automatic judging as read-only status, without starting a turn. Native rules, hooks, accounts and limits reads are refused.
 23. A fresh Jcode session reports no Overnight run and the status read starts no model request.
 24. A read pinned to another runtime, a title that reads as a command, a link or two lines, and a rename during a turn are refused, and the saved title stays the same. Two owners race one rename key: one applies, the other is refused, and a second owner reads Jcode's new title back.
