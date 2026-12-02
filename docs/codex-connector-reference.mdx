@@ -300,6 +300,12 @@ A background process can exit without a notification. When the task list changes
 an earlier Tasks page is refused and the client must read from the first page again.
 A read Codex refuses or does not answer is `unavailable`, never an empty list.
 
+MCP sign-in is unavailable in Cloud Session. In Codex 0.172.0, the default OAuth callback listens
+on the agent's loopback address, which a browser on another computer cannot reach directly.
+Codex reports completion for the named attempt and thread, but a successful sign-in can change the
+MCP login state of other threads in the same Codex home. Cotal does not configure or forward
+Codex OAuth callbacks.
+
 ## Sandbox options
 
 A spawned Codex agent is woken by peer messages, which arrive when nobody is watching the
