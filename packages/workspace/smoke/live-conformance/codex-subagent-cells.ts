@@ -1,0 +1,47 @@
+import { setTimeout as sleep } from "node:timers/promises";
+import { cell, idle, nativeRead, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
+import { CODEX_HELD_TEST_WORKER } from "./mock-provider.js";
+
+const name = "native direct subagents";
+const fail = (reason: string) => cell(23, name, "fail", reason);
+
+export async function codexSubagentProof(peer: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const p = await ctx.respawn({ name: "codex-subagent-proof", launchOptions: { features: "{ multi_agent_v2 = true }" } });
+  const privateText = token("CODEX-DELEGATION");
+  try {
+    const first = await nativeRead(p, "tasks");
+    if (!first.ok || first.data.items.length) return fail("the fresh fixture has no empty Tasks view");
+    const child = { message: `Reply with ${privateText}`, task_name: CODEX_HELD_TEST_WORKER, fork_turns: "none" };
+    if (!await toolTurn(p, ctx, "spawn_agent", JSON.stringify(child))) return fail("the parent did not finish the native spawn turn");
+    if (!await until(() => p.nativeInput?.(CODEX_HELD_TEST_WORKER).some(request => request.last.startsWith("Message Type: NEW_TASK\n")) && idle(p), ctx.turnMs))
+      return fail("the native child never reached the fixture provider while its parent was idle");
+    return await ownedSubagentRow(p, peer, ctx, privateText, first.data.revision);
+  } finally { await p.mesh.despawn(p.seat); }
+}
+
+async function ownedSubagentRow(p: SeatProbe, peer: SeatProbe, ctx: RunCtx, privateText: string, firstRevision: string): Promise<CellResult> {
+  const before = p.providerSaw?.(0).length;
+  const running = await nativeRead(p, "tasks");
+  if (!running.ok) return fail(`Tasks did not answer (${running.code})`);
+  const visible = running.data.items[0];
+  if (running.data.items.length !== 1 || visible?.taskType !== "agent" || visible.state !== "running" ||
+      visible.scope !== "session" || visible.title !== "Subagent" || visible.actions.length || visible.description !== undefined ||
+      !/^[A-Za-z0-9_-]{32}$/.test(visible.id) || [privateText, CODEX_HELD_TEST_WORKER].some(text => JSON.stringify(running.data).includes(text)))
+    return fail("an active native direct subagent did not appear as a private read-only task");
+  const foreign = await nativeRead(peer, "tasks");
+  const isolated = foreign.ok && foreign.data.items.every(row => row.taskType !== "agent");
+  const quiet = before !== undefined && before === p.providerSaw?.(0).length;
+  if (!isolated || !quiet || running.data.revision === firstRevision) return fail("the Tasks read started inference, mixed roots, or did not change revision");
+  if (!await toolTurn(p, ctx, "interrupt_agent", JSON.stringify({ target: CODEX_HELD_TEST_WORKER }))) return fail("the disposable native worker did not settle");
+  for (const end = Date.now() + 8_000; Date.now() < end; await sleep(250)) {
+    const retired = await nativeRead(p, "tasks");
+    if (retired.ok && retired.data.items.length === 0 && retired.data.revision !== running.data.revision)
+      return cell(23, name, "pass", "owned active subagent shown with no native fields or action; other seat excluded; no inference on reads; row retired when its native turn ended");
+  }
+  return fail("the settled subagent stayed in Tasks");
+}
+
+async function toolTurn(p: SeatProbe, ctx: RunCtx, tool: string, json: string): Promise<boolean> {
+  const reply = await turnFor(p, p.harness.prompt("Use the native collaboration fixture tool.", `TOOL:collaboration.${tool}:${json}`), "TOOL-DONE", ctx.turnMs);
+  return reply.replied && !!await until(() => idle(p), ctx.turnMs);
+}

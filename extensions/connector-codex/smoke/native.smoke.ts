@@ -42,6 +42,7 @@ class FakeHost extends EventEmitter implements NativeHost {
   readonly cwd = CWD;
   busy = false;
   supportsCheckpoints = false;
+  supportsSubagentTasks = false;
   /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
   name: string | null = null;
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
@@ -296,6 +297,35 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
 }
 
 // ---- tasks, accounts, limits, hooks -------------------------------------------------------------
+{
+  let state = "active", childParent = THREAD, nextCursor: string | null = null;
+  const spawned = (id: string, status: string, parent = THREAD) => ({ id, parentThreadId: parent, status: { type: status },
+    source: { subAgent: { thread_spawn: { parent_thread_id: parent } } }, preview: "private-worker-prompt" });
+  const host = new FakeHost({ ...base(),
+    "thread/loaded/list": () => ({ data: [THREAD, "active-worker-id", "idle-worker-id", "foreign-worker-id"], nextCursor }),
+    "thread/list": () => ({ data: [spawned("active-worker-id", state, childParent), spawned("idle-worker-id", "idle")], nextCursor: null }),
+  });
+  const lane = laneFor(host);
+  const unqualified = await page(lane, "tasks");
+  check("tasks: unqualified builds do not ask for loaded threads", !host.calls.some(call => call.method === "thread/loaded/list") && !unqualified.items.some(r => r.taskType === "agent"));
+  host.supportsSubagentTasks = true;
+  const active = await page(lane, "tasks");
+  const rows = active.items.filter(r => r.taskType === "agent");
+  const query = host.calls.find(call => call.method === "thread/list")?.params;
+  check("tasks: bounded direct-child read projects only active spawned workers", rows.length === 1 && rows[0]?.title === "Subagent" && rows[0].state === "running" && rows[0].scope === "session" && !rows[0].actions.length &&
+    query?.parentThreadId === THREAD && query.limit === 100 && query.archived === false && Array.isArray(query.includedThreadIds) && query.includedThreadIds.includes("active-worker-id"));
+  check("tasks: active worker rows carry no native ids or prompts", valid(active) && !/active-worker-id|idle-worker-id|private-worker-prompt/.test(JSON.stringify(active)));
+  state = "idle";
+  const retired = await page(lane, "tasks");
+  check("tasks: idle transitions retire the worker and change the revision", active.revision !== retired.revision && !retired.items.some(r => r.taskType === "agent"));
+  childParent = "unrelated-parent";
+  const foreign = await read(lane, "tasks");
+  check("tasks: a loaded thread with a different parent refuses the read", !foreign.ok && foreign.code === "unavailable");
+  nextCursor = "another-loaded-page";
+  const wide = await read(lane, "tasks");
+  check("tasks: a partial loaded inventory refuses the read", !wide.ok && wide.code === "unavailable");
+}
+
 {
   let terminalOpen = true, cpuPercent = 1;
   const host = new FakeHost({ ...base(),

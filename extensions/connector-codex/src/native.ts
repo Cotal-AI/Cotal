@@ -33,6 +33,7 @@ import { NativeRefused, type NativeActRequest, type NativeDispatcher, type Nativ
 import type { NativeKind, NativeSessionRow } from "@cotal-ai/core";
 import { AppServerRpcError } from "./app-server.js";
 import { checkpointPage } from "./checkpoints.js";
+import { activeSubagentRows } from "./native-subagents.js";
 import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, sessionRow, settingRows, taskRows, type CodexHistoryItem } from "./native-rows.js";
 
 /** The kinds the Codex seat reads. */
@@ -47,6 +48,8 @@ export interface NativeHost {
   readonly thread: string | undefined;
   /** Whether this app-server build has the qualified turn summary view. */
   readonly supportsCheckpoints?: boolean;
+  /** Whether this app-server build has the qualified direct-worker inventory. */
+  readonly supportsSubagentTasks?: boolean;
   /** The seat's working directory, the thread's cwd. */
   readonly cwd: string;
   /** One read request to the seat's own app-server. An error answer throws. */
@@ -118,13 +121,14 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     },
     async tasks(q) {
       const live = host(), t = thread();
-      const [terminals, goal] = await Promise.all([
+      const [terminals, goal, subagents] = await Promise.all([
         live.nativeRequest("thread/backgroundTerminals/list", { threadId: t, limit: 100 }),
         live.nativeRequest("thread/goal/get", { threadId: t }),
+        activeSubagentRows(live, t, id => idOf("tasks:agent", id)),
       ]);
       if (host() !== live || live.thread !== t) throw new Error("the Codex thread changed during the tasks read");
-      const rows = taskRows(terminals, goal, (k, n) => idOf(`tasks:${k}`, n));
-      // A background process can exit without a native view notification. Bind pages to the rows.
+      const rows = [...taskRows(terminals, goal, (k, n) => idOf(`tasks:${k}`, n)), ...subagents];
+      // A background process or worker can end without a native view notification. Bind pages to the rows.
       return pageOf(rows, q, idOf(snapshot("tasks"), JSON.stringify([t, rows])));
     },
     async accounts() {
