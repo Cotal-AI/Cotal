@@ -1,13 +1,13 @@
 /**
  * The Hermes seat's native controls (SPEC 13.22, revision 11): the MCP servers, plugins and skills,
- * sessions, saved history and approval mode the gateway itself holds, read through the adapter's
+ * sessions, saved history, session delegations and approval mode the gateway itself holds, read through the adapter's
  * typed `native` request (plugin/cotal/native.py), and on a managed profile the owner's rename,
  * archive and unarchive of one of the seat's own sessions.
  *
  * The adapter answers native coordinates. This side turns them into closed rows and mints every id
  * the mesh sees as a keyed hash, so a session id, a server's configuration or a path never leaves the
  * seat. A kind Hermes holds no confirmable state for is not served: accounts, rate limits, rules,
- * hooks, tasks and checkpoints. No write is offered on an adopted profile, which is the operator's own.
+ * hooks and checkpoints. No write is offered on an adopted profile, which is the operator's own.
  */
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
@@ -17,6 +17,8 @@ import { NativeRefused, type NativeActRequest, type NativeDispatcher, type Nativ
 import { GatewayRefused, type BridgeServer } from "./bridge.js";
 
 const KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "settings"]);
+const TASK_KINDS: ReadonlySet<NativeKind> = new Set([...KINDS, "tasks"]);
+const TASK_STATES = ["running", "completed", "failed", "stopped", "unknown"] as const;
 const WRITES: ReadonlySet<NativeActionName> = new Set(["session-rename", "session-archive", "session-unarchive"]);
 /** A page stops short of the reply ceiling, so a page of long history rows still fits one reply. */
 const PAGE_BYTES = 160 * 1024;
@@ -124,6 +126,23 @@ function historyRows(data: Raw, id: Id, key: string): NativeRows["history"][] {
   });
 }
 
+function tasksPage(query: NativeReadQuery, data: Raw, id: Id): NativeReadPage {
+  const session = data.session;
+  const entries = list(data, "delegation");
+  if (session === null && entries.length === 0) return page(query, digest(["tasks", null]), []);
+  if (typeof session !== "string" || !session || session.length > 128 || entries.length > 128)
+    throw new Error("Hermes answered an invalid delegation snapshot");
+  const rows = new Map<string, NativeRows["tasks"]>();
+  for (const entry of entries) {
+    const state = TASK_STATES.find((value) => value === entry?.state);
+    if (!state || typeof entry?.key !== "string" || !entry.key || entry.key.length > 128 || rows.has(entry.key))
+      throw new Error("Hermes answered a malformed or duplicate delegation");
+    rows.set(entry.key, { id: id("task", session, entry.key), title: "Background delegation", scope: "session", taskType: "background", state, actions: [] });
+  }
+  const sorted = [...rows.values()].sort((a, b) => a.id.localeCompare(b.id));
+  return page(query, digest(["tasks", id("session", session), sorted]), sorted);
+}
+
 /** The seat's native dispatcher. `bridge` is read at each call. `managedProfile` says the gateway runs
  *  the profile the launch wrote, the only one whose sessions the owner may rename or archive. */
 export function hermesNative(bridge: () => BridgeServer | undefined, opts: { managedProfile?: boolean } = {}): NativeDispatcher {
@@ -194,6 +213,13 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
       if (out.next === undefined && offset + rows.length < (total as number)) return { ...out, next: String(offset + rows.length) };
       return out;
     },
+    async tasks(query) {
+      const live = bridge();
+      if (!opts.managedProfile || !live?.nativeTasks) throw new Error("the Hermes adapter does not serve tasks");
+      const data = await live.ask("native", { kind: "tasks" });
+      if (bridge() !== live || !live.nativeTasks) throw new Error("the Hermes adapter changed during the task read");
+      return tasksPage(query, data, id);
+    },
     async settings(query) {
       const rows = settingRows(await ask("native", { kind: "settings" }), id, scope);
       return page(query, digest(["settings", rows]), rows);
@@ -233,7 +259,7 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
   }
 
   return {
-    kinds: KINDS,
+    get kinds() { return opts.managedProfile && bridge()?.nativeTasks ? TASK_KINDS : KINDS; },
     ...(opts.managedProfile ? { actions: WRITES, act } : {}),
     watchNative(changed) {
       notify = changed;

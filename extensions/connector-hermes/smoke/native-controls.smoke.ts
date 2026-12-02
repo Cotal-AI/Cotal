@@ -26,12 +26,15 @@ const store = {
   ] as Session[],
   history: Array.from({ length: 5 }, (_, i) => ({ key: String(i + 1), role: i % 2 ? "assistant" : "user", text: i === 3 ? "x".repeat(5000) : `line ${i}\nnext\u0007`, at: 1_764_579_600 + i })),
   idle: true,
+  nativeTasks: false,
+  taskRead: { session: null, rows: [] } as { session: string | null; rows: Record<string, unknown>[] },
   acts: [] as Record<string, unknown>[],
   /** What the next native_act answers instead of the store's read-back. */
   lie: undefined as Record<string, unknown> | undefined,
 };
 const bridge = {
   idle: () => store.idle,
+  get nativeTasks() { return store.nativeTasks; },
   async ask(request: string, args: Record<string, unknown> = {}) {
     if (request === "native_act") {
       store.acts.push(args);
@@ -63,6 +66,7 @@ const bridge = {
         return { total: store.history.length, version: `${store.history.length}:9`, rows: store.history.slice(offset, offset + (args.limit as number)) };
       }
       case "settings": return { rows: [{ setting: "approval-mode", value: "manual" }] };
+      case "tasks": return store.taskRead;
     }
     throw new Error(`unexpected ${request} ${JSON.stringify(args)}`);
   },
@@ -182,5 +186,31 @@ const acts = store.acts.length;
 const refusedAdopted = await act(adopted, { action: "session-rename", revision: adoptedSessions.revision, resourceId: adoptedSessions.items[0]!.id as string, args: { title: "Mine" } });
 check("an adopted profile refuses every write unimplemented, and Hermes is never asked", !refusedAdopted.ok && refusedAdopted.code === "unimplemented" && store.acts.length === acts, refusedAdopted);
 check("ids differ between two seats: a row id is never a stable native name", adoptedSessions.items[0]!.id !== sessions.items[0]!.id);
+
+const missingTasks = await managed.read({ runtimeId: RID, kind: "tasks" }, budget(), caller());
+check("a legacy adapter does not serve tasks", !missingTasks.ok && missingTasks.code === "unimplemented", missingTasks);
+store.nativeTasks = true;
+const managedTasks = await read(managed, "catalog");
+const adoptedTasks = await read(adopted, "catalog");
+check("only the managed adapter may advertise read-only tasks", managedTasks.items.some((r) => r.kind === "tasks" && !r.writable) && !adoptedTasks.items.some((r) => r.kind === "tasks"));
+const emptyTasks = await read(managed, "tasks");
+check("no session has an explicit empty Tasks view", emptyTasks.items.length === 0 && !emptyTasks.nextCursor);
+store.taskRead = { session: "native-session", rows: [
+  { key: "native-running", state: "running", goal: "private objective" },
+  { key: "native-completed", state: "completed", summary: "private result" },
+] };
+const task1 = await read(managed, "tasks", { limit: 1 });
+const task2 = await read(managed, "tasks", { cursor: task1.nextCursor });
+const tasks = [...task1.items, ...task2.items];
+check("Tasks pages only closed rows without private details or native ids", task1.revision === task2.revision && !task2.nextCursor &&
+  tasks.map((r) => r.state).sort().join() === "completed,running" &&
+  tasks.every((r) => r.scope === "session" && r.taskType === "background" && (r.actions as unknown[]).length === 0) &&
+  !/native-session|native-running|native-completed|private/.test(JSON.stringify(tasks)), tasks);
+store.taskRead.session = "other-native-session";
+const retiredTask = await managed.read({ runtimeId: RID, kind: "tasks", cursor: task1.nextCursor }, budget(), caller());
+check("a cursor is refused after the native session changes", !retiredTask.ok && retiredTask.code === "failed-precondition", retiredTask);
+store.taskRead.rows[1] = store.taskRead.rows[0]!;
+const duplicateTask = await managed.read({ runtimeId: RID, kind: "tasks" }, budget(), caller());
+check("duplicate native task keys refuse the snapshot", !duplicateTask.ok && duplicateTask.code === "unavailable", duplicateTask);
 
 finish();

@@ -129,17 +129,19 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const catalog = await read(p, "catalog");
   if (!catalog.ok) return result(16, "native discovery", catalog.code === "unimplemented" && !process.env.COTAL_LIVE_STATIC_AUTH ? "not-served" : "fail", `${refusal(catalog)}: ${catalog.error}`);
   const kinds = catalog.data.items.map((i) => `${i.kind}${(i as { writable?: boolean }).writable ? "+w" : ""}`).join(",");
-  const reads = await Promise.all(["mcp", "extensions", "sessions", "settings"].map((k) => read(p, k)));
-  const declined = await Promise.all(["accounts", "limits", "rules", "hooks", "tasks", "checkpoints"].map((k) => read(p, k)));
+  const hasTasks = catalog.data.items.some((i) => i.kind === "tasks");
+  const reads = await Promise.all(["mcp", "extensions", "sessions", "settings", ...(hasTasks ? ["tasks"] : [])].map((k) => read(p, k)));
+  const declined = await Promise.all(["accounts", "limits", "rules", "hooks", "checkpoints", ...(hasTasks ? [] : ["tasks"])].map((k) => read(p, k)));
   const other = await ctx.connectOwner();
   let agrees = false;
   try {
     const again = await read({ ...p, mesh: other }, "catalog");
     agrees = again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items);
   } finally { await other.close(); }
-  const ok = kinds === "mcp,extensions,sessions+w,history,settings" && reads.every((r) => r.ok) && declined.every((r) => !r.ok && r.code === "unimplemented")
-    && agrees && flags?.nativeControls === true && flags?.nativeActions === true;
-  return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; four reads ${reads.map((r) => (r.ok ? r.data.items.length : refusal(r))).join("/")}; six kinds unimplemented ${declined.every((r) => !r.ok && r.code === "unimplemented")}; second owner ${agrees}; presence ${flags?.nativeControls}/${flags?.nativeActions}`);
+  const expected = `mcp,extensions,sessions+w,history,${hasTasks ? "tasks," : ""}settings`;
+  const refusedAll = declined.every((r) => !r.ok && r.code === "unimplemented");
+  const ok = kinds === expected && reads.every((r) => r.ok) && refusedAll && agrees && flags?.nativeControls === true && flags?.nativeActions === true;
+  return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; reads ${reads.map((r) => (r.ok ? r.data.items.length : refusal(r))).join("/")}; other kinds unimplemented ${refusedAll}; second owner ${agrees}; presence ${flags?.nativeControls}/${flags?.nativeActions}`);
 }
 
 async function admission(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
@@ -260,9 +262,29 @@ async function settingsAndWidening(p: SeatProbe, ctx: RunCtx): Promise<CellResul
   } finally { await asking.mesh.despawn(asking.seat).catch(() => {}); }
 }
 
-async function tasks(p: SeatProbe): Promise<CellResult> {
-  const r = await read(p, "tasks");
-  return result(23, "native tasks", !r.ok && r.code === "unimplemented" ? "not-served" : "fail", `tasks ${refusal(r)}: ${r.ok ? "" : r.error}`);
+async function tasks(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "native tasks";
+  const at = Date.now();
+  const first = await read(p, "tasks");
+  if (!first.ok) return result(23, name, first.code === "unimplemented" ? "not-served" : "fail", `${refusal(first)}: ${first.error}`);
+  if (!p.providerSaw) return result(23, name, "no-evidence", "a disposable delegation needs the scripted provider");
+  if (first.data.items.length || first.data.nextCursor || p.providerSaw(at).length) return result(23, name, "fail", "the fresh read was not empty and quiet");
+  const secret = token("DELEGATION");
+  const goal = `Return a short response. SLOW:18 ECHO:${secret}`;
+  const directive = `TOOL:delegate_task:${JSON.stringify({ goal })}`;
+  const turn = await call(p, "turn", { text: p.harness.prompt("Start a background delegation.", directive) });
+  if (!turn.ok) return result(23, name, "fail", `fixture turn ${refusal(turn)}: ${turn.error}`);
+  const find = (state: string) => until(async () => {
+    const r = await read(p, "tasks");
+    const row = r.ok && r.data.items.length === 1 ? r.data.items[0] : undefined;
+    if (row?.state !== state || row.scope !== "session" || row.taskType !== "background" || row.actions.length ||
+        row.title !== "Background delegation" || JSON.stringify(row).includes(secret) || !/^[A-Za-z0-9_-]{43}$/.test(row.id)) return undefined;
+    return row;
+  }, ctx.turnMs);
+  const running = await find("running");
+  const completed = await find("completed");
+  const same = running !== undefined && running.id === completed?.id;
+  return result(23, name, same ? "pass" : "fail", `fresh empty and quiet; opaque closed running row ${Boolean(running)}; completion with the same id ${same}`);
 }
 
 /** The owner's session writes on the managed profile, each observed in `state.db`. */
@@ -326,6 +348,6 @@ export const HERMES_NATIVE_CELLS: readonly Cell[] = [
   [20, "Hermes sessions and paged saved history", sessions],
   [21, "Hermes checkpoints not served; /yolo never listed", (p) => checkpoints(p)],
   [22, "Hermes approval mode read back; /yolo and remembering approvals refused", settingsAndWidening],
-  [23, "Hermes tasks not served", (p) => tasks(p)],
+  [23, "Hermes lists the current session’s background delegations", tasks],
   [24, "Hermes session writes land in state.db once; stale and foreign refused", writes],
 ];
