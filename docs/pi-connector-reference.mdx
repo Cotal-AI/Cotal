@@ -222,7 +222,10 @@ In Pi 1.7.0, changing automatic compaction or retry in Pi updates the profile. A
 setting can still override it. Pi sends no settings change notification to the extension for these
 switches. Read Settings again from the first page to see the running session's effective values.
 
-Pi's resource reload can replace the Cotal extension.
+After a local resource reload on Pi 0.84.3 or 1.7.0, use **Refresh** in Extensions and skills if an
+extension contributed new skills. Pi announces discovery before adding those skills to the running
+session and sends no separate completion event to the extension. Cotal does not offer remote reload.
+
 `native-controls` does not expose host provider accounts, other configuration, tasks, permission
 rules, hooks, or rate limits. Use `usage` for context and cost, and `options` for `ask-before-tools`.
 
