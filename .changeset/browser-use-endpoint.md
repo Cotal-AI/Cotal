@@ -1,5 +1,5 @@
 ---
-"@cotal-ai/browser-use": minor
+"@cotal-ai/browser-use": patch
 "@cotal-ai/cli": patch
 ---
 
