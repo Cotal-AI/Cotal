@@ -130,8 +130,8 @@ When the home holds a stack an earlier release started there, the folder starts 
 it. The home's stack keeps running and keeps its records, and commands in the folder reach the
 folder's own stack from then on. In such a folder,
 `up -f` and `up --restore` refuse `CONFLICT` before anything is written. Prepare the folder with
-`space create <space> --root .`, then repeat your manifest or restore command there. For a manifest, omit `--json` or `--plain` if you passed it. In the home folder
-itself, whose `.cotal` holds this machine's own records, prepare a separate project folder. Repeat your original startup command from the home folder with `--root <dir>` so relative input paths still refer to the same files. In a folder that is, or is in, a control directory, `up`
+`space create <space> --root .`, then repeat your manifest or restore command there. In the home folder
+itself, whose `.cotal` holds this machine's own records, prepare a separate project folder. Repeat your startup command from the home folder with `--root <dir>` so relative input paths still refer to the same files. In either case, omit `--json` or `--plain` when retrying a manifest launch; it supports neither output format. In a folder that is, or is in, a control directory, `up`
 refuses `CONFLICT` before anything is started or written and names the project folder to run it from. A home that already holds a stack an earlier release started
 there keeps starting it in place, and `up --root <dir>` from the home starts that prepared project.
 If a file occupies `.cotal` in the requested project, startup leaves it untouched. Use another prepared project or restore the project's `.cotal` directory before retrying.
