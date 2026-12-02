@@ -89,7 +89,7 @@ let lists = 0;
 // it, and a rejection or `supported: false` reason that names a native path.
 let storeId = "fixture-store-a", listGate: Promise<void> | undefined, listWaiters = 0, listFailure: string | undefined, listReason: string | undefined;
 const holdListings = () => { let open!: () => void; listWaiters = 0; listGate = new Promise<void>((r) => { open = r; }); return () => { listGate = undefined; open(); }; };
-const launches: { resume?: string; resumeFromHandle?: true; launchOptions?: Record<string, unknown> }[] = [];
+const launches: Pick<import("@cotal-ai/core").LaunchOpts, "resume" | "resumeFromHandle" | "resumeSource" | "launchOptions">[] = [];
 const ready = join(fx.dir, "ready"), sink = join(fx.dir, "sink"); writeFileSync(sink, "");
 const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: process.execPath, args: [resolve("implementations/manager/smoke/native-participant-child.mjs")], env: {
   PATH: process.env.PATH!, HOME: process.env.HOME!, TMPDIR: process.env.TMPDIR!, COTAL_HOME: process.env.COTAL_HOME!,
@@ -113,7 +113,7 @@ const probe: import("@cotal-ai/core").Connector = {
       if (o.resumeFromHandle && o.launchOptions?.resume !== undefined) throw new Error("saved-session fork source cannot be overridden");
       return { command: "", args: [] };
     }
-    launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, launchOptions: o.launchOptions });
+    launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, resumeSource: o.resumeSource, launchOptions: o.launchOptions });
     // A fork reads its source and writes only its own new session, as `--resume <id> --fork-session` does.
     if (o.resume !== undefined) writeFileSync(join(store, `fork-of-${o.resume}.jsonl`), readFileSync(transcript(o.resume)));
     return childLaunch(o);
@@ -121,7 +121,7 @@ const probe: import("@cotal-ai/core").Connector = {
 };
 // A connector without saved sessions or a seat-mode selector, whose launch records a plain resume.
 const plain: import("@cotal-ai/core").Connector = { kind: "connector", name: "sessions-plain", requires: ["node"], supportsResume: true,
-  buildLaunch: (o) => { launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, launchOptions: o.launchOptions }); return childLaunch(o); } };
+  buildLaunch: (o) => { launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, resumeSource: o.resumeSource, launchOptions: o.launchOptions }); return childLaunch(o); } };
 registry.register(probe); registry.register(plain);
 // A runtime that runs seats on this host but not as the pty runtime's local child.
 let paneSpawns = 0;
@@ -314,6 +314,9 @@ try {
   const forked = await call(launcher, "spawn", { name: "forker", cwd: project, events: false, resume: items[0]?.handle ?? "ncs1_missing-listing-row-000000000" }, 60000);
   cell("fork: a fresh handle is accepted", forked.kind === "answered" && forked.data.name === "forker", forked);
   cell("fork: the connector received the native id with host-only provenance, never the handle", launches.at(-1)?.resume === "native-session-alpha" && launches.at(-1)?.resumeFromHandle === true, launches.at(-1));
+  const source = launches.at(-1)?.resumeSource;
+  cell("fork: launch receives the approved directory, store and revision",
+    source?.cwd === cwd && source.store === "fixture-store-a" && source.revision === "rev-1" && Object.isFrozen(source), source);
   cell("fork: the seat joined the mesh", await until(() => existsSync(ready)));
   cell("fork: the source session's bytes are unchanged and the fork wrote its own file",
     sha(transcript("native-session-alpha")) === sourceHash && existsSync(join(store, "fork-of-native-session-alpha.jsonl")));
@@ -420,7 +423,7 @@ try {
   cell("old clients: only the preservation input and status output change, and new commands are additive",
     drifted.length === 0 && added.join(",") === "harness-sessions,set-limits", { drifted, added });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
-  cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined, { legacy, last: launches.at(-1) });
+  cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });
   if (legacySeat.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "plainer", lifecycleUid: legacySeat.data.lifecycleUid } }).catch(() => undefined);
   const noMode = launches.filter((l) => l.launchOptions?.["seat-mode"] === undefined).length;

@@ -1,7 +1,7 @@
 import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
 import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
@@ -714,9 +714,9 @@ export class SeatLaunch {
   /** Why a launch cannot run its seat mode or saved session, checked before anything is provisioned:
    *  a `launchOptions["seat-mode"]` the connector does not offer on this runtime is refused, and a
    *  `resume` that names an `ncs1_` handle is refused unless it resolves. A resolved handle is written
-   *  back to `opts.resume` as the session id it stands for; `opts` is the launch's own admitted copy.
-   *  A plain `resume` passes through unchanged. */
-  async sessionChoice(connector: Connector, runtime: Runtime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: { resolvedBinaries?: Readonly<Record<string, string>>; envAllow?: readonly string[] }, caller: EpCaller | undefined): Promise<string | undefined> {
+   *  back to `opts.resume` as the session id it stands for. The host fields carry its validated
+   *  source to the connector. A plain `resume` passes through unchanged. */
+  async sessionChoice(connector: Connector, runtime: Runtime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
     const modeRefused = seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries);
     if (modeRefused) return modeRefused;
     if (!isSessionHandle(opts.resume)) return undefined;
@@ -725,6 +725,7 @@ export class SeatLaunch {
     const resolved = await this.harnessSessions.resolve(opts.resume, { caller, connector, cwd, requestId: opts.served, ...harness });
     if ("refusal" in resolved) return resolved.refusal;
     opts.resume = resolved.sessionId;
+    harness.resumeSource = resolved.source;
     return undefined;
   }
 }

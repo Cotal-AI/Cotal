@@ -130,6 +130,9 @@ export interface LaunchOpts {
    * is the resolved native id. Connectors can enforce handle-specific fork constraints without
    * changing legacy id resumes. This field is not a request option and is never persisted. */
   resumeFromHandle?: true;
+  /** The source a local saved-session handle revalidated. A connector can check it again in the
+   * read that forks the transcript. Set by the Manager only, never on a request or in a retained launch. */
+  resumeSource?: SavedSessionSource;
   /** A carried {@link resume} (docs/design/resume-transfer.md section 7): the transcript was carried
    *  from another host and staged by the manager. `home` is the seat-private config home the manager
    *  created for this seat, `transcript` the staged copy the connector places into it, and `cwd` the
@@ -403,6 +406,13 @@ export interface SavedSessionInfo {
 export type SavedSessionList =
   | { supported: true; store: string; sessions: SavedSessionInfo[] }
   | { supported: false; reason: string };
+
+/** Host-local coordinates checked when a saved-session handle is redeemed. */
+export interface SavedSessionSource {
+  readonly cwd: string;
+  readonly store: string;
+  readonly revision: string;
+}
 
 export interface SavedSessionListOpts {
   /** The canonical directory whose sessions are listed. A connector lists only sessions recorded for
