@@ -1,5 +1,5 @@
 import type { NativeKind, NativeRow, NativeRows } from "@cotal-ai/core";
-import type { NativeDispatcher, NativeReadQuery } from "@cotal-ai/connector-core";
+import { oneLine, type NativeDispatcher, type NativeReadQuery } from "@cotal-ai/connector-core";
 import type { OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
 import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
@@ -101,7 +101,7 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
           (version === "2.4.3" && (ev.type.startsWith("session.revert.") ||
             (ev.data?.sessionID === session &&
-              (ev.type === "session.permissions" || ev.type === "session.archived" || ev.type === "session.unarchived")))));
+              (ev.type === "session.permissions" || ev.type === "session.archived" || ev.type === "session.unarchived" || ev.type === "session.renamed")))));
       const directory = deps.localDirectory?.();
       const local = version === "2.4.3" && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
@@ -119,16 +119,16 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
 
 type Get = (path: string) => Promise<unknown>;
 
-function nativeReaders(deps: Deps, header: Header, compactionSetting: boolean): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
+function nativeReaders(deps: Deps, header: Header, v243: boolean): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
     mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
       return extensions(header, plugins, skills);
     },
-    sessions: async (get) => sessionRows(header, deps, get),
+    sessions: async (get) => sessionRows(header, deps, get, v243),
     rules: async (get) => rules(header, await ownedSession(deps, get, ROUTES.rules[0])),
-    settings: async (get) => settings(header, await get(ROUTES.settings[0]), compactionSetting),
+    settings: async (get) => settings(header, await get(ROUTES.settings[0]), v243),
     accounts: async (get) => accounts(header, await get(ROUTES.accounts[0])),
   };
 }
@@ -206,19 +206,20 @@ function extensions(header: Header, plugins: unknown, skills: unknown): NativeRo
   return [...runtime, ...project].sort(byTitle);
 }
 
-async function sessionRows(header: Header, deps: Deps, get: Get): Promise<NativeRows["sessions"][]> {
+async function sessionRows(header: Header, deps: Deps, get: Get, v243: boolean): Promise<NativeRows["sessions"][]> {
   const row = await ownedSession(deps, get, ROUTES.sessions[0]);
   const clock = object(row.time);
   const updatedAt = time(clock.updated);
+  const title = v243 && typeof row.title === "string" ? oneLine(row.title.replace(/\p{C}+/gu, " "), 120) : "";
   return [{
-    ...sessionHeader(header, identity(row.id)), current: true,
+    ...sessionHeader(header, identity(row.id), title || undefined), current: true,
     state: time(clock.archived) !== undefined ? "archived" : deps.running() ? "active" : "saved",
     ...(updatedAt !== undefined && { updatedAt }),
   }];
 }
 
-function sessionHeader(header: Header, id: string) {
-  return header("sessions", id, "Current session", "session");
+function sessionHeader(header: Header, id: string, title = "Current session") {
+  return header("sessions", id, title, "session");
 }
 
 async function historyPage(deps: Deps, header: Header, get: Get, query: NativeReadQuery, generation: () => number) {

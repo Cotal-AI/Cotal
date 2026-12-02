@@ -17,7 +17,7 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | --- | --- |
 | `mcp` | Configured servers and their native connection state. No endpoints, commands, headers or authentication details. |
 | `extensions` | Plugins loaded by the private server and its discovered skills, kept separate. No install catalog or plugin source paths. |
-| `sessions` | The current seat's own OpenCode session with an opaque ID and a generic title. The seat does not enumerate earlier launches, unrelated sessions or other worktrees. |
+| `sessions` | The current seat's own OpenCode session with an opaque ID. On 2.4.3, the owner sees the native title on one line, up to 120 characters. A missing title and 2.0.20 use a generic label. The seat does not enumerate earlier launches, unrelated sessions or other worktrees. |
 | `history` | Text messages from the listed current session, newest first. It omits tool payloads, reasoning and native IDs. Read `sessions` first and pass its row ID as `resourceId`. The read refuses a running session or a view over the connector's 1,024-record bound. |
 | `accounts` | On a local static-auth seat, credential presence without identity or values. User-auth seats do not serve this kind because the execution host can share one credential profile across owners. An empty inventory does not establish that every provider is signed out. |
 | `rules` | Rules on the current session, without raw matchers or project-wide saved permissions. |
@@ -31,8 +31,9 @@ OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplem
 
 On OpenCode 2.4.3, a change to an MCP connection, skill inventory or configuration in the launch
 directory advances the native controls counter. Changes to rules, goals or listed jobs on the
-launch session also advance it, as does archiving or restoring that session in OpenCode. The hint
-tells the client to read again and carries no row data. Cotal does not offer archive or restore actions.
+launch session also advance it. Renaming, archiving or restoring that session in OpenCode advances
+it too. The hint tells the client to read again and carries no title or other row data. Cotal does
+not offer archive or restore actions.
 
 Session Rules stay read-only. The native update replaces the entire session ruleset without
 checking its revision. A stale edit can discard another client's changes.
