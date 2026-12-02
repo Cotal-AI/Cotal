@@ -200,12 +200,7 @@ function createRuntime(
           const sessionId = runtime?.session?.sessionManager.getSessionId().trim() || runtime?.sessionId?.trim();
           if (!sessionId) return { ok: false, reason: "Pi session is not ready" };
           const sessionFile = runtime?.session?.sessionManager.getSessionFile()?.trim() || undefined;
-          // Persist BEFORE raising the gate: persistSessionId throws on a failed session-state write,
-          // and a quiesce that answered { ok: false } after latching the gate would strand the seat
-          // (the manager never sends unquiesce for a refused quiesce). JS is single-threaded across
-          // this synchronous write and the gate raise, so nothing can start a turn between them.
-          persistSessionId(sessionId);
-          const gated = driver.quiesce();
+          const gated = driver.quiesce(() => persistSessionId(sessionId));
           if (!gated.ok) return gated;
           runtime.sessionId = sessionId;
           return { ok: true, sessionId, ...(sessionFile ? { sessionFile } : {}) };

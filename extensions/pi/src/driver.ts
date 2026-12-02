@@ -124,8 +124,10 @@ export class PiDriver {
   }
 
   /** Cooperative sleep gate: verify Pi and this driver have no turn, batch, take, or command in flight,
-   *  and no workflow turn or turn pull is held on the mesh side. */
-  quiesce(): { ok: true } | { ok: false; reason: string } {
+   *  and no workflow turn or turn pull is held on the mesh side. The synchronous checkpoint runs
+   *  only before a new latch, so a failed write leaves the gate down. */
+  quiesce(beforeLatch?: () => void): { ok: true } | { ok: false; reason: string } {
+    if (this._state === "shuttingDown") return { ok: false, reason: "driver is shuttingDown" };
     if (this.mesh.quiesced) return { ok: true };
     const turnRefusal = this.mesh.quiesceTurnRefusalReason();
     if (turnRefusal) return { ok: false, reason: turnRefusal };
@@ -135,6 +137,7 @@ export class PiDriver {
     if (this.batches.length > 0) return { ok: false, reason: "dispatched Cotal batch is still in flight" };
     if (this.taking) return { ok: false, reason: "role request take is in flight" };
     if (this.commandTaking || this.mesh.queuedCommands > 0) return { ok: false, reason: "owner command is in flight" };
+    beforeLatch?.();
     this.mesh.quiesce();
     return { ok: true };
   }

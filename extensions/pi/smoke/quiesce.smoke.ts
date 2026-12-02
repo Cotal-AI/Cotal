@@ -246,6 +246,8 @@ try {
   await handlers.get("agent_start")?.({}, makeCtx());
   await runtime.driver.flushPresence();
 
+  const quitState = `${JSON.stringify({ version: 1, sessionId, status: "quit" })}\n`;
+  writeFileSync(launch.sessionStatePath!, quitState);
   const midTurnQuiesce = await sendControl(launch.control, { op: "quiesce" });
   check(
     "mid-turn quiesce on Pi returns { ok: false, reason }",
@@ -256,6 +258,8 @@ try {
     "mid-turn quiesce refusal does not latch the quiesce gate",
     Boolean((runtime.mesh as unknown as { quiesced?: boolean }).quiesced) === false,
   );
+  const stateAfterRefusal = readFileSync(launch.sessionStatePath!, "utf8");
+  check("mid-turn quiesce refusal leaves the quit marker untouched", stateAfterRefusal === quitState, stateAfterRefusal);
 
   // End the turn and verify normal message delivery still works.
   turnIdle = true;
