@@ -257,7 +257,11 @@ command, URL or path leaves the seat. The catalog lists these kinds:
 | `history` | Text from the user and assistant messages of one session the latest `sessions` view names, oldest first. Tool calls, tool results, images and reasoning are not returned. A text longer than 4096 characters is cut and marked. |
 | `checkpoints` | On a managed Hermes 0.19.0 seat, up to 256 recent conversation points from the current idle session. Each point marks a stored assistant reply that ended normally after a user message. The view is unavailable if the active transcript has more than 4096 entries. It includes no message text or file snapshots and offers no actions. |
 | `settings` | Command approval mode, as the launch set it. On managed Hermes 0.19.0, also shows whether the current operator session has automatic context compression enabled. Both values are read-only. |
-| `tasks` | On a managed Hermes 0.19.0 seat, the current session's running and recently finished background delegations. Reads return state and opaque ids. No goals, output, or actions are returned. |
+| `tasks` | On a managed Hermes 0.19.0 seat, the current session's running and recently finished background delegation batches. One batch can contain several workers. Reads return state and opaque ids, with no goals, output or actions. |
+
+Tasks has no Stop button. Hermes's native child interrupt accepts a live worker id and does not
+accept the batch id that the Tasks row represents. The native session interrupt can affect more
+than one delegation, so it is not used for a row.
 
 Automatic context compression is shown only while Hermes has an agent loaded for the current
 operator session. A profile edit appears after the next turn applies it. Reading the setting starts
