@@ -96,6 +96,7 @@ export const CREDENTIAL_LIFETIMES: Record<CredentialKind, CredentialLifetimePoli
   provisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "setup/spawn provisioning window only" },
   deprovisioner: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "target-pinned teardown window only" },
   "retirement-requester": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one despawn's retirement request window; request+reply only" },
+  "presence-keeper": { class: "one-shot", defaultTtlSeconds: 60 * 60, note: "one sleeping agent's presence-key heartbeat window; confined by JWT to one <owner>.<actor> key while the holding manager/authority checks lifecycle ownership, writes `asleep`, re-mints before expiry, and closes/revokes before wake or handoff" },
   "lifecycle-executor": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one static lifecycle operation's 13.1 state-write window (activation / terminal / renewal ledger append)" },
   "endpoint-serve-executor": { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "one endpoint registration/serve-mint window (13.1 epgate CAS + epcred stage/revoke + eprepair cursor for one (endpoint, instanceId))" },
   operator: { class: "one-shot", defaultTtlSeconds: FIVE_MINUTES, note: "send/dm/join/probe-style operator command" },
@@ -512,6 +513,15 @@ export interface MintOpts {
      *  `handle` target, so the grant pins it: a leaked requester cannot be re-aimed. */
     target: { owner: string; actor: string; lifecycleUid: string };
   };
+  /** `presence-keeper` profile only: the `{owner, actor, lifecycleUid}` pin for one sleeping
+   *  agent's presence key. REQUIRED for that profile (it throws without one); ignored by every
+   *  other. `owner` and `actor` derive the single `$KV.cotal_presence_<space>.<owner>.<actor>`
+   *  publish row, while `lifecycleUid` is syntax-validated on the mint pin. Because the broker JWT
+   *  neither inspects KV headers/payloads on that key nor binds `lifecycleUid`, verifying the
+   *  `asleep` table or current lifecycle head before minting, writing `status: "asleep"`, re-minting
+   *  before expiry, and closing/revoking the keeper before wake or handoff are enforced by the
+   *  holding Manager and authority. */
+  presenceKeeper?: { owner: string; actor: string; lifecycleUid: string };
   /** `lifecycle-executor` profile only (the static §13.1 executor): the ONE incarnation
    *  whose lifecycle-state keys this credential may write — the head `lifecycle.<owner>.<actor>`,
    *  the reservation `uid.<lifecycleUid>`, the gate `gate.<lifecycleUid>`, the ledger family
