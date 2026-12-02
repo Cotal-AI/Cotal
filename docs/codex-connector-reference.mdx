@@ -334,6 +334,9 @@ native version check protects the profile config file. A project can replace the
 without changing that file's version. Reloading can then change another thread's server while
 the selected server stays connected.
 
+Extensions is unavailable if Codex reports a plugin marketplace load error. The owner read does
+not include the marketplace path or error details.
+
 Skills are read-only in Cloud Session. Codex 0.172.0 stores enable and disable settings for a path
 in the Codex home. It can accept a write after the skill is removed, and a replacement at that
 path inherits the setting. The catalog can show a skill as disabled while an already attached

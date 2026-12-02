@@ -288,6 +288,14 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("extensions: Codex's system skills are builtin skills, enabled, profile scope",
     skills.length === 6 && skills.every((s) => s.origin === "builtin" && s.enabled === true && s.scope === "profile"), skills.map((s) => s.title));
   check("extensions: no skill or plugin path reaches the row", leaks(out).length === 0, leaks(out));
+  const lane = laneFor(host);
+  host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [] });
+  const healthy = await page(lane, "extensions");
+  check("extensions: a healthy empty plugin inventory still returns skills", healthy.items.length === 6 && healthy.items.every(r => r.category === "skill"));
+  host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [{ marketplacePath: CWD, message: "private fixture error" }] });
+  const broken = await read(lane, "extensions");
+  check("extensions: a marketplace load failure refuses the inventory without private details", !broken.ok && broken.code === "unavailable" &&
+    !leaks(broken).length && !JSON.stringify(broken).includes("private fixture error"));
 }
 
 // ---- sessions and history ------------------------------------------------------------------------
