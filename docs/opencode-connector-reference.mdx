@@ -30,8 +30,11 @@ The existing Build and Plan options, model switching, prompt approvals and sessi
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
 On OpenCode 2.4.3, a change to an MCP connection, skill inventory or configuration in the launch
-directory advances the native controls counter. A goal or listed job change on the launch session
-also advances it. The hint tells the client to read again and carries no configuration or row data.
+directory advances the native controls counter. Changes to rules, goals or listed jobs on the
+launch session also advance it. The hint tells the client to read again and carries no row data.
+
+Session Rules stay read-only. The native update replaces the entire session ruleset without
+checking its revision. A stale edit can discard another client's changes.
 
 Automatic compaction uses the highest-priority document that sets `compaction.auto`. When no
 document sets it, Settings omits the row. This read does not change automatic or manual compaction.
