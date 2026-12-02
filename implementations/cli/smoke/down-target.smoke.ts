@@ -937,6 +937,9 @@ try {
       check(`down --${flag} --space sb in another stack's folder refuses CONFLICT, naming sb's root, this folder's stack, and \`${again}\` from sb's root`,
         r.error?.code === "CONFLICT" && Boolean(r.error.message?.includes(elsewhere)) && Boolean(r.error.message?.includes("this folder's stack is sa")) && [again, `pnpm ${again}`].some((command) => r.error?.remedy === `run \`${command}\` from ${sb}`), r);
     }
+    const previewUnknown = await bareDownIn(sa, { space: "nosuch", "dry-run": true, json: true });
+    check("a preview for an unknown project keeps the requested space and output options",
+      previewUnknown.error?.code === "CONFLICT" && previewUnknown.error.remedy === 'locate the project folder for space "nosuch", then repeat the original preview there with the same options', previewUnknown);
     const unknown = await bareDownIn(sa, { space: "nosuch", yes: true });
     check("a --space no local stack holds names this folder's stack and the step to stop it",
       unknown.error?.code === "CONFLICT" && Boolean(unknown.error.message?.includes("--space nosuch is not this folder's stack")) && Boolean(unknown.error.remedy?.includes("drop --space to stop sa here")), unknown);
