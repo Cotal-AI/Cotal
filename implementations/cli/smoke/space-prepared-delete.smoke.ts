@@ -461,8 +461,11 @@ for (const fix of [[], ["--fix"]]) {
 {
   const shared = mkdtempSync(join(home, "dash-open-"));
   for (const [i, space] of ["-open-a", "-open-b"].entries()) {
-    const added = run(["space", "add", "--mode", "open", "--server", `nats://127.0.0.1:${43028 + i}`, "--root", ".", "--force", "--yes", "--", space], shared);
-    check(`rig: register ${space} at the shared root`, added.status === 0, shown(added));
+    // A current add refuses this spelling; doctor must still diagnose an existing registration.
+    const server = `nats://127.0.0.1:${43028 + i}`;
+    const added = run(["space", "add", "--mode", "open", "--server", server, "--root", ".", "--force", "--yes", "--", space], shared);
+    check(`space add still refuses a new registration named ${space}`, added.status === 1 && added.stderr.includes('starts with "-"'), shown(added));
+    writeFileSync(join(env.COTAL_HOME, "meshes", `${spaceSegment(space)}.json`), JSON.stringify({ space, root: shared, server, origin: "manual", mode: "open", unchecked: true, ts: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
   }
   const ambiguous = run(["doctor", "auth", "--json"], shared);
   const command = /`cotal (doctor auth --space=(-open-[ab]) --json)`/.exec(ambiguous.envelope?.error?.remedy ?? "");
