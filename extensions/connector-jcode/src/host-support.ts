@@ -1,5 +1,6 @@
 // Host support moved verbatim from host.ts: timing bounds, the bridge-recovery classifier, the seat home,
 // MCP config, relay server and env scrub. host.ts re-exports the public names so importers keep their paths.
+import { execFile } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, openSync, closeSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
@@ -32,6 +33,14 @@ export const RUN_ACCEPT_WINDOW_MS = 10_000;
  *  down the broken tree spends it too. Exported so a test waiting on a recovery step allows the
  *  host the same window instead of a shorter guess. */
 export const BRIDGE_RECOVERY_WINDOW_MS = 60_000;
+
+/** The SDK names the bridge crate, not the launched Jcode release. Only the qualified releases
+ *  serve the marked history view. Probe the same binary without waiting past the launch budget. */
+export function qualifiedJcodeHistory(binary: string, remaining?: number): Promise<boolean> {
+  return new Promise((resolve) => execFile(binary, ["--version"], {
+    env: { ...noCotalEnv(), JCODE_NO_AUTO_UPDATE: "1" }, timeout: Math.min(2_000, remaining ?? 2_000), maxBuffer: 4096,
+  }, (error, stdout) => resolve(!error && /^jcode v(?:0\.99\.0|1\.3\.2)(?: \([0-9a-f]+\))?$/.test(stdout.trim()))));
+}
 
 export function readinessTurnTimeoutMs(): number {
   const raw = process.env.COTAL_JCODE_READINESS_TIMEOUT_MS?.trim();

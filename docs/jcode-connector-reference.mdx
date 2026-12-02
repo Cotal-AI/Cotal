@@ -315,6 +315,7 @@ other Jcode process or daemon to do so.
 | --- | --- |
 | `sessions` | The saved sessions of the seat's private Jcode home in the seat's folder, with Jcode's titles. The session the seat runs comes first, as `active` and `current`. An archived session reads `archived`. |
 | `history` | The user and assistant messages of the session the seat runs, in Jcode's order. Tool output is not returned. A message longer than 4096 characters is cut and marked. |
+| `checkpoints` | On Jcode 0.99.0 and 1.3.2, the idle session's latest 256 confirmed conversation points, newest first. Only final assistant replies with Jcode's recorded completion statistics count. The read refuses a transcript over 4096 messages. |
 | `extensions` | The skills Jcode has loaded, as `skill` rows: `project` for a skill under the folder's `.jcode/skills`, `profile` otherwise. A description that holds a link, an address or a path is left out. Served only while Jcode's bridge advertises `runtime_commands`. |
 | `settings` | Whether memory, automatic review, and automatic judging are enabled for the running session. This read-only view uses explicit `status` calls on an idle seat with `runtime_commands`. It starts no turn and returns no activity or profile details. |
 | `tasks` | The attached idle session's latest recorded Overnight run, from an explicit `overnight status` read with `runtime_commands`. No run gives an empty view. A cancellation request reads `unknown` until Jcode reports a final state. The view offers no actions. |
@@ -339,13 +340,15 @@ session is renamed or compacted, when the seat runs a new session after a recove
 own native actions and on the `rename`, `rewind` and `compact` commands. Jcode tells no other
 connection about its changes, so read again to see a change made outside the seat.
 
-The seat serves no `mcp`, `checkpoints`, `accounts`, `limits`, `rules` or `hooks` view:
+Conversation points carry no text, message number, usage, or file data. They offer no actions.
+Jcode's existing `rewind` command still takes a visible message number.
+
+The seat serves no `mcp`, `accounts`, `limits`, `rules` or `hooks` view:
 
 - `jcode mcp list` reports configuration, including servers that cannot connect. Jcode 0.99.0 and
   1.3.2 do not expose live MCP status through the seat's Harness API. The MCP diagnostic requires
   separate debug control, which the seat does not use. A managed seat configures only its Cotal
   server.
-- Jcode's rewind works by message number and keeps no checkpoint list. Use the `rewind` command.
 - Jcode's `auth` reads every provider credential on the host, not one seat's account, and its
   `subscription` read may contact the provider.
 - The bridge has no permission rule or hook view.
