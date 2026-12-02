@@ -189,7 +189,7 @@ and says no supported command removes the record if the host is gone. The row st
 stays `partial`. When a partial read suggests asking one manager, the command keeps the original
 space, broker, roster view and output format. A successful retry covers only that manager.
 
-`--slots --wide` is refused: `--slots` lists durable static slot rows, `--wide` prints live seat facts, and the two answer different questions. Across a multi-manager scatter, `--slots` prints each manager's rows under its own instance header, the same way the plain `ps` scatter does. On an open or user-auth space, `--slots` refuses and shows how to run the same read without `--slots`.
+`--slots --wide` is refused: `--slots` lists durable static slot rows, `--wide` prints live seat facts, and the two answer different questions. Across a multi-manager scatter, `--slots` prints each manager's rows under its own instance header, the same way the plain `ps` scatter does. On an open or user-auth space, `--slots` refuses and shows how to read live seats instead. If local selection supplied the space, the retry names it so changing the selection does not redirect the read.
 
 A revision-32 manager also supports a bounded native `slots` query through
 `endpoint invoke manager slots --on <instance> --args '{"names":["worker"],"includeRetired":true}'`.

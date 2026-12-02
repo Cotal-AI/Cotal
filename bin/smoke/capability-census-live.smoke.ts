@@ -100,12 +100,17 @@ try {
     check(`every request ${label} issued matches its owner rows and its case`, problems.length === 0, problems);
   }
   const openMgrId = (mgr as unknown as { managerInstanceId: string }).managerInstanceId;
+  const implicit = await cotal("ps", "--slots", "--json");
+  const retry = /`cotal (ps [^`]+)`/.exec(JSON.parse(implicit.output).error?.remedy ?? "")?.[1];
   const other = join(root, "other-project");
   mkdirSync(other);
   const prepared = await cotalAt(other, "space", "create", "otheraudit");
   const selected = await cotalAt(other, "use", "otheraudit");
   const wrongRoster = await cotalAt(other, "ps");
   check("bare ps hits the selected space, not the running census space", prepared.status === 0 && selected.status === 0 && wrongRoster.status === 2 && wrongRoster.output.includes("Mesh: otheraudit"), { prepared, selected, wrongRoster });
+  const retried = retry ? await cotalAt(other, ...retry.split(" ")) : undefined;
+  check("following the implicit slot refusal still lists the original manager after selecting another space",
+    implicit.status === 2 && retried?.status === 0 && JSON.parse(retried.output).target?.space === SPACE && retried.output.includes(openMgrId));
   for (const extra of [[], ["--on", openMgrId, "--plain"]] as const) {
     const selectors = [...extra, "--space", SPACE, "--server", SERVER];
     let result: { status: number | null; output: string } | undefined;

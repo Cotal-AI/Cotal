@@ -736,8 +736,9 @@ function psRerun(v: FlagValues<typeof psFlags>, slots = false): string {
   return command ? codeSpan(command) : "the same command";
 }
 
-function liveSeatsRemedy(v: FlagValues<typeof psFlags>): string {
-  return `run ${psRerun(v)} without --slots to list live agents`;
+function liveSeatsRemedy(v: FlagValues<typeof psFlags>, resolvedSpace: string | undefined): string {
+  const target = v.space === undefined && v.server === undefined ? { ...v, space: resolvedSpace } : v;
+  return `run ${psRerun(target)} without --slots to list live agents`;
 }
 
 /** Surface an unusable local stack journal when `ps` fails against the local stack or its saved broker address. */
@@ -1096,7 +1097,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
   if (command === "slots" && (t.mode === "open" || t.mode === "user"))
     throw new CommandFailure("refused", "UNSUPPORTED", "--slots applies only to static-auth spaces; open and user-auth managers own no durable static slot rows", {
       target: on !== undefined ? { space: t.space, scope: "manager", managerInstanceId: on } : { space: t.space, scope: t.auth.bearer ? "manager" : "all-managers" },
-      remedy: liveSeatsRemedy(v),
+      remedy: liveSeatsRemedy(v, t.space),
     });
   // A pin the registry does not list is refused at once, as spawn refuses it; only a registered manager is waited on.
   if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on);
@@ -1285,7 +1286,7 @@ async function readYourManagers(v: ConnectFlags & FlagValues<typeof psFlags>, co
     if (space !== undefined) recordOperationSpace(space);
     throw new CommandFailure("refused", "UNSUPPORTED", "--slots applies only to static-auth spaces; open and user-auth managers own no durable static slot rows", {
       target: { space: space ?? null, scope: "your-managers" },
-      remedy: liveSeatsRemedy(v),
+      remedy: liveSeatsRemedy(v, space),
     });
   }
   const { space, mode, instances } = await askYourManagers(cliControl, v, command, managers);
