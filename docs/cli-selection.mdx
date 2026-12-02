@@ -1052,7 +1052,7 @@ its last snapshot and is named in a `CATALOG_UNAVAILABLE` warning, so the result
 when no account could be refreshed, `sync` exits 2. If every provider explicitly rejected its cached session,
 it reports `AUTH_REQUIRED` and asks you to sign in again. Other failures, including a mix of session
 rejections and outages, report `DEPENDENCY_UNAVAILABLE`.
-If you selected an account with `--idp`, the suggested retry refreshes only that account.
+When every refresh fails, the printed retry keeps your account selection and any `--json` or `--plain` flag. It works without a global CLI.
 
 The registry is updated under the same lock that guards the catalog cache, so a command never lists
 a discovered space set that another command is still writing. The cache records a fetched snapshot
