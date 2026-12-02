@@ -42,9 +42,17 @@ console.log(`  jcode: ${version.stdout.trim()}`);
 const { check, finish } = createSuite();
 const root = mkdtempSync(join(tmpdir(), "jcode-native-live-"));
 const home = join(root, "home"), cwd = join(root, "work");
-mkdirSync(home);
-mkdirSync(join(cwd, ".jcode", "skills", "native-live-skill"), { recursive: true });
-writeFileSync(join(cwd, ".jcode", "skills", "native-live-skill", "SKILL.md"), "---\nname: native-live-skill\ndescription: A skill the native controls list.\n---\n\nDo nothing.\n");
+const skillFixtures = [
+  { name: "native-agents-skill", path: join(cwd, ".agents", "skills"), scope: "project" },
+  { name: "native-claude-skill", path: join(cwd, ".claude", "skills"), scope: "project" },
+  { name: "native-live-skill", path: join(cwd, ".jcode", "skills"), scope: "project" },
+  { name: "native-profile-skill", path: join(home, "skills"), scope: "profile" },
+  { name: "native-foreign-skill", path: join(root, "other-work", ".agents", "skills"), scope: "absent" },
+];
+for (const { name, path } of skillFixtures) {
+  mkdirSync(join(path, name), { recursive: true });
+  writeFileSync(join(path, name, "SKILL.md"), `---\nname: ${name}\ndescription: An inert fixture skill.\n---\n\nDo nothing.\n`);
+}
 const RID = "jcode-native-live-runtime";
 const json = (v: unknown) => JSON.stringify(v);
 /** A page as the suite reads it: every kind's rows, with the fields the checks look at. */
@@ -146,9 +154,22 @@ try {
   const foreign = await read("history", { resourceId: theirs.id });
   check("another session's history is unavailable, not an empty page", !foreign.ok && foreign.code === "unavailable", foreign);
 
+  const skillRequest = { req: "runtime_command", session_id: session.session_id, command: "skills" };
+  const native = await seat.request(skillRequest as unknown as Parameters<typeof seat.request>[0]) as unknown as {
+    ev?: string; data?: { skills?: { name: string; path: string }[] };
+  };
+  const nativePaths = new Map(native.data?.skills?.map((row) => [row.name, row.path]));
+  check("the installed Jcode reports each selected project and profile skill at its native path, but no foreign skill",
+    native.ev === "runtime_command_result" && skillFixtures.every(({ name, path, scope }) =>
+      scope === "absent" ? !nativePaths.has(name) : nativePaths.get(name) === join(path, name, "SKILL.md")),
+    skillFixtures.map(({ name, path }) => [name, nativePaths.get(name) === join(path, name, "SKILL.md")]));
   const skills = await read("extensions");
-  check("the project skill is listed as a project skill, without its path",
-    skills.ok && json(skills.data.items.map((r) => [r.title, r.scope, (r as { category: string }).category])) === json([["native-live-skill", "project", "skill"]]) && !json(skills).includes(root), skills);
+  const projected = new Map(skills.ok ? skills.data.items.map(row => [row.title, row]) : []);
+  check("each Jcode skill retains its project or profile scope without paths or actions",
+    skills.ok && skillFixtures.every(({ name, scope }) => scope === "absent" ? !projected.has(name) :
+      projected.get(name)?.scope === scope && projected.get(name)?.category === "skill" && !projected.get(name)?.actions.length) &&
+      !json(skills).includes(root) && !json(skills).includes("SKILL.md"),
+    skillFixtures.map(({ name }) => [name, projected.get(name)?.scope ?? "absent"]));
 
   const before = await titles();
   const refused = await act(view, mine.id, "/compact");
