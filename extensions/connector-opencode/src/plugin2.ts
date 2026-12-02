@@ -14,16 +14,11 @@
  * differ from 1.x's (`{data:...}` wrapping, no `prompt_async`).
  */
 import { randomUUID } from "node:crypto";
-import { isAbsolute } from "node:path";
 import { loadAgentFile, principalKey, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
 import {
-  configFromEnv,
-  controlFromEnv,
-  eventPlaneArmed,
   hasIdentity,
   MeshAgent,
   formatInjection,
-  scrubLaunchMaterial,
   briefing,
   registerOnceExit,
   AguiEmitter,
@@ -56,10 +51,10 @@ import { opencodeNative2 } from "./native2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
-import { continuationTargetFromEnv, lookupSession, resolveContinuation, resolveManagedSession, sessionStatePathFromEnv } from "./session-continuation.js";
+import { resolveManagedSession } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
-import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
+import { opencode2Launch, resolveOpencode2Root } from "./opencode2-launch.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -171,52 +166,15 @@ function closeRunOutOfBand(events: AguiEmitterHolder<Merged<OpenCode2Record>> | 
   return events.closeRun(Date.now());
 }
 
-/** OpenCode's default location is also the location the connector reads for its MCP inventory. */
-async function createRootSession(api: OpenCodeApi, title: string) {
-  const { data } = await api<{ data?: { id?: string; location?: { directory?: unknown } } }>(
-    "/api/session", { method: "POST", body: JSON.stringify({ title }) }, 10_000,
-  );
-  const directory = data?.location?.directory;
-  return { id: data?.id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined };
-}
-
-/** A session the launch asked to continue or reopen: GET the recorded id in this seat's store and
- *  adopt it. A miss throws. It never creates a different session. A launch that named nothing
- *  creates the root session, which is the only create path. */
-async function resolveRootSession(api: OpenCodeApi, title: string) {
-  const target = continuationTargetFromEnv();
-  if (!target) return createRootSession(api, title);
-  return resolveContinuation(
-    target,
-    async (id) => {
-      const found = await lookupSession<{ data?: { id?: string; location?: { directory?: unknown } } } | undefined>(
-        (path) => api(path, undefined, 10_000),
-        (sid) => `/api/session/${encodeURIComponent(sid)}`,
-        id,
-      );
-      if (found?.data?.id !== id) return undefined;
-      const directory = found.data?.location?.directory;
-      return { id, directory: typeof directory === "string" && isAbsolute(directory) ? directory : undefined };
-    },
-  );
-}
-
 /** Validate and register one session before queuing its agent start. */
 async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>> {
-  const config = configFromEnv();
-  // Read before anything is queued, so an unreadable COTAL_EVENTS refuses with nothing started.
-  const eventsArmed = eventPlaneArmed(config);
-  // The control endpoint and state path, read BEFORE the scrub (their tokens ride the launch
-  // material; same ordering as 1.x).
-  const control = controlFromEnv();
-  const tuiEndpoint = tuiEndpointFromEnv();
-  scrubTuiEndpoint();
-  const sessionStatePath = sessionStatePathFromEnv();
-  // Both readers of the launch material have now read it (the same rule as 1.x — see plugin.ts).
-  scrubLaunchMaterial();
-  config.connector = "opencode";
   const { serverUrl, serverAuth } = serverAddress();
+  const launch = opencode2Launch(serverUrl);
+  const { config, eventsArmed, control, tuiEndpoint, sessionStatePath } = launch;
   const opencodeApi = privateOpenCodeApi(serverUrl, serverAuth);
+  const reattaching = launch.root !== undefined;
+  let reloadNeedsIdle = reattaching;
+  const launchPrompt = launch.bootSent ? undefined : process.env.COTAL_OPENCODE_PROMPT?.trim() || undefined;
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
   const modelReady = (async () => {
@@ -247,15 +205,16 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     version: process.env.COTAL_OPENCODE_VERSION,
     signal: controller.signal,
     profileOwned: !config.userAuth,
+    header: launch.header,
     localDirectory: () => createdDirectory,
-    // Use the create reply, never a session id seen on the event stream.
+    // Use the verified launch-owned root, never a session id seen on the event stream.
     session: () => createdSession,
     sessionReady: () => sessionReady.then(() => createdSession),
-    running: () => execution !== undefined,
+    running: () => execution !== undefined || reloadNeedsIdle,
   });
   const agent = new MeshAgent(config, undefined, {
     commands: { ...commands.dispatcher, ...(modes && { options: modes.dispatcher }), native: native.dispatcher },
-    naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt: process.env.COTAL_OPENCODE_PROMPT }),
+    naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt }),
   });
 
   const asks = opencode2Asks({ desk: () => agent.prompts, warn: log, send: askSender(opencodeApi), session: () => sessionID });
@@ -352,7 +311,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // The operator's --prompt (`buildLaunch` in extension.ts), held until the boot task below opens
   // the gate. `bootPending` mirrors plugin.ts's own predicate: the text outlives a failed attempt,
   // only `drive` clears it, and only once the submission has landed.
-  let bootPrompt = process.env.COTAL_OPENCODE_PROMPT?.trim() || undefined;
+  let bootPrompt = launchPrompt;
   let bootReady = false;
   const bootPending = (): boolean => bootReady && bootPrompt !== undefined;
 
@@ -383,7 +342,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   let turnEnd: Promise<void> | undefined; // the last out-of-band close, whose position read must answer before a next turn
 
   async function ensureSession(): Promise<string | undefined> {
-    return sessionID ?? (await sessionReady);
+    return (reattaching ? createdSession : sessionID) ?? (await sessionReady);
   }
 
   const safeStatus = async (status: PresenceStatus, activity?: string): Promise<void> => {
@@ -410,6 +369,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return;
     const id = await ensureSession();
     if (!id) return; // no visible session yet — the boot task above retries via sessionReady
+    if (reloadNeedsIdle) {
+      if (!await confirmSessionIdle2(opencodeApi, id).catch(() => false)) return;
+      reloadNeedsIdle = false;
+    }
     await turnEnd;
     if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return; // rechecked after the await, same reason as plugin.ts's `drive`
     // The floor: while boot text exists and its gate is closed, nothing else goes out (the 1.x
@@ -475,6 +438,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     briefed = true;
     const endAtSend = ended;
     const unorderedAtSend = unorderedEnds;
+    if (boot !== undefined) launch.bootSent = true;
     // The turn can end before this POST answers: the event stream is a separate transport. The boot
     // text, run turns and persona it carries settle only on the answer, so until then no second
     // submission starts and `completeTurn` waits before it drives; either would send them again.
@@ -557,7 +521,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     if (!positioned(ev)) unorderedEnds += 1;
     if (replayed(ev, ended) || (execution === "running" && replayed(ev, started))) return;
     ended = ev.durable;
-    if (execution !== "running") return;
+    if (execution !== "running") {
+      if (reloadNeedsIdle) void drive();
+      return;
+    }
     execution = undefined;
     asks.turnEnded();
     // OpenCode records no `idle` for an execution a rejected permission or a dismissed question
@@ -604,7 +571,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // held for its take rides the prompt only once its take is recorded, so the prompt takes the held
   // requests it will carry first; OpenCode 2.x awaits this hook before it stores the prompt (measured).
   await ctx.session.hook("prompt", async (e) => {
-    if (sessionID && e.sessionID !== sessionID) return;
+    if ((reattaching && !createdSession) || (sessionID && e.sessionID !== sessionID)) return;
     if (controller.signal.aborted || quiescing || agent.quiesced) throw new Error("opencode is asleep");
     activeNativeHooks++;
     try {
@@ -662,7 +629,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const sessionReady: Promise<string | undefined> = resolveManagedSession({
     meshReady,
     aborted: () => stopping !== undefined || controller.signal.aborted,
-    resolve: () => resolveRootSession(opencodeApi, `cotal:${config.space}:${config.name}`),
+    resolve: () => resolveOpencode2Root(launch, opencodeApi, `cotal:${config.space}:${config.name}`),
     adopt: (session) => {
       createdSession = sessionID = session.id!;
       createdDirectory = session.directory;
@@ -702,10 +669,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // carry and clear the text. Orders the connector's own submissions against each other, not
   // the host's native turns against the connector's — that window is not closed here either.
   void (async () => {
-    if (bootPrompt === undefined) return;
+    if (bootPrompt === undefined && !reattaching) return;
     const id = await sessionReady;
     while (!controller.signal.aborted && !agent.connected) await new Promise((r) => setTimeout(r, 100).unref?.());
-    if (controller.signal.aborted || bootPrompt === undefined) return;
+    if (controller.signal.aborted || (bootPrompt === undefined && !reattaching)) return;
     if (!id) {
       log("initial prompt not submitted — this session was never created");
       bootPrompt = undefined;
@@ -769,10 +736,10 @@ async function confirmSessionIdle2(opencodeApi: OpenCodeApi, id: string): Promis
  *  supplies teardown, the session, the in-flight predicates, and the unquiesce wake. */
 function startOpencode2Control(seat: {
   agent: MeshAgent;
-  control: NonNullable<ReturnType<typeof controlFromEnv>>;
-  sessionStatePath: ReturnType<typeof sessionStatePathFromEnv>;
+  control: NonNullable<ReturnType<typeof opencode2Launch>["control"]>;
+  sessionStatePath: ReturnType<typeof opencode2Launch>["sessionStatePath"];
   sessionId(): string | undefined;
-  tuiEndpoint: ReturnType<typeof tuiEndpointFromEnv>;
+  tuiEndpoint: ReturnType<typeof opencode2Launch>["tuiEndpoint"];
   opencodeApi: OpenCodeApi;
   stopping(): boolean;
   shutdown(): void;
