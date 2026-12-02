@@ -66,9 +66,10 @@ import { opencodeConnector } from "../src/extension.js";
 import { openCodeHistoryRows } from "../src/native-history2.js";
 import { nativeHeaders } from "../src/native-rows2.js";
 import { opencodeNative2 } from "../src/native2.js";
+import { nativeShellStop } from "../src/native-shell-stop2.js";
 import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
-import { CommandRefused } from "@cotal-ai/connector-core";
+import { CommandRefused, NativeRefused, type NativeSettlement } from "@cotal-ai/connector-core";
 import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
@@ -79,9 +80,10 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     session: () => undefined, sessionReady: async () => undefined, running: () => false,
   });
   const current = version === "opencode v2.4.3";
-  check(`${version}: only qualified builds advertise native reads and never shared-profile accounts or writes`,
+  check(`${version}: qualified reads stay unchanged and only 2.4.3 advertises task Stop`,
     dispatcher.kinds.size === (qualified ? (current ? 8 : 6) : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === current &&
-    !dispatcher.kinds.has("accounts") && !dispatcher.actions?.size && (dispatcher.unsupported?.() === undefined) === qualified);
+    !dispatcher.kinds.has("accounts") && (dispatcher.actions?.size ?? 0) === Number(current) &&
+    Boolean(dispatcher.actions?.has("task-stop")) === current && (dispatcher.unsupported?.() === undefined) === qualified);
 }
 
 async function checkNativeGoal(): Promise<void> {
@@ -140,18 +142,23 @@ async function checkNativeGoal(): Promise<void> {
     cancelled !== undefined && cancelled.id !== agent?.id && "state" in cancelled && cancelled.state === "unknown");
   jobs = [{ ...job, sessionID: "ses_other" }];
   check("a foreign job in the scoped inventory refuses the view", await dispatcher.read(query).then(() => false, () => true));
-  const shell = { ...job, kind: "shell", shellID: "private-shell", command: "private command", output: "private output" };
+  const shellId = `sh_${"a".repeat(26)}`;
+  const shell = { ...job, kind: "shell", id: shellId, shellID: shellId, command: "private command", output: "private output" };
   jobs = [job];
   shells = [shell];
   const mixed = await dispatcher.read({ ...query, limit: 2 });
   const command = mixed.items[1];
-  check("scoped shell and subagent rows coexist without raw command data or ID collisions", command !== undefined && "taskType" in command &&
-    command.taskType === "terminal" && command.state === "running" && command.title === "Background command" && !command.actions.length &&
-    mixed.items[0]?.id === agent?.id && command.id !== agent?.id && !JSON.stringify(mixed).includes("private") &&
+  check("only the exact running shell row offers Stop, without raw command data or IDs", command !== undefined && "taskType" in command &&
+    command.taskType === "terminal" && command.state === "running" && command.title === "Background command" &&
+    JSON.stringify(command.actions) === JSON.stringify([{ action: "task-stop", availability: "enabled" }]) && !mixed.items[0]?.actions.length &&
+    mixed.items[0]?.id === agent?.id && command.id !== agent?.id && !JSON.stringify(mixed).includes("private") && !JSON.stringify(mixed).includes(shellId) &&
     AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "tasks", revision: "test-revision-1234", items: mixed.items }));
   shells = [{ ...shell, status: "error" }];
   const failed = (await dispatcher.read({ ...query, limit: 2 })).items[1];
-  check("a failed background command keeps its opaque ID", failed !== undefined && "state" in failed && failed.state === "failed" && failed.id === command?.id);
+  check("a failed background command keeps its opaque ID and loses Stop", failed !== undefined && "state" in failed && failed.state === "failed" && failed.id === command?.id && !failed.actions.length);
+  const directRefusal = await dispatcher.act!({ action: "task-stop", kind: "tasks", resourceId: agent!.id, key: "fixture-subagent", args: {} }, () => {})
+    .then(() => false, (err: unknown) => err instanceof NativeRefused && err.code === "failed-precondition");
+  check("the stop dispatcher never treats a subagent row as a shell command", directRefusal);
   shells = [{ ...shell, sessionID: "ses_other" }];
   check("foreign shell jobs cannot enter the scoped task view", await dispatcher.read(query).then(() => false, () => true));
   jobs = [];
@@ -171,6 +178,70 @@ async function checkNativeGoal(): Promise<void> {
   check("a replaced session invalidates a task read already in flight", await dispatcher.read(query).then(() => false, () => true));
 }
 await checkNativeGoal();
+
+async function checkNativeStop(): Promise<void> {
+  const id = `sh_${"a".repeat(26)}`;
+  const sessionID = "ses_owned_fixture", directory = "/work/fixture", at = 1_767_225_600_000;
+  const request = { action: "task-stop", kind: "tasks", resourceId: "opaque-fixture", key: "fixture-action-key", args: {} } as const;
+  function rig() {
+    const state = { status: "running", signal: undefined as string | undefined, completed: undefined as number | undefined, started: at,
+      responseLocation: directory, attempted: 0, reads: 0, afterWrite: () => {} };
+    const settlements: NativeSettlement[] = [];
+    const stop = nativeShellStop({
+      session: () => sessionID, localDirectory: () => directory, signal: new AbortController().signal,
+      api: async <T>(path: string, init?: RequestInit): Promise<T> => {
+        if ((init?.headers as Record<string, string> | undefined)?.["x-opencode-directory"] !== directory) throw new Error("missing directory pin");
+        if (path === `/api/experimental/job/${id}/cancel` && init?.method === "POST") {
+          state.attempted++; state.afterWrite(); return undefined as T;
+        }
+        if (path !== `/api/shell/${id}` || init?.method !== "GET") throw new Error("unexpected route");
+        state.reads++;
+        return { location: { directory: state.responseLocation }, data: { id, status: state.status, signal: state.signal,
+          metadata: { sessionID }, time: { started: state.started, completed: state.completed } } } as T;
+      },
+    }, async (_get, session, resourceId) => session === sessionID && resourceId === request.resourceId ? id : undefined);
+    const act = () => stop.act(request, result => settlements.push(result));
+    return { state, settlements, stop, act };
+  }
+  const unknown = rig();
+  unknown.state.afterWrite = () => { throw new Error("response lost"); };
+  const leftUnknown = await unknown.act().then(() => false, (err: unknown) => !(err instanceof NativeRefused));
+  check("a lost or empty stop response without native exit evidence remains unknown and sends one write",
+    leftUnknown && unknown.state.attempted === 1 && unknown.settlements.length === 0);
+  const event = { type: "shell.exited", data: { id }, location: { directory } };
+  const readCount = unknown.state.reads;
+  unknown.stop.event({ ...event, location: { directory: "/work/other" } });
+  unknown.stop.event({ ...event, data: { id: `sh_${"b".repeat(26)}` } });
+  check("foreign location or shell exit does not reconcile the action", unknown.state.reads === readCount);
+  Object.assign(unknown.state, { status: "killed", completed: at + 100 });
+  unknown.stop.event(event);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  check("a killed state without an observed exit or signal cannot claim application", unknown.settlements.length === 0);
+  Object.assign(unknown.state, { signal: "SIGTERM", started: at + 1 });
+  unknown.stop.event(event);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  check("read-back for a different native start cannot settle the action", unknown.settlements.length === 0);
+  unknown.state.started = at;
+  unknown.stop.event(event);
+  unknown.stop.event(event);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  check("the exact late exit settles once without reissuing the native write", unknown.state.attempted === 1 &&
+    Number(unknown.settlements.length) === 1 && unknown.settlements[0]?.status === "applied");
+
+  const mismatch = rig();
+  mismatch.state.responseLocation = "/work/other";
+  const refused = await mismatch.act().then(() => false, (err: unknown) => err instanceof NativeRefused);
+  check("a mismatched native shell record refuses before dispatch", refused && mismatch.state.attempted === 0);
+  const natural = rig();
+  natural.state.afterWrite = () => Object.assign(natural.state, { status: "exited", signal: "SIGTERM", completed: at + 1 });
+  await natural.act();
+  check("a 204 with a natural exit is a refusal rather than a confirmed Stop", natural.settlements[0]?.status === "refused");
+  const applied = rig();
+  applied.state.afterWrite = () => Object.assign(applied.state, { status: "killed", signal: "SIGTERM", completed: at + 1 });
+  await applied.act();
+  check("an immediate pinned killed read-back confirms the Stop", applied.state.attempted === 1 && applied.settlements[0]?.status === "applied");
+}
+await checkNativeStop();
 
 async function checkNativeCheckpoints(): Promise<void> {
   const id = "ses_private_checkpoints";
@@ -521,8 +592,8 @@ try {
   check("the plugin came online and serves its agent endpoint", served);
   await sleep(300);
   const row = webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`);
-  check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
-    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: false }), row?.agentEndpoint);
+  check("presence advertises the supported owner methods and native action read-back",
+    same(row?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: true, nativeActions: true }), row?.agentEndpoint);
 
   const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId! };
   const [accounts, empty, failed, nativeSibling] = await Promise.all([
@@ -537,6 +608,9 @@ try {
     verdict(failed) === "unavailable/not-executed" && verdict(nativeSibling) === "permission-denied/not-executed" &&
     !nativeWire.includes("never-forward-this-value") && calls.length === 0,
     [verdict(accounts), verdict(empty), verdict(failed), verdict(nativeSibling)]);
+  const siblingStop = await call(siblingEp, "native-action", { ...nativeArgs, revision: "scope-rev-0123456",
+    key: "scope-key-0123456789", action: "task-stop", resourceId: "scope-resource-012345", args: {} });
+  check("a sibling principal cannot reach native Stop", verdict(siblingStop) === "permission-denied/not-executed" && calls.length === 0, verdict(siblingStop));
   const nativeHint = () => webEp.getRoster().find((p: Presence) => p.card.id === `${A}.cody`)?.nativeControls;
   const initialHint = nativeHint();
   const mcpEvent = { type: "mcp.status.changed", data: { server: "native-name-not-for-presence" } };

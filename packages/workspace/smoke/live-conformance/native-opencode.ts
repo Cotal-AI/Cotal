@@ -1,8 +1,9 @@
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
+import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
 import { call, idle, runStarts, settledItem, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
 import { route } from "./harnesses.js";
@@ -44,7 +45,8 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   }
   const catalog = await read(p, "catalog");
   const expected = [...kinds, "history", ...(ctx.openCode243 ? ["tasks", "checkpoints"] : [])].sort().join(",");
-  const actual = catalog.kind === "catalog" && catalog.items.every((r) => !r.writable) ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or writable";
+  const actual = catalog.kind === "catalog" && catalog.items.every((r) => r.writable === (ctx.openCode243 === true && r.kind === "tasks"))
+    ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or write capability";
   const pages = await Promise.all(kinds.map((kind) => read(p, kind)));
   const declined = await refused(p, "native-controls", { kind: "limits" });
   const other = await ctx.connectOwner();
@@ -54,7 +56,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     agrees = JSON.stringify(second) === JSON.stringify(catalog);
   } finally { await other.close(); }
   const closed = pages.every((page, i) => page.kind === kinds[i] && page.items.every((row) => "actions" in row && row.actions.length === 0));
-  const ok = AGENT_CLUSTER_REVISION === 11 && actual === expected && agrees && closed && declined === absent && flags?.nativeControls && !flags.nativeActions;
+  const ok = AGENT_CLUSTER_REVISION === 11 && actual === expected && agrees && closed && declined === absent && flags?.nativeControls && Boolean(flags.nativeActions) === Boolean(ctx.openCode243);
   return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${actual}; closed readonly panels ${closed}; second owner ${agrees}; limits ${declined}; revision ${AGENT_CLUSTER_REVISION}`);
 }
 
@@ -162,21 +164,38 @@ async function backgroundCommandTask(ctx: RunCtx): Promise<string | undefined> {
   const p = await ctx.respawn({ name: "opencode-native-shell-proof" });
   const marker = token("PRIVATE-SHELL");
   const release = () => writeFileSync(join(ctx.cwd, `${marker}.release`), "");
+  const lock = () => spawnSync("flock", ["-n", "-E", "23", join(ctx.cwd, `${marker}.lock`), "/bin/true"], { stdio: "ignore" }).status;
   try {
-    const command = `touch ${marker}.started; for i in $(seq 1 540); do if test -f ${marker}.release; then touch ${marker}.done; exit 0; fi; sleep 0.1; done; exit 42`;
+    const command = `exec flock -n -F ${marker}.lock sh -c 'touch ${marker}.started; for i in $(seq 1 640); do if test -f ${marker}.release; then touch ${marker}.done; exit 0; fi; sleep 0.1; done; exit 42'`;
     await p.mesh.agentCall(p.seat, "turn", { text: p.harness.prompt("Start one disposable background command.", `TOOL:shell:${JSON.stringify({ command, background: true })}`) });
-    if (!await until(() => ctx.fileExists(`${marker}.started`), ctx.turnMs)) return "the normal shell tool did not start a fixture process";
+    if (!await until(() => ctx.fileExists(`${marker}.started`) && lock() === 23, ctx.turnMs)) return "the normal shell tool did not start a fixture holding its lock";
+    if (!await until(() => idle(p), ctx.turnMs)) return "the foreground launch turn did not settle";
     const running = await observeTasks(p, 4_000, () => true);
     const row = running?.items[0];
     if (running?.items.length !== 1 || row?.taskType !== "terminal" || row.state !== "running" || row.scope !== "session" ||
-        row.actions.length !== 0 || row.title !== "Background command" || JSON.stringify(running).includes(marker))
+        row.title !== "Background command" || JSON.stringify(running).includes(marker))
       return "an actual running background command was missing from the private owner Tasks view";
-    release();
-    if (!await until(() => ctx.fileExists(`${marker}.done`), ctx.turnMs)) return "the background command did not finish";
-    const done = await observeTasks(p, ctx.turnMs, page => page.revision !== running.revision &&
-      page.items.every(item => item.id === row.id && item.state === "completed"));
-    return done ? undefined : "the background command did not settle or retire from Tasks";
+    if (row.actions.length !== 1 || row.actions[0]?.action !== "task-stop" || row.actions[0].availability !== "enabled")
+      return "a real owned background command had no Stop offer";
+    const request = { runtimeId: running.runtime.id, revision: running.revision, action: "task-stop", resourceId: row.id, key: key(), args: {} };
+    await p.mesh.agentCall(p.seat, "native-action", request);
+    if (!await stoppedOnSameKey(p, request, ctx.turnMs) || lock() !== 0 || ctx.fileExists(`${marker}.done`))
+      return "the same action key did not confirm exact process exit";
+    const retired = await observeTasks(p, ctx.turnMs, page => page.revision !== running.revision && page.items.every(task => !task.actions.length));
+    if (!retired) return "the stopped job did not retire its offer";
+    const stale = await refused(p, "native-action", { ...request, key: key() });
+    return ["failed-precondition/not-executed", "not-found/not-executed"].includes(stale) ? undefined : `the stale stop returned ${stale}`;
   } finally { release(); await p.mesh.despawn(p.seat); }
+}
+
+async function stoppedOnSameKey(p: SeatProbe, request: { runtimeId: string; key: string }, ms: number): Promise<boolean> {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) {
+    const reply = (await p.mesh.agentCall(p.seat, "native-action-state", { runtimeId: request.runtimeId, key: request.key })) as NativeActionOutput;
+    if (!AGENT_CONTRACTS["native-action-state"].output.validate(reply) || reply.runtime.id !== request.runtimeId || reply.key !== request.key) return false;
+    if (reply.state.status === "applied") return true;
+    if (reply.state.status !== "unknown" && reply.state.status !== "applying") return false;
+  }
+  return false;
 }
 
 async function subagentTask(ctx: RunCtx): Promise<string | undefined> {
@@ -246,7 +265,7 @@ async function clearedGoalRefresh(p: SeatProbe, ctx: RunCtx, name: string, goalI
   const after = await observeTasks(p, ctx.turnMs, () => true);
   const cleared = after !== undefined && after.items.length === 0 && after.revision !== paused.revision;
   const quiet = p.providerSaw?.(quietAt).length === 0;
-  return result(23, name, cleared && changed && quiet ? "pass" : "fail", `private background command and subagent appeared and settled; active then stopped goal; idle clear removed row ${cleared}; owner counter advanced ${Boolean(changed)}; no inference on clear ${quiet}`);
+  return result(23, name, cleared && changed && quiet ? "pass" : "fail", `selected background command stopped on the same key; stale Stop refused; private subagent settled; active then stopped goal; idle clear removed row ${cleared}; owner counter advanced ${Boolean(changed)}; no inference on clear ${quiet}`);
 }
 
 async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

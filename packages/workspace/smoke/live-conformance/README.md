@@ -70,14 +70,14 @@ cannot show it, with the reason).
 
 OpenCode uses the same native cell numbers:
 
-16. The native catalog lists the qualified read kinds, each returns closed rows, and a second owner connection agrees. An open mesh or an unqualified binary refuses discovery.
+16. The native catalog lists the qualified kinds, each returns closed rows, and a second owner connection agrees. On 2.4.3 only Tasks advertises an action. An open mesh or an unqualified binary refuses discovery.
 17. The owner's native session read redacts the native title, and the restricted observer cannot call the read. Run `pnpm smoke:native-controls:auth` for the two-owner broker and legacy grant matrix.
 18. OpenCode reads the connection state of a configured MCP server and an unavailable server, without offering writes.
 19. OpenCode pages its plugins and skills with stable, distinct row IDs.
 20. Two OpenCode seats each read just their own current session. After a fixture turn the owner pages the assistant and user text without another turn, and the other seat's row is refused. Saved-session launch and fork are not offered.
 21. On 2.4.3 the owner can run Compact with no arguments. The empty session reports no change, the seeded session confirms the delayed native summary in `sent-item`, and the next turn replies. The stock 2.0.20 command list omits Compact.
 22. OpenCode reads its settings, session permission rules and an empty native credential inventory without offering edits.
-23. OpenCode 2.4.3 shows private, read-only rows for a direct background subagent and a real disposable background command, then sees them settle or disappear. The same cell checks that a goal keeps its ID when paused and that clearing it removes the row and advances the owner counter without inference. Tasks returns no command text, prompts, output or actions. OpenCode 2.0.20 refuses Tasks.
+23. OpenCode 2.4.3 offers Stop for a real background command. The action confirms the exact process exit on its original key, retires the offer, and refuses a stale stop. A direct subagent stays read-only and settles or disappears. The goal keeps its ID when paused and advances the owner counter when cleared. Tasks returns no command text, prompts or output. OpenCode 2.0.20 refuses Tasks.
 24. OpenCode refuses a stale runtime, an unsupported write, and a state read for an unseen key.
 26. On 2.4.3, a disposable MCP peer closes without starting a turn. The owner counter advances, the new read reports the closed connection, and the earlier page cursor is refused.
 27. On 2.4.3, a fresh checkpoint view is empty. Two fixture turns then yield two paged conversation points without prompt text, actions, or another model request. OpenCode 2.0.20 refuses the view.

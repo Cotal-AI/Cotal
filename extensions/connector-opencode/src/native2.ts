@@ -4,6 +4,7 @@ import type { OpenCodeApi } from "./opencode2-http.js";
 import type { OpenCode2Event } from "./opencode2-types.js";
 import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
 import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
+import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
 
 interface Deps {
   api: OpenCodeApi;
@@ -41,6 +42,10 @@ type TaskJobKind = keyof typeof TASK_JOBS;
 const READ_MS = 8500;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 
+function taskJobPath(sessionID: string, kind: TaskJobKind): string {
+  return `${JOBS}?${new URLSearchParams({ sessionID, kind, descendants: "false" })}`;
+}
+
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
   const version = QUALIFIED_VERSION.exec(deps.version?.trim() ?? "")?.[1];
   const header = nativeHeaders();
@@ -51,11 +56,17 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
     kinds.add("tasks");
     kinds.add("checkpoints");
   }
+  const stop = version === "2.4.3" ? nativeShellStop(deps, async (get, sessionID, resourceId) => {
+    const jobs = await get(taskJobPath(sessionID, "shell"));
+    const matches = jobRecords(header, sessionID, "shell", jobs).filter(job => job.row.id === resourceId);
+    return matches.length === 1 ? matches[0]?.shellId : undefined;
+  }) : undefined;
   let generation = 0;
   let changed: (() => void) | undefined;
   return {
     dispatcher: {
       kinds,
+      ...(stop ? { actions: stop.actions, act: stop.act } : {}),
       unsupported: () => version ? undefined : "OpenCode native controls require a qualified OpenCode 2.x build",
       watchNative: (watch) => { changed = watch; },
       async read(query) {
@@ -69,19 +80,22 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
         if (query.kind === "tasks") {
           const sessionID = identity((await ownedSession(deps, readNative, ROUTES.sessions[0])).id);
           // Only the launch-owned root, never its descendants or jobs from the whole server.
-          const jobs = (kind: TaskJobKind) => readNative(`${JOBS}?${new URLSearchParams({ sessionID, kind, descendants: "false" })}`);
           const [goal, subagents, shells] = await Promise.all([
             readNative(GOAL_STATUS, { method: "POST", body: JSON.stringify({ input: { sessionID } }) }),
-            jobs("subagent"), jobs("shell"),
+            readNative(taskJobPath(sessionID, "subagent")), readNative(taskJobPath(sessionID, "shell")),
           ]);
           if (deps.session() !== sessionID) throw new Error("the OpenCode session changed during the task read");
+          const writable = stop !== undefined && deps.localDirectory?.() !== undefined;
+          const commands = jobRecords(header, sessionID, "shell", shells).map(({ row, shellId }): NativeRows["tasks"] =>
+            writable && shellId ? { ...row, actions: [{ action: "task-stop", availability: "enabled" }] } : row);
           return page([...goalRows(header, sessionID, goal),
-            ...jobRows(header, sessionID, "subagent", subagents), ...jobRows(header, sessionID, "shell", shells)], query);
+            ...jobRecords(header, sessionID, "subagent", subagents).map(job => job.row), ...commands], query);
         }
         return page(await readers[query.kind as Kind](readNative), query);
       },
     },
     event(ev) {
+      stop?.event(ev);
       const session = deps.session();
       const sessionChanged = session && ev.durable?.aggregateID === session &&
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
@@ -137,17 +151,18 @@ const JOB_STATES = new Map<unknown, NativeRows["tasks"]["state"]>([
   ["running", "running"], ["completed", "completed"], ["error", "failed"], ["cancelled", "unknown"],
 ]);
 
-function jobRows(header: Header, sessionID: string, kind: TaskJobKind, value: unknown): NativeRows["tasks"][] {
+function jobRecords(header: Header, sessionID: string, kind: TaskJobKind, value: unknown) {
   const { title, taskType } = TASK_JOBS[kind];
-  return array(object(value).data).map((job): NativeRows["tasks"] => {
+  return array(object(value).data).map(job => {
     if (!isTaskJob(job, sessionID) || job.kind !== kind) throw new Error("OpenCode returned a job outside the requested session and kind");
     const state = JOB_STATES.get(job.status);
     const startedAt = time(object(job.time).started);
     if (!state || !startedAt) throw new Error("OpenCode did not report a valid job state and start time");
     // OpenCode can reuse a job ID for another run. Native start time splits generations.
     const key = JSON.stringify([kind, sessionID, identity(job.id), startedAt]);
-    return { ...header("tasks", key, title, "session"), taskType, state, startedAt };
-  }).sort(byTitle);
+    const row: NativeRows["tasks"] = { ...header("tasks", key, title, "session"), taskType, state, startedAt };
+    return { row, shellId: runningShellId(job) };
+  }).sort((a, b) => byTitle(a.row, b.row));
 }
 
 function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
