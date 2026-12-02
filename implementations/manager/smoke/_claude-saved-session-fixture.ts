@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { copyFile, mkdir, readFile, readdir, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import type { Connector } from "@cotal-ai/core";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
@@ -105,6 +105,16 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
           } catch { return []; }
         });
       }));
+    const retainedPath = async (ref: string) => {
+      assert.match(ref, /^cfr1_[A-Za-z0-9_-]{24}$/);
+      const marker = join(project, `.cotal-${ref}.json`);
+      const text = await readFile(marker, "utf8");
+      assert.equal((await stat(marker)).mode & 0o077, 0);
+      assert.ok(!text.includes(source));
+      const id: string = JSON.parse(text).id;
+      assert.match(id, /^[0-9a-f-]{36}$/i);
+      return join(project, `${id}.jsonl`);
+    };
     Object.assign(process.env, profileEnv);
     return {
       model, profile, source, sourceToken, forkToken, freshToken, close,
@@ -134,6 +144,22 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
         return requests.length > 0 && requests.every((request) => request.text.includes(sourceToken) === includeSource && !request.text.includes(laterToken));
       },
       sourceUnchanged: async () => await hash(sourcePath) === sourceAtHandoff,
+      async hideOriginals() {
+        await rename(sourcePath, `${sourcePath}.held`);
+        await rename(otherSourcePath, `${otherSourcePath}.held`);
+      },
+      async retainedText(ref: string) { return readFile(await retainedPath(ref), "utf8"); },
+      async withChangedFork<T>(ref: string, replacement: boolean, run: () => Promise<T>): Promise<T> {
+        const path = await retainedPath(ref), held = `${path}.held`;
+        await rename(path, held);
+        try {
+          if (replacement) await copyFile(held, path);
+          return await run();
+        } finally {
+          if (replacement) await rm(path);
+          await rename(held, path);
+        }
+      },
       async onlyOriginals() {
         const dirs = await Promise.all([readdir(project), readdir(otherProject)]);
         return dirs.every((names) => names.filter((name) => name.endsWith(".jsonl")).join() === `${source}.jsonl`)

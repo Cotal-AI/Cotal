@@ -494,6 +494,51 @@ try {
       prompt: `Reply with ${fixture.freshToken}. ECHO:${fixture.freshToken}` }, 90_000);
     cell("Claude owner: a fresh launch answers without inheriting the saved prefix", fresh.kind === "answered"
       && await until(() => fixture.hasFreshSession(), 450) && fixture.providerSawPrefix(fixture.freshToken, false) && await fixture.sourceUnchanged());
+    const idleName = "claude_idle_fork";
+    const beforeIdle = fixture.requestCount();
+    await call(launcher, "spawn", { ...launch, identity: idleName, resume: await relist() }, 90_000);
+    async function retainedRef(name: string): Promise<string> {
+      const out = await call(launcher, "inspect", { name });
+      const ref = out.kind === "answered" ? out.data.resume?.source : undefined;
+      assert.match(ref ?? "", /^cfr1_[A-Za-z0-9_-]{24}$/);
+      assert.ok(!JSON.stringify(out).includes(fixture.source));
+      return ref;
+    }
+    const usedRef = await retainedRef(claudeFork), idleRef = await retainedRef(idleName);
+    const idleText = await fixture.retainedText(idleRef);
+    cell("Claude recovery: the idle fork is on disk before a first turn", idleRef !== usedRef && idleText.length > 0 && fixture.requestCount() === beforeIdle);
+    await refusedSpawn("Claude recovery: a new lifecycle cannot use the retained reference", launcher,
+      { ...launch, identity: "claude_unrelated", resume: usedRef }, /retained Claude fork.*missing or changed/);
+    const attempt = "retained-claude-cut";
+    const plan = await participant.manager.preparePreservation(attempt);
+    const entries = plan.inventory.agents.filter((row) => row.name === claudeFork || row.name === idleName);
+    assert.ok(plan.ok && entries.length === 2, "preservation did not prepare both Claude copies");
+    cell("Claude recovery: inventory records just the two new opaque references", entries.every(row =>
+      row.launch.forkSource === (row.name === claudeFork ? usedRef : idleRef)));
+    assert.ok((await participant.manager.commitPreservation(attempt)).ok, "fixture did not stop the original Manager children");
+    await fixture.hideOriginals();
+    await participant.manager.stop();
+    participant = await nativeRemoteManager({ space: a.space, servers: fx.servers, root, exchangeUrl: service.publicUrl!, execution: "runtime", call: humanCall(token) });
+    const inventory = { ...plan.inventory, agents: entries };
+    for (const replace of [false, true]) {
+      const result = await fixture.withChangedFork(idleRef, replace, () => participant!.manager.resumePreserved(inventory));
+      cell(`Claude recovery: ${replace ? "replaced" : "missing"} native copy refuses without launching the batch`,
+        !result.ok && /retained Claude fork.*missing or changed/.test(result.error ?? ""), { error: result.error });
+    }
+    const restored = await participant.manager.resumePreserved(inventory);
+    cell("Claude recovery: Manager reopens both copies with the original profile history absent", restored.ok, { error: restored.error });
+    if (restored.ok) {
+      const ownerAgain = await open("launcher");
+      const state = await call(ownerAgain, "inspect", { name: claudeFork });
+      const usedEntry = entries.find((row) => row.name === claudeFork)!;
+      cell("Claude recovery: inspection keeps the same lifecycle and reference", state.kind === "answered" &&
+        state.data.lifecycleUid === usedEntry.identity.lifecycleUid && state.data.resume?.source === usedRef);
+      const marker = "CLAUDE-OWNER-CONTINUED";
+      const input = await invokeCommand(ownerAgain.nc, a.space, ownerAgain.service, "input", { text: `ECHO:${marker}` },
+        { deadlineMs: 30000, target: { mode: "owner", owner, actor: claudeFork, lifecycleUid: usedEntry.identity.lifecycleUid } });
+      cell("Claude recovery: the recovered seat writes into the same native fork", input.reply.ok &&
+        await until(async () => (await fixture.retainedText(usedRef)).includes(marker) && fixture.providerSawPrefix(marker, true), 400));
+    }
   }
   if (nativeHermes) {
     const fixture = nativeHermes;
