@@ -255,7 +255,7 @@ try {
   writeFileSync(referenceFile, JSON.stringify({ schemaVersion: 1, space, endpoint: "manager" }));
   const added = await run(["endpoint", "add", "report-a", "--space", space, "--file", referenceFile, "--json"]);
   ok("saved report-a without a running broker", added.status === 0, added.out);
-  const unconfirmed = await run(["endpoint", "remove", "report-a", "--space", space, "-j"]);
+  const unconfirmed = await run(["endpoint", "remove", "report-a", "-j"]);
   const retry: string | undefined = /`([^`]+)`/.exec(JSON.parse(unconfirmed.stdout).error?.remedy ?? "")?.[1];
   ok("the removal confirmation keeps the space and JSON presentation",
     unconfirmed.status === 1 && retry === `cotal endpoint remove report-a --space ${space} --yes --json`, unconfirmed.out);
