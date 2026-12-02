@@ -1098,7 +1098,7 @@ broker is probed before anything is recorded. An open broker must serve the name
 address or credentials that mesh will not accept fail here instead of at the first `spawn`.
 `--force` records without verifying and replaces a record added by hand. The guided form also lets
 you explicitly accept an unchecked registration. `space show` marks the unchecked registration,
-and `whoami` reports conditional access and exits 4 with `MODE_NOT_CHECKED`. To verify an unchecked
+and `whoami` reports conditional access and exits 4 with `MODE_NOT_CHECKED`. Its inspection command works without a global CLI and keeps the requested output format. To verify an unchecked
 open or static-auth registration, repeat `meshes add` with the same broker, root, mode and transport
 settings but without `--force`. A successful check keeps the registration and selection in place.
 A name that is prepared

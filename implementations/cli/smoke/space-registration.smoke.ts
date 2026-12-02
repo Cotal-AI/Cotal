@@ -50,7 +50,8 @@
  *
  * Run: pnpm smoke:space-registration
  */
-import { spawn, spawnSync } from "node:child_process";
+import { exec, spawn, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -456,11 +457,12 @@ for (const origin of ["manual", "up"] as const) {
   const whoUnchecked = await json(["whoami", "--space", "dead1"]);
   check("whoami does not state an unchecked mode as fact: partial, exit 4, MODE_NOT_CHECKED",
     whoUnchecked.status === 4 && whoUnchecked.env?.outcome === "partial" && whoUnchecked.env.result.modeChecked === false && whoUnchecked.env.warnings.some((w: { code: string }) => w.code === "MODE_NOT_CHECKED"), shown(whoUnchecked));
-  const next = /^run `cotal (space show dead1 --json)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "");
-  const inspected = next && await run(next[1]!.split(" "));
+  const next = /^run `([^`]+ space show dead1 --json)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "")?.[1];
+  setCurrent("keep");
+  const inspected = next && JSON.parse((await promisify(exec)(next, { cwd: home, env: runEnv, timeout: 30_000 })).stdout);
   check("following the JSON whoami remedy reads the offline registration as JSON and preserves the selection",
-    inspected?.status === 0 && JSON.parse(inspected.stdout).result.check === "unreachable" &&
-    JSON.stringify(registryFiles()) === JSON.stringify(beforeVerify) && getCurrent() === "dead1", { who: shown(whoUnchecked), inspected: inspected && shown(inspected) });
+    inspected?.result?.check === "unreachable" && inspected.result.server === DEAD &&
+    JSON.stringify(registryFiles()) === JSON.stringify(beforeVerify) && getCurrent() === "keep", shown(whoUnchecked));
   recordMesh({ ...findMesh("dead1")!, space: "-old" });
   try {
     const legacy = await run(["whoami", "--space=-old", "--plain"]);
