@@ -254,6 +254,8 @@ interface DriverOpts {
   developerInstructions?: string;
   /** Settings `thread/start` applies to the thread, such as an asking launch's approval policy. */
   threadSettings?: Readonly<Record<string, unknown>>;
+  /** A managed thread must be persisted before the host announces recoverable readiness. */
+  requirePrimer?: boolean;
   /** Settings every `turn/start` carries, such as the reasoning summary a reasoningEvents launch
    *  asks for. */
   turnSettings?: Readonly<Record<string, unknown>>;
@@ -431,6 +433,19 @@ export class AppServerDriver extends EventEmitter {
     return this.liveTurns.size > 0;
   }
 
+  /** A turn start can be waiting for its first notification, or a steer for its final reply. */
+  get turnRequestPending(): boolean {
+    return this.pendingStarts.size > 0 || [...this.pending.values()].some(({ method }) => method === "turn/steer");
+  }
+
+  /** After detaching the TUI, ask Codex about a turn whose start notification may still be in flight. */
+  async confirmIdle(threadId: string): Promise<boolean> {
+    const gen = this.gen;
+    const result = await this.request("thread/read", { threadId, includeTurns: false }, { timeoutMs: 1_000, counts: false }) as
+      { thread?: { id?: string; status?: { type?: string } } } | undefined;
+    return this.isCurrent(gen) && this.thread === threadId && result?.thread?.id === threadId && result.thread.status?.type === "idle";
+  }
+
   /** Only the measured build supplies the turn summaries used by Checkpoints. */
   get supportsCheckpoints(): boolean {
     return !this.terminal && this.threadBuild === "0.172.0";
@@ -497,14 +512,15 @@ export class AppServerDriver extends EventEmitter {
     }
   }
 
-  /** Spawn `codex app-server`, initialize, and start the thread. Resolves with the thread id.
+  /** Spawn `codex app-server`, initialize, and start or reopen the thread. Resolves with its id.
    *  Re-callable: the host restarts a crashed app-server in place (same mesh lifecycle). */
-  async start(): Promise<string> {
+  async start(threadId?: string): Promise<string> {
     // Stamp the new incarnation FIRST, synchronously — before any await, and before anything can
     // fail. That is what lets the caller capture its own generation on the very next line and
     // fence every later step against a restart that overtook it.
-    this.generation++;
+    const gen = ++this.generation;
     this.terminal = false;
+    this.threadId = undefined;
     this.threadBuild = undefined;
     this.mcpStatus.clear();
     // A fresh capability token per incarnation: a restarted app-server invalidates the old one,
@@ -576,11 +592,11 @@ export class AppServerDriver extends EventEmitter {
       this.liveTurns.clear();
       this.ownedTurns.clear();
       // Held terminals die with the thread that produced them: the host resets its own delivery
-      // accounting on `closed` and re-drives the un-acked batch into the new thread, so emitting
-      // a boundary for a turn on a dead thread could only close accounting the restart owns.
+      // accounting on `closed` and re-drives the un-acked batch, so emitting a terminal for the
+      // dead incarnation here would race the restart's accounting.
       this.pendingStarts.clear();
       this.buffered = [];
-      this.finishedTurns.clear(); // a new thread cannot reuse this one's turn ids
+      this.finishedTurns.clear();
       // Whoever is awaiting MCP readiness is awaiting THIS child's. Releasing them here (rather
       // than leaving them armed) is what stops the NEXT incarnation's `ready` from resolving a
       // dead generation's continuation, which would run two recovery tails over one host.
@@ -638,39 +654,46 @@ export class AppServerDriver extends EventEmitter {
     })) as { userAgent?: string };
     this.notify("initialized");
     if (init?.userAgent) this.log(`app-server up: ${init.userAgent}`);
-    return this.startThread();
+    return this.openThread(threadId, gen);
   }
 
-  /** Start the thread on the initialized app-server: its settings baseline from the response, the
-   *  owner's model and mode applied again, and the rollout written so the TUI can attach. */
-  private async startThread(): Promise<string> {
-    const started = (await this.request("thread/start", {
+  /** Resume by ID in the seat's CODEX_HOME, without importing a history or supplying a path. */
+  private async openThread(threadId: string | undefined, gen: number): Promise<string> {
+    if (!this.isCurrent(gen)) throw new Error("app-server incarnation ended before opening its thread");
+    const method = threadId === undefined ? "thread/start" : "thread/resume";
+    const started = (await this.request(method, {
+      ...(threadId !== undefined ? { threadId, excludeTurns: true } : {}),
       cwd: this.opts.cwd,
       ...(this.opts.developerInstructions ? { developerInstructions: this.opts.developerInstructions } : {}),
       ...this.opts.threadSettings,
     })) as { thread?: { id?: string; cliVersion?: string }; model?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; sandbox?: { type?: unknown } };
     const id = started.thread?.id;
-    if (!id) throw new Error("thread/start returned no thread id");
+    if (typeof id !== "string" || !id.trim()) throw new Error(`${method} returned no thread id`);
+    if (threadId !== undefined && id !== threadId) throw new Error(`thread/resume returned thread ${id}, expected ${threadId}`);
+    if (!this.isCurrent(gen)) throw new Error("app-server incarnation ended while opening its thread");
     this.threadBuild = started.thread?.cliVersion;
     this.threadId = id;
     this.context = undefined;
     this.startedModel = started.model;
     await this.adoptStartedSettings(id, started);
-    // Materialize the thread's rollout file. `thread/start` alone writes NOTHING to disk, and
-    // `thread/resume` (how the TUI attaches) fails with "no rollout found" until something does
-    // — so without this the TUI could not attach until after the agent's first mesh turn.
-    // `thread/inject_items` appends to model-visible history without spending a model call.
+    if (!this.isCurrent(gen)) throw new Error("app-server incarnation ended while configuring its thread");
+    if (threadId === undefined) await this.primeThread(id);
+    this.log(`thread ${id} (model ${started.model ?? "?"})`);
+    return id;
+  }
+
+  /** Materialize a new rollout without a model turn. A managed checkpoint must be resumable even
+   *  before its first turn, and reopening an existing rollout must not add another primer. */
+  private async primeThread(id: string): Promise<void> {
     try {
       await this.request("thread/inject_items", {
         threadId: id,
         items: [{ type: "message", role: "user", content: [{ type: "input_text", text: PRIMER }] }],
       });
     } catch (e) {
-      // Non-fatal: the mesh loop works regardless; only TUI attach before the first turn suffers.
+      if (this.opts.requirePrimer) throw new Error(`could not persist the new Codex thread: ${(e as Error).message}`);
       this.log(`thread priming failed (TUI attach may need one turn first): ${(e as Error).message}`);
     }
-    this.log(`thread ${id} (model ${started.model ?? "?"})`);
-    return id;
   }
 
   /** Dial the child's websocket, presenting the capability token. Rejects (rather than hanging)
@@ -1217,6 +1240,7 @@ export class AppServerDriver extends EventEmitter {
       case "mcpServer/startupStatus/updated": {
         const name = typeof params.name === "string" ? params.name : undefined;
         if (!name) return;
+        if (typeof params.threadId === "string" && this.threadId && params.threadId !== this.threadId) return;
         const status = String(params.status ?? "");
         const error = params.error == null ? undefined : String(params.error);
         this.mcpStatus.set(name, { status, error });
