@@ -392,6 +392,25 @@ function rootRepairCoordinates(dir: string, space: string, args: { owner: string
   };
 }
 
+/** Root-credential mint and expiry read for the authority plane. The expiry read mints nothing. */
+function rootCredentialPlane(
+  registry: LifecycleRegistry,
+  refuseIfFenced: () => void,
+  dir: string,
+  space: string,
+): Pick<AuthAuthorityPlane, "mintConnectCredential" | "readRetainedRootExpiresAt"> {
+  return {
+    mintConnectCredential: (args) => {
+      refuseIfFenced();
+      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(dir, space, args));
+    },
+    readRetainedRootExpiresAt: (args) => {
+      refuseIfFenced();
+      return readRetainedRootExpiresAt(registry, args);
+    },
+  };
+}
+
 /** The body of the plane opener, which owns the unwind of a failed construction. */
 async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwind: (() => Promise<unknown>)[], onConnection?: import("./authority-client.js").AuthorityClientOpts["onConnection"]): Promise<AuthAuthorityPlane> {
   const interactiveManagerSelection = runtimeSelection(opts);
@@ -1051,14 +1070,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       return chat.retire(args);
     },
     recordToolResultConsent,
-    mintConnectCredential: (args) => {
-      refuseIfFenced();
-      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(opts.dir, space, args));
-    },
-    readRetainedRootExpiresAt: (args) => {
-      refuseIfFenced();
-      return readRetainedRootExpiresAt(registry, args);
-    },
+    ...rootCredentialPlane(registry, refuseIfFenced, opts.dir, space),
     selectManagerInstance,
     listManagerInstances,
     retireInteractiveLifecycle: async (args) => {
