@@ -101,6 +101,10 @@ check("a prepared roster lookup keeps the root, space and loopback port on the f
 if (process.platform !== "win32") {
   const help = firstStart && spawnSync("/bin/sh", ["-c", `${firstStart} --help`], { cwd: home, env, encoding: "utf8", timeout: 30_000 });
   check("the printed first-start launcher opens startup help outside the checkout", !!help && help.status === 0 && help.stdout.includes("--root") && help.stdout.includes("--server"));
+  const who = run(["who", "--space", "b4b", "--server", server, "--json"], home);
+  const suggested = /if you meant to start the prepared space here, run `(.+?)`/.exec(who.envelope?.error?.remedy ?? "")?.[1];
+  check("who offers the same runnable project startup as ps after a failed loopback read",
+    who.status === 2 && who.envelope?.error?.code === "TARGET_UNAVAILABLE" && !!firstStart && suggested === firstStart, shown(who));
 }
 const remoteRoster = run(["ps", "--space", "b4b", "--server", "nats://broker.example.test:43842", "--json"], home);
 check("a remote dial address is not a first local start command",
