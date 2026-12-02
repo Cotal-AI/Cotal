@@ -1,16 +1,16 @@
 /**
  * The Jcode seat's native controls (SPEC 13.22, revision 11): the saved sessions of the seat's own
- * private instance, the history and selected settings of the running session, the skills Jcode
- * has loaded, and a rename of the seat's session. The seat uses its existing Harness API connection
+ * private instance, the history, Overnight status and selected settings of the running session,
+ * the skills Jcode has loaded, and a rename of the seat's session. The seat uses its existing Harness API connection
  * and returns closed typed rows that carry no native id, path or working dir.
  *
  * What Jcode 0.99.0 lets one connection see bounds what is served. A connection reads and renames
  * only the session it is attached to, so history and rename exist for the seat's own session alone;
  * attaching another session would move the seat. `list_sessions`, `archive_session` and
  * `restore_session` reach every session of the instance, but archiving is not offered: an archived
- * session is one a restarting seat does not come back to. The skills and settings reads use the
- * bridge's `runtime_commands` capability. A settings read passes explicit `status` arguments.
- * No live MCP read, checkpoint list, task list, seat account, rate limit, rule or hook view is served.
+ * session is one a restarting seat does not come back to. Skills, settings, and Overnight status
+ * use `runtime_commands`. Settings and Overnight pass explicit `status` arguments.
+ * No live MCP read, checkpoint list, seat account, rate limit, rule or hook view is served.
  *
  * Jcode announces none of these changes to another connection. The connector reports the changes
  * its own session commands make (`rename`, `rewind`, `compact`); for any other change the owner
@@ -36,28 +36,52 @@ const DESCRIPTION_MAX = 240;
 const PAGE_BYTES = 160 * 1024;
 const STATUS_SETTINGS = [["memory", "Memory"], ["autoreview", "Automatic review"], ["autojudge", "Automatic judging"]] as const;
 
-type RuntimeRead = "skills" | (typeof STATUS_SETTINGS)[number][0];
+type RuntimeRead = "skills" | "overnight" | (typeof STATUS_SETTINGS)[number][0];
+type Attached = { client: Client; sessionId: string };
+
+function idleAndCurrent(host: Host, { client, sessionId }: Attached): boolean {
+  return host.client === client && host.sessionId === sessionId && !host.reconnecting && !host.turnActive && !host.driving;
+}
 
 async function runtimeRead(client: Client, sessionId: string, command: RuntimeRead): Promise<Record<string, unknown> | undefined> {
   if (!client.supports("runtime_commands")) throw new Error("this Jcode bridge runs no runtime commands");
-  // SDK 1.1.0 predates the request variant. A bare memory command toggles it, so all settings
-  // requests carry an explicit status argument. Nothing from the caller picks the command or args.
+  // SDK 1.1.0 predates the request variant. Every read other than skills sends an explicit
+  // status argument. Nothing from the caller picks the command or args.
   const request = { req: "runtime_command", session_id: sessionId, command, ...(command === "skills" ? {} : { args: ["status"] }) };
   const reply = (await client.request(request as unknown as Parameters<JcodeClient["request"]>[0])) as unknown as Record<string, unknown>;
-  if (reply.ev !== "runtime_command_result") throw new Error("Jcode did not answer the runtime read");
+  if (reply.ev !== "runtime_command_result" || (command === "overnight" && (reply.session_id !== sessionId || reply.command !== command)))
+    throw new Error("Jcode did not answer the runtime read");
   const data = reply.data;
   return data !== null && typeof data === "object" && !Array.isArray(data) ? data as Record<string, unknown> : undefined;
 }
 
-async function settingsPage(query: NativeReadQuery, host: Host, { client, sessionId }: { client: Client; sessionId: string }, idOf: (...parts: string[]) => string): Promise<NativeReadPage> {
-  const current = () => host.client === client && host.sessionId === sessionId && !host.reconnecting && !host.turnActive && !host.driving;
+async function settingsPage(query: NativeReadQuery, host: Host, attached: Attached, idOf: (...parts: string[]) => string): Promise<NativeReadPage> {
+  const { client, sessionId } = attached;
   const rows: NativeRows["settings"][] = [];
   for (const [setting, title] of STATUS_SETTINGS) {
-    if (!current()) throw new Error("Jcode's session is not idle and current");
+    if (!idleAndCurrent(host, attached)) throw new Error("Jcode's session is not idle and current");
     const value = (await runtimeRead(client, sessionId, setting))?.enabled;
-    if (!current() || typeof value !== "boolean") throw new Error("Jcode did not confirm a setting for the current idle session");
+    if (!idleAndCurrent(host, attached) || typeof value !== "boolean") throw new Error("Jcode did not confirm a setting for the current idle session");
     rows.push({ id: idOf("settings", sessionId, setting), title, scope: "session", setting, value, editable: false, actions: [] });
   }
+  return page(query, digest(rows), rows);
+}
+
+async function overnightPage(query: NativeReadQuery, host: Host, attached: Attached, idOf: (...parts: string[]) => string): Promise<NativeReadPage> {
+  const { client, sessionId } = attached;
+  if (!idleAndCurrent(host, attached)) throw new Error("Jcode's session is not idle and current");
+  const data = await runtimeRead(client, sessionId, "overnight");
+  if (!idleAndCurrent(host, attached) || !data) throw new Error("Jcode did not confirm Overnight status for the current idle session");
+  if (data.run === null && Object.keys(data).length === 1) return page(query, digest([]), []);
+  if (data.version !== 1 || typeof data.run_id !== "string" || !data.run_id || data.run_id.length > 128 ||
+      (data.parent_session_id !== sessionId && data.coordinator_session_id !== sessionId)) {
+    throw new Error("Jcode did not return an Overnight run for this session");
+  }
+  const status = data.status;
+  if (status !== "running" && status !== "completed" && status !== "failed" && status !== "cancel_requested")
+    throw new Error("Jcode returned an unsupported Overnight state");
+  const rows: NativeRows["tasks"][] = [{ id: idOf("overnight", sessionId, data.run_id), title: "Overnight run",
+    scope: "session", taskType: "background", state: status === "cancel_requested" ? "unknown" : status, actions: [] }];
   return page(query, digest(rows), rows);
 }
 
@@ -155,6 +179,7 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
     history: readHistory,
     extensions: readSkills,
     settings: (query) => settingsPage(query, host, ready(), idOf),
+    tasks: (query) => overnightPage(query, host, ready(), idOf),
   };
 
   /** A rename whose outcome Jcode left unknown: Jcode answered the rename, but the title read back was
@@ -210,9 +235,9 @@ export function jcodeNativeControls(host: Host, cwd: string, idle: () => void = 
   };
 
   return {
-    /** `extensions` and `settings` depend on the negotiated runtime commands capability. */
+    /** `extensions`, `settings`, and `tasks` depend on negotiated runtime commands. */
     get kinds(): ReadonlySet<NativeKind> {
-      return new Set<NativeKind>(host.client?.supports("runtime_commands") ? ["extensions", "sessions", "history", "settings"] : ["sessions", "history"]);
+      return new Set<NativeKind>(host.client?.supports("runtime_commands") ? ["extensions", "sessions", "history", "settings", "tasks"] : ["sessions", "history"]);
     },
     actions: new Set<NativeActionName>(["session-rename"]),
     watchNative(changed) {

@@ -21,7 +21,7 @@
  * Run: pnpm smoke:jcode-native-controls   (runs this file after the fake-client half)
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JcodeClient, launchInstance } from "@1jehuang/jcode-sdk";
@@ -51,6 +51,23 @@ const json = (v: unknown) => JSON.stringify(v);
 type Row = { id: string; kind: string; writable: boolean; title: string; scope: string; state: string; current?: true; actions: unknown[]; role: string; text: string; cut?: true; category: string; description?: string };
 type Read = { runtime: NativeControlsOutput["runtime"]; kind: string; revision: string; items: Row[]; nextCursor?: string };
 
+// Native manifest fixture only. Do not start a child run or ask a model to make one.
+function overnightFixture(runId: string, parent: string, status: "running" | "completed", minute: number): string {
+  const dir = join(home, "overnight", "runs", runId);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "manifest.json"), at = new Date(Date.UTC(2026, 0, 1, 0, minute)).toISOString();
+  writeFileSync(file, json({
+    version: 1, run_id: runId, parent_session_id: parent, coordinator_session_id: `fixture-${runId}`,
+    coordinator_session_name: "fixture coordinator", started_at: at, target_wake_at: at, handoff_ready_at: at,
+    post_wake_grace_until: at, last_activity_at: at, status, mission: "private fixture mission", working_dir: cwd,
+    provider_name: "fixture provider", model: "fixture model", max_agents_guidance: 1, process_id: 0, run_dir: dir,
+    events_path: join(dir, "events.jsonl"), human_log_path: join(dir, "log.md"), review_path: join(dir, "review.html"),
+    review_notes_path: join(dir, "notes.md"), preflight_path: join(dir, "preflight.json"), task_cards_dir: join(dir, "cards"),
+    issue_drafts_dir: join(dir, "drafts"), validation_dir: join(dir, "validation"),
+  }));
+  return file;
+}
+
 const instance = await launchInstance({ binary, jcodeHome: home, workingDir: cwd, inheritLogins: false, env: { JCODE_HOME: home, JCODE_NO_AUTO_UPDATE: "1", JCODE_DISABLE_CLAUDE_MCP: "1" } });
 const seat = await JcodeClient.connect({ socketPath: instance.socketPath, requestTimeoutMs: 15_000 });
 const other = await JcodeClient.connect({ socketPath: instance.socketPath, requestTimeoutMs: 15_000 });
@@ -79,7 +96,19 @@ try {
 
   check("Jcode's bridge advertises runtime_commands", seat.supports("runtime_commands"), seat.capabilities);
   const catalog = await read("catalog");
-  check("the catalog lists extensions, sessions, history and settings", catalog.ok && json(catalog.data.items.map((i) => i.kind)) === json(["extensions", "sessions", "history", "settings"]), catalog);
+  check("the negotiated catalog includes the read-only Tasks view", catalog.ok && json(catalog.data.items.map((i) => i.kind)) === json(["extensions", "sessions", "history", "tasks", "settings"]), catalog);
+  const empty = await read("tasks");
+  check("a fresh Jcode session reports no Overnight run", empty.ok && empty.data.items.length === 0, empty);
+  const ownRun = overnightFixture("private-owned-run", session.session_id, "running", 1);
+  const otherRun = overnightFixture("private-foreign-run", earlier.session_id, "completed", 2);
+  const manifestBytes = [ownRun, otherRun].map((p) => readFileSync(p, "utf8"));
+  const tasks = await read("tasks");
+  const row = tasks.ok ? tasks.data.items[0] as (Row & { taskType: string }) | undefined : undefined;
+  check("the real bridge returns only the attached session's opaque run, despite a newer foreign run", tasks.ok &&
+    AGENT_CONTRACTS["native-controls"].output.validate(tasks.data) && tasks.data.items.length === 1 && row?.title === "Overnight run" &&
+    row.taskType === "background" && row.scope === "session" && row.state === "running" && !row.actions.length &&
+    ![root, session.session_id, earlier.session_id, "private-", "fixture model"].some((s) => json(tasks.data).includes(s)), tasks);
+  check("the Overnight read did not modify either native manifest", json([ownRun, otherRun].map((p) => readFileSync(p, "utf8"))) === json(manifestBytes));
 
   const expected = [];
   for (const command of ["memory", "autoreview", "autojudge"]) {

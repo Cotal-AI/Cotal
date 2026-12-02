@@ -1,7 +1,7 @@
 /**
  * The native control cells (16 to 24) for a Jcode seat. Jcode serves its saved sessions, the history
- * of the session the seat runs, its loaded skills, and a rename of that session; every other kind is
- * a typed refusal. Each cell reads the seat through the owner's own client, and the rename is checked
+ * of the session the seat runs, its loaded skills, settings and Overnight status, and a rename
+ * of that session; every other kind is a typed refusal. Each cell reads the seat through the owner's own client, and the rename is checked
  * against Jcode's own saved title, read again through the same client after a refusal changed nothing.
  */
 import type { NativeActionOutput, NativeControlsOutput } from "@cotal-ai/core";
@@ -48,7 +48,7 @@ function jcodeNativeCells(): Record<number, Cell> {
       try {
         const again = await k.read({ ...p, mesh: other }, "catalog");
         const served = p.mesh.served(p.seat);
-        const ok = kinds === "extensions,sessions+,history,settings" && served?.nativeControls === true && served.nativeActions === true &&
+        const ok = kinds === "extensions,sessions+,history,tasks,settings" && served?.nativeControls === true && served.nativeActions === true &&
           again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items);
         return k.cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds} (+ writable); presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection ${again.ok ? "same catalog" : again.code}`);
       } finally { await other.close(); }
@@ -115,7 +115,15 @@ function jcodeNativeCells(): Record<number, Cell> {
       const ok = safe && quiet && refusals.every((r) => r.endsWith("unimplemented"));
       return k.cell(22, "native settings", ok ? "pass" : "fail", `${flags}; read-only flags ${safe}; quiet ${quiet}; ${refusals.join("; ")}`);
     },
-    23: (p) => k.kindRefusal(p, 23, "tasks"),
+    23: async (p) => {
+      const at = Date.now();
+      const read = await k.read(p, "tasks");
+      if (!read.ok) return k.unavailable(23, "native Overnight status", read);
+      if (!p.providerSaw) return k.cell(23, "native Overnight status", "no-evidence", "the operator route has no disposable run fixture");
+      const empty = read.data.items.length === 0 && !read.data.nextCursor;
+      const quiet = p.providerSaw(at).length === 0;
+      return k.cell(23, "native Overnight status", empty && quiet ? "pass" : "fail", `fresh session empty ${empty}; no model request ${quiet}`);
+    },
     24: async (p, ctx) => jcodeRenameProof(p, ctx, k, current, rename),
   };
 }
@@ -127,7 +135,7 @@ const NAMES: Record<number, string> = {
   16: "Jcode native discovery and second owner connection", 17: "Jcode native controls answer only the owner caller",
   18: "Jcode serves no MCP view", 19: "Jcode lists its loaded skills", 20: "Jcode pages the running session's history",
   21: "Jcode serves no checkpoints", 22: "Jcode reads selected settings without a turn",
-  23: "Jcode serves no tasks", 24: "Jcode renames its running session and fences stale requests",
+  23: "Jcode reads the current session’s Overnight status", 24: "Jcode renames its running session and fences stale requests",
 };
 
 /** The Jcode native cells, by number, each with its name. */
