@@ -37,7 +37,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
 import { isCredentialTransportUrl, mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
-import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
+import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
  *  opaque revocable handle, never a JWT. `expiresAt` (unix seconds) is advisory for messages;
@@ -889,6 +889,24 @@ export function prepareIdpSpaceCatalogs(opts: PrepareCatalogOpts): Promise<AuthS
   return work;
 }
 
+/** A busy filesystem need not have published a lock. Retry its exact link operation through the
+ * normal acquirer, which still checks ownership, within the original contention budget. */
+async function acquireCatalogLock(dir: string) {
+  const path = join(dir, CATALOG_LOCK), deadline = Date.now() + 30_000;
+  for (let retried = false; ; retried = true) {
+    try { return await acquireLockAsync(path, { label: "space catalog sync", waitMs: Math.max(0, deadline - Date.now()) }); }
+    catch (error) {
+      const e = error as NodeJS.ErrnoException & { dest?: string };
+      if (e?.code !== "EBUSY" || e.syscall !== "link" || e.dest !== path) throw error;
+      const left = deadline - Date.now();
+      if (retried || left <= 0) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the local space catalog lock could not be acquired because the filesystem is busy; no catalog refresh or registry update was attempted", {
+        native: { code: "EBUSY" }, remedy: "retry the command once the local filesystem is no longer busy",
+      });
+      await new Promise<void>((done) => setTimeout(done, Math.min(50, left)));
+    }
+  }
+}
+
 async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<AuthSpaceCatalogResult[]> {
   const requested = opts.idpUrl ? normalizeIdpUrl(opts.idpUrl) : undefined;
   // No account means no catalog work. Do not create a control directory just to lock an empty
@@ -901,7 +919,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
     if (requested) throw signedOut();
     return [];
   }
-  const lock = acquireLock(join(opts.dir, CATALOG_LOCK), { label: "space catalog sync", waitMs: 30_000 });
+  const lock = await acquireCatalogLock(opts.dir);
   try {
     const current = readCatalogPreparationState(opts.dir);
     const sessions = current.sessions;
