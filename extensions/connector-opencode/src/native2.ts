@@ -10,8 +10,8 @@ interface Deps {
   version?: string;
   signal: AbortSignal;
   profileOwned: boolean;
-  /** Default local directory shared by root-session creation and the MCP inventory. */
-  mcpDirectory?(): string | undefined;
+  /** Verified default local directory shared by the root session and its native events. */
+  localDirectory?(): string | undefined;
   session(): string | undefined;
   sessionReady(): Promise<string | undefined>;
   running(): boolean;
@@ -74,10 +74,12 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
       const sessionChanged = session && ev.durable?.aggregateID === session &&
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
           (version === "2.4.3" && ev.type.startsWith("session.revert.")));
-      const directory = deps.mcpDirectory?.();
-      const mcpChanged = version === "2.4.3" && ev.type === "mcp.status.changed" && directory !== undefined &&
+      const directory = deps.localDirectory?.();
+      const local = version === "2.4.3" && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
-      if (sessionChanged || mcpChanged) {
+      const viewChanged = local && (ev.type === "mcp.status.changed" ||
+        (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session));
+      if (sessionChanged || viewChanged) {
         generation++;
         changed?.();
       }

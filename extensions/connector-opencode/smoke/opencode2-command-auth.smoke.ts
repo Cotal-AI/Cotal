@@ -502,6 +502,20 @@ try {
   check("OpenCode MCP status events in the launch location publish only the owner counter",
     advanced && same(Object.keys(nativeHint() ?? {}), ["seq"]));
 
+  const beforeGoal = nativeHint();
+  const goal = { type: "rpc.opencode.goal.changed", data: { sessionID: SID, goal: { objective: "private-native-objective" } } };
+  ctx.feed({ ...goal, location, data: { ...goal.data, sessionID: "ses_sibling" } });
+  ctx.feed({ ...goal, location: { directory: "/work/other" } });
+  ctx.feed({ ...goal, location: { ...location, workspaceID: "another-workspace" } });
+  ctx.feed(goal);
+  await sleep(250);
+  check("OpenCode goal events without the launch session and location do not advance the counter",
+    beforeGoal !== undefined && same(nativeHint(), beforeGoal));
+  ctx.feed({ ...goal, location });
+  const goalChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeGoal?.seq ?? -1), 5_000);
+  check("OpenCode goal changes for the launch session publish only the owner counter",
+    goalChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
   const listStart = Date.now();
   const listed = await call(webEp, "commands");
   const listTook = Date.now() - listStart;
