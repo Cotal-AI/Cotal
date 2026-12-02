@@ -506,10 +506,12 @@ try {
     // ---- --idle-exit applies to one start: the manager stops itself once it holds no agents --------
     const misplaced = cotal(["service", "stop", "mgr", "--space", SPACE, "--idle-exit", "5", "--yes"]);
     check("--idle-exit on anything but start is a usage refusal", misplaced.status !== 0 && out(misplaced).includes("--idle-exit belongs to start"), out(misplaced));
-    const other = cotal(["service", "add", "idleother", "--exec", "sleep 30", "--space", SPACE]);
+    writeFileSync(join(root, "idleother.sh"), "#!/bin/sh\n: > idleother-started\n", { mode: 0o700 });
+    const other = cotal(["service", "add", "idleother", "--exec", "./idleother.sh", "--space", SPACE]);
+    assert.equal(other.status, 0, out(other));
     const otherStart = cotal(["service", "start", "idleother", "--space", SPACE, "--idle-exit", "5"]);
     check("--idle-exit on another service is refused before anything launches",
-      other.status === 0 && otherStart.status !== 0 && out(otherStart).includes("--idle-exit belongs to the manager") && serviceInstances(SPACE, "idleother").length === 0, out(otherStart));
+      otherStart.status === 1 && out(otherStart).includes("--idle-exit belongs to the manager") && serviceInstances(SPACE, "idleother").length === 0 && !existsSync(join(root, "idleother-started")), out(otherStart));
     cotal(["service", "remove", "idleother", "--space", SPACE, "--yes"]);
     const idle = cotal(["service", "start", "mgr", "--space", SPACE, "--idle-exit", "2"]);
     const idleRow = serviceInstances(SPACE, "mgr")[0]?.record.value;
