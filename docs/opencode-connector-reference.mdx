@@ -35,6 +35,10 @@ launch session also advance it. Renaming, archiving or restoring that session in
 it too. The hint tells the client to read again and carries no title or other row data. Cotal does
 not offer archive or restore actions.
 
+OpenCode 2.4.3 can reload a repaired local plugin without restarting its server. The Extensions view
+refreshes, but this reload can make Cotal select a new session as current. The original session
+remains in OpenCode. Cotal does not offer a plugin reload action.
+
 Session Rules stay read-only. The native update replaces the entire session ruleset without
 checking its revision. A stale edit can discard another client's changes.
 
