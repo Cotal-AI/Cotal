@@ -255,6 +255,7 @@ command, URL or path leaves the seat. The catalog lists these kinds:
 | `extensions` | The plugins the gateway discovered, with their enabled state and version, and the skill commands it lists, as skills. A bundled plugin reads `builtin`. |
 | `sessions` | The gateway's sessions for this platform, archived ones included, newest activity first. The one the operator chat runs now is `current`. |
 | `history` | Text from the user and assistant messages of one session the latest `sessions` view names, oldest first. Tool calls, tool results, images and reasoning are not returned. A text longer than 4096 characters is cut and marked. |
+| `checkpoints` | On a managed Hermes 0.19.0 seat, up to 256 recent conversation points from the current idle session. Each point marks a stored assistant reply that ended normally after a user message. The view is unavailable if the active transcript has more than 4096 entries. It includes no message text or file snapshots and offers no actions. |
 | `settings` | `approval-mode`, how Hermes asks before a dangerous command, as the launch set it. It is read-only. |
 | `tasks` | On a managed Hermes 0.19.0 seat, the current session's running and recently finished background delegations. Reads return state and opaque ids. No goals, output, or actions are returned. |
 
@@ -272,7 +273,7 @@ The seat serves no other kind and no other write:
 - MCP add, remove, enable, reconnect and sign-in. The gateway's `/reload-mcp` reloads every server,
   not one, and the profile's configuration is not edited.
 - Plugin and skill install, enable, disable, remove and reload, which change code the gateway loads.
-- `checkpoints`. Hermes's `/rollback` and `/undo` have no preview the seat can confirm.
+- Checkpoint preview and restore. The seat does not offer `/rollback` or `/undo` as actions. Adopted profiles and Hermes versions other than 0.19.0 do not serve Checkpoints.
 - `accounts`, `limits`, `rules` and `hooks`. Provider credentials stay on the host.
 - `tasks` on an adopted profile or any other Hermes version. The view does not list gateway-wide
   `/agents` activity, `/background` chats, terminal processes, or scheduled jobs.

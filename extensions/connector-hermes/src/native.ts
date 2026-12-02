@@ -1,13 +1,13 @@
 /**
  * The Hermes seat's native controls (SPEC 13.22, revision 11): the MCP servers, plugins and skills,
- * sessions, saved history, session delegations and approval mode the gateway itself holds, read through the adapter's
+ * sessions, saved history, conversation points, session delegations and approval mode, read through the adapter's
  * typed `native` request (plugin/cotal/native.py), and on a managed profile the owner's rename,
  * archive and unarchive of one of the seat's own sessions.
  *
  * The adapter answers native coordinates. This side turns them into closed rows and mints every id
  * the mesh sees as a keyed hash, so a session id, a server's configuration or a path never leaves the
  * seat. A kind Hermes holds no confirmable state for is not served: accounts, rate limits, rules,
- * hooks and checkpoints. No write is offered on an adopted profile, which is the operator's own.
+ * and hooks. No write is offered on an adopted profile, which is the operator's own.
  */
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import {
@@ -17,7 +17,6 @@ import { NativeRefused, type NativeActRequest, type NativeDispatcher, type Nativ
 import { GatewayRefused, type BridgeServer } from "./bridge.js";
 
 const KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "settings"]);
-const TASK_KINDS: ReadonlySet<NativeKind> = new Set([...KINDS, "tasks"]);
 const TASK_STATES = ["running", "completed", "failed", "stopped", "unknown"] as const;
 const WRITES: ReadonlySet<NativeActionName> = new Set(["session-rename", "session-archive", "session-unarchive"]);
 /** A page stops short of the reply ceiling, so a page of long history rows still fits one reply. */
@@ -126,6 +125,23 @@ function historyRows(data: Raw, id: Id, key: string): NativeRows["history"][] {
   });
 }
 
+function checkpointsPage(query: NativeReadQuery, data: Raw, id: Id): NativeReadPage {
+  const session = data.session;
+  const entries = list(data, "checkpoint");
+  if (session === null && entries.length === 0) return page(query, digest(["checkpoints", null]), []);
+  if (typeof session !== "string" || !session || session.length > 128 || entries.length > 256)
+    throw new Error("Hermes answered an invalid checkpoint snapshot");
+  const seen = new Set<string>();
+  const sessionId = id("session", session);
+  const rows = entries.map((entry): NativeRows["checkpoints"] => {
+    if (typeof entry?.key !== "string" || !/^[1-9][0-9]{0,18}$/.test(entry.key) || seen.has(entry.key))
+      throw new Error("Hermes answered a malformed or duplicate checkpoint");
+    seen.add(entry.key);
+    return { id: id("checkpoint", session, entry.key), title: "Conversation point", scope: "session", checkpointType: "conversation", sessionId, actions: [] };
+  });
+  return page(query, digest(["checkpoints", sessionId, rows]), rows);
+}
+
 function tasksPage(query: NativeReadQuery, data: Raw, id: Id): NativeReadPage {
   const session = data.session;
   const entries = list(data, "delegation");
@@ -213,6 +229,15 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
       if (out.next === undefined && offset + rows.length < (total as number)) return { ...out, next: String(offset + rows.length) };
       return out;
     },
+    async checkpoints(query) {
+      const live = bridge();
+      if (!opts.managedProfile || !live?.nativeCheckpoints || !live.idle())
+        throw new Error("the Hermes adapter has no idle session for checkpoints");
+      const data = await live.ask("native", { kind: "checkpoints" });
+      if (bridge() !== live || !live.nativeCheckpoints || !live.idle())
+        throw new Error("the Hermes adapter changed during the checkpoint read");
+      return checkpointsPage(query, data, id);
+    },
     async tasks(query) {
       const live = bridge();
       if (!opts.managedProfile || !live?.nativeTasks) throw new Error("the Hermes adapter does not serve tasks");
@@ -259,7 +284,14 @@ export function hermesNative(bridge: () => BridgeServer | undefined, opts: { man
   }
 
   return {
-    get kinds() { return opts.managedProfile && bridge()?.nativeTasks ? TASK_KINDS : KINDS; },
+    get kinds() {
+      const live = opts.managedProfile ? bridge() : undefined;
+      if (!live) return KINDS;
+      const kinds = new Set(KINDS);
+      if (live.nativeTasks) kinds.add("tasks");
+      if (live.nativeCheckpoints) kinds.add("checkpoints");
+      return kinds;
+    },
     ...(opts.managedProfile ? { actions: WRITES, act } : {}),
     watchNative(changed) {
       notify = changed;

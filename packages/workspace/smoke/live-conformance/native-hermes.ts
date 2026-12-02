@@ -130,15 +130,16 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   if (!catalog.ok) return result(16, "native discovery", catalog.code === "unimplemented" && !process.env.COTAL_LIVE_STATIC_AUTH ? "not-served" : "fail", `${refusal(catalog)}: ${catalog.error}`);
   const kinds = catalog.data.items.map((i) => `${i.kind}${(i as { writable?: boolean }).writable ? "+w" : ""}`).join(",");
   const hasTasks = catalog.data.items.some((i) => i.kind === "tasks");
-  const reads = await Promise.all(["mcp", "extensions", "sessions", "settings", ...(hasTasks ? ["tasks"] : [])].map((k) => read(p, k)));
-  const declined = await Promise.all(["accounts", "limits", "rules", "hooks", "checkpoints", ...(hasTasks ? [] : ["tasks"])].map((k) => read(p, k)));
+  const hasPoints = catalog.data.items.some((i) => i.kind === "checkpoints" && !(i as { writable?: boolean }).writable);
+  const reads = await Promise.all(["mcp", "extensions", "sessions", "settings", ...(hasTasks ? ["tasks"] : []), ...(hasPoints ? ["checkpoints"] : [])].map((k) => read(p, k)));
+  const declined = await Promise.all(["accounts", "limits", "rules", "hooks", ...(hasPoints ? [] : ["checkpoints"]), ...(hasTasks ? [] : ["tasks"])].map((k) => read(p, k)));
   const other = await ctx.connectOwner();
   let agrees = false;
   try {
     const again = await read({ ...p, mesh: other }, "catalog");
     agrees = again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items);
   } finally { await other.close(); }
-  const expected = `mcp,extensions,sessions+w,history,${hasTasks ? "tasks," : ""}settings`;
+  const expected = `mcp,extensions,sessions+w,history,${hasPoints ? "checkpoints," : ""}${hasTasks ? "tasks," : ""}settings`;
   const refusedAll = declined.every((r) => !r.ok && r.code === "unimplemented");
   const ok = kinds === expected && reads.every((r) => r.ok) && refusedAll && agrees && flags?.nativeControls === true && flags?.nativeActions === true;
   return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; reads ${reads.map((r) => (r.ok ? r.data.items.length : refusal(r))).join("/")}; other kinds unimplemented ${refusedAll}; second owner ${agrees}; presence ${flags?.nativeControls}/${flags?.nativeActions}`);
@@ -222,12 +223,40 @@ async function sessions(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   return result(20, name, ok ? "pass" : "fail", `${again.ok ? again.data.items.length : 0} sessions (current, saved); ${rows.length} history rows paged one at a time under one revision (${paged.restarts} restarts on a changed view), assistant token ${found}, same rows in the same order as state.db ${ordered}; saved session reads ${fixtureText}; unknown session ${refusal(foreign)}`);
 }
 
-async function checkpoints(p: SeatProbe): Promise<CellResult> {
-  const r = await read(p, "checkpoints");
+async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "native checkpoints";
   const commands = await call<{ commands?: { name: string }[] }>(p, "commands", {});
-  const listed = commands.ok ? (commands.data.commands ?? []).map((c) => c.name) : [];
-  const ok = !r.ok && r.code === "unimplemented" && !listed.includes("yolo");
-  return result(21, "native checkpoints", ok ? "not-served" : "fail", `checkpoints ${refusal(r)} (Hermes 0.19 rollback and undo have no preview this seat can confirm); /yolo listed ${listed.includes("yolo")}`);
+  if (!commands.ok || commands.data.commands?.some((c) => c.name === "yolo"))
+    return result(21, name, "fail", "the command policy did not confirm /yolo is unlisted");
+  if (!await until(() => idle(p), ctx.turnMs)) return result(21, name, "fail", "the seat did not become idle");
+  const baseline = await read(p, "checkpoints");
+  if (!baseline.ok) return result(21, name, baseline.code === "unimplemented" ? "not-served" : "fail", refusal(baseline));
+  if (!p.providerSaw) return result(21, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
+  const tokens = [token("HERMES-POINT"), token("HERMES-POINT")];
+  for (const t of tokens) {
+    const cursor = p.frames().length;
+    const sent = await call(p, "turn", { text: p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`) });
+    if (!sent.ok) return result(21, name, "fail", `fixture turn ${refusal(sent)}`);
+    const reply = await until(() => p.frames().slice(cursor).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TEXT_MESSAGE_CONTENT" && String(e.delta ?? "").includes(t))), ctx.turnMs);
+    if (!reply || !await until(() => idle(p), ctx.turnMs)) return result(21, name, "fail", "the turn did not reply and settle");
+  }
+  const since = Date.now();
+  const first = await read(p, "checkpoints", { limit: 1 });
+  if (!first.ok || !first.data.nextCursor) return result(21, name, "fail", `first point page ${refusal(first)}`);
+  const next = await read(p, "checkpoints", { cursor: first.data.nextCursor });
+  const all = await read(p, "checkpoints");
+  const sessions = await read(p, "sessions");
+  const current = sessions.ok ? sessions.data.items.find((r) => r.current === true) : undefined;
+  const paged = next.ok && all.ok && first.data.revision === next.data.revision && next.data.revision === all.data.revision &&
+    first.data.items[0]?.id === all.data.items[0]?.id && next.data.items[0]?.id === all.data.items[1]?.id;
+  const added = all.ok && all.data.items.length === baseline.data.items.length + 2 &&
+    baseline.data.items.every((r, i) => all.data.items[i + 2]?.id === r.id);
+  const closed = current !== undefined && all.ok && all.data.items.every((r) => r.checkpointType === "conversation" &&
+    r.scope === "session" && r.sessionId === current.id && !r.actions.length && r.filesAffected === undefined) &&
+    !tokens.some((t) => JSON.stringify(all.data).includes(t));
+  const quiet = p.providerSaw(since).length === 0;
+  return result(21, name, paged && added && closed && quiet ? "pass" : "fail",
+    `two additional points ${added}; consistent pages ${paged}; closed current session rows ${closed}; no inference ${quiet}`);
 }
 
 async function settingsAndWidening(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
@@ -346,7 +375,7 @@ export const HERMES_NATIVE_CELLS: readonly Cell[] = [
   [18, "Hermes MCP status from the gateway's registry", mcp],
   [19, "Hermes plugins and skills told apart", (p) => extensions(p)],
   [20, "Hermes sessions and paged saved history", sessions],
-  [21, "Hermes checkpoints not served; /yolo never listed", (p) => checkpoints(p)],
+  [21, "Hermes read-only conversation points; /yolo never listed", checkpoints],
   [22, "Hermes approval mode read back; /yolo and remembering approvals refused", settingsAndWidening],
   [23, "Hermes lists the current session’s background delegations", tasks],
   [24, "Hermes session writes land in state.db once; stale and foreign refused", writes],

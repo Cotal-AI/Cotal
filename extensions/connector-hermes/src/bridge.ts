@@ -10,7 +10,7 @@
  * On Windows the owner-only pipe runs the control exchange using the derived key before subscribe.
  *
  *   Python → sidecar
- *     {t:"subscribe", token, nativeTasks?}     adapter: start receiving inbound pushes
+ *     {t:"subscribe", token, nativeTasks?, nativeCheckpoints?} adapter: start receiving inbound pushes
  *     {t:"delivered", recvKey}                 adapter: turn accepted delivery <recvKey> → ack it on the stream
  *     {t:"deferred", recvKey}                  adapter: the host would not take delivery <recvKey> →
  *                                              leave it unacked, offer it again after DEFER_MS
@@ -174,6 +174,8 @@ export interface BridgeServer {
   idle(): boolean;
   /** The subscribed adapter confirmed it can read native Tasks. */
   readonly nativeTasks?: boolean;
+  /** The subscribed adapter confirmed it can read native Checkpoints. */
+  readonly nativeCheckpoints?: boolean;
   /** Send the owner's answer to an approval or a question to the subscribed adapter. False when
    *  none is. */
   answerPrompt(answer: { t: "approval_answer"; id: string; choice: string; reason?: string } | { t: "clarify_answer"; id: string; response: string }): boolean;
@@ -324,6 +326,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   /** The single subscribed adapter connection, and the id we're currently awaiting an ack for. */
   let adapter: Socket | undefined;
   let adapterNativeTasks = false;
+  let adapterNativeCheckpoints = false;
   let awaitingId: string | undefined;
   /** Counts pushes, so a take that answers after a fresh `subscribe` sends nothing. */
   let pushes = 0;
@@ -411,6 +414,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
       case "subscribe":
         adapter = sock;
         adapterNativeTasks = frame.nativeTasks === true;
+        adapterNativeCheckpoints = frame.nativeCheckpoints === true;
         awaitingId = undefined;
         busy = 0;
         pushes++;
@@ -519,6 +523,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     submitTurn: desk.submitTurn,
     ask: desk.ask,
     get nativeTasks() { return adapter !== undefined && adapterNativeTasks; },
+    get nativeCheckpoints() { return adapter !== undefined && adapterNativeCheckpoints; },
     shutdownGateway() {
       if (adapter) sendFrame(adapter, { t: "shutdown" });
     },

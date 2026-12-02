@@ -152,8 +152,8 @@ def settings() -> dict:
     return {"rows": [{"setting": "approval-mode", "value": _get_approval_mode()}]}
 
 
-def tasks_available() -> bool:
-    """Only the managed 0.19.0 gateway has a qualified delegation snapshot."""
+def managed_inventory_available() -> bool:
+    """Only the managed 0.19.0 gateway has qualified task and transcript inventories."""
     if os.environ.get(MANAGED_ENV) != "1":
         return False
     try:
@@ -164,7 +164,7 @@ def tasks_available() -> bool:
 
 def tasks(runner: Any, source: Any) -> dict:
     """A bounded view of this durable session's async delegations, not the gateway's /agents list."""
-    if not tasks_available():
+    if not managed_inventory_available():
         raise NativeRefused("bad-request", "the gateway does not serve native tasks")
     from tools.async_delegation import list_async_delegations
 
@@ -188,8 +188,45 @@ def tasks(runner: Any, source: Any) -> dict:
     return {"session": session, "rows": rows}
 
 
+def checkpoints(runner: Any, source: Any) -> dict:
+    """The active transcript's final replies, without opening a session or returning any content."""
+    if not managed_inventory_available():
+        raise NativeRefused("bad-request", "the gateway does not serve native checkpoints")
+    routing_key = runner._session_key_for_source(source)
+    running = runner._running_agents
+    if routing_key in running:
+        raise NativeRefused("failed-precondition", "wait for the Hermes turn to finish")
+    session = _current(runner, source)
+    if session is None:
+        return {"session": None, "rows": []}
+    db = _db(runner)
+    _owned(db, session)
+    messages = db.get_messages(session, limit=4097)
+    if len(messages) > 4096:
+        raise RuntimeError("Hermes returned too many active transcript entries")
+    rows = []
+    pending = False
+    for message in messages:
+        if message.get("session_id") != session:
+            raise RuntimeError("Hermes returned another session's transcript entry")
+        role = message.get("role")
+        if role == "user":
+            pending = True
+        elif pending and role == "assistant" and message.get("finish_reason") == "stop" and not message.get("tool_calls"):
+            key = message.get("id")
+            if type(key) is not int or key <= 0:
+                raise RuntimeError("Hermes returned an invalid transcript coordinate")
+            rows.append({"key": str(key)})
+            pending = False
+    if _current(runner, source) != session or routing_key in runner._running_agents:
+        raise NativeRefused("failed-precondition", "the Hermes session changed during the checkpoint read")
+    return {"session": session, "rows": rows[-256:][::-1]}
+
+
 def read(runner: Any, source: Any, frame: dict) -> dict:
     kind = frame.get("kind")
+    if kind == "checkpoints":
+        return checkpoints(runner, source)
     if kind == "tasks":
         return tasks(runner, source)
     if kind == "mcp":

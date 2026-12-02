@@ -122,12 +122,12 @@ COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=jcode packages/workspace/smoke/liv
 
 Hermes uses the same native cell numbers, on a managed profile:
 
-16. The native catalog lists `mcp`, `extensions`, `sessions` (writable), `history` and `settings`. Managed Hermes 0.19.0 also lists read-only `tasks`. The listed reads answer, the remaining kinds are refused, and a second owner connection agrees.
+16. The native catalog lists `mcp`, `extensions`, `sessions` (writable), `history` and `settings`. Managed Hermes 0.19.0 also lists read-only `checkpoints` and `tasks`. The listed reads answer, the remaining kinds are refused, and a second owner connection agrees.
 17. The restricted static observer cannot call the read, and no session id, path, server command or key appears in a reply.
 18. The launch profile reads as an empty MCP list. After a fixture is added to the profile, a server the gateway has not started reads `unknown` and a disabled one `disabled`, without a command or an offered write.
 19. The Cotal plugin reads as an installed, enabled plugin, and skills are never reported as plugins. No install or reload is offered.
 20. Two sessions are listed, and the current one's saved history pages one row at a time under one revision to the assistant's token. An unknown session is refused.
-21. Checkpoints are refused, and `commands` never lists `/yolo`.
+21. Managed Hermes 0.19.0 adds two read-only conversation points after two fixture turns. The points page under one revision, belong to the current session, and contain no text, file data or actions. Reads do not start a model request. Other versions refuse Checkpoints, and `commands` never lists `/yolo`.
 22. A seat launched with `askPermissions` reads its approval mode as `manual` and read-only. `/yolo`, `/YOLO@cotal`, `/approve always` and `/memory approval off` turns are refused, the mode is unchanged, and the next dangerous command still asks.
 23. Managed Hermes 0.19.0 reads an empty Tasks view without a model request. The scripted provider starts a real background delegation. The owner sees its running and completed state under the same opaque id, without its goal or actions. Other versions refuse Tasks.
 24. A stale runtime is refused. Archiving the current session is locked, and a slash title is refused. Two owner connections send one rename with one key: one applies, the other is refused, and the second owner reads the title back. The profile's `state.db`, read with sqlite, shows exactly that session renamed. Archive and unarchive land on that session alone.
