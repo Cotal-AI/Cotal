@@ -94,9 +94,14 @@ for (const verb of ["describe", "invoke"]) {
 
 const server = "nats://127.0.0.1:43842";
 const roster = run(["ps", "--space", "b4b", "--server", server, "--json"], home);
+const firstStart = /^start it with `(.+)`$/.exec(roster.envelope?.error?.remedy ?? "")?.[1];
 check("a prepared roster lookup keeps the root, space and loopback port on the first start",
   roster.status === 2 && roster.envelope?.error?.code === "TARGET_UNAVAILABLE" &&
-  roster.envelope.error.remedy === `start it with \`cotal up --root ${shellPath(realpathSync(root))} --space b4b --server ${shellPath(server)}\``, shown(roster));
+  firstStart?.endsWith(` up --root ${shellPath(realpathSync(root))} --space b4b --server ${shellPath(server)}`) === true, shown(roster));
+if (process.platform !== "win32") {
+  const help = firstStart && spawnSync("/bin/sh", ["-c", `${firstStart} --help`], { cwd: home, env, encoding: "utf8", timeout: 30_000 });
+  check("the printed first-start launcher opens startup help outside the checkout", !!help && help.status === 0 && help.stdout.includes("--root") && help.stdout.includes("--server"));
+}
 const remoteRoster = run(["ps", "--space", "b4b", "--server", "nats://broker.example.test:43842", "--json"], home);
 check("a remote dial address is not a first local start command",
   remoteRoster.status === 2 && remoteRoster.envelope?.error?.remedy?.includes("no recorded broker") === true && !remoteRoster.stdout.includes("cotal up"), shown(remoteRoster));
