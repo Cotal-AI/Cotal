@@ -15,6 +15,7 @@ import {
   mintLifecycleUid,
   newIdentity,
   parseGoalIndexEntry,
+  parseOptionalRootExpiresAt,
   parseRemoteManagedAgentRuntimeResult,
   remoteManagerActors,
   remoteManagerParticipationAuthorizationRequest as coreParticipationAuthorizationRequest,
@@ -524,7 +525,7 @@ export function retainedAgentAuthority(
     throw new Error("manager retained-agent validation returned different lifecycle or target coordinates");
   const authority = result.authority;
   if (!authority || typeof authority !== "object" || Array.isArray(authority) ||
-      Object.keys(authority).some((key) => !["owner", "actor", "lifecycleUid", "scope", "allowSubscribe", "allowPublish", "role", "parent"].includes(key)) ||
+      Object.keys(authority).some((key) => !["owner", "actor", "lifecycleUid", "scope", "allowSubscribe", "allowPublish", "role", "parent", "rootExpiresAt"].includes(key)) ||
       authority.owner !== request.target.owner || authority.actor !== request.target.actor ||
       authority.lifecycleUid !== request.target.lifecycleUid || !Array.isArray(authority.scope) ||
       !authority.scope.every((value) => typeof value === "string") ||
@@ -533,6 +534,7 @@ export function retainedAgentAuthority(
       (authority.role !== undefined && typeof authority.role !== "string") ||
       (authority.parent !== undefined && typeof authority.parent !== "string"))
     throw new Error("manager retained-agent validation returned an invalid or replacement authority");
+  parseOptionalRootExpiresAt(authority.rootExpiresAt, "retained agent authority");
   return authority;
 }
 
@@ -746,7 +748,11 @@ export function remoteManagedAgentEnrollmentMaterial(
     throw new Error("managed agent enrollment returned different lifecycle, request, or owner coordinates");
   const m = result.material;
   const materialKeys = ["owner", "actor", "lifecycleUid", "sentinelCreds", "subscribe", "allowSubscribe", "allowPublish", "agentBearerExchangeUrl"];
-  exactKeys(m, materialKeys, "managed agent enrollment material");
+  if (!m || typeof m !== "object" || Array.isArray(m))
+    throw new Error("managed agent enrollment material returned a non-closed result");
+  const { rootExpiresAt, ...rest } = m;
+  exactKeys(rest, materialKeys, "managed agent enrollment material");
+  parseOptionalRootExpiresAt(rootExpiresAt, "managed agent enrollment material");
   // The envelope owner and the material owner are the SAME authority. A result that disagreed with
   // itself would let one field name the audited owner and the other the owner actually granted.
   if (m.owner !== result.owner)

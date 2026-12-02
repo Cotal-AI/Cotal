@@ -218,7 +218,6 @@ try {
     managerServiceAuthority: plane.issueManagerServiceAuthority,
     maintainRemoteManager: plane.maintainRemoteManager,
     validateRetainedAgent: plane.validateRetainedAgent,
-    readRetainedRootExpiresAt: plane.readRetainedRootExpiresAt,
     // This suite runs no callout, so it has no sentinel credentials to enroll with; it sends run kinds only.
     enrollManagedAgent: () => { throw new Error("this suite sends no managed-agent enrollment"); },
     prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement,

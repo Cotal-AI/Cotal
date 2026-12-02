@@ -5,7 +5,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { decode, type Account } from "@nats-io/jwt";
 import { fromCurveSeed, fromSeed } from "@nats-io/nkeys";
-import { parseOptionalRootExpiresAt, type AuthTrustFingerprint, type RetainedAgentAuthority, type SecretStore } from "@cotal-ai/core";
+import { EpEnvelopeError, parseOptionalRootExpiresAt, type AuthTrustFingerprint, type RetainedAgentAuthority, type SecretStore } from "@cotal-ai/core";
 import { credRowKey, parseLedgerRow } from "./credential-ledger.js";
 import { readLifecycleHeadForOperation, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { ledgerAuthorizeAgentExchange, loadActorLedger } from "./ledger.js";
@@ -176,8 +176,7 @@ export async function validateRetainedManagedAgent(input: {
   };
 }
 
-/** The current root credential's expiry, or absent when this incarnation has no root row.
- *  An unreadable row stays absent. This read does not mint a credential. */
+/** Read the expiry of this incarnation's stamped root without minting a credential. */
 export async function readRetainedRootExpiresAt(
   registry: LifecycleRegistry,
   args: { owner: string; actor: string; lifecycleUid: string },
@@ -190,14 +189,12 @@ export async function readRetainedRootExpiresAt(
   const { authKv } = registryStores(registry);
   const key = credRowKey(args.lifecycleUid, credentialId);
   const entry = await authKv.get(key);
-  if (entry?.operation !== "PUT" || entry.value === undefined) return undefined;
-  let exp: number;
-  try {
-    const row = parseLedgerRow(entry.value, key);
-    if (row.lifecycleUid !== args.lifecycleUid || row.holderPrincipal !== `${args.owner}.${args.actor}`) return undefined;
-    exp = row.exp;
-  } catch {
-    return undefined;
-  }
-  return Number.isSafeInteger(exp) && exp > 0 ? exp : undefined;
+  if (entry?.operation !== "PUT")
+    throw new EpEnvelopeError("internal", `the retained lifecycle head names root credential ${key}, but its row is unavailable`);
+  const row = parseLedgerRow(entry.value, key);
+  if (row.holderPrincipal !== `${args.owner}.${args.actor}` || row.sourceChain.length !== 1 || row.sourceChain[0] !== "root")
+    throw new EpEnvelopeError("internal", `retained root credential ${key} does not match the lifecycle head`);
+  if (row.state !== "active")
+    throw new EpEnvelopeError("permission-denied", `retained root credential ${key} is ${row.state}`);
+  return parseOptionalRootExpiresAt(row.exp, "retained root credential");
 }

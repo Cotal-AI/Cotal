@@ -1292,8 +1292,6 @@ export interface HandlerCtx {
   /** The authority plane's root-credential ensure — the agent-exchange arm stamps from it (the
    *  human arm stamps inside the bridge). */
   mintConnectCredential: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<string>;
-  /** Read-only root expiry for retained validation. Absent when the incarnation has no root row. */
-  readRetainedRootExpiresAt: (args: { owner: string; actor: string; lifecycleUid: string }) => Promise<number | undefined>;
   resolvePluginChannelState: AuthAuthorityPlane["resolvePluginChannelState"];
   selectManagerInstance: AuthAuthorityPlane["selectManagerInstance"];
   listManagerInstances: AuthAuthorityPlane["listManagerInstances"];

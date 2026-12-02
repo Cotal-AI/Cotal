@@ -301,7 +301,6 @@ try {
       managerServiceAuthority: wrongArm as never,
       maintainRemoteManager: wrongArm as never,
       validateRetainedAgent: wrongArm as never,
-      readRetainedRootExpiresAt: wrongArm as never,
       enrollManagedAgent: hostArm("enrollment"),
       prepareManagedAgentRetirement: hostArm("prepare-retirement"),
       scanManagerGoalIndex: wrongArm as never,

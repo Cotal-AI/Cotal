@@ -95,7 +95,6 @@ try {
     bridgeIdp: { issuer, audience: issuer, key: (async () => idpPair.publicKey) as never },
     managerServiceAuthority: plane.issueManagerServiceAuthority, maintainRemoteManager: plane.maintainRemoteManager,
     validateRetainedAgent: plane.validateRetainedAgent,
-    readRetainedRootExpiresAt: plane.readRetainedRootExpiresAt,
     enrollManagedAgent: async () => { throw new Error("no enrollment in this suite"); },
     prepareManagedAgentRetirement: plane.prepareManagedAgentRetirement, scanManagerGoalIndex: plane.scanManagerGoalIndex,
     authorizeManagerAdmin: plane.authorizeManagerAdmin, admitManagerRun: plane.admitManagerRun,

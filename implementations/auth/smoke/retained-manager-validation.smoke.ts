@@ -139,7 +139,7 @@ await cell("valid host validation returns only bound coordinates and non-secret 
     "registrationProof", "requestId", "serveEpoch", "space", "target", "v",
   ]);
 });
-await cell("actual host dispatcher runs the fixed provider validation and returns no secrets", async () => {
+await cell("the host dispatcher keeps the v1 retained authority shape and returns no secrets", async () => {
   const root = mkdtempSync(join(tmpdir(), "cotal-retained-rpc-"));
   const dir = userAuthStateDir(root, space);
   const store = workspaceSecretStore(root);
@@ -172,7 +172,6 @@ await cell("actual host dispatcher runs the fixed provider validation and return
           owner: requestOwner, scope, request: candidate, space, proofSecret,
           observeManagerGate: async () => gate,
         }),
-      readRetainedRootExpiresAt: async () => undefined,
     }, owner, { request: actualRequest }) as { authority: typeof authority };
     assert.deepEqual(result.authority, authority);
     const local = { store, dir, space, owner, actor: target.actor, actorToken: retained.actorToken, sentinelCreds: retained.sentinelCreds };

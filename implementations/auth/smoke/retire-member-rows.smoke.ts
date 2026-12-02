@@ -122,15 +122,15 @@ try {
     request: { ...manager, kind: "manager-managed-agent-enrollment", requestId: `enroll${mintLifecycleUid()}`, target: { actor: "worker", tokenHash: newActorToken().tokenHash, subscribe: [], allowSubscribe: READ, allowPublish: [] } },
   });
   const workerUid = enrolled.material.lifecycleUid;
-  const bound = enrolled.material.rootExpiresAt;
-  check("enrollment material carries a root lower bound of the grant plus 90 days",
-    typeof bound === "number" && Number.isSafeInteger(bound) && bound <= Date.now() + ROOT_CREDENTIAL_TTL_MS && bound > Date.now() + ROOT_CREDENTIAL_TTL_MS - 120_000, bound);
-  const beforeExchange = await plane.readRetainedRootExpiresAt({ owner: OWNER, actor: "worker", lifecycleUid: workerUid });
-  check("retained root expiry is absent before this incarnation's first exchange", beforeExchange === undefined, beforeExchange);
-  await ensureRootCredential(await openLifecycleRegistry(writer.nc, space), { owner: OWNER, actor: "worker", lifecycleUid: workerUid, managerInstance: "smoke" });
-  const afterExchange = await plane.readRetainedRootExpiresAt({ owner: OWNER, actor: "worker", lifecycleUid: workerUid });
-  check("after the first exchange the root expiry is the minted row and is not earlier than the enrollment bound",
-    typeof afterExchange === "number" && Number.isSafeInteger(afterExchange) && bound !== undefined && bound <= afterExchange, { bound, afterExchange });
+  check("v1 enrollment material has only the keys accepted by existing Managers",
+    enrolled.v === 1 && Object.keys(enrolled.material).sort().join(",") ===
+      "actor,agentBearerExchangeUrl,allowPublish,allowSubscribe,lifecycleUid,owner,sentinelCreds,subscribe");
+  const worker = { owner: OWNER, actor: "worker", lifecycleUid: workerUid };
+  check("before the root is minted the local lookup leaves expiry absent", await plane.readRetainedRootExpiresAt(worker) === undefined);
+  const now = Date.now();
+  await ensureRootCredential(await openLifecycleRegistry(writer.nc, space), { ...worker, managerInstance: "smoke", now: () => now });
+  const expiry = await plane.readRetainedRootExpiresAt(worker);
+  check("the local lookup returns the minted root's exact expiry", expiry === now + ROOT_CREDENTIAL_TTL_MS, expiry);
   const workerPrincipal = principalKey(OWNER, "worker").key;
   for (const channel of JOINED) await daemon.durableJoinFor(workerPrincipal, channel, workerUid, { aclFence: true });
   const workerJoined = (await listLifecycleMemberChannels(members, workerPrincipal, workerUid)).sort();
