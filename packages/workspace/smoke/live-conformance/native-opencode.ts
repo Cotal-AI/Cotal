@@ -166,6 +166,7 @@ async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const before = await observeGoal(p, ctx.turnMs, false);
   if (!before || before.items.length !== 0) return result(23, name, "fail", "a fresh session did not report an empty goal");
   const marker = token("PRIVATE-OPENCODE-GOAL");
+  const modelAt = Date.now();
   ctx.delayNextMockReply?.(10_000);
   await p.mesh.agentCall(p.seat, "command", { target: "command", name: "goal", args: `Report ${marker} without using tools.` });
   const page = await observeGoal(p, ctx.turnMs, true);
@@ -173,7 +174,28 @@ async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const row = page.items[0];
   const ok = page.items.length === 1 && row?.taskType === "goal" && row.state === "running" && row.scope === "session" &&
     row.title === "Goal" && !row.actions.length && !row.description && !JSON.stringify(page).includes(marker) && page.revision !== before.revision;
-  return result(23, name, ok ? "pass" : "fail", `empty then running goal ${ok}; no objective, reason or action offered`);
+  if (!ok) return result(23, name, "fail", "the active row was not a private read-only goal");
+  if (!p.providerSaw || !await until(() => (p.providerSaw?.(modelAt).length ?? 0) > 0, ctx.turnMs))
+    return result(23, name, "fail", "the native goal never began a fixture model request");
+  return clearedGoalRefresh(p, ctx, name, row.id);
+}
+
+async function clearedGoalRefresh(p: SeatProbe, ctx: RunCtx, name: string, goalId: string): Promise<CellResult> {
+  const command = (args: string) => p.mesh.agentCall(p.seat, "command", { target: "command", name: "goal", args });
+  await command("pause");
+  if (!await until(() => idle(p), ctx.turnMs)) return result(23, name, "fail", "the paused goal did not settle to idle");
+  const paused = await observeGoal(p, ctx.turnMs, true);
+  if (paused?.items[0]?.state !== "stopped" || paused.items[0].id !== goalId)
+    return result(23, name, "fail", "the native pause did not retain the same goal in stopped state");
+  const seq = p.mesh.nativeCounter?.(p.seat)?.seq;
+  if (seq === undefined) return result(23, name, "fail", "the owner did not receive a native counter");
+  const quietAt = Date.now();
+  await command("clear");
+  const changed = await until(() => (p.mesh.nativeCounter?.(p.seat)?.seq ?? -1) > seq ? true : undefined, 5_000);
+  const after = await observeGoal(p, ctx.turnMs, false);
+  const cleared = after !== undefined && after.items.length === 0 && after.revision !== paused.revision;
+  const quiet = p.providerSaw?.(quietAt).length === 0;
+  return result(23, name, cleared && changed && quiet ? "pass" : "fail", `private active then stopped goal; idle clear removed row ${cleared}; owner counter advanced ${Boolean(changed)}; no inference ${quiet}`);
 }
 
 async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

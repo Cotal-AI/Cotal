@@ -212,7 +212,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     version: process.env.COTAL_OPENCODE_VERSION,
     signal: controller.signal,
     profileOwned: !config.userAuth,
-    mcpDirectory: () => createdDirectory,
+    localDirectory: () => createdDirectory,
     // Use the create reply, never a session id seen on the event stream.
     session: () => createdSession,
     sessionReady: () => sessionReady.then(() => createdSession),
