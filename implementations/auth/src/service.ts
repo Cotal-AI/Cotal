@@ -89,6 +89,7 @@ import { openChatSessionAuthority } from "./chat-session-authority.js";
 import { startSessionConnectionSweep } from "./session-connections.js";
 import { CorruptNativeIssuanceEvidence, pruneNativeIssuance } from "./native-issuance.js";
 import { ensureRootCredential } from "./root-credential.js";
+import { readRetainedRootExpiresAt } from "./continuity.js";
 import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { openServiceHostEffect, openServiceHostOperations, type ServiceHostEffect, type ServiceHostEffectScope, type ServiceHostOperations, type ServiceHostOperationsOptions } from "./service-host-ops.js";
@@ -388,6 +389,25 @@ function rootRepairCoordinates(dir: string, space: string, args: { owner: string
   return () => {
     const row = findActorUnified(dir, args.owner, args.actor);
     return [row?.lifecycleUid === args.lifecycleUid ? row : undefined, space] as const;
+  };
+}
+
+/** Root-credential mint and expiry read for the authority plane. The expiry read mints nothing. */
+function rootCredentialPlane(
+  registry: LifecycleRegistry,
+  refuseIfFenced: () => void,
+  dir: string,
+  space: string,
+): Pick<AuthAuthorityPlane, "mintConnectCredential" | "readRetainedRootExpiresAt"> {
+  return {
+    mintConnectCredential: (args) => {
+      refuseIfFenced();
+      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(dir, space, args));
+    },
+    readRetainedRootExpiresAt: (args) => {
+      refuseIfFenced();
+      return readRetainedRootExpiresAt(registry, args);
+    },
   };
 }
 
@@ -1050,10 +1070,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       return chat.retire(args);
     },
     recordToolResultConsent,
-    mintConnectCredential: (args) => {
-      refuseIfFenced();
-      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(opts.dir, space, args));
-    },
+    ...rootCredentialPlane(registry, refuseIfFenced, opts.dir, space),
     selectManagerInstance,
     listManagerInstances,
     retireInteractiveLifecycle: async (args) => {

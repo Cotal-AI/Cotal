@@ -271,6 +271,10 @@ provisions that UID's durables, and returns the daemon's public exchange URL as
 `agentBearerExchangeUrl`; a daemon started without `--exchange-public-port` refuses enrollment.
 Before launching the child, the manager requires HTTPS or an HTTP loopback IP literal for this URL,
 using the same rule as `cotal agent-bearer`. A name such as `localhost` does not qualify for HTTP.
+Stock v1 HTTP enrollment and retained validation omit `rootExpiresAt`, so older Managers can
+still read those answers. An embedded auth host can use the authority plane's
+`readRetainedRootExpiresAt` to read the current root expiry in epoch milliseconds without minting
+a credential. If no root exists, the lookup returns `undefined`.
 A retry with the same token digest answers the same UID while its parent's current grant covers it,
 and a fresh enrollment's refusal otherwise. While the agent's grant stands, an enrollment
 with another digest is refused with `conflict` until that lifecycle's retirement is prepared. A

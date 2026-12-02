@@ -699,6 +699,8 @@ export interface RetainedAgentAuthority {
   allowPublish: string[];
   role?: string;
   parent?: string;
+  /** Epoch milliseconds of this incarnation's root credential. Absent when that credential does not exist yet. */
+  rootExpiresAt?: number;
 }
 
 /** The ONE registered auth provider, or a thrown sentence naming the fix. More than one registered

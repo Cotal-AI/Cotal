@@ -83,7 +83,16 @@ await cell("request carries exact manager, epoch, target, and existing secret ma
   assert.equal(request.sentinelCreds, "sentinel-secret");
   assert.deepEqual(request.identities, Object.fromEntries(Object.entries(state.identities).map(([name, identity]) => [name, { id: identity.id }])));
 });
-await cell("exact result returns the host authority", () => assert.deepEqual(retainedAgentAuthority(result, request), authority));
+await cell("omitted root expiry stays omitted in the retained authority", () =>
+  assert.deepEqual(retainedAgentAuthority(result, request), authority));
+await cell("a valid root expiry is preserved in the retained authority", () => {
+  const withExpiry = { ...authority, rootExpiresAt: 1_700_000_000_000 };
+  assert.deepEqual(retainedAgentAuthority({ ...result, authority: withExpiry }, request), withExpiry);
+});
+for (const rootExpiresAt of [null, "1700000000000", 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+  await rejects(`retained authority refuses root expiry ${JSON.stringify(rootExpiresAt)}`, () =>
+    retainedAgentAuthority({ ...result, authority: { ...authority, rootExpiresAt } } as never, request), /positive safe integer/);
+}
 await rejects("a different request id is refused", () => retainedAgentAuthority({ ...result, requestId: `req${mintLifecycleUid()}` }, request), /different lifecycle or target/);
 await rejects("a stale serve epoch is refused", () => retainedAgentAuthority({ ...result, serveEpoch: 8 }, request), /different lifecycle or target/);
 await rejects("a different target is refused", () => retainedAgentAuthority({ ...result, target: { ...target, actor: "other" } }, request), /different lifecycle or target/);
@@ -93,7 +102,7 @@ await rejects("unknown result fields are refused", () => retainedAgentAuthority(
 await rejects("unknown authority fields are refused", () => retainedAgentAuthority({ ...result, authority: { ...authority, credential: "leak" } } as never, request), /invalid or replacement authority/);
 await rejects("non-string authority entries are refused", () => retainedAgentAuthority({ ...result, authority: { ...authority, scope: ["role:worker", 7] } } as never, request), /invalid or replacement authority/);
 
-const expected = 14;
+const expected = 21;
 if (pass !== expected || fail !== 0) {
   console.error(`remote retained authority smoke failed: ${pass}/${expected} passed, ${fail} failed`);
   process.exit(1);
