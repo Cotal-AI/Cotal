@@ -25,7 +25,7 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | `tasks` | On 2.4.3 only, the current session's goal, direct background subagents, and background commands. Foreground commands and jobs owned by other sessions are excluded. Rows omit objectives, prompts, commands, output, paths, descriptions and native IDs. |
 | `checkpoints` | On 2.4.3 only, saved prompt boundaries in the current idle session, newest first. The same 1,024-record bound applies. A staged revert makes the view unavailable. Rows omit prompt text and native IDs, and do not offer file restore, revert or fork. |
 
-This dispatcher does not serve limits or hooks. It offers no actions.
+This dispatcher does not serve limits or hooks. Stop for a running background command is its only action.
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
@@ -36,7 +36,12 @@ read again and carries no server or task details.
 An active, paused or complete goal reads `running`, `stopped` or `completed`. The task list shows
 running jobs and finished ones until OpenCode consumes their reports. A cancelled job reads
 `unknown` while listed because the worker may still be stopping. The Tasks read refuses more than
-1,024 rows. It does not provide terminal access or a way to start or stop commands.
+1,024 rows. It provides no terminal access and cannot start commands.
+
+On 2.4.3, the owner can stop one running background command from the current session.
+Cotal confirms the stop only when the matching native shell record shows a verified exit.
+If the exit is unconfirmed, check the existing action's status. Cotal does not send Stop again.
+Foreground commands, subagents, and goals do not offer this action.
 
 Cotal does not offer MCP reconnect. In OpenCode 2.4.3 the native reconnect route can restart a
 replacement with the same name or undo a disable made from another client. It cannot require the
