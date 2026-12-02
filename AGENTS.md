@@ -263,11 +263,12 @@ shared submodule working tree, where another agent's commit could sweep in your 
 
 ## Plugins run on service endpoints
 
-An embedder may offer a plugin: outside code that hosts a service endpoint in a space, whose
-commands the space's agents call. This repo ships no plugin system, only the mechanism: endpoint
-names (`name-bind`), the owner's approval (`decide`), the host operations and revocation
-([host](docs/embedding-service-host.mdx)), registration and callout credentials
-([access](docs/embedding-service-access.mdx)), and caller grants ([callers](docs/embedding-service-callers.mdx)).
+An outside plugin hosts a service endpoint in a space so the space's agents can call its commands.
+The embedder owns installation in each space. These plugins are separate from Cotal's command
+extensions (`cotal ext`). Cotal provides endpoint names (`name-bind`), owner approval (`decide`),
+host operations and revocation ([host](docs/embedding-service-host.mdx)), registration and callout
+credentials ([access](docs/embedding-service-access.mdx)), and caller grants
+([callers](docs/embedding-service-callers.mdx)).
 Restore quarantine (`quarantine-restored`, `admission-open`) is declared but has no handler yet:
 `handle` in `implementations/auth/src/service-host-ops.ts` answers `unsupported`.
 
