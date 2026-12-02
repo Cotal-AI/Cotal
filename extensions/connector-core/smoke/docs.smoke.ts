@@ -53,6 +53,10 @@ console.log("✓ 2 — the index names the version and offers real page slugs");
 
   const spec = await runDocs({ page: "spec" });
   assert.match(spec.text, /Cotal Wire Specification/, "spec alias returns SPEC.md");
+  for (const reference of ["docs/cli.mdx", "docs/mcp-tools.mdx"]) {
+    assert.ok(spec.text.includes(`](${reference})`), `the spec links to ${reference}`);
+    assert.equal((await runDocs({ page: reference })).isError, undefined, `${reference} opens offline`);
+  }
 
   const lang = await runDocs({ page: "lang" });
   assert.match(lang.text, /# Cotal Lang: the workflow language/, "lang alias returns spec/cotal-lang.md");
