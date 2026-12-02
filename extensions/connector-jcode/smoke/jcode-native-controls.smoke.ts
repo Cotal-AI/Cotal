@@ -49,6 +49,8 @@ let skills: unknown = { active_skill: null, endorsed: [{ name: "x", install: "cu
 ] };
 const status = new Map<string, unknown>([["memory", true], ["autoreview", false], ["autojudge", true]]);
 let reconnectOnStatus = false;
+let overnight: unknown = { run: null };
+let overnightSession: string | undefined;
 const client = {
   supports: (c: string) => capabilities.includes(c),
   listSessions: async (o?: { includeArchived?: boolean }) => { calls.push(["listSessions", o?.includeArchived === true]); return sessions.map((s) => ({ ...s })); },
@@ -61,6 +63,10 @@ const client = {
   request: async (req: { req: string; command?: string; session_id?: string; args?: string[] }) => {
     calls.push([req.req, req.command, ...(req.args ? [req.session_id, req.args] : [])]);
     if (req.req === "runtime_command" && req.command === "skills") return { v: 1, ev: "runtime_command_result", data: skills, message: "## Loaded skills" };
+    if (req.req === "runtime_command" && req.command === "overnight") {
+      if (reconnectOnStatus) host.reconnecting = true;
+      return { v: 1, ev: "runtime_command_result", session_id: overnightSession ?? req.session_id, command: "overnight", data: overnight };
+    }
     if (req.req === "runtime_command" && req.command && status.has(req.command)) {
       if (reconnectOnStatus) host.reconnecting = true;
       return { v: 1, ev: "runtime_command_result", data: { enabled: status.get(req.command), activity: "private-fixture-activity", path: "/private/profile" } };
@@ -96,16 +102,15 @@ const json = (v: unknown) => JSON.stringify(v);
 const run = async (): Promise<void> => {
   // ── catalog and negotiation ──
   let c = await read("catalog");
-  check("the catalog lists extensions, sessions, history and settings, only sessions writable",
-    c.ok && json(c.data.items) === json([{ kind: "extensions", writable: false }, { kind: "sessions", writable: true }, { kind: "history", writable: false }, { kind: "settings", writable: false }]), c);
+  check("the catalog lists tasks beside the other reads, only sessions writable",
+    c.ok && json(c.data.items) === json(["extensions", "sessions", "history", "tasks", "settings"].map(kind => ({ kind, writable: kind === "sessions" }))), c);
   capabilities = ["sessions", "streaming"];
   c = await read("catalog");
-  const noSkills = await read("extensions"), noSettings = await read("settings");
-  check("without runtime_commands, both extensions and settings are unserved",
-    c.ok && json(c.data.items.map((i) => i.kind)) === json(["sessions", "history"]) && !noSkills.ok && noSkills.code === "unimplemented" &&
-      !noSettings.ok && noSettings.code === "unimplemented", { c, noSkills, noSettings });
+  const unavailable = await Promise.all(["extensions", "settings", "tasks"].map(kind => read(kind)));
+  check("without runtime_commands, extensions, settings and tasks are unserved",
+    c.ok && json(c.data.items.map((i) => i.kind)) === json(["sessions", "history"]) && unavailable.every(r => !r.ok && r.code === "unimplemented"), { c, unavailable });
   capabilities = ["sessions", "streaming", "runtime_commands"];
-  for (const kind of ["mcp", "checkpoints", "tasks", "accounts", "limits", "rules", "hooks"]) {
+  for (const kind of ["mcp", "checkpoints", "accounts", "limits", "rules", "hooks"]) {
     const r = await read(kind);
     check(`${kind} is not served: unimplemented, not an empty page`, !r.ok && r.code === "unimplemented" && r.outcome === "not-executed", r);
   }
@@ -139,6 +144,36 @@ const run = async (): Promise<void> => {
   host.reconnecting = false;
   check("a reconnect while a status is in flight refuses the view without reading another setting",
     !moved.ok && moved.code === "unavailable" && calls.length === callsBeforeBusy + 1, moved);
+
+  // ── Overnight status ──
+  const beforeTasks = calls.length;
+  const emptyTasks = await read("tasks");
+  check("Overnight reads explicit status once; native run:null is an empty page",
+    emptyTasks.ok && emptyTasks.data.items.length === 0 && json(calls.slice(beforeTasks)) === json([["runtime_command", "overnight", "session_mine", ["status"]]]));
+  const manifest = { version: 1, run_id: "private-run-id", parent_session_id: "session_mine", coordinator_session_id: "foreign-coordinator",
+    status: "cancel_requested", mission: "private mission", run_dir: "/private/task-dir" };
+  overnight = manifest;
+  const cancelled = await read("tasks");
+  check("a cancellation request is not a stopped run and no native ID, path or mission leaks",
+    cancelled.ok && AGENT_CONTRACTS["native-controls"].output.validate(cancelled.data) && cancelled.data.items.length === 1 &&
+      cancelled.data.items[0]?.state === "unknown" && !cancelled.data.items[0]?.actions.length && !/private|session_mine|foreign-coordinator/.test(json(cancelled)));
+  overnight = { ...manifest, parent_session_id: "another-session" };
+  const otherRun = await read("tasks");
+  overnight = manifest;
+  overnightSession = "another-session";
+  const otherReply = await read("tasks");
+  overnightSession = undefined;
+  check("a foreign run or reply session fails closed", !otherRun.ok && otherRun.code === "unavailable" && !otherReply.ok && otherReply.code === "unavailable");
+  host.turnActive = true;
+  const beforeBusyTasks = calls.length;
+  const busyTasks = await read("tasks");
+  host.turnActive = false;
+  check("a running seat sends no Overnight read", !busyTasks.ok && busyTasks.code === "unavailable" && calls.length === beforeBusyTasks);
+  reconnectOnStatus = true;
+  const movedTasks = await read("tasks");
+  reconnectOnStatus = false;
+  host.reconnecting = false;
+  check("Overnight replies from a seat that started reconnecting are discarded", !movedTasks.ok && movedTasks.code === "unavailable");
 
   // ── sessions ──
   sessions = [
