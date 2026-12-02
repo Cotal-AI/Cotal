@@ -32,8 +32,7 @@ async function ownedSubagentRow(p: SeatProbe, peer: SeatProbe, ctx: RunCtx, priv
   const isolated = foreign.ok && foreign.data.items.every(row => row.taskType !== "agent");
   const quiet = before !== undefined && before === p.providerSaw?.(0).length;
   if (!isolated || !quiet || running.data.revision === firstRevision) return fail("the Tasks read started inference, mixed roots, or did not change revision");
-  if (!await toolTurn(p, ctx, "interrupt_agent", JSON.stringify({ target: CODEX_HELD_TEST_WORKER }))) return fail("the disposable native worker did not settle");
-  for (const end = Date.now() + 8_000; Date.now() < end; await sleep(250)) {
+  for (const end = Date.now() + ctx.turnMs; Date.now() < end; await sleep(250)) {
     const retired = await nativeRead(p, "tasks");
     if (retired.ok && retired.data.items.length === 0 && retired.data.revision !== running.data.revision)
       return cell(23, name, "pass", "owned active subagent shown with no native fields or action; other seat excluded; no inference on reads; row retired when its native turn ended");

@@ -198,9 +198,9 @@ function plan(seen: SeenRequest, imageUrls: string[]): Plan {
   // The directives it quotes were for the turn that already ran, so it gets a plain answer.
   if (/^User: /.test(seen.last) && /\nAssistant: /.test(seen.last)) return { chunks: ["OK"], delayMs: 0, hold: false };
   const last = seen.last;
-  // The native worker's payload can be wrapped separately from its visible task envelope.
+  // The worker's payload can be wrapped separately from its visible task envelope.
   if (last.startsWith(`Message Type: NEW_TASK\nTask name: /root/${CODEX_HELD_TEST_WORKER}\n`))
-    return { chunks: ["Worker is active."], delayMs: 0, hold: true };
+    return { chunks: Array.from({ length: 40 }, () => "Worker reply. "), delayMs: 350, hold: false };
   const echo = /ECHO:([A-Za-z0-9_-]+)/.exec(last)?.[1];
   const slow = Number(/SLOW:(\d+)/.exec(last)?.[1] ?? 0);
   const toolMatch = /TOOL:([A-Za-z0-9_.-]+):(\{.*?\})(?:\s|$)/.exec(last) ?? namedTool(last, seen.tools) ?? imageRead(last, seen.tools);
