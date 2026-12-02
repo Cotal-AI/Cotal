@@ -11,15 +11,15 @@
  * | `extensions` | `plugin/installed` and `skills/list` for the seat's working directory |
  * | `sessions` | the seat's own thread (`thread/read`), then `thread/list` for its working directory, saved then archived |
  * | `history` | `thread/items/list` of one listed session, newest first |
+ * | `checkpoints` | `thread/turns/list` of the seat's own idle thread, completed user turns only |
  * | `tasks` | `thread/backgroundTerminals/list` and `thread/goal/get` of the seat's thread |
  * | `accounts` | `account/read` without a token refresh |
  * | `limits` | `account/rateLimits/read` |
  * | `hooks` | `hooks/list` of the seat's thread |
  * | `settings` | selected scalars and layer scopes from `config/read` for the seat's working directory |
  *
- * `checkpoints` and `rules` are not served: Codex lists no checkpoints (its `thread/revert`
- * rewinds a thread's history and restores no files), and the app-server has no typed permission
- * rule listing. Thread options remain on `options` (revision 10).
+ * `checkpoints` offers read-only conversation points on the qualified build. The app-server has
+ * no typed permission rule listing. Thread options remain on `options` (revision 10).
  *
  * The one native action is `session-rename` of the seat's own thread, offered only on its `current`
  * row: `thread/name/set`, then `thread/read` to see the name Codex keeps. It is refused while a turn
@@ -32,10 +32,12 @@ import { createHmac, randomBytes } from "node:crypto";
 import { NativeRefused, type NativeActRequest, type NativeDispatcher, type NativeReadPage, type NativeReadQuery, type NativeSettlement } from "@cotal-ai/connector-core";
 import type { NativeKind, NativeSessionRow } from "@cotal-ai/core";
 import { AppServerRpcError } from "./app-server.js";
+import { checkpointPage } from "./checkpoints.js";
 import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, sessionRow, settingRows, taskRows, type CodexHistoryItem } from "./native-rows.js";
 
 /** The kinds the Codex seat reads. */
 export const CODEX_NATIVE_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]);
+const WITH_CHECKPOINTS: ReadonlySet<NativeKind> = new Set([...CODEX_NATIVE_KINDS, "checkpoints"]);
 /** The one action the Codex seat carries out. */
 export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename"> = new Set(["session-rename"]);
 
@@ -43,6 +45,8 @@ export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename"> = new Set(["ses
 export interface NativeHost {
   /** The seat's current thread, once it started. */
   readonly thread: string | undefined;
+  /** Whether this app-server build has the qualified turn summary view. */
+  readonly supportsCheckpoints?: boolean;
   /** The seat's working directory, the thread's cwd. */
   readonly cwd: string;
   /** One read request to the seat's own app-server. An error answer throws. */
@@ -105,6 +109,11 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
       const next = typeof page.nextCursor === "string" && page.nextCursor.length > 0 ? page.nextCursor : undefined;
       return { snapshot: `${snapshot("history")}:${q.resourceId}`, items, ...(next ? { next } : {}) };
     },
+    checkpoints(q) {
+      const t = thread();
+      const sessionId = idOf("sessions", t);
+      return checkpointPage(host(), t, q, `${snapshot("checkpoints")}:${sessionId}`, sessionId, (turn) => idOf("checkpoints", `${t}\u0000${turn}`));
+    },
     async tasks(q) {
       const t = thread();
       const [terminals, goal] = await Promise.all([ask("thread/backgroundTerminals/list", { threadId: t, limit: 100 }), ask("thread/goal/get", { threadId: t })]);
@@ -164,7 +173,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
 
   const naming = sessionNaming(host, threads);
   return {
-    kinds: CODEX_NATIVE_KINDS,
+    get kinds() { return host().supportsCheckpoints ? WITH_CHECKPOINTS : CODEX_NATIVE_KINDS; },
     actions: CODEX_NATIVE_ACTIONS,
     async read(q) {
       const reader = readers[q.kind];
@@ -178,7 +187,9 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     watchNative(changed) {
       host().on("native", (method, params) => {
         if (method === "thread/name/updated") naming.observe(params);
-        if (!CODEX_NATIVE_CHANGES.has(method)) return;
+        const checkpointChange = (method === "thread/reverted" || method === "turn/started") &&
+          typeof params?.threadId === "string" && params.threadId === host().thread && host().supportsCheckpoints;
+        if (!CODEX_NATIVE_CHANGES.has(method) && !checkpointChange) return;
         // A deleted thread is gone from Codex's store, and its row id is forgotten with it.
         if (method === "thread/deleted" && typeof params?.threadId === "string") threads.delete(idOf("sessions", params.threadId));
         generation++;

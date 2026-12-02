@@ -57,7 +57,7 @@ cannot show it, with the reason).
 13. `sent` reads back the turn and the command from a second connection (revision 8).
 14. `steer` joins the running turn, and stale and idle steers are refused (revision 9).
 15. `options` lists the settings, and `set-option` changes one with an observed effect (revision 10).
-16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, selected effective preferences, configured and launch permission effects, and hook events. The owner sees no raw configuration, matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and writes are refused. Context stays on `usage`. The reads start no model turn. Interactive Claude Code does not serve native controls (revision 11).
+16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, selected effective preferences, configured and launch permission effects, and hook events. The owner sees no raw configuration, matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and writes are refused. Context stays on `usage`. After two turns, the owner reads two private conversation points and the matching session history. The reads start no model turn. Interactive Claude Code does not serve native controls (revision 11).
 17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
 18. Stock pi refuses native MCP reads.
 19. pi lists the loaded skill fixture without a package or reload offer.
@@ -92,12 +92,12 @@ The scripted provider route creates the MCP, skill and settings fixtures in a pr
 
 Codex runs its own cells 16 to 24 against its real app-server, from `codex-native-cells.ts`:
 
-16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits`, `hooks` and `settings`, with only `sessions` writable, and a second owner connection reads the same.
+16. Codex's catalog lists `mcp`, `extensions`, `sessions`, `history`, `tasks`, `accounts`, `limits`, `hooks` and `settings`. Codex 0.172.0 also lists `checkpoints`. Only `sessions` is writable, and a second owner connection reads the same.
 17. A restricted static observer cannot read Codex's native controls.
 18. The seat's own Cotal MCP server reads connected over HTTP with its tools, and no URL or token.
 19. The skills Codex lists match the skills `commands` runs, with no path, action or catalog plugin.
 20. The seat's own thread is the one current session, and its history pages back from the reply to the user's words. An unlisted session is `not-found`.
-21. Codex lists no checkpoints.
+21. Codex 0.172.0 starts with no conversation points, then lists two private points over two pages after two turns. Reads make no model request and offer no actions. Other builds refuse the view.
 22. The account carries no identity, limits are a percent or refused without a login, hooks and the selected configured settings are read-only, `rules` is refused, and a locked option still refuses a wider value. Reading the settings starts no turn.
 23. The thread's tasks offer no stop.
 24. A read pinned to another runtime is refused, a second owner connection reads the same view, and a finished turn makes the earlier view's revision and cursor stale, so a rename on it is refused. Only the seat's own session offers `session-rename`. A slash command or a URL as a title is refused with nothing written. Two owner connections racing one rename write exactly one line to that seat's `session_index.jsonl`, and the second connection reads the new title back.

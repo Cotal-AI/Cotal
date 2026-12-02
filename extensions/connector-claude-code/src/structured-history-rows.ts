@@ -30,13 +30,18 @@ function historyText(content: unknown): { text: string; cut?: true } | undefined
   return found ? { text: points.join("") } : undefined;
 }
 
-/** Project an SDK row from an already scoped, private transcript copy. Never use the native
- * identifier, payload metadata, or title as a public coordinate. */
-export function claudeHistoryRow(raw: unknown, sessionId: string, rowId: (uuid: string) => string): NativeRows["history"] | undefined {
+function scopedMessage(raw: unknown, sessionId: string): Record<string, unknown> & { uuid: string } {
   const row = object(raw);
   if (!row || row.session_id !== sessionId || !isClaudeSessionId(row.uuid)) {
     throw new Error("Claude Code returned a message outside the expected session");
   }
+  return row as Record<string, unknown> & { uuid: string };
+}
+
+/** Project an SDK row from an already scoped, private transcript copy. Never use the native
+ * identifier, payload metadata, or title as a public coordinate. */
+export function claudeHistoryRow(raw: unknown, sessionId: string, rowId: (uuid: string) => string): NativeRows["history"] | undefined {
+  const row = scopedMessage(raw, sessionId);
   if (row.type === "system") return undefined;
   if (row.type !== "user" && row.type !== "assistant") throw new Error("Claude Code returned an invalid message role");
   const message = object(row.message);
@@ -47,4 +52,16 @@ export function claudeHistoryRow(raw: unknown, sessionId: string, rowId: (uuid: 
     id: rowId(row.uuid), title: row.type === "user" ? "User message" : "Assistant message",
     scope: "session", actions: [], role: row.type, ...body,
   };
+}
+
+/** A conversation point must be both a confirmed input of this seat and a persisted root user
+ * message. Tool results, compact summaries and unconfirmed inputs never become points. */
+export function claudeCheckpointRow(raw: unknown, threadId: string, inputs: ReadonlySet<string>, sessionId: string,
+  rowId: (uuid: string) => string): NativeRows["checkpoints"] | undefined {
+  const row = scopedMessage(raw, threadId);
+  if (!inputs.has(row.uuid)) return undefined;
+  if (row.type !== "user" || row.parent_tool_use_id !== null || row.parent_agent_id !== null || object(row.message)?.role !== "user") {
+    throw new Error("Claude Code returned an invalid conversation point");
+  }
+  return { id: rowId(row.uuid), title: "Conversation point", scope: "session", actions: [], checkpointType: "conversation", sessionId };
 }

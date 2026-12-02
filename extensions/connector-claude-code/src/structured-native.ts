@@ -97,7 +97,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
   const salt = randomBytes(32);
   let notify: (() => void) | undefined;
   const kinds = new Set(READ_KINDS);
-  if (sessions) { kinds.add("sessions"); kinds.add("history"); }
+  if (sessions) { kinds.add("sessions"); kinds.add("history"); kinds.add("checkpoints"); }
   if (tasks) kinds.add("tasks");
   return { get kinds() { return extensions?.items ? new Set<NativeKind>([...kinds, "extensions"]) : kinds; },
     changed() { notify?.(); },
@@ -117,7 +117,7 @@ export function structuredNative(ask: AskClaude, permissionMode: () => unknown, 
       case "tasks":
         if (!tasks?.items) throw new Error("Claude Code did not report a bounded background task view.");
         return nativePage(query, tasks.items);
-      case "sessions": case "history":
+      case "sessions": case "history": case "checkpoints":
         if (sessions) return sessions.read(query);
         throw new Error("Claude Code does not serve that native read.");
       default: throw new Error("Claude Code does not serve that native read.");

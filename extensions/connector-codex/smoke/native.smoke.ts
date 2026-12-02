@@ -5,8 +5,8 @@
  * the installed binary on a private CODEX_HOME with one stdio MCP fixture, one missing command and one
  * unreachable HTTP server).
  *
- * Covered: the catalog lists the nine kinds Codex reads. Only sessions are writable. `checkpoints`
- * and `rules` answer `unimplemented`. Every kind's page passes the wire's own row schema.
+ * Covered: only sessions are writable. The measured build adds read-only conversation points;
+ * otherwise `checkpoints` is unimplemented. Rules are never served. Pages use the wire row schema.
  * MCP rows tell connected, failed and needs-auth apart, count tools only for a connected server, take
  * transport and scope from the config, and carry no path, URL or error text. Extensions list installed
  * plugins and skills, not the catalog, with no path. Sessions put the seat's own thread first as
@@ -41,6 +41,7 @@ class FakeHost extends EventEmitter implements NativeHost {
   thread: string | undefined = THREAD;
   readonly cwd = CWD;
   busy = false;
+  supportsCheckpoints = false;
   /** The name Codex keeps for the seat's thread, and how `thread/name/set` answers. */
   name: string | null = null;
   nameAnswer: "ok" | "rpc-error" | "lost" | "ignored" = "ok";
@@ -105,6 +106,51 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   }
   check("no app-server request for the catalog or an unserved kind", host.calls.length === 0, host.calls);
   check("the dispatcher's kinds are the catalog's", [...CODEX_NATIVE_KINDS].length === 9);
+}
+
+// ---- checkpoints -----------------------------------------------------------------------------------
+{
+  const turn = { id: "01a230b4-ed6e-7782-b257-2ece1cccda42", status: "completed", completedAt: 1_700_000_000, itemsView: "summary", items: [{ type: "userMessage", content: [{ text: CWD }] }] };
+  const host = new FakeHost({ ...base(), "thread/turns/list": (p) => p.cursor
+    ? { data: [{ ...turn, id: "01a230b4-ed6e-7782-b257-2ece1cccda43" }], nextCursor: null }
+    : { data: [turn], nextCursor: "native-cursor" } });
+  host.supportsCheckpoints = true;
+  const lane = laneFor(host);
+  const catalog = await read(lane, "catalog");
+  check("checkpoints: the measured build advertises a read-only kind without a native call", catalog.ok &&
+    catalog.data.items.some((r) => "kind" in r && r.kind === "checkpoints" && r.writable === false) && host.calls.length === 0);
+  const sessions = await page(lane, "sessions", { limit: 1 });
+  const first = await page(lane, "checkpoints", { limit: 1 });
+  const next = await page(lane, "checkpoints", { cursor: first.nextCursor });
+  const id = first.items[0]?.id;
+  check("checkpoints: opaque points are tied to the current session, paged, and carry no turn text or native cursor", !!id &&
+    valid(first) && valid(next) && next.items.length === 1 && next.items[0]?.id !== id && next.revision === first.revision &&
+    [...first.items, ...next.items].every((r) => r.sessionId === sessions.items[0]?.id && r.checkpointType === "conversation" &&
+      r.title === "Conversation point" && r.at === "2023-11-14T22:13:20.000Z" && r.scope === "session" && !r.actions.length) &&
+    leaks(first).length === 0 && !JSON.stringify(first).includes(turn.id) && !JSON.stringify(first).includes("native-cursor"));
+  check("checkpoints: only the current thread is queried, through the bounded summary route", JSON.stringify(host.calls.slice(-2)) === JSON.stringify([
+    { method: "thread/turns/list", params: { threadId: THREAD, limit: 1, sortDirection: "desc", itemsView: "summary" } },
+    { method: "thread/turns/list", params: { threadId: THREAD, limit: 1, sortDirection: "desc", itemsView: "summary", cursor: "native-cursor" } },
+  ]));
+  host.emit("native", "thread/reverted", { threadId: "another-thread" });
+  const still = await read(lane, "checkpoints", { cursor: first.nextCursor });
+  host.emit("native", "thread/reverted", { threadId: THREAD });
+  const stale = await read(lane, "checkpoints", { cursor: first.nextCursor });
+  check("checkpoints: only the current thread's revert clears the cursor", still.ok && !stale.ok && stale.code === "not-found");
+  host.busy = true;
+  const count = host.calls.length;
+  const busy = await read(lane, "checkpoints");
+  check("checkpoints: refuses before asking while a turn is busy", !busy.ok && busy.code === "unavailable" && host.calls.length === count);
+  host.busy = false;
+  host.answers["thread/turns/list"] = () => { host.thread = "replacement"; return { data: [turn], nextCursor: null }; };
+  const replaced = await read(lane, "checkpoints");
+  check("checkpoints: a response from a replaced thread is not published", !replaced.ok && replaced.code === "unavailable");
+  host.thread = THREAD;
+  host.answers["thread/turns/list"] = () => ({ data: [{ ...turn, status: "interrupted" }, { ...turn, id: "01a230b4-ed6e-7782-b257-2ece1cccda43", items: [] }], nextCursor: null });
+  check("checkpoints: interrupted and non-user turns are not points", (await page(lane, "checkpoints")).items.length === 0);
+  host.answers["thread/turns/list"] = () => ({ data: [turn, turn], nextCursor: null });
+  const malformed = await read(lane, "checkpoints");
+  check("checkpoints: duplicate native turns fail closed", !malformed.ok && malformed.code === "unavailable");
 }
 
 // ---- every served kind passes the wire schema and leaks nothing -----------------------------------

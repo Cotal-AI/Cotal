@@ -10,6 +10,7 @@ const ACK_MS = 8_000;
 const TERMINAL_MS = 8_000;
 const COMPACT_MS = 90_000;
 const INBOX_MAX_CHARS = 16_000;
+const MAX_CHECKPOINT_INPUTS = 256;
 type Frame = Record<string, unknown>;
 type Compact = { manual: boolean; finish(output: string | undefined): void };
 type Turn = {
@@ -39,6 +40,7 @@ export class StructuredSeat implements CommandDispatcher {
   private entries: CommandEntry[] = [];
   private pullHint = false;
   private readonly terminals = new Set<string>();
+  private completedInputs: ReadonlySet<string> = new Set();
 
   constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport,
     private readonly prompts: StructuredPrompts, private readonly threadId: string,
@@ -55,6 +57,13 @@ export class StructuredSeat implements CommandDispatcher {
     this.agent.on("incoming", this.kick);
     this.agent.on("mention-wake", this.mention);
     this.kick();
+  }
+
+  /** The exact input IDs of settled turns, only while this seat is idle. The reference changes
+   * after each successful turn so an in-flight reader can discard an older selection. */
+  checkpointInputs(): ReadonlySet<string> | undefined {
+    if (!this.ready || this.dead || this.turnState || this.changing) return undefined;
+    return this.completedInputs;
   }
 
   list = async () => this.entries;
@@ -222,6 +231,12 @@ export class StructuredSeat implements CommandDispatcher {
     if (target.compact) {
       if (outcome === "success" && target.compact.manual) this.nativeChanged();
       target.compact.finish(outcome !== "success" ? undefined : target.compact.manual ? "Conversation compacted." : "Claude Code did not report a compaction.");
+    } else if (outcome === "success" && target.acknowledged) {
+      const next = new Set(this.completedInputs);
+      if (next.size >= MAX_CHECKPOINT_INPUTS) next.delete(next.values().next().value!);
+      next.add(target.uuid);
+      this.completedInputs = next;
+      this.nativeChanged();
     }
     if (!this.dead) {
       void this.agent.setStatus("idle").catch(() => {});

@@ -136,6 +136,10 @@ try {
   const requested = supervised.envelope.result?.requested;
   check.deepEqual([supervised.status, requested?.restarts, requested?.restartWindowMs,
     supervised.envelope.result?.allocated, supervised.envelope.result?.launched], [0, 1, 60000, false, false]);
+  const credsPreview = preview([...file, "--foreground", "--creds", "unused.creds"]);
+  check.deepEqual([credsPreview.status, credsPreview.envelope.error?.code, credsPreview.envelope.error?.message],
+    [1, "USAGE_INVALID", "a foreground spawn preview takes no manager credential or manager pin"]);
+  check.equal(credsPreview.envelope.error?.remedy, "omit --creds to preview a launch in this terminal, or omit --creds, use a registered --space you can access, and replace --foreground with -d to preview a managed launch");
   const foreground = preview([...file, "--foreground"]);
   check.deepEqual([foreground.status, foreground.envelope.result?.kind,
     foreground.envelope.result?.allocated, foreground.envelope.result?.launched], [0, "direct-launch-preview", false, false]);

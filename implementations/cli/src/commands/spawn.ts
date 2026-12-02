@@ -225,9 +225,12 @@ export function validateSpawnArguments(args: ParsedArgs) {
   if (values.detach && direct) throw new CommandFailure("refused", "USAGE_INVALID", "--detach and direct foreground execution are different launch modes");
   if (direct && ((!values["dry-run"] && (values.json || values.plain)) || values.creds !== undefined || values.on !== undefined)) {
     const without = [...(!values["dry-run"] && values.json ? ["--json"] : []), ...(!values["dry-run"] && values.plain ? ["--plain"] : []), ...(values.creds !== undefined ? ["--creds"] : []), ...(values.on !== undefined ? ["--on"] : [])];
-    const foreground = `omit ${without.join(", ")} to launch in this terminal`;
+    const preview = values["dry-run"];
+    const foreground = `omit ${without.join(", ")} to ${preview ? "preview a launch in this terminal" : "launch in this terminal"}`;
     const managed = values.foreground ? "replace --foreground with -d" : "add -d";
-    throw new CommandFailure("refused", "USAGE_INVALID", "a spawn in this terminal takes no structured receipt, manager credential or manager pin", { remedy: directOnly ? foreground : `${foreground}, or ${managedCaller}${managed} to launch through a manager and get a receipt once the agent joins`, selfContained: true });
+    const action = preview ? "preview a managed launch" : "launch through a manager and get a receipt once the agent joins";
+    const message = preview ? "a foreground spawn preview takes no manager credential or manager pin" : "a spawn in this terminal takes no structured receipt, manager credential or manager pin";
+    throw new CommandFailure("refused", "USAGE_INVALID", message, { remedy: directOnly ? foreground : `${foreground}, or ${managedCaller}${managed} to ${action}`, selfContained: true });
   }
   if ((values.restarts === undefined) !== (values["restart-window"] === undefined)) throw new CommandFailure("refused", "USAGE_INVALID", "--restarts and --restart-window must be supplied together");
   if (values.restarts !== undefined) {

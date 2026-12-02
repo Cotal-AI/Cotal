@@ -77,7 +77,7 @@ async function runStructuredHost(): Promise<void> {
   const tasks = structuredTasks(threadId);
   const childEnv = structuredChildEnv(plan);
   const sessions = await bindStructuredSessionReads(process.cwd(), childEnv,
-    join(import.meta.dirname, "structured-session-reader.mjs"), threadId).catch(() => undefined);
+    join(import.meta.dirname, "structured-session-reader.mjs"), threadId, () => seat?.checkpointInputs()).catch(() => undefined);
   let transport: ClaudeStructuredTransport | undefined;
   const native = structuredNative(async (request) => {
     if (!seat || !transport) throw new Error("The structured Claude Code seat is not ready.");

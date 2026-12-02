@@ -96,10 +96,9 @@ it, including from older daemons. The local daemon protocol version is unchanged
 >
 > **Layered authority.** Message *shapes* are defined by the machine-readable schema,
 > [`spec/cotal.schema.json`](spec/cotal.schema.json) (§5); this document's prose defines
-> *semantics*: routing, delivery guarantees, presence, authorization, and conformance. For
-> the reference implementation's operator surfaces (the CLI, the `cotal_*` tools), see the
-> [Reference docs](docs/README.md#reference); those describe the TypeScript implementation,
-> not this contract.
+> *semantics*: routing, delivery guarantees, presence, authorization, and conformance.
+> The [CLI reference](docs/cli.mdx) and [MCP tool catalog](docs/mcp-tools.mdx) describe the
+> TypeScript implementation's operator commands and `cotal_*` tools.
 >
 > **Editors:** Cotal maintainers. **Last updated:** 2026-10-19. Changes are tracked in
 > [Appendix D](#appendix-d-change-log); versioning rules are §11.

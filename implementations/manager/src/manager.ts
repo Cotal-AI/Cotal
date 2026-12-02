@@ -448,7 +448,8 @@ export interface ManagerResumeInventory {
   version: "cotal-manager-resume/v2" | "cotal-manager-resume/v3";
   space: string;
   createdAt: string;
-  agents: ManagerResumeAgent[];
+  /** Only the v3 transfer reader accepts an agent ID. A parsed ID is not a verified link. */
+  agents: Array<ManagerResumeAgent & { agentUid?: string }>;
 }
 
 export interface ManagerPreserveFailure {

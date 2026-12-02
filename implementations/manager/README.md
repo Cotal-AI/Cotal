@@ -130,7 +130,9 @@ readiness, then send the admin control request:
 
 Use the inventory and version returned at prepare. Wide cuts keep the v3 marker and require a
 reader that accepts it. The request is limited to 512 KiB and parsed with strict nested schemas.
-Unknown fields are rejected.
+Unknown fields are rejected. The v3 reader accepts an optional permanent agent ID on each live
+entry. No authority validator is enabled for those links yet. A transfer with an unverified link
+is held without launching any retained agent. Preservation does not write agent IDs.
 The reply carries the attempt id, `state: "awaitingCommit"`, and one result per inventory agent.
 Activated agents remain cleanup-suppressed and ordinary lifecycle work stays fenced. `commitResume`
 revalidates every exact retained handle, principal, presence entry, file, static credential, and user

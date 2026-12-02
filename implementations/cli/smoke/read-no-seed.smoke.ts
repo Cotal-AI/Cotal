@@ -53,6 +53,18 @@ function sandbox() {
 
 {
   const { home, run } = sandbox();
+  const cache = join(home, ".cotal", "update-check.json");
+  const malformed = JSON.stringify({ v: 1, attemptedAt: 1, latest: [VERSION] });
+  writeFileSync(cache, malformed);
+  const unknown = run(["version", "--json"]);
+  const result = JSON.parse(unknown.stdout).result;
+  check("a non-string cached version leaves the update unknown and the running version readable", unknown.status === 0 && result?.version === VERSION && result.update === "update status unknown");
+  const text = run(["--version"]);
+  check("the binary version probe leaves a malformed update cache untouched", text.status === 0 && text.stdout.split("\n")[0] === `cotal-ai ${VERSION}` && readFileSync(cache, "utf8") === malformed);
+}
+
+{
+  const { home, run } = sandbox();
   const receipt = join(home, ".cotal", "update-recovery.json");
   const json = () => { const r = run(["version", "--json"]); return { ...r, doc: JSON.parse(r.stdout) }; };
   check("version without a recovery receipt is complete", json().doc.completeness === "complete");
