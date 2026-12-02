@@ -6,8 +6,6 @@
  * the status read below misses its 1 s limit.
  *
  * Run as: node --import <this>?markers=<dir> _fixture-native-log-slow.mjs <repo> <state> <socket> <dir>
- * On Linux, where hardening runs no child, `COTAL_SLOW_HARDEN_FAKE=1` makes the log module's hardening
- * call one through the same seam, so the same shape runs over a Unix socket.
  */
 import childProcess from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeSync } from "node:fs";
@@ -31,7 +29,7 @@ if (markers) {
   childProcess.execFile = (file, args, options, callback) => {
     if (!rotation(args)) return execFile(file, args, options, callback);
     appendFileSync(join(markers, "events"), "entry async\n");
-    return execFile(process.execPath, slowArgs("async"), (error) => {
+    return execFile(process.execPath, slowArgs("async"), { timeout: options?.timeout, killSignal: options?.killSignal, windowsHide: true }, (error) => {
       if (error) return callback(error);
       if (process.platform === "win32") return execFile(file, args, options, callback);
       callback(null, "", "");
@@ -49,9 +47,7 @@ if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split(/[\\/]/).p
   const events = join(markerDir, "events");
   let settled = Promise.resolve();
   nativeLog.setNativeLogHardeningForTest((real) => (path) => {
-    const running = process.env.COTAL_SLOW_HARDEN_FAKE === "1"
-      ? new Promise((resolve, reject) => childProcess.execFile("icacls-fake", [path], {}, (error) => error ? reject(error) : resolve()))
-      : real(path);
+    const running = real(path);
     settled = running.catch(() => {});
     return running;
   });

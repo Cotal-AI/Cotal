@@ -22,7 +22,8 @@ const deps = (overrides: Partial<ManagerVitalsDeps> = {}): ManagerVitalsDeps => 
   freeMemory: () => 4_000,
   linuxMeminfo: async () => "MemTotal: 16 kB\nMemAvailable: 12 kB\n",
   mounts: async () => ["/data", "/"],
-  filesystem: async (mount) => mount === "/" ? { bsize: 10, blocks: 100, bavail: 40 } : { bsize: 10, blocks: 50, bavail: 20 },
+  // bfree also counts blocks reserved for root; the free bytes reported must be bavail.
+  filesystem: async (mount) => mount === "/" ? { bsize: 10, blocks: 100, bfree: 50, bavail: 40 } : { bsize: 10, blocks: 50, bfree: 30, bavail: 20 },
   now: () => new Date("2026-10-21T22:00:00.000Z"),
   ...overrides,
 });
