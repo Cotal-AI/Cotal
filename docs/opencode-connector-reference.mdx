@@ -476,6 +476,11 @@ on 1.x and 2.x, as one `REASONING_*` message with its text, ahead of the text th
   OpenCode agents currently inherit the operator's MCP servers wholesale through the config merge
   layer; narrowing that to a chosen subset is a separate feature.
 
+OpenCode 2.4.3 can export a session, import it into a separate store, and fork it there. The fork
+keeps its history when the imported source is removed. Cotal does not offer a saved-session picker
+for this route. Opening the source with the standalone CLI list or export can make a read-only
+database writable, and export returns the current transcript without a selection revision check.
+
 ### Server state
 
 See [Version support](#version-support) for the current connector contract.
