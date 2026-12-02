@@ -351,9 +351,7 @@ export async function service(args: ParsedArgs, commandName = "service"): Promis
   const record = store.commit(name, undefined, checked)!;
   // The executable as saved: a bare name in the input is saved as the absolute path add found for it.
   const executable = definition.launch.type === "process" ? definition.launch.executable : null;
-  // A space named with --space stays on the lines it suggests, since a bare one from this folder can
-  // resolve to another (#7642).
-  const onSpace = args.values.space !== undefined ? ` --space ${oneLine(space)}` : "";
+  const onSpace = targetWords({ space });
   writeResult(presentation, { command: "service", target: { ...target, name }, result: { kind: "service-definition-added", name, revision: record.revision, space, preset: chosenPreset ?? null, executable, started: false, authorityGranted: false } }, (): Report => ({ sections: [{ title: "Service definition saved", blocks: [{ kind: "fields", rows: [["Name", name], ["Space", space], ["Execution host", "this machine"], ...(executable ? [["Executable", executable] as [string, string]] : []), ["Revision", record.revision], ["Process", "not started"], ["Authority", "not granted"]] }, { kind: "lines", lines: [{ text: "Only the owner-private definition was saved. Referenced credential contents were not read. This declaration is not a process sandbox.", tone: "hint" }] }] },
     { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal svc start ${name}${onSpace}`, description: "Start it; dependencies are not started for it" }, { command: `cotal svc show ${name}${onSpace}`, description: "Read its saved launch and readiness policy" }] }] }] }));
   /** The definition `show` or `remove` acts on: the one of this name, else the space's one service

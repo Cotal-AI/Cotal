@@ -110,7 +110,7 @@ Keep the source and its options, including any `--space`, `--json` or `--plain` 
 
 In a new project, prepare the space first, then pass `--space` to save the definition there. A
 prepared project folder does not override the current space selection. Neither command starts a
-broker or the service.
+broker or the service. The suggested `svc show` and `svc start` commands name the space where the definition was saved, even when you omitted `--space`.
 
 ```bash
 cotal space create reviews-dev --root .
