@@ -1,0 +1,122 @@
+/**
+ * A loopback stand-in for the Browser Use v4 API: the calls the endpoint makes, with the state they
+ * change, and a record of every request so a check can count what reached "Browser Use". A run
+ * completes on its second status read. Any request without the expected key is answered 401.
+ */
+import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+
+interface FakeRun { id: string; sessionId: string; task: string; status: string; reads: number }
+interface FakeBrowser { id: string; sessionId: string; active: boolean; liveUrl: string }
+
+export interface FakeBrowserUse {
+  /** The loopback origin that stands in for the pinned Browser Use origin. */
+  readonly local: string;
+  readonly runs: Map<string, FakeRun>;
+  readonly browsers: Map<string, FakeBrowser>;
+  readonly policies: Map<string, string[]>;
+  /** `METHOD /path` of every request, query dropped. */
+  readonly calls: string[];
+  /** Every POST /runs body. */
+  readonly runBodies: Record<string, unknown>[];
+  /** Browser ids stopped, in order. */
+  readonly stops: string[];
+  readonly cancels: string[];
+  readonly deletedPolicies: string[];
+  badKey: number;
+  close(): Promise<void>;
+}
+
+const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+
+export async function startFakeBrowserUse(key: string): Promise<FakeBrowserUse> {
+  const fake = {
+    runs: new Map<string, FakeRun>(), browsers: new Map<string, FakeBrowser>(), policies: new Map<string, string[]>(),
+    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0,
+  };
+  const server = createServer((req, res) => void answer(fake, key, req, res));
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const local = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  return Object.assign(fake, {
+    local,
+    close: () => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); },
+  });
+}
+
+const summary = (run: FakeRun) => ({
+  id: run.id, task: run.task, title: null, model: "bu-fast", contextLimit: 1, status: run.status,
+  result: run.status === "completed" ? "Example Domain" : null, output: null, error: null, sessionId: run.sessionId,
+  workspaceId: null, totalInputTokens: 1, totalOutputTokens: 1, totalCostUsd: "0.004", createdAt: "2026-12-02T00:00:00Z", updatedAt: "2026-12-02T00:00:00Z",
+});
+
+async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const url = new URL(req.url ?? "/", "http://local");
+  const path = url.pathname.replace(/^\/api\/v4/, "");
+  fake.calls.push(`${req.method} ${path}`);
+  const send = (status: number, body?: unknown) => { res.writeHead(status, { "content-type": "application/json" }).end(body === undefined ? undefined : JSON.stringify(body)); };
+  if (req.headers["x-browser-use-api-key"] !== key) { fake.badKey++; return send(401, { detail: "invalid api key" }); }
+  let raw = "";
+  for await (const part of req) raw += part;
+  const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
+  const segments = path.split("/").filter(Boolean);
+  if (req.method === "POST" && path === "/runs") return startRun(fake, body, send);
+  const run = segments[0] === "runs" ? fake.runs.get(segments[1] ?? "") : undefined;
+  if (segments[0] === "runs" && !run) return send(404, { detail: "run not found" });
+  if (req.method === "GET" && run && segments.length === 2) {
+    if (!TERMINAL.has(run.status) && ++run.reads >= 2) run.status = "completed";
+    return send(200, summary(run));
+  }
+  if (req.method === "POST" && run && segments[2] === "cancel") {
+    fake.cancels.push(run.id);
+    if (!TERMINAL.has(run.status)) run.status = "cancelled";
+    return send(200, summary(run));
+  }
+  if (req.method === "GET" && path === "/browsers") {
+    const session = url.searchParams.get("agentSessionId");
+    const items = [...fake.browsers.values()].filter((b) => b.active && (!session || b.sessionId === session))
+      .map((b) => ({ id: b.id, status: "active", liveUrl: b.liveUrl, cdpUrl: `https://${b.id}.cdp.invalid`, agentSessionId: b.sessionId }));
+    return send(200, { items, totalItems: items.length, pageNumber: 1, pageSize: 100 });
+  }
+  const browser = segments[0] === "browsers" ? fake.browsers.get(segments[1] ?? "") : undefined;
+  if (req.method === "PATCH" && browser && body.action === "stop") {
+    browser.active = false;
+    fake.stops.push(browser.id);
+    return send(200, { id: browser.id, status: "stopped", liveUrl: null, cdpUrl: null });
+  }
+  if (req.method === "POST" && path === "/network-policies") {
+    const id = randomUUID();
+    fake.policies.set(id, (body.allow as string[]) ?? []);
+    return send(201, { id, name: body.name, defaultAction: body.defaultAction, allow: body.allow, block: [], version: 1 });
+  }
+  if (req.method === "DELETE" && segments[0] === "network-policies" && fake.policies.delete(segments[1] ?? "")) {
+    fake.deletedPolicies.push(segments[1]!);
+    return send(204);
+  }
+  send(404, { detail: "not found" });
+}
+
+function startRun(fake: Omit<FakeBrowserUse, "local" | "close">, body: Record<string, unknown>, send: (status: number, body?: unknown) => void): void {
+  fake.runBodies.push(body);
+  const sessionId = typeof body.sessionId === "string" ? body.sessionId : randomUUID();
+  const prior = [...fake.runs.values()].filter((r) => r.sessionId === sessionId);
+  if (body.sessionId !== undefined && !prior.length) return send(404, { detail: "session not found" });
+  if (prior.some((r) => !TERMINAL.has(r.status))) return send(409, { detail: "the session already has an active run" });
+  const run: FakeRun = { id: randomUUID(), sessionId, task: String(body.task), status: "running", reads: 0 };
+  fake.runs.set(run.id, run);
+  if (![...fake.browsers.values()].some((b) => b.active && b.sessionId === sessionId)) {
+    const id = randomUUID();
+    fake.browsers.set(id, { id, sessionId, active: true, liveUrl: `https://live.browser-use.invalid/?token=${id}` });
+  }
+  send(200, { id: run.id, status: "queued", model: "bu-fast", sessionId, workspaceId: randomUUID(), eventsUrl: `/runs/${run.id}/events` });
+}
+
+/** Route the pinned Browser Use origin to `local` in this process. Returns the restore. */
+export function routeToFake(pinned: string, local: string): () => void {
+  const native = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    if (url.origin !== pinned) throw new Error(`unexpected origin ${url.origin}`);
+    return native(local + url.pathname + url.search, init);
+  };
+  return () => { globalThis.fetch = native; };
+}
