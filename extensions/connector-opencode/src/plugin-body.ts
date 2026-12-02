@@ -442,7 +442,7 @@ class CotalSeat {
         // The submission landed with the run turns in its prompt — they are surfaced.
         if (turnIds.length) this.agent.commitSurfacedTurns(turnIds);
         // WHAT THIS TURN CARRIED, so the `session.error` arm can re-arm it if this turn fails instead
-        // of finishing (#715). `undefined` when no wake rode this submission.
+        // of finishing. `undefined` when no wake rode this submission.
         this.submittedWake = carried;
         if (boot !== undefined) this.bootPrompt = undefined;
         // THE ONLY WRITE `drive` MAKES TO THE WAKE SLOT, and it sits after the submission landed, so
@@ -543,7 +543,7 @@ class CotalSeat {
       if (!this.busy && !this.batch.open) return; // stray/duplicate idle — no turn to close
       this.busy = false;
       if (this.batch.open) this.batch.ack(); // our driven turn: ack the surfaced batch (the sole ack site)
-      this.submittedWake = undefined; // the turn delivered — nothing left to re-arm (#715)
+      this.submittedWake = undefined; // The delivered wake need not be re-armed.
       this.clearInterruptIntent();
       this.clearErrorRetry(true);
       if (this.workPending()) void this.drive();
@@ -606,16 +606,8 @@ class CotalSeat {
           // Cotal-aware context reset: same mesh identity, new OpenCode context/session id.
           if (event.properties.info.parentID) break;
           const created = event.properties.info.id;
-          // SERIALIZED, AND NOT BY THE OBVIOUS SWAP (#600). Taking the holder out before the await
-          // and installing the replacement there looks smaller and is unsafe: a fresh holder has no
-          // `path` until something adopts it, and adopt happens after the await, so a second
-          // invocation reads the replacement as "nothing to retire", skips the drain and adopts it,
-          // then the first invocation adopts the same holder and the one-thread-per-holder refusal
-          // fires. Measured: that turns a silent leak into a dead event plane. Serializing the whole
-          // swap is what actually closes the window, because each swap then reads a holder that is
-          // installed and no longer being retired underneath it. INSTALLED, NOT NECESSARILY SETTLED:
-          // a swap awaits the holder it RETIRES, and the replacement's adopt below only enqueues its
-          // start, so the next swap can read a holder whose own start is still pending.
+          // Serialize swaps so two sessions cannot adopt the same holder. Retirement awaits the
+          // preceding holder, even if its own start is still pending.
           const swap = this.swapChain.then(() => this.swapToSession(created));
           // The chain carries the SUCCESSFUL tail only: a rejected swap is absorbed so the next one
           // still runs, while this invocation still sees its own failure.
@@ -666,7 +658,7 @@ class CotalSeat {
           this.asks.turnEnded();
           if (!this.busy && !this.batch.open) return; // no turn to fail — stray error
           // WHICH `session.error`s ARE FAILED TURNS, decided here and stated rather than left to be
-          // inferred, because that judgment is the whole of #596. Every error that reaches this line
+          // inferred. Every error that reaches this line
           // ended a turn before it finished — the ack path one block below has always treated it
           // that way, leaving the batch un-acked so it can retry. The ONE exception is a person
           // pressing Stop, which OpenCode delivers as this same bus event: it arrives as
@@ -699,7 +691,7 @@ class CotalSeat {
               this.submittedWake = undefined; // dismissed the same way as the batch it rode with, not re-armed
             } else {
               this.batch.abandon(); // failed turn: leave inbox unacked so the batch can retry on a later safe turn
-              // RE-ARM THE WAKE (#715): a landed submission clears `pendingWake`, so a turn that
+              // Re-arm the wake: a landed submission clears `pendingWake`, so a turn that
               // then fails would leave `workPending()` false and the retry below a no-op, unlike a
               // submission that never lands, which leaves the wake pending. Only into an empty slot:
               // a wake that arrived during the turn is already pending and is not overwritten.
@@ -718,7 +710,7 @@ class CotalSeat {
           else {
             this.clearErrorRetry(true);
             // The stop ended the turn, and the `session.idle` after it finds no turn to close, so
-            // drive here what arrived during it, as completeTurn would have (#3839).
+            // drive what arrived during it here.
             if (this.workPending()) void this.drive();
           }
           break;
@@ -773,7 +765,7 @@ class CotalSeat {
         // AFTER the settle, never before it. Logged before, this line reports that the retire
         // path was ENTERED, and a cell keyed on it stays green even if the drain never finishes.
         log(`${SESSION_RETIRED} ${previous.path} superseded by ${created}; ${drained ? "drained before release" : "ABANDONED UNDRAINED"}`);
-        // RELEASED, NOT MERELY DROPPED, and that is the difference #599 is about. Overwriting
+        // Release the outgoing holder rather than only dropping its reference. Overwriting
         // `events` below makes this holder unreachable through `eventsFor`, which is not the
         // same as making it inert: it is still reachable from this scope and from any work
         // already on its chain, and a late pump would re-create the very log the next line may
@@ -851,7 +843,7 @@ class CotalSeat {
       this.bootPrompt = undefined; // release the floor: nothing can carry it, so nothing may wait on it
       return;
     }
-    // This task no longer OWNS the submission, it only opens the gate. `drive` carries the text and
+    // This task only opens the gate. `drive` carries the text and
     // clears it, so a return here costs a retry rather than the prompt.
     this.bootReady = true;
     await this.drive();
