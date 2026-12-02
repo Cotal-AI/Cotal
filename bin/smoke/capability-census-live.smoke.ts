@@ -102,6 +102,10 @@ try {
   const openMgrId = (mgr as unknown as { managerInstanceId: string }).managerInstanceId;
   const implicit = await cotal("ps", "--slots", "--json");
   const retry = /`cotal (ps [^`]+)`/.exec(JSON.parse(implicit.output).error?.remedy ?? "")?.[1];
+  const badPin = await cotal("ps", "--json", "--on=");
+  const pinMessage = JSON.parse(badPin.output).error?.message ?? "";
+  const lookup = /`cotal (ps [^`]+)`/.exec(pinMessage)?.[1];
+  const pinned = /`cotal (ps [^`]+ --on <instance>)`/.exec(pinMessage)?.[1];
   const other = join(root, "other-project");
   mkdirSync(other);
   const prepared = await cotalAt(other, "space", "create", "otheraudit");
@@ -111,6 +115,11 @@ try {
   const retried = retry ? await cotalAt(other, ...retry.split(" ")) : undefined;
   check("following the implicit slot refusal still lists the original manager after selecting another space",
     implicit.status === 2 && retried?.status === 0 && JSON.parse(retried.output).target?.space === SPACE && retried.output.includes(openMgrId));
+  const listed = lookup && await cotalAt(other, ...lookup.split(" "));
+  const id = listed && listed.status === 0 ? JSON.parse(listed.output).result?.managers?.[0]?.instanceId : undefined;
+  const reread = pinned && id && await cotalAt(other, ...pinned.replace("<instance>", id).split(" "));
+  check("an empty roster pin's lookup and filled retry both read the original Manager after selection changes",
+    badPin.status === 1 && id === openMgrId && reread?.status === 0 && JSON.parse(reread.output).target?.space === SPACE && JSON.parse(reread.output).target?.managerInstanceId === openMgrId);
   for (const extra of [[], ["--on", openMgrId, "--plain"]] as const) {
     const selectors = [...extra, "--space", SPACE, "--server", SERVER];
     let result: { status: number | null; output: string } | undefined;

@@ -8,6 +8,7 @@ import {
   checkServer,
   codeSpan,
   CommandFailure,
+  connectSpace,
   findCotalRoot,
   findMesh,
   instanceIdShaped,
@@ -814,7 +815,8 @@ export async function ps(args: ParsedArgs): Promise<void> {
   let census: SeatCensus;
   try {
     if (v.on !== undefined) {
-      const unpinned = { ...v, on: undefined };
+      const space = v.server === undefined && v.space === undefined && !instanceIdShaped(v.on) ? connectSpace(v) : v.space;
+      const unpinned = { ...v, space, on: undefined };
       const retry = psCommand(unpinned, slots) ?? { remedy: "replace the --on value in the original command with the full manager instance id" };
       on = await managerPin(v, retry, psCommand(unpinned));
     }
