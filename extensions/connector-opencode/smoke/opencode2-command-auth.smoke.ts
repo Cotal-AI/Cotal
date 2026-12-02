@@ -74,16 +74,20 @@ import { bootPlugin2, fakeOpenCode2Context } from "./_boot-plugin.js";
 
 const { check, finish } = createSuite();
 for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
-  const { dispatcher } = opencodeNative2({
+  const { dispatcher, event } = opencodeNative2({
     api: async () => { throw new Error("catalog admission must not call OpenCode"); },
     version, signal: new AbortController().signal, profileOwned: false,
-    session: () => undefined, sessionReady: async () => undefined, running: () => false,
+    session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
   });
   const current = version === "opencode v2.4.3";
   check(`${version}: qualified reads stay unchanged and only 2.4.3 advertises task Stop`,
     dispatcher.kinds.size === (qualified ? (current ? 8 : 6) : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === current &&
     !dispatcher.kinds.has("accounts") && (dispatcher.actions?.size ?? 0) === Number(current) &&
     Boolean(dispatcher.actions?.has("task-stop")) === current && (dispatcher.unsupported?.() === undefined) === qualified);
+  let hints = 0;
+  dispatcher.watchNative?.(() => { hints++; });
+  event({ type: "session.permissions", durable: { aggregateID: "ses_fixture", seq: 1 }, data: { sessionID: "ses_fixture", permissions: [] } });
+  check(`${version}: only 2.4.3 forwards the typed permission update`, hints === Number(current));
 }
 
 async function checkNativeGoal(): Promise<void> {
@@ -650,6 +654,19 @@ try {
   const configChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeConfig?.seq ?? -1), 5_000);
   check("OpenCode config changes in the launch location publish only the owner counter",
     configChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
+  const beforeRules = nativeHint();
+  const rulesData = { sessionID: SID, permissions: [{ action: "fixture", resource: "private-matcher-not-for-presence", effect: "deny" }] };
+  ctx.feed({ type: "session.permissions", durable: { aggregateID: "ses_sibling", seq: ++seq }, data: rulesData });
+  ctx.feed({ type: "session.permissions", durable: { aggregateID: SID, seq: ++seq }, data: { ...rulesData, sessionID: "ses_sibling" } });
+  ctx.feed({ type: "session.permissions", data: rulesData });
+  await sleep(250);
+  check("OpenCode permission events without both launch-session identities do not advance the counter",
+    beforeRules !== undefined && same(nativeHint(), beforeRules));
+  ctx.feed({ type: "session.permissions", durable: { aggregateID: SID, seq: ++seq }, data: rulesData });
+  const rulesChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeRules?.seq ?? -1), 5_000);
+  check("OpenCode permission changes for the launch session publish only the owner counter",
+    rulesChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
 
   const beforeGoal = nativeHint();
   const goalEvent = { type: "rpc.opencode.goal.changed", data: { sessionID: SID, goal: { objective: "private-native-objective" } } };
