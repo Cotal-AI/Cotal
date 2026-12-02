@@ -100,7 +100,8 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
       const sessionChanged = session && ev.durable?.aggregateID === session &&
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
           (version === "2.4.3" && (ev.type.startsWith("session.revert.") ||
-            (ev.type === "session.permissions" && ev.data?.sessionID === session))));
+            (ev.data?.sessionID === session &&
+              (ev.type === "session.permissions" || ev.type === "session.archived" || ev.type === "session.unarchived")))));
       const directory = deps.localDirectory?.();
       const local = version === "2.4.3" && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;

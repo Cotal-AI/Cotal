@@ -88,6 +88,11 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
   dispatcher.watchNative?.(() => { hints++; });
   event({ type: "session.permissions", durable: { aggregateID: "ses_fixture", seq: 1 }, data: { sessionID: "ses_fixture", permissions: [] } });
   check(`${version}: only 2.4.3 forwards the typed permission update`, hints === Number(current));
+  const beforeArchive = hints;
+  for (const [type, seq] of [["session.archived", 2], ["session.unarchived", 3]] as const) {
+    event({ type, durable: { aggregateID: "ses_fixture", seq }, data: { sessionID: "ses_fixture" } });
+  }
+  check(`${version}: only 2.4.3 forwards both typed archive states`, hints - beforeArchive === 2 * Number(current));
 }
 
 async function checkNativeGoal(): Promise<void> {
@@ -667,6 +672,19 @@ try {
   const rulesChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeRules?.seq ?? -1), 5_000);
   check("OpenCode permission changes for the launch session publish only the owner counter",
     rulesChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
+  for (const [type, label] of [["session.archived", "archive"], ["session.unarchived", "restore"]] as const) {
+    const before = nativeHint();
+    ctx.feed({ type, durable: { aggregateID: "ses_sibling", seq: ++seq }, data: { sessionID: "ses_sibling" } });
+    ctx.feed({ type, durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: "ses_sibling" } });
+    ctx.feed({ type, data: { sessionID: SID } });
+    await sleep(250);
+    check(`OpenCode ${label} events without both launch-session identities leave the counter unchanged`,
+      before !== undefined && same(nativeHint(), before));
+    ctx.feed({ type, durable: { aggregateID: SID, seq: ++seq }, data: { sessionID: SID } });
+    const moved = await until(() => (nativeHint()?.seq ?? -1) > (before?.seq ?? -1), 5_000);
+    check(`OpenCode ${label} of the launch session publishes only the owner counter`, moved && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+  }
 
   const beforeGoal = nativeHint();
   const goalEvent = { type: "rpc.opencode.goal.changed", data: { sessionID: SID, goal: { objective: "private-native-objective" } } };

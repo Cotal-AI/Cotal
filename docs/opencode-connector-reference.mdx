@@ -31,7 +31,8 @@ OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplem
 
 On OpenCode 2.4.3, a change to an MCP connection, skill inventory or configuration in the launch
 directory advances the native controls counter. Changes to rules, goals or listed jobs on the
-launch session also advance it. The hint tells the client to read again and carries no row data.
+launch session also advance it, as does archiving or restoring that session in OpenCode. The hint
+tells the client to read again and carries no row data. Cotal does not offer archive or restore actions.
 
 Session Rules stay read-only. The native update replaces the entire session ruleset without
 checking its revision. A stale edit can discard another client's changes.
