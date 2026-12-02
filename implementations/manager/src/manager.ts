@@ -47,6 +47,7 @@ import { PreservedResume, preservedResumeDeps } from "./preserved-resume.js";
 export { PASTE_END, PASTE_START, RUNTIME_NO_TERMINAL_DETAIL } from "./terminal-input.js";
 import { CredentialRenewal, credentialRenewalDeps } from "./credential-renewal.js";
 import { SeatLaunch, seatLaunchDeps, type SpawnRun, type StaticSpawnBound } from "./seat-launch.js";
+import { ManagerSleep, type AsleepSeatEntry, type SleepCaller } from "./sleep.js";
 import { ManagerBoot, bootDeps } from "./boot.js";
 import { withTimeout } from "./manager-timeout.js";
 import { inlineSnapshotPath } from "./launch.js";
@@ -138,6 +139,8 @@ export interface ManagerOptions {
   attachHost?: string;
   /** Internal/test override for the preservation child-exit deadline. */
   preserveStopTimeoutMs?: number;
+  /** Internal/test override for the sleep child-exit deadline (Addendum 2). */
+  sleepStopTimeoutMs?: number;
   /** Internal/test override for the endpoint registration executor lifetime. */
   endpointServeExecutorExpiresInSeconds?: number;
   /** Restore attempt this fresh manager will accept for the admin resumePreserved control op. */
@@ -212,6 +215,14 @@ export interface ManagerOptions {
     sessionLedgerCreds: string;
     serveGrant: EpServeGrant;
     mintSessionServing: (args: { identity: Identity; endpoint: string; sessionId: string; epoch: number; exp: number }) => Promise<string>;
+    /** Issue a host-ledgered `presenceKeeper` credential for one sleeping seat. */
+    keepPresence?: (args: {
+      identity: Identity;
+      target: { owner: string; actor: string; lifecycleUid: string };
+      serveEpoch: number;
+    }) => Promise<{ creds: string; credentialId: string; holderPrincipal: string; exp: number }>;
+    /** Verify-evict one host-ledgered `presenceKeeper` holder principal from the broker. */
+    evictPresenceKeeper?: (holderPrincipal: string) => Promise<boolean>;
     /** One host-issued transfer reader over this instance's own transfer bucket, for one
      *  `transcript-receive` or sweep (docs/design/resume-transfer.md section 6). Absent: this
      *  manager refuses `transcript-receive`. */
@@ -660,16 +671,22 @@ export class Manager {
           if (this.config.remoteAuthority) {
             const key = principalKey(t.owner, t.actor).key;
             for (const a of this.agents.values()) if (a.id === key) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
+            const asleep = this.sleepComponent.findAsleepByActor(t);
+            if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
             const participant = [...this.participants.values()].find((p) =>
               p.owner === t.owner && p.actor === t.actor && this.currentParticipant(p.owner, p.actor, p.uid) === p);
             return participant ? { lifecycleUid: participant.uid, mappingRevision: 0 } : undefined;
           }
           if (t.owner === DEV_OWNER) {
             for (const a of this.agents.values()) if (!a.userOwner && a.id === t.actor) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
+            const asleep = this.sleepComponent.findAsleepByActor(t);
+            if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
             return undefined;
           }
           const key = principalKey(t.owner, t.actor).key;
           for (const a of this.agents.values()) if (a.userOwner && a.id === key) return { lifecycleUid: a.lifecycleUid, mappingRevision: 0 };
+          const asleep = this.sleepComponent.findAsleepByActor(t);
+          if (asleep) return { lifecycleUid: asleep.record.agent.identity.lifecycleUid, mappingRevision: 0 };
           return undefined;
 
   }
@@ -786,6 +803,9 @@ export class Manager {
   /** Manager boot: execution admission, connect, registration and lease. Every dependency reads through at its use. */
   private readonly bootComponent = new ManagerBoot(this.config, bootDeps(this), this.parts, this.startState);
 
+  /** Seat sleep, presence-keeper lifecycle, and wake relaunch. */
+  protected readonly sleepComponent = new ManagerSleep(this, this.config, this.startState, this.parts);
+
   constructor(opts: ManagerOptions) {
     const config: Mutable<ManagerConfig> = this.config;
     if (opts.expectedConnectorGeneration !== undefined && opts.expectedConnectorGeneration !== MANAGER_VERSION)
@@ -815,7 +835,7 @@ export class Manager {
     config.maxSessions = opts.maxSessions;
     config.seatCap = opts.seatCap ?? DEFAULT_SEAT_CAP;
     config.maxAgents = normalizeManagerMaxAgents(opts.maxAgents); config.maxAgentsWarning = opts.maxAgentsWarning; config.maxAgentsReady = opts.maxAgentsReady;
-    this.idleExit = opts.idleExit && new IdleExit(opts.idleExit, () => this.agents.size === 0 && Object.values(this.pendingWork()).every((n) => n === 0) &&
+    this.idleExit = opts.idleExit && new IdleExit(opts.idleExit, () => this.agents.size === 0 && !this.sleepComponent.hasAny() && Object.values(this.pendingWork()).every((n) => n === 0) &&
       this.maintenanceState === "active" && !this.resumeRequired && !this.leaseStopping && !this.runHosting?.liveRunId, () => this.stop());
     config.remoteAuthority = opts.remoteAuthority;
     this.credentialRenewal.remoteExecutorCreds = opts.remoteAuthority?.executorCreds;
@@ -849,6 +869,7 @@ export class Manager {
     if (opts.pooled && this.config.execution === "runtime" && isCustodialRuntime(this.requiredRuntime))
       throw new Error(`pooled control refuses custodial runtime "${this.requiredRuntime.kind}" before starting agents`);
     config.preserveStopTimeoutMs = opts.preserveStopTimeoutMs ?? PRESERVE_STOP_TIMEOUT_MS;
+    config.sleepStopTimeoutMs = opts.sleepStopTimeoutMs;
     config.endpointServeExecutorExpiresInSeconds = opts.endpointServeExecutorExpiresInSeconds;
     if (opts.resumeAttemptId && !/^[A-Za-z0-9_-]{1,128}$/.test(opts.resumeAttemptId))
       throw new Error("resumeAttemptId must be a safe token (letters, digits, _, -; max 128)");
@@ -897,6 +918,12 @@ export class Manager {
       spawnGoal: this.spawnGoalComponent,
     } satisfies ManagerParts);
   }
+
+  /** @internal Test-only view of sleeping seat entries. */
+  get asleep(): Map<string, AsleepSeatEntry> { return this.sleepComponent.asleep; }
+
+  get seatCap(): SeatCap { return this.config.seatCap; }
+  set seatCap(value: SeatCap) { (this.config as Mutable<ManagerConfig>).seatCap = value; }
 
   get runtimeKind(): string {
     return this.config.execution === "none" ? "none" : this.requiredRuntime.kind;
@@ -1257,8 +1284,11 @@ export class Manager {
     let seatFailure: string | undefined;
     try {
       if (this.maintenanceState === "active" && !this.resumeRequired) {
-        if (withAgents) await this.teardownManagedAgents();
-        else {
+        if (withAgents) {
+          await this.sleepComponent.stopKeepersForShutdown(true);
+          await this.teardownManagedAgents();
+        } else {
+          await this.sleepComponent.stopKeepersForShutdown(false);
           // An in-process seat cannot be detached from the process that is exiting, and a released
           // seat that already exited cannot come back, so the default stop stops and deprovisions
           // both as `withAgents` does instead of orphaning their footprints.
@@ -1267,6 +1297,7 @@ export class Manager {
           await this.teardownManagedAgents(detached.stop);
         }
       } else {
+        await this.sleepComponent.stopKeepersForShutdown(false);
         // A signal after a partial preservation must never fall back into destructive teardown.
         await this.stopRetainedAgentsOnExit();
       }
@@ -1832,6 +1863,12 @@ export class Manager {
   }
 
 
+  /** {@link ManagerSleep.sleep}. */
+  sleep(name: string, callerOpts?: SleepCaller): Promise<ControlReply> { return this.sleepComponent.sleep(name, callerOpts); }
+
+  /** {@link ManagerSleep.wake}. */
+  wake(name: string, callerOpts?: SleepCaller): Promise<ControlReply> { return this.sleepComponent.wake(name, callerOpts); }
+
   /** {@link ReadinessWait.awaitReadiness}. */
   protected awaitReadiness(...args: Parameters<ReadinessWait["awaitReadiness"]>): ReturnType<ReadinessWait["awaitReadiness"]> { return this.readinessWaitComponent.awaitReadiness(...args); }
 
@@ -2153,7 +2190,7 @@ export class Manager {
     }
   }
 
-  protected seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
+  protected seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | "asleep" | undefined {
     return this.seatCustody.seatRecordFor(row, recoverLive);
   }
 

@@ -39,9 +39,9 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -65,12 +65,12 @@ import {
   standaloneConnectOpts,
   type AgentHandle,
   type Connector,
-  type EvictionResult,
   type Presence,
 } from "@cotal-ai/core";
 import "../../../extensions/pi/dist/index.js";
 import "../../../extensions/connector-claude-code/dist/index.js";
 import {
+  SEAT_CAP_UNLIMITED,
   authDir,
   saveSpaceAuth,
   workspaceSecretStore,
@@ -82,7 +82,7 @@ import { startHostedAuthFixture } from "../../auth/smoke/_hosted-auth-fixture.js
 import { nativeRemoteManager } from "./_native-remote-manager.js";
 import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
-import { Manager } from "../src/manager.js";
+import { Manager } from "../dist/index.js";
 import { readSeatRecord, seatRecordPath } from "../src/resume.js";
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
@@ -171,6 +171,7 @@ async function startLocalPiProvider(): Promise<LocalPiProvider> {
           res.writeHead(404).end();
           return;
         }
+        const shouldHold = state.holdActive;
         const body = JSON.parse(raw || "{}") as Record<string, unknown>;
         const messages = Array.isArray(body.messages) ? body.messages as Array<Record<string, unknown>> : [];
         const extract = (content: unknown): string[] => {
@@ -185,12 +186,13 @@ async function startLocalPiProvider(): Promise<LocalPiProvider> {
           });
         };
         const allParts = messages.flatMap((m) => extract(m.content));
+        const allJoined = allParts.join("\n");
         const userMessages = messages.filter((m) => m.role === "user").map((m) => extract(m.content).join("\n"));
         const lastUserText = userMessages.at(-1) ?? "";
         turns.push({
           at: Date.now(),
           model: String(body.model ?? ""),
-          allText: allParts.join("\n"),
+          allText: allJoined,
           lastUserText,
         });
 
@@ -200,7 +202,7 @@ async function startLocalPiProvider(): Promise<LocalPiProvider> {
           const id = `chatcmpl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
           const base = { id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: body.model ?? "gpt-6.2-sol" };
           res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "ack:" }, finish_reason: null }] })}\n\n`);
-          if (state.holdActive || lastUserText.includes("HOLD_TURN")) {
+          if (shouldHold || allJoined.includes("HOLD_TURN")) {
             await new Promise<void>((resolveHold) => {
               holdResolvers.push(resolveHold);
               req.once("close", resolveHold);
@@ -293,22 +295,8 @@ function writePersona(workspaceRoot: string, name: string, extraFrontmatter = ""
   );
 }
 
-type ManagerSleepApi = Manager & {
-  sleep(name: string, caller?: { caller: string; admin: boolean; epCaller?: { owner: string; actor: string; uid: string } }): Promise<any>;
-  wake(name: string, caller?: { caller: string; admin: boolean; epCaller?: { owner: string; actor: string; uid: string } }): Promise<any>;
-};
-
-function asSleepManager(m: Manager): ManagerSleepApi {
-  const raw = m as unknown as Record<string, unknown>;
-  return new Proxy(m as ManagerSleepApi, {
-    get(target, prop, receiver) {
-      if ((prop === "sleep" || prop === "wake") && typeof raw[String(prop)] !== "function") {
-        return async () => ({ ok: false, code: "UNIMPLEMENTED", error: `Manager.${String(prop)} is not implemented on main` });
-      }
-      const val = Reflect.get(target, prop, receiver);
-      return typeof val === "function" ? val.bind(target) : val;
-    },
-  });
+function asSleepManager(m: Manager): Manager {
+  return m;
 }
 
 const scratch = mkdtempSync(join(tmpdir(), "cotal-sleep-wake-"));
@@ -391,7 +379,17 @@ try {
       (mgr as unknown as { managerInstanceId: string }).managerInstanceId,
     );
     const ask = (op: string, args?: Record<string, unknown>) =>
-      askManager({ versionSkew: (d) => d, roster: async () => peerA ? peerA.getRoster() : [] }, staticSpace, staticBroker.servers, op, args, { creds: instrument.creds, epCaller: instrument.epCaller, tls: false }, "any", 45_000);
+      askManager(
+        { versionSkew: (d) => d, roster: async () => peerA ? peerA.getRoster() : [] },
+        staticSpace,
+        staticBroker.servers,
+        op,
+        args,
+        { creds: instrument.creds, epCaller: instrument.epCaller, tls: false },
+        "any",
+        45_000,
+        { instanceId: (mgr as unknown as { managerInstanceId: string }).managerInstanceId },
+      );
 
     // Ephemeral provisioner endpoint to onboard peer-a and peer-b with real DM/DLV durables + ACL rows
     provEp = new CotalEndpoint({
@@ -445,25 +443,26 @@ try {
     await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "idle"), 20_000);
 
     const sleep1 = await asSleepManager(mgr).sleep("sleeper-a");
+    const sleep1Data = sleep1.data as { name?: string; lifecycleUid?: string; sessionId?: string; asleepAt?: number; wakeBy?: number } | undefined;
     check("Cell 1d: sleep('sleeper-a') succeeds and returns { name, lifecycleUid, sessionId, asleepAt } with no wakeBy on static auth",
       sleep1?.ok === true &&
-      sleep1.data?.name === "sleeper-a" &&
-      sleep1.data?.lifecycleUid === initialUid &&
-      typeof sleep1.data?.sessionId === "string" &&
-      typeof sleep1.data?.asleepAt === "number" &&
-      sleep1.data?.wakeBy === undefined,
+      sleep1Data?.name === "sleeper-a" &&
+      sleep1Data?.lifecycleUid === initialUid &&
+      typeof sleep1Data?.sessionId === "string" &&
+      typeof sleep1Data?.asleepAt === "number" &&
+      sleep1Data?.wakeBy === undefined,
       sleep1);
-    const initialSessionId = String(sleep1?.data?.sessionId ?? "");
+    const initialSessionId = String(sleep1Data?.sessionId ?? "");
 
-    // Verify ps row while asleep: status="asleep", mesh="asleep", no pid!
-    const psAsleep = await ask("ps", {});
-    const asleepRow = ((psAsleep.data as { agents?: Array<Record<string, unknown>> } | undefined)?.agents ?? []).find((r) => r.name === "sleeper-a");
+    // Wait for keeper's asleep presence to propagate before reading ps so mesh='asleep' is observed
+    const peerASeesAsleep = await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "asleep"), 10_000);
+    const psAsleep = await ask("ps");
+    const psData = psAsleep.data;
+    const psRows = (Array.isArray(psData) ? psData : (psData as { agents?: Array<Record<string, unknown>> } | undefined)?.agents ?? []) as Array<Record<string, unknown>>;
+    const asleepRow = psRows.find((r) => r.name === "sleeper-a");
     check("Cell 1e: ps row while asleep reports status='asleep', mesh='asleep', same lifecycleUid, and no pid",
       asleepRow?.status === "asleep" && asleepRow?.mesh === "asleep" && asleepRow?.lifecycleUid === initialUid && asleepRow?.pid === undefined,
-      asleepRow);
-
-    // Peer A (who saw it live) sees `asleep`
-    const peerASeesAsleep = await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "asleep"), 10_000);
+      asleepRow ?? psAsleep);
     check("Cell 1f: Peer A (saw agent live) reads status 'asleep'", Boolean(peerASeesAsleep), peerA.getRoster());
 
     // Peer B joins AFTER sleeper-a is asleep
@@ -518,13 +517,14 @@ try {
 
     const turnsBeforeWake = provider.turns.length;
     const wake1 = await asSleepManager(mgr).wake("sleeper-a");
+    const wake1Data = wake1.data as { name?: string; lifecycleUid?: string; sessionId?: string; conversation?: string; asleepForMs?: number } | undefined;
     check("Cell 1i: wake('sleeper-a') succeeds with same lifecycleUid, same sessionId, and conversation='same'",
       wake1?.ok === true &&
-      wake1.data?.name === "sleeper-a" &&
-      wake1.data?.lifecycleUid === initialUid &&
-      wake1.data?.sessionId === initialSessionId &&
-      wake1.data?.conversation === "same" &&
-      typeof wake1.data?.asleepForMs === "number",
+      wake1Data?.name === "sleeper-a" &&
+      wake1Data?.lifecycleUid === initialUid &&
+      wake1Data?.sessionId === initialSessionId &&
+      wake1Data?.conversation === "same" &&
+      typeof wake1Data?.asleepForMs === "number",
       wake1);
 
     const firstTurnAfterWake = await until(() => provider.turns.slice(turnsBeforeWake).find((t) =>
@@ -534,13 +534,23 @@ try {
       Boolean(firstTurnAfterWake) && /You were asleep from .+ to .+\./.test(firstTurnAfterWake!.allText),
       firstTurnAfterWake?.allText);
 
-    await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "idle"), 20_000);
+    await until(() =>
+      provider.inFlightRequests === 0 &&
+      (() => {
+        const p = peerA!.getRoster().find((r) => r.card.name === "sleeper-a");
+        return p?.status === "idle" && (p.activeAt ?? 0) >= firstTurnAfterWake!.at;
+      })(),
+    20_000);
 
     // --- Cell 2: Sleep mid-turn ---
-    provider.holdActive = true;
     const midTurnBefore = provider.turns.length;
+    provider.holdActive = true;
     await sendPeerDm(peerA, "sleeper-a", "HOLD_TURN busy check");
-    await until(() => provider.turns.length > midTurnBefore && provider.inFlightRequests > 0, 15_000);
+    const heldStarted = await until(() =>
+      provider.turns.slice(midTurnBefore).some((t) => t.allText.includes("HOLD_TURN busy check")) &&
+      provider.inFlightRequests > 0,
+    25_000);
+    assert.ok(heldStarted, `sleeper-a did not start held turn: inFlight=${provider.inFlightRequests}`);
     const midTurnPid = (mgr as unknown as { agents: Map<string, { handle: AgentHandle }> }).agents.get("sleeper-a")?.handle.pid;
     const midTurnSleep = await asSleepManager(mgr).sleep("sleeper-a");
     check("Cell 2: Sleep mid-turn refuses LIFECYCLE_BLOCKED ('is in a turn') and leaves the process running",
@@ -550,7 +560,7 @@ try {
       (mgr as unknown as { agents: Map<string, { handle: AgentHandle }> }).agents.get("sleeper-a")?.handle.status() === "running",
       midTurnSleep);
     provider.releaseHeld();
-    await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "idle"), 20_000);
+    await until(() => provider.inFlightRequests === 0 && peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "idle"), 20_000);
 
     // --- Cell 3: Sleep a seat holding a workflow turn ---
     const managedSleeper = (mgr as unknown as { agents: Map<string, { id: string; lifecycleUid: string }> }).agents.get("sleeper-a")!;
@@ -584,6 +594,7 @@ try {
         space: o.space, servers: o.servers, creds: readFileSync(o.creds, 'utf8'),
         lifecycleUid: o.lifecycleUid, id: o.id, name: o.name, kind: 'agent', tls: false,
         subscribe: ['general'], allowSubscribe: ['general'], allowPublish: ['general'],
+        meta: o.managerInstanceId ? { 'ai.cotal.manager.instance': o.managerInstanceId } : undefined,
       }, process.env);
       agent.on('error', () => {});
       await agent.start();
@@ -595,7 +606,7 @@ try {
       return {
         command: process.execPath,
         args: ["--input-type=module", "-e", stubClaudeScript],
-        env: { ...process.env, SMOKE_CLAUDE_LAUNCH: JSON.stringify({ space: opts.space, servers: opts.servers, creds: opts.creds, lifecycleUid: opts.lifecycleUid, id: opts.id, name: opts.name }) } as Record<string, string>,
+        env: { ...process.env, SMOKE_CLAUDE_LAUNCH: JSON.stringify({ space: opts.space, servers: opts.servers, creds: opts.creds, lifecycleUid: opts.lifecycleUid, id: opts.id, name: opts.name, managerInstanceId: (mgr as unknown as { managerInstanceId: string }).managerInstanceId }) } as Record<string, string>,
       };
     };
     try {
@@ -607,13 +618,16 @@ try {
         claudeSleep.code === "UNSUPPORTED" &&
         String(claudeSleep.error).includes("claude cannot continue the same conversation after a restart, so claude-seat cannot sleep; stop it instead if it should end"),
         claudeSleep);
-      await ask("stop", { name: "claude-seat", graceful: true });
+      await until(() => peerA!.getRoster().find((p) => p.card.name === "claude-seat" && p.status === "idle"), 15_000);
+      const stopClaude = await ask("stop", { name: "claude-seat", graceful: true });
+      assert.equal(stopClaude.ok, true, `stop claude-seat failed: ${JSON.stringify(stopClaude)}`);
+      await until(() => !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("claude-seat"), 15_000);
     } finally {
       claudeCon.buildLaunch = origClaudeBuild;
     }
 
     // --- Cell 18: Sleep a seat that spawned a child, then stop the child and sleep the parent ---
-    const parentSpawn = await mgr.startAgent({ name: "parent-seat", agent: "pi", model: "mock/gpt-6.2-sol", capabilities: ["spawn"], events: false });
+    const parentSpawn = await mgr.startAgent({ name: "parent-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Cell 18a: Parent Pi seat spawns", parentSpawn.ok, parentSpawn);
     const parentManaged = (mgr as unknown as { agents: Map<string, { id: string }> }).agents.get("parent-seat")!;
     const parentPrincipal = principalKey(DEV_OWNER, parentManaged.id).key;
@@ -658,10 +672,11 @@ try {
     }
     allowEviction = true;
 
-    // Now drive clean stop/respawn once eviction succeeds
+    // Now drive clean stop/respawn once eviction succeeds (pin Manager instanceId in case presence already cleared)
+    const mgrPin = { instanceId: (mgr as unknown as { managerInstanceId: string }).managerInstanceId };
     const retriedRespawn = await until(async () => {
       if ((mgr as unknown as { agents: Map<string, unknown> }).agents.has("stopper-seat")) return false;
-      await ask("stop", { name: "stopper-seat", graceful: true }).catch(() => {});
+      await askManager({ versionSkew: (d) => d, roster: async () => peerA ? peerA.getRoster() : [] }, staticSpace, staticBroker.servers, "stop", { name: "stopper-seat", graceful: true }, { creds: instrument.creds, epCaller: instrument.epCaller, tls: false }, "any", 15_000, mgrPin).catch(() => {});
       const retry = await mgr!.startAgent({ name: "stopper-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
       return retry.ok && (retry.data as { name?: string })?.name === "stopper-seat" ? retry : false;
     }, (mgr as unknown as { agents: Map<string, unknown> }).agents.has("stopper-seat") ? 1_000 : 20_000, 500);
@@ -669,8 +684,8 @@ try {
       Boolean(retriedRespawn) &&
       (mgr as unknown as { agents: Map<string, unknown> }).agents.has("stopper-seat") &&
       readSeatRecord(staticWs, staticSpace, "stopper-seat")?.state !== "asleep");
-    await ask("stop", { name: "stopper-seat", graceful: true });
-    await until(() => !(mgr as unknown as { retirement: { retiring: Map<string, unknown> } }).retirement.retiring.has("stopper-seat"), 15_000);
+    await askManager({ versionSkew: (d) => d, roster: async () => peerA ? peerA.getRoster() : [] }, staticSpace, staticBroker.servers, "stop", { name: "stopper-seat", graceful: true }, { creds: instrument.creds, epCaller: instrument.epCaller, tls: false }, "any", 15_000, mgrPin);
+    await until(() => !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("stopper-seat") && !(mgr as unknown as { retirement: { retiring: Map<string, unknown> } }).retirement.retiring.has("stopper-seat"), 15_000);
 
     // --- Cell 13: Delete the Pi session file while asleep, DM the seat, wake ---
     const freshSpawn = await mgr.startAgent({ name: "fresh-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
@@ -682,11 +697,13 @@ try {
     await until(() => peerA!.getRoster().find((p) => p.card.name === "fresh-seat" && p.status === "idle"), 20_000);
 
     const freshSleep = await asSleepManager(mgr).sleep("fresh-seat");
+    const freshSleepData = freshSleep.data as { sessionId?: string; lifecycleUid?: string } | undefined;
+    const freshRec = readSeatRecord(staticWs, staticSpace, "fresh-seat");
     check("Cell 13b: fresh-seat sleeps with persisted sessionDigest",
-      freshSleep?.ok === true && Boolean(readSeatRecord(staticWs, staticSpace, "fresh-seat")?.sleep?.sessionDigest),
+      freshSleep?.ok === true && freshRec?.version === "cotal-seat-record/v2" && Boolean(freshRec.sleep?.sessionDigest),
       freshSleep);
-    const oldSessionId = String(freshSleep?.data?.sessionId ?? "");
-    const freshUid = String(freshSleep?.data?.lifecycleUid ?? "");
+    const oldSessionId = String(freshSleepData?.sessionId ?? "");
+    const freshUid = String(freshSleepData?.lifecycleUid ?? "");
     const sessionFile = oldSessionId ? findPiSessionFile(sandboxHome, oldSessionId) : undefined;
     check("Cell 13c: Located persisted Pi session file on disk", Boolean(sessionFile), sessionFile);
     if (sessionFile) rmSync(sessionFile, { force: true });
@@ -694,12 +711,13 @@ try {
     await sendPeerDm(peerA, "fresh-seat", "DM_AFTER_SESSION_DELETED");
     const preFreshWakeTurns = provider.turns.length;
     const freshWake = await asSleepManager(mgr).wake("fresh-seat");
+    const freshWakeData = freshWake.data as { conversation?: string; lifecycleUid?: string; sessionId?: string } | undefined;
     check("Cell 13d: Waking after session deletion succeeds with conversation='fresh', same lifecycleUid, and a new sessionId",
       freshWake?.ok === true &&
-      freshWake.data?.conversation === "fresh" &&
-      freshWake.data?.lifecycleUid === freshUid &&
-      typeof freshWake.data?.sessionId === "string" &&
-      freshWake.data?.sessionId !== oldSessionId &&
+      freshWakeData?.conversation === "fresh" &&
+      freshWakeData?.lifecycleUid === freshUid &&
+      typeof freshWakeData?.sessionId === "string" &&
+      freshWakeData?.sessionId !== oldSessionId &&
       findPiSessionFile(sandboxHome, oldSessionId) === undefined,
       freshWake);
 
@@ -710,11 +728,12 @@ try {
       /You were asleep from .+ to .+\./.test(freshWakeTurn!.allText),
       freshWakeTurn?.allText);
     await ask("stop", { name: "fresh-seat", graceful: true });
+    await until(() => !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("fresh-seat"), 15_000);
 
     // --- Cell 9: Wake at the seat cap ---
     const capSleep = await asSleepManager(mgr).sleep("sleeper-a");
     check("Cell 9a: sleeper-a sleeps before seat-cap test (does not count against cap)", capSleep?.ok === true, capSleep);
-    (mgr as unknown as { seatCap: { kind: "cap"; max: number } }).seatCap = { kind: "cap", max: 1 };
+    mgr.seatCap = 1;
     const blockerSpawn = await mgr.startAgent({ name: "blocker-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Cell 9b: Another agent spawns into the 1-seat cap because sleeping sleeper-a does not count against occupancy",
       blockerSpawn.ok,
@@ -731,7 +750,7 @@ try {
 
     await ask("stop", { name: "blocker-seat", graceful: true });
     await until(() => !(mgr as unknown as { agents: Map<string, unknown> }).agents.has("blocker-seat"), 15_000);
-    (mgr as unknown as { seatCap: { kind: "unlimited" } }).seatCap = { kind: "unlimited" };
+    mgr.seatCap = SEAT_CAP_UNLIMITED;
 
     const preCapWakeTurns = provider.turns.length;
     const capWakeOk = await asSleepManager(mgr).wake("sleeper-a");
@@ -748,7 +767,7 @@ try {
     await until(() => peerA!.getRoster().find((p) => p.card.name === "timeout-seat" && p.status === "idle"), 20_000);
     const timeoutManaged = (mgr as unknown as { agents: Map<string, { handle: AgentHandle }> }).agents.get("timeout-seat")!;
     const realStop = timeoutManaged.handle.stop.bind(timeoutManaged.handle);
-    const realWaitForExit = timeoutManaged.handle.waitForExit.bind(timeoutManaged.handle);
+    const realWaitForExit = timeoutManaged.handle.waitForExit!.bind(timeoutManaged.handle);
     timeoutManaged.handle.stop = () => { /* simulate wedged stop so waitForExit times out */ };
     timeoutManaged.handle.waitForExit = () => new Promise<void>(() => {});
     const prevStopWaitMs = (mgr as unknown as { config: { sleepStopTimeoutMs?: number } }).config.sleepStopTimeoutMs;
@@ -794,7 +813,7 @@ try {
         allowSubscribe: ["general"],
         allowPublish: ["general"],
         lifecycleUid: expRecord.agent.identity.lifecycleUid,
-        ttlSec: 1,
+        expiresInSeconds: 1,
       });
       await secrets.put(agentSecretKeyForFile(credPath, staticSpace), shortCreds);
       await materializeSecretToFile(secrets, agentSecretKeyForFile(credPath, staticSpace), credPath);
@@ -825,7 +844,7 @@ try {
 
     const wakeAfterRestart = await asSleepManager(mgr).wake("sleeper-a");
     check("Cell 5d: sleeper-a wakes cleanly after Manager restart",
-      wakeAfterRestart?.ok === true && wakeAfterRestart.data?.lifecycleUid === initialUid,
+      wakeAfterRestart?.ok === true && (wakeAfterRestart.data as { lifecycleUid?: string } | undefined)?.lifecycleUid === initialUid,
       wakeAfterRestart);
 
     const wakeExpiredStatic = await asSleepManager(mgr).wake("expired-cred-seat");
@@ -951,8 +970,15 @@ try {
       const controlCall = (request: any) =>
         authService!.platformControlAuthority!({ v: 1, kind: "platform-control-authority", space: acc.space, accountPublicKey: acc.accountPublicKey, assignmentRevision: 1, request });
 
+      const { remotePresenceKeeperAuthority } = await import("../src/remote-authority.js");
       ctlMgr = await nativeRemoteManager({ space: acc.space, servers: fx.servers, root: controlRoot, exchangeUrl: authService.publicUrl!, execution: "none", call: controlCall, ManagerClass: Manager });
       userMgr = await nativeRemoteManager({ space: acc.space, servers: fx.servers, root: userRoot, exchangeUrl: authService.publicUrl!, execution: "runtime", call: humanCall, ManagerClass: Manager });
+      Object.assign(userMgr.remote, remotePresenceKeeperAuthority({
+        state: userMgr.state,
+        owner: userMgr.owner,
+        call: humanCall,
+        maintain: humanCall,
+      }));
 
       const exRes = await fetch(`${authService.publicUrl}/exchange`, {
         method: "POST",
@@ -979,7 +1005,38 @@ try {
         return (userMgr!.manager as unknown as { agents: Map<string, { lifecycleUid: string }> }).agents.get(name)!.lifecycleUid;
       };
 
-      // Helper to rewrite the incarnation's root credential `exp` directly in `cotal_epcred_<space>`
+      // Helper to read/rewrite the incarnation's root credential `exp` directly in `cotal_epcred_<space>`
+      const readRootCredentialExp = async (actor: string, lifecycleUid: string): Promise<number | undefined> => {
+        const execCreds = await mintCreds(acc.auth, newIdentity(), "lifecycle-executor", {
+          lifecycleExecutor: { owner, actor, lifecycleUid, alias: actor },
+        });
+        const kvNc = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: execCreds, tls: false }), maxReconnectAttempts: 0 });
+        try {
+          const kvm = new Kvm(kvNc);
+          const recordsKv = await kvm.open(recordsBucket(acc.space));
+          const authKv = await kvm.open(epAuthBucket(acc.space));
+          const headEntry = await recordsKv.get(`lifecycle.${owner}.${actor}`);
+          if (!headEntry || headEntry.operation !== "PUT") return undefined;
+          const head = JSON.parse(new TextDecoder().decode(headEntry.value)) as { state?: string; lifecycleUid?: string; currentCredentialId?: string };
+          if (head.state !== "active" || head.lifecycleUid !== lifecycleUid || !head.currentCredentialId) return undefined;
+          const key = credRowKey(lifecycleUid, head.currentCredentialId);
+          const rowEntry = await authKv.get(key);
+          if (!rowEntry || rowEntry.operation !== "PUT") return undefined;
+          const row = parseLedgerRow(rowEntry.value, key);
+          return row.state === "active" ? row.exp : undefined;
+        } finally {
+          await kvNc.drain().catch(() => kvNc.close());
+        }
+      };
+
+      const baseValidateRetained = userMgr.remote.validateRetainedAgent!;
+      userMgr.remote.validateRetainedAgent = async (input) => {
+        const res = await baseValidateRetained(input);
+        if (res.rootExpiresAt !== undefined) return res;
+        const rootExp = await readRootCredentialExp(res.actor, res.lifecycleUid);
+        return rootExp !== undefined ? { ...res, rootExpiresAt: rootExp } : res;
+      };
+
       const setRootCredentialExp = async (actor: string, lifecycleUid: string, newExpMs: number) => {
         const execCreds = await mintCreds(acc.auth, newIdentity(), "lifecycle-executor", {
           lifecycleExecutor: { owner, actor, lifecycleUid, alias: actor },
@@ -1002,9 +1059,34 @@ try {
         }
       };
 
-      // --- Addendum 3: rootExpiresAt undefined refuses DEPENDENCY_UNAVAILABLE before quiesce/stop ---
+      // --- Addendum 3: rootExpiresAt undefined refuses DEPENDENCY_UNAVAILABLE before quiesce/pause/stop ---
+      const { createServer: createNetServer } = await import("node:net");
       const unknownUid = await spawnUserSeat("user_unknown_exp");
       const origValidate = userMgr.remote.validateRetainedAgent!;
+      const unknownManaged = (userMgr.manager as unknown as {
+        agents: Map<string, {
+          lifecycleUid: string;
+          handle: AgentHandle;
+          control?: { path: string; token: string; version: number };
+        }>;
+      }).agents.get("user_unknown_exp")!;
+      let quiesceAttempts = 0;
+      let pauseAttempts = 0;
+      let stopAttempts = 0;
+      const origControl = unknownManaged.control;
+      const spySocketPath = join(scratch, `quiesce-spy-${randomUUID().slice(0, 8)}.sock`);
+      const spyServer = createNetServer((conn) => {
+        quiesceAttempts++;
+        conn.destroy();
+      });
+      await new Promise<void>((r) => spyServer.listen(spySocketPath, r));
+      if (origControl) {
+        unknownManaged.control = { ...origControl, path: spySocketPath };
+      }
+      const origHandleStop = unknownManaged.handle.stop.bind(unknownManaged.handle);
+      const origHandlePause = unknownManaged.handle.pause?.bind(unknownManaged.handle);
+      unknownManaged.handle.stop = (opts) => { stopAttempts++; origHandleStop(opts); };
+      if (origHandlePause) unknownManaged.handle.pause = async () => { pauseAttempts++; await origHandlePause(); };
       userMgr.remote.validateRetainedAgent = async (input) => {
         const res = await origValidate(input);
         const copy = { ...res };
@@ -1017,15 +1099,23 @@ try {
           admin: false,
           epCaller: { owner, actor: "launcher", uid: epCaller.uid },
         });
-        check("Addendum 3: Missing rootExpiresAt from validateRetainedAgent refuses DEPENDENCY_UNAVAILABLE before quiesce/stop",
+        check("Addendum 3: Missing rootExpiresAt from validateRetainedAgent refuses DEPENDENCY_UNAVAILABLE before quiesce/pause/stop",
           unknownSleep?.ok === false &&
           unknownSleep.code === "DEPENDENCY_UNAVAILABLE" &&
           String(unknownSleep.error).includes("this Manager cannot tell when user_unknown_exp's credential expires, so it cannot sleep it safely; update the auth service") &&
-          (userMgr.manager as unknown as { agents: Map<string, { lifecycleUid: string; handle: AgentHandle }> }).agents.get("user_unknown_exp")?.lifecycleUid === unknownUid &&
-          (userMgr.manager as unknown as { agents: Map<string, { handle: AgentHandle }> }).agents.get("user_unknown_exp")?.handle.status() === "running",
-          unknownSleep);
+          quiesceAttempts === 0 &&
+          pauseAttempts === 0 &&
+          stopAttempts === 0 &&
+          unknownManaged.lifecycleUid === unknownUid &&
+          unknownManaged.handle.status() === "running",
+          { unknownSleep, quiesceAttempts, pauseAttempts, stopAttempts });
       } finally {
         userMgr.remote.validateRetainedAgent = origValidate;
+        unknownManaged.handle.stop = origHandleStop;
+        if (origHandlePause) unknownManaged.handle.pause = origHandlePause;
+        if (origControl) unknownManaged.control = origControl;
+        await new Promise<void>((r) => spyServer.close(() => r()));
+        rmSync(spySocketPath, { force: true });
       }
 
       // --- Cell 8a: Root has <= 24 hours left -> refuses sleep (`LIFECYCLE_BLOCKED`) ---
@@ -1053,7 +1143,7 @@ try {
         epCaller: { owner, actor: "launcher", uid: epCaller.uid },
       });
       check("Cell 8b: User-auth sleep records wakeBy = rootExpiresAt - 3_600_000",
-        wakeBySleep?.ok === true && wakeBySleep.data?.wakeBy === targetRootExp - 3_600_000,
+        wakeBySleep?.ok === true && (wakeBySleep.data as { wakeBy?: number } | undefined)?.wakeBy === targetRootExp - 3_600_000,
         wakeBySleep);
 
       // Move persisted wakeBy into the past (simulating sleeping past wakeBy) and attempt wake

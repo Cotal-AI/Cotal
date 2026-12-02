@@ -73,6 +73,7 @@ function onceStopReason(cause: FreeSlotStopCause): string {
 export interface SeatStopDeps {
   agentGoals: () => Manager["agentGoals"];
   agents: () => Manager["agents"];
+  sleep: () => Manager["sleepComponent"];
   ep: () => Manager["ep"];
   lifecycleInFlight: () => Manager["lifecycleInFlight"];
   setLifecycleInFlight: (value: Manager["lifecycleInFlight"]) => void;
@@ -104,6 +105,7 @@ export function seatStopDeps(m: Manager): SeatStopDeps {
   return {
     agentGoals: () => m["agentGoals"],
     agents: () => m["agents"],
+    sleep: () => m["sleepComponent"],
     ep: () => m["ep"],
     lifecycleInFlight: () => m["lifecycleInFlight"],
     setLifecycleInFlight: (value) => { m["lifecycleInFlight"] = value; },
@@ -464,7 +466,10 @@ export class SeatStop {
 
   async opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<ControlReply> {
     const name = String(args.name ?? "").trim();
-    const a = this.agents.get(name);
+    const a = this.agents.get(name) ?? (() => {
+      const sleeping = this.deps.sleep().asleepEntry(name);
+      return sleeping ? this.deps.sleep().asleepTargetAgent(sleeping) : undefined;
+    })();
     if (!a) return { ok: false, error: `no agent "${name}"` };
     try {
       return await this.despawnCore(a, caller, admin, args.graceful !== false);
@@ -489,6 +494,10 @@ export class SeatStop {
    *  wire principal the door already resolved — so an operator reading the log can tell one peer's
    * despawn from another's. */
   despawnAuthorized(a: ManagedAgent, graceful: boolean, trackNonAdmin: boolean, caller: string): ControlReply | Promise<ControlReply> {
+    const sleeping = this.deps.sleep().asleepEntry(a.name);
+    if (sleeping && sleeping.record.agent.identity.lifecycleUid === a.lifecycleUid) {
+      return this.deps.sleep().despawnAsleepAuthorized(sleeping, trackNonAdmin, caller);
+    }
     if (process.platform === "win32" && a.handle.kind === "pty") {
       return this.stopWindowsSeat(a, graceful, trackNonAdmin, { kind: "stopped-requested", requester: caller }).then(() => {
         void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate");
@@ -563,7 +572,8 @@ export class SeatStop {
       const matches = a.userOwner ? a.id === principalKey(t.owner, t.actor).key : t.owner === DEV_OWNER && a.id === t.actor;
       if (matches && a.lifecycleUid === t.lifecycleUid) return a;
     }
-    return undefined;
+    const sleeping = this.deps.sleep().findAsleepByTarget(t);
+    return sleeping ? this.deps.sleep().asleepTargetAgent(sleeping) : undefined;
   }
 
   /** Settle race: a despawn MID-GOAL drives the goal's cancel terminal - transition to

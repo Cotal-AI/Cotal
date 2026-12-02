@@ -191,8 +191,8 @@ export class SeatCustody {
     }
   }
 
-  /** An exact asleep record holds the active slot. Only an unlinked live record can authorize recovery. */
-  seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "held" | undefined {
+  /** An exact asleep record keeps its active slot; contradictory/unsupported records suspend reconciliation. Only an unlinked live record can authorize recovery. */
+  seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "asleep" | "held" | undefined {
     let record: SeatRecord | undefined;
     try {
       record = readSeatRecord(this.config.workspaceRoot, this.config.space, row.alias);
@@ -208,6 +208,9 @@ export class SeatCustody {
     const identity = record.agent.identity;
     if (identity.mode !== "static" || identity.id !== row.actor || identity.lifecycleUid !== row.lifecycleUid) return undefined;
     if (record.instanceId !== this.managerInstanceId || record.agent.space !== this.config.space) return undefined;
+    if (record.state === "asleep" && row.phase === "active") {
+      return "asleep";
+    }
     if (record.state !== "asleep" || row.phase === "active") {
       try {
         if (record.state !== "ended" || record.agentUid !== undefined)
