@@ -786,6 +786,8 @@ function parseRefusal(error: Error & { code?: string }, cmd: Command, rest: read
     if (option && GLOBAL_FLAG_WORDS.has(option) && !takesWordsRaw(cmd)) return switchValueRefusal(option);
     // `--help` is a switch, not a command flag, so a value on it is not an unknown option.
     if (option === "--help" && !takesWordsRaw(cmd)) return helpSwitchValueRefusal(cmd);
+    if (cmd.name === "pending" && reason === "Unknown option '-s'")
+      return { message: reason, remedy: "to select a space, use --space <space> and keep the recipient name; if -s is the recipient name, put it after --" };
     if (cmd.name === "send" && option === "--dry-run")
       return { message: reason, remedy: displayRemedy("send has no dry run; nothing was sent. See `cotal send --help` for supported options") };
     if (cmd.name === "help" && option === "--preset") {
