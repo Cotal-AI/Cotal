@@ -638,6 +638,19 @@ try {
   check("OpenCode skill changes in the launch location publish only the owner counter",
     skillChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
 
+  const beforeConfig = nativeHint();
+  const configEvent = { type: "config.updated", data: {} };
+  ctx.feed({ ...configEvent, location: { directory: "/work/other" } });
+  ctx.feed({ ...configEvent, location: { ...location, workspaceID: "another-workspace" } });
+  ctx.feed(configEvent);
+  await sleep(250);
+  check("OpenCode config events outside the launch location do not advance the owner counter",
+    beforeConfig !== undefined && same(nativeHint(), beforeConfig));
+  ctx.feed({ ...configEvent, location });
+  const configChanged = await until(() => (nativeHint()?.seq ?? -1) > (beforeConfig?.seq ?? -1), 5_000);
+  check("OpenCode config changes in the launch location publish only the owner counter",
+    configChanged && same(Object.keys(nativeHint() ?? {}), ["seq"]));
+
   const beforeGoal = nativeHint();
   const goalEvent = { type: "rpc.opencode.goal.changed", data: { sessionID: SID, goal: { objective: "private-native-objective" } } };
   ctx.feed({ ...goalEvent, location, data: { ...goalEvent.data, sessionID: "ses_sibling" } });
