@@ -303,6 +303,10 @@ A background process can exit without a notification. When the task list changes
 an earlier Tasks page is refused and the client must read from the first page again.
 A read Codex refuses or does not answer is `unavailable`, never an empty list.
 
+Codex goals are read-only in Cloud Session. On 0.172.0, Pause and Clear act on the goal the
+thread has when the request reaches Codex. Neither request can check that it is still the goal
+the owner selected, so an earlier request can pause or clear a replacement.
+
 Cloud Session does not offer Archive or Unarchive for Codex 0.172.0. Codex applies these
 operations to the selected thread and its spawned descendants. Archiving can interrupt an
 active child that the ordinary session list does not show. The request cannot limit either
