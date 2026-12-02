@@ -6043,13 +6043,6 @@
       "rationale": "Looks up a local broker store path and optional byte cap from the stack journal or registry, with a default path under the project root. It reads no peer presence."
     },
     {
-      "path": "implementations/cli/src/lib/broker-store-health.ts",
-      "kind": "derived-output",
-      "anchor": "storeLocation(root, entry)",
-      "class": "non-render/control",
-      "rationale": "Supplies a store path and optional byte cap for a send refusal from the matching local broker registration. It reads no peer presence."
-    },
-    {
       "path": "implementations/cli/src/lib/controller-preserve.ts",
       "kind": "status-token",
       "anchor": "\"idle\"",
@@ -6734,6 +6727,13 @@
       "anchor": "`the owned process did not answer its HTTP readiness check on ${host} with status ${definition.readiness.expectedStatus} within ${definition.readiness.timeoutMs} ms; the last check saw ${seen?.failure ?? \"no completed request\"}. The process was left running, not relaunched or killed`",
       "class": "non-render/control",
       "rationale": "HTTP response plumbing: the owned process's readiness check status code; no agent presence is rendered."
+    },
+    {
+      "path": "implementations/cli/src/lib/service-systemd.ts",
+      "kind": "derived-output",
+      "anchor": "mainExit.exit = { code: code === \"1\" ? status : null, signal: signal ?? null }",
+      "class": "non-render/control",
+      "rationale": "Records the process exit code or signal from systemd's ExecMainStatus. This assignment reads no peer presence."
     },
     {
       "path": "implementations/cli/src/lib/stack-journal.ts",
