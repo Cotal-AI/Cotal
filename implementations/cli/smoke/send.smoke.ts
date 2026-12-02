@@ -58,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 134 : 136;
+const EXPECTED = process.platform === "win32" ? 135 : 137;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -550,10 +550,10 @@ try {
   // quoted body used to be told to choose one body, with a remedy for another destination.
   const dash = await run(["send", "-c", "general", "-", "--json"]);
   check("`cotal send -c general -` is refused, names --stdin and --file -, and suggests the same channel",
-    dash.code === 1 && dash.stdout.includes('"code":"USAGE_INVALID"') && dash.stdout.includes('a lone \\"-\\" is not read as stdin; send stdin with --stdin or --file -') && dash.stdout.includes("run `cotal send -c general --json --stdin`"), dash);
+    dash.code === 1 && dash.stdout.includes('"code":"USAGE_INVALID"') && dash.stdout.includes('a lone \\"-\\" is not read as stdin; send stdin with --stdin or --file -') && JSON.parse(dash.stdout).error?.remedy === `run \`cotal send -c general --space ${space} --json --stdin\``, dash);
   const empty = await run(["send", "-c", "general", "", "--json"]);
   check("an empty quoted body says the message is empty and suggests the same channel",
-    empty.code === 1 && empty.stdout.includes('"message":"the message is empty"') && empty.stdout.includes('run `cotal send -c general --json \\"<message>\\"`'), empty);
+    empty.code === 1 && empty.stdout.includes('"message":"the message is empty"') && JSON.parse(empty.stdout).error?.remedy === `run \`cotal send -c general --space ${space} --json "<message>"\``, empty);
   for (const body of [[], ["--file", "absent-fixture.txt"]]) {
     const refused = await run(["send", "--to", "@@absent-fix", "--space", space, "--json", ...body]);
     const remedy = JSON.parse(refused.stdout).error?.remedy ?? "";
@@ -642,6 +642,10 @@ try {
   if ((await run(["space", "create", otherSpace, "--root", join(tmp, "other-selected")])).code !== 0 || (await run(["use", otherSpace])).code !== 0)
     throw new Error("could not select the stopped fixture space");
   try {
+    const bodyCommand = /`cotal (send [^`]+)`/.exec(JSON.parse(empty.stdout).error?.remedy ?? "")?.[1];
+    const bodyRetry = bodyCommand ? await run(execWords(bodyCommand.replace("<message>", "body-retry-fixture"))) : undefined;
+    const bodyReceipt = bodyRetry?.code === 0 ? JSON.parse(bodyRetry.stdout) : undefined;
+    check("the printed empty-body retry stores in the original space after selection changes", bodyReceipt?.target?.space === space && bodyReceipt.result?.stored === true && bodyReceipt.result.destination === "general");
     const retry = fileCommand ? await run(execWords(fileCommand.replace("<message>", "file-retry-fixture"))) : undefined;
     const receipt = retry?.stdout.startsWith("{") ? JSON.parse(retry.stdout) : undefined;
     check("the printed message-file retry still stores in the original space after selection changes", localFile.code === 2 && fileReceipt.target?.space === space && retry?.code === 0 && receipt?.target?.space === space && receipt.result?.stored === true && receipt.result.destination === "general", { retryExit: retry?.code, originalTarget: receipt?.target?.space === space });
