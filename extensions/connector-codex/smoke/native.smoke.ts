@@ -297,7 +297,8 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   check("extensions: a marketplace load failure refuses the inventory without private details", !broken.ok && broken.code === "unavailable" &&
     !leaks(broken).length && !JSON.stringify(broken).includes("private fixture error"));
   host.answers["plugin/installed"] = () => ({ marketplaces: [], marketplaceLoadErrors: [] });
-  const skillList = fx("skills/list") as { data: Record<string, unknown>[] };
+  const skillList = fx("skills/list")() as { data: Record<string, unknown>[] };
+  if (!skillList.data.length) throw new Error("fixture must include one working directory");
   host.answers["skills/list"] = () => ({ data: skillList.data.map(entry => ({ ...entry, errors: [{ path: CWD, message: "private skill error" }] })) });
   const skillFailure = await read(lane, "extensions");
   check("extensions: a skill discovery failure refuses the inventory without private details", !skillFailure.ok && skillFailure.code === "unavailable" &&
