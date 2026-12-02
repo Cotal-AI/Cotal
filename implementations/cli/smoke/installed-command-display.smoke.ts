@@ -179,14 +179,19 @@ try {
       const ps = runStack(["ps", "--plain"]);
       const whoami = runStack(["whoami", "--space", "missing", "--plain"]);
       const permanent = runStack(["status", "--plain"], `${runnerPath}:${env.COTAL_BIN_DIR}`);
-      const sourceRoster = () => spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ps", "--space", "runner-project", "--json"], { cwd: outside, env, encoding: "utf8", timeout: 60_000 });
-      const refused = sourceRoster();
+      const sourceRead = (command: string, ...flags: string[]) => spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), command, "--space", "runner-project", "--json", ...flags], { cwd: outside, env, encoding: "utf8", timeout: 60_000 });
+      const refused = sourceRead("ps");
       const refusal = JSON.parse(refused.stdout);
       const restart = /run `([^`]+ up)` there to restart/.exec(refusal.error?.remedy ?? "")?.[1];
       if (refused.status !== 2 || refusal.target?.root !== runnerRoot || !restart) throw new Error("missing recorded roster restart");
+      const history = sourceRead("history"), follow = sourceRead("history", "--follow");
+      const stream = follow.stdout.trim().split("\n").map(line => JSON.parse(line));
+      suite.check("history and its JSON follow offer the same runnable project restart", history.status === 2 && follow.status === 2 &&
+        JSON.parse(history.stdout).error?.remedy === refusal.error.remedy && stream.length === 2 && stream[0]?.type === "error" &&
+        stream[0].data.remedy === refusal.error.remedy && stream[1]?.type === "end");
       try {
         const followed = spawnSync("/bin/sh", ["-c", restart], { cwd: runnerRoot, env, encoding: "utf8", timeout: 90_000 });
-        const again = sourceRoster();
+        const again = sourceRead("ps");
         suite.check("the checkout roster restart runs from the recorded root without a global CLI", followed.status === 0 && again.status === 0 && JSON.parse(again.stdout).target?.space === "runner-project");
       } finally {
         assertSmokeSandboxDown(runnerAnchor, down, { cwd: runnerRoot, env: { ...env, PATH: runnerPath, ...runner } });

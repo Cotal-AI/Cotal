@@ -41,7 +41,7 @@ import { streamsAbsent } from "../lib/space-streams.js";
 import { brokerStoreWrite, storeDamageNotice } from "../lib/broker-store-health.js";
 import { scriptLine } from "../watch-data.js";
 import { registryFailure } from "../lib/registry-errors.js";
-import { displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
+import { crossFolderRemedy, displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
 import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { terminalText } from "../lib/terminal-text.js";
 
@@ -319,7 +319,8 @@ export async function history(args: ParsedArgs): Promise<void> {
     // A refusal before the snapshot still belongs to the follow protocol, not a finite read.
     const spaceRemedy = isConnectRefusal(error) ? spaceChoiceRemedy(error.cause, "history", args, args.raw) : undefined;
     const failure = isCommandFailure(error) ? error
-      : isConnectRefusal(error) ? error.failure(spaceRemedy !== undefined ? () => spaceRemedy : hasMovedStackRemedy(error.cause) ? displayRemedy : undefined)
+      : isConnectRefusal(error) ? error.failure(spaceRemedy !== undefined ? () => spaceRemedy
+        : error.parts?.restartRoot !== undefined ? crossFolderRemedy : hasMovedStackRemedy(error.cause) ? displayRemedy : undefined)
       : isMeshRegistryError(error) ? registryFailure(error)
       : new CommandFailure("unknown", "OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error));
     recordTelemetryFailure(failure.outcome, failure.code, error);

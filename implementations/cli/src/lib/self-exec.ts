@@ -298,6 +298,9 @@ export function displayRemedy(remedy: string, cmd?: string): string {
     command.startsWith("cotal ") ? codeSpan(`${cmd ??= displayCmd()}${command.slice("cotal".length)}`) : span);
 }
 
+/** Render commands the operator will run outside the invoking folder. */
+export const crossFolderRemedy = (remedy: string): string => displayRemedy(remedy, displayCmd({ fromAnyFolder: true }));
+
 /** Adapt the project-trust command for human output without changing the machine-readable error. */
 export function displayProjectTrustFailure(message: string): string {
   return message.replace(/(?<=If you trust this folder, run `)cotal(?= trust )/g, () => displayCmd());
