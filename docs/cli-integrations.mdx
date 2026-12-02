@@ -1,6 +1,6 @@
 ---
-title: "Linear integration"
-description: "Linear account configuration, native MCP operations, endpoint serving, and service lifecycle."
+title: "CLI integrations"
+description: "Linear account configuration, native MCP operations, endpoint serving, and service lifecycle, plus the Browser Use endpoint."
 kind: Reference
 audience: operators
 ---
@@ -8,6 +8,7 @@ audience: operators
 import { Callout } from "fumadocs-ui/components/callout";
 
 `linear` exposes account-specific MCP operations and registered endpoints through the installed `@cotal-ai/linear` extension.
+`browser-use` serves hosted Browser Use browsers as a registered endpoint through the installed `@cotal-ai/browser-use` extension.
 
 
 ## linear [#linear]
@@ -248,3 +249,39 @@ service route does not call that parser or its printed launch output.
 ### Linear service stop [#linear-service-stop]
 
 See the [current command contract](cli-integrations.mdx#native-linear-service) for this behavior.
+
+
+## browser-use [#browser-use]
+
+```bash
+cotal ext add @cotal-ai/browser-use
+cotal browser-use serve --key-file <path> --endpoint <reverse-dns-name> [--lease <s>] [--max-sessions <n>] [--max-run-cost <usd>] [--model <id>] [--space <s>] [--server <url>]
+```
+
+Serves hosted [Browser Use](https://browser-use.com) browsers as a registered endpoint that granted
+agents drive while a person watches the live view. Until the extension is added,
+`cotal browser-use` names the `cotal ext add` that adds it. Registration follows
+[`linear serve`](#serving-the-endpoint): a static-auth mesh uses the root's own space authority,
+and a user-auth space asks the owner to approve the service.
+
+`--key-file` holds the Browser Use API key. It must be a regular file you own with no group or
+other access, such as mode 0600, and `serve` refuses any other file before it sends a request. The
+key goes only to `https://api.browser-use.com`, never into a reply, a log line or the mesh. `serve`
+checks the key with Browser Use before it registers, so a refused key never becomes an endpoint.
+
+`browser-use.drive` covers `run`, `status`, `stop-run` and `close`. Only the caller that opened a
+session can use it. `browser-use.watch` covers `watch`, which lists every open session with its
+live view link. A live view link gives full control of its browser to whoever opens it, so grant
+`browser-use.watch` to the person's own app and never to an agent. On a user-auth space, approve
+the service with both capabilities as its ceiling:
+
+```bash
+cotal service-endpoint approve <proposalId> --caller-ceiling browser-use.drive,browser-use.watch --space <space>
+```
+
+A session whose caller makes no call for `--lease` seconds (default 180) closes: its run is
+cancelled and its browser stopped. An agent must call `status` at least once per lease period while
+a run is going. A caller whose grant is removed can no longer call, so its sessions close the same
+way. A stop that fails is tried again until the browser stops. `--max-sessions` (default 2) limits
+open sessions, `--max-run-cost` (default 1) is the USD budget Browser Use enforces on each run, and
+`--model` picks the Browser Use model. Ctrl-C or SIGTERM stops every browser the server opened.

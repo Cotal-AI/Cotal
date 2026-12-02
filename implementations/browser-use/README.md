@@ -45,7 +45,8 @@ person's own app, never to an agent.
 
 - `--lease` (default 180 seconds): a session whose caller makes no call for this long is closed. Its
   run is cancelled and its browser stopped. A caller whose grant is removed can no longer call, so
-  its sessions close this way. Poll `status` to keep a long run open.
+  its sessions close this way. An agent must call `status` at least once per lease period while a run
+  is going. A stop that fails is tried again until the browser stops.
 - `--max-sessions` (default 2): open sessions this server allows at once. One more is refused with
   `resource-exhausted`.
 - `--max-run-cost` (default 1): the model and search budget in USD that Browser Use enforces on each run.
@@ -54,5 +55,6 @@ person's own app, never to an agent.
 ## Tests
 
 `pnpm --filter @cotal-ai/browser-use test` runs the sessions against a loopback stand-in for Browser
-Use. `pnpm smoke:browser-use-mesh` runs the real CLI on a local broker. `pnpm smoke:browser-use:live
---key-file <path>` uses the real API and spends well under a cent.
+Use. `pnpm smoke:browser-use-mesh` runs the real CLI on a local broker. `pnpm smoke:browser-use-hosted`
+runs the user-auth path with owner approval and caller grants on a real authority and broker.
+`pnpm smoke:browser-use:live --key-file <path>` uses the real API and spends well under a cent.

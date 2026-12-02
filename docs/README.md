@@ -246,7 +246,7 @@ Task dispatch:
 | [Local service reference](cli-services.mdx) | Saved local services, native adapters, daemon compatibility entries, and service readiness limits. |
 | [Process supervision](cli-processes.mdx) | Manager compatibility entry, owned direct processes, systemd user units, and service logs. |
 | [Manager maintenance](cli-maintenance.mdx) | Guarded issuance-gate repair, retained seat maintenance, and native manager stop impact. |
-| [Linear integration](cli-integrations.mdx) | Linear account configuration, native MCP operations, endpoint serving, and service lifecycle. |
+| [CLI integrations](cli-integrations.mdx) | Linear account configuration, native MCP operations, endpoint serving, and service lifecycle, plus the Browser Use endpoint. |
 
 #### Communication
 
