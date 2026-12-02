@@ -205,7 +205,7 @@ try {
           } : {}),
           ...(h.name === "codex" ? {
             codexSessionIndex: () => codexSessionIndex(sandbox.ROOT),
-            codexCheckpointsExpected: result.version === "codex-cli 0.172.0",
+            codexVersion: result.version,
           } : {}),
           respawn: ({ name, ...extra }) => launch(name, extra),
         };

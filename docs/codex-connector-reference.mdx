@@ -267,8 +267,8 @@ The host reads each kind from the agent's own app-server, on its own Codex home.
 | `extensions` | `plugin/installed` and `skills/list` for the agent's working directory | Installed plugins with their version, and the skills Codex finds, each enabled or not |
 | `sessions` | `thread/read` for the agent's thread, then `thread/list` for its working directory | The agent's own thread first as `current`, then saved threads, then archived ones, newest first |
 | `history` | `thread/items/list` of one listed session | The user's words and Codex's replies, newest first, with an attached image shown as `[image]` |
-| `checkpoints` | `thread/turns/list` for the agent's idle thread on Codex 0.172.0 | Completed user turns as read-only conversation points, newest first, without turn text |
-| `tasks` | `thread/backgroundTerminals/list`, `thread/goal/get` and, on 0.172.0, loaded direct children | The thread's background terminals, its goal and its active direct subagents |
+| `checkpoints` | `thread/turns/list` for the agent's idle thread on Codex 0.172.0 and 0.173.0 | Completed user turns as read-only conversation points, newest first, without turn text |
+| `tasks` | `thread/backgroundTerminals/list`, `thread/goal/get` and, on 0.172.0 and 0.173.0, loaded direct children | The thread's background terminals, its goal and its active direct subagents |
 | `accounts` | `account/read`, without a token refresh | Whether a ChatGPT, API key, Bedrock or Google Cloud login is in use. A model provider that needs no OpenAI login reads `unknown` |
 | `limits` | `account/rateLimits/read` | Each rate limit window as a percent used. Without a ChatGPT login Codex refuses the read, and so does the agent |
 | `hooks` | `hooks/list` for the agent's thread | Each hook's event, the kind of handler it runs, and whether it is trusted |
@@ -282,7 +282,7 @@ does not change that view. After Codex reloads its configuration, read from the 
 if the previous cursor is refused.
 A session's id stays the same across reads while the agent runs, and a history read names a session from the latest list.
 Goal changes on the agent's current thread advance the native controls counter. Other threads' goal events
-leave the current Tasks view and its pages unchanged. On Codex 0.172.0, Tasks also lists subagents
+leave the current Tasks view and its pages unchanged. On Codex 0.172.0 and 0.173.0, Tasks also lists subagents
 that the current thread spawned directly and Codex still reports active. A fresh read drops idle
 workers. The rows carry no native names, prompts or actions. For this view, the app-server must
 report no more than 100 loaded threads. Other Codex versions omit subagent rows.

@@ -446,14 +446,14 @@ export class AppServerDriver extends EventEmitter {
     return this.isCurrent(gen) && this.thread === threadId && result?.thread?.id === threadId && result.thread.status?.type === "idle";
   }
 
-  /** Only the measured build supplies the turn summaries used by Checkpoints. */
+  /** Only qualified builds supply the turn summaries used by Checkpoints. */
   get supportsCheckpoints(): boolean {
-    return !this.terminal && this.threadBuild === "0.172.0";
+    return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0");
   }
 
-  /** Only the measured build supplies the qualified loaded direct-worker inventory. */
+  /** Only qualified builds supply the loaded direct-worker inventory. */
   get supportsSubagentTasks(): boolean {
-    return !this.terminal && this.threadBuild === "0.172.0";
+    return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0");
   }
 
   /** The current turn: prefer ours, otherwise return an externally started turn. The host's
