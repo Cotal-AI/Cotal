@@ -259,6 +259,10 @@ command, URL or path leaves the seat. The catalog lists these kinds:
 | `settings` | Command approval mode, as the launch set it. On managed Hermes 0.19.0, also shows whether the current operator session has automatic context compression enabled. Both values are read-only. |
 | `tasks` | On a managed Hermes 0.19.0 seat, the current session's running and recently finished background delegation batches. One batch can contain several workers. Reads return state and opaque ids, with no goals, output or actions. |
 
+On Hermes 0.19.0, Extensions shows **Failed to load** when the gateway records a plugin load error
+that it can distinguish from a skipped plugin. Disabled and unselected plugins still show **Off**.
+The error details stay on the gateway, and this view offers no plugin actions.
+
 Tasks has no Stop button. Hermes's native child interrupt accepts a live worker id and does not
 accept the batch id that the Tasks row represents. The native session interrupt can affect more
 than one delegation, so it is not used for a row.

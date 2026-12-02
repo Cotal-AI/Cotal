@@ -89,11 +89,24 @@ def mcp() -> dict:
     return {"client": bool(getattr(mcp_tool, "_MCP_AVAILABLE", False)), "rows": rows}
 
 
+def _plugin_load_failed(plugin: dict) -> bool:
+    """In 0.19.0 the registry records both loader errors and skipped plugins in `error`."""
+    error = plugin.get("error")
+    if plugin.get("enabled") is not False or plugin.get("kind") == "exclusive" or not isinstance(error, str):
+        return False
+    key = plugin.get("key") or plugin.get("name")
+    return error not in (
+        "disabled via config",
+        f"not enabled in config (run `hermes plugins enable {key}` to activate)",
+    )
+
+
 def extensions() -> dict:
     """The plugins the gateway discovered and the skill commands it lists."""
     from agent.skill_commands import get_skill_commands
     from hermes_cli.plugins import get_plugin_manager
 
+    qualified = _qualified_inventory_version()
     rows = [
         {
             "key": f"plugin:{p.get('key') or p.get('name')}",
@@ -103,6 +116,7 @@ def extensions() -> dict:
             "version": p.get("version") or None,
             "enabled": bool(p.get("enabled")),
             "source": p.get("source"),
+            **({"loadFailed": True} if qualified and _plugin_load_failed(p) else {}),
         }
         for p in get_plugin_manager().list_plugins()
     ]
@@ -174,14 +188,17 @@ def _automatic_compression(runner: Any, source: Any) -> Optional[bool]:
     return enabled if type(enabled) is bool and _current(runner, source) == session else None
 
 
-def managed_inventory_available() -> bool:
-    """Only the managed 0.19.0 gateway has these qualified runtime reads."""
-    if os.environ.get(MANAGED_ENV) != "1":
-        return False
+def _qualified_inventory_version() -> bool:
+    """Whether the installed gateway has the measured registry and runtime shapes."""
     try:
         return version("hermes-agent") == "0.19.0"
     except PackageNotFoundError:
         return False
+
+
+def managed_inventory_available() -> bool:
+    """Only the managed 0.19.0 gateway has these qualified session runtime reads."""
+    return os.environ.get(MANAGED_ENV) == "1" and _qualified_inventory_version()
 
 
 def tasks(runner: Any, source: Any) -> dict:
