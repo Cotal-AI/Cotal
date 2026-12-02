@@ -575,10 +575,15 @@ unsolicited Harness error frame, and the host relays that the same way. A code o
 vocabulary reads `failed` with the native code in `condition.source`. The next turn clears it when it
 starts, whether the host or the TUI owns that turn. If the previous Cotal-owned turn failed, the
 queue activity says `previous Cotal turn failed` while work remains queued. A successful Cotal-owned
-turn clears that note. The host also records every work event of its
-session, such as a token or a tool call, as presence `activeAt`, whether the host or the TUI owns the
-turn. A turn that stopped advancing therefore shows the age of its last event, `· active 40m ago`,
-beside a heartbeat that is still fresh. `cotal_inbox` pulls only buffered quiet
+turn clears that note.
+
+Compare `activeAt` across two `cotal who --json` samples for the same seat. It advances when
+Jcode reports work such as streamed text or a tool result, whether the host or the TUI owns the
+turn. During a quiet tool call, heartbeats can continue while `activeAt` stays unchanged until
+the result arrives. Queue age tells you how long a message has waited; it can keep growing even
+while a reply is streaming.
+
+`cotal_inbox` pulls only buffered quiet
 ambient from that host-owned queue; its shared optional `peek` argument is supported, so `peek: true`
 shows those messages without clearing them.
 
