@@ -200,7 +200,8 @@ function extensions(header: Header, plugins: unknown, skills: unknown): NativeRo
     const scope = origin.type === "builtin" ? "managed" : origin.type === "local" ? "project" : "profile";
     return {
       ...header("extensions", `plugin:${key}`, safeName(id) ?? "Plugin", scope), category: "plugin",
-      origin: origin.type === "builtin" ? "builtin" : "installed", ...(status === "active" && { enabled: true }), ...(version && { version }),
+      origin: origin.type === "builtin" ? "builtin" : "installed",
+      ...(status === "active" ? { enabled: true } : { description: "Failed to load" }), ...(version && { version }),
     };
   });
   return [...runtime, ...project].sort(byTitle);

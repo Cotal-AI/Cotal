@@ -117,6 +117,36 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     withoutTitle.items[0]?.id === view.items[0]?.id && (withoutTitle.snapshot !== view.snapshot) === current);
 }
 
+async function checkNativePluginStatus(): Promise<void> {
+  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
+    let state: { status: "active" | "failed"; error?: string } = { status: "active" };
+    const { dispatcher } = opencodeNative2({
+      api: async <T>(path: string): Promise<T> => {
+        if (path === "/api/skill") return { data: [] } as T;
+        if (path !== "/api/plugin") throw new Error("unexpected native read");
+        return { data: [{ id: "fixture-plugin", state, source: { type: "local", path: "/private/plugin.ts" } }] } as T;
+      },
+      version, signal: new AbortController().signal, profileOwned: false,
+      session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
+    });
+    const query = { kind: "extensions", limit: 1 } as const;
+    const active = await dispatcher.read(query);
+    state = { status: "failed", error: "private error one" };
+    const failed = await dispatcher.read(query);
+    state = { status: "failed", error: "private error two" };
+    const repeated = await dispatcher.read(query);
+    const before = active.items[0], row = failed.items[0];
+    check(`${version}: a failed plugin is labelled without leaking its source or claiming it is off`,
+      before !== undefined && "category" in before && before.enabled === true && !before.description &&
+      row !== undefined && "category" in row && row.enabled === undefined && row.description === "Failed to load" && !row.actions.length &&
+      row.id === before.id && !JSON.stringify(row).includes("private") &&
+      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: failed.items }));
+    check(`${version}: only a projected plugin status change alters the inventory snapshot`,
+      active.snapshot !== failed.snapshot && failed.snapshot === repeated.snapshot);
+  }
+}
+await checkNativePluginStatus();
+
 async function checkNativeGoal(): Promise<void> {
   const sessionId = "ses_private_native_fixture";
   let current = sessionId, changeSession = false;
