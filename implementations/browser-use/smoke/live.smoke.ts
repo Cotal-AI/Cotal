@@ -41,8 +41,8 @@ async function activeAfterSettling(): Promise<number> {
 async function runToResult(): Promise<void> {
   const s = new BrowserUseSessions(api, { leaseMs: 300_000, maxSessions: 1, maxRunCostUsd: 0.2, model: "bu-fast" }, (l) => logs.push(l));
   const started = await s.run(agent, {
-    task: "Open https://example.com and report the text of the page's main heading.",
-    outputSchema: { type: "object", additionalProperties: false, required: ["heading"], properties: { heading: { type: "string" } } },
+    task: "Open https://example.com and report the page's title.",
+    outputSchema: { type: "object", additionalProperties: false, required: ["title"], properties: { title: { type: "string" } } },
   });
   opened.push(started.sessionId);
   let run: RunSummary = await s.status(agent, started.runId);
@@ -54,7 +54,7 @@ async function runToResult(): Promise<void> {
   }
   console.log(`  OBSERVED run ${run.status}: result=${JSON.stringify(run.result)?.slice(0, 120)} output=${JSON.stringify(run.output)} model cost=$${run.costUsd}`);
   console.log(`  OBSERVED live view host: ${link ? new URL(link).host : "none seen"}`);
-  check("the run reads the heading of example.com", run.status === "completed" && /example domain/i.test(`${JSON.stringify(run.output)} ${run.result}`), run.status);
+  check("the run reads the title of example.com", run.status === "completed" && /example domain/i.test(`${JSON.stringify(run.output)} ${run.result}`), run.status);
   check("watch showed a live view link while the run was open", link !== null && link.startsWith("https://"));
   const closed = await s.close(agent, started.sessionId);
   console.log(`  OBSERVED close stopped ${closed.stoppedBrowsers} browser(s)`);
