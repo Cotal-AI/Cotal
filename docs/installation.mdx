@@ -15,7 +15,7 @@ For the `.deb` and `.rpm` desktop packages, see [Install the desktop app on Linu
 
 The installer supports x64 and arm64 machines.
 On Linux, use a glibc distribution such as Debian, Ubuntu, Fedora, RHEL, AlmaLinux, Rocky Linux, or Arch.
-Alpine and other musl distributions are not supported.
+Alpine and other musl distributions are not supported. If `/etc/os-release` is missing, the installer displays `Linux` in place of the distribution name.
 
 If the installer needs to download Node.js, it requires `curl` or `wget`, `tar` with gzip support,
 `mktemp`, and a SHA-256 tool (`sha256sum`, `shasum`, or `openssl`).

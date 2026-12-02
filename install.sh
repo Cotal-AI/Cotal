@@ -508,7 +508,7 @@ detect_platform() {
     PLATFORM_LABEL="macOS $(sw_vers -productVersion 2>/dev/null || echo '') $S_SEP $ARCH"
   else
     # shellcheck source=/dev/null
-    _distro=$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-Linux}" || printf 'Linux')
+    _distro=$(. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-Linux}") || _distro=Linux
     PLATFORM_LABEL="$_distro $S_SEP $ARCH"
     case "$(uname -r)" in
       *microsoft* | *Microsoft* | *WSL*) PLATFORM_NOTE="running under WSL" ;;
