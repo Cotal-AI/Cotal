@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
-import { constants, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const PREFIX_BYTES = 64 * 1024;
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
+export const MAX_CLAUDE_FORK_BYTES = 4 * MAX_SNAPSHOT_BYTES;
 const MAX_PLAIN_PROJECT_KEY = 200;
 
 const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
 const digest = (fields: readonly string[]): string => createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 const fileIdentity = (info: BigIntStats): string => [info.dev, info.ino, info.birthtimeNs, info.ctimeNs, info.mtimeNs, info.size].join(":");
+const recordRevision = (store: ClaudeLocalStore, cwd: string, sessionId: string, stamp: string): string => digest([store.identity, cwd, sessionId, stamp]);
+const openRecordFlags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
 export function isClaudeSessionId(id: unknown): id is string {
   return typeof id === "string" && SESSION_ID.test(id);
@@ -30,7 +33,7 @@ export interface ClaudeLocalStore {
 
 /** Resolve only the pinned Linux layout with a plain project key. A custom key or a truncated
  * project key may resolve more than one directory. Do not guess which file Claude would open. */
-export async function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): Promise<ClaudeLocalStore | undefined> {
+export function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): ClaudeLocalStore | undefined {
   if (process.platform !== "linux" || !isAbsolute(cwd)) return undefined;
   if (hasClaudeProjectOverride(env)) return undefined;
   const projectKey = cwd.replace(/[^a-zA-Z0-9]/g, "-");
@@ -39,14 +42,11 @@ export async function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): Pro
   const config = (env.CLAUDE_CONFIG_DIR ?? (env.HOME ? join(env.HOME, ".claude") : "")).normalize("NFC");
   if (!isAbsolute(config)) return undefined;
   try {
-    const root = await realpath(config);
-    const configInfo = await lstat(root, { bigint: true });
+    const root = realpathSync(config);
+    const configInfo = lstatSync(root, { bigint: true });
     if (!configInfo.isDirectory()) return undefined;
     const projects = join(root, "projects");
-    const info = await lstat(projects, { bigint: true }).catch((error: unknown) => {
-      if (missing(error)) return undefined;
-      throw error;
-    });
+    const info = lstatSync(projects, { bigint: true, throwIfNoEntry: false });
     if (info && !info.isDirectory()) return undefined;
     const dirIdentity = (stat: BigIntStats): string => [stat.dev, stat.ino, stat.birthtimeNs].join(":");
     return {
@@ -63,8 +63,9 @@ export async function claudeLocalStore(cwd: string, env: NodeJS.ProcessEnv): Pro
 /** An SDK row can fill an absent recorded cwd with the query cwd. Require the transcript itself
  * to identify this session and cwd. Hash the stat identity so a replacement or same-mtime edit
  * invalidates a listing without exposing native paths. */
-export async function claudeRecordRevision(store: ClaudeLocalStore, cwd: string, sessionId: string): Promise<string | undefined> {
-  return (await withClaudeRecord(store, cwd, sessionId, async (file) => {
+export async function claudeRecordRevision(store: ClaudeLocalStore, cwd: string, sessionId: string, maxBytes?: number): Promise<string | undefined> {
+  return (await withClaudeRecord(store, cwd, sessionId, async (file, size) => {
+    if (maxBytes !== undefined && size > BigInt(maxBytes)) return undefined;
     const buffer = Buffer.allocUnsafe(PREFIX_BYTES);
     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
     const prefix = buffer.toString("utf8", 0, bytesRead);
@@ -81,7 +82,7 @@ async function withClaudeRecord<T>(store: ClaudeLocalStore, cwd: string, session
     if (await realpath(store.project) !== store.project) return undefined;
     const entry = await lstat(path, { bigint: true });
     if (!entry.isFile() || entry.nlink !== 1n) return undefined;
-    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const file = await open(path, openRecordFlags);
     try {
       const before = fileIdentity(entry);
       if (fileIdentity(await file.stat({ bigint: true })) !== before) return undefined;
@@ -89,7 +90,7 @@ async function withClaudeRecord<T>(store: ClaudeLocalStore, cwd: string, session
       if (value === undefined) return undefined;
       const after = fileIdentity(await file.stat({ bigint: true }));
       if (after !== before || after !== fileIdentity(await lstat(path, { bigint: true }))) return undefined;
-      return { revision: digest([store.identity, cwd, sessionId, after]), value };
+      return { revision: recordRevision(store, cwd, sessionId, after), value };
     } finally {
       await file.close();
     }
@@ -131,4 +132,31 @@ export async function claudeRecordSnapshot(store: ClaudeLocalStore, cwd: string,
     return bytes;
   });
   return record && { revision: record.revision, bytes: record.value };
+}
+
+/** A launch is synchronous. Read the bounded approved record through one descriptor, never by
+ * reopening the original after verification. Catalog and history reads keep their async I/O. */
+export function readClaudeForkSnapshot(store: ClaudeLocalStore, cwd: string, sessionId: string, revision: string): string | undefined {
+  if (!isClaudeSessionId(sessionId) || realpathSync(store.project) !== store.project) return undefined;
+  const path = join(store.project, `${sessionId}.jsonl`);
+  const entry = lstatSync(path, { bigint: true });
+  if (!entry.isFile() || entry.nlink !== 1n || entry.size <= 0n || entry.size > BigInt(MAX_CLAUDE_FORK_BYTES)) return undefined;
+  const stamp = fileIdentity(entry);
+  if (recordRevision(store, cwd, sessionId, stamp) !== revision) return undefined;
+  const fd = openSync(path, openRecordFlags);
+  try {
+    if (fileIdentity(fstatSync(fd, { bigint: true })) !== stamp) return undefined;
+    const bytes = Buffer.allocUnsafe(Number(entry.size));
+    for (let offset = 0; offset < bytes.length;) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (!count) return undefined;
+      offset += count;
+    }
+    if (bytes[bytes.length - 1] !== 10 || fileIdentity(fstatSync(fd, { bigint: true })) !== stamp ||
+      fileIdentity(lstatSync(path, { bigint: true })) !== stamp) return undefined;
+    const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return exactClaudeRows(text, cwd, sessionId, true) ? text : undefined;
+  } finally {
+    closeSync(fd);
+  }
 }

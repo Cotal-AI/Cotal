@@ -13,7 +13,7 @@ import { imageFolder } from "./turn-images.js";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
 import { claudeNamingLaunchEnv } from "./naming.js";
 import { claudeCommandCatalog } from "./command-catalog.js";
-import { assertClaudeSavedSessionFork } from "./saved-session-fork.js";
+import { assertClaudeSavedSessionFork, captureClaudeSavedSessionFork } from "./saved-session-fork.js";
 import { readClaudeSavedSessionProfile } from "./saved-session-profile.js";
 import { hasClaudeProjectOverride } from "./saved-session-record.js";
 import { buildStructuredLaunch, claudeSeatMode, claudeSeatModes, PERMISSION_MODE_ID } from "./structured-launch.js";
@@ -293,6 +293,7 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
     const passthrough = connectorLaunchOptions("claude", opts.launchOptions).filter(([k]) => k !== "seat-mode").map(([k, v]) => [k, String(v)] as const);
     const chosen = modelFlags(opts, passthrough);
     const fieldArgs = launchFieldArgs(opts, passthrough);
+    const approvedSnapshot = captureClaudeSavedSessionFork(opts, env);
     // The private files this launch writes. The launcher that spawns the spec removes them once the
     // child has exited (core launch-artifacts).
     // Creds, broker URL and the control token ride a 0600 file; only its path is exported, so the
@@ -344,12 +345,11 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       args.push(...chosen.args);
       Object.assign(env, chosen.env);
 
-      // Fork an existing session INTO the mesh (opts.resume, an opaque host-local id). `--fork-session`
-      // is pushed in the SAME branch — resume here is fork-only, never a hijack: claude mints a NEW
-      // session id from that transcript and leaves the original untouched. The id is a single argv
-      // token (no shell), so a hostile-looking id can't inject. The persona prompt-file flag
-      // above still applies, so the forked context runs under the current mesh persona.
-      if (opts.resume) args.push("--resume", opts.resume, "--fork-session");
+      // The picker uses the approved snapshot. Resolving by UUID in the native child could pick
+      // up a later save. Explicit ID and carried resumes still use the original native lookup.
+      const forkSource = approvedSnapshot === undefined ? opts.resume :
+        writeLaunchArtifact(artifacts, "cotal-claude-fork-", "snapshot.jsonl", approvedSnapshot);
+      if (forkSource) args.push("--resume", forkSource, "--fork-session");
       if (opts.carried) Object.assign(env, placeCarried(opts.carried.home, opts.carried.transcript, opts.resume, opts.carried.cwd, mcpServers[MCP_SERVER_NAME]!));
 
       // Opaque connector options → native `claude` flags, RAW passthrough: `key=value` renders

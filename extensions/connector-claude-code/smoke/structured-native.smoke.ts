@@ -3,7 +3,7 @@ import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
-import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "../src/saved-session-record.js";
+import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot, MAX_CLAUDE_FORK_BYTES, readClaudeForkSnapshot } from "../src/saved-session-record.js";
 import { claudeCheckpointRow, claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
@@ -259,19 +259,29 @@ if (process.platform === "linux") {
     const snapshot = await claudeRecordSnapshot(store, cwd, sessionId);
     assert.equal(snapshot?.bytes.toString(), clean);
     assert.equal(snapshot?.revision, await claudeRecordRevision(store, cwd, sessionId));
+    assert.ok(snapshot);
+    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, snapshot.revision), clean);
+    assert.equal(readClaudeForkSnapshot(store, otherCwd, sessionId, snapshot.revision), undefined);
 
     const padding = JSON.stringify({ type: "metadata", text: "x".repeat(64 * 1024) });
     for (const foreign of [nativeMessage(otherCwd), nativeMessage(cwd, messageId)]) {
       await writeFile(path, `${clean}${padding}\n${foreign}\n`);
-      assert.ok(await claudeRecordRevision(store, cwd, sessionId));
+      const revision = await claudeRecordRevision(store, cwd, sessionId);
+      assert.ok(revision);
+      assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, revision), undefined);
       assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
     }
     await writeFile(path, clean.trimEnd());
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
-    await writeFile(path, `${clean}${"x".repeat(1024 * 1024)}\n`);
+    await writeFile(path, `${clean}${"x".repeat(MAX_CLAUDE_FORK_BYTES)}\n`);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    const oversized = await claudeRecordRevision(store, cwd, sessionId);
+    assert.ok(oversized);
+    assert.equal(await claudeRecordRevision(store, cwd, sessionId, MAX_CLAUDE_FORK_BYTES), undefined);
+    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, oversized), undefined);
 
     await writeFile(path, clean);
+    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, snapshot.revision), undefined);
     const alias = join(root, "alias");
     await link(path, alias);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);

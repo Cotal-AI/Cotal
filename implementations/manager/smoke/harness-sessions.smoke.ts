@@ -148,6 +148,7 @@ let participant: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let other: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let control: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let nativeClaude: Awaited<ReturnType<typeof claudeSavedSessionFixture>> | undefined;
+let restoreClaudeLaunch: (() => void) | undefined;
 let nativeHermes: Awaited<ReturnType<typeof hermesSavedSessionFixture>> | undefined;
 const callers: Awaited<ReturnType<typeof connect>>[] = [];
 try {
@@ -155,6 +156,7 @@ try {
   if (claudeBin) {
     await import("@cotal-ai/connector-claude-code");
     nativeClaude = await claudeSavedSessionFixture(claudeBin, fx.dir, cwd);
+    restoreClaudeLaunch = nativeClaude.installHandoffProbe(registry.resolve<import("@cotal-ai/core").Connector>("connector", "claude"));
     writeFileSync(join(root, ".cotal", "agents", `${claudeFork}.md`), `---\nname: ${claudeFork}\nagent: claude\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
   } else {
     console.log("SKIP Claude saved-session owner smoke: COTAL_SMOKE_CLAUDE_SAVED_SESSIONS is unset or empty");
@@ -481,10 +483,12 @@ try {
       { ...launch, resume: await relist(), launchOptions: { "seat-mode": "structured" } }, /requires an interactive seat/);
     cell("Claude owner: refused spawns made no provider requests", fixture.requestCount() === requests);
     cell("Claude owner: refused spawns created no fork and left both originals unchanged", await fixture.onlyOriginals());
+    fixture.replaceAfterBuild();
     const fork = await call(launcher, "spawn", { ...launch, resume: await relist(), prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
+    cell("Claude owner: the source was replaced after launch build and before the native child", fixture.handoffReplaced());
     cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === claudeFork, fork.kind);
     cell("Claude owner: the distinct fork has both assistant replies in order", fork.kind === "answered" && await until(() => fixture.hasFork(), 450));
-    cell("Claude owner: the fork's model request carries the saved prefix", fixture.providerSawPrefix(fixture.forkToken, true));
+    cell("Claude owner: the fork sees the approved prefix and not the post-build replacement", fixture.providerSawPrefix(fixture.forkToken, true));
     cell("Claude owner: the source transcript is byte-for-byte unchanged", await fixture.sourceUnchanged());
     const fresh = await call(launcher, "spawn", { name: claudeFork, identity: claudeFresh, cwd, model: fixture.model, events: false,
       prompt: `Reply with ${fixture.freshToken}. ECHO:${fixture.freshToken}` }, 90_000);
@@ -532,6 +536,7 @@ try {
   try {
     await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
   } finally {
+    restoreClaudeLaunch?.();
     try { await nativeHermes?.close(); } finally {
       try { await nativeClaude?.close(); } finally {
         try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }
