@@ -65,6 +65,8 @@ export { withControlConnection } from "./connection.js";
 
 /** What the surface making control calls supplies, because only it knows. */
 export interface ControlClient {
+  /** The command to start a local stack's manager from the recorded project folder. */
+  bareUpCommand?(): string;
   /** The sentence for a manager refusing `undeclared`, an argument its contract does not declare.
    *  `detail` is the refusal's code and message, and `managerVersion` the version the refusing
    *  manager reported in its own `status`, when it did. The surface knows its own release and how
@@ -903,7 +905,7 @@ export async function scatterManager(
 }
 
 /** Name the local project only when this machine started the stack at the broker we asked. */
-export function startStackManagerRemedy(space: string, server: string): string {
+export function startStackManagerRemedy(space: string, server: string, bareUpCommand?: () => string): string {
   let recorded: ReturnType<typeof findMesh>;
   try { recorded = findMesh(space); } catch { recorded = undefined; }
   if (!recorded || recorded.origin === "manual" || recorded.origin === "catalog" || brokerUrlKey(recorded.server) !== brokerUrlKey(server))
@@ -918,7 +920,7 @@ export function startStackManagerRemedy(space: string, server: string): string {
   if (maxPayload !== undefined && maxPayload < MANAGER_START_PAYLOAD_FLOOR) {
     return `bare \`cotal up\` cannot add a manager: the broker's payload limit is ${maxPayload} bytes, below the manager's minimum of ${MANAGER_START_PAYLOAD_FLOOR} bytes. The limit is fixed while the broker runs. In ${shellPath(recorded.root)}, run \`cotal down --yes\`, then \`cotal up --foreground --max-payload 1048576\`.`;
   }
-  return `start the stack's manager with bare \`cotal up\` in ${recorded.root}; a stack started with --no-manager has none`;
+  return `start the stack's manager with bare ${codeSpan(bareUpCommand?.() ?? "cotal up")} in ${recorded.root}; a stack started with --no-manager has none`;
 }
 
 /** The refusal `ps` gives, raised before an unpinned operator read when the registry lists no live
@@ -927,12 +929,12 @@ export function startStackManagerRemedy(space: string, server: string): string {
  *  call straight to the read. Any other registry outcome, an unreadable registry included, leaves
  *  the read to decide. `purpose` completes "no live manager is registered for this space to …".
  *  Returns the live instance ids the registry listed, or undefined when it could not be read. */
-export async function refuseWithoutLiveManager(space: string, server: string, auth: ControlAuth, target: unknown, purpose: string): Promise<string[] | undefined> {
+export async function refuseWithoutLiveManager(space: string, server: string, auth: ControlAuth, target: unknown, purpose: string, bareUpCommand?: () => string): Promise<string[] | undefined> {
   try {
     return await liveManagerIds(space, server, auth);
   } catch (e) {
     if (!(e instanceof EpEnvelopeError) || !noLiveInstances(e)) return undefined;
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no live manager is registered for this space to ${purpose}. A manager may still be starting or unable to register`, { target, native: { code: e.code, detail: `${e.code}: ${e.message}` }, remedy: startStackManagerRemedy(space, server) });
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no live manager is registered for this space to ${purpose}. A manager may still be starting or unable to register`, { target, native: { code: e.code, detail: `${e.code}: ${e.message}` }, remedy: startStackManagerRemedy(space, server, bareUpCommand) });
   }
 }
 

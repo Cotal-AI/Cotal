@@ -3,11 +3,13 @@ import { brokerAddressForDisplay, c, codeSpan, CommandFailure, recordOperationSp
 import type { ControlClient } from "@cotal-ai/workspace/control";
 import { compareSemver } from "../seed/reconcile.js";
 import { cliVersion } from "./version.js";
+import { displayCmd } from "./self-exec.js";
 import { grantOption, shellWord } from "./endpoint-errors.js";
 
 /** What this CLI hands every manager control call: its own release, for a refusal of an argument the
  *  manager's contract does not declare, and the roster read that names your managers. */
 export const cliControl: ControlClient = {
+  bareUpCommand: () => `${displayCmd({ fromAnyFolder: true })} up`,
   // This CLI built the args for a manager of its own release, and the two release in lockstep, so a
   // key the manager's contract does not declare means the manager runs a different release. The
   // version the manager reports says which side is older, and so which one to update.
