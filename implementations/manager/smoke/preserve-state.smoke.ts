@@ -356,7 +356,8 @@ registry.register(preserveAuth as unknown as AuthProvider);
   check("preservation hard-stops the child", handle.stops === 1, handle.stops);
   check("preservation and its exit watcher never deprovision", deprovisions === 0, deprovisions);
   const json = JSON.stringify(result.inventory);
-  check("inventory is JSON-persistable", JSON.parse(json).version === "cotal-manager-resume/v2");
+  check("a narrow inventory persists as v2 without writing agent IDs", JSON.parse(json).version === "cotal-manager-resume/v2" &&
+    result.inventory.agents.length === 1 && result.inventory.agents.every((entry) => !Object.hasOwn(entry, "agentUid")));
   check("inventory records the exact same principal", result.inventory.agents[0]?.identity.mode === "open" && result.inventory.agents[0].identity.id === "open_principal_1", result.inventory.agents[0]);
   check("inventory records effective connector/runtime/cwd references", result.inventory.agents[0]?.launch.connector === "preserve-connector" && result.inventory.agents[0]?.launch.runtime === "fake" && result.inventory.agents[0]?.launch.cwd === root, result.inventory.agents[0]?.launch);
   check("inventory preserves .cotal/run dependencies", result.inventory.agents[0]?.dependencies.includes(join(runDir, "r1.json")) === true && result.inventory.agents[0]?.dependencies.includes(runPersonaPath) === true, result.inventory.agents[0]?.dependencies);
@@ -1125,7 +1126,8 @@ let openInventory: ManagerResumeAgent;
   check("a coordinator without wide-resume support leaves all 51 seats running", !legacy.ok && many.every(({ handle }) => handle.stops === 0));
   const cut = await writer.preserveState({ attemptId: "large_cut", persistInventory: async () => {} });
   check("a compatible preserved stop carries all 51 managed lifecycles", cut.ok && cut.inventory.version === "cotal-manager-resume/v3"
-    && maintenanceResumeVersion(cut.inventory) === 2 && cut.inventory.agents.length === 51 && many.every(({ handle }) => handle.stops === 1), JSON.stringify(cut.failures));
+    && maintenanceResumeVersion(cut.inventory) === 2 && cut.inventory.agents.length === 51 && cut.inventory.agents.every((entry) => !Object.hasOwn(entry, "agentUid"))
+    && many.every(({ handle }) => handle.stops === 1), JSON.stringify(cut.failures));
 
   const inventory = parseResumeControlArgs({ attemptId: "large_resume", inventory: cut.inventory }).inventory;
   const lifecycles = (manager: Manager) => (manager as unknown as { agents: Map<string, { lifecycleUid: string }> }).agents;
@@ -1148,6 +1150,45 @@ let openInventory: ManagerResumeAgent;
   } catch (error) {
     check("a damaged record does not block flagless startup", false, error);
   } finally { rmSync(maxAgentsPath); }
+}
+
+// Only v3's live transfer entry gains the link. Neither legacy nor nested seat shapes change.
+{
+  const agentUid = `ag_${"a".repeat(26)}`;
+  const linked = { ...openInventory, agentUid };
+  const parse = (version: number, entry: unknown) => parseResumeControlArgs({
+    attemptId: "linked-v3", inventory: { ...inventoryOf(), version: `cotal-manager-resume/v${version}`, agents: [entry] },
+  }).inventory;
+  let retained: unknown;
+  try { retained = parse(3, linked).agents[0]; } catch { /* counted below */ }
+  check("v3 transfer accepts and retains the valid top-level agent ID", isDeepStrictEqual(retained, linked));
+  check("unlinked v3 and v2 transfer decode to identical live entries", isDeepStrictEqual(parse(3, openInventory).agents, parse(2, openInventory).agents));
+  const refusals = [
+    ["v1 refuses a top-level ID", 1, linked, /inventory\.agents\.0:.*agentUid/],
+    ["v2 refuses a top-level ID", 2, linked, /inventory\.agents\.0:.*agentUid/],
+    ["v3 refuses an agent ID nested under agent", 3, { ...openInventory, agent: { agentUid } }, /inventory\.agents\.0:.*"agent"/],
+    ["v3 refuses an agent ID nested under identity", 3, { ...openInventory, identity: { ...openInventory.identity, agentUid } }, /inventory\.agents\.0\.identity:.*agentUid/],
+    ["v3 refuses an uppercase ID", 3, { ...linked, agentUid: agentUid.toUpperCase() }, /inventory\.agents\.0\.agentUid:/],
+    ["v3 refuses an ID with a non-base32 digit", 3, { ...linked, agentUid: `ag_0${"a".repeat(25)}` }, /inventory\.agents\.0\.agentUid:/],
+    ["v3 refuses a short ID", 3, { ...linked, agentUid: agentUid.slice(0, -1) }, /inventory\.agents\.0\.agentUid:/],
+    ["v3 refuses a null ID", 3, { ...linked, agentUid: null }, /inventory\.agents\.0\.agentUid:/],
+  ] as const;
+  for (const [label, version, entry, error] of refusals) {
+    let reason = "";
+    try { parse(version, entry); } catch (e) { reason = (e as Error).message; }
+    check(label, error.test(reason), reason);
+  }
+  const started: string[] = [];
+  const attemptId = "linked-v3";
+  const manager = managerWith((name) => { started.push(name); return fakeHandle(name); }, { resumeAttemptId: attemptId });
+  const unlinked: ManagerResumeAgent = { ...openInventory, name: "unlinked-first", identity: { mode: "open", id: "unlinked_first", lifecycleUid: uidFor("unlinkedfirst") } };
+  const result = await control(manager, "admin", "resumePreserved", {
+    attemptId, inventory: { ...inventoryOf(unlinked, linked), version: "cotal-manager-resume/v3" },
+  });
+  check("the manager refuses a mixed v3 batch before launching even its unlinked entry", !result.ok &&
+    result.error?.includes('retained agent "worker" is held: its agent ID cannot be verified') === true && started.length === 0, result.error);
+  const commit = await control(manager, "admin", "commitResume", { attemptId });
+  check("the held transfer cannot be committed", !commit.ok && /no successful activation/.test(commit.error ?? ""), commit.error);
 }
 
 // The whole inventory is preflighted before the first child launch.

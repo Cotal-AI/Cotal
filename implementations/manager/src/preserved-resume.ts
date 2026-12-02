@@ -555,6 +555,11 @@ export class PreservedResume {
         return { ok: false, agents: [], error: `unsupported manager resume inventory version ${String(inventory.version)}` };
       if (inventory.space !== this.config.space)
         return { ok: false, agents: [], error: `resume inventory belongs to space "${inventory.space}", not "${this.config.space}"` };
+      // Unlike a held local seat record, a transfer entry may be the only copy of the link.
+      // Refuse the batch so commit and post-adoption retirement cannot discard that entry.
+      const linked = inventory.agents.find((entry) => entry.agentUid !== undefined);
+      if (linked)
+        return { ok: false, agents: [], error: `retained agent "${linked.name}" is held: its agent ID cannot be verified. No retained agent was started.` };
       // The caller keeps its inventory, so it is copied before the first await: a later write to it
       // cannot change what a resumed seat launches with or what the next preservation retains.
       const original = structuredClone(inventory.agents);

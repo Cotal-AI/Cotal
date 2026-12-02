@@ -60,6 +60,7 @@
     "smoke:console-gaps": "tsx smoke/console-gaps.smoke.ts",
     "smoke:console-control": "tsx smoke/console-control.smoke.ts",
     "smoke:console-participant": "tsx smoke/console-participant.smoke.ts",
+    "smoke:seat-record-resume:live": "tsx smoke/seat-record-resume-live.smoke.ts",
     "build": "tsc -p tsconfig.json",
     "prepublishOnly": "pnpm run build",
     "smoke:console-render": "tsx --tsconfig ../../tsconfig.json smoke/console-render.smoke.tsx",
