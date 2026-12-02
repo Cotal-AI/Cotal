@@ -59,6 +59,37 @@ function schemaFor(path: string, method: string, status: number): Schema {
   const response = entry.$ref ? spec.components.responses[entry.$ref.split('/').at(-1)!] : entry;
   return response.content!['application/json'].schema;
 }
+
+const keeper = {
+  id: newIdentity().id,
+  target: { owner: `u_${'a'.repeat(26)}`, actor: 'sleeper', lifecycleUid: mintLifecycleUid() },
+};
+const keepPresence = {
+  kind: 'manager-service-authority', v: 1, actor: 'cli', operation: 'keepPresence',
+  registrationProof: `sha256:${'a'.repeat(64)}`, serveEpoch: 0, keeper,
+};
+const managerRequest = spec.paths['/manager-service-authority'].post.requestBody!.content['application/json'].schema;
+conforms(managerRequest, { idpToken: 'proof', request: keepPresence });
+for (const request of [
+  { ...keepPresence, operation: 'unknown' },
+  { ...keepPresence, operation: 'renew' },
+  { ...keepPresence, registrationProof: undefined },
+  { ...keepPresence, serveEpoch: undefined },
+  { ...keepPresence, serveEpoch: Number.MAX_SAFE_INTEGER + 1 },
+  { ...keepPresence, keeper: undefined },
+  { ...keepPresence, keeper: { ...keeper, target: { ...keeper.target, unexpected: true } } },
+]) rejects(managerRequest, JSON.parse(JSON.stringify({ idpToken: 'proof', request })));
+const managerResult = schemaFor('/manager-service-authority', 'post', 200);
+const presenceKeeper = { jwt: 'signed', exp: 1 };
+const keeperResult = {
+  v: 1, kind: keepPresence.kind, operation: keepPresence.operation, requestId: 'keeper-request',
+  serveEpoch: 0, keeper, credentials: { presenceKeeper },
+};
+conforms(managerResult, keeperResult);
+rejects(managerResult, { ...keeperResult, credentials: {} });
+rejects(managerResult, { ...keeperResult, credentials: { presenceKeeper, serve: presenceKeeper } });
+rejects(managerResult, { ...keeperResult, credentials: { presenceKeeper: { jwt: 'signed' } } });
+
 const coverage = new Set<string>();
 const success = new Set<string>();
 async function request(base: string, path: string, method: string, status: number, body?: unknown,
