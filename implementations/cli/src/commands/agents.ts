@@ -873,6 +873,10 @@ export async function ps(args: ParsedArgs): Promise<void> {
     },
     view,
   );
+  recordPartialRoster(census);
+}
+
+function recordPartialRoster(census: SeatCensus): void {
   if (census.partial) recordTelemetryError("the Manager roster read was incomplete");
 }
 
@@ -1033,6 +1037,7 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
       { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal ${onRemedyVerb("attach", { ...values, name: row.name.trim() ? row.name : name })}${managerHint}`, description: managerHint ? "Return to its terminal through this manager" : "Return to its terminal" }, { command: `cotal ${onRemedyVerb("stop", { ...values, name: row.name.trim() ? row.name : name })}${managerHint}`, description: managerHint ? "Stop the named agent through this manager" : "Stop the named agent" }] }] },
     ] };
   });
+  recordPartialRoster(census);
 }
 
 /** One census of the managed seats (or, for `slots`, the static slots): each answered manager
