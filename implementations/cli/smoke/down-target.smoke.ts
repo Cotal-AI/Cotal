@@ -311,6 +311,13 @@ try {
 
   process.chdir(neutral);
 
+  for (const [flag, selector] of [["file", "manifest with --file <cotal.yaml>"], ["run", "deployment with --run <id>"]] as const) {
+    for (const preview of [true, false]) {
+      const refusal = await rejection(run([], { [flag]: "  ", ...(preview ? { "dry-run": true } : {}) }));
+      check(`a blank --${flag} keeps the deployment selector in ${preview ? "preview" : "teardown"} advice`,
+        refusal?.code === "USAGE_INVALID" && refusal.remedy === `name a ${selector}${preview ? "; keep --dry-run to preview it" : ""}`, refusal);
+    }
+  }
   const ledgerSelectors: Record<string, string>[] = [{ file: "plan with spaces.yaml" }, { run: "run01" }, { file: "plan with spaces.yaml", run: "run01" }];
   for (const selectors of ledgerSelectors) for (const format of ["json", "plain"]) {
     const refusal = await rejection(run([], { ...selectors, "dry-run": true, [format]: true }));
