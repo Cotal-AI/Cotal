@@ -88,22 +88,25 @@ async function checkNativeGoal(): Promise<void> {
   const sessionId = "ses_private_native_fixture";
   let current = sessionId, changeSession = false;
   let output: unknown = { id: "private-native-goal", status: "active", objective: "private objective", reason: "private reason" };
+  let jobs: unknown = [];
   const calls: unknown[] = [];
-  const { dispatcher } = opencodeNative2({
+  const { dispatcher, event } = opencodeNative2({
     api: async <T>(path: string, init?: RequestInit): Promise<T> => {
       calls.push([path, init?.method, init?.body]);
+      if (path.startsWith("/api/experimental/job?")) return { data: jobs } as T;
       if (init?.method === "GET") return { data: { id: sessionId } } as T;
       if (changeSession) current = "ses_other";
       return { output } as T;
     },
     version: "opencode v2.4.3", signal: new AbortController().signal, profileOwned: false,
-    session: () => current, sessionReady: async () => current, running: () => false,
+    session: () => current, sessionReady: async () => current, running: () => false, localDirectory: () => "/work/fixture",
   });
   const query = { kind: "tasks", limit: 1 } as const;
   const active = await dispatcher.read(query);
-  check("OpenCode reads the goal only through the fixed method on the launch-owned session",
+  check("OpenCode reads the goal and direct subagents only on the launch-owned session",
     JSON.stringify(calls) === JSON.stringify([[`/api/session/${sessionId}`, "GET", undefined],
-      ["/api/rpc/opencode.goal/get", "POST", JSON.stringify({ input: { sessionID: sessionId } })]]));
+      ["/api/rpc/opencode.goal/get", "POST", JSON.stringify({ input: { sessionID: sessionId } })],
+      [`/api/experimental/job?sessionID=${sessionId}&kind=subagent&descendants=false`, "GET", undefined]]));
   const row = active.items[0];
   check("the goal row is schema-closed and contains no native goal or session data",
     active.items.length === 1 && row !== undefined && "taskType" in row && row.taskType === "goal" && row.state === "running" && !row.actions.length &&
@@ -118,8 +121,35 @@ async function checkNativeGoal(): Promise<void> {
   output = undefined;
   check("a missing goal envelope does not read as empty", await dispatcher.read(query).then(() => false, () => true));
   output = null;
+  const job = { kind: "subagent", sessionID: sessionId, id: "ses_private_child", childSessionID: "ses_private_child", status: "running",
+    time: { started: 1_767_225_600_000 }, title: "private job title", description: "private job description" };
+  jobs = [job];
+  const running = await dispatcher.read(query);
+  jobs = [{ ...job, status: "completed", time: { ...job.time, completed: 1_767_225_600_050 } }];
+  const terminal = await dispatcher.read(query);
+  const agent = running.items[0], done = terminal.items[0];
+  check("the direct subagent row is private, read-only and keeps its ID through completion", agent !== undefined && "taskType" in agent &&
+    agent.taskType === "agent" && agent.state === "running" && agent.title === "Background subagent" && !agent.actions.length &&
+    done?.id === agent.id && "state" in done && done.state === "completed" && running.snapshot !== terminal.snapshot &&
+    !JSON.stringify(running).includes("private") && AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "tasks", revision: "test-revision-1234", items: running.items }));
+  jobs = [{ ...job, status: "cancelled", time: { started: job.time.started + 100 } }];
+  const cancelled = (await dispatcher.read(query)).items[0];
+  check("a later job reusing a child ID has a new task ID, and cancellation is not confirmed stopped",
+    cancelled !== undefined && cancelled.id !== agent?.id && "state" in cancelled && cancelled.state === "unknown");
+  jobs = [{ ...job, sessionID: "ses_other" }];
+  check("a foreign job in the scoped inventory refuses the view", await dispatcher.read(query).then(() => false, () => true));
+  jobs = [];
+  let hints = 0;
+  dispatcher.watchNative?.(() => { hints++; });
+  const jobEvent = { type: "experimental.job.updated", data: { info: job } };
+  event({ ...jobEvent, data: { info: { ...job, sessionID: "ses_other" } } });
+  event({ ...jobEvent, data: { info: { ...job, kind: "shell" } } });
+  event({ ...jobEvent, location: { directory: "/work/other" } });
+  check("foreign, other-kind, or different-location jobs do not send a native view hint", hints === 0);
+  event(jobEvent);
+  check("a native job event for the direct subagent sends one view hint", Number(hints) === 1);
   changeSession = true;
-  check("a replaced session invalidates a goal read already in flight", await dispatcher.read(query).then(() => false, () => true));
+  check("a replaced session invalidates a task read already in flight", await dispatcher.read(query).then(() => false, () => true));
 }
 await checkNativeGoal();
 

@@ -141,19 +141,45 @@ async function settings(p: SeatProbe): Promise<CellResult> {
   return result(22, "native settings and permissions", ok ? "pass" : "fail", `account rows ${accounts.items.length}; session rules ${rules.items.length}; settings ${settings.items.length}; readonly fixture ${ok}`);
 }
 
-async function observeGoal(p: SeatProbe, ms: number, waitForGoal: boolean): Promise<Extract<NativeControlsOutput, { kind: "tasks" }> | undefined> {
+type TaskPage = Extract<NativeControlsOutput, { kind: "tasks" }>;
+
+async function observeTasks(p: SeatProbe, ms: number, accept: (page: TaskPage) => boolean): Promise<TaskPage | undefined> {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) {
     try {
       const page = await read(p, "tasks");
       if (page.kind !== "tasks") throw new Error("OpenCode did not return the task view");
-      if (!waitForGoal || page.items.length > 0) return page;
+      if (accept(page)) return page;
     } catch (error) {
-      // A real goal transition can move the native generation between the two harness reads.
+      // A native transition can move the generation while the harness reads are in flight.
       if (!(error instanceof AgentCallFailed) || error.code !== "failed-precondition" ||
           error.message !== "the view changed while it was read; read from the first page") throw error;
     }
   }
   return undefined;
+}
+
+async function subagentTask(ctx: RunCtx): Promise<string | undefined> {
+  const childSeat = await ctx.respawn({ name: "opencode-native-task-proof" });
+  try { return await observeSubagentTask(childSeat, ctx); }
+  finally { await childSeat.mesh.despawn(childSeat.seat); }
+}
+
+async function observeSubagentTask(p: SeatProbe, ctx: RunCtx): Promise<string | undefined> {
+  const first = await observeTasks(p, ctx.turnMs, () => true);
+  if (!first || first.items.length !== 0 || !p.providerSaw) return "a fresh task view was not empty or the provider fixture was absent";
+  const marker = token("PRIVATE-SUBAGENT"), at = Date.now();
+  const args = { agent: "general", description: marker, prompt: `SLOW:40 ECHO:${marker}` };
+  await p.mesh.agentCall(p.seat, "turn", { text: p.harness.prompt("Start one disposable subagent.", `TOOL:subagent:${JSON.stringify(args)}`) });
+  const childTurn = await until(() => p.providerSaw?.(at).some(req => req.includes(`ECHO:${marker}`) && !req.includes("TOOL:subagent:")) || undefined, ctx.turnMs);
+  if (!childTurn) return "the normal subagent tool did not reach the fixture child provider";
+  const running = await observeTasks(p, 4_000, () => true);
+  const row = running?.items[0];
+  if (running?.items.length !== 1 || row?.taskType !== "agent" || row.state !== "running" || row.scope !== "session" ||
+      row.actions.length !== 0 || row.title !== "Background subagent" || JSON.stringify(running).includes(marker))
+    return "an actual running subagent was missing from the private owner Tasks view";
+  const done = await observeTasks(p, ctx.turnMs, page => page.revision !== running.revision &&
+    page.items.every(item => item.id === row.id && item.state === "completed"));
+  return done ? undefined : "the native child did not settle or retire from Tasks";
 }
 
 async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
@@ -162,14 +188,16 @@ async function goal(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     const answer = await refused(p, "native-controls", { kind: "tasks" });
     return result(23, name, answer === absent ? "not-served" : "fail", `tasks ${answer}`);
   }
-  if (route() !== "mock") return result(23, name, "no-evidence", "the operator route has no disposable goal fixture");
-  const before = await observeGoal(p, ctx.turnMs, false);
+  if (route() !== "mock") return result(23, name, "no-evidence", "the operator route has no disposable goal or subagent fixture");
+  const subagentError = await subagentTask(ctx);
+  if (subagentError) return result(23, "native OpenCode Tasks", "fail", subagentError);
+  const before = await observeTasks(p, ctx.turnMs, () => true);
   if (!before || before.items.length !== 0) return result(23, name, "fail", "a fresh session did not report an empty goal");
   const marker = token("PRIVATE-OPENCODE-GOAL");
   const modelAt = Date.now();
   ctx.delayNextMockReply?.(10_000);
   await p.mesh.agentCall(p.seat, "command", { target: "command", name: "goal", args: `Report ${marker} without using tools.` });
-  const page = await observeGoal(p, ctx.turnMs, true);
+  const page = await observeTasks(p, ctx.turnMs, page => page.items.length > 0);
   if (!page) return result(23, name, "fail", "the fixture command did not produce a readable goal");
   const row = page.items[0];
   const ok = page.items.length === 1 && row?.taskType === "goal" && row.state === "running" && row.scope === "session" &&
@@ -184,7 +212,7 @@ async function clearedGoalRefresh(p: SeatProbe, ctx: RunCtx, name: string, goalI
   const command = (args: string) => p.mesh.agentCall(p.seat, "command", { target: "command", name: "goal", args });
   await command("pause");
   if (!await until(() => idle(p), ctx.turnMs)) return result(23, name, "fail", "the paused goal did not settle to idle");
-  const paused = await observeGoal(p, ctx.turnMs, true);
+  const paused = await observeTasks(p, ctx.turnMs, page => page.items.length > 0);
   if (paused?.items[0]?.state !== "stopped" || paused.items[0].id !== goalId)
     return result(23, name, "fail", "the native pause did not retain the same goal in stopped state");
   const seq = p.mesh.nativeCounter?.(p.seat)?.seq;
@@ -192,10 +220,10 @@ async function clearedGoalRefresh(p: SeatProbe, ctx: RunCtx, name: string, goalI
   const quietAt = Date.now();
   await command("clear");
   const changed = await until(() => (p.mesh.nativeCounter?.(p.seat)?.seq ?? -1) > seq ? true : undefined, 5_000);
-  const after = await observeGoal(p, ctx.turnMs, false);
+  const after = await observeTasks(p, ctx.turnMs, () => true);
   const cleared = after !== undefined && after.items.length === 0 && after.revision !== paused.revision;
   const quiet = p.providerSaw?.(quietAt).length === 0;
-  return result(23, name, cleared && changed && quiet ? "pass" : "fail", `private active then stopped goal; idle clear removed row ${cleared}; owner counter advanced ${Boolean(changed)}; no inference ${quiet}`);
+  return result(23, name, cleared && changed && quiet ? "pass" : "fail", `private running subagent appeared and settled; active then stopped goal; idle clear removed row ${cleared}; owner counter advanced ${Boolean(changed)}; no inference on clear ${quiet}`);
 }
 
 async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

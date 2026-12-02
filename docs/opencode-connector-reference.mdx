@@ -22,16 +22,21 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | `accounts` | On a local static-auth seat, credential presence without identity or values. User-auth seats do not serve this kind because the execution host can share one credential profile across owners. An empty inventory does not establish that every provider is signed out. |
 | `rules` | Rules on the current session, without raw matchers or project-wide saved permissions. |
 | `settings` | The configured auto-update setting when the returned documents agree. No provider, agent or permission config is returned. |
-| `tasks` | On 2.4.3 only, the current session's goal. No goal returns an empty list. Active, paused and complete report `running`, `stopped` and `completed`. Goal objectives, reasons and native IDs are not returned. |
+| `tasks` | On 2.4.3 only, the current session's goal and its own background subagents. Nested subagents and other sessions are excluded. Rows omit objectives, prompts, output, descriptions and native IDs. |
 | `checkpoints` | On 2.4.3 only, saved prompt boundaries in the current idle session, newest first. The same 1,024-record bound applies. A staged revert makes the view unavailable. Rows omit prompt text and native IDs, and do not offer file restore, revert or fork. |
 
 This dispatcher does not serve limits or hooks. It offers no actions.
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
-On OpenCode 2.4.3, an MCP connection change in the launch directory or a goal change on the
-launch session advances the native controls counter. Other locations and sessions do not affect
-the goal view. The hint tells the client to read again and carries no server or goal details.
+On OpenCode 2.4.3, an MCP connection change in the launch directory or a goal or background
+subagent change on the launch session advances the native controls counter. The hint tells the
+client to read again and carries no server or task details.
+
+An active, paused or complete goal reads `running`, `stopped` or `completed`. The task list shows
+running subagents and finished ones until OpenCode consumes their reports. A cancelled job reads
+`unknown` while listed because the worker may still be stopping. The Tasks read refuses more than
+1,024 rows.
 
 Cotal does not offer MCP reconnect. In OpenCode 2.4.3 the native reconnect route can restart a
 replacement with the same name or undo a disable made from another client. It cannot require the
