@@ -191,6 +191,8 @@ try {
     onSession: () => "sess-quiesce-1",
     onQuiesce: () => {
       if (driverBusy) return { ok: false, reason: "turn in progress" };
+      const turnRefusal = receiver.quiesceTurnRefusalReason();
+      if (turnRefusal) return { ok: false, reason: turnRefusal };
       receiver.quiesce();
       return { ok: true, sessionId: "sess-quiesce-1", sessionFile: "/tmp/sess-quiesce-1.jsonl" };
     },
@@ -296,6 +298,7 @@ try {
   await receiver.setStatus("idle");
 
   // 2c. A held workflow turn or an in-flight turn pull refuses quiesce without raising the gate.
+  driverBusy = false;
   const activeTurns = (receiver as unknown as { activeTurns: Map<string, unknown> }).activeTurns;
   activeTurns.set("goal-quiesce-held", {
     goalId: "goal-quiesce-held",
@@ -312,7 +315,6 @@ try {
   );
   activeTurns.delete("goal-quiesce-held");
 
-  driverBusy = true;
   const pullBusyAgent = receiver as unknown as { turnPollBusy: boolean };
   pullBusyAgent.turnPollBusy = true;
   const pullBusyReply = await sendControl(ep, { op: "quiesce" });

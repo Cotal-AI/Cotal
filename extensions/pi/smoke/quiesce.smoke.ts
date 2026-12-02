@@ -303,6 +303,7 @@ try {
       get quiesced(): boolean { return fakeQuiesced; },
       quiesce(): void { fakeQuiesced = true; },
       async unquiesce(): Promise<void> { fakeQuiesced = false; },
+      quiesceTurnRefusalReason: (): undefined => undefined,
       peekInbox: () => [],
       inboxPreview: () => [{ id: "r1", recvKey: "r1", ts: 1, fromId: "p", fromName: "p", kind: "anycast", service: "r", mentionsMe: false, historical: false, text: "t" }],
       takeChosen: () => new Promise<never[]>((r) => { resolveTake = r; }),
@@ -336,6 +337,7 @@ try {
       get quiesced(): boolean { return cmdQuiesced; },
       quiesce(): void { cmdQuiesced = true; },
       async unquiesce(): Promise<void> { cmdQuiesced = false; },
+      quiesceTurnRefusalReason: (): undefined => undefined,
       peekInbox: () => [],
       inboxPreview: () => [],
       takeChosen: async () => [],
@@ -473,12 +475,26 @@ try {
     dispatched.map((d) => d.content),
   );
 
+  // Complete the unquiesce batch's turn so the driver returns to idle before the next case.
+  turnIdle = false;
+  await handlers.get("agent_start")?.({}, makeCtx());
+  const wakeBatch = dispatched[0]!;
+  handlers.get("message_start")?.({ message: { role: "custom", customType: wakeBatch.customType, details: wakeBatch.details } });
+  handlers.get("context")?.({ messages: [{ role: "custom", customType: wakeBatch.customType, details: wakeBatch.details }] });
+  handlers.get("after_provider_response")?.({ status: 200 });
+  turnIdle = true;
+  await handlers.get("agent_end")?.({ messages: [{ role: "assistant", stopReason: "stop" }] }, makeCtx());
+  await sleep(50);
+  await runtime.driver.flushPresence();
+  check("Pi driver returned to idle after the unquiesced batch", runtime.driver.state === "idle", runtime.driver.state);
+
   // 5. A failed session-state write refuses quiesce with the gate left down: the write runs BEFORE
   //    the gate rises, so the seat that cannot persist its session id stays live and keeps answering.
-  //    (The write is atomic-rename, so replacing it with a directory forces a real failure.)
+  //    (The write is atomic-rename, so replacing it with a directory forces a real failure. The
+  //    directory is restored to a file before shutdown, which also persists "quit".)
   {
     dispatched.length = 0;
-    rmSync(launch.sessionStatePath!, { force: true });
+    rmSync(launch.sessionStatePath!, { force: true, recursive: true });
     mkdirSync(launch.sessionStatePath!);
     const failedPersistQuiesce = await sendControl(launch.control, { op: "quiesce" });
     check(
@@ -503,6 +519,9 @@ try {
       dispatched.length === 1 && dispatched[0]?.content.includes("dm-after-failed-persist"),
       dispatched.map((d) => d.content),
     );
+    // Restore a writable state file so the quit path below persists "quit" instead of crashing.
+    rmSync(launch.sessionStatePath!, { recursive: true, force: true });
+    writeFileSync(launch.sessionStatePath!, `${JSON.stringify({ version: 1, sessionId, status: "running" })}\n`);
   }
 
   finish();
