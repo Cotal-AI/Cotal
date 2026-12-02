@@ -576,8 +576,8 @@ try {
     const r = await run(["send", "-t", rosterLabel, ...body, "--json"]);
     const error = JSON.parse(r.stdout).error;
     check("a pasted roster label is refused before giving body advice and keeps the roster scope", r.code === 1 && error.code === "USAGE_INVALID" &&
-      error.message === "use an agent name or full instance id, not a roster label" && error.remedy.includes("original space, server, and credential options") &&
-      error.remedy.includes("who --all --json`") && error.remedy.includes("result.items") && error.remedy.includes("use its id") &&
+      error.message === "use an agent name or full instance id, not a roster label" &&
+      error.remedy.includes(`who --all --json --space ${space}\``) && error.remedy.includes("result.items") && error.remedy.includes("use its id") &&
       !error.remedy.includes(rosterLabel) && !error.remedy.includes("fixture message"));
   }
   // A channel or role name the subject rules refuse gets their reason; only a wildcard gets the wildcard one.
