@@ -1437,6 +1437,8 @@ export class MeshAgent extends EventEmitter {
   async participateInTurns(): Promise<NativeTurnParticipationLease> { return this.turns.participateInTurns(); }
   nativeTurnParticipationExpiresAt(): number | undefined { return this.turns.nativeTurnParticipationExpiresAt(); }
   activeTurnCount(): number { return this.turns.activeTurnCount(); }
+  /** Why a quiesce must be refused right now: a held workflow turn or a turn pull in flight. */
+  quiesceTurnRefusalReason(): string | undefined { return this.turns.quiesceRefusalReason(); }
   private nativeTurnLeaseValid(): boolean { return this.turns.nativeTurnLeaseValid(); }
   private armTurnRelay(): void { return this.turns.armTurnRelay(); }
   protected async pollTurns(): Promise<void> { return this.turns.pollTurns(); }

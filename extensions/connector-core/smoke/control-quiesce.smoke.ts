@@ -4,6 +4,10 @@
  *    generic hook handler;
  *  - a busy answer `{ ok: false, reason }` does not set the quiesce gate, leaving presence writes and
  *    message surfacing active;
+ *  - a `quiesce` handler that throws, or answers `{ ok: false }` after raising the gate itself, has
+ *    the half-latched gate lifted again by the control server (the manager never sends `unquiesce`
+ *    for a refused quiesce, so the connector must not be left stranded silent);
+ *  - a held workflow turn or an in-flight turn pull refuses `quiesce` without raising the gate;
  *  - an idle answer `{ ok: true, sessionId, sessionFile? }` sets the gate (idempotently), suppressing
  *    presence writes, hook-driven turns, and incoming message surfacing while leaving JetStream
  *    deliveries unacked, including across a broker/endpoint reconnect;
@@ -136,6 +140,7 @@ sender.on("error", () => {});
 let observer: NatsConnection | undefined;
 let unconfiguredServer: ReturnType<typeof startControlServer> | undefined;
 let controlServer: ReturnType<typeof startControlServer> | undefined;
+const extraServers: Array<ReturnType<typeof startControlServer>> = [];
 
 try {
   await awaitBrokerReady(() => isReachable(servers), {
@@ -234,6 +239,89 @@ try {
     drainedLive.length === 1 && drainedLive[0]?.text === "dm-while-live" && liveConsumerInfo.num_ack_pending === 0,
     { drainedLive: drainedLive.map((m) => m.text), ackPending: liveConsumerInfo.num_ack_pending },
   );
+
+  // 2b. A quiesce handler that raises the gate and then fails must leave the gate down: the manager
+  //     never sends unquiesce for a refused quiesce, so the seat would be stranded silent.
+  const failingHandlerEp = controlEndpoint(space, "receiver-fail", artifacts);
+  const failingHandler = startControlServer(
+    receiver,
+    failingHandlerEp,
+    async () => ({ handled: true }),
+    {
+      onQuiesce: () => {
+        // The exact shape the review found: the gate is raised before the handler's own work fails.
+        receiver.quiesce();
+        return { ok: false, reason: "session state write failed" };
+      },
+    },
+  );
+  await listening(failingHandler);
+  extraServers.push(failingHandler);
+  const halfLatchedReply = await sendControl(failingHandlerEp, { op: "quiesce" });
+  check(
+    "a quiesce handler answering { ok: false } after latching has the gate lifted again",
+    halfLatchedReply.ok === false && halfLatchedReply.reason === "session state write failed" && receiver.quiesced === false,
+    { halfLatchedReply, quiesced: receiver.quiesced },
+  );
+
+  const throwingHandlerEp = controlEndpoint(space, "receiver-throw", artifacts);
+  const throwingHandler = startControlServer(
+    receiver,
+    throwingHandlerEp,
+    async () => ({ handled: true }),
+    {
+      onQuiesce: () => {
+        receiver.quiesce();
+        throw new Error("persist exploded");
+      },
+    },
+  );
+  await listening(throwingHandler);
+  extraServers.push(throwingHandler);
+  const threwReply = await sendControl(throwingHandlerEp, { op: "quiesce" });
+  check(
+    "a quiesce handler that throws after latching has the gate lifted again",
+    threwReply.ok === false && String(threwReply.reason).includes("persist exploded") && receiver.quiesced === false,
+    { threwReply, quiesced: receiver.quiesced },
+  );
+
+  const beforeFailPresence = await presenceRecord(jsm, space, receiver.id);
+  await receiver.setStatus("working", "after failed latch");
+  const afterFailPresence = await presenceRecord(jsm, space, receiver.id);
+  check(
+    "after a failed latch the seat still writes presence",
+    afterFailPresence.seq > beforeFailPresence.seq && afterFailPresence.status === "working",
+    { beforeFailPresence, afterFailPresence },
+  );
+  await receiver.setStatus("idle");
+
+  // 2c. A held workflow turn or an in-flight turn pull refuses quiesce without raising the gate.
+  const activeTurns = (receiver as unknown as { activeTurns: Map<string, unknown> }).activeTurns;
+  activeTurns.set("goal-quiesce-held", {
+    goalId: "goal-quiesce-held",
+    payload: JSON.stringify({ context: "a run turn held while quiesce was asked" }),
+    acceptedAt: Date.now(),
+    deadlineAt: Date.now() + 60_000,
+    surfaced: false,
+  });
+  const heldTurnReply = await sendControl(ep, { op: "quiesce" });
+  check(
+    "quiesce while a workflow turn is held returns { ok: false } naming the turn",
+    heldTurnReply.ok === false && /workflow turn/.test(String(heldTurnReply.reason)) && receiver.quiesced === false,
+    { heldTurnReply, quiesced: receiver.quiesced },
+  );
+  activeTurns.delete("goal-quiesce-held");
+
+  driverBusy = true;
+  const pullBusyAgent = receiver as unknown as { turnPollBusy: boolean };
+  pullBusyAgent.turnPollBusy = true;
+  const pullBusyReply = await sendControl(ep, { op: "quiesce" });
+  check(
+    "quiesce while a turn pull is in flight returns { ok: false } without latching",
+    pullBusyReply.ok === false && /turn pull in flight/.test(String(pullBusyReply.reason)) && receiver.quiesced === false,
+    { pullBusyReply, quiesced: receiver.quiesced },
+  );
+  pullBusyAgent.turnPollBusy = false;
 
   // 3. Idle quiesce succeeds (and is idempotent), suppresses presence writes, hook frames, and
   //    message surfacing while keeping JetStream deliveries unacked, including across reconnect.
@@ -374,6 +462,7 @@ try {
 
   finish();
 } finally {
+  for (const extra of extraServers) extra.close();
   unconfiguredServer?.close();
   controlServer?.close();
   await observer?.close().catch(() => {});

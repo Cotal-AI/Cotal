@@ -123,9 +123,12 @@ export class PiDriver {
     return this._state === "idle" && !this.running && !this.taking && !this.commandTaking && this.batches.length === 0;
   }
 
-  /** Cooperative sleep gate: verify Pi and this driver have no turn, batch, take, or command in flight. */
+  /** Cooperative sleep gate: verify Pi and this driver have no turn, batch, take, or command in flight,
+   *  and no workflow turn or turn pull is held on the mesh side. */
   quiesce(): { ok: true } | { ok: false; reason: string } {
     if (this.mesh.quiesced) return { ok: true };
+    const turnRefusal = this.mesh.quiesceTurnRefusalReason();
+    if (turnRefusal) return { ok: false, reason: turnRefusal };
     if (this._state !== "idle") return { ok: false, reason: `driver is ${this._state}` };
     if (!this.context) return { ok: false, reason: "Pi session context is not ready" };
     if (this.running || !this.context.isIdle()) return { ok: false, reason: "Pi turn is active" };

@@ -230,13 +230,31 @@ function writeReply(sock: Socket, sealed: SealedReply, awaitHandoff: boolean): P
   });
 }
 
-async function resolveQuiesceReply(onQuiesce?: () => QuiesceReply | Promise<QuiesceReply>): Promise<QuiesceReply> {
+/** A failed `quiesce` must never leave the gate newly latched: the manager reads `{ ok: false }` as
+ *  "the seat stayed live" and never sends `unquiesce`, so a connector that raised the gate before its
+ *  own work failed would sit silent with no path back. The unlatch is unconditional here rather than
+ *  per-connector, because raising the gate before replying `{ ok: false }` is the ordering the
+ *  connector cannot be trusted to get right. */
+async function resolveQuiesceReply(
+  agent: MeshAgent,
+  onQuiesce?: () => QuiesceReply | Promise<QuiesceReply>,
+): Promise<QuiesceReply> {
   if (!onQuiesce) return { ok: false, reason: "sleep quiesce is not supported by this connector" };
+  const wasQuiesced = agent.quiesced;
+  let reply: QuiesceReply;
   try {
-    return await onQuiesce();
+    reply = await onQuiesce();
   } catch (e) {
-    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+    reply = { ok: false, reason: e instanceof Error ? e.message : String(e) };
   }
+  if (reply.ok === false && !wasQuiesced && agent.quiesced) {
+    try {
+      await agent.unquiesce();
+    } catch (e) {
+      reply = { ok: false, reason: `${reply.reason}; unquiescing the half-latched gate also failed: ${e instanceof Error ? e.message : String(e)}` };
+    }
+  }
+  return reply;
 }
 
 async function resolveUnquiesceReply(
@@ -289,7 +307,7 @@ async function serveControlRequest(
     return;
   }
   if (op === "quiesce") {
-    const reply = await resolveQuiesceReply(opts.onQuiesce);
+    const reply = await resolveQuiesceReply(agent, opts.onQuiesce);
     try {
       sock.end(seal(JSON.stringify(reply)).line);
     } catch {

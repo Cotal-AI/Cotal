@@ -242,6 +242,15 @@ export class AgentTurns {
     return this.activeTurns.size;
   }
 
+  /** Why a quiesce must be refused right now: a workflow turn the manager has not settled, or a
+   * turn pull still in flight (its reply can add or settle turns, so the seat is not yet at rest).
+   * Undefined when neither holds. Both settle on their own, so a caller that waits re-asks. */
+  quiesceRefusalReason(): string | undefined {
+    if (this.activeTurns.size > 0) return "holding workflow turn";
+    if (this.turnPollBusy) return "turn pull in flight";
+    return undefined;
+  }
+
   /** A live relay can select the seat's manager for this pause. The manager still authorizes it. */
   hasPendingPause(runId: unknown, stepKey: unknown): boolean {
     if (typeof runId !== "string" || typeof stepKey !== "string") return false;

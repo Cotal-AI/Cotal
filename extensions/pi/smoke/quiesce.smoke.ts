@@ -4,13 +4,18 @@
  *  - a real `cotalMesh` Pi extension runtime launched from `piConnector.buildLaunch` over a real
  *    `nats-server` broker refuses `quiesce` mid-turn (`{ ok: false, reason }`) without setting the
  *    quiesce gate, and also refuses when a batch or role take is in flight;
+ *  - a seat holding a workflow turn refuses `quiesce` (`{ ok: false, reason }` naming the turn)
+ *    without setting the gate;
+ *  - a session-state write that fails (the state path is a directory) answers `{ ok: false, reason }`
+ *    with the gate left down: the session id is persisted before the gate is raised, so a failed
+ *    write can never leave a half-quiesced seat;
  *  - when idle, `quiesce` returns `{ ok: true, sessionId, sessionFile }`, suppresses presence
  *    writes and message surfacing (keeping JetStream DMs unacked) including across a reconnect, and
  *    `unquiesce` restores presence writes and dispatches the waiting messages into Pi's next turn.
  */
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as connectSocket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -356,7 +361,34 @@ try {
     await sleep(10);
   }
 
-  // 3. Idle quiesce on the live Pi seat -> reconnect -> unquiesce.
+  // 3. A seat holding a workflow turn refuses quiesce without latching the gate: a trapped turn
+  //    under a quiesced seat would have no yield path until the manager sends unquiesce, which a
+  //    busy answer never triggers.
+  {
+    const activeTurns = (runtime.mesh as unknown as { activeTurns: Map<string, unknown> }).activeTurns;
+    activeTurns.set("goal-pi-held", {
+      goalId: "goal-pi-held",
+      payload: JSON.stringify({ context: "a run turn held while quiesce was asked" }),
+      acceptedAt: Date.now(),
+      deadlineAt: Date.now() + 60_000,
+      surfaced: false,
+    });
+    const heldTurnQuiesce = await sendControl(launch.control, { op: "quiesce" });
+    check(
+      "quiesce while a workflow turn is held on Pi returns { ok: false, reason } naming the turn",
+      heldTurnQuiesce.ok === false && /workflow turn/.test(String(heldTurnQuiesce.reason)) &&
+        Boolean((runtime.mesh as unknown as { quiesced?: boolean }).quiesced) === false,
+      heldTurnQuiesce,
+    );
+    activeTurns.delete("goal-pi-held");
+    check(
+      "the held turn is untouched by the refused quiesce",
+      activeTurns.size === 0 && runtime.driver.state === "idle",
+      { turnCount: activeTurns.size, state: runtime.driver.state },
+    );
+  }
+
+  // 4. Idle quiesce on the live Pi seat -> reconnect -> unquiesce.
   dispatched.length = 0;
   const idleQuiesce = await sendControl(launch.control, { op: "quiesce" });
   check(
@@ -369,6 +401,17 @@ try {
     "Pi quiesce is idempotent when already quiesced",
     secondQuiesce.ok === true && secondQuiesce.sessionId === sessionId && secondQuiesce.sessionFile === sessionFile,
     secondQuiesce,
+  );
+
+  // The idle path persists the session state before the gate rises, so a later unquiesce or restart
+  // reopens this session. A FAILED write has its own check below, after the gate is lifted again.
+  const persistedState = (runtime.mesh as unknown as { quiesced?: boolean }).quiesced === true
+    ? JSON.parse(readFileSync(launch.sessionStatePath!, "utf8")) as { sessionId?: string }
+    : undefined;
+  check(
+    "idle Pi quiesce persists the session id in the session state file",
+    persistedState?.sessionId === sessionId,
+    persistedState,
   );
 
   const presenceAtQuiesce = await presenceRecord(jsm, space, runtime.mesh.id);
@@ -429,6 +472,38 @@ try {
       dispatched[0]!.content.includes("pi-dm-after-reconnect"),
     dispatched.map((d) => d.content),
   );
+
+  // 5. A failed session-state write refuses quiesce with the gate left down: the write runs BEFORE
+  //    the gate rises, so the seat that cannot persist its session id stays live and keeps answering.
+  //    (The write is atomic-rename, so replacing it with a directory forces a real failure.)
+  {
+    dispatched.length = 0;
+    rmSync(launch.sessionStatePath!, { force: true });
+    mkdirSync(launch.sessionStatePath!);
+    const failedPersistQuiesce = await sendControl(launch.control, { op: "quiesce" });
+    check(
+      "a failed session-state write returns { ok: false, reason } with the gate down",
+      failedPersistQuiesce.ok === false && typeof failedPersistQuiesce.reason === "string" &&
+        failedPersistQuiesce.reason.length > 0 &&
+        Boolean((runtime.mesh as unknown as { quiesced?: boolean }).quiesced) === false,
+      failedPersistQuiesce,
+    );
+    const beforeFailWake = await presenceRecord(jsm, space, runtime.mesh.id);
+    await runtime.driver.flushPresence();
+    const afterFailWake = await presenceRecord(jsm, space, runtime.mesh.id);
+    check(
+      "after a failed session-state write the seat still writes presence",
+      afterFailWake.seq >= beforeFailWake.seq,
+      { beforeFailWake, afterFailWake },
+    );
+    await sender.unicast(runtime.mesh.id, "dm-after-failed-persist");
+    for (let i = 0; i < 40 && dispatched.length === 0; i++) await sleep(50);
+    check(
+      "after a failed session-state write incoming DMs still dispatch into Pi",
+      dispatched.length === 1 && dispatched[0]?.content.includes("dm-after-failed-persist"),
+      dispatched.map((d) => d.content),
+    );
+  }
 
   finish();
 } finally {
