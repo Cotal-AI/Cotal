@@ -180,7 +180,8 @@ async function compactionPreference(ctx: RunCtx, auto: boolean): Promise<boolean
   const path = join(ctx.cwd, "opencode.json");
   const original = readFileSync(path, "utf8");
   const keep = 41871;
-  writeFileSync(path, JSON.stringify({ ...JSON.parse(original), compaction: { auto, keep: { tokens: keep } } }));
+  const config = (enabled: boolean) => JSON.stringify({ ...JSON.parse(original), compaction: { auto: enabled, keep: { tokens: keep } } });
+  writeFileSync(path, config(auto));
   try {
     const p = await ctx.respawn({ name: `opencode-compaction-${auto ? "on" : "off"}` });
     try {
@@ -191,9 +192,33 @@ async function compactionPreference(ctx: RunCtx, auto: boolean): Promise<boolean
       }
       const row = view.items.find(r => r.setting === "auto-compaction");
       if (!row) return "absent";
-      return row.scope === "session" && !row.editable && !row.actions.length && typeof row.value === "boolean" ? row.value : "invalid row";
+      if (row.scope !== "session" || row.editable || row.actions.length || typeof row.value !== "boolean") return "invalid row";
+      if (!auto && row.value === false && ctx.openCode243) {
+        const failed = await settingsRefresh(p, path, config(true));
+        if (failed) return failed;
+      }
+      return row.value;
     } finally { await p.mesh.despawn(p.seat); }
   } finally { writeFileSync(path, original); }
+}
+
+async function settingsRefresh(p: SeatProbe, path: string, updated: string): Promise<string | undefined> {
+  const first = await read(p, "settings", { limit: 1 });
+  if (first.kind !== "settings" || !first.nextCursor) return "initial Settings cursor absent";
+  const counter = p.mesh.nativeCounter?.(p.seat);
+  if (!counter) return "initial Settings counter absent";
+  const since = Date.now();
+  writeFileSync(path, updated);
+  const advanced = await until(() => {
+    const next = p.mesh.nativeCounter?.(p.seat);
+    return next?.runtime === counter.runtime && next.seq > counter.seq;
+  }, 5_000);
+  const now = await read(p, "settings");
+  const applied = now.kind === "settings" && now.items.some(r => r.setting === "auto-compaction" && r.value === true && !r.actions.length);
+  const old = await refused(p, "native-controls", { kind: "settings", cursor: first.nextCursor });
+  const privacy = p.providerSaw?.(since).length === 0 && !JSON.stringify(now).includes(path);
+  if (applied && advanced && now.revision !== first.revision && old === "not-found/not-executed" && privacy) return undefined;
+  return `live edit applied ${applied}; owner counter advanced ${Boolean(advanced)}; previous cursor ${old}; quiet private read ${privacy}`;
 }
 
 type TaskPage = Extract<NativeControlsOutput, { kind: "tasks" }>;
