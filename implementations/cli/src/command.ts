@@ -232,6 +232,8 @@ function debugStacks(failure: Error): void {
 function failureExit(cmd: Command, failure: CommandFailure, json: boolean, plain = false, scope?: OperationScope, words: readonly string[] = [], validationArgs?: ParsedArgs): never {
   const warnings = scope ? scope.warnings ?? [] : operationWarnings();
   recordTelemetryFailure(failure.outcome, failure.code, failure);
+  if (cmd.name === "run" && failure.native?.code === "L6001" && failure.remedy)
+    failure = new CommandFailure(failure.outcome, failure.code, failure.message, { ...failure, cause: failure, remedy: crossFolderRemedy(failure.remedy) });
   // A command's own usage refusal reads as the parser's: the error, its remedy, then the help. A
   // missing --yes, a missing scripted input or a removed working folder is not a grammar mistake,
   // and its remedy says the whole fix. A file the command cannot use is reported like one that does

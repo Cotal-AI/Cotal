@@ -410,7 +410,8 @@ for example when parallel branches both raise L6001.
 
 If L6001 or a statement such as `throw "boom"` goes uncaught, the simulator produces no report.
 The CLI exits 5 with `OPERATION_FAILED`. Its JSON envelope has `outcome: "failed"` and
-`result: null`.
+`result: null`. For a missing scripted result, correct the results file and run the suggested
+command from the same folder. It works without a global CLI and keeps the requested output format.
 
 A simulation that returns a report exits 0 with envelope `outcome: "ok"`. This includes reports of
 program faults with language error codes L3xxx or L4xxx, such as L4007 when a checkpoint expires
