@@ -25,6 +25,7 @@ def main(script: Path, root: Path) -> None:
             db.set_session_title(native_id, "Fixture session")
             db.append_message(native_id, "user", "Fixture request", timestamp=1764620000)
             db.append_message(native_id, "assistant", text, finish_reason="stop", timestamp=1764620001)
+            db.end_session(native_id, "exit")
         finally:
             db.close()
 
@@ -66,6 +67,15 @@ def main(script: Path, root: Path) -> None:
     seed(replacement, "Different assistant text")
     approved = snapshot()
     before = digest(source)
+    def catalog(directory):
+        args = [sys.executable, "-I", str(script), "list-bound", str(source), directory]
+        result = subprocess.run(args, check=True, capture_output=True, text=True, timeout=30)
+        assert "Approved assistant text" not in result.stdout and "Fixture request" not in result.stdout
+        return json.loads(result.stdout)
+    rows = catalog(cwd)
+    assert rows["store"] == approved["store"] and rows["supported"] and len(rows["sessions"]) == 1
+    assert rows["sessions"][0]["revision"] == approved["revision"] and rows["sessions"][0]["state"] == "saved"
+    assert catalog(elsewhere)["sessions"] == [] and digest(source) == before
     result, dest = copy(source, "valid", approved)
     fork = copied(result, dest, "Approved assistant text", reference)
     marker = dest / "cotal-resume.json"

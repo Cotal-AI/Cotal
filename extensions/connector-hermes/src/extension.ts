@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { discardLaunchArtifacts, registry, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
 import { aclEnv, nameEnv, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { findWindowsUv } from "./binary.js";
 import { HERMES_PROVIDER_KEYS, listHermesModels } from "./models.js";
+import { hermesSourceHome, listHermesSavedSessions } from "./saved-sessions.js";
 import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef } from "./seat-home.js";
 
 // Part of the package's public exports, through index.ts.
@@ -59,6 +60,7 @@ export const hermesConnector: Connector = {
   name: "hermes",
   supportsFreshStart: true,
   supportsResume: true,
+  sessions: { list: listHermesSavedSessions },
   supportsPrompt: true,
   // `uv` is the external harness. It provisions the project-pinned `hermes` command below, so a
   // separately installed `hermes` on PATH is neither required nor sufficient to launch this seat.
@@ -158,7 +160,7 @@ export const hermesConnector: Connector = {
     const resumeRecordSource = opts.resumeSource ? `hfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (opts.resume !== undefined) {
       env.COTAL_HERMES_RESUME = opts.resume;
-      if (!retainedFork) env.COTAL_HERMES_RESUME_HOME = process.env.HERMES_HOME?.trim() || join(homedir(), ".hermes");
+      if (!retainedFork) env.COTAL_HERMES_RESUME_HOME = hermesSourceHome();
       env.COTAL_HERMES_RESUME_RECORD = resumeRecordPath!;
       if (opts.resumeSource) env.COTAL_HERMES_RESUME_SOURCE = JSON.stringify({ ...opts.resumeSource, reference: resumeRecordSource });
     }
