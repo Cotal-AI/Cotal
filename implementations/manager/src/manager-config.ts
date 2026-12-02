@@ -53,8 +53,8 @@ export interface ManagerConfig {
   readonly shutdownReadiness: AbortController;
   readonly resumeAttemptId?: string;
   readonly preserveStopTimeoutMs: number;
-  /** Internal/test override for the sleep child-exit deadline (Addendum 2). */
-  sleepStopTimeoutMs?: number;
+  readonly sleepStopTimeoutMs?: number;
+  readonly sleepMaxDurationMs: number;
   /** Readiness-race backstop: the READINESS_TIMEOUT_MS constant, writable so a test can
    *  shorten it (the join/exit signals are event-driven; only the backstop is timed). Production
    *  leaves it at the constant. */

@@ -559,6 +559,8 @@ export interface AuthProvider extends Extension {
     actor: string;
     actorToken: string;
     sentinelCreds: string;
+    /** A local broker against which to check the retained root's expiry. */
+    rootExpiryBroker?: { server: string };
   }): Promise<RetainedAgentAuthority>;
   /**
    * Registry name of the provider's self-registered {@link Command} that prints ONE fresh agent

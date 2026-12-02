@@ -437,6 +437,7 @@ export class SeatStop {
    *  way, without classifying a session-state file. Every other exit follows the existing terminal
    *  path. */
   onAgentExit(a: ManagedAgent): void {
+    if (this.deps.sleep().ownsSleepExit(a) || this.agents.get(a.name) !== a) return;
     // Preservation owns the child-stop snapshot. Exit watchers must neither delete that snapshot nor
     // trigger normal deprovision/reap while the cut is being formed.
     if (this.maintenanceState !== "active") return;
@@ -496,7 +497,10 @@ export class SeatStop {
   despawnAuthorized(a: ManagedAgent, graceful: boolean, trackNonAdmin: boolean, caller: string): ControlReply | Promise<ControlReply> {
     const sleeping = this.deps.sleep().asleepEntry(a.name);
     if (sleeping && sleeping.record.agent.identity.lifecycleUid === a.lifecycleUid) {
-      return this.deps.sleep().despawnAsleepAuthorized(sleeping, trackNonAdmin, caller);
+      return this.deps.sleep().despawnAsleepAuthorized(sleeping, graceful);
+    }
+    if (this.deps.sleep().ownsSleepExit(a)) {
+      return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${a.name} is being put to sleep; retry stop when sleep settles` };
     }
     if (process.platform === "win32" && a.handle.kind === "pty") {
       return this.stopWindowsSeat(a, graceful, trackNonAdmin, { kind: "stopped-requested", requester: caller }).then(() => {

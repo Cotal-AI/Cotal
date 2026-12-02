@@ -26,6 +26,8 @@ import { parseServiceAuthorityEnvelope, parseServiceAuthorityRequest } from "@co
 import { parseRemoteEndpointDeregisterRequest, parseRemoteEndpointDeregisterResult } from "@cotal-ai/core";
 import { CommandFailure, type ConversationAccount } from "@cotal-ai/workspace";
 import { readRemoteServiceAuthorityInfo, postRemoteServiceAuthority, serviceAuthorityUrl, withServiceAuthorityBudget, assertServiceViewFreshness } from "./service-authority-client.js";
+import { openAuthorityClient, serviceHostDiscoveryGrants } from "./authority-client.js";
+import { openLifecycleRegistry } from "./lifecycle-registry.js";
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
@@ -857,7 +859,24 @@ export const cotalAuthProvider: AuthProvider = {
   },
 
   async validateRetainedAgent(opts) {
-    return validateRetainedManagedAgent(opts);
+    if (!opts.rootExpiryBroker) return validateRetainedManagedAgent(opts);
+    const keys = await loadServiceKeys(opts.store, opts.space);
+    if (!keys) return validateRetainedManagedAgent(opts);
+    const reader = await openAuthorityClient({
+      server: opts.rootExpiryBroker.server,
+      space: opts.space,
+      dataAccount: keys.dataAccount,
+      label: `cotal:retained-root-reader:${opts.space}`,
+      grants: (id) => serviceHostDiscoveryGrants(opts.space, id),
+      noReconnect: true,
+      log: (line) => console.error(line),
+    });
+    try {
+      const registry = await openLifecycleRegistry(reader.nc, opts.space);
+      return await validateRetainedManagedAgent({ ...opts, registry });
+    } finally {
+      await reader.close();
+    }
   },
 
   agentBearerCommand: "agent-bearer",

@@ -60,6 +60,18 @@ row (runtime, pid, root, holder, since) and `sameRoot` says whether that root is
 whose predecessor on this root is dead, including this process's own earlier start, waits for the
 old key to expire instead. A lease that could not be read or written is a plain `Error`.
 
+### Sleeping seats
+
+An embedding can call `mgr.sleep(name)` and `mgr.wake(name)` for an idle managed Pi seat on the
+built-in PTY runtime in an authenticated space. A sleeping seat keeps its name, lifecycle and queued
+messages without using a live seat slot. Wake reopens the saved conversation when it still exists,
+or starts a new conversation under the same lifecycle when the saved one is gone.
+
+A user-auth seat can sleep only if its authority reports the retained root expiry. `wakeBy` is one
+hour before that expiry, or earlier if the embedding sets `sleepMaxDurationMs`. The Manager refuses
+sleep before touching the process if it cannot establish the expiry or there are fewer than five
+minutes available. On restart, the Manager restores sleeping seats without launching them.
+
 
 ### Signer custody
 

@@ -212,9 +212,9 @@ export class PresenceKeeper {
   private nc?: NatsConnection;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private renewTimer?: ReturnType<typeof setTimeout>;
+  private renewal?: Promise<void>;
   private closed = false;
   private readonly keepers: PersistedKeeperEntry[];
-  private currentCreds?: string;
 
   constructor(
     private readonly deps: KeeperAuthorityDeps,
@@ -222,12 +222,6 @@ export class PresenceKeeper {
     priorKeepers: readonly PersistedKeeperEntry[] = [],
   ) {
     this.keepers = [...priorKeepers];
-  }
-
-  /** Snapshot of all non-expired + current keeper credentials recorded for this sleeping seat. */
-  entries(): PersistedKeeperEntry[] {
-    const nowSec = Math.floor(Date.now() / 1_000);
-    return this.keepers.filter((k) => k.exp > nowSec);
   }
 
   /** Mint + persist the keeper credential and dial the standalone connection WITHOUT publishing `asleep` yet. */
@@ -240,12 +234,10 @@ export class PresenceKeeper {
     });
     const nowSec = Math.floor(Date.now() / 1_000);
     const next = [...this.keepers.filter((k) => k.exp > nowSec), minted.entry];
-    // Addendum 1: persist in SeatRecordV2 BEFORE opening the standalone connection!
-    this.deps.persistKeepers(next);
     this.keepers.splice(0, this.keepers.length, ...next);
-    this.currentCreds = minted.creds;
+    this.deps.persistKeepers(next);
     this.nc = await this.deps.dial({
-      ...standaloneConnectOpts({ creds: () => this.currentCreds!, tls: false }),
+      ...standaloneConnectOpts({ creds: minted.creds, tls: false }),
       maxReconnectAttempts: -1,
     });
     this.armRenewal(minted.entry.exp);
@@ -254,14 +246,13 @@ export class PresenceKeeper {
   /** Write the initial `asleep` presence record and start the 2 s heartbeat timer. */
   async startHeartbeat(): Promise<void> {
     if (this.closed || !this.nc) return;
-    await this.writeAsleep();
-    if (this.closed) return;
     this.heartbeatTimer = setInterval(() => {
       void this.writeAsleep().catch((err) => {
         if (!this.closed) console.error(`! presence keeper ${this.target.card.name}: ${rejectionText(err)}`);
       });
     }, PRESENCE_KEEPER_HEARTBEAT_MS);
     this.heartbeatTimer.unref?.();
+    await this.writeAsleep();
   }
 
   /** Publish one `status: "asleep"` KV entry via JetStream acked request. */
@@ -280,15 +271,6 @@ export class PresenceKeeper {
     await this.nc.request(subj, enc.encode(JSON.stringify(row)), { timeout: 2_000 });
   }
 
-  /** Publish a KV `DEL` marker on the presence key (used when despawning a sleeping agent). */
-  async deletePresenceKey(): Promise<void> {
-    if (!this.nc || this.nc.isClosed()) return;
-    const subj = presenceAsleepKeySubject(this.deps.space, this.target.owner, this.target.actor);
-    const h = natsHeaders();
-    h.set("KV-Operation", "DEL");
-    await this.nc.request(subj, new Uint8Array(0), { headers: h, timeout: 2_000 });
-  }
-
   /** Stop timers and drain/close the standalone NATS connection locally (Manager shutdown or before fencing). */
   async closeConnection(opts?: { deleteKey?: boolean }): Promise<void> {
     this.closed = true;
@@ -300,6 +282,7 @@ export class PresenceKeeper {
       clearTimeout(this.renewTimer);
       this.renewTimer = undefined;
     }
+    await this.renewal;
     const nc = this.nc;
     this.nc = undefined;
     if (!nc) return;
@@ -335,8 +318,10 @@ export class PresenceKeeper {
     if (this.renewTimer) clearTimeout(this.renewTimer);
     const delayMs = Math.max(5_000, expSec * 1_000 - Date.now() - KEEPER_RENEW_LEAD_MS);
     this.renewTimer = setTimeout(() => {
-      void this.renewCredential().catch((err) => {
-        if (!this.closed) console.error(`! presence keeper renewal ${this.target.card.name}: ${rejectionText(err)}`);
+      this.renewal = this.renewCredential().catch((err) => {
+        if (this.closed) return;
+        console.error(`! presence keeper renewal ${this.target.card.name}: ${rejectionText(err)}`);
+        this.armRenewal(Math.min(expSec, Math.floor(Date.now() / 1000) + KEEPER_RENEW_LEAD_MS / 1000 + 30));
       });
     }, delayMs);
     this.renewTimer.unref?.();
@@ -349,18 +334,14 @@ export class PresenceKeeper {
       actor: this.target.actor,
       lifecycleUid: this.target.lifecycleUid,
     });
-    if (this.closed) {
-      await fencePresenceKeepers(this.deps, [minted.entry]);
-      return;
-    }
     const nowSec = Math.floor(Date.now() / 1_000);
     const next = [...this.keepers.filter((k) => k.exp > nowSec), minted.entry];
-    this.deps.persistKeepers(next);
     this.keepers.splice(0, this.keepers.length, ...next);
+    this.deps.persistKeepers(next);
+    if (this.closed) return;
     const oldNc = this.nc;
-    this.currentCreds = minted.creds;
     const nextNc = await this.deps.dial({
-      ...standaloneConnectOpts({ creds: () => this.currentCreds!, tls: false }),
+      ...standaloneConnectOpts({ creds: minted.creds, tls: false }),
       maxReconnectAttempts: -1,
     });
     this.nc = nextNc;
@@ -379,8 +360,7 @@ export class PresenceKeeper {
   }
 }
 
-/** One-day minimum remaining root lifetime required before sleeping on a user-auth mesh. */
-export const USER_SLEEP_MIN_ROOT_REMAINING_MS = 86_400_000;
+const MIN_SLEEP_DURATION_MS = 5 * 60_000;
 /** Margin before `rootExpiresAt` at which `wakeBy` lands on a user-auth mesh (1 hour). */
 export const USER_SLEEP_WAKE_BY_MARGIN_MS = 3_600_000;
 const QUIESCE_CALL_TIMEOUT_MS = 5_000;
@@ -416,7 +396,7 @@ export async function callControlUnquiesce(endpoint: ControlEndpoint): Promise<v
   } catch { /* best-effort unquiesce on pre-stop abort */ }
 }
 
-/** Fresh user-auth expiry validation before quiescing or stopping a seat (`sleep-and-wake.md` Addendum 3). */
+/** Read the exact seat's retained root expiry before quiescing or stopping it. */
 export async function checkUserSleepExpiry(
   m: Manager,
   config: Readonly<ManagerConfig>,
@@ -448,7 +428,12 @@ export async function checkUserSleepExpiry(
           actor: entry.identity.actor,
           actorToken,
           sentinelCreds,
+          rootExpiryBroker: { server: config.servers ?? DEFAULT_SERVER },
         });
+    if (adopted.owner !== entry.identity.owner || adopted.actor !== entry.identity.actor ||
+        adopted.lifecycleUid !== entry.identity.lifecycleUid) {
+      return { ok: false, reply: { ok: false, code: "PERMISSION_DENIED", error: `${a.name}'s retained authority changed`, outcome: "not-executed" } };
+    }
     if (typeof adopted.rootExpiresAt !== "number" || !Number.isFinite(adopted.rootExpiresAt)) {
       return {
         ok: false,
@@ -460,18 +445,20 @@ export async function checkUserSleepExpiry(
         },
       };
     }
-    if (adopted.rootExpiresAt - Date.now() <= USER_SLEEP_MIN_ROOT_REMAINING_MS) {
+    const now = Date.now();
+    const wakeBy = Math.min(now + config.sleepMaxDurationMs, adopted.rootExpiresAt - USER_SLEEP_WAKE_BY_MARGIN_MS);
+    if (wakeBy - now < MIN_SLEEP_DURATION_MS) {
       return {
         ok: false,
         reply: {
           ok: false,
           code: "LIFECYCLE_BLOCKED",
-          error: `${a.name} cannot sleep: its credential expires at ${new Date(adopted.rootExpiresAt).toISOString()} (less than 24 hours remain); respawn or sign in again for a fresh lifetime`,
+          error: `${a.name} cannot sleep: its credential expires at ${new Date(adopted.rootExpiresAt).toISOString()}, and nothing renews it while it sleeps; stop it and start a new agent instead`,
           outcome: "not-executed",
         },
       };
     }
-    return { ok: true, wakeBy: adopted.rootExpiresAt - USER_SLEEP_WAKE_BY_MARGIN_MS };
+    return { ok: true, wakeBy };
   } catch (error) {
     return {
       ok: false,
@@ -503,7 +490,7 @@ export function buildKeeperAuthorityDeps(
   config: Readonly<ManagerConfig>,
   state: ManagerStartState,
   getRecord: () => AsleepSeatRecord,
-  onPersist: (keepers: PersistedKeeperEntry[], updated?: AsleepSeatRecord) => void,
+  onPersist: (updated: AsleepSeatRecord) => void,
 ): KeeperAuthorityDeps {
   return {
     space: config.space,
@@ -525,8 +512,8 @@ export function buildKeeperAuthorityDeps(
     persistKeepers: (keepers) => {
       const cur = getRecord();
       const next: AsleepSeatRecord = { ...cur, sleep: { ...cur.sleep, keepers } };
-      onPersist(keepers, next);
       writeAsleepSeatRecord(config.workspaceRoot, next);
+      onPersist(next);
     },
   };
 }

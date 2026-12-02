@@ -60,10 +60,6 @@ export interface AgentHandle {
    *  leaves the mesh on its own) before ensuring the process/tab is gone; otherwise
    *  it's a hard, immediate kill. */
   stop(opts?: { graceful?: boolean }): void;
-  /** Freeze the seat in place for a runtime whose {@link Runtime.sleepPolicy} is `"pause"`. */
-  pause?(): Promise<void>;
-  /** Resume a paused seat in place for a runtime whose {@link Runtime.sleepPolicy} is `"pause"`. */
-  resume?(): Promise<void>;
   /** Release this manager's local handle without stopping or deprovisioning the agent. Optional,
    *  and absent means the runtime cannot survive manager exit, so callers must fail closed. */
   release?(): void;

@@ -47,7 +47,7 @@ import { PreservedResume, preservedResumeDeps } from "./preserved-resume.js";
 export { PASTE_END, PASTE_START, RUNTIME_NO_TERMINAL_DETAIL } from "./terminal-input.js";
 import { CredentialRenewal, credentialRenewalDeps } from "./credential-renewal.js";
 import { SeatLaunch, seatLaunchDeps, type SpawnRun, type StaticSpawnBound } from "./seat-launch.js";
-import { ManagerSleep, type AsleepSeatEntry, type SleepCaller } from "./sleep.js";
+import { ManagerSleep, type SleepCaller } from "./sleep.js";
 import { ManagerBoot, bootDeps } from "./boot.js";
 import { withTimeout } from "./manager-timeout.js";
 import { inlineSnapshotPath } from "./launch.js";
@@ -139,8 +139,10 @@ export interface ManagerOptions {
   attachHost?: string;
   /** Internal/test override for the preservation child-exit deadline. */
   preserveStopTimeoutMs?: number;
-  /** Internal/test override for the sleep child-exit deadline (Addendum 2). */
+  /** Internal/test override for the sleep child-exit deadline. */
   sleepStopTimeoutMs?: number;
+  /** Optional cap on the time a user-auth seat can sleep. Defaults to its retained root bound. */
+  sleepMaxDurationMs?: number;
   /** Internal/test override for the endpoint registration executor lifetime. */
   endpointServeExecutorExpiresInSeconds?: number;
   /** Restore attempt this fresh manager will accept for the admin resumePreserved control op. */
@@ -870,6 +872,9 @@ export class Manager {
       throw new Error(`pooled control refuses custodial runtime "${this.requiredRuntime.kind}" before starting agents`);
     config.preserveStopTimeoutMs = opts.preserveStopTimeoutMs ?? PRESERVE_STOP_TIMEOUT_MS;
     config.sleepStopTimeoutMs = opts.sleepStopTimeoutMs;
+    if (opts.sleepMaxDurationMs !== undefined && (!Number.isSafeInteger(opts.sleepMaxDurationMs) || opts.sleepMaxDurationMs < 5 * 60_000))
+      throw new Error("sleepMaxDurationMs must be a whole number of milliseconds, at least five minutes");
+    config.sleepMaxDurationMs = opts.sleepMaxDurationMs ?? Infinity;
     config.endpointServeExecutorExpiresInSeconds = opts.endpointServeExecutorExpiresInSeconds;
     if (opts.resumeAttemptId && !/^[A-Za-z0-9_-]{1,128}$/.test(opts.resumeAttemptId))
       throw new Error("resumeAttemptId must be a safe token (letters, digits, _, -; max 128)");
@@ -918,12 +923,6 @@ export class Manager {
       spawnGoal: this.spawnGoalComponent,
     } satisfies ManagerParts);
   }
-
-  /** @internal Test-only view of sleeping seat entries. */
-  get asleep(): Map<string, AsleepSeatEntry> { return this.sleepComponent.asleep; }
-
-  get seatCap(): SeatCap { return this.config.seatCap; }
-  set seatCap(value: SeatCap) { (this.config as Mutable<ManagerConfig>).seatCap = value; }
 
   get runtimeKind(): string {
     return this.config.execution === "none" ? "none" : this.requiredRuntime.kind;

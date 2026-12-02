@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -29,6 +29,7 @@ import {
   userAuthStateDir,
 } from "@cotal-ai/workspace";
 import { authorizeNamedControl } from "./authorize.js";
+import { controlSession } from "./control-session.js";
 import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { seatModeRefusal } from "./harness-sessions.js";
 import { launchSpecForRun } from "./launch.js";
@@ -41,7 +42,7 @@ import type { TeardownTarget } from "./retirement.js";
 import { isCustodialRuntime } from "./runtime/index.js";
 
 /** Build the system-prompt notice injected into a woken conversation (`sleep-and-wake.md` §Wake notice). */
-export function renderWakeNotice(asleepAt: number, wokeAt: number, missingSessionId?: string): string {
+function renderWakeNotice(asleepAt: number, wokeAt: number, missingSessionId?: string): string {
   const fromIso = new Date(asleepAt).toISOString();
   const toIso = new Date(wokeAt).toISOString();
   const lines = [`You were asleep from ${fromIso} to ${toIso}.`];
@@ -69,12 +70,7 @@ export function seatIdOf(record: AsleepSeatRecord): string {
     : record.agent.identity.id;
 }
 
-export function sleepWakePersonaPath(root: string, space: string, lifecycleUid: string): string {
-  const dir = ensureDirNoSymlink(root, ".cotal", "run", "sleep-wake", space);
-  return resolve(dir, `${lifecycleUid}.md`);
-}
-
-export function sessionExistsOnHost(sessionId: string): boolean {
+function sessionExistsOnHost(sessionId: string): boolean {
   const home = process.env.HOME ?? process.env.USERPROFILE;
   if (!home) return true;
   const piSessions = join(home, ".pi", "agent", "sessions");
@@ -84,7 +80,7 @@ export function sessionExistsOnHost(sessionId: string): boolean {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         if (walk(full)) return true;
-      } else if (entry.isFile() && entry.name.includes(sessionId) && entry.name.endsWith(".jsonl")) {
+      } else if (entry.isFile() && (entry.name === `${sessionId}.jsonl` || entry.name.endsWith(`_${sessionId}.jsonl`))) {
         return true;
       }
     }
@@ -166,7 +162,7 @@ export function buildAsleepPsRow(
     mode: rec.agent.launch.runtime,
     status: "asleep",
     uptimeMs: Math.max(0, observedAt - startedAtMs),
-    mesh: (seen?.status ?? "asleep") as Presence["status"],
+    mesh: "asleep",
     meshView: viewState,
     presenceIdentityVerified: seen !== undefined,
     ...(viewState === "current" && seen !== undefined ? { presenceObservedAt: observedAt } : {}),
@@ -262,13 +258,15 @@ export async function renewSleepingStaticCredIfNeeded(
   state: ManagerStartState,
   name: string,
   record: AsleepSeatRecord,
+  nowSec = Math.floor(Date.now() / 1000),
 ): Promise<AsleepSeatRecord> {
   const id = record.agent.identity;
   if (id.mode !== "static" || !state.auth || state.userMode) return record;
   const credsPath = resolve(id.credential.path);
   const stored = await config.secrets.get(agentSecretKeyForFile(credsPath, config.space));
   if (stored === undefined) return record;
-  if (inspectCredHealth(stored).state === "healthy") return record;
+  const health = inspectCredHealth(stored, nowSec);
+  if (health.state !== "expired" && health.state !== "near-expiry") return record;
   const parsedIdentity = identityFromCreds(stored);
   const fakeAgent = {
     name,
@@ -322,10 +320,9 @@ export async function relaunchSleepingSeat(
   record: AsleepSeatRecord,
   sessionFile: string | undefined,
   wokeAt: number,
-): Promise<{ ok: true; sessionId: string; conversation: "same" | "fresh"; lifecycleUid: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; sessionId: string; conversation: "same" | "fresh"; lifecycleUid: string } | { ok: false; error: string; code?: string }> {
   const sleepInfo = record.sleep;
   const origSource = record.agent.launch.source;
-  const baseText = readFileSync(origSource.configPath, "utf8");
   let conversation: "same" | "fresh" = "same";
   let persisted = sleepInfo.sessionDigest !== undefined;
   if (sessionFile !== undefined) {
@@ -340,8 +337,12 @@ export async function relaunchSleepingSeat(
     persisted = false;
   }
 
-  const tempPersonaPath = sleepWakePersonaPath(deps.config.workspaceRoot, deps.config.space, record.agent.identity.lifecycleUid);
+  let tempDir: string | undefined;
   try {
+    const root = ensureDirNoSymlink(deps.config.workspaceRoot, ".cotal", "run", "sleep-wake", deps.config.space);
+    tempDir = mkdtempSync(join(root, `${record.agent.identity.lifecycleUid}-`));
+    const tempPersonaPath = join(tempDir, "persona.md");
+    const baseText = readFileSync(origSource.configPath, "utf8");
     const notice = renderWakeNotice(sleepInfo.at, wokeAt, conversation === "fresh" ? sleepInfo.sessionId : undefined);
     writeFileSync(tempPersonaPath, `${baseText.trimEnd()}${notice}`, { mode: 0o600 });
     const tempSha = sha256File(tempPersonaPath);
@@ -361,22 +362,26 @@ export async function relaunchSleepingSeat(
     });
 
     const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, persisted);
-    rmSync(tempPersonaPath, { force: true });
     if (!reply.ok) {
-      return { ok: false, error: reply.error ?? `could not wake ${record.agent.name}` };
+      const disappeared = sessionFile ? !existsSync(sessionFile) : !sessionExistsOnHost(sleepInfo.sessionId);
+      if (conversation === "same" && persisted && disappeared && !deps.m["agents"].has(record.agent.name)) {
+        return relaunchSleepingSeat(deps, record, sessionFile, wokeAt);
+      }
+      return { ok: false, code: reply.code, error: reply.error ?? `could not wake ${record.agent.name}` };
     }
     const managed = deps.m["agents"].get(record.agent.name)!;
     managed.launch.source = structuredClone(origSource);
     if (managed.restart) managed.restart.opts.configPath = origSource.configPath;
     return {
       ok: true,
-      sessionId: managed.launch.sessionId ?? sleepInfo.sessionId,
+      sessionId: managed.launch.sessionId!,
       conversation,
       lifecycleUid: managed.lifecycleUid,
     };
   } catch (error) {
-    rmSync(tempPersonaPath, { force: true });
     return { ok: false, error: rejectionText(error) };
+  } finally {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
@@ -388,6 +393,12 @@ async function resolveWakeLaunchSpec(
   persistedSession: boolean,
 ) {
   const connector = await deps.m["resolveConnector"](wakeEntry.launch.connector);
+  if (!connector.supportsSleep || !connector.supportsSessionReopen || !connector.supportsSessionContinuation) {
+    return { ok: false as const, error: `${connector.name} cannot continue the sleeping conversation` };
+  }
+  const unavailable = connector.launchUnavailable?.({ cwd: wakeEntry.launch.cwd });
+  if (unavailable) return { ok: false as const, error: unavailable };
+  await deps.m["loadSeatRuntime"](wakeEntry.launch.runtime);
   await deps.parts.connectorInventory.refreshConnectors(connector.name, true);
   const harness = deps.parts.harnessResolution.launchHarness(connector);
   if ("refusal" in harness) return { ok: false as const, error: harness.refusal };
@@ -408,7 +419,10 @@ async function resolveWakeLaunchSpec(
     launchOptions = checked.def.launchOptions;
   }
   const runtime = deps.m["runtimeFor"](wakeEntry.launch.runtime);
-  const modeRefusal = seatModeRefusal(connector, runtime, launchOptions, harness.binaries);
+  if (runtime.sleepPolicy !== "stop") return { ok: false as const, error: `runtime ${runtime.kind} does not support waking stopped seats` };
+  const modeRefusal = deps.m["capabilityRefusal"](connector, { ...wakeEntry.launch, exact })
+    ?? seatModeRefusal(connector, runtime, launchOptions, harness.binaries)
+    ?? deps.m["eventsRefusal"](connector, wakeEntry.launch.events);
   if (modeRefusal) return { ok: false as const, error: modeRefusal };
   const authority = await deps.m["validateRetainedAuthority"](record.agent);
   const config = loadCotalConfig(deps.config.workspaceRoot, isTrustedProject);
@@ -423,6 +437,7 @@ async function resolveWakeLaunchSpec(
     creds: authority.creds,
     userAuth: authority.userAuth,
     lifecycleUid: wakeEntry.identity.lifecycleUid,
+    backfillFloor: wakeEntry.backfillFloor,
     acceptedToken: wakeEntry.identity.mode === "static" ? wakeEntry.identity.issued?.acceptedToken : undefined,
     configPath: wakeEntry.launch.source.configPath,
     model: wakeEntry.launch.model,
@@ -462,92 +477,99 @@ async function spawnWokenProcess(
     .filter((p) => p.card.id === principal && p.lifecycleUid === wakeEntry.identity.lifecycleUid)
     .reduce((max, p) => Math.max(max, p.ts), 0) + 1;
 
-  deps.parts.namesCapacity.reserve(wakeEntry.name, seatOwnerOf(record));
+  let adoptedSeed: string | undefined;
+  if (record.agent.identity.mode === "static") {
+    const stored = await deps.config.secrets.get(agentSecretKeyForFile(resolve(record.agent.identity.credential.path), deps.config.space));
+    if (stored) adoptedSeed = identityFromCreds(stored).seed;
+  }
+  const readinessTimeoutMs = connector.readinessTimeoutMs ?? deps.config.readinessTimeoutMs;
+  const resumeId = seatIdOf(record);
+  const custody = isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
+  if (custody) await deps.m["recordSlotCustody"]({ name: wakeEntry.name, id: resumeId, lifecycleUid: wakeEntry.identity.lifecycleUid }, custody);
+  const handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
+  const idObj = record.agent.identity;
+  const managed: ManagedAgent = {
+    name: wakeEntry.name,
+    ...(wakeEntry.displayName !== undefined ? { displayName: wakeEntry.displayName } : {}),
+    role: wakeEntry.role,
+    agent: wakeEntry.launch.connector,
+    id: resumeId,
+    seed: adoptedSeed,
+    ...(idObj.mode === "static" && idObj.issued ? { issued: idObj.issued } : {}),
+    lifecycleUid: idObj.lifecycleUid,
+    secretPaths: idObj.mode === "user"
+      ? { actorToken: idObj.actorToken.path, sentinelCreds: idObj.sentinelCredential.path, health: idObj.health.path }
+      : idObj.mode === "static"
+        ? { creds: idObj.credential.path }
+        : undefined,
+    userOwner: idObj.mode === "user" ? idObj.owner : undefined,
+    spawner: wakeEntry.spawner,
+    authorityParent: wakeEntry.authorityParent,
+    startedAt: Date.now(),
+    handle,
+    control: spec.control,
+    launch: {
+      runtime: wakeEntry.launch.runtime,
+      source: structuredClone(origSource),
+      cwd: wakeEntry.launch.cwd,
+      model: wakeEntry.launch.model,
+      variant: connector.name === "claude" ? spec.env?.COTAL_VARIANT : wakeEntry.launch.variant,
+      modes: wakeEntry.launch.modes,
+      subscribe: wakeEntry.launch.subscribe,
+      allowSubscribe: wakeEntry.launch.allowSubscribe,
+      allowPublish: wakeEntry.launch.allowPublish,
+      capabilities: wakeEntry.launch.capabilities,
+      ...(wakeEntry.launch.endpoints?.length ? { endpoints: copyPersonaEndpoints(wakeEntry.launch.endpoints) } : {}),
+      events: wakeEntry.launch.events,
+      eventPayloads: deps.config.eventPayloadsWithheld ? false : wakeEntry.launch.eventPayloads,
+      ...optInLaunchFields(wakeEntry.launch),
+      shareTools: wakeEntry.launch.shareTools,
+      forkSource: record.agent.launch.forkSource,
+      ...(record.agent.launch.resumed ? { resumed: record.agent.launch.resumed } : {}),
+      sessionId: retainedSession,
+    },
+    ...(record.supervise || spec.sessionStatePath
+      ? {
+          restart: {
+            opts: { ...launchOpts, configPath: origSource.configPath },
+            sessionStatePath: spec.sessionStatePath,
+            crashes: record.crashes ?? [],
+            recovering: false,
+            armed: false,
+            ...(record.supervise ? { policy: record.supervise } : {}),
+          },
+        }
+      : {}),
+    suppressCleanup: true,
+  };
+  deps.m["agents"].set(wakeEntry.name, managed);
+  deps.parts.namesCapacity.placed(wakeEntry.name);
   try {
-    let adoptedSeed: string | undefined;
-    if (record.agent.identity.mode === "static") {
-      const stored = await deps.config.secrets.get(agentSecretKeyForFile(resolve(record.agent.identity.credential.path), deps.config.space));
-      if (stored) adoptedSeed = identityFromCreds(stored).seed;
-    }
-    const readinessTimeoutMs = connector.readinessTimeoutMs ?? deps.config.readinessTimeoutMs;
-    const resumeId = seatIdOf(record);
-    const custody = isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
-    if (custody) await deps.m["recordSlotCustody"]({ name: wakeEntry.name, id: resumeId, lifecycleUid: wakeEntry.identity.lifecycleUid }, custody);
-    const handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
-    const idObj = record.agent.identity;
-    const managed: ManagedAgent = {
-      name: wakeEntry.name,
-      ...(wakeEntry.displayName !== undefined ? { displayName: wakeEntry.displayName } : {}),
-      role: wakeEntry.role,
-      agent: wakeEntry.launch.connector,
-      id: resumeId,
-      seed: adoptedSeed,
-      ...(idObj.mode === "static" && idObj.issued ? { issued: idObj.issued } : {}),
-      lifecycleUid: idObj.lifecycleUid,
-      secretPaths: idObj.mode === "user"
-        ? { actorToken: idObj.actorToken.path, sentinelCreds: idObj.sentinelCredential.path, health: idObj.health.path }
-        : idObj.mode === "static"
-          ? { creds: idObj.credential.path }
-          : undefined,
-      userOwner: idObj.mode === "user" ? idObj.owner : undefined,
-      spawner: wakeEntry.spawner,
-      authorityParent: wakeEntry.authorityParent,
-      startedAt: Date.now(),
-      handle,
-      control: spec.control,
-      launch: {
-        runtime: wakeEntry.launch.runtime,
-        source: structuredClone(origSource),
-        cwd: wakeEntry.launch.cwd,
-        model: wakeEntry.launch.model,
-        variant: connector.name === "claude" ? spec.env?.COTAL_VARIANT : wakeEntry.launch.variant,
-        modes: wakeEntry.launch.modes,
-        subscribe: wakeEntry.launch.subscribe,
-        allowSubscribe: wakeEntry.launch.allowSubscribe,
-        allowPublish: wakeEntry.launch.allowPublish,
-        capabilities: wakeEntry.launch.capabilities,
-        ...(wakeEntry.launch.endpoints?.length ? { endpoints: copyPersonaEndpoints(wakeEntry.launch.endpoints) } : {}),
-        events: wakeEntry.launch.events,
-        eventPayloads: deps.config.eventPayloadsWithheld ? false : wakeEntry.launch.eventPayloads,
-        ...optInLaunchFields(wakeEntry.launch),
-        shareTools: wakeEntry.launch.shareTools,
-        forkSource: record.agent.launch.forkSource,
-        ...(record.agent.launch.resumed ? { resumed: record.agent.launch.resumed } : {}),
-        sessionId: retainedSession,
-      },
-      ...(record.supervise || spec.sessionStatePath
-        ? {
-            restart: {
-              opts: { ...launchOpts, configPath: origSource.configPath },
-              sessionStatePath: spec.sessionStatePath,
-              crashes: record.crashes ?? [],
-              recovering: false,
-              armed: false,
-              ...(record.supervise ? { policy: record.supervise } : {}),
-            },
-          }
-        : {}),
-      suppressCleanup: true,
-    };
-    deps.m["agents"].set(wakeEntry.name, managed);
-    deps.parts.namesCapacity.placed(wakeEntry.name);
     await deps.m["recordSlotRuntime"](managed);
     const readiness = await deps.m["awaitReadiness"](managed, readinessTimeoutMs, { joinedAfter, reapOnExit: false });
-    if (!readiness.ok) {
-      managed.terminalizing = true;
-      try { managed.handle.stop({ graceful: false }); } catch { /* ignore */ }
-      if (managed.handle.waitForExit) await managed.handle.waitForExit().catch(() => {});
-      deps.m["agents"].delete(wakeEntry.name);
-      return { ok: false, error: readiness.detail };
+    if (!readiness.ok) throw new Error(readiness.detail);
+    await deps.m["armSessionRecovery"](managed);
+    const expected = retainedSession ?? deps.m["readManagedSession"](managed);
+    if (!managed.control) throw new Error(`${managed.name} has no authenticated session proof`);
+    const actual = await controlSession(managed.control);
+    if (actual !== expected) {
+      return stopFailedWake(deps, managed, `${managed.name} woke into conversation ${actual}, not ${expected}`);
     }
-    if (managed.restart) {
-      await deps.m["armSessionRecovery"](managed);
-      managed.launch.sessionId = deps.m["readManagedSession"](managed);
-    }
-    managed.suppressCleanup = false;
-    deps.m["watchExit"](managed);
-    return { ok: true, data: { name: managed.name } };
-  } finally {
-    deps.parts.namesCapacity.release(wakeEntry.name);
+    managed.launch.sessionId = actual;
+  } catch (error) {
+    return stopFailedWake(deps, managed, rejectionText(error));
+  }
+  return { ok: true, data: { name: managed.name } };
+}
+
+async function stopFailedWake(deps: WokenLaunchDeps, managed: ManagedAgent, detail: string): Promise<ControlReply> {
+  managed.terminalizing = true;
+  try {
+    managed.handle.stop({ graceful: false });
+    await deps.m["awaitHandleExit"](managed.handle);
+    deps.m["agents"].delete(managed.name);
+    return { ok: false, code: "OPERATION_FAILED", error: `${detail}; it was stopped and stays asleep` };
+  } catch (error) {
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `${detail}; custody was kept because exit was not confirmed (${rejectionText(error)})` };
   }
 }

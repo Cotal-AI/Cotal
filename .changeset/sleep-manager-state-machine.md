@@ -1,5 +1,7 @@
 ---
 "@cotal-ai/manager": patch
+"@cotal-ai/core": patch
+"@cotal-ai/auth": patch
 ---
 
-Managers can put supervised seats to sleep and wake them under the same seat identity and conversation. Sleeping seats keep an asleep presence row without occupying host or owner seat caps, hold their alias against colliding spawns, survive Manager restarts, renew expired static credentials on wake, and verify presence-keeper fencing before waking or despawning.
+Manager embeddings can put idle Pi seats to sleep and wake them under the same lifecycle. Sleeping seats keep their name and queued messages across Manager restarts without occupying a live seat slot. User-auth sleep checks the retained root expiry before it touches the seat.
