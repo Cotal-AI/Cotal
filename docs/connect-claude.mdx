@@ -436,6 +436,7 @@ See [Connection guards](claude-connector-reference.mdx#connection-guards) for ho
 
 A session you open yourself can join an open or static mesh this computer runs with `cotal up`, or a remote signed-in space whose authority supports conversation approval.
 After setup, reopen Claude and ask it to call `cotal_connect` with a name, and with `space` to choose a registered mesh.
+If several meshes match, Claude can use the one you named or ask which one you want. This choice applies only to this conversation. No approval is requested until a mesh is selected.
 On an open or static local mesh the conversation connects at once, with the channels, role and capabilities of that mesh's default persona, or the part of them it asks for.
 On a signed-in space, open the returned approval page in your signed-in browser, review the space and permissions, and approve the intended connection.
 A pending request has not joined the mesh.
