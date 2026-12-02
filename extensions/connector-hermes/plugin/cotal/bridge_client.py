@@ -21,7 +21,7 @@ import uuid
 from typing import Any, Callable, Optional
 
 from .control_exchange import ClientExchange, ExchangeRefused, bridge_token, control_key, socket_dir_problem
-from .native import tasks_available
+from .native import managed_inventory_available
 from .transport import PipeStream, dial
 
 _BACKOFF_S = 2.0
@@ -128,7 +128,8 @@ class BridgeClient:
                 if self._sock is None:
                     continue
                 if os.name != "nt":
-                    self._send({"t": "subscribe", "token": self._token, "nativeTasks": tasks_available()})
+                    native_inventory = managed_inventory_available()
+                    self._send({"t": "subscribe", "token": self._token, "nativeTasks": native_inventory, "nativeCheckpoints": native_inventory})
                 self._send({"t": "busy", "count": self._busy})
                 if os.name == "nt":
                     buf = b""
@@ -212,7 +213,8 @@ class BridgeClient:
         if isinstance(sock, PipeStream):
             try:
                 exchange = ClientExchange(sock, self._token)
-                exchange.open({"t": "subscribe", "nativeTasks": tasks_available()})
+                native_inventory = managed_inventory_available()
+                exchange.open({"t": "subscribe", "nativeTasks": native_inventory, "nativeCheckpoints": native_inventory})
                 exchange.reply(1.0)
                 exchange.continue_on_pipe()
                 sock.settimeout(None)

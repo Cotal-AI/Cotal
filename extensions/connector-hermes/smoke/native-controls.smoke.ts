@@ -27,6 +27,9 @@ const store = {
   history: Array.from({ length: 5 }, (_, i) => ({ key: String(i + 1), role: i % 2 ? "assistant" : "user", text: i === 3 ? "x".repeat(5000) : `line ${i}\nnext\u0007`, at: 1_764_579_600 + i })),
   idle: true,
   nativeTasks: false,
+  nativeCheckpoints: false,
+  checkpointRead: { session: null, rows: [] } as { session: string | null; rows: Record<string, unknown>[] },
+  checkpointAsks: 0,
   taskRead: { session: null, rows: [] } as { session: string | null; rows: Record<string, unknown>[] },
   acts: [] as Record<string, unknown>[],
   /** What the next native_act answers instead of the store's read-back. */
@@ -35,6 +38,7 @@ const store = {
 const bridge = {
   idle: () => store.idle,
   get nativeTasks() { return store.nativeTasks; },
+  get nativeCheckpoints() { return store.nativeCheckpoints; },
   async ask(request: string, args: Record<string, unknown> = {}) {
     if (request === "native_act") {
       store.acts.push(args);
@@ -67,6 +71,7 @@ const bridge = {
       }
       case "settings": return { rows: [{ setting: "approval-mode", value: "manual" }] };
       case "tasks": return store.taskRead;
+      case "checkpoints": store.checkpointAsks++; return store.checkpointRead;
     }
     throw new Error(`unexpected ${request} ${JSON.stringify(args)}`);
   },
@@ -212,5 +217,33 @@ check("a cursor is refused after the native session changes", !retiredTask.ok &&
 store.taskRead.rows[1] = store.taskRead.rows[0]!;
 const duplicateTask = await managed.read({ runtimeId: RID, kind: "tasks" }, budget(), caller());
 check("duplicate native task keys refuse the snapshot", !duplicateTask.ok && duplicateTask.code === "unavailable", duplicateTask);
+
+const readPoints = (cursor?: string) => managed.read({ runtimeId: RID, kind: "checkpoints", ...(cursor ? { cursor } : {}) }, budget(), caller());
+const missingPoints = await readPoints();
+check("a legacy Tasks adapter cannot advertise Checkpoints", !missingPoints.ok && missingPoints.code === "unimplemented" && store.checkpointAsks === 0);
+store.nativeCheckpoints = true;
+const managedPoints = await read(managed, "catalog");
+const adoptedPoints = await read(adopted, "catalog");
+check("Checkpoints are advertised read-only on a qualified managed adapter only", managedPoints.items.some((r) => r.kind === "checkpoints" && !r.writable) && !adoptedPoints.items.some((r) => r.kind === "checkpoints"));
+const emptyPoints = await read(managed, "checkpoints");
+check("no session has an explicit empty Checkpoints view", emptyPoints.items.length === 0 && !emptyPoints.nextCursor);
+store.checkpointRead = { session: store.sessions[0]!.key, rows: [{ key: "10", text: "private response" }, { key: "9" }] };
+const point1 = await read(managed, "checkpoints", { limit: 1 });
+const point2 = await read(managed, "checkpoints", { cursor: point1.nextCursor });
+const points = [...point1.items, ...point2.items];
+check("the pages contain only opaque read-only points for the current session", point1.revision === point2.revision && !point2.nextCursor &&
+  points.length === 2 && points.every((r) => r.sessionId === current?.id && r.checkpointType === "conversation" &&
+    r.scope === "session" && (r.actions as unknown[]).length === 0 && r.filesAffected === undefined) && !/private response|20261201_/.test(JSON.stringify(points)));
+store.checkpointRead.rows.shift();
+const retiredPoint = await readPoints(point1.nextCursor);
+check("removing an active point retires the preceding cursor", !retiredPoint.ok && retiredPoint.code === "failed-precondition");
+store.idle = false;
+const requests = store.checkpointAsks;
+const busyPoints = await readPoints();
+check("a busy adapter receives no checkpoint request", !busyPoints.ok && busyPoints.code === "unavailable" && store.checkpointAsks === requests);
+store.idle = true;
+store.checkpointRead.rows.push({ key: "9" });
+const duplicatePoint = await readPoints();
+check("duplicate native points are unavailable", !duplicatePoint.ok && duplicatePoint.code === "unavailable");
 
 finish();
