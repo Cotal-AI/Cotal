@@ -273,9 +273,43 @@ async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     `two additional points ${added}; refresh counter increments ${deltas.join(",")}; consistent pages ${paged}; closed current session rows ${closed}; no inference ${quiet}`);
 }
 
+async function compressionTurn(p: SeatProbe, ctx: RunCtx): Promise<boolean> {
+  const t = token("HERMES-COMPRESSION"), since = p.frames().length;
+  const sent = await call(p, "turn", { text: p.harness.prompt(`Reply with ${t}.`, `ECHO:${t}`) });
+  if (!sent.ok) return false;
+  const reply = await until(() => p.frames().slice(since).some((f) => f.plane === "events" && f.events.some((e) => e.type === "TEXT_MESSAGE_CONTENT" && String(e.delta ?? "").includes(t))), ctx.turnMs);
+  return reply === true && await until(() => idle(p), ctx.turnMs) === true;
+}
+
+async function compressionSettings(p: SeatProbe, ctx: RunCtx): Promise<string | undefined> {
+  if (!p.providerSaw) return undefined;
+  const home = seatHome(p, ctx);
+  if (!home) return "fixture profile missing";
+  const setting = (page: Answer<Page>) => page.ok ? page.data.items.find((row) => row.setting === "auto-compression") : undefined;
+  const fresh = await read(p, "settings");
+  if (!fresh.ok || setting(fresh)) return "fresh session incorrectly reported an applied compression value";
+  if (!await compressionTurn(p, ctx)) return "first configuration fixture turn did not settle";
+  const on = await read(p, "settings");
+  if (setting(on)?.value !== true) return "first settled turn lacked native automatic compression = true";
+  appendFileSync(join(home, "config.yaml"), "\ncompression:\n  enabled: false\n");
+  const before = p.providerSaw(0).length;
+  const cached = await read(p, "settings");
+  if (setting(cached)?.value !== true || p.providerSaw(0).length !== before) return "a settings read changed the active value or sent a model request";
+  if (!await compressionTurn(p, ctx)) return "second configuration fixture turn did not settle";
+  const after = p.providerSaw(0).length;
+  const off = await read(p, "settings");
+  const row = setting(off);
+  if (row?.value !== false || row.scope !== "session" || row.editable !== false || row.actions.length || row.id !== setting(on)?.id || p.providerSaw(0).length !== after)
+    return "second settled turn did not project the same read-only setting as false without inference";
+  if (!on.ok || !off.ok || on.data.revision === off.data.revision) return "changing the effective compression state left the old settings revision current";
+  return undefined;
+}
+
 async function settingsAndWidening(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const asking = await ctx.respawn({ askPermissions: true, name: `${p.seat.name}-native-ask` });
   try {
+    const compression = await compressionSettings(asking, ctx);
+    if (compression) return result(22, "native settings and widening", "fail", compression);
     const s = await read(asking, "settings");
     const mode = s.ok ? s.data.items.find((r) => r.setting === "approval-mode") : undefined;
     const tried: string[] = [];

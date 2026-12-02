@@ -106,6 +106,10 @@ function extensionRows(data: Raw, id: Id, scope: NativeScope): NativeRows["exten
 
 function settingRows(data: Raw, id: Id, scope: NativeScope): NativeRows["settings"][] {
   return list(data, "setting").map((s): NativeRows["settings"] => {
+    if (s.setting === "auto-compression" && typeof s.value === "boolean" && scope === "managed") {
+      return { id: id("setting", s.setting), title: "Automatic context compression", scope: "session", actions: [],
+        setting: s.setting, value: s.value, editable: false };
+    }
     if (s.setting !== "approval-mode" || typeof s.value !== "string" || !/^[a-z]{1,64}$/.test(s.value)) throw new Error("Hermes answered an unknown setting");
     return {
       id: id("setting", s.setting), title: "Command approvals", scope, actions: [],

@@ -256,8 +256,12 @@ command, URL or path leaves the seat. The catalog lists these kinds:
 | `sessions` | The gateway's sessions for this platform, archived ones included, newest activity first. The one the operator chat runs now is `current`. |
 | `history` | Text from the user and assistant messages of one session the latest `sessions` view names, oldest first. Tool calls, tool results, images and reasoning are not returned. A text longer than 4096 characters is cut and marked. |
 | `checkpoints` | On a managed Hermes 0.19.0 seat, up to 256 recent conversation points from the current idle session. Each point marks a stored assistant reply that ended normally after a user message. The view is unavailable if the active transcript has more than 4096 entries. It includes no message text or file snapshots and offers no actions. |
-| `settings` | `approval-mode`, how Hermes asks before a dangerous command, as the launch set it. It is read-only. |
+| `settings` | Command approval mode, as the launch set it. On managed Hermes 0.19.0, also shows whether the current operator session has automatic context compression enabled. Both values are read-only. |
 | `tasks` | On a managed Hermes 0.19.0 seat, the current session's running and recently finished background delegations. Reads return state and opaque ids. No goals, output, or actions are returned. |
+
+Automatic context compression is shown only while Hermes has an agent loaded for the current
+operator session. A profile edit appears after the next turn applies it. Reading the setting starts
+no turn and returns none of the profile's other compression settings.
 
 After a successful turn in the operator chat, a managed Hermes 0.19.0 seat signals a native view
 change once Checkpoints can be read. The signal carries only the native change counter, with no

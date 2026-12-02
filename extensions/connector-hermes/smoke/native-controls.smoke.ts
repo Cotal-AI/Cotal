@@ -28,6 +28,7 @@ const store = {
   idle: true,
   nativeTasks: false,
   nativeCheckpoints: false,
+  compression: undefined as boolean | string | undefined,
   checkpointRead: { session: null, rows: [] } as { session: string | null; rows: Record<string, unknown>[] },
   checkpointAsks: 0,
   taskRead: { session: null, rows: [] } as { session: string | null; rows: Record<string, unknown>[] },
@@ -70,7 +71,10 @@ const bridge = {
         const offset = args.offset as number;
         return { total: store.history.length, version: `${store.history.length}:9`, rows: store.history.slice(offset, offset + (args.limit as number)) };
       }
-      case "settings": return { rows: [{ setting: "approval-mode", value: "manual" }] };
+      case "settings": return { rows: [
+        { setting: "approval-mode", value: "manual" },
+        ...(store.compression === undefined ? [] : [{ setting: "auto-compression", value: store.compression }]),
+      ] };
       case "tasks": return store.taskRead;
       case "checkpoints": store.checkpointAsks++; return store.checkpointRead;
     }
@@ -124,6 +128,18 @@ check("plugins and skills are told apart, a bundled plugin is builtin, an empty 
 const settings = await read(managed, "settings");
 check("the approval mode is read back and not editable", settings.items.length === 1 && settings.items[0]!.value === "manual"
   && settings.items[0]!.editable === false && (settings.items[0]!.actions as unknown[]).length === 0, settings.items);
+store.compression = true;
+const enabled = await read(managed, "settings");
+store.compression = false;
+const disabled = await read(managed, "settings");
+check("automatic compression preserves false, is scoped to the session, and offers no writes",
+  enabled.items[1]?.value === true && disabled.items[1]?.value === false && enabled.items[1]?.id === disabled.items[1]?.id &&
+  disabled.items[1]?.scope === "session" && disabled.items[1]?.editable === false &&
+  (disabled.items[1]?.actions as unknown[])?.length === 0 && enabled.revision !== disabled.revision, disabled.items);
+store.compression = "false";
+const malformed = await managed.read({ runtimeId: RID, kind: "settings" }, budget(), caller());
+check("non-boolean automatic compression is refused, not coerced", !malformed.ok && malformed.code === "unavailable", malformed);
+store.compression = undefined;
 
 let sessions = await read(managed, "sessions");
 const [current, older] = sessions.items;
