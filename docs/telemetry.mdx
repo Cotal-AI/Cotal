@@ -220,6 +220,8 @@ whether connection closure or retirement was not confirmed. When a session canno
 confirms connection closure, it keeps exit 5 and reports `OPERATION_FAILED` with fixed text. The
 close report and stack stay local.
 
+When `history --follow` ends on `SIGINT` or `SIGTERM`, regular telemetry names the handled signal without a stack or error code. The shell still sees exit 130 or 143.
+
 When `watch` handles `SIGINT` or `SIGTERM` and closes its observer, regular telemetry names the
 signal without a stack. The exit stays 130 or 143, respectively. If setup or observation fails in
 the plain or JSON stream, the `OPERATION_PARTIAL` event keeps the stream's fixed diagnostic.
