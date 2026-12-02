@@ -151,6 +151,13 @@ const generalTargetRemedy = "sign in to Cotal Cloud with `cotal login`, run `cot
   check("models --json --space <unknown> names the space it could not find", named.status === 2 && named.envelope?.error?.code === "TARGET_NOT_FOUND" && /no space named "nope"/.test(named.envelope.error.message), shown(named));
   check("an unknown --space refusal names the JSON inventory", named.envelope?.error?.remedy?.endsWith(" space --json`") === true, named.envelope?.error);
   const noLauncher = { PATH: "" };
+  const watch = run(["watch", "--space", "nope", "--json"], noLauncher);
+  const records = watch.stdout.trim().split("\n").map(line => JSON.parse(line));
+  const inventory = /`([^`]+ space --json)`$/.exec(records[0]?.data?.remedy ?? "")?.[1];
+  const listed = inventory ? run(inventory, noLauncher) : undefined;
+  check("JSON watch offers a runnable JSON inventory for an unknown space before ending the stream",
+    watch.status === 2 && records.length === 2 && records[0]?.type === "error" && records[0].data.code === "TARGET_NOT_FOUND" &&
+    records[1]?.type === "end" && records[1].data.reason === "setup-failed" && listed?.status === 0 && listed.envelope?.command === "space", shown(watch));
   for (const request of [["space", "show", "nope"], ["who", "--space", "nope"], ["send", "-t", "peer", "message", "--space", "nope"]]) {
     const refusal = run([...request, "--json"], noLauncher);
     const printed = /`([^`]+ space --json)`$/.exec(refusal.envelope?.error?.remedy ?? "")?.[1];
