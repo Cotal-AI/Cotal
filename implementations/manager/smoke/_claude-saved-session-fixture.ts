@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, realpath, rename, stat, writeFile } from "node:fs/promises";
+import type { Connector } from "@cotal-ai/core";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -78,6 +80,9 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     const sourcePath = join(project, `${source}.jsonl`);
     const hash = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
     const before = await hash(sourcePath);
+    let sourceAtHandoff = before;
+    const laterToken = "CLAUDE-OWNER-EDITED";
+    let moveAtHandoff = false;
     const copyWithMtime = async (target: string) => {
       await copyFile(sourcePath, target);
       await exec("touch", ["-r", sourcePath, target], { cwd, env: childEnv, timeout: 10_000 });
@@ -103,12 +108,32 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     Object.assign(process.env, profileEnv);
     return {
       model, profile, source, sourceToken, forkToken, freshToken, close,
+      installHandoffProbe(connector: Connector): () => void {
+        const build = connector.buildLaunch;
+        connector.buildLaunch = (opts) => {
+          const spec = build.call(connector, opts);
+          if (moveAtHandoff && opts.resumeFromHandle && !opts.validateOnly) {
+            moveAtHandoff = false;
+            const current = readFileSync(sourcePath, "utf8");
+            const next = current.replaceAll(sourceToken, laterToken);
+            assert.notEqual(current, next);
+            const pending = `${sourcePath}.handoff`;
+            writeFileSync(pending, next, { mode: 0o600, flag: "wx" });
+            renameSync(pending, sourcePath);
+            sourceAtHandoff = createHash("sha256").update(next).digest("hex");
+          }
+          return spec;
+        };
+        return () => { connector.buildLaunch = build; };
+      },
+      replaceAfterBuild() { moveAtHandoff = true; },
+      handoffReplaced: () => sourceAtHandoff !== before,
       requestCount: () => provider.requests().length,
       providerSawPrefix(turn: string, includeSource: boolean) {
         const requests = provider.requests().filter((request) => request.last.includes(`ECHO:${turn}`));
-        return requests.length > 0 && requests.every((request) => request.text.includes(sourceToken) === includeSource);
+        return requests.length > 0 && requests.every((request) => request.text.includes(sourceToken) === includeSource && !request.text.includes(laterToken));
       },
-      sourceUnchanged: async () => await hash(sourcePath) === before,
+      sourceUnchanged: async () => await hash(sourcePath) === sourceAtHandoff,
       async onlyOriginals() {
         const dirs = await Promise.all([readdir(project), readdir(otherProject)]);
         return dirs.every((names) => names.filter((name) => name.endsWith(".jsonl")).join() === `${source}.jsonl`)

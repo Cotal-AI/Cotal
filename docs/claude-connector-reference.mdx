@@ -1236,6 +1236,10 @@ into the mesh. It **forks**: Claude mints a *new* session id from that transcrip
 (`--resume <id> --fork-session`), so the meshed agent gets its own session and the
 original is untouched.
 
+The local saved-session picker on Linux with Claude Code 2.1.332 lists transcripts up to 4 MiB.
+At launch, the connector checks the approved directory, store and revision, then gives Claude a
+private copy of the approved transcript. If the record changed before copying, list it again.
+
 - `cotal spawn --resume <id>` (foreground) is the primary surface: the transcript is on
   *your* machine, and errors are Claude's own stderr, inline.
 - `--detach --resume <id> --on <instance>` carries a session held on *your* machine to that

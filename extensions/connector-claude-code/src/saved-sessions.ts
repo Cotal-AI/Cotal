@@ -1,4 +1,4 @@
-import { claudeRecordRevision, isClaudeSessionId, type ClaudeLocalStore } from "./saved-session-record.js";
+import { claudeRecordRevision, isClaudeSessionId, MAX_CLAUDE_FORK_BYTES, type ClaudeLocalStore } from "./saved-session-record.js";
 
 const MAX_SESSIONS = 256;
 
@@ -27,11 +27,11 @@ function updatedAt(value: unknown): string | undefined {
  * a row must also name the canonical cwd itself. Never pass native summaries or title text to the
  * Manager: a summary can be the first prompt, and either field can contain a path or native id. */
 export async function listClaudeSavedSessions(cwd: string, store: ClaudeLocalStore, listSessions: ListNativeSessions): Promise<ListedSession[]> {
-  return projectClaudeSavedSessions(cwd, store, await listSessions({ dir: cwd, includeWorktrees: false, includeProgrammatic: false, limit: MAX_SESSIONS + 1 }));
+  return projectClaudeSavedSessions(cwd, store, await listSessions({ dir: cwd, includeWorktrees: false, includeProgrammatic: false, limit: MAX_SESSIONS + 1 }), MAX_CLAUDE_FORK_BYTES);
 }
 
 /** Treat SDK metadata as candidates, then check exact transcript custody before returning a row. */
-export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocalStore, rows: unknown): Promise<ListedSession[]> {
+export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocalStore, rows: unknown, maxBytes?: number): Promise<ListedSession[]> {
   if (!Array.isArray(rows) || rows.length > MAX_SESSIONS)
     throw new Error("Claude Code did not return a bounded saved-session listing");
 
@@ -54,7 +54,7 @@ export async function projectClaudeSavedSessions(cwd: string, store: ClaudeLocal
   }
   const qualified: ListedSession[] = [];
   for (const record of visible.values()) {
-    const revision = await claudeRecordRevision(store, cwd, record.id);
+    const revision = await claudeRecordRevision(store, cwd, record.id, maxBytes);
     if (revision !== undefined) qualified.push({ ...record, revision });
   }
   return qualified.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));

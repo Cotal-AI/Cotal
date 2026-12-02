@@ -32,7 +32,7 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
   if (hasClaudeProjectOverride(env))
     return { supported: false as const, reason: "Saved sessions require the default local Claude Code project store" };
   const storeEnv = readerEnv(env);
-  const store = await claudeLocalStore(opts.cwd, storeEnv);
+  const store = claudeLocalStore(opts.cwd, storeEnv);
   if (!store) return { supported: false as const, reason: "Claude Code does not have a qualified local saved-session store here" };
   try {
     const { stdout: version } = await exec(bin, ["--version"], {
@@ -46,7 +46,7 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
       });
       return JSON.parse(stdout);
     });
-    if ((await claudeLocalStore(opts.cwd, storeEnv))?.identity !== store.identity) throw new Error("Claude Code changed store during listing");
+    if ((claudeLocalStore(opts.cwd, storeEnv))?.identity !== store.identity) throw new Error("Claude Code changed store during listing");
     return { supported: true as const, store: store.identity, sessions };
   } catch {
     // Subprocess diagnostics can include private paths or output. Do not return them to the caller.
