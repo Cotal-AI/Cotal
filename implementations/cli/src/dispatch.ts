@@ -11,6 +11,8 @@ export { completeFileWrites, ownStdoutErrors, stdoutError } from "./lib/stdout-o
 interface DispatchOptions extends RunCliOptions {
   /** @internal Lets the binary install its notice and load only the selected command surfaces. */
   prepare?: (command: string | undefined, help: boolean) => Promise<void>;
+  /** @internal Runs once this module's command surface is loaded, before the command body. */
+  modulesLoaded?: () => void;
 }
 
 export async function runCli(registry: Parameters<typeof dispatch>[0], argv: string[], opts?: DispatchOptions): ReturnType<typeof dispatch> {
@@ -18,5 +20,9 @@ export async function runCli(registry: Parameters<typeof dispatch>[0], argv: str
     const { original, word, args } = leadingInvocation(argv);
     await opts.prepare(original, word === "help" || asksForHelp(args));
   }
-  return (await import("./command.js")).runCli(registry, argv, opts);
+  const command = await import("./command.js");
+  // The command body may wait on the network until the caller's deadline. Remember the modules
+  // already loaded first, so a killed read does not make the next read walk the package tree again.
+  opts?.modulesLoaded?.();
+  return command.runCli(registry, argv, opts);
 }
