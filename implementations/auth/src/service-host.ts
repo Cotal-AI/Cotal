@@ -677,6 +677,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       space,
       dir,
       mintConnectCredential: plane.mintConnectCredential,
+      readRetainedRootExpiresAt: plane.readRetainedRootExpiresAt,
       resolvePluginChannelState: plane.resolvePluginChannelState,
       selectManagerInstance: plane.selectManagerInstance,
       listManagerInstances: plane.listManagerInstances,
@@ -781,6 +782,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // The human route's retained-validation composition, for the platform holder.
     const validateRetainedForHolder = async (holder: Extract<ManagerAuthorityHolder, { holder: "platform" }>, request: RemoteRetainedAgentValidationRequest) => {
       const retained = await plane.validateRetainedAgent({ ...holder, request });
+      const rootExpiresAt = await plane.readRetainedRootExpiresAt(retained.target);
       const authority = await validateRetainedManagedAgent({
         store: secrets,
         dir,
@@ -789,6 +791,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
         actor: retained.target.actor,
         actorToken: retained.actorToken,
         sentinelCreds: retained.sentinelCreds,
+        rootExpiresAt,
       });
       return completeRemoteRetainedAgentValidation(retained, holder.owner, authority);
     };

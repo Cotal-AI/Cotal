@@ -447,7 +447,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
   });
   const dispatchCtx = {
     space, dir, secrets: workspaceSecretStore(dir), managerServiceAuthority: issueManagerServiceAuthority,
-    maintainRemoteManager: unreachable, validateRetainedAgent: unreachable, enrollManagedAgent: unreachable,
+    maintainRemoteManager: unreachable, validateRetainedAgent: unreachable, readRetainedRootExpiresAt: unreachable, enrollManagedAgent: unreachable,
     prepareManagedAgentRetirement: unreachable, scanManagerGoalIndex: unreachable, authorizeManagerAdmin: unreachable,
     authorizeManagerParticipation: undefined, admitManagerRun: unreachable, submitManagerRun: undefined,
     issueManagerRunAttempt: unreachable, revokeManagerRun: undefined, cancelManagerRun: undefined,

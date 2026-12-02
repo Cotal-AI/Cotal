@@ -4,6 +4,7 @@ import { CotalEndpoint, provisionAgentDurables, EpEnvelopeError, mintCreds, newI
 import { authorizeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { authorizeRemoteManagedAgentEnrollment, resolveRemoteSpawner, authorizeRemoteManagedAgentPrepareRetirement, authorizeRemoteManagedAgentRuntimeCreate, authorizeRemoteManagedAgentRuntimeStatus } from "./managed-agent-enrollment.js";
 import { resolveReadAcl } from "@cotal-ai/core";
+import { ROOT_CREDENTIAL_TTL_MS } from "./root-credential.js";
 import { assertWithinRunDelegation, assertWithinSpawnerGrant, findManagedActor, revokeManagedActorIf, withManagedGrantTransaction } from "./ledger.js";
 import type { managerGateReads } from "./callout-authority.js";
 import type { AuthorityClientOpts } from "./authority-client.js";
@@ -184,6 +185,9 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
         }
         return { lifecycleUid, row, allowSubscribe };
       });
+      const grantedAt = Date.parse(row.grantedAt);
+      if (!Number.isFinite(grantedAt))
+        throw new EpEnvelopeError("failed-precondition", `managed agent "${t.actor}" has no grant time, so its root lower bound cannot be read`);
       return {
         v: 1,
         kind: "manager-managed-agent-enrollment",
@@ -204,6 +208,7 @@ export function managedAgentAuthority(deps: ManagedAgentDeps): Pick<AuthAuthorit
           allowSubscribe,
           allowPublish: row.allowPublish,
           agentBearerExchangeUrl,
+          rootExpiresAt: grantedAt + ROOT_CREDENTIAL_TTL_MS,
         },
       };
     },

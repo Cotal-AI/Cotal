@@ -33,7 +33,7 @@ import { chatHolderHash } from "../src/chat-session-authority.js";
 import { CHAT_PARENT_ACTOR } from "../src/chat-parent-pin.js";
 import { grantActor } from "../src/ledger.js";
 import { openLifecycleRegistry } from "../src/lifecycle-registry.js";
-import { ensureRootCredential } from "../src/root-credential.js";
+import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import type { EvictPrincipal } from "../src/credential-ledger.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { SMOKE_BROKER_TOKEN, emitSentinel, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -122,6 +122,15 @@ try {
     request: { ...manager, kind: "manager-managed-agent-enrollment", requestId: `enroll${mintLifecycleUid()}`, target: { actor: "worker", tokenHash: newActorToken().tokenHash, subscribe: [], allowSubscribe: READ, allowPublish: [] } },
   });
   const workerUid = enrolled.material.lifecycleUid;
+  const bound = enrolled.material.rootExpiresAt;
+  check("enrollment material carries a root lower bound of the grant plus 90 days",
+    typeof bound === "number" && Number.isSafeInteger(bound) && bound <= Date.now() + ROOT_CREDENTIAL_TTL_MS && bound > Date.now() + ROOT_CREDENTIAL_TTL_MS - 120_000, bound);
+  const beforeExchange = await plane.readRetainedRootExpiresAt({ owner: OWNER, actor: "worker", lifecycleUid: workerUid });
+  check("retained root expiry is absent before this incarnation's first exchange", beforeExchange === undefined, beforeExchange);
+  await ensureRootCredential(await openLifecycleRegistry(writer.nc, space), { owner: OWNER, actor: "worker", lifecycleUid: workerUid, managerInstance: "smoke" });
+  const afterExchange = await plane.readRetainedRootExpiresAt({ owner: OWNER, actor: "worker", lifecycleUid: workerUid });
+  check("after the first exchange the root expiry is the minted row and is not earlier than the enrollment bound",
+    typeof afterExchange === "number" && Number.isSafeInteger(afterExchange) && bound !== undefined && bound <= afterExchange, { bound, afterExchange });
   const workerPrincipal = principalKey(OWNER, "worker").key;
   for (const channel of JOINED) await daemon.durableJoinFor(workerPrincipal, channel, workerUid, { aclFence: true });
   const workerJoined = (await listLifecycleMemberChannels(members, workerPrincipal, workerUid)).sort();

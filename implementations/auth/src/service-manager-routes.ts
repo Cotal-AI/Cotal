@@ -9,7 +9,7 @@ import { readJsonBody, REFUSAL_STATUS, refuseCapability, refuseExchange, Request
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 import type { HandlerCtx, ManagedLifecycleActivationRequest, ManagedLifecycleActivationResult } from "./service.js";
 
-type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
+type ManagerAuthorityDispatchCtx = Pick<HandlerCtx, "space" | "dir" | "secrets" | "managerServiceAuthority" | "maintainRemoteManager" | "validateRetainedAgent" | "readRetainedRootExpiresAt" | "enrollManagedAgent" | "prepareManagedAgentRetirement" | "scanManagerGoalIndex" | "authorizeManagerAdmin" | "authorizeManagerParticipation" | "admitManagerRun" | "submitManagerRun" | "issueManagerRunAttempt" | "revokeManagerRun" | "cancelManagerRun">;
 
 /** Dispatch one already-authenticated manager-authority body through the fixed host validator. */
 export async function dispatchManagerAuthorityRequest(
@@ -40,6 +40,7 @@ export async function dispatchManagerAuthorityRequest(
       scope: row.scope ?? [],
       request: body.request as RemoteRetainedAgentValidationRequest,
     });
+    const rootExpiresAt = await ctx.readRetainedRootExpiresAt(retained.target);
     const authority = await validateRetainedManagedAgent({
       store: ctx.secrets,
       dir: ctx.dir,
@@ -48,6 +49,7 @@ export async function dispatchManagerAuthorityRequest(
       actor: retained.target.actor,
       actorToken: retained.actorToken,
       sentinelCreds: retained.sentinelCreds,
+      rootExpiresAt,
     });
     return completeRemoteRetainedAgentValidation(retained, owner, authority);
   }
