@@ -25,7 +25,7 @@ import { hasIdentity, configFromEnv, controlEndpoint, controlFromEnv, eventPlane
 import { hermesUvCommand, spawnHermesGateway } from "./binary.js";
 import { hermesEfforts } from "./models.js";
 import { startSidecar } from "./sidecar.js";
-import { HERMES_FORK_RECORD, hermesSeatHome, moveLegacyHermesFork } from "./seat-home.js";
+import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef, moveLegacyHermesFork } from "./seat-home.js";
 import { runWindowsGateway, windowsHostFromPreload, type WindowsHost } from "./windows-gateway.js";
 
 /** Hermes API range this connector is written against (keep in sync with pyproject.toml).
@@ -316,13 +316,18 @@ interface HermesFork {
  * opened read-only, and the fork is a new session the way the gateway's `/branch` makes one. A
  * session that cannot be found or read is a {@link LaunchRefused} naming it.
  */
-function forkHermesSession(opts: { sourceHome: string; source: string; seatHome: string; approved?: string; env?: NodeJS.ProcessEnv }): HermesFork {
+function forkHermesSession(opts: { sourceHome: string | undefined; source: string; seatHome: string; approved?: string; env?: NodeJS.ProcessEnv }): HermesFork {
   const env = opts.env ?? process.env;
-  mkdirSync(opts.seatHome, { recursive: true });
+  const retained = isHermesForkRef(opts.source);
+  if ((retained && (opts.sourceHome !== undefined || opts.approved !== undefined)) || (!retained && !opts.sourceHome))
+    throw new LaunchRefused("the Hermes launcher received incompatible fork inputs");
+  const fork = retained ? ["fork-retained", opts.seatHome, opts.source, process.cwd()]
+    : [opts.approved === undefined ? "fork" : "fork-bound", opts.sourceHome!, opts.source, opts.seatHome];
+  if (!retained) mkdirSync(opts.seatHome, { recursive: true });
   // `-P` keeps the plugin directory off sys.path: its tools.py would shadow Hermes' own `tools`.
   const r = spawnSync(
     hermesUvCommand(env),
-    ["run", "--project", PKG_DIR, "--quiet", "python", "-P", join(PLUGIN_SRC, "resume.py"), opts.approved === undefined ? "fork" : "fork-bound", opts.sourceHome, opts.source, opts.seatHome],
+    ["run", "--project", PKG_DIR, "--quiet", "python", "-P", join(PLUGIN_SRC, "resume.py"), ...fork],
     { encoding: "utf8", env: { ...env, HERMES_HOME: opts.seatHome }, input: opts.approved, windowsHide: true },
   );
   if (r.error) throw new Error(`could not run the Hermes session fork via uv: ${r.error.message}`);
@@ -388,8 +393,9 @@ async function main(): Promise<void> {
   // which only this connector's plugin directory is written, and which is never removed.
   const approved = process.env.COTAL_HERMES_RESUME_SOURCE;
   delete process.env.COTAL_HERMES_RESUME_SOURCE;
+  const resume = process.env.COTAL_HERMES_RESUME?.trim();
   const persistent = adopt ? undefined : hermesSeatHome(config.space, config.name);
-  const moved = approved === undefined && process.platform !== "win32" && persistent && moveLegacyHermesFork(config.space, config.name);
+  const moved = approved === undefined && !isHermesForkRef(resume) && process.platform !== "win32" && persistent && moveLegacyHermesFork(config.space, config.name);
   const disposableHome = process.env.COTAL_HERMES_SEAT_HOME;
   const disposableRoot = disposableHome && dirname(dirname(disposableHome));
   if (persistent && disposableRoot && (dirname(disposableRoot) !== tmpdir()
@@ -414,12 +420,10 @@ async function main(): Promise<void> {
 
   // `cotal spawn --resume`: fork before the seat joins the mesh, so a session that cannot be read is
   // refused while nothing has joined. A relaunch reuses the fork and does not read the source again.
-  const resume = process.env.COTAL_HERMES_RESUME?.trim();
   let fork: HermesFork | undefined;
   if (resume) {
     if (adopt) throw new LaunchRefused(`${ADOPT_HOME_ENV} runs the operator's own profile, which already holds session ${resume}; continue it there with Hermes' own /resume`);
     const sourceHome = process.env.COTAL_HERMES_RESUME_HOME?.trim();
-    if (!sourceHome) throw new Error("COTAL_HERMES_RESUME is set without COTAL_HERMES_RESUME_HOME");
     // The manager reads the fork's provenance where the launch named it, so a profile elsewhere (a
     // TMPDIR that differs from the manager's) would leave it unrecorded.
     if (process.env.COTAL_HERMES_RESUME_RECORD !== join(home, HERMES_FORK_RECORD))

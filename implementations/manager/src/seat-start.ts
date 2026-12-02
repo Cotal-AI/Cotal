@@ -1038,7 +1038,7 @@ export class SeatStart {
           eventPayloads,
           ...optInLaunchFields(opts),
           shareTools: opts.shareTools,
-          forkSource: opts.resume,
+          forkSource: opts.resume === undefined ? undefined : spec?.resumeRecordSource ?? opts.resume,
           ...(opts.resume !== undefined && spec?.resumeRecordPath ? { resumeRecordPath: spec.resumeRecordPath } : {}),
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
           // Opaque values may contain secrets. Preserve only their keys and require the referenced

@@ -131,6 +131,7 @@ The manager hands callers an opaque handle for each `id` and calls `list` again 
 For a redeemed handle, `buildLaunch` receives the native session ID as `resume`, the host-only flag `resumeFromHandle: true`, and the approved `resumeSource` with `cwd`, `store` and `revision`.
 Use the flag to reject options that would change the selected session or store or avoid forking. Use `resumeSource` to check the source in the read that copies the transcript when the harness supports that check.
 Do not accept the flag or source from a caller or persist them in launch state. If the connector declares `supportsLaunchValidation`, the manager checks launch options with `validateOnly` before provisioning the seat.
+A connector that can recover its own fork can return an opaque `resumeRecordSource`. The fork record uses that reference as its `source`. The Manager shows and preserves the reference in place of the original session ID. When it passes the reference back as `resume`, open only the retained copy and refuse if it is gone.
 See [saved sessions before launch](control-discovery.mdx#harness-sessions).
 
 ## Keep launch files private [#private-launch-files]

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
@@ -6,7 +7,7 @@ import { discardLaunchArtifacts, registry, type Connector, type LaunchOpts, type
 import { aclEnv, nameEnv, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { findWindowsUv } from "./binary.js";
 import { HERMES_PROVIDER_KEYS, listHermesModels } from "./models.js";
-import { HERMES_FORK_RECORD, hermesSeatHome } from "./seat-home.js";
+import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef } from "./seat-home.js";
 
 // Part of the package's public exports, through index.ts.
 export { HERMES_PROVIDER_KEYS };
@@ -92,6 +93,9 @@ export const hermesConnector: Connector = {
     if (unavailable) throw new Error(unavailable);
     if (opts.continueSession) throw new Error("the Hermes connector does not support exact-session continuation");
     checkResumeSource(opts);
+    const retainedFork = isHermesForkRef(opts.resume);
+    if (retainedFork && (process.platform !== "linux" || !opts.cwd || !isAbsolute(opts.cwd) || opts.resumeSource))
+      throw new Error("a retained Hermes fork needs its original local launch directory");
     // Resume forks: the launcher copies the named session out of the operator's Hermes profile into
     // the seat's own before the seat joins the mesh, and refuses there, by name, a session it cannot
     // find (see plugin/cotal/resume.py). The adopted profile already holds the session, so it is
@@ -151,11 +155,12 @@ export const hermesConnector: Connector = {
     // The fork's provenance is the seat's own record of it, which the launcher writes into the seat's
     // profile when it forks. The launcher refuses a profile that is not where this names it.
     const resumeRecordPath = opts.resume !== undefined ? join(hermesSeatHome(opts.space, opts.name).home, HERMES_FORK_RECORD) : undefined;
+    const resumeRecordSource = opts.resumeSource ? `hfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (opts.resume !== undefined) {
       env.COTAL_HERMES_RESUME = opts.resume;
-      env.COTAL_HERMES_RESUME_HOME = process.env.HERMES_HOME?.trim() || join(homedir(), ".hermes");
+      if (!retainedFork) env.COTAL_HERMES_RESUME_HOME = process.env.HERMES_HOME?.trim() || join(homedir(), ".hermes");
       env.COTAL_HERMES_RESUME_RECORD = resumeRecordPath!;
-      if (opts.resumeSource) env.COTAL_HERMES_RESUME_SOURCE = JSON.stringify(opts.resumeSource);
+      if (opts.resumeSource) env.COTAL_HERMES_RESUME_SOURCE = JSON.stringify({ ...opts.resumeSource, reference: resumeRecordSource });
     }
     if (opts.role) env.COTAL_ROLE = opts.role;
     if (opts.id) env.COTAL_ID = opts.id;
@@ -195,6 +200,7 @@ export const hermesConnector: Connector = {
       args: [LAUNCH_ENTRY],
       env,
       ...(resumeRecordPath ? { resumeRecordPath } : {}),
+      ...(resumeRecordSource ? { resumeRecordSource } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
   },

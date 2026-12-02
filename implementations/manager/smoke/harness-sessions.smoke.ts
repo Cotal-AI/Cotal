@@ -97,6 +97,7 @@ const childLaunch = (o: import("@cotal-ai/core").LaunchOpts) => ({ command: proc
   COTAL_OWNER: o.userAuth!.owner, COTAL_ACTOR: o.userAuth!.actor, COTAL_SENTINEL_CREDS: o.userAuth!.sentinelCredsPath,
   COTAL_BEARER_CMD: JSON.stringify(o.userAuth!.bearerCmd), COTAL_NATIVE_SINK: sink, COTAL_NATIVE_READY: ready,
 } });
+const retainedRef = "fixture-retained-fork";
 const probe: import("@cotal-ai/core").Connector = {
   kind: "connector", name: "sessions-probe", requires: ["node"], supportsResume: true,
   supportsLaunchValidation: true,
@@ -116,7 +117,7 @@ const probe: import("@cotal-ai/core").Connector = {
     launches.push({ resume: o.resume, resumeFromHandle: o.resumeFromHandle, resumeSource: o.resumeSource, launchOptions: o.launchOptions });
     // A fork reads its source and writes only its own new session, as `--resume <id> --fork-session` does.
     if (o.resume !== undefined) writeFileSync(join(store, `fork-of-${o.resume}.jsonl`), readFileSync(transcript(o.resume)));
-    return childLaunch(o);
+    return { ...childLaunch(o), ...(o.resumeFromHandle ? { resumeRecordSource: retainedRef } : {}) };
   },
 };
 // A connector without saved sessions or a seat-mode selector, whose launch records a plain resume.
@@ -321,7 +322,8 @@ try {
   cell("fork: the source session's bytes are unchanged and the fork wrote its own file",
     sha(transcript("native-session-alpha")) === sourceHash && existsSync(join(store, "fork-of-native-session-alpha.jsonl")));
   const inspected = await call(launcher, "inspect", { name: "forker" });
-  cell("fork: the seat records the session it forked", inspected.kind === "answered" && inspected.data.resume?.source === "native-session-alpha", inspected);
+  cell("fork: inspection exposes only the connector's opaque retained reference",
+    inspected.kind === "answered" && inspected.data.resume?.source === retainedRef && !JSON.stringify(inspected.data).includes("native-session-alpha"), inspected);
   await refusedSpawn("retaken handle: a handle a launch already took refuses another request", launcher, { name: "forker", identity: "forker_two", resume: items[0]?.handle ?? "ncs1_missing-listing-row-000000000" }, /already taken by another launch/);
   if (inspected.kind === "answered") await invokeCommand(launcher.nc, a.space, launcher.service, "despawn", { graceful: false }, { deadlineMs: 30000, target: { mode: "owner", owner, actor: "forker", lifecycleUid: inspected.data.lifecycleUid } }).catch(() => undefined);
   await until(async () => (await call(launcher, "inspect", { name: "forker" })).kind !== "answered");

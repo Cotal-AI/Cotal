@@ -263,12 +263,17 @@ export interface LaunchSpec {
    *  Contains no transcript or credential; currently used by Pi for its current session id. */
   sessionStatePath?: string;
   /** Where a `resume` launch records its fork's provenance, for a connector whose seat makes the fork
-   *  after launch: a JSON file the seat writes holding `source` (the session id it forked),
+   *  after launch: a JSON file the seat writes holding `source` (the session id it forked, or
+   *  the opaque {@link resumeRecordSource}),
    *  `transcriptSha256` (SHA-256 over the source transcript as it read it) and `title` when the
    *  source has one. The manager records it on the seat's resume document, and `cotal ps` shows it.
    *  The manager keeps a title of at most 1024 characters, so the connector refuses before launch a
    *  source whose title is longer. */
   resumeRecordPath?: string;
+  /** An opaque reference to the newly created local fork, in place of its native source ID. The
+   * Manager records and passes it back as `resume` when recovering the seat. The connector must
+   * resolve it only to that retained copy and refuse if the copy is gone. */
+  resumeRecordSource?: string;
   /** Private temporary directories this launch wrote for its child to read (a persona carrier, an
    *  MCP config file), from `writeLaunchArtifact`. The launcher that spawns this spec owns them: it
    *  removes them with `discardLaunchArtifacts` once it has proved the child gone (see core
