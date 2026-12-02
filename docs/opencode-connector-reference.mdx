@@ -37,6 +37,10 @@ Cotal does not offer MCP reconnect. In OpenCode 2.4.3 the native reconnect route
 replacement with the same name or undo a disable made from another client. It cannot require the
 server to match what the owner saw, and a successful HTTP response can still leave it failed.
 
+Cotal does not offer Rename for OpenCode sessions. In 2.4.3 the native title update persists, but it
+can overwrite a newer title or rename a session that another client just archived. The title
+update does not check the session revision.
+
 ## Version support
 
 OpenCode needs no setup step. The picker in `cotal setup` just records that you want it; there
