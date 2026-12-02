@@ -259,6 +259,10 @@ command, URL or path leaves the seat. The catalog lists these kinds:
 | `settings` | `approval-mode`, how Hermes asks before a dangerous command, as the launch set it. It is read-only. |
 | `tasks` | On a managed Hermes 0.19.0 seat, the current session's running and recently finished background delegations. Reads return state and opaque ids. No goals, output, or actions are returned. |
 
+After a successful turn in the operator chat, a managed Hermes 0.19.0 seat signals a native view
+change once Checkpoints can be read. The signal carries only the native change counter, with no
+transcript data or session identifiers.
+
 On a managed profile, `native-action` offers `session-rename`, `session-archive` and
 `session-unarchive` on a session row. Hermes's own session database writes the change, and the action
 reads `applied` only once Hermes reads the new title or archived state back. The gateway must be

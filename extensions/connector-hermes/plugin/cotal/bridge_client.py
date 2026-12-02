@@ -303,10 +303,13 @@ class BridgeClient:
         """Tell the sidecar whether the gateway took turn ``turn_id``."""
         self._send({"t": "turn_taken", "id": turn_id} if error is None else {"t": "turn_refused", "id": turn_id, "error": error})
 
-    def busy(self, count: int) -> None:
-        """Report how many Cotal messages and turns the gateway has in progress."""
+    def busy(self, count: int, *, checkpoints_changed: bool = False) -> None:
+        """Report the busy count and, on completion, a content-free operator transcript hint."""
         self._busy = count
-        self._send({"t": "busy", "count": count})
+        frame = {"t": "busy", "count": count}
+        if checkpoints_changed:
+            frame["checkpointsChanged"] = True
+        self._send(frame)
 
     def answer(self, request_id: str, data: Optional[dict] = None, error: Optional[str] = None, code: Optional[str] = None) -> None:
         """Answer the sidecar's request ``request_id`` with its data, or why it failed. ``code`` names a

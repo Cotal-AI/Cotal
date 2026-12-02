@@ -39,6 +39,7 @@ const bridge = {
   idle: () => store.idle,
   get nativeTasks() { return store.nativeTasks; },
   get nativeCheckpoints() { return store.nativeCheckpoints; },
+  watchCheckpoints() {},
   async ask(request: string, args: Record<string, unknown> = {}) {
     if (request === "native_act") {
       store.acts.push(args);
