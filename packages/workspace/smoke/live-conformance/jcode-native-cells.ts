@@ -155,8 +155,12 @@ async function jcodeCheckpointProof(p: SeatProbe, ctx: RunCtx): Promise<CellResu
 }
 
 async function jcodePointFixture(p: SeatProbe, ctx: RunCtx, name: string): Promise<CellResult> {
-  const blank = await k.read(p, "checkpoints");
-  if (!blank.ok || blank.data.items.length) return k.cell(21, name, "fail", "the fresh seat did not return an empty view");
+  if (!await k.until(() => k.idle(p), 30_000)) return k.cell(21, name, "fail", "the readiness turn did not finish");
+  // The managed seat has already run its native orientation turn. Compare against that view.
+  const initial = await k.read(p, "checkpoints");
+  if (!initial.ok) return k.cell(21, name, "fail", `initial view ${initial.code}: ${initial.error}`);
+  if (initial.data.nextCursor || initial.data.items.length > 2) return k.cell(21, name, "fail", "the fixture had more than two initial points");
+  const prior = new Set(initial.data.items.map((row) => row.id));
   const tokens = [k.token("PRIVATE-FIRST"), k.token("PRIVATE-SECOND")];
   for (const token of tokens) {
     const turn = await k.turnFor(p, p.harness.prompt(`Reply with ${token}.`, `ECHO:${token}`), token, ctx.turnMs);
@@ -168,13 +172,19 @@ async function jcodePointFixture(p: SeatProbe, ctx: RunCtx, name: string): Promi
   const first = await k.read(p, "checkpoints", { limit: 1 });
   if (!first.ok || !first.data.nextCursor) return k.cell(21, name, "fail", "two native replies did not produce two paged points");
   const second = await k.read(p, "checkpoints", { cursor: first.data.nextCursor });
-  if (!second.ok || second.data.nextCursor) return k.cell(21, name, "fail", "the continuation did not finish the view");
+  if (!second.ok) return k.cell(21, name, "fail", `continuation ${second.code}: ${second.error}`);
+  const all = await k.read(p, "checkpoints");
+  if (!all.ok || all.data.nextCursor) return k.cell(21, name, "fail", "the full fixture view did not answer");
   const rows = [...first.data.items, ...second.data.items];
-  const closed = typeof sessionId === "string" && rows.length === 2 && new Set(rows.map((r) => r.id)).size === 2 && rows.every((r) =>
-    r.sessionId === sessionId && r.title === "Conversation point" && r.checkpointType === "conversation" && r.scope === "session" && !r.actions.length && r.filesAffected === undefined);
-  const quiet = at !== undefined && at === p.providerSaw?.(0).length && tokens.every((token) => !JSON.stringify(rows).includes(token));
-  const paged = first.data.revision === second.data.revision && first.data.revision !== blank.data.revision;
-  return k.cell(21, name, closed && quiet && paged ? "pass" : "fail", `fresh empty; two private conversation points ${closed}; consistent pages ${paged}; no text or inference ${quiet}`);
+  const ids = new Set(all.data.items.map((row) => row.id));
+  const added = ids.size === prior.size + 2 && [...prior].every((id) => ids.has(id)) && rows.length === 2 &&
+    rows.every((r, i) => !prior.has(r.id) && r.id === all.data.items[i]?.id);
+  const closed = typeof sessionId === "string" && all.data.items.every((r) => r.sessionId === sessionId && r.title === "Conversation point" &&
+    r.checkpointType === "conversation" && r.scope === "session" && !r.actions.length && r.filesAffected === undefined);
+  const quiet = at !== undefined && at === p.providerSaw?.(0).length && tokens.every((token) => !JSON.stringify(all.data.items).includes(token));
+  const paged = first.data.revision === second.data.revision && first.data.revision === all.data.revision && first.data.revision !== initial.data.revision &&
+    Boolean(second.data.nextCursor) === (prior.size > 0);
+  return k.cell(21, name, added && closed && quiet && paged ? "pass" : "fail", `initial points ${prior.size}; two additional private points ${added && closed}; consistent pages ${paged}; no text or inference ${quiet}`);
 }
 
 async function toolOutputStaysOut(p: SeatProbe, ctx: RunCtx, k: NativeCellKit): Promise<{ ok: boolean; detail: string }> {
