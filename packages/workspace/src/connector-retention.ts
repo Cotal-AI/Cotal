@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { executionIdentity } from "./execution-identity.js";
@@ -839,6 +839,21 @@ function sameConnectorTree(left: string, right: string): boolean {
 
 const retentionLockFile = (name: string) => /^reconcile\.(?:lock(?:\..*)?|child\.json)$/.test(name);
 
+function copyConnectorTree(source: string, destination: string, mode = 0): void {
+  const junctions: { target: string; path: string }[] = [];
+  cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, filter: (path, copy) => {
+    if (retentionLockFile(basename(path))) return false;
+    if (process.platform !== "win32" || !lstatSync(path).isSymbolicLink()) return true;
+    const target = readlinkSync(path);
+    // Node's recursive copy requests symlink privilege even for absolute directory links.
+    // npm and the extension peer binder use junctions for these paths on Windows.
+    if (!isAbsolute(target) || !statSync(path, { throwIfNoEntry: false })?.isDirectory()) return true;
+    junctions.push({ target, path: copy });
+    return false;
+  } });
+  for (const { target, path } of junctions) symlinkSync(target, path, "junction");
+}
+
 function removeRetiredConnectorTree(path: string): void {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat?.isDirectory()) return;
@@ -917,7 +932,7 @@ export function beginConnectorWrite(): boolean {
         if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`cannot copy non-directory connector state: ${source}`);
         if (process.platform === "win32") ownedDirectory(source);
         // Clone where the file system can, copy bytes elsewhere. Never hard links: npm rewrites files in place.
-        cpSync(source, join(root, name), { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE, filter: path => !retentionLockFile(basename(path)) });
+        copyConnectorTree(source, join(root, name), constants.COPYFILE_FICLONE);
       }
       if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
     } catch (error) {
@@ -1165,7 +1180,7 @@ function selectConnectorConfig(id: NonNullable<ReturnType<typeof identity>>, pre
       try {
         for (const name of names) {
           const source = join(current, name), destination = join(staging, name);
-          if (existsSync(source)) cpSync(source, destination, { recursive: true, verbatimSymlinks: true, filter: path => !retentionLockFile(basename(path)) });
+          if (existsSync(source)) copyConnectorTree(source, destination);
         }
         if (!hasRoot) renameSync(staging, root);
         else {

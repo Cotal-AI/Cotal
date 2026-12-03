@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import "@cotal-ai/core";
@@ -154,6 +154,25 @@ try {
     });
     await cell("W6 the Windows advisory lock token is still undefined", () => {
       assert.equal(processStartToken(pid), undefined);
+    });
+    await cell("W8 copy preserves an extension peer junction without symlink privilege", async () => {
+      const selected = seed();
+      const target = join(root, "peer"), link = join(selected, "extensions", "peer");
+      mkdirSync(target);
+      symlinkSync(target, link, "junction");
+      const binding = (process as unknown as { binding(name: string): { symlink(...args: unknown[]): unknown } }).binding("fs");
+      const symlink = binding.symlink;
+      const junction = (constants as unknown as { UV_FS_SYMLINK_JUNCTION: number }).UV_FS_SYMLINK_JUNCTION;
+      assert.equal(typeof junction, "number");
+      binding.symlink = function (...args) {
+        if (typeof args[1] === "string" && args[1].endsWith(join("extensions", "peer")) && args[2] !== junction)
+          throw Object.assign(new Error("creating an ordinary symlink requires privilege"), { code: "EPERM" });
+        return symlink.apply(this, args);
+      };
+      try {
+        const copy = await mutate();
+        assert.equal(realpathSync.native(join(copy, "extensions", "peer")), realpathSync.native(target));
+      } finally { binding.symlink = symlink; }
     });
     await cell("W7 same-Manager launch stays on the original root", async () => {
       const selected = seed();
