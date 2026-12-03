@@ -36,6 +36,7 @@ const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
 const GOAL_STATUS = "/api/rpc/opencode.goal/get";
 const JOBS = "/api/experimental/job";
 const JOB_EVENT = "experimental.job.updated";
+const REVERT_EVENT = /^session\.revert\.(?:staged|cleared|committed)$/;
 const TASK_JOBS = {
   subagent: { title: "Background subagent", taskType: "agent" },
   shell: { title: "Background command", taskType: "terminal" },
@@ -53,11 +54,11 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
   const header = deps.header ?? nativeHeaders();
   const readers = nativeReaders(deps, header, version === "2.4.3");
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
-  if (version) kinds.add("history");
-  if (version === "2.4.3") {
-    kinds.add("tasks");
+  if (version) {
+    kinds.add("history");
     kinds.add("checkpoints");
   }
+  if (version === "2.4.3") kinds.add("tasks");
   const stop = version === "2.4.3" ? nativeShellStop(deps, async (get, sessionID, resourceId) => {
     const jobs = await get(taskJobPath(sessionID, "shell"));
     const matches = jobRecords(header, sessionID, "shell", jobs).filter(job => job.row.id === resourceId);
@@ -101,9 +102,9 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
       const session = deps.session();
       const sessionChanged = session && ev.durable?.aggregateID === session &&
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
-          (version !== undefined && ev.data?.sessionID === session && (ev.type === "session.renamed" || ev.type === "session.permissions")) ||
-          (version === "2.4.3" && (ev.type.startsWith("session.revert.") ||
-            (ev.data?.sessionID === session && (ev.type === "session.archived" || ev.type === "session.unarchived")))));
+          (version !== undefined && ev.data?.sessionID === session &&
+            (ev.type === "session.renamed" || ev.type === "session.permissions" || REVERT_EVENT.test(ev.type) ||
+              (version === "2.4.3" && (ev.type === "session.archived" || ev.type === "session.unarchived")))));
       const directory = deps.localDirectory?.();
       const local = version !== undefined && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;

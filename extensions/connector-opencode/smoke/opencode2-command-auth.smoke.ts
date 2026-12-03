@@ -128,8 +128,8 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
   });
   const current = version === "opencode v2.4.3";
-  check(`${version}: qualified reads stay unchanged and only 2.4.3 advertises task Stop`,
-    dispatcher.kinds.size === (qualified ? (current ? 8 : 6) : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === current &&
+  check(`${version}: Checkpoints requires a qualified build and task Stop still requires 2.4.3`,
+    dispatcher.kinds.size === (qualified ? (current ? 8 : 7) : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === qualified &&
     !dispatcher.kinds.has("accounts") && (dispatcher.actions?.size ?? 0) === Number(current) &&
     Boolean(dispatcher.actions?.has("task-stop")) === current && (dispatcher.unsupported?.() === undefined) === qualified);
   let hints = 0;
@@ -138,7 +138,10 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     event({ type, durable: { aggregateID: "ses_fixture", seq }, data: { sessionID: "ses_fixture" } });
   }
   check(`${version}: only 2.4.3 forwards both typed archive states`, hints === 2 * Number(current));
-  for (const [type, payload] of [["session.renamed", { title }], ["session.permissions", { permissions: [] }]] as const) {
+  event({ type: "session.revert.unknown", durable: { aggregateID: "ses_fixture", seq: 3 }, data: { sessionID: "ses_fixture" } });
+  check(`${version}: an unrecognized revert event does not invalidate`, hints === 2 * Number(current));
+  for (const [type, payload] of [["session.renamed", { title }], ["session.permissions", { permissions: [] }],
+    ["session.revert.staged", { revert: {} }], ["session.revert.cleared", {}], ["session.revert.committed", { to: "msg_fixture" }]] as const) {
     const before = hints;
     for (const [aggregateID, sessionID] of [["ses_fixture", "ses_other"], ["ses_other", "ses_fixture"], ["ses_fixture", undefined]] as const) {
       event({ type, durable: { aggregateID, seq: 3 }, data: { sessionID, ...payload } });
@@ -470,7 +473,7 @@ async function checkNativeStop(): Promise<void> {
 }
 await checkNativeStop();
 
-async function checkNativeCheckpoints(): Promise<void> {
+async function checkNativeCheckpoints(version: string): Promise<void> {
   const id = "ses_private_checkpoints";
   let staged = false, change = false, running = false, readCount = 0;
   const { dispatcher } = opencodeNative2({
@@ -485,27 +488,27 @@ async function checkNativeCheckpoints(): Promise<void> {
         { id: "msg_private_compaction", type: "compaction", summary: "private summary" },
       ], cursor: {} } as T;
     },
-    version: "opencode v2.4.3", signal: new AbortController().signal, profileOwned: false,
+    version, signal: new AbortController().signal, profileOwned: false,
     session: () => id, sessionReady: async () => id, running: () => running,
   });
   const query = { kind: "checkpoints", limit: 1 } as const;
   const list = await dispatcher.read(query);
   const session = await dispatcher.read({ kind: "sessions", limit: 1 });
   const row = list.items[0];
-  check("OpenCode checkpoints expose only a private conversation boundary with its opaque session row",
+  check(`${version}: checkpoints expose only a private conversation boundary with its opaque session row`,
     list.items.length === 1 && row !== undefined && "checkpointType" in row && row.checkpointType === "conversation" &&
     row.sessionId === session.items[0]?.id && row.scope === "session" && !row.actions.length && !JSON.stringify(list).includes("private") &&
     AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "checkpoints", revision: "test-revision-1234", items: list.items }));
   running = true;
   const before = readCount;
   const denied = () => dispatcher.read(query).then(() => false, () => true);
-  check("OpenCode does not read checkpoints of a running session", await denied() && readCount === before);
+  check(`${version}: does not read checkpoints of a running session`, await denied() && readCount === before);
   running = false; staged = true;
-  check("OpenCode refuses a staged revert rather than advertising hidden points", await denied());
+  check(`${version}: refuses a staged revert rather than advertising hidden points`, await denied());
   staged = false; change = true;
-  check("OpenCode refuses a revert staged while paging its checkpoint source", await denied());
+  check(`${version}: refuses a revert staged while paging its checkpoint source`, await denied());
 }
-await checkNativeCheckpoints();
+for (const version of ["2.0.20", "2.4.3"]) await checkNativeCheckpoints(version);
 const historyPaths: string[] = [];
 const historyRows = await openCodeHistoryRows(async (path) => {
   historyPaths.push(path);

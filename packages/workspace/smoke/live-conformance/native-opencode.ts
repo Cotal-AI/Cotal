@@ -44,7 +44,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     return result(16, "native discovery", ok ? "not-served" : "fail", `catalog ${answer}, reads ${!!flags?.nativeControls}, writes ${!!flags?.nativeActions}`);
   }
   const catalog = await read(p, "catalog");
-  const expected = [...kinds, "history", ...(ctx.openCode243 ? ["tasks", "checkpoints"] : [])].sort().join(",");
+  const expected = [...kinds, "history", "checkpoints", ...(ctx.openCode243 ? ["tasks"] : [])].sort().join(",");
   const actual = catalog.kind === "catalog" && catalog.items.every((r) => r.writable === (ctx.openCode243 === true && r.kind === "tasks"))
     ? catalog.items.map((r) => r.kind).sort().join(",") : "wrong variant or write capability";
   const pages = await Promise.all(kinds.map((kind) => read(p, kind)));
@@ -408,10 +408,6 @@ async function compactTurn(p: SeatProbe, ctx: RunCtx, prefix: string): Promise<b
 
 async function checkpoints(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "OpenCode conversation points";
-  if (!ctx.openCode243) {
-    const answer = await refused(p, "native-controls", { kind: "checkpoints" });
-    return result(27, name, answer === absent ? "not-served" : "fail", `checkpoints ${answer}`);
-  }
   if (route() !== "mock") return result(27, name, "no-evidence", "the operator route has no disposable checkpoint fixture");
   const seat = await ctx.respawn({ name: "opencode-native-checkpoint-proof" });
   try { return await checkpointFixture(seat, ctx, name); }

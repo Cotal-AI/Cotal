@@ -23,7 +23,7 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | `rules` | Rules on the current session, without raw matchers or project-wide saved permissions. |
 | `settings` | Configured auto-update when the documents agree and the highest-priority explicit automatic compaction preference for the launch location. If no document sets automatic compaction, the row is absent. No raw configuration is returned. |
 | `tasks` | On 2.4.3 only, the current session's goal, direct background subagents, and background commands. Foreground commands and jobs owned by other sessions are excluded. Rows omit objectives, prompts, commands, output, paths, descriptions and native IDs. |
-| `checkpoints` | On 2.4.3 only, saved prompt boundaries in the current idle session, newest first. The same 1,024-record bound applies. A staged revert makes the view unavailable. Rows omit prompt text and native IDs, and do not offer file restore, revert or fork. |
+| `checkpoints` | Saved prompt boundaries in the current idle session, newest first. The same 1,024-record bound applies. A staged revert makes the view unavailable. Rows omit prompt text and native IDs, and do not offer file restore, revert or fork. |
 
 Extensions and skills shows OpenCode's reported skill names when they are short, plain labels.
 Otherwise it shows a safe skill ID or a generic label. The command catalog still uses the skill ID.
@@ -36,11 +36,11 @@ This dispatcher does not serve limits or hooks. Stop for a running background co
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
-On both supported versions, changes to the launch session's title or rules and changes to skills
-or MCP connection status in the launch directory advance the native controls counter. OpenCode
-2.0.20 can send more than one notice for a skill addition. The first can arrive before the new
-row is readable. On 2.4.3, configuration changes in the launch directory and changes to goals,
-listed jobs or archive state on the launch session also advance the counter.
+On both supported versions, changes to the launch session's title, rules or revert state and
+changes to skills or MCP connection status in the launch directory advance the native controls
+counter. OpenCode 2.0.20 can send more than one notice for a skill addition. The first can arrive
+before the new row is readable. On 2.4.3, configuration changes in the launch directory and
+changes to goals, listed jobs or archive state on the launch session also advance the counter.
 The counter tells the client to read again and carries no row data. Cotal does not offer archive
 or restore actions.
 
