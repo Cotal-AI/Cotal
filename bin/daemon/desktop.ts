@@ -5,7 +5,7 @@ import { defaultComputerName } from "./computer-name.js";
 import { computerName } from "./name-validation.js";
 import { arch, platform, release, totalmem } from "node:os";
 import type { Readable, Writable } from "node:stream";
-import { CommandFailure, homeCotalDir, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
+import { CommandFailure, homeCotalDir, isDiskFull, readLocalRecordSource, readUpdateSettings, setUpdateSetting } from "@cotal-ai/workspace";
 import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal-ai/auth";
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
@@ -823,6 +823,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const reply = await exchangeDesktopRequest(client, req);
     emit({ ...reply, event: "result" });
   } catch (e) {
+    // The app's Disk full screen. A service that is not running yet cannot report it in its status.
+    if (isDiskFull(e)) {
+      emit({ v: 1, event: "result", ok: false, error: { code: "DISK_FULL", message: "This computer's disk is full, so Cotal could not save what it needs. Free up space, then check again." } });
+      return;
+    }
     const code = e instanceof EndpointRefusal || e instanceof CommandFailure ? e.code : daemonConnectionLost(e) ? "DAEMON_LOST" : "OPERATION_FAILED";
     if (req.op === "stop" || req.op === "start") {
       emit({ v: 1, event: "result", ok: false, error: servicePowerRefusal(req.op, code, e) });

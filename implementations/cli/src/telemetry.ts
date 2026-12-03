@@ -12,6 +12,7 @@ import {
   homeCotalDir,
   isCommandFailure,
   isConnectRefusal,
+  isDiskFull,
   isWorkspaceTargetError,
   loadExtensionsManifest,
   markTelemetryNoticeShown,
@@ -291,9 +292,11 @@ export function armTelemetry(registry: Registry, cmd: Command, words: readonly s
   });
 }
 
+/** Telemetry never changes a command's outcome: busy settings, or a disk too full to save them, skip this run's event. */
 function whenSettingsFree<T>(read: () => T): T | undefined {
   try { return read(); } catch (error) {
     if (isCommandFailure(error) && error.native?.code === "TELEMETRY_BUSY") return undefined;
+    if (isDiskFull(error)) return undefined;
     throw error;
   }
 }
