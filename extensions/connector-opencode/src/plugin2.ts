@@ -47,7 +47,8 @@ import { opencode2FailureCondition } from "./failure-condition.js";
 import { opencode2Asks, type Send } from "./prompt-asks.js";
 import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
-import { opencodeNative2 } from "./native2.js";
+import { opencodeNative2, qualifiedOpenCode2Version } from "./native2.js";
+import { listOpenCode2ModelChoices } from "./model-choices2.js";
 import { OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
@@ -213,7 +214,16 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     running: () => execution !== undefined || reloadNeedsIdle,
   });
   const agent = new MeshAgent(config, undefined, {
-    commands: { ...commands.dispatcher, ...(modes && { options: modes.dispatcher }), native: native.dispatcher },
+    commands: {
+      ...commands.dispatcher,
+      ...(modes && { options: modes.dispatcher }),
+      native: native.dispatcher,
+      ...(qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION) && {
+        listModelChoices: (signal: AbortSignal) => listOpenCode2ModelChoices(opencodeApi,
+          () => createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,
+          AbortSignal.any([controller.signal, signal])),
+      }),
+    },
     naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt }),
   });
 

@@ -6854,7 +6854,7 @@ validators of §13.2, so `<pUid>` is a lifecycle UID and no row can name the sen
 | Mint | Serve rows | Caller rows |
 | --- | --- | --- |
 | User-auth, ledger row of kind `managed-agent` | yes | none |
-| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 11 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action` and `native-action-state`, and the reply read |
+| User-auth, ledger row of kind `interactive` | yes | `owner` rows for `describe` and for every `agent` command whose declaration admits `owner` (§13.22): at revision 12 `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state` and `model-choices`, and the reply read |
 | Static `agent` mint | yes, unless the issuance it renews was made without them (§13.15) | none |
 | Static `agent-caller` mint | no | the same `owner` rows and the reply read |
 | Open mesh | no rows exist | |
@@ -6998,14 +6998,14 @@ about the harness commands and skills it runs, about its turns, about what its h
 its usage, about the model it runs, about its display name and label, about what its owner sent
 it, about the turn it is running, about its harness's settings, and about its harness's native
 controls. Its contract is a core constant:
-cluster URN `ai.cotal.agent`, revision 11, every schema closed and frozen, nothing published
+cluster URN `ai.cotal.agent`, revision 12, every schema closed and frozen, nothing published
 to the contract store. A caller embeds the artifacts and pins their digests. Every command is
 ephemeral and untargeted. The prompt commands declare `authorities: ["owner", "grant"]`; `commands`,
 `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`,
 `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`
-and `native-action-state` declare `authorities: ["owner"]`,
+`native-action-state` and `model-choices` declare `authorities: ["owner"]`,
 so only the owner runs an agent's commands, gives it a turn, steers its turn, stops its turn, reads
-its usage, switches its model, reads or changes its settings, reads or acts on its native controls,
+its usage, lists or switches models, reads or changes its settings, reads or acts on its native controls,
 renames it, labels it or reads back what it sent. The owner
 calls from an interactive session on a user-auth space and from its `agent-caller` on a static space;
 on an open mesh any client calls (§13.21).
@@ -7013,8 +7013,8 @@ on an open mesh any client calls (§13.21).
 Revision 2 adds `commands`, `command`, `command-cancel` and `command-state`, revision 3 adds
 `interrupt`, revision 4 adds `set-name`, revision 5 adds `turn` and `usage`, revision 6 adds
 `set-model`, revision 7 adds `set-label`, revision 8 adds `sent` and `sent-item`, revision 9 adds
-`steer`, revision 10 adds `options` and `set-option`, and revision 11 adds `native-controls`,
-`native-action` and `native-action-state`. The earlier commands and their digests are
+`steer`, revision 10 adds `options` and `set-option`, revision 11 adds `native-controls`,
+`native-action` and `native-action-state`, and revision 12 adds `model-choices`. The earlier commands and their digests are
 unchanged, so a caller pinned to an earlier revision still calls them. An agent that serves an earlier
 revision
 answers a command it lacks with `unimplemented`, `not-executed`.
@@ -7043,6 +7043,7 @@ answers a command it lacks with `unimplemented`, `not-executed`.
 | `native-controls` | `agent.native.read` | `{ runtimeId, kind, resourceId?, cursor?, limit? }` | `{ runtime, kind, revision, items, nextCursor? }` |
 | `native-action` | `agent.native.write` | `{ runtimeId, revision, key, action, resourceId, args }` | `{ runtime, key, state: NativeActionState }` |
 | `native-action-state` | `agent.native.read` | `{ runtimeId, key }` | `{ runtime, key, state: NativeActionState }` |
+| `model-choices` | `agent.model.read` | `{ query? }` | `{ runtime, items: { model, variants: string[] }[], more }` |
 
 `prompts` lists at most 32 prompts in `open`, those that are `open` or `sent`, and at most 32 in
 `closed`, the last prompts of this runtime to close. `runtime` is the `id` and `startedAt` of the
@@ -7484,7 +7485,21 @@ session's cost so far, `amount` a non-negative number and `currency` an ISO 4217
 harness has not reported yet is absent, so `{ supported: true }` alone means nothing is known yet. The
 agent waits at most 10 s for the harness.
 
-**Models.** `set-model` switches the model and the variant the agent's harness runs, from its next
+**Models.** `model-choices` searches the selectable model IDs of the launch-owned running harness.
+It does not start a harness, make a model request, select a model, or reuse a launch or machine catalog.
+`query` has at most 256 characters and no control, format or line separator characters. Trim its
+leading and trailing spaces and match a case-insensitive substring. With no query all models match.
+An exact case-sensitive match comes first, then model IDs in string order. At most 32 distinct models
+are returned. `more` means other models match, and the caller can refine the search. Each model row
+contains only its model ID and at most 16 distinct explicit variant IDs in string order. An empty
+variant list still permits the model default. The ID bounds match `set-model`. The reply names the
+addressed runtime and is at most 192 KiB. No response includes provider settings, keys, headers,
+location or raw errors. Unsupported connectors and open meshes answer `unimplemented`; a model
+locked by launch policy answers `failed-precondition`; an unreadable or displaced inventory answers
+`unavailable`. An answer too large to represent is `resource-exhausted`. These refusals are
+`not-executed`. The read authorizes nothing about a later write.
+
+`set-model` switches the model and the variant the agent's harness runs, from its next
 turn at the latest. A harness that takes the switch within a running turn runs the rest of that turn
 on it from its next model request. `model` is at most 256 characters and `variant` at most
 64, neither holding whitespace or a Unicode category C character. An absent `model` keeps the model
@@ -8737,7 +8752,7 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
 - with the serve row above: `P.ep.prin-reply.agent.<owner>.<actor>.<uid>.*.*.*.*.*`,
   replies under its own principal-route head; from an `interactive` row also
   `P.ep.prin.agent.<owner>.*.*.*.<command>.owner.<owner>.<actor>.<uid>.*` for each of `describe`,
-  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and `set-option`. The kind is the ledger row's, never a scope token's. A
+  `prompts`, `prompt`, `prompt-answer`, `commands`, `command`, `command-cancel`, `command-state`, `interrupt`, `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options`, `set-option`, `native-controls`, `native-action`, `native-action-state` and `model-choices`. The kind is the ledger row's, never a scope token's. A
   static mint holds no caller row. A principal outside the ledger's row spaces such as a chat
   session, every view, and every observer, admin, delivery, supervisor, serve and infrastructure
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows

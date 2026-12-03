@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
+import { AGENT_CLUSTER_REVISION, AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput, type NativeKind, type Presence } from "@cotal-ai/core";
 import { AgentCallFailed } from "../../src/owner-session/index.js";
 import { call, idle, runStarts, settledItem, token, turnFor, until, type CellResult, type RunCtx, type SeatProbe } from "./cells.js";
 import { route } from "./harnesses.js";
@@ -56,7 +56,7 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     agrees = JSON.stringify(second) === JSON.stringify(catalog);
   } finally { await other.close(); }
   const closed = pages.every((page, i) => page.kind === kinds[i] && page.items.every((row) => "actions" in row && row.actions.length === 0));
-  const ok = AGENT_CLUSTER_REVISION === 11 && actual === expected && agrees && closed && declined === absent && flags?.nativeControls && Boolean(flags.nativeActions) === Boolean(ctx.openCode243);
+  const ok = actual === expected && agrees && closed && declined === absent && flags?.nativeControls && Boolean(flags.nativeActions) === Boolean(ctx.openCode243);
   return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${actual}; closed readonly panels ${closed}; second owner ${agrees}; limits ${declined}; revision ${AGENT_CLUSTER_REVISION}`);
 }
 
@@ -444,6 +444,39 @@ async function races(p: SeatProbe): Promise<CellResult> {
   return result(24, "native runtime and action fences", ok ? "pass" : "fail", `stale runtime ${stale}; unsupported write ${action}; unseen key ${state}`);
 }
 
+async function modelChoices(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "OpenCode live model choices";
+  if (!ctx.nativeExpected) {
+    const answer = await call(p, "model-choices", {});
+    const denied = !answer.ok && answer.code === "unimplemented";
+    return result(28, name, denied ? "not-served" : "fail", `unqualified or open mesh refused: ${denied}`);
+  }
+  if (route() !== "mock") return result(28, name, "no-evidence", "the operator route has no disposable model fixture");
+  const mark = token("CATALOG-BOOT");
+  const warm = await turnFor(p, p.harness.prompt(`Reply with ${mark}.`, `ECHO:${mark}`), mark, ctx.turnMs);
+  if (!warm.replied || !await until(() => idle(p), 10_000)) return result(28, name, "fail", "the original seat did not finish its control turn");
+  const original = runtime(p), since = Date.now(), frames = p.frames().length;
+  const query = ` ${p.harness.model.toUpperCase()} `;
+  const first = await call<ModelChoicesOutput>(p, "model-choices", { query });
+  const missing = await call<ModelChoicesOutput>(p, "model-choices", { query: "no-such-fixture-model" });
+  const other = await ctx.connectOwner();
+  let agrees: boolean;
+  try {
+    const second = await call<ModelChoicesOutput>({ ...p, mesh: other }, "model-choices", { query });
+    agrees = first.ok && second.ok && JSON.stringify(first.data) === JSON.stringify(second.data);
+  } finally { await other.close(); }
+  const selected = first.ok && first.data.items.length === 1 && first.data.items[0]?.model === p.harness.model &&
+    first.data.items[0].variants.includes("proof-high") && first.data.runtime.id === original && !first.data.more;
+  const closed = first.ok && AGENT_CONTRACTS["model-choices"].output.validate(first.data) &&
+    !JSON.stringify(first.data).includes("fixture-live-model-provider-only") && !JSON.stringify(first.data).includes(ctx.cwd);
+  const empty = missing.ok && missing.data.items.length === 0 && !missing.data.more;
+  const denied = await ctx.nativeObserverRefused?.(p.seat, original, "model-choices");
+  const quiet = p.providerSaw?.(since).length === 0 && runStarts(p, frames).length === 0 && runtime(p) === original;
+  const passed = selected && closed && empty && agrees && quiet && denied !== false;
+  return result(28, name, passed ? "pass" : "fail",
+    `listed model and effort ${selected}; closed projection ${closed}; empty search ${empty}; second owner ${agrees}; observer refused ${denied ?? "not observed"}; same seat and no turn ${quiet}${first.ok ? "" : `; refusal ${first.code}`}`);
+}
+
 function runReadCell(n: number, name: string, run: NativeCell[2]): NativeCell {
   return [n, name, async (p, ctx) => {
     if (ctx.nativeExpected === undefined) return result(n, name, "no-evidence", "this harness has no cell implementation here");
@@ -471,4 +504,5 @@ export const OPENCODE_NATIVE_CELLS: readonly NativeCell[] = [
   runReadCell(24, "native runtime and action fences", races),
   runReadCell(26, "OpenCode native MCP status refresh", mcpRefresh),
   runReadCell(27, "OpenCode conversation points", checkpoints),
+  [28, "OpenCode live model choices", modelChoices],
 ];

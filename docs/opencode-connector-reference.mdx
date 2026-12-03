@@ -349,6 +349,11 @@ the connector declares a two-minute readiness window for this check and the mesh
 
 ### Switching the model
 
+On OpenCode 2.0.20 and 2.4.3, the owner can search the running seat's model and effort IDs with
+`model-choices`. It reads from the private server after its plugins load and checks that the result
+belongs to the launch session's directory. It starts no turn and returns no provider configuration.
+Use `set-model` separately to apply a choice.
+
 On a per-user mesh the owner switches the agent's model with the `agent` endpoint's `set-model`
 command. The model is a `provider/model` id, and an id with no provider is refused as
 `failed-precondition`. OpenCode runs a variant its model does not list as no variant, with no

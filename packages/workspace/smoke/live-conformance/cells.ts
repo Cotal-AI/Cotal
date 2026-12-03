@@ -135,7 +135,7 @@ export interface RunCtx {
   piJournals?(): ReadonlyMap<string, string>;
   /** Every Codex seat's `session_index.jsonl` under the workspace, by seat folder, read from disk. */
   codexSessionIndex?(): ReadonlyMap<string, string>;
-  nativeObserverRefused?(seat: SeatRef, runtimeId: string): Promise<boolean>;
+  nativeObserverRefused?(seat: SeatRef, runtimeId: string, command?: "native-controls" | "model-choices"): Promise<boolean>;
   /** The temp directory the seats run with, where a Hermes seat keeps its disposable profile, and the
    *  space they run in. */
   readonly seatTmp?: string;
