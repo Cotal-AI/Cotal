@@ -2,8 +2,7 @@ import { createHash } from "node:crypto";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { object, time } from "./native-rows2.js";
 import type { OpenCodeApi } from "./opencode2-http.js";
-
-const MAX_BYTES = 2 * 1024 * 1024;
+import { MAX_OPENCODE_EXPORT_BYTES as MAX_BYTES } from "./fork-snapshot2.js";
 const TIMEOUT_MS = 6_000;
 
 /** Prepare a revision without transcript bytes, then capture only an export matching that revision.

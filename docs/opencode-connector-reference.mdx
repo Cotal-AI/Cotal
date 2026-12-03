@@ -517,10 +517,8 @@ on 1.x and 2.x, as one `REASONING_*` message with its text, ahead of the text th
 
 ## Session lifecycle
 
-- **No operator session resume.** `cotal spawn --resume <id>` throws on OpenCode, because
-  forking into an existing session needs session-creation plumbing, not an argv flag
-  ([issue #154](https://github.com/Cotal-AI/Cotal/issues/154)). Connectors that support
-  resume are listed in [the matrix](connectors.mdx).
+- **No operator session resume.** `cotal spawn --resume <id>` does not accept a raw OpenCode
+  session ID. Connectors that offer a saved-session picker are listed in [the matrix](connectors.mdx).
 - **Session continuation and delivery controls.** Both lines save a checkpoint at `<workspace>/.cotal/opencode-sessions/<name>-<lifecycleUid>.json`. On 1.x a `/new` cutover updates the checkpoint. Reopen and continuation require the recorded session to exist and never rerun the boot prompt. If the lookup cannot confirm the recorded session, startup exits with an error without creating a session. Before pausing delivery, the connector detaches the viewer and asks OpenCode to confirm the session is idle. If OpenCode cannot confirm, delivery stays active. Stopping and restarting the seat process require a manager with sleep and wake support. A clean shutdown records `quit`.
 - **No tool-sharing.** `connectors.opencode.mcpServers` is not implemented and throws if set.
   OpenCode agents currently inherit the operator's MCP servers wholesale through the config merge
@@ -539,7 +537,12 @@ On these two builds, a managed seat can prepare an export revision over its auth
 control socket. The revision is a SHA-256 digest of the export bytes. A capture returns the bytes
 only when the digest still matches, the launch session is idle, and it remains in its original
 directory. Exports larger than 2 MiB are refused. This operation does not expose transcripts on the
-mesh. Cotal does not yet offer an OpenCode saved-session picker or launch a fork from this capture.
+mesh.
+
+On Linux, the managed launcher can verify a private copy of that capture and fork it inside a fresh
+destination database. It removes the temporary import and adopts the new native session ID. An
+ordinary reopen uses that ID without the capture. Manager does not yet offer this path in the
+OpenCode saved-session picker.
 
 A private SQLite backup can preserve the selected history for a fork, but it does not provide a
 read-only source path for every profile. When the closed source had no write-ahead log or shared

@@ -68,6 +68,7 @@ import { openCodeHistoryRows } from "../src/native-history2.js";
 import { nativeHeaders } from "../src/native-rows2.js";
 import { opencodeNative2 } from "../src/native2.js";
 import { openCodeForkSource } from "../src/fork-source2.js";
+import { forkApprovedOpenCodeSession } from "../src/approved-fork2.js";
 import { nativeShellStop } from "../src/native-shell-stop2.js";
 import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
@@ -567,6 +568,39 @@ async function checkForkSource() {
   check("fork source discards export if the root moves during the read", (await read({ revision: prepared.revision })).ok === false && exports === before + 1);
 }
 await checkForkSource();
+
+async function checkApprovedForkDestination() {
+  const id = "ses_source";
+  const directory = "/work/fixture";
+  const source = { id, directory, data: { info: { id }, messages: [] } };
+  let imported = false, failFork = false, movedFork = false;
+  let mutations: string[] = [];
+  const session = (sessionId: string, cwd = directory) => ({ data: { id: sessionId, location: { directory: cwd } } });
+  const fork = () => forkApprovedOpenCodeSession(async <T>(path: string, init?: RequestInit) => {
+    if (init?.method) mutations.push(`${init.method} ${path}`);
+    if (path === "/api/experimental/session/import") { imported = true; return session(id) as T; }
+    if (path === `/api/session/${id}/fork`) {
+      if (failFork) throw new Error("fixture fork refusal");
+      return session("ses_forked") as T;
+    }
+    if (path === `/api/session/${id}`) {
+      if (init?.method === "DELETE") { imported = false; return undefined as T; }
+      if (imported) return session(id) as T;
+      throw new OpenCodeHttpError(404, undefined, undefined, "fixture missing session");
+    }
+    if (path === "/api/session/ses_forked") return session("ses_forked", movedFork ? "/work/other" : directory) as T;
+    throw new Error("unexpected fork destination route");
+  }, source);
+  check("approved fork adopts the verified new native ID after deleting the import", (await fork()).id === "ses_forked" && !imported && mutations.length === 3);
+  const refused = () => fork().then(() => false, () => true);
+  mutations = []; imported = true;
+  check("approved fork refuses an existing source ID without writing to that store", await refused() && mutations.length === 0);
+  imported = false; failFork = true;
+  check("approved fork removes its temporary import on native fork refusal without creating a fallback session", await refused() && !imported && mutations.length === 3);
+  failFork = false; movedFork = true;
+  check("approved fork refuses a new ID at a different native location", await refused() && !imported);
+}
+await checkApprovedForkDestination();
 
 const historyPaths: string[] = [];
 const historyRows = await openCodeHistoryRows(async (path) => {
