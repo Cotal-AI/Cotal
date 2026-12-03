@@ -282,9 +282,10 @@ a partial list. A local config edit can change the MCP rows without sending a re
 that happens, the next read using an earlier cursor is refused. Read from the first page again.
 On Codex 0.172.0 and 0.173.0, a Rate limits read can return new measurements without a refresh
 hint. If the windows or measurements change between pages, start again from the first page.
-On Codex 0.172.0, Hooks shows what the running thread has loaded. Editing `hooks.json` alone
-does not change that view. After Codex reloads its configuration, read from the first page again
-if the previous cursor is refused.
+On Codex 0.172.0 and 0.173.0, Hooks shows what the running thread has loaded. If Codex reports
+malformed hook JSON, the view is unavailable rather than showing a partial or empty list. Parser
+diagnostics and paths stay on the host. Editing `hooks.json` alone does not change that view.
+After Codex reloads its configuration, read from the first page again if the previous cursor is refused.
 A session's id stays the same across reads while the agent runs, and a history read names a session from the latest list.
 Goal changes on the agent's current thread advance the native controls counter. Other threads' goal events
 leave the current Tasks view and its pages unchanged. On Codex 0.172.0 and 0.173.0, Tasks also lists subagents
