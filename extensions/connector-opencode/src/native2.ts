@@ -131,7 +131,7 @@ function nativeReaders(deps: Deps, header: Header, v243: boolean): Record<Kind, 
     },
     sessions: async (get) => sessionRows(header, deps, get),
     rules: async (get) => rules(header, await ownedSession(deps, get, ROUTES.rules[0])),
-    settings: async (get) => settings(header, await get(ROUTES.settings[0]), v243),
+    settings: async (get) => settings(header, await get(ROUTES.settings[0])),
     accounts: async (get) => accounts(header, await get(ROUTES.accounts[0])),
   };
 }
@@ -276,9 +276,10 @@ function rules(header: Header, session: Record<string, unknown>): NativeRows["ru
   }).sort(byTitle);
 }
 
-function settings(header: Header, value: unknown, compactionSetting: boolean): NativeRows["settings"][] {
+function settings(header: Header, value: unknown): NativeRows["settings"][] {
   const values = new Set<"disable" | "notify" | "auto">();
   let autoCompaction: boolean | undefined;
+  // Documents are ordered from lowest to highest priority for the server's launch location.
   for (const raw of array(value)) {
     const entry = object(raw);
     if (entry.type === "directory") continue;
@@ -286,7 +287,7 @@ function settings(header: Header, value: unknown, compactionSetting: boolean): N
     const info = object(entry.info);
     if (info.update === "disable" || info.update === "notify" || info.update === "auto") values.add(info.update);
     else if (info.update !== undefined) throw new Error("OpenCode returned an invalid auto-update setting");
-    if (compactionSetting && info.compaction !== undefined) {
+    if (info.compaction !== undefined) {
       const auto = object(info.compaction).auto;
       if (typeof auto === "boolean") autoCompaction = auto;
       else if (auto !== undefined) throw new Error("OpenCode returned an invalid automatic compaction setting");
@@ -296,7 +297,6 @@ function settings(header: Header, value: unknown, compactionSetting: boolean): N
   const rows: NativeRows["settings"][] = [];
   const autoUpdate = values.values().next().value;
   if (autoUpdate !== undefined) rows.push({ ...header("settings", "auto-update", "Auto-update", "profile"), setting: "auto-update", value: autoUpdate, editable: false });
-  // 2.4.3 returns documents from lowest to highest priority for the server's launch location.
   if (autoCompaction !== undefined) rows.push({ ...header("settings", "auto-compaction", "Automatic compaction", "session"), setting: "auto-compaction", value: autoCompaction, editable: false });
   return rows;
 }
