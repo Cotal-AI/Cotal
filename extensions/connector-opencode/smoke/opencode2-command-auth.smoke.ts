@@ -134,21 +134,20 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     Boolean(dispatcher.actions?.has("task-stop")) === current && (dispatcher.unsupported?.() === undefined) === qualified);
   let hints = 0;
   dispatcher.watchNative?.(() => { hints++; });
-  event({ type: "session.permissions", durable: { aggregateID: "ses_fixture", seq: 1 }, data: { sessionID: "ses_fixture", permissions: [] } });
-  check(`${version}: only 2.4.3 forwards the typed permission update`, hints === Number(current));
-  const beforeArchive = hints;
-  for (const [type, seq] of [["session.archived", 2], ["session.unarchived", 3]] as const) {
+  for (const [type, seq] of [["session.archived", 1], ["session.unarchived", 2]] as const) {
     event({ type, durable: { aggregateID: "ses_fixture", seq }, data: { sessionID: "ses_fixture" } });
   }
-  check(`${version}: only 2.4.3 forwards both typed archive states`, hints - beforeArchive === 2 * Number(current));
-  const beforeRename = hints;
-  for (const [aggregateID, sessionID] of [["ses_fixture", "ses_other"], ["ses_other", "ses_fixture"], ["ses_fixture", undefined]] as const) {
-    event({ type: "session.renamed", durable: { aggregateID, seq: 4 }, data: { sessionID, title } });
+  check(`${version}: only 2.4.3 forwards both typed archive states`, hints === 2 * Number(current));
+  for (const [type, payload] of [["session.renamed", { title }], ["session.permissions", { permissions: [] }]] as const) {
+    const before = hints;
+    for (const [aggregateID, sessionID] of [["ses_fixture", "ses_other"], ["ses_other", "ses_fixture"], ["ses_fixture", undefined]] as const) {
+      event({ type, durable: { aggregateID, seq: 3 }, data: { sessionID, ...payload } });
+    }
+    event({ type, data: { sessionID: "ses_fixture", ...payload } });
+    check(`${version}: ${type} needs both launch-session identities`, hints === before);
+    event({ type, durable: { aggregateID: "ses_fixture", seq: 4 }, data: { sessionID: "ses_fixture", ...payload } });
+    check(`${version}: only qualified builds forward ${type}`, hints - before === Number(qualified));
   }
-  event({ type: "session.renamed", data: { sessionID: "ses_fixture", title } });
-  check(`${version}: a rename needs both launch-session identities`, hints === beforeRename);
-  event({ type: "session.renamed", durable: { aggregateID: "ses_fixture", seq: 5 }, data: { sessionID: "ses_fixture", title } });
-  check(`${version}: only qualified builds forward the typed rename`, hints - beforeRename === Number(qualified));
   if (!qualified) {
     check(`${version}: an unqualified build cannot read the session title`,
       await dispatcher.read({ kind: "sessions", limit: 1 }).then(() => false, () => true));
