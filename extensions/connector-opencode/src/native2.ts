@@ -126,7 +126,7 @@ function nativeReaders(deps: Deps, header: Header, v243: boolean): Record<Kind, 
     mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
-      return extensions(header, plugins, skills);
+      return extensions(header, plugins, skills, v243);
     },
     sessions: async (get) => sessionRows(header, deps, get, v243),
     rules: async (get) => rules(header, await ownedSession(deps, get, ROUTES.rules[0])),
@@ -188,12 +188,16 @@ function mcpState(value: unknown): NativeRows["mcp"]["connection"] {
 
 const SKILL_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
 
-function extensions(header: Header, plugins: unknown, skills: unknown): NativeRows["extensions"][] {
-  const project = array(object(skills).data).map((value): NativeRows["extensions"] => {
-    const { id, name } = object(value);
+function extensions(header: Header, plugins: unknown, skills: unknown, v243: boolean): NativeRows["extensions"][] {
+  const skillRows = array(object(skills).data).map((value): NativeRows["extensions"] => {
+    const { id, name, path } = object(value);
     const key = identity(id);
     const title = typeof name === "string" && SKILL_LABEL.test(name) ? name : safeName(key) ?? "Skill";
-    return { ...header("extensions", `skill:${key}`, title, "project"), category: "skill" };
+    // These are the bundled registrations of the two qualified builds, not a guess from the display name.
+    const builtin = (key === "opencode" || key === "report" || (v243 && key === "browser")) &&
+      path === (v243 ? `skill://${key}/SKILL.md` : `/builtin/${key}.md`);
+    return { ...header("extensions", `skill:${key}`, title, builtin ? "managed" : "project"), category: "skill",
+      ...(builtin && { origin: "builtin" }) };
   });
   const runtime = array(object(plugins).data).map((value): NativeRows["extensions"] => {
     const { id, state, source } = object(value);
@@ -209,7 +213,7 @@ function extensions(header: Header, plugins: unknown, skills: unknown): NativeRo
       ...(status === "active" ? { enabled: true } : { description: "Failed to load" }), ...(version && { version }),
     };
   });
-  return [...runtime, ...project].sort(byTitle);
+  return [...runtime, ...skillRows].sort(byTitle);
 }
 
 async function sessionRows(header: Header, deps: Deps, get: Get, v243: boolean): Promise<NativeRows["sessions"][]> {
