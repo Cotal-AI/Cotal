@@ -224,6 +224,45 @@ async function checkNativeSkillNames(): Promise<void> {
 }
 await checkNativeSkillNames();
 
+async function checkNativeBundledSkills(): Promise<void> {
+  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
+    const current = version.endsWith("2.4.3");
+    const bundledPath = current ? "skill://opencode/SKILL.md" : "/builtin/opencode.md";
+    let path = bundledPath;
+    const { dispatcher } = opencodeNative2({
+      api: async <T>(route: string): Promise<T> => {
+        if (route === "/api/plugin") return { data: [] } as T;
+        if (route !== "/api/skill") throw new Error("unexpected native read");
+        return { data: [
+          { id: "opencode", name: "OpenCode", path },
+          { id: "project-open", name: "OpenCode", path: "/private/opencode/SKILL.md" },
+          { id: "browser", name: "Browser", path: "skill://browser/SKILL.md" },
+          { id: "report", name: "Report", path: current ? "/builtin/report.md" : "skill://report/SKILL.md" },
+          { id: "other", name: "Other", path: current ? "skill://other/SKILL.md" : "/builtin/other.md" },
+        ] } as T;
+      },
+      version, signal: new AbortController().signal, profileOwned: false,
+      session: () => undefined, sessionReady: async () => undefined, running: () => false,
+    });
+    const query = { kind: "extensions", limit: 20 } as const;
+    const first = await dispatcher.read(query);
+    const bundled = first.items.filter(row => "origin" in row && row.origin === "builtin");
+    check(`${version}: only known bundled coordinates get a Built in label`,
+      bundled.map(row => row.title).join("|") === (current ? "Browser|OpenCode" : "OpenCode") &&
+      bundled.every(row => row.scope === "managed" && !row.actions.length) &&
+      first.items.filter(row => row.title === "OpenCode" && row.scope === "project").length === 1 &&
+      !/skill:\/\/|\/builtin\/|\/private\//.test(JSON.stringify(first.items)) &&
+      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
+    const id = bundled.find(row => row.title === "OpenCode")?.id;
+    path = "/private/replacement/SKILL.md";
+    const changed = await dispatcher.read(query);
+    const replacement = changed.items.find(row => row.id === id);
+    check(`${version}: a project registration using the same native ID is not labelled built in`,
+      replacement?.scope === "project" && !("origin" in replacement) && changed.snapshot !== first.snapshot);
+  }
+}
+await checkNativeBundledSkills();
+
 async function checkNativeGoal(): Promise<void> {
   const sessionId = "ses_private_native_fixture";
   let current = sessionId, changeSession = false;
