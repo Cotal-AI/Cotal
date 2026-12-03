@@ -246,11 +246,11 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];
-  const status = (): DaemonStatus => daemonStatusFrame({
+  const status = (): DaemonStatus => ({ ...daemonStatusFrame({
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  });
+  }), ...(opts.linuxManagerUnits ? { hostedHandoff: true as const } : {}) });
   const statusWatchKey = (s: DaemonStatus): string => {
     const normAccount = (a: DaemonStatus["account"]) => a ? {
       ...a,
@@ -385,6 +385,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
           // Only an explicit commit on this prepared connection follows native removal.
           // A dropped connection or failed native step must leave the daemon running.
           stopPrepared = true;
+          if (req.commit) explicitShutdown = true;
           await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: status() });
           if (req.commit) await close();
         })().catch(error => log(`daemon: shutdown failed: ${String(error)}`));
@@ -634,6 +635,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   }
 
   let closed: Promise<void> | undefined;
+  let explicitShutdown = false;
   // Read current account intent before resuming saved hosting. A successful reconciliation
   // removes withdrawn intents; an unavailable account leaves them intact for offline recovery.
   // The endpoint is already published, so account or space latency never delays local readiness.
@@ -651,11 +653,12 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const stopDiskFullRecheck = diskFull.startRecheck();
 
   const close = (retainManagers = false): Promise<void> => {
+    if (!retainManagers) explicitShutdown = true;
     closed ??= (async () => {
       stopDiskFullRecheck();
       const servicesClosed = services.close();
       await attached;
-      const managersClosed = managers.close(retainManagers);
+      const managersClosed = managers.close(() => !explicitShutdown);
       await account.close();
       // In-flight account work observes service cancellation before shutdown waits for it.
       // An in-flight sign-in is cancelled through the stock fence before the listener goes away.
@@ -664,6 +667,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       // Every service connection, its endpoint and its renewal source close before the socket does.
       await servicesClosed;
       await resumed;
+      if (opts.linuxManagerUnits && explicitShutdown) await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, opts.sessionDir);
       for (const s of sockets) s.destroy();
       await endpoint.close();
       // The lock is released only once this daemon's own endpoint is gone. If its socket is still

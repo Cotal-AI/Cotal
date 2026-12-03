@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, type ManagerChild } from "./manager-unit.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff, withdrawalFile } from "./manager-adoption.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -430,6 +430,19 @@ async function staleCleanupDeps(home: string, space: string, live: {
   };
 }
 
+/** Why `space` cannot be reached. The loss itself is the Manager's own grade; the mesh record only
+ *  tells no internet from a space that is not answering, so a record that cannot be read still
+ *  leaves the loss to report, with the reason it could not be told apart. */
+async function describeLoss(space: string): Promise<ManagerConnection> {
+  try {
+    const server = findMesh(space)?.server;
+    if (!server) throw new Error("no mesh record names its server");
+    return await lostConnection(server);
+  } catch (error) {
+    return { state: "unreachable", reason: `the space is not answering, and its address could not be checked: ${safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 300)}` };
+  }
+}
+
 /** The Manager's own grade of its serve connection. A Manager that came up and then lost it reports
  *  why. Once it reconnects the problem clears, and a Manager a failed status probe left `starting`
  *  is read again until it answers. */
@@ -495,6 +508,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const live = new Map<string, Live>();
   const blockedUnits = new Map<string, string>();
   let attachingUnits: Promise<void> | undefined;
+  let adoptionRetry: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
   let generationPending = false;
   let handoffPending = false;
@@ -726,18 +740,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return status(space);
     })().finally(() => { l.refreshing = undefined; });
   };
-  /** Why `space` cannot be reached. The loss itself is the Manager's own grade; the mesh record only
-   *  tells no internet from a space that is not answering, so a record that cannot be read still
-   *  leaves the loss to report, with the reason it could not be told apart. */
-  const describeLoss = async (space: string): Promise<ManagerConnection> => {
-    try {
-      const server = findMesh(space)?.server;
-      if (!server) throw new Error("no mesh record names its server");
-      return await lostConnection(server);
-    } catch (error) {
-      return { state: "unreachable", reason: `the space is not answering, and its address could not be checked: ${safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 300)}` };
-    }
-  };
   const observe = (l: Live) => {
     if (l.healthTimer) clearTimeout(l.healthTimer);
     if (closed || generationPending || l.stopping || !l.child) return;
@@ -897,6 +899,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (linuxUnits && identity && !appRuntime) {
       const launcher = await retainAppRuntime(source, identity.logicalEntry);
       if (closed || generationPending || l.stopping) return l.view;
+      node = join(dirname(launcher), "cotal-node");
       argv[argv.length - 1] = launcher;
     } else if ((process.platform === "darwin" || process.platform === "linux") && appRuntime) {
       const retained = await retainAppRuntime(source);
@@ -923,6 +926,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
     }
     const args = [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version];
+    if (linuxUnits) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
     const child = linuxUnits ? await launchManagerUnit(home, space, linuxUnits, version, node!, [...args, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : [])], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }) : spawn(node!, args, {
       cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
@@ -1045,6 +1049,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   const startRaw = async (space: string): Promise<HostedManager> => {
     if (attachingUnits) await attachingUnits;
+    if (blockedUnits.has(space)) await retryAdoption();
     if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", blockedUnits.get(space)!, "The background service will keep the existing Manager registration.");
     if (closed || generationPending) throw new HostedManagerRefusal("GENERATION_PENDING", "the daemon is stopping or preparing an installed generation transition", command(`wait for the installed generation transition, then run \`cotal daemon setup --space ${space}\``));
     let l = live.get(space);
@@ -1119,16 +1124,29 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return attachHostedManagerUnit({ home, version, paths: linuxUnits!, live, intent: space => daemonManagerIntentFile(space, home),
       exited(l) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); },
       async ready(l, instanceId) {
+        const selected = l.child;
         const reply = await probe(l, instanceId);
+        if (l.child !== selected || l.stopping || closed) return;
         if (reply.ok) l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, observedAt: new Date().toISOString() };
         observe(l);
       },
     }, space, existing);
   }
+  function retryAdoption(initial = false): Promise<void> {
+    if (!linuxUnits || closed) return Promise.resolve();
+    return attachingUnits ??= attachHostedManagerUnits(initial ? spaces(true) : [...blockedUnits.keys()], async space => {
+      const attached = await attachUnit(space);
+      blockedUnits.delete(space);
+      if (!attached && !initial && existsSync(daemonManagerIntentFile(space, home)) && !existsSync(withdrawalFile(daemonManagerIntentFile(space, home)))) setImmediate(() => void start(space).catch(() => {}));
+      return attached;
+    }, blockedUnits).finally(() => {
+      attachingUnits = undefined;
+      if (!closed && blockedUnits.size && adoptionRetry === undefined) adoptionRetry = setTimeout(() => { adoptionRetry = undefined; void retryAdoption(); }, 5000).unref();
+    });
+  }
   return {
     attachUnits() {
-      if (!linuxUnits) return Promise.resolve();
-      return attachingUnits ??= attachHostedManagerUnits(spaces(true), attachUnit, blockedUnits);
+      return retryAdoption(true);
     },
     async prepareHandoff(): Promise<boolean> {
       if (!linuxUnits) return false;
@@ -1268,6 +1286,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       const intent = daemonManagerIntentFile(space, home);
       const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
+      if (linuxUnits && hadIntent) writeSecretFileAtomic(withdrawalFile(intent), JSON.stringify({ v: 1, space }));
       remove(intent);
       const l = live.get(space);
       if (l) {
@@ -1319,6 +1338,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       }
       held.view = { ...held.view, state: "stopped", pid: undefined, reason: undefined, lastRefusal: undefined, next: options?.account ? "enable this space for this computer in the dashboard to host its Manager again" : `run \`cotal daemon setup --space ${space}\` to host its Manager again` };
       held.agents = undefined; held.startupFailure = undefined;
+      remove(withdrawalFile(intent));
       remove(refusalFile(space));
       notify();
       return skippedRemoteInstanceId ? { skippedRemoteInstanceId } : undefined;
@@ -1332,6 +1352,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       };
       const intended = spaces();
       await Promise.all(intended.map(async (space) => {
+        if (existsSync(withdrawalFile(daemonManagerIntentFile(space, home)))) { try { await this.disconnect(space); } catch (error) { recordRefusal(space, error); } return; }
         if (blockedUnits.has(space)) { if (!live.get(space)?.child) recordRefusal(space, blockedUnits.get(space)); return; }
         if (live.get(space)?.child instanceof ManagerUnit) return;
         const invalid = recordError(space);
@@ -1353,15 +1374,16 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         }
       }
     },
-    async close(retain = false) {
+    async close(retain = () => false) {
       closed = true;
+      clearTimeout(adoptionRetry);
       clearInterval(generationReaper);
       await Promise.all([...live.values()].map(async (l) => {
         l.stopping = true;
         closeProbeSession(l);
         if (l.timer) clearTimeout(l.timer);
         if (l.healthTimer) clearTimeout(l.healthTimer);
-        if (retain && l.child instanceof ManagerUnit) l.child.release();
+        if (retain() && l.child instanceof ManagerUnit) l.child.release();
         else await stopChild(l);
         await l.healthTask;
         await l.starting?.catch(() => {});

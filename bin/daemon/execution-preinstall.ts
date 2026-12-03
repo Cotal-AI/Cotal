@@ -37,6 +37,11 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
       if (reply.result.pid !== daemon.pid) throw new Error("daemon status differs from its authenticated lifetime");
       if (!Array.isArray(reply.result.managers)) throw new Error("hosted Manager inventory is unknown");
       const active = reply.result.managers.filter(manager => manager.pid !== undefined);
+      const hostedSpaces = active.map(manager => manager.space);
+      if (process.platform === "linux" && reply.result.hostedHandoff === true) {
+        if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
+        return { daemon, hostedSpaces, occupied: 0, admission: { disposition: "retain-hosted", occupied: null, hostedSpaces } as const };
+      }
       const workflow = active.length ? await pendingHostedWorkflow(daemonPaths()) : undefined;
       if (workflow) {
         if (!sameUpdateDaemon(daemon, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target admission");
@@ -65,7 +70,6 @@ export async function readExecutionPreinstall(request: ExecutionPreinstallReques
           inventory.push({ space: manager.space, instanceId, agents: agents.map(({ name, id, lifecycleUid }) => ({ name, id, lifecycleUid })) });
         });
       }
-      const hostedSpaces = active.map(manager => manager.space);
       admission = occupied === 0 ? { disposition: "restart-empty", occupied: 0, hostedSpaces } : { disposition: "consent-stop", occupied, hostedSpaces, inventory };
     }
   } catch (error) {

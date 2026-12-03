@@ -778,14 +778,14 @@ async function serve(args: ParsedArgs): Promise<void> {
     try { await running.generationSeats(); }
     catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
   };
-  updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
+  updates = automaticUpdates({ version: binVersion(), eligible: () => home === undefined && (owned || (ownershipPending ? "pending" : false)), prepare: async () => { if (running.status().hostedHandoff && !isWaitingRestore(readUpdateRecovery())) return; const seats = await running.generationSeats(); if (seats.some(row => row.seats > 0)) throw new Error("running agents remain"); }, workflowWait, abort: async () => {}, report: line => process.stderr.write(`${line}\n`) }, running.observeDiskFull);
   if (process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.env.NOTIFY_SOCKET) {
     // The helper stays in this unit's cgroup. NotifyAccess=all permits its readiness
     // message, and the default notification barrier waits for systemd to consume it.
     const notified = spawnSync("/usr/bin/systemd-notify", ["--ready"], { timeout: 5000, stdio: "pipe" });
     if (notified.error || notified.status !== 0) {
       await updates.close();
-      await running.close();
+      await running.close(true);
       throw new Error("could not notify systemd that the daemon is ready");
     }
   }
@@ -829,7 +829,7 @@ async function serve(args: ParsedArgs): Promise<void> {
       stopWatching = watchDaemonGeneration(binVersion(), async (version) => {
         if (!verified) throw new Error("no verified native launch marker; automatic activation is unavailable; use the installed CLI to restart this daemon");
         // The service restart stops every process of this service, the daemon's own update included.
-        if (updates?.updating()) throw new Error("this daemon's update is still finishing");
+        if (updates?.updating() && !(await import("./update-scope.js")).automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");
         planUninstall(paths, home);
         // The new daemon reconciles before it launches any Manager. The old generation never
         // mutates the shared connector store or reopens admission over a partial replacement.

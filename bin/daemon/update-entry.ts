@@ -248,7 +248,7 @@ function journaledAdmission(recovery: ReturnType<typeof readUpdateRecovery>, ver
   if (recovery.phase !== "restoring") return recovery.target === version ? recovery.admission : undefined;
   // A deferred staged publication did not authorize activation. Only the restored version may
   // use that decision in place of a fresh empty restart fence.
-  if (recovery.execution && !recovery.preparedRestart && recovery.previous === version && recovery.admission.disposition === "deferred") return recovery.admission;
+  if (recovery.execution && !recovery.preparedRestart && recovery.previous === version && (recovery.admission.disposition === "deferred" || recovery.admission.disposition === "retain-hosted")) return recovery.admission;
 }
 
 function canDeferConnectorBootstrap(): boolean {
@@ -612,7 +612,7 @@ const composed: Command = { ...command, async run(args) {
     await preflightUpdateReplacement();
   }, adoptUpdateChild: adoptAutomaticUpdateChild, preparedRestart: () => preparedRestart, async prepareReplacement() {
     const recovery = readUpdateRecovery(), restoring = recovery?.phase === "restoring";
-    if (restoring) { preparedRestart = false; if (admission?.disposition !== "deferred") admission = undefined; }
+    if (restoring) { preparedRestart = false; if (admission?.disposition !== "deferred" && admission?.disposition !== "retain-hosted") admission = undefined; }
     if (isWaitingRestore(recovery)) daemonObserved = await observeUpdateDaemon() !== undefined;
     let paths: DaemonPaths | undefined;
     try { if (process.platform !== "win32" || daemonObserved) paths = daemonPaths(); }
@@ -623,7 +623,7 @@ const composed: Command = { ...command, async run(args) {
         throw new Error("machine daemon lifetime changed after target pre-install checks; retry the update");
       retainConnectorConfig();
     }
-    if (admission?.disposition === "deferred") { targetAdmissionChecked = true; return async () => {}; }
+    if (admission?.disposition === "deferred" || admission?.disposition === "retain-hosted") { targetAdmissionChecked = true; return async () => {}; }
     if (!daemonObserved || !paths) {
       targetAdmissionChecked = true;
       return async () => {};
@@ -667,7 +667,7 @@ const composed: Command = { ...command, async run(args) {
         : `could not confirm activation of the machine daemon (previous PID ${pid})`;
       return `machine daemon activation deferred: cotal-ai@${version} was installed and reconciled, but ${daemon}. The systemd user manager did not answer. Run \`cotal update\` from a session where \`systemctl --user show-environment\` answers.`;
     }
-    if (process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1") {
+    if (process.platform === "linux" && process.env.COTAL_AUTO_UPDATE === "1" && admission?.disposition !== "retain-hosted") {
       const paths = daemonPaths();
       if (existsSync(unitReceiptFile(paths)) && installedDaemonIdentity(paths).same) {
         const current = await queryDaemon({ paths }).catch(error => {
@@ -691,7 +691,7 @@ const composed: Command = { ...command, async run(args) {
     if (admission) {
       await consumeAdmission(flags);
       if (targetReceipt) await nameRetainedManagers(flags);
-      if (admission.disposition === "deferred" || targetReceipt) return "none";
+      if (admission.disposition === "deferred" || admission.disposition === "retain-hosted" || targetReceipt) return "none";
       // No daemon runs: nothing is hosted, so there is no fence to confirm.
       if (!await observeUpdateDaemon()) return "none";
       const observed = await queryDaemon({ paths: daemonPaths() });

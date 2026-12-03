@@ -15,7 +15,7 @@ const exec = promisify(execFile);
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const unavailable = "Linux hosted Managers require systemd-run and a running systemd user manager";
 type Ticket = { v: 1; nonce: string; version: string };
-type Identity = { pid: number; birth: string };
+type Identity = { pid: number; birth: string; launch: string };
 type Frame = Record<string, unknown>;
 export type ManagerChild = ChildProcess | ManagerUnit;
 
@@ -40,14 +40,24 @@ function readTicket(file: string): Ticket {
   return ticket;
 }
 
-function readIdentity(file: string): Identity {
+function readIdentity(file: string, ticket: Ticket): Identity {
   const id = privateRecord(file) as Identity;
-  if (!Number.isSafeInteger(id?.pid) || id.pid <= 0 || typeof id.birth !== "string" || !id.birth) throw new Error("Invalid hosted Manager process identity");
+  if (!Number.isSafeInteger(id?.pid) || id.pid <= 0 || typeof id.birth !== "string" || !id.birth || id.launch !== launchId(ticket)) throw new Error("Invalid hosted Manager process identity");
   return id;
 }
 
-async function native(command: string, args: string[], env = daemonUserServiceEnv()): Promise<string> {
-  try { return (await exec(command, ["--user", "--no-ask-password", ...args], { env, timeout: 8000, maxBuffer: 16_384 })).stdout.trim(); }
+const launchId = (ticket: Ticket) => createHash("sha256").update(ticket.nonce).digest("hex");
+
+function processGroup(pid: number): string | undefined {
+  return /^0::(\/[^\r\n]*)$/m.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1];
+}
+
+export async function assertManagerUserService(): Promise<void> {
+  await native("systemctl", ["show-environment"]);
+}
+
+async function native(command: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000): Promise<string> {
+  try { return (await exec(command, ["--user", "--no-ask-password", ...args], { env, timeout, maxBuffer: 16_384 })).stdout.trim(); }
   catch (error) {
     const text = (error as { stdout?: string }).stdout?.trim();
     if (command === "systemctl" && args[0] === "show" && text && /^LoadState=not-found$/m.test(text) && /^ActiveState=inactive$/m.test(text)) return text;
@@ -140,15 +150,29 @@ export class ManagerUnit extends EventEmitter {
 
   async signal(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
     if (!alive(this.id)) return;
-    const observed = await native("systemctl", ["show", "--property=MainPID", "--value", this.where.unit]);
-    if (observed !== String(this.pid) || !alive(this.id)) throw new Error("The hosted Manager unit no longer matches its process record");
+    await this.verifyNative();
     await native("systemctl", ["kill", "--kill-whom=main", `--signal=${signal}`, this.where.unit]);
+  }
+
+  async stopUnit(): Promise<void> {
+    if (!alive(this.id)) return;
+    await this.verifyNative();
+    await native("systemctl", ["stop", this.where.unit], undefined, 90_000);
+    if (alive(this.id)) throw new Error("The hosted Manager unit did not confirm exit");
   }
 
   async observations(): Promise<Frame[]> {
     const reply = await this.request({ kind: "hello" });
-    if (reply.v !== 1 || reply.version !== this.version || !Array.isArray(reply.observations)) throw new Error("The hosted Manager did not confirm its generation");
+    if (reply.v !== 1 || reply.version !== this.version || reply.launch !== this.id.launch || !Array.isArray(reply.observations)) throw new Error("The hosted Manager did not confirm its generation");
     return reply.observations as Frame[];
+  }
+
+  async verifyNative(): Promise<void> {
+    const state = await native("systemctl", ["show", "--property=MainPID,ControlGroup,Transient", this.where.unit]);
+    const properties = new Map(state.split("\n").map(row => { const at = row.indexOf("="); return [row.slice(0, at), row.slice(at + 1)]; }));
+    const group = properties.get("ControlGroup");
+    if (!group || properties.get("Transient") !== "yes" || properties.get("MainPID") !== String(this.pid) || !alive(this.id) || processGroup(this.pid) !== group)
+      throw new Error("systemd did not confirm the hosted Manager unit's process and cgroup");
   }
 
   async readyInstance(): Promise<string> {
@@ -165,7 +189,7 @@ export class ManagerUnit extends EventEmitter {
   release(): void { this.connected = false; clearInterval(this.watch); }
 }
 
-export async function findManagerUnit(home: string, space: string, paths: DaemonPaths): Promise<ManagerUnit | undefined> {
+export async function findManagerUnit(home: string, space: string, paths: DaemonPaths, reap = true): Promise<ManagerUnit | undefined> {
   let where = locations(home, space, paths);
   if (!lstatSync(where.file, { throwIfNoEntry: false })) return;
   const ticket = readTicket(where.file);
@@ -173,13 +197,14 @@ export async function findManagerUnit(home: string, space: string, paths: Daemon
   const deadline = Date.now() + 10_000;
   do {
     if (lstatSync(where.identity, { throwIfNoEntry: false })) {
-      const id = readIdentity(where.identity);
+      const id = readIdentity(where.identity, ticket);
       if (alive(id)) return new ManagerUnit(where, ticket, id);
     }
     const state = await native("systemctl", ["show", "--property=LoadState,ActiveState", where.unit]);
     if (/^ActiveState=(inactive|failed)$/m.test(state)) {
       // Recheck identity after the native lookup; the launch may have reported in the meantime.
-      if (existsSync(where.identity) && alive(readIdentity(where.identity))) continue;
+      if (existsSync(where.identity) && alive(readIdentity(where.identity, ticket))) continue;
+      if (!reap) return;
       if (existsSync(where.socket)) { checkSocket(where.socket); rmSync(where.socket); }
       rmSync(where.identity, { force: true });
       rmSync(where.file);
@@ -191,7 +216,7 @@ export async function findManagerUnit(home: string, space: string, paths: Daemon
 }
 
 export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv): Promise<ManagerUnit> {
-  await native("systemctl", ["show-environment"]);
+  await assertManagerUserService();
   const ticket: Ticket = { v: 1, nonce: randomBytes(32).toString("hex"), version };
   const where = locations(home, space, paths, ticket);
   if (lstatSync(where.file, { throwIfNoEntry: false })) throw new Error("A hosted Manager unit record is already present");
@@ -202,7 +227,7 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
     ...entries.map(([key]) => `--setenv=${key}`), "--", ...[node, ...args, "--supervised-linux-manager", where.unit].map(value => value.replaceAll("$", "$$$$"))], childEnv);
   const deadline = Date.now() + 20_000;
   do {
-    if (existsSync(where.identity)) return new ManagerUnit(where, ticket, readIdentity(where.identity));
+    if (existsSync(where.identity)) return new ManagerUnit(where, ticket, readIdentity(where.identity, ticket));
     await pause(50);
   } while (Date.now() < deadline);
   throw new Error("The hosted Manager unit did not publish its process identity");
@@ -218,7 +243,7 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   const pending = new Map<unknown, import("node:net").Socket>();
   const sockets = new Set<import("node:net").Socket>();
   let receive: ((frame: unknown) => void) | undefined;
-  let parent: Identity | undefined;
+  let parent: Pick<Identity, "pid" | "birth"> | undefined;
   const answer = (socket: import("node:net").Socket, frame: object) => socket.end(`${JSON.stringify(frame)}\n`);
   const server = createServer(socket => {
     if (sockets.size >= 64) { socket.destroy(); return; }
@@ -226,16 +251,19 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
     socket.once("close", () => sockets.delete(socket));
     socket.on("error", () => {});
     void (async () => {
-      const owner = readLifetimeRecord(paths.lock);
       const peer = localPeerCredentials(socket);
-      if (peer.uid !== process.geteuid!() || peer.pid !== owner?.pid || !owner.start || processBirth(peer.pid) !== owner.start) return socket.destroy();
+      if (peer.uid !== process.geteuid!()) return socket.destroy();
       const request = await readFrame(socket, 1000);
-      const current = readLifetimeRecord(paths.lock);
-      if (current?.pid !== owner.pid || current.start !== owner.start || request?.v !== 1 || request.nonce !== ticket.nonce || !request.frame || typeof request.frame !== "object") return socket.destroy();
-      if (parent && (parent.pid !== owner.pid || parent.birth !== owner.start)) receive?.({ kind: "machine-supervisor-changed" });
-      parent = { pid: owner.pid, birth: owner.start };
+      if (request?.v !== 1 || request.nonce !== ticket.nonce || !request.frame || typeof request.frame !== "object") return socket.destroy();
       const frame = request.frame as Frame;
-      if (frame.kind === "hello") return answer(socket, { v: 1, version, observations: [...observations.values()] });
+      const owner = readLifetimeRecord(paths.lock);
+      const daemon = peer.pid === owner?.pid && owner.start && processBirth(peer.pid) === owner.start;
+      if (!daemon && frame.kind !== "machine-agents") return socket.destroy();
+      if (daemon && owner?.start) {
+        if (parent && (parent.pid !== owner.pid || parent.birth !== owner.start)) receive?.({ kind: "machine-supervisor-changed" });
+        parent = { pid: owner.pid, birth: owner.start };
+      }
+      if (frame.kind === "hello") return answer(socket, { v: 1, version, launch: launchId(ticket), observations: [...observations.values()] });
       if (frame.kind === "stop") { answer(socket, { ok: true }); setImmediate(() => process.emit("SIGTERM", "SIGTERM")); return; }
       if (!receive || typeof frame.attemptId !== "string" || pending.has(frame.attemptId)) return socket.destroy();
       pending.set(frame.attemptId, socket);
@@ -247,7 +275,7 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   await once(server, "listening");
   chmodSync(where.socket, 0o600);
   server.unref();
-  writeSecretFileAtomic(where.identity, JSON.stringify({ pid: process.pid, birth }));
+  writeSecretFileAtomic(where.identity, JSON.stringify({ pid: process.pid, birth, launch: launchId(ticket) }));
   return {
     send(frame: object) {
       const { attemptId, kind } = frame as Frame;

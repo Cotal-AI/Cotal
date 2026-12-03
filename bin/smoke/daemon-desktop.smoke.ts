@@ -260,6 +260,9 @@ try {
     output: skewOutput });
   check("status-watch streams the compatible service's actual version", skewFrames[0]?.event === "status" && skewFrames[0]?.result.version === "0.0.0-test-skew");
   daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", peerUid: (sock) => peerCredentials(sock).uid });
+  daemon.generationPending(version, "The old service cannot activate. Run `cotal daemon restart`.");
+  const pending = await request({ op: "status" });
+  check("desktop status does not expose a terminal instruction in generation state", !JSON.stringify(pending.result.generation).includes("cotal daemon restart"));
   const beforeRegister = daemon.counters.framesDecoded;
   const skew = await request({ op: "register", space: "test" });
   check("compatible service decides whether to register", skew.ok === true || skew.error.code !== "VERSION_MISMATCH");
@@ -282,6 +285,8 @@ try {
       const req = JSON.parse(buf.slice(0, nl)) as { id: string; op: string };
       if (req.op === "status-watch") {
         sock.end(`${JSON.stringify({ v: 1, id: req.id, ok: false, error: { code: "UNKNOWN_OP", message: 'unknown op "status-watch"' } })}\n`);
+      } else if (req.op === "spaces") {
+        sock.end(`${JSON.stringify({ v: 1, id: req.id, ok: false, error: { code: "UNKNOWN_FIELD", message: 'unknown request field "refresh"' } })}\n`);
       } else if (req.op === "status") {
         sock.end(`${JSON.stringify({ v: 1, id: req.id, ok: true, result: { state: "ready", protocol: 1, version: "0.164.15", pid: process.pid, startedAt: new Date().toISOString(), uptimeMs: 10, managers: [], agents: [] } })}\n`);
       }
@@ -290,6 +295,8 @@ try {
   await new Promise<void>((resolve) => oldServer.listen(paths.socket, () => resolve()));
   chmodSync(paths.socket, 0o600);
   try {
+    const unknownField = await request({ op: "spaces", refresh: true });
+    check("a compatible service that lacks a requested field returns a plain refusal", unknownField.error?.code === "UNKNOWN_OP" && unknownField.error.message === "The running background service does not support this action.");
     const unknownOpReply = await request({ op: "status-watch" });
     check(
       "pre-status-watch daemon reports only the unsupported operation",

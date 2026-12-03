@@ -1,10 +1,23 @@
-import { readFileSync, realpathSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 export interface ExecutionIdentity {
   readonly logicalEntry: string;
   readonly loadedEntry: string;
   readonly launchEntry?: string;
+  readonly hostedManagerHome?: string;
+}
+
+function privateHostedRuntime(home: string, loaded: string): boolean {
+  if (process.platform !== "linux" || !isAbsolute(home) || realpathSync.native(home) !== home) return false;
+  const store = join(home, "daemon", "app-manager-runtimes");
+  const [hash, name, extra] = relative(store, loaded).split(sep);
+  if (!hash || !/^[a-f0-9]{64}$/.test(hash) || name !== "runtime" || extra !== undefined) return false;
+  for (const dir of [home, join(home, "daemon"), store, join(store, hash)]) {
+    const info = lstatSync(dir);
+    if (!info.isDirectory() || info.uid !== process.geteuid!() || (info.mode & 0o777) !== 0o700) return false;
+  }
+  return true;
 }
 
 /** Process-local identity supplied by the built-ins bootstrap, never inherited from the environment. */
@@ -24,7 +37,8 @@ export function executionIdentity(): ExecutionIdentity | undefined {
   if (logical !== loaded) {
     const rel = relative(join(dirname(dirname(logical)), ".cotal-generations"), loaded);
     const parts = rel.split(sep);
-    if (isAbsolute(rel) || parts.length !== 2 || !/^[a-f0-9]{32}$/.test(parts[0]!) || parts[1] !== "cotal-ai")
+    if ((isAbsolute(rel) || parts.length !== 2 || !/^[a-f0-9]{32}$/.test(parts[0]!) || parts[1] !== "cotal-ai") &&
+        (typeof record.hostedManagerHome !== "string" || !privateHostedRuntime(record.hostedManagerHome, loaded)))
       throw new Error("loaded execution identity is outside the owning generation store");
   }
   if (record.launchEntry !== undefined && (!isAbsolute(record.launchEntry) || realpathSync.native(record.launchEntry) !== record.logicalEntry)) throw new Error("execution launch route differs from logical entry");

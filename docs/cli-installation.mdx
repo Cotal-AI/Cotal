@@ -486,8 +486,10 @@ when the package closure is current and the daemon already runs that version wit
 Managers answering. It does not ask to stop those agents or restart the daemon in that case.
 When the update may change the package closure or restart the global installation, it checks all
 active hosted Managers before reconciliation, even with `--space`.
-It pins each status request to its instance and refuses unreadable custody or a non-answering
-Manager. A hosted `legacy` Manager with running agents blocks update because restarting it would
+It pins each status request for a Manager that cannot be retained to its instance and refuses
+unreadable custody or a non-answering Manager. On Linux, an installed service that supports
+retention can update with running agents, including through `cotal update --self` and automatic
+updates. An older hosted Manager with running agents blocks a restart because restarting it would
 end them. The refusal names agents from the Manager's status and gives `cotal stop <name>` and
 `cotal ps` commands pinned to their Manager instance and space. The list command requires admin
 scope on user-auth spaces. Save their work and stop them, then rerun the same update command,
@@ -499,7 +501,7 @@ does not recover before the deadline, restore its connection and run `cotal upda
 Reconciliation still requires a fresh status answer from each pinned Manager.
 After reconciliation, update waits up to 120 seconds
 for the matching daemon version and the previously active hosted spaces to report answering
-Managers. When the daemon version differs, update prepares every hosted child through the local
+Managers. On services without retention, update prepares every hosted child through the local
 preservation guard before restarting the recorded native service. A refused preparation leaves
 the occupied Managers running.
 

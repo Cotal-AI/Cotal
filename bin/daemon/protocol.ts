@@ -127,6 +127,7 @@ export interface DaemonUpdateStatus {
 }
 
 export interface DaemonStatus {
+  readonly hostedHandoff?: true;
   readonly vitals?: import("@cotal-ai/manager").ComputerVitals;
   readonly vitalsError?: string;
   readonly computer?: string;

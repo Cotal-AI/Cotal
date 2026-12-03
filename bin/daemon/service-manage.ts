@@ -15,6 +15,7 @@ import { withAppMutation } from "./agent-app-admission.js";
 import { queryDaemon, type QueryOptions } from "./client.js";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartWindowsInstalled } from "./install.js";
+import { offlineHostedAgents } from "./manager-unit-offline.js";
 import { nativeRun } from "./install-native-run.js";
 
 export interface ServiceLine {
@@ -109,21 +110,24 @@ function listedAgents(status: StatusBody): ServiceLine[] | null {
   return uniqueLines(lines);
 }
 
-async function readAgentLines(paths: DaemonPaths, opts: Peer): Promise<ServiceLine[] | undefined> {
+async function readAgentLines(paths: DaemonPaths, opts: Peer, home?: string): Promise<ServiceLine[] | undefined> {
   try {
     const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
     if (!reply.ok) return undefined;
     const names = listedAgents(reply.result);
     return names === null ? undefined : names;
   } catch (error) {
-    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return [];
+    if (error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) {
+      try { return listedAgents({ agents: await offlineHostedAgents(paths, home) }) ?? undefined; }
+      catch { return undefined; }
+    }
     return undefined;
   }
 }
 
 /** Lines Stop shows. Undefined when that list cannot be read. */
-export async function runningAgentNames(paths: DaemonPaths, opts: Peer): Promise<ServiceLine[] | undefined> {
-  return readAgentLines(paths, opts);
+export async function runningAgentNames(paths: DaemonPaths, opts: Peer, home?: string): Promise<ServiceLine[] | undefined> {
+  return readAgentLines(paths, opts, home);
 }
 
 function sameIds(live: readonly ServiceLine[], expected: readonly string[]): boolean {
@@ -183,7 +187,10 @@ export async function servicePortrait(paths: DaemonPaths, home: string | undefin
     const lines = listedAgents(reply.result);
     return portraitOf(identity, "running", versionOf(reply.result.version) ?? installed, lines);
   } catch (error) {
-    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return portraitOf(identity, "stopped", installed, []);
+    if (error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) {
+      const lines = await readAgentLines(paths, opts, home);
+      return portraitOf(identity, lines === undefined ? "unknown" : "stopped", installed, lines ?? null);
+    }
     return portraitOf(identity, "unknown", installed, null);
   }
 }
@@ -383,7 +390,7 @@ export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, 
 }
 
 async function restartLocked(paths: DaemonPaths, home: string | undefined, opts: Peer, expected: readonly string[]): Promise<Listed | { state: "restarted"; unit: string }> {
-  const live = await readAgentLines(paths, opts);
+  const live = await readAgentLines(paths, opts, home);
   if (live === undefined) throw unread("restarted");
   if (!sameIds(live, expected)) return listed(live);
   const identity = claimedIdentity(paths, home);
@@ -413,7 +420,15 @@ async function removeUnconfirmed(paths: DaemonPaths, home: string | undefined): 
 
 /** Remove this installation's service after the window has shown what stops and what stays. */
 export async function removeDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
-  if (req.confirm !== true) return withAppMutation(paths, () => removeUnconfirmed(paths, home));
+  if (req.confirm !== true) return withAppMutation(paths, async () => {
+    const identity = claimedIdentity(paths, home);
+    if (typeof identity !== "string" && identity.same) {
+      const lines = await readAgentLines(paths, opts, home);
+      if (lines === undefined) throw unread("removed");
+      if (lines.length) return listed(lines);
+    }
+    return removeUnconfirmed(paths, home);
+  });
   const portrait = await servicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") return { state: "absent" };
@@ -422,7 +437,7 @@ export async function removeDesktopService(req: Confirmed, paths: DaemonPaths, h
   if (portrait.availability === "unknown" || portrait.lines === null) throw unread("removed");
   if (!sameIds(portrait.lines, req.agents ?? [])) return listed(portrait.lines);
   return withAppMutation(paths, () => withServiceLock(paths, async () => {
-    const fresh = await readAgentLines(paths, opts);
+    const fresh = await readAgentLines(paths, opts, home);
     if (fresh === undefined) throw unread("removed");
     if (!sameIds(fresh, req.agents ?? [])) return listed(fresh);
     const identity = claimedIdentity(paths, home);

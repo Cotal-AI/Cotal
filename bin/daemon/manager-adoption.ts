@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
-import { writeSecretFileAtomic } from "@cotal-ai/core";
 import type { DaemonPaths } from "./endpoint.js";
 import { readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
-import { findManagerUnit, ManagerUnit } from "./manager-unit.js";
+import { assertManagerUserService, findManagerUnit, ManagerUnit } from "./manager-unit.js";
+
+export const withdrawalFile = (intent: string) => `${intent}.withdrawn`;
 
 type Adoption = {
   home: string;
@@ -19,17 +20,25 @@ export async function attachHostedManagerUnit(deps: Adoption, space: string, exi
   const { home, version, paths, live, intent, exited, ready } = deps;
   const unit = await findManagerUnit(home, space, paths);
   if (!unit) return false;
+  if (existsSync(withdrawalFile(intent(space)))) {
+    try { await unit.stopUnit(); } finally { unit.release(); }
+    return false;
+  }
+  let instanceId: string;
+  try {
+    await unit.verifyNative();
+    instanceId = await unit.readyInstance();
+    const cleanup = readManagerCleanup(home, space);
+    if (!existsSync(intent(space)) || existsSync(withdrawalFile(intent(space))) || cleanup?.phase !== "hosted" || cleanup.instanceId !== instanceId || !unit.connected)
+      throw new Error("The retained hosted Manager has no matching hosting intent and cleanup record");
+  } catch (error) { unit.release(); throw error; }
+  if (live.get(space)?.child) { unit.release(); return true; }
   const l: Live = existing ?? { view: { space, state: "starting", restarts: 0 }, stopping: false, failures: 0 };
   l.child = unit;
   l.view = { ...l.view, state: "starting", pid: unit.pid, managerVersion: unit.version, retained: unit.version !== version };
   live.set(space, l);
-  l.exited = new Promise(resolve => unit.once("exit", () => { resolve(); exited(l); }));
-  const instanceId = await unit.readyInstance();
-  const cleanup = readManagerCleanup(home, space);
-  if (cleanup?.phase !== "hosted" || cleanup.instanceId !== instanceId) throw new Error("The retained hosted Manager has no matching cleanup record");
+  l.exited = new Promise(resolve => unit.once("exit", () => { resolve(); if (l.child === unit) exited(l); }));
   l.view = { ...l.view, instanceId };
-  const file = intent(space);
-  if (!existsSync(file)) writeSecretFileAtomic(file, JSON.stringify({ v: 1, space }));
   await ready(l, instanceId);
   return true;
 }
@@ -42,10 +51,11 @@ export async function attachHostedManagerUnits(spaces: string[], attach: (space:
 }
 
 export async function verifyHostedHandoff(live: Map<string, Live>, blocked: Map<string, string>): Promise<boolean> {
+  await assertManagerUserService();
   await Promise.all([...live.values()].flatMap(l => [l.starting, l.stopTask, l.healthTask]));
   if (blocked.size) throw new Error("a retained Manager could not be verified; the service will retry without stopping it");
   const children = [...live.values()].flatMap(l => l.child ? [l.child] : []);
   if (!children.every(child => child instanceof ManagerUnit)) return false;
-  await Promise.all(children.map(child => child.observations()));
+  await Promise.all(children.map(async child => { await child.verifyNative(); await child.observations(); }));
   return true;
 }

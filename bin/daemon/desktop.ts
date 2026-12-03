@@ -266,7 +266,7 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
     const started = await startInstalled(paths, home, undefined, undefined, true);
     return { state: "start-requested", unit: started.unit };
   }
-  const asked = await runningAgentNames(paths, opts);
+  const asked = await runningAgentNames(paths, opts, home);
   if (asked === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read, so the background service was not stopped");
   const ids = asked.map(line => line.id);
   if (ids.length || req.confirm === true) {
@@ -274,7 +274,7 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
     const same = named !== undefined && named.length === ids.length && named.every((id, index) => id === ids[index]);
     if (req.confirm !== true || !same) return confirmLines(asked);
   }
-  const fresh = await runningAgentNames(paths, opts);
+  const fresh = await runningAgentNames(paths, opts, home);
   if (fresh === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the running agents could not be read again, so the background service was not stopped");
   const freshIds = fresh.map(line => line.id);
   const unchanged = freshIds.length === ids.length && freshIds.every((id, index) => id === ids[index]);
@@ -282,7 +282,7 @@ async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" 
   let locked: ServiceLine[] | undefined;
   try {
     const stopped = await stopInstalled(paths, home, freshIds, async () => {
-      const next = await runningAgentNames(paths, opts);
+      const next = await runningAgentNames(paths, opts, home);
       locked = next;
       return next?.map(line => line.id);
     });
@@ -519,7 +519,7 @@ async function desktopLogout(
   }
   const reply = await exchangeDesktopRequest(client, req);
   if (!reply.ok) {
-    if (reply.error.code === "UNKNOWN_OP" && process.platform === "linux") return desktopUnsupported();
+    if (unsupportedDesktopRequest(reply.error.code)) return desktopUnsupported();
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
   }
   return "result" in reply
@@ -528,25 +528,28 @@ async function desktopLogout(
 }
 
 function desktopProtocolMatches(status: import("./protocol.js").DaemonStatus, version: string): boolean {
-  return status.version === version || (process.platform === "linux" && status.protocol === DAEMON_PROTOCOL_VERSION);
+  return process.platform === "linux" || status.version === version;
 }
 
 function desktopUnsupported() {
   return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", message: "The running background service does not support this action." } };
 }
 
+const unsupportedDesktopRequest = (code: string): boolean => process.platform === "linux" && ["UNKNOWN_OP", "UNKNOWN_FIELD", "BAD_FIELD", "BAD_VERSION"].includes(code);
+
 function desktopReply(reply: DaemonResponse) {
-  return !reply.ok && reply.error.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { ...reply, event: "result" };
+  return !reply.ok && unsupportedDesktopRequest(reply.error.code) ? desktopUnsupported() : { ...reply, event: "result" };
 }
 
 function desktopActivation(status: import("./protocol.js").DaemonStatus, version: string) {
   const generation = status.generation;
-  if (process.platform !== "linux" || status.protocol !== DAEMON_PROTOCOL_VERSION || status.version === version) return {};
+  if (process.platform !== "linux") return {};
+  const compatible = status.protocol === DAEMON_PROTOCOL_VERSION && status.version !== version;
   const pending = generation?.installed === version && /^waiting for \d+ seat\(s\) on /.test(generation.waiting);
-  return { compatibleServiceVersion: true, ...(pending ? {
-    generation: { ...generation, waiting: "The background service will switch to the new version after the running agents finish." },
-    serviceActivationPending: true,
-  } : {}) };
+  return { ...(compatible ? { compatibleServiceVersion: true } : {}), ...(generation ? {
+    generation: { installed: generation.installed, running: generation.running,
+      waiting: pending ? "The background service will switch to the new version after the running agents finish." : "The background service is checking the installed version." },
+  } : {}), ...(pending ? { serviceActivationPending: true } : {}) };
 }
 
 /** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */
@@ -649,7 +652,7 @@ async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid"
             seenFirst = true;
             clearTimeout(initialTimer);
             if (!frame.ok) {
-              if (frame.error.code === "UNKNOWN_OP") finish(undefined, { kind: "unknown-op" });
+              if (frame.error.code === "UNKNOWN_OP" || unsupportedDesktopRequest(frame.error.code)) finish(undefined, { kind: "unknown-op" });
               else finish(undefined, { kind: "refused", frame });
               return;
             }
@@ -851,12 +854,12 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     }
     if (req.op === "login") {
       const result = await loginViaDaemon({ ...client, idp: req.idp, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
-      emit(!result.ok && result.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { v: 1, event: "result", ...result });
+      emit(!result.ok && unsupportedDesktopRequest(result.code) ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
     emit(desktopReply(await exchangeDesktopRequest(client, req)));
   } catch (e) {
-    if (process.platform === "linux" && e instanceof CommandFailure && e.native?.code === "UNKNOWN_OP") { emit(desktopUnsupported()); return; }
+    if (e instanceof CommandFailure && e.native && unsupportedDesktopRequest(e.native.code)) { emit(desktopUnsupported()); return; }
     // The app's Disk full screen. A service that is not running yet cannot report it in its status.
     if (isDiskFull(e)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "DISK_FULL", message: "This computer's disk is full, so Cotal could not save what it needs. Free up space, then check again." } });
