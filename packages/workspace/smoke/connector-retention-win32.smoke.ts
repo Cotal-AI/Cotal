@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -155,14 +155,39 @@ try {
     await cell("W6 the Windows advisory lock token is still undefined", () => {
       assert.equal(processStartToken(pid), undefined);
     });
-    await cell("W7 a process keeps its imported root when it writes a different copy", async () => {
+    await cell("W7 same-Manager launch stays on the original root", async () => {
       const selected = seed();
       assert.equal(workspace.pinConnectorConfig(), selected);
+      const original = reserve("original-seat", selected);
       const copy = await mutate();
       assert.notEqual(copy, selected);
       assert.equal(workspace.connectorConfigDir(), selected);
       assert.equal(contents(selected), "original");
       assert.equal(contents(copy), "new");
+      const later = reserve("same-manager-seat", selected);
+      assert.equal(later.record.root, selected);
+      if (native) {
+        const module = new URL("../src/connector-retention.ts", import.meta.url).href;
+        const fresh = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+          Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), {
+            value: Object.freeze({ logicalEntry: ${JSON.stringify(entry)}, loadedEntry: ${JSON.stringify(entry)} }),
+          });
+          const workspace = await import(${JSON.stringify(module)});
+          const root = workspace.pinConnectorConfig();
+          const holder = workspace.retainConnectorSeat("fresh-manager", "fresh-seat");
+          if (!holder.active) throw new Error("fresh seat did not reserve a holder");
+          console.log(JSON.stringify(root));
+          holder.ended();
+        `], { encoding: "utf8", timeout: 30_000, windowsHide: true });
+        assert.equal(fresh.status, 0, fresh.stderr);
+        assert.equal(JSON.parse(fresh.stdout), copy);
+        assert.equal(contents(selected), "original");
+        console.log("PASS W7 native fresh-Manager launch selected the repaired root (1 check)");
+      } else {
+        console.log("UNRUN W7 native fresh-Manager launch: Windows required");
+      }
+      original.hold.ended();
+      later.hold.ended();
     });
   } finally { child.kill(); await exited; }
 } finally {
