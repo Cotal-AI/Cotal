@@ -139,6 +139,7 @@ try {
         workspace.pruneRetainedConnectorConfig([]);
         assert.equal(contents(selected), "original");
       } finally { hold.ended(); }
+      writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.0","bin":{"cotal":"./dist/cotal.js"}}');
     });
     await cell("W5 a writable retained root is refused before a write", () => {
       const selected = seed();
@@ -185,6 +186,15 @@ try {
       assert.equal(contents(copy), "new");
       const later = reserve("same-manager-seat", selected);
       assert.equal(later.record.root, selected);
+      await cell("W9 an in-place package version change does not lose the Manager pin", () => {
+        const previous = readFileSync(metadata);
+        writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.1","bin":{"cotal":"./dist/cotal.js"}}');
+        try {
+          assert.equal(workspace.connectorConfigDir(), selected);
+          const next = reserve("seat-after-package-replacement", selected);
+          try { assert.equal(next.record.root, selected); } finally { next.hold.ended(); }
+        } finally { writeFileSync(metadata, previous); }
+      });
       if (native) {
         const module = new URL("../src/connector-retention.ts", import.meta.url).href;
         const fresh = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `

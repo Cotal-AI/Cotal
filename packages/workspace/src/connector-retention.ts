@@ -644,7 +644,10 @@ export function connectorConfigDir(): string {
  *  XDG_CONFIG_HOME at a stage reads the stage, never the live pin. */
 let processPin: { readonly set: string; readonly root: string; holder?: string } | undefined;
 function pinnedRoot(id: { path: string }): string | undefined {
-  return processPin && processPin.set === id.path ? processPin.root : undefined;
+  if (!processPin) return;
+  if (processPin.set === id.path) return processPin.root;
+  // npm replaces the Windows package manifest in place while the Manager keeps its loaded graph.
+  if (process.platform === "win32" && dirname(processPin.set) === dirname(id.path)) return processPin.root;
 }
 
 /** The unpublished working copy a parent connector writer handed this child. A child that reads another config
