@@ -328,7 +328,16 @@ Send text and images, stop a running turn, or answer an approval through the age
 
 Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
 
-On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP connection status and selected applied settings without starting a model turn. These reads do not include MCP configuration, credential data, or raw native errors. Context token counts and cost remain on `usage`. The structured seat does not report native rate limits. Interactive seats do not serve these native reads.
+On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP
+connection status and selected applied settings without starting a model turn. MCP rows can show the
+reported transport, but omit server configuration, credential data and raw native errors. Context
+token counts and cost remain on `usage`. The structured seat does not report native rate limits.
+Interactive seats do not serve these native reads.
+
+Use **Refresh** in **MCP servers** after a native registration change. Claude Code 2.1.332 can return
+an updated list on request without sending a change notice. It can also keep reporting **Connected**
+after a stdio server exits, even on a fresh read. Check the server on its host when diagnosing a
+connection. If Claude Code omits a transport, the panel leaves it unlabeled.
 
 MCP stays read-only in Cloud Session. Claude Code 2.1.332 reconnects by server name. The native
 request cannot check that the name still refers to the registration the owner inspected, even
