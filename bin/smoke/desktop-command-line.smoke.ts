@@ -1,12 +1,13 @@
 /** The app moves the shell installer's `cotal` launcher onto its own command (one Cotal per computer). */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
-import { adoptInstallerCommand, installerRoot } from "../daemon/desktop-command-line.js";
+import { adoptInstallerCommand, installerRoot, observeService } from "../daemon/desktop-command-line.js";
+import { startupRecoveryParkedReceiptFile } from "../daemon/startup-recovery.js";
 
 if (process.platform === "win32") skipSuite("desktop-command-line smoke: POSIX launchers only");
 
@@ -45,9 +46,10 @@ try {
     const dir = home("moved", copy);
     const launcher = join(dir, ".local", "bin", "cotal");
     assert.equal(installerRoot(launcher), copy);
-    assert.deepEqual(adoptInstallerCommand(dir, app, join(root, "elsewhere", "dist", "cotal.js")), { state: "moved", launcher });
+    assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(root, "elsewhere", "dist", "cotal.js") }), { state: "moved", launcher });
     assert.ok(lstatSync(launcher).isSymbolicLink());
     assert.equal(readlinkSync(launcher), app);
+    assert.deepEqual(readdirSync(join(dir, ".local", "bin")), ["cotal"], "no staged file is left behind");
     assert.deepEqual(adoptInstallerCommand(dir, app, undefined), { state: "app" }, "a moved launcher is the app's");
     cases++;
   }
@@ -56,7 +58,7 @@ try {
     const dir = home("service", copy);
     const launcher = join(dir, ".local", "bin", "cotal");
     const before = readFileSync(launcher, "utf8");
-    assert.deepEqual(adoptInstallerCommand(dir, app, join(copy, "lib", "node_modules", "cotal-ai", "dist", "cotal.js")), { state: "service-runs-from-copy", launcher });
+    assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(copy, "lib", "node_modules", "cotal-ai", "dist", "cotal.js") }), { state: "service-runs-from-copy", launcher });
     assert.equal(readFileSync(launcher, "utf8"), before, "the launcher stays while the service runs from that copy");
     cases++;
   }
@@ -76,8 +78,35 @@ try {
     assert.equal(readlinkSync(join(dir, ".local", "bin", "cotal")), npmEntry, "a launcher this installer did not write is left alone");
     cases++;
   }
+  {
+    // A service record that is mid-change (here a receipt parked by startup recovery) decides nothing.
+    const state = join(root, "busy-state");
+    mkdirSync(state);
+    writeFileSync(startupRecoveryParkedReceiptFile({ state }), "{}");
+    const service = observeService({ state });
+    assert.deepEqual(service, { busy: true });
+    assert.deepEqual(readdirSync(state), ["service-startup-recovery.json"], "observing the service changes nothing");
+    const dir = home("busy", join(root, "busy-share", "cotal"));
+    const launcher = join(dir, ".local", "bin", "cotal");
+    const before = readFileSync(launcher, "utf8");
+    assert.deepEqual(adoptInstallerCommand(dir, app, service), { state: "service-busy", launcher });
+    assert.equal(readFileSync(launcher, "utf8"), before);
+    cases++;
+  }
+  {
+    // The installer recorded its folder through a symlink, and the service entry names a path that
+    // does not exist yet: both sides resolve the same way, so the service still counts as the copy's.
+    mkdirSync(join(root, "physical", "cotal"), { recursive: true });
+    symlinkSync(join(root, "physical"), join(root, "alias"));
+    const copy = join(root, "alias", "cotal");
+    const dir = home("alias", copy);
+    const launcher = join(dir, ".local", "bin", "cotal");
+    assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(copy, "lib", "missing", "cotal.js") }), { state: "service-runs-from-copy", launcher });
+    assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(root, "physical", "cotal", "lib", "missing", "cotal.js") }), { state: "service-runs-from-copy", launcher });
+    cases++;
+  }
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
-assert.equal(cases, 5);
+assert.equal(cases, 7);
 console.log(`desktop-command-line smoke: ${cases} cases passed`);

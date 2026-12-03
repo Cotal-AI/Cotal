@@ -10,7 +10,7 @@ import { loadIdpSession, normalizeIdpUrl, signedInMachineAccounts } from "@cotal
 import { daemonConnectionLost, loginViaDaemon, updateViaDaemon, openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal } from "./endpoint.js";
 import { applyInstall, installationOwner, installedDaemonIdentity, personStopped, planUninstall, preflightInstalledDaemon, startInstalled, stopInstalled } from "./install.js";
-import { InvalidServiceReceipt, readReceipt } from "./install-receipt.js";
+import { InvalidServiceReceipt } from "./install-receipt.js";
 import { manageDesktopService, runningAgentNames, type ServiceLine } from "./service-manage.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { canFixOwnedEntryModeOnPlatform, runStoppedDaemonLogout, type LogoutErrorEnvelope, type LogoutLocalStateDetail, type LogoutLocalStateFile } from "./logout-computer.js";
@@ -22,7 +22,7 @@ import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
-import { adoptInstallerCommand, linuxAppCommand } from "./desktop-command-line.js";
+import { adoptInstallerCommand, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import { withAppMutation } from "./agent-app-admission.js";
@@ -119,7 +119,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if ((o.confirm === true) !== (o.agents !== undefined)) throw new Error("invalid removal confirmation");
     return o.confirm === true ? { op: "remove-service", confirm: true, agents: o.agents as string[] } : { op: "remove-service" };
   }
-  if (simple) return { op: o.op as "about" | "status" | "status-watch" | "install" | "log" | "service" | "update-check" | "update-latest" | "start" };
+  if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-check" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status", space: o.space };
@@ -599,9 +599,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (req.op === "command-line") {
       const app = linuxAppCommand();
       if (!app) { emit({ v: 1, event: "result", ok: true, result: { state: "app" } }); return; }
-      const { paths, home } = opts.resolveTarget();
-      const serviceEntry = readReceipt(paths) ? installedDaemonIdentity(paths, home).installedEntry : undefined;
-      emit({ v: 1, event: "result", ok: true, result: adoptInstallerCommand(homedir(), app, serviceEntry) });
+      emit({ v: 1, event: "result", ok: true, result: adoptInstallerCommand(homedir(), app, observeService(opts.resolveTarget().paths)) });
       return;
     }
     // Answered here, before the service is looked up, so Check now works with it stopped or not set up.

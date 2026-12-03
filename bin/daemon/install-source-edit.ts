@@ -9,12 +9,12 @@ import type { UnitReceipt } from "./install.js";
 import { readReceipt, writeReceipt } from "./install-receipt.js";
 import { assertServiceRepairPair, sourceDigest, validServiceRepairPair, type ServiceRepairPair } from "./service-repair.js";
 
-const editFile = (state: string) => join(state, "service-source-edit.json");
+export const sourceEditFile = (state: string) => join(state, "service-source-edit.json");
 interface SourceEdit extends ServiceRepairPair { readonly v: 1 }
 
 export function readSourceEdit(state: string): SourceEdit | undefined {
   if (process.platform !== "linux") return undefined;
-  const bytes = readLocalRecordSource(editFile(state), 256 * 1024, true);
+  const bytes = readLocalRecordSource(sourceEditFile(state), 256 * 1024, true);
   if (!bytes) return undefined;
   const edit = JSON.parse(bytes.toString("utf8")) as SourceEdit;
   if (!edit || edit.v !== 1 || !validServiceRepairPair(edit)) throw new CommandFailure("refused", "CONFLICT", "The unfinished background service change could not be verified. Nothing was changed.");
@@ -45,13 +45,13 @@ export function publishSourceEdit(paths: State, receipt: UnitReceipt, previousSo
   if (process.platform !== "linux" || (receipt.mechanism ?? "systemd-user") !== "systemd-user" ||
       !validServiceRepairPair(intent) || Buffer.byteLength(nextSource) > 64 * 1024 || Buffer.byteLength(encoded) > 256 * 1024)
     throw new CommandFailure("refused", "CONFLICT", "The new background service definition could not be verified. Nothing was changed.");
-  writeSecretFileAtomic(editFile(paths.state), encoded);
+  writeSecretFileAtomic(sourceEditFile(paths.state), encoded);
   writeSecretFileAtomic(receipt.unitPath, nextSource);
   const next = { ...receipt, unitSha256: sourceDigest(nextSource) };
   assertSystemdSource(next.unitPath, next.unitSha256);
   writeReceipt(paths, next);
   submitSystemdUnitRegistration("reload", receipt.unit, env);
-  rmSync(editFile(paths.state));
+  rmSync(sourceEditFile(paths.state));
 }
 
 /** Finish an already-published source; never apply an edit interrupted before publication. */
@@ -71,5 +71,5 @@ export function finishSourceEdit(paths: State, home: string | undefined, expecte
   confirmSource(matching);
   if (receipt.unitSha256 !== matching.unitSha256) writeReceipt(paths, matching);
   if (source !== intent.previousSource) confirmRegistration(matching);
-  rmSync(editFile(paths.state));
+  rmSync(sourceEditFile(paths.state));
 }
