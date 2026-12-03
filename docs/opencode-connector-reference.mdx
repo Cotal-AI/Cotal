@@ -17,7 +17,7 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | --- | --- |
 | `mcp` | Configured servers and their native connection state. No endpoints, commands, headers or authentication details. |
 | `extensions` | Plugins reported by the private server and its discovered skills, kept separate. A plugin that fails to load says **Failed to load**. No install catalog, plugin source paths or native error text. |
-| `sessions` | The current seat's own OpenCode session with an opaque ID. On 2.4.3, the owner sees the native title on one line, up to 120 characters. A missing title and 2.0.20 use a generic label. The seat does not enumerate earlier launches, unrelated sessions or other worktrees. |
+| `sessions` | The current seat's own OpenCode session with an opaque ID. The owner sees the native title on one line, up to 120 Unicode code points. A missing title uses a generic label. The seat does not enumerate earlier launches, unrelated sessions or other worktrees. |
 | `history` | Text messages from the listed current session, newest first. It omits tool payloads, reasoning and native IDs. Read `sessions` first and pass its row ID as `resourceId`. The read refuses a running session or a view over the connector's 1,024-record bound. |
 | `accounts` | On a local static-auth seat, credential presence without identity or values. User-auth seats do not serve this kind because the execution host can share one credential profile across owners. An empty inventory does not establish that every provider is signed out. |
 | `rules` | Rules on the current session, without raw matchers or project-wide saved permissions. |
@@ -36,11 +36,11 @@ This dispatcher does not serve limits or hooks. Stop for a running background co
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
-On OpenCode 2.4.3, a change to an MCP connection, skill inventory or configuration in the launch
-directory advances the native controls counter. Changes to rules, goals or listed jobs on the
-launch session also advance it. Renaming, archiving or restoring that session in OpenCode advances
-it too. The hint tells the client to read again and carries no title or other row data. Cotal does
-not offer archive or restore actions.
+Renaming the launch session in OpenCode advances the native controls counter on both supported
+versions. On 2.4.3, changes to MCP connections, skills or configuration in the launch directory,
+and changes to rules, goals, listed jobs or archive state on the launch session also advance it.
+The counter tells the client to read again and carries no title or other row data. Cotal does not
+offer archive or restore actions.
 
 OpenCode 2.4.3 can reload a repaired local plugin without restarting its server. The Extensions view
 refreshes. A managed Cotal seat reattaches to its original native session and history without

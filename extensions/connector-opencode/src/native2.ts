@@ -101,9 +101,10 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
       const session = deps.session();
       const sessionChanged = session && ev.durable?.aggregateID === session &&
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
+          (version !== undefined && ev.type === "session.renamed" && ev.data?.sessionID === session) ||
           (version === "2.4.3" && (ev.type.startsWith("session.revert.") ||
             (ev.data?.sessionID === session &&
-              (ev.type === "session.permissions" || ev.type === "session.archived" || ev.type === "session.unarchived" || ev.type === "session.renamed")))));
+              (ev.type === "session.permissions" || ev.type === "session.archived" || ev.type === "session.unarchived")))));
       const directory = deps.localDirectory?.();
       const local = version === "2.4.3" && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
@@ -128,7 +129,7 @@ function nativeReaders(deps: Deps, header: Header, v243: boolean): Record<Kind, 
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
       return extensions(header, plugins, skills, v243);
     },
-    sessions: async (get) => sessionRows(header, deps, get, v243),
+    sessions: async (get) => sessionRows(header, deps, get),
     rules: async (get) => rules(header, await ownedSession(deps, get, ROUTES.rules[0])),
     settings: async (get) => settings(header, await get(ROUTES.settings[0]), v243),
     accounts: async (get) => accounts(header, await get(ROUTES.accounts[0])),
@@ -219,11 +220,11 @@ function extensions(header: Header, plugins: unknown, skills: unknown, v243: boo
   return [...runtime, ...skillRows].sort(byTitle);
 }
 
-async function sessionRows(header: Header, deps: Deps, get: Get, v243: boolean): Promise<NativeRows["sessions"][]> {
+async function sessionRows(header: Header, deps: Deps, get: Get): Promise<NativeRows["sessions"][]> {
   const row = await ownedSession(deps, get, ROUTES.sessions[0]);
   const clock = object(row.time);
   const updatedAt = time(clock.updated);
-  const title = v243 && typeof row.title === "string" ? oneLine(row.title.replace(/\p{C}+/gu, " "), 120) : "";
+  const title = typeof row.title === "string" ? oneLine(row.title.replace(/\p{C}+/gu, " "), 120) : "";
   return [{
     ...sessionHeader(header, identity(row.id), title || undefined), current: true,
     state: time(clock.archived) !== undefined ? "archived" : deps.running() ? "active" : "saved",

@@ -148,17 +148,21 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
   event({ type: "session.renamed", data: { sessionID: "ses_fixture", title } });
   check(`${version}: a rename needs both launch-session identities`, hints === beforeRename);
   event({ type: "session.renamed", durable: { aggregateID: "ses_fixture", seq: 5 }, data: { sessionID: "ses_fixture", title } });
-  check(`${version}: only 2.4.3 forwards the typed rename`, hints - beforeRename === Number(current));
-  if (!qualified) continue;
+  check(`${version}: only qualified builds forward the typed rename`, hints - beforeRename === Number(qualified));
+  if (!qualified) {
+    check(`${version}: an unqualified build cannot read the session title`,
+      await dispatcher.read({ kind: "sessions", limit: 1 }).then(() => false, () => true));
+    continue;
+  }
   const query = { kind: "sessions", limit: 1 } as const;
   const view = await dispatcher.read(query);
   check(`${version}: the owned session title is bounded, one line and read-only`, view.items.length === 1 &&
-    view.items[0]?.title === (current ? `Owner ${"🧭".repeat(113)}…` : "Current session") && !view.items[0].actions.length &&
+    view.items[0]?.title === `Owner ${"🧭".repeat(113)}…` && !view.items[0].actions.length &&
     AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "sessions", revision: "test-revision-1234", items: view.items }));
   title = undefined;
   const withoutTitle = await dispatcher.read(query);
   check(`${version}: a missing title keeps the same opaque row with a generic label`, withoutTitle.items[0]?.title === "Current session" &&
-    withoutTitle.items[0]?.id === view.items[0]?.id && (withoutTitle.snapshot !== view.snapshot) === current);
+    withoutTitle.items[0]?.id === view.items[0]?.id && withoutTitle.snapshot !== view.snapshot);
 }
 
 async function checkNativePluginStatus(): Promise<void> {
