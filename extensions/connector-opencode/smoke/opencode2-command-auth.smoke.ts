@@ -176,6 +176,32 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     withoutTitle.items[0]?.id === view.items[0]?.id && withoutTitle.snapshot !== view.snapshot);
 }
 
+for (const version of ["2.0.20", "2.4.3"]) {
+  const modern = version === "2.4.3";
+  let title = "Résumé Helper";
+  const { dispatcher } = opencodeNative2({
+    api: async <T>(path: string): Promise<T> => {
+      if (path !== "/api/mcp") throw new Error("unexpected native read");
+      return { data: [
+        { name: "fixture-mcp", title, status: { status: "connected" } },
+        { name: "other-mcp", title: "Stale display title", status: { status: "failed", error: "private error" } },
+      ] } as T;
+    },
+    version, signal: new AbortController().signal, profileOwned: false,
+    session: () => undefined, sessionReady: async () => undefined, running: () => false,
+  });
+  const query = { kind: "mcp", limit: 2 } as const;
+  const view = await dispatcher.read(query);
+  check(`${version}: only a connected 2.4.3 server shows its plain display title separately`,
+    view.items[0]?.title === "fixture-mcp" && view.items[0]?.description === (modern ? title : undefined) &&
+    view.items[1]?.description === undefined && !JSON.stringify(view.items).includes("private error") &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "mcp", revision: "test-revision-1234", items: view.items }));
+  title = "https://private.fixture.invalid/raw";
+  const changed = await dispatcher.read(query);
+  check(`${version}: omitting an unsafe title keeps the registration and ID`, changed.items[0]?.description === undefined &&
+    changed.items[0]?.id === view.items[0]?.id && (changed.snapshot !== view.snapshot) === modern);
+}
+
 async function checkNativePluginStatus(): Promise<void> {
   for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
     let state: { status: "active" | "failed"; error?: string } = { status: "active" };

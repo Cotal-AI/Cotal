@@ -256,7 +256,7 @@ rl.on("line", line => {
   if (request.id === undefined) return;
   const result = request.method === "initialize" ? {
     protocolVersion: request.params.protocolVersion,
-    serverInfo: { name: "native-live-connected", version: "1" },
+    serverInfo: { name: "native-live-connected", version: "1", title: "Local Fixture Service" },
     capabilities: { tools: {} },
   } : request.method === "tools/list" ? { tools: [] } : {};
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
