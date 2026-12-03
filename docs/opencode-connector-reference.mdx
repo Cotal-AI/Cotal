@@ -25,6 +25,10 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | `tasks` | On 2.4.3 only, the current session's goal, direct background subagents, and background commands. Foreground commands and jobs owned by other sessions are excluded. Rows omit objectives, prompts, commands, output, paths, descriptions and native IDs. |
 | `checkpoints` | Saved prompt boundaries in the current idle session, newest first. The same 1,024-record bound applies. A staged revert makes the view unavailable. Rows omit prompt text and native IDs, and do not offer file restore, revert or fork. |
 
+Session-backed reads require the native session to remain at its verified launch directory. If
+OpenCode moves it, those reads refuse until the session returns to that directory. The move does
+not change independent reads such as MCP server status.
+
 Extensions and skills shows OpenCode's reported skill names when they are short, plain labels.
 Otherwise it shows a safe skill ID or a generic label. The command catalog still uses the skill ID.
 The view labels the bundled OpenCode and Report skills **Built in** on both versions, and the bundled
