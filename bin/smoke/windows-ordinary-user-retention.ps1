@@ -18,9 +18,10 @@ if ($AccountSid) {
     if (Get-ChildItem Env: | Where-Object Name -Match '^(GITHUB_|ACTIONS_|RUNNER_|.*TOKEN|.*PASSWORD|.*SECRET)') { throw 'Child environment contains runner or secret variables' }
     $profileDir = [Environment]::GetFolderPath('UserProfile')
     if (-not $profileDir) { throw 'Account profile was not loaded' }
-    $ownerSid = (Get-Acl -LiteralPath $profileDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($ownerSid -ne $AccountSid) { throw "Unexpected profile owner: $ownerSid" }
-    Write-Host "Hosted ordinary account: $($identity.Name), SID $AccountSid; profile $profileDir owned by $ownerSid"
+    $profileKey = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$AccountSid"
+    $registered = [Environment]::ExpandEnvironmentVariables((Get-ItemProperty -LiteralPath $profileKey).ProfileImagePath)
+    if ([IO.Path]::GetFullPath($registered) -ne [IO.Path]::GetFullPath($profileDir)) { throw 'Loaded profile does not match ProfileList for the child SID' }
+    Write-Host "Hosted ordinary account: $($identity.Name), SID $AccountSid; ProfileList confirms $profileDir"
     $who = Join-Path $env:SystemRoot 'System32\whoami.exe'
     $null = Invoke-Cell $who @('/groups')
     $privileges = Invoke-Cell $who @('/priv')
@@ -29,18 +30,48 @@ if ($AccountSid) {
     $uacLabel = if ($uac -eq 0) { 'UAC off' } else { 'UAC enabled' }
     Write-Host "Hosted ordinary account, $uacLabel (EnableLUA=$uac); SeCreateSymbolicLinkPrivilege absent"
 
-    $env:USERPROFILE = $profileDir
-    $env:HOME = $profileDir
-    $env:HOMEDRIVE = [IO.Path]::GetPathRoot($profileDir).TrimEnd('\')
-    $env:HOMEPATH = $profileDir.Substring($env:HOMEDRIVE.Length)
-    $env:APPDATA = Join-Path $profileDir 'AppData\Roaming'
-    $env:LOCALAPPDATA = Join-Path $profileDir 'AppData\Local'
+    $privateRoot = Join-Path $profileDir ('cotal-smoke-' + [guid]::NewGuid().ToString('N'))
+    $privateAcl = [Security.AccessControl.DirectorySecurity]::new()
+    $privateAcl.SetAccessRuleProtection($true, $false)
+    $sidType = [Security.Principal.SecurityIdentifier]
+    $privateAcl.SetOwner($identity.User)
+    foreach ($principal in @($AccountSid, 'S-1-5-18', 'S-1-5-32-544')) {
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($principal), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $privateAcl.AddAccessRule($rule)
+    }
+    [IO.Directory]::CreateDirectory($privateRoot, $privateAcl) | Out-Null
+    $createdAcl = Get-Acl -LiteralPath $privateRoot
+    if ($createdAcl.GetOwner($sidType).Value -ne $AccountSid -or -not $createdAcl.AreAccessRulesProtected) { throw 'Child does not own a private test root' }
+    $rules = $createdAcl.GetAccessRules($true, $true, $sidType)
+    if ($rules.Count -ne 3 -or @($rules.IdentityReference.Value | Sort-Object -Unique).Count -ne 3 -or
+        ($rules | Where-Object { $_.IdentityReference.Value -notin @($AccountSid, 'S-1-5-18', 'S-1-5-32-544') -or $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne 'FullControl' })) {
+        throw 'Unexpected ACL on private test root'
+    }
+    # Use the shipped no-follow writer check to validate the root and every ancestor.
+    Set-Location $Repo
+    $probe = Join-Path $privateRoot 'check-ancestry.mjs'
+    @'
+import { pathToFileURL } from 'node:url';
+const { localWriterGapWin32 } = await import(pathToFileURL(process.argv[2]));
+const gap = localWriterGapWin32(process.argv[3]);
+if (gap) throw new Error(JSON.stringify(gap));
+'@ | Set-Content -LiteralPath $probe -Encoding ASCII
+    $null = Invoke-Cell $Node @($probe, (Join-Path $Repo 'packages\workspace\dist\index.js'), $privateRoot)
+    Write-Host "Private root $privateRoot owned by $AccountSid; ACL and ancestry verified"
+
+    $env:USERPROFILE = $privateRoot
+    $env:HOME = $privateRoot
+    $env:HOMEDRIVE = [IO.Path]::GetPathRoot($privateRoot).TrimEnd('\')
+    $env:HOMEPATH = $privateRoot.Substring($env:HOMEDRIVE.Length)
+    $env:APPDATA = Join-Path $privateRoot 'AppData\Roaming'
+    $env:LOCALAPPDATA = Join-Path $privateRoot 'AppData\Local'
     $env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp'
     $env:TMP = $env:TEMP
-    $env:COTAL_HOME = Join-Path $profileDir 'cotal-home'
-    $env:XDG_CONFIG_HOME = Join-Path $profileDir 'cotal-config'
-    $env:npm_config_prefix = Join-Path $profileDir 'npm-prefix'
-    $env:npm_config_cache = Join-Path $profileDir 'npm-cache'
+    $env:COTAL_HOME = Join-Path $privateRoot 'cotal-home'
+    $env:XDG_CONFIG_HOME = Join-Path $privateRoot 'cotal-config'
+    $env:npm_config_prefix = Join-Path $privateRoot 'npm-prefix'
+    $env:npm_config_cache = Join-Path $privateRoot 'npm-cache'
     foreach ($path in @($env:TEMP, $env:COTAL_HOME, $env:XDG_CONFIG_HOME, $env:npm_config_prefix)) {
         [IO.Directory]::CreateDirectory($path) | Out-Null
     }
@@ -52,7 +83,7 @@ if ($AccountSid) {
         -not ($retention -match '^PASS W7 native fresh-Manager')) { throw 'Missing native retention evidence' }
     $deferred = Invoke-Cell $Node @($tsx, 'bin/smoke/windows-deferred-manager.smoke.ts')
     if (-not ($deferred -match '^COTAL_SMOKE_SENTINEL cells=5 passed=5 failed=0$')) { throw 'Missing hosted Manager evidence' }
-    $fixture = Join-Path $profileDir 'fixture'
+    $fixture = Join-Path $privateRoot 'fixture'
     $null = Invoke-Cell $Node @('bin/smoke/build-daemon-upgrade-fixture.mjs', $fixture, '--workspace-source')
     $live = Invoke-Cell $Node @('bin/smoke/connector-copy-live.mjs', '--upgrade-fixture', $fixture) 1
     if (-not ($live -contains 'Repair: PASS 7/7') -or
