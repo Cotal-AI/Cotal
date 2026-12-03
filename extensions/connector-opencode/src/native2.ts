@@ -187,17 +187,20 @@ function mcpState(value: unknown): NativeRows["mcp"]["connection"] {
 }
 
 const SKILL_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
+const SKILL_ADDRESS_SYNTAX = /[/\\@]|\b[A-Za-z][A-Za-z0-9+.-]*:\S/u;
 
 function extensions(header: Header, plugins: unknown, skills: unknown, v243: boolean): NativeRows["extensions"][] {
   const skillRows = array(object(skills).data).map((value): NativeRows["extensions"] => {
-    const { id, name, path } = object(value);
+    const { id, name, path, description } = object(value);
     const key = identity(id);
     const title = typeof name === "string" && SKILL_LABEL.test(name) ? name : safeName(key) ?? "Skill";
+    const summary = typeof description === "string" && !SKILL_ADDRESS_SYNTAX.test(description)
+      ? oneLine(description.replace(/\p{C}+/gu, " "), 240) : "";
     // These are the bundled registrations of the two qualified builds, not a guess from the display name.
     const builtin = (key === "opencode" || key === "report" || (v243 && key === "browser")) &&
       path === (v243 ? `skill://${key}/SKILL.md` : `/builtin/${key}.md`);
     return { ...header("extensions", `skill:${key}`, title, builtin ? "managed" : "project"), category: "skill",
-      ...(builtin && { origin: "builtin" }) };
+      ...(builtin && { origin: "builtin" }), ...(summary && { description: summary }) };
   });
   const runtime = array(object(plugins).data).map((value): NativeRows["extensions"] => {
     const { id, state, source } = object(value);
