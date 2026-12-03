@@ -59,7 +59,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   Cotal never answers it. A managed seat that stops on it fails at the startup bound, and the error
   names both ways forward: accept it yourself once with `claude --permission-mode bypassPermissions`
   in a terminal, or launch with `--opt permission-mode=default`. A launch with `askPermissions`
-  ([opt-in launch fields](connectors.mdx#opt-in-launch-fields)) starts in `--permission-mode default`,
+  ([opt-in launch fields](connector-runtime-reference.mdx)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or
   `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
   serves the prompts there.
@@ -69,7 +69,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), `ANTHROPIC_API_KEY` /
   `ANTHROPIC_AUTH_TOKEN`, and the cloud-provider flags plus their credential vars. Host-session
   markers (`CLAUDE_CODE_CHILD_SESSION`, `CLAUDECODE`) stay out so a nested seat still saves a
-  transcript. See [Deploy](deploy.mdx).
+  transcript. See [Deploy](operate-and-upgrade.mdx).
 - **Persona privacy.** The persona body is written to a private file and Claude receives only
   `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. The
   carrier is a 0600 file inside a 0700 directory on POSIX, with equivalent owner-only ACL hardening
@@ -1284,7 +1284,7 @@ copy is refused without forking the original again.
 - Resume is an **operator surface only**, deliberately not exposed on MCP `cotal_spawn`
   (a mesh peer naming host-local transcripts would widen `spawn` into transcript
   disclosure). Claude, Hermes, Jcode and pi support it, each by forking; OpenCode and Codex fail
-  loud ([Connectors](connectors.mdx)).
+  loud ([Connectors](connect-apps.mdx)).
 - Needs a `claude` new enough for `--resume … --fork-session` (verified on 2.1.197).
 
 ## MCP configuration

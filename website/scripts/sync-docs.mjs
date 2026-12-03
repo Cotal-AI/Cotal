@@ -10,7 +10,7 @@ import { decodeString } from 'micromark-util-decode-string';
 import { normalizeUri } from 'micromark-util-sanitize-uri';
 import { parse as parseHtml, parseFragment } from 'parse5';
 import { frontmatter, readDocument } from '@cotal-ai/docs-content';
-import { connectorIcons } from '../src/lib/connector-icons.mjs';
+import { brandIcons, connectorIcons } from '../src/lib/connector-icons.mjs';
 import { httpReferences } from '../src/http-references.js';
 import { publishHttpReferences } from './publish-http.mjs';
 import { assertReferenceCurrent } from './http-api.mjs';
@@ -34,71 +34,70 @@ const page = (source) => ({ kind: 'page', source });
 const group = (title, children) => ({ kind: 'group', title, children });
 const navigation = [
   { section: 'docs', title: 'Docs', children: [
-    group('Start here', ['what-is-cotal', 'installation', 'getting-started', 'using-cotal', 'examples'].map(name => page(`docs/${name}.mdx`))),
-    group('Guides', [
-      group('Operate a mesh', [
-        page('docs/setup.mdx'),
-        page('docs/run-a-mesh.mdx'),
-        page('docs/launch-agents.mdx'),
-        page('docs/define-a-team.mdx'),
-        page('docs/register-a-mesh.mdx'),
-        page('docs/watch-a-mesh.mdx'),
-        page('docs/telemetry.mdx'),
-        page('docs/console.mdx'),
-        page('docs/web-dashboard.mdx'),
-        page('docs/acp-clients.mdx'),
-        page('docs/remote-supervision.mdx'),
-        page('docs/supervise-processes.mdx'),
-        page('docs/deploy.mdx'),
-        page('docs/backup-a-mesh.mdx'),
-        page('docs/recover-a-mesh.mdx'),
-        page('docs/upgrade-cotal.mdx'),
-      ]),
-      group('Connect agents', ['connectors', 'connect-claude', 'connect-opencode', 'connect-codex', 'connect-chatgpt', 'connect-hermes', 'connect-jcode', 'connect-pi', 'connect-mcp'].map(name => page(`docs/${name}.mdx`))),
-      group('Build integrations', [
-        ...['authoring-a-connector', 'build-a-client', 'embedding'].map(name => page(`docs/${name}.mdx`)),
-        group('Embedding reference', ['exports', 'endpoints', 'remote-clients', 'daemons', 'provisioning', 'schema-inspection', 'service-authority', 'service-custody', 'service-host', 'service-access', 'service-callers', 'manager', 'delegated-seats'].map(name => page(`docs/embedding-${name}.mdx`))),
-        group('Connector reference', [
-          page('docs/connector-runtime-reference.mdx'),
-          ...['claude', 'opencode', 'codex', 'hermes', 'jcode', 'pi'].map(name => page(`docs/${name}-connector-reference.mdx`)),
-        ]),
-      ]),
-    ]),
-    group('Concepts', [
-      group('Fundamentals', ['architecture', 'spaces', 'transport'].map(name => page(`docs/${name}.mdx`))),
-      group('Messaging', [
-        ...['presence-and-delivery', 'delivery-daemon', 'artifacts'].map(name => page(`docs/${name}.mdx`)),
-        group('Reference', [page('docs/delivery-service-reference.mdx')]),
-      ]),
-      group('Security', [
-        ...['identity-and-auth', 'security'].map(name => page(`docs/${name}.mdx`)),
-        group('Reference', ['identity-authority', 'identity-user-auth', 'identity-service-auth', 'security-boundaries'].map(name => page(`docs/${name}.mdx`))),
-      ]),
-      group('Agent coordination', [
-        ...['control-surface', 'workflows'].map(name => page(`docs/${name}.mdx`)),
-        group('Reference', ['control-discovery', 'control-lifecycle', 'workflow-operations', 'workflow-runtime', 'workflow-effects'].map(name => page(`docs/${name}.mdx`))),
-      ]),
-    ]),
-    group('Specification', [page('SPEC.md')]),
-    group('Project', ['roadmap', 'release', 'stability', 'setup-internals', 'upgrade-matrix', 'UPGRADING'].map(name => page(`docs/${name}.md`))),
+    group('Get started', ['what-is-cotal', 'getting-started', 'computers', 'headless-cli', 'concepts'].map(name => page(`docs/${name}.mdx`))),
+    group('Agents', [
+      'chats-and-channels',
+      'agents',
+      'templates',
+      'workflows',
+    ].map(name => page(`docs/${name}.mdx`))),
+    group('Connect your AI apps', [
+      'connect-apps',
+      'connect-claude',
+      'connect-chatgpt',
+      'connect-codex',
+      'connect-opencode',
+      'connect-more-apps',
+    ].map(name => page(`docs/${name}.mdx`))),
+    group('Integrations', [
+      'integrations',
+      'integration-github',
+      'integration-linear',
+      'endpoints',
+    ].map(name => page(`docs/${name}.mdx`))),
+    group('Workspace', [
+      'spaces-and-teams',
+      'access-and-permissions',
+      'modules',
+      'security',
+    ].map(name => page(`docs/${name}.mdx`))),
+    group('Self-hosted', [
+      'self-hosted-mesh',
+      'define-a-team',
+      'watch-a-mesh',
+      'operate-and-upgrade',
+      'architecture',
+    ].map(name => page(`docs/${name}.mdx`))),
+    group('Resources', [
+      'faq',
+      'troubleshooting',
+    ].map(name => page(`docs/${name}.mdx`))),
   ] },
   { section: 'api-reference', title: 'API Reference', children: [
     page('docs/overview.mdx'),
-    page('docs/api-reference.mdx'),
-    page('docs/mesh-commands.mdx'),
     group('CLI', [
       page('docs/cli.mdx'),
-      group('Workstation', ['cli-usage', 'cli-installation', 'cli-selection'].map(name => page(`docs/${name}.mdx`))),
-      group('Mesh lifecycle', ['cli-startup', 'cli-shutdown', 'cli-backups'].map(name => page(`docs/${name}.mdx`))),
-      group('Agents', ['cli-agents', 'cli-agent-control', 'cli-agent-views'].map(name => page(`docs/${name}.mdx`))),
-      group('Services', ['cli-services', 'cli-processes', 'cli-maintenance', 'cli-integrations'].map(name => page(`docs/${name}.mdx`))),
-      group('Communication', ['cli-endpoints', 'cli-messaging', 'cli-observation'].map(name => page(`docs/${name}.mdx`))),
+      page('docs/cli-startup.mdx'),
+      page('docs/cli-agents.mdx'),
+      page('docs/cli-messaging.mdx'),
+      page('docs/cli-endpoints.mdx'),
       page('docs/cli-auth.mdx'),
       page('docs/cli-runs.mdx'),
     ]),
-    group('Agent tools', [page('docs/mcp-tools.mdx'), page('docs/agent-briefing.mdx')]),
-    group('Configuration', ['agent-files', 'manifest', 'channels-and-permissions', 'config'].map(name => page(`docs/${name}.mdx`))),
-    group('Models', ['mesh-view', 'lang-card', 'glossary'].map(name => page(`docs/${name}.mdx`))),
+    group('Agent tools', [
+      page('docs/mcp-tools.mdx'),
+      page('docs/agent-briefing.mdx'),
+    ]),
+    group('Configuration', [
+      page('docs/agent-files.mdx'),
+      page('docs/manifest.mdx'),
+      page('docs/channels-and-permissions.mdx'),
+      page('docs/config.mdx'),
+    ]),
+    group('SDK and mesh', [
+      page('docs/embedding.mdx'),
+      page('docs/mesh-commands.mdx'),
+    ]),
   ] },
 ];
 const publications = [];
@@ -123,9 +122,8 @@ for (const reference of httpReferences) knownSlugs.set(reference.docSource, refe
 if (new Set(knownSlugs.values()).size !== sources.length) throw new Error('duplicate published page URL');
 const fragmentLinks = [];
 
-// The site publishes only SPEC.md and top-level docs pages, so one of these the group map
-// leaves out is drift, and every other repo file stays on GitHub.
-const isSitePage = (rel) => rel === 'SPEC.md' || /^docs\/[^/]+\.mdx?$/.test(rel);
+// Only pages in the navigation tree are published on the site; SPEC.md and internal docs stay on GitHub.
+const isSitePage = (rel) => knownSlugs.has(rel);
 
 // Rewrite repo-relative links to site routes. Every link is first resolved as a URL
 // against its source file's GitHub address (sources live at different depths:
@@ -138,7 +136,11 @@ const isSitePage = (rel) => rel === 'SPEC.md' || /^docs\/[^/]+\.mdx?$/.test(rel)
 // to an unpublished site page or to a missing repo path throws — no silent drift.
 // Seeded with images used by the hand-authored landing page (index.mdx), which
 // doesn't pass through this rewriter.
-const assetRefs = new Set(['assets/cotal-demo.webp', ...[...connectorIcons.values()].map(src => src.slice(1))]);
+const assetRefs = new Set([
+  'assets/cotal-demo.webp',
+  ...[...connectorIcons.values()].map(src => src.slice(1)),
+  ...[...brandIcons.values()].map(({ src }) => src.slice(1)),
+]);
 
 function rewriteTarget(target, rel) {
   const url = new URL(target, `${GITHUB_BLOB}/${rel}`);
@@ -157,7 +159,10 @@ function rewriteTarget(target, rel) {
     if (url.hash) fragmentLinks.push([rel, repoPath, url.hash]);
     return `/${knownSlugs.get(repoPath)}/${suffix}`;
   }
-  if (isSitePage(repoPath)) throw new Error(`link to unpublished doc: ${target}`);
+  if (isSitePage(repoPath)) {
+    if (referenceSources.has(rel)) return url.href;
+    throw new Error(`link to unpublished doc: ${target}`);
+  }
   if (!existsSync(join(repoRoot, repoPath))) throw new Error(`link to missing file: ${target}`);
   // Anything else in the repo (design notes, sources, examples, extension READMEs) → GitHub.
   return url.href;
@@ -300,11 +305,11 @@ for (const [rel, document] of documents) {
   const slug = slugFor(basename(rel).replace(/\.mdx?$/, ''));
   const extensions = document.format === 'mdx' ? [mdxjs(), gfm()] : [gfm()];
   const body = rewriteLinks(document.content, rel, extensions);
-  const metadata = { ...document.metadata, ...(connectorIcons.has(slug) ? { icon: slug } : {}) };
+  const section = sectionFor(rel);
+  const metadata = { ...document.metadata, icon: slug };
   const frontmatter = ['---', ...Object.entries(metadata)
     .filter(([, value]) => value !== undefined)
     .map(([key, value]) => `${key}: ${JSON.stringify(value)}`), '---', ''].join('\n');
-  const section = sectionFor(rel);
   mkdirSync(join(outDir, section), { recursive: true });
   writeFileSync(join(outDir, section, `${slug}.${document.format}`), frontmatter + body);
 }
@@ -452,7 +457,7 @@ const routeAgentLinks = text => text.replace(/\/([a-z-]+)(\/|\.md)/g, (match, sl
   const page = pages.find(p => p.slug === slug);
   return page ? page.url.slice(0, -1) + end : match;
 });
-const agentsFrontmatter = ['---', ...Object.entries(agents.metadata)
+const agentsFrontmatter = ['---', ...Object.entries({ ...agents.metadata, icon: 'docs-for-agents' })
   .map(([key, value]) => `${key}: ${JSON.stringify(value)}`), '---', ''].join('\n');
 writeFileSync(join(outDir, 'docs/docs-for-agents.mdx'), agentsFrontmatter + routeAgentLinks(agents.content));
 pages.push({ slug: 'docs-for-agents', title: agents.metadata.title, section: 'docs', url: '/docs/docs-for-agents/', markdown: routeAgentLinks(agents.markdown) });
@@ -464,6 +469,7 @@ const publishedNavigation = navigation.map(section => {
   if (section.section === 'api-reference') children.push(...http.navigation);
   if (section.section === 'docs') children.push({ kind: 'group', title: 'For agents', children: [{ kind: 'page', url: '/docs/docs-for-agents/' }] });
   const order = pages.filter(page => page.section === section.section).map(page => page.slug);
+  mkdirSync(join(outDir, section.section), { recursive: true });
   writeFileSync(join(outDir, section.section, 'meta.json'), JSON.stringify({ title: section.title, root: true, pages: order }, null, 2));
   return { section: section.section, title: section.title, children };
 });
@@ -479,9 +485,124 @@ writeFileSync(join(genDir, 'search-index.json'), JSON.stringify(pages.map(page =
   headings: [...page.markdown.matchAll(/^#{2,3} (.+)$/gm)].map(match => match[1].trim()).slice(0, 40),
   text: plainText(page.markdown).slice(0, 4000),
 }))));
-const redirects = ['/ /docs/what-is-cotal/ 301', '/docs /docs/what-is-cotal/ 301', '/docs/ /docs/what-is-cotal/ 301', '/api-reference /api-reference/api-reference/ 301', '/api-reference/ /api-reference/api-reference/ 301', '/agent-frameworks /docs/connect-pi/ 301', '/agent-frameworks/ /docs/connect-pi/ 301', '/agent-frameworks.md /docs/connect-pi.md 301'];
+const redirects = [
+  '/ /docs/what-is-cotal/ 301',
+  '/docs /docs/what-is-cotal/ 301',
+  '/docs/ /docs/what-is-cotal/ 301',
+  '/api-reference /api-reference/overview/ 301',
+  '/api-reference/ /api-reference/overview/ 301',
+  '/agent-frameworks /docs/connect-more-apps/ 301',
+  '/agent-frameworks/ /docs/connect-more-apps/ 301',
+  '/agent-frameworks.md /docs/connect-more-apps.md 301',
+];
+const legacyDocRedirects = [
+  ['installation', '/docs/computers'],
+  ['using-cotal', '/docs/what-is-cotal'],
+  ['examples', '/docs/getting-started'],
+  ['connectors', '/docs/connect-apps'],
+  ['connect-hermes', '/docs/connect-more-apps'],
+  ['connect-jcode', '/docs/connect-more-apps'],
+  ['connect-pi', '/docs/connect-more-apps'],
+  ['connect-mcp', '/docs/connect-more-apps'],
+  ['acp-clients', '/docs/connect-more-apps'],
+  ['setup', '/docs/self-hosted-mesh'],
+  ['run-a-mesh', '/docs/self-hosted-mesh'],
+  ['register-a-mesh', '/docs/self-hosted-mesh'],
+  ['launch-agents', '/docs/agents'],
+  ['console', '/docs/watch-a-mesh'],
+  ['web-dashboard', '/docs/watch-a-mesh'],
+  ['telemetry', '/docs/watch-a-mesh'],
+  ['deploy', '/docs/operate-and-upgrade'],
+  ['supervise-processes', '/docs/operate-and-upgrade'],
+  ['remote-supervision', '/docs/operate-and-upgrade'],
+  ['backup-a-mesh', '/docs/operate-and-upgrade'],
+  ['recover-a-mesh', '/docs/operate-and-upgrade'],
+  ['upgrade-cotal', '/docs/operate-and-upgrade'],
+  ['spaces', '/docs/spaces-and-teams'],
+  ['identity-and-auth', '/docs/security'],
+  ['control-surface', '/docs/endpoints'],
+  ['transport', '/docs/architecture'],
+  ['presence-and-delivery', '/docs/architecture'],
+  ['delivery-daemon', '/docs/architecture'],
+  ['artifacts', '/docs/chats-and-channels'],
+];
+for (const [oldSlug, targetBase] of legacyDocRedirects) {
+  redirects.push(
+    `/${oldSlug} ${targetBase}/ 301`,
+    `/${oldSlug}/ ${targetBase}/ 301`,
+    `/${oldSlug}.md ${targetBase}.md 301`,
+    `/docs/${oldSlug} ${targetBase}/ 301`,
+    `/docs/${oldSlug}/ ${targetBase}/ 301`,
+    `/docs/${oldSlug}.md ${targetBase}.md 301`,
+  );
+}
+const legacyApiRedirects = [
+  ['api-reference', '/api-reference/overview'],
+  ['cli-usage', '/api-reference/cli'],
+  ['cli-installation', '/api-reference/cli-startup'],
+  ['cli-selection', '/api-reference/cli-startup'],
+  ['cli-shutdown', '/api-reference/cli-startup'],
+  ['cli-backups', '/api-reference/cli-startup'],
+  ['cli-agent-control', '/api-reference/cli-agents'],
+  ['cli-agent-views', '/api-reference/cli-agents'],
+  ['cli-services', '/api-reference/cli-endpoints'],
+  ['cli-processes', '/api-reference/cli-endpoints'],
+  ['cli-maintenance', '/api-reference/cli-startup'],
+  ['cli-integrations', '/api-reference/cli-startup'],
+  ['cli-observation', '/api-reference/cli-messaging'],
+  ['mesh-view', '/api-reference/embedding'],
+  ['lang-card', '/docs/workflows'],
+  ['glossary', '/docs/concepts'],
+  ['embedding', '/api-reference/embedding'],
+  ['build-a-client', '/api-reference/embedding'],
+  ['authoring-a-connector', '/api-reference/embedding'],
+  ['embedding-exports', '/api-reference/embedding'],
+  ['embedding-endpoints', '/api-reference/embedding'],
+  ['embedding-remote-clients', '/api-reference/embedding'],
+  ['embedding-daemons', '/api-reference/embedding'],
+  ['embedding-provisioning', '/api-reference/embedding'],
+  ['embedding-schema-inspection', '/api-reference/embedding'],
+  ['embedding-service-authority', '/api-reference/embedding'],
+  ['embedding-service-custody', '/api-reference/embedding'],
+  ['embedding-service-host', '/api-reference/embedding'],
+  ['embedding-service-access', '/api-reference/embedding'],
+  ['embedding-service-callers', '/api-reference/embedding'],
+  ['embedding-manager', '/api-reference/embedding'],
+  ['embedding-delegated-seats', '/api-reference/embedding'],
+  ['connector-runtime-reference', '/docs/connect-apps'],
+  ['claude-connector-reference', '/docs/connect-claude'],
+  ['opencode-connector-reference', '/docs/connect-opencode'],
+  ['codex-connector-reference', '/docs/connect-codex'],
+  ['hermes-connector-reference', '/docs/connect-more-apps'],
+  ['jcode-connector-reference', '/docs/connect-more-apps'],
+  ['pi-connector-reference', '/docs/connect-more-apps'],
+  ['delivery-service-reference', '/docs/architecture'],
+  ['identity-authority', '/docs/security'],
+  ['identity-user-auth', '/docs/security'],
+  ['identity-service-auth', '/docs/security'],
+  ['security-boundaries', '/docs/security'],
+  ['control-discovery', '/docs/endpoints'],
+  ['control-lifecycle', '/docs/endpoints'],
+  ['workflow-operations', '/docs/workflows'],
+  ['workflow-runtime', '/docs/workflows'],
+  ['workflow-effects', '/docs/workflows'],
+];
+for (const [oldSlug, targetBase] of legacyApiRedirects) {
+  redirects.push(
+    `/docs/${oldSlug} ${targetBase}/ 301`,
+    `/docs/${oldSlug}/ ${targetBase}/ 301`,
+    `/docs/${oldSlug}.md ${targetBase}.md 301`,
+  );
+  if (oldSlug !== 'api-reference' && oldSlug !== 'embedding') {
+    redirects.push(
+      `/api-reference/${oldSlug} ${targetBase}/ 301`,
+      `/api-reference/${oldSlug}/ ${targetBase}/ 301`,
+      `/api-reference/${oldSlug}.md ${targetBase}.md 301`,
+    );
+  }
+}
 for (const page of pages.filter(page => page.section !== 'api' && page.slug !== 'api-reference')) redirects.push(`/${page.slug} ${page.url} 301`, `/${page.slug}/ ${page.url} 301`, `/${page.slug}.md ${page.url.slice(0, -1)}.md 301`);
-redirects.push('/api-reference.md /api-reference/api-reference.md 301');
+redirects.push('/api-reference.md /api-reference/overview.md 301');
 for (const reference of httpReferences) redirects.push(`/${reference.docSlug} /${reference.base}/ 301`, `/${reference.docSlug}/ /${reference.base}/ 301`);
 writeFileSync(join(pubDir, '_redirects'), redirects.join('\n') + '\n');
 for (const page of pages) {
@@ -491,17 +612,18 @@ for (const page of pages) {
 }
 const origin = 'https://docs.cotal.ai';
 const taskRoutes = [
-  ['getting-started', 'Install Cotal, start a local mesh, and launch your first agent.'],
-  ['using-cotal', 'Choose between personal sessions, hosted spaces, teams, and service integrations.'],
-  ['mcp-tools', 'Message peers, inspect the mesh, and manage teammates from an agent session.'],
-  ['define-a-team', 'Declare agents and channels in a team manifest.'],
-  ['channels-and-permissions', 'Grant or audit channel subscriptions and publishing permissions.'],
-  ['agent-files', 'Define a persona and its launch configuration.'],
+  ['getting-started', 'Sign in to Cotal Cloud, connect your computer, and launch your first agent.'],
+  ['spaces-and-teams', 'Create spaces, invite teammates, and manage space settings.'],
+  ['connect-apps', 'Connect Claude, ChatGPT, Codex, OpenCode, MCP, or ACP apps.'],
+  ['integrations', 'Connect GitHub and Linear to your space.'],
+  ['endpoints', 'Approve service endpoints, manage callers, and call live commands.'],
+  ['workflows', 'Run durable multi-step workflows with pause checkpoints and recovery.'],
+  ['self-hosted-mesh', 'Run a local or self-hosted CLI mesh without Cotal Cloud.'],
+  ['define-a-team', 'Declare agents and channels in a cotal.yaml team manifest.'],
   ['watch-a-mesh', 'Observe activity through the console, event stream, or browser dashboard.'],
-  ['identity-and-auth', 'Understand credentials, authentication, and issued authority.'],
-  ['workflows', 'Coordinate durable work, human checkpoints, and recovery.'],
-  ['build-a-client', 'Implement a client for the wire contract.'],
-  ['spec', 'Check the normative protocol requirements.'],
+  ['security', 'Understand space isolation, permissions, and approvals.'],
+  ['cli', 'Look up Cotal CLI commands, flags, structured output, and exit codes.'],
+  ['mcp-tools', 'Look up every cotal_* agent tool, its arguments, and its effects.'],
 ].map(([slug, description]) => {
   const page = pages.find(page => page.slug === slug);
   if (!page) throw new Error(`task route names an unpublished page: ${slug}`);

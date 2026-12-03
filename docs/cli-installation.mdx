@@ -183,7 +183,7 @@ out.
 
 When T3 Code or Zed is on this computer, setup installs `@cotal-ai/acp` as `cotal ext add` does, at
 this cotal's version, and adds the space to each client it finds (see
-[Use an ACP client](acp-clients.mdx#add-to-a-client)). A client settings file setup cannot change
+[Use an ACP client](connect-more-apps.mdx)). A client settings file setup cannot change
 leaves the rest saved and the result `partial`. `cotal update` points those entries at the Cotal it
 installed, and `cotal status` shows one whose command is gone.
 
@@ -244,7 +244,7 @@ or after **Restart to update**. Sign-in, setup and connection operations hold th
 Turning off **Install updates automatically** does not remove **Restart to update**. If you
 opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 The app relaunches after replacement, then waits for the target background service and ready
-inventories before reporting success. Linux deb/rpm builds still use the [package installer](installation.mdx#install-the-desktop-app-on-linux).
+inventories before reporting success. Linux deb/rpm builds still use the [package installer](computers.mdx).
 There is no automatic rollback.
 The app does not change a separately installed command line.
 
@@ -831,7 +831,7 @@ cotal join --link <url> | --token <t>
 An interactive presence: join a space under your own name and role, without launching an agent
 harness. Another participant whose name is only whitespace is shown as the id, in the roster,
 on an incoming line, and on a DM you send. A `--link` supplies the where and the auth in one value. See
-[Spaces](spaces.mdx) and [Identity and auth](identity-and-auth.mdx).
+[Spaces](spaces-and-teams.mdx) and [Identity and auth](identity-authority.mdx).
 
 `join` checks the channel before connecting. It accepts one optional leading `#` on `--channel`,
 then checks the rest of the name. A channel in a join link must omit `#`. To override a malformed
@@ -1537,7 +1537,7 @@ cotal telemetry off|minimal|regular [--json|--plain]
 ```
 
 The CLI sends anonymous usage data: one small event per command as it exits, and at the default
-`regular` level one install summary per day. [Telemetry](telemetry.mdx) lists every field and what
+`regular` level one install summary per day. [Telemetry](watch-a-mesh.mdx) lists every field and what
 is never sent. The bare form prints the level in force, what set it (the settings file,
 `COTAL_TELEMETRY`, `DO_NOT_TRACK` or `COTAL_TELEMETRY_DISABLED`), the install id, the intake URL and
 the settings file. A level argument writes the file; `on` is an alias of `regular`, and writing the

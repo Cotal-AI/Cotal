@@ -1,0 +1,55 @@
+---
+title: "Templates"
+description: "Use a starter or write reusable instructions for agents you launch in Cotal Cloud."
+kind: "Guide"
+audience: "everyone"
+---
+
+Use a template to give an agent the same role and instructions each time, then put today's task in the launch composer.
+
+## Open your template library
+
+In **Chats**, choose **+** → **Manage agents**, then **Templates**. If you're already setting up a [launch](agents.mdx) on a connected computer, you can also open **Add to this launch** → **Template** → **Manage templates**. Use **Search** to find templates by name or summary.
+
+| Library shelf | What's there | What you can do |
+| --- | --- | --- |
+| **Starters** | Templates supplied by Cotal. | Open one to read its **Instructions**. Choose **Start agent** to load it in the composer, or **Duplicate** from its menu to customize a copy. |
+| **Yours** | Templates you made or duplicated. | From a template's menu, choose **Edit**, **Duplicate**, or **Delete**. Choose **Save changes** after an edit. |
+
+<ScreenshotPlaceholder title="Templates library" description="Templates page showing Starters and Yours shelves." screen="cotal.cloud/agents/templates" />
+
+*Copy a starter to **Yours** before changing its instructions.*
+
+## Create your own template
+
+On **Templates**, choose **New template** and fill in the fields:
+
+| Field | What to write | Limit |
+| --- | --- | --- |
+| **Name** | A role you can find again, such as `Release notes reviewer`. | Required, 64 characters. |
+| **Summary** | One line on when to use it, such as “Check release notes against the changes they describe.” | Optional, 200 characters. |
+| **Instructions** | What to check first, what counts as evidence, and what to hand back. | Required, 6,000 characters. |
+
+For example: “Read the release notes, then compare each claim with the diff. List missing or incorrect items with file references. Ask before editing.” In the launch composer, give the specific assignment, such as “Review the release notes for version 2.4.”
+
+Under **Machine access**, leave **Use machine permissions** selected and choose **Create template**. The app controls access to files and commands. An instruction like “ask before editing” guides the agent but doesn't enforce a restriction. Review the app's permission mode and [channel access](access-and-permissions.mdx) separately at launch.
+
+## Use a template on a computer
+
+1. Open a library template and choose **Start agent**, or choose it in the composer's **Template** menu under **Cloud starters** or **Your Cloud templates**.
+2. Select your computer and choose **Use on** followed by its name. Cotal saves a separate copy there. If the save is unconfirmed, use **Check saved template** before proceeding.
+3. Check the launch settings, enter the task, then choose **Launch agent**. When a named template is selected, it supplies the agent's launch and workflow permissions in place of the composer's switches.
+
+If **Start agent** is disabled on a template marked **Legacy: read only** or **Legacy: never edits**, the connected computer can't enforce that old restriction. Duplicate a starter or edit your own template, then deliberately switch to **Use machine permissions**. Check the app's actual permissions before you launch.
+
+## Understand project agent files
+
+The **Template** menu also lists readable templates on the selected computer under **On** followed by its name. A template stored on disk is also called a *persona*. Cotal looks for named personas in `.cotal/agents/<name>.md` under the selected space's Cotal project folder on the computer running the agent. The file begins with a settings block, followed by written instructions. Choosing a working folder for the agent doesn't switch that catalog.
+
+## Good to know
+
+- **Duplicate** adds ` (copy)` to the new template's name. It leaves the original unchanged.
+- **Use on** saves a copy; only **Launch agent** starts the agent.
+- Editing or deleting a Cloud template doesn't change running agents or copies already on computers. Select the updated Cloud template and use it on the computer for your next launch.
+- A machine persona isn't a Cloud library entry. Editing the file doesn't update **Yours**.
+- Paste only the instructions when moving a persona into the Cloud editor. A leading `---` settings block prevents Cotal from preparing the machine copy.

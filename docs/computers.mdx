@@ -1,0 +1,78 @@
+---
+title: "Desktop app"
+description: "Install Cotal Desktop, choose which spaces can use a computer, and check its status in Cotal Cloud."
+kind: "Guide"
+audience: "everyone"
+---
+
+import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
+
+Connect a computer to Cotal Cloud so the spaces you choose can launch agents using the apps and project folders on that computer.
+
+## Install Cotal Desktop
+
+In Cotal Cloud, open **Computers** and choose **Add computer**. Use **Download** for the current computer, or open **Another computer or a server** for the other installers.
+
+| System | Installer | Which to choose |
+| --- | --- | --- |
+| macOS | `.dmg` | Apple silicon or Intel, depending on your Mac |
+| Windows | `.exe` | Windows x64 |
+| Linux | `.deb` or `.rpm` | Linux x64; choose the package format your distribution uses |
+
+<Tabs items={['macOS', 'Windows', 'Linux']}>
+<Tab value="macOS">
+Open the `.dmg`, drag **Cotal.app** to **Applications**, and open it from there. Don't set up the background service from the mounted disk image.
+</Tab>
+<Tab value="Windows">
+Run the x64 `.exe` installer, then open Cotal.
+</Tab>
+<Tab value="Linux">
+Install the `.deb` or `.rpm` with your distribution's package manager, then open Cotal from the app launcher. Desktop needs WebKitGTK 4.1. On RHEL, AlmaLinux, or Rocky Linux 9, use the [headless CLI](headless-cli.mdx) instead of the Desktop `.rpm`.
+</Tab>
+</Tabs>
+
+Desktop bundles the Cotal CLI, Node.js, and npm. You don't need to install them separately.
+
+## Sign in to spaces
+
+1. In Desktop, choose **Continue with Cotal Cloud**. In the browser, approve the computer using the same Cloud account.
+2. In **Add computer**, open **Choose which spaces can use it**, check the spaces for this computer, and confirm with **Use in 1 space** (the button counts how many you checked). If the dialog is closed, choose **Open dashboard** in Desktop. In **Computers**, select the computer and turn on the spaces under **Spaces**.
+3. Check **Spaces using this computer** in Desktop once the connection is up. A row says **Connected** when that space can launch agents. In a team space, the owner must approve the connection before you can launch.
+
+<ScreenshotPlaceholder title="Spaces using this computer" description="Cotal Desktop showing a connected space and the Remove action beside it." screen="Cotal Desktop" />
+
+*Check the space's row, not just whether the computer is signed in.*
+
+## Check computer vitals
+
+In Cloud, **Computers** reports status for the space you selected. A computer on your account may not be enabled in that space.
+
+| Status | Where you see it | What it means |
+| --- | --- | --- |
+| **Ready** | Older Desktop versions | The computer is signed in, but no space is enabled. Current Desktop can say **This computer is connected to your account** at this stage. |
+| **Connected** | A space row in Desktop | The space can launch agents on this computer. The Desktop header can also say **Connected** when only the account is connected, so check the row. |
+| **Online** | Cotal Cloud | The computer answered in the selected space. |
+| **Offline** | Desktop | The computer couldn't look up the space's host. Cloud uses **Not answering** when it can't reach an existing connection in that space. |
+
+Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when reported. Check the sample time before relying on the numbers. **Agent apps** shows which applications the computer reports as installed. In Desktop, use **Agent apps** to set up an app or finish its sign-in where offered.
+
+<ScreenshotPlaceholder title="Computer details in Cotal Cloud" description="A computer detail page with Vitals, Agent apps, and its space controls." screen="cotal.cloud/computers" />
+
+*Check when the vitals were sampled and which apps the computer reports.*
+
+If the computer stops answering, wake it, check its network, and make sure the Cotal background service is running. Then choose **Check again** on the computer's page.
+
+## Remove a computer
+
+- **From one space:** In Cloud, open the computer and turn off that space under **Spaces**, or choose **Remove** on its row in Desktop. Keep Cotal running so it can apply the change. Agents from that space stop on this computer; other spaces stay enabled.
+- **From your account:** In Cloud, open the computer and choose **Forget** under **Danger > Forget this computer**. Review the warning before confirming. This revokes the computer's sign-in and removes it from your account and every space.
+
+For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
+
+## Good to know
+
+- Closing the Desktop window hides it in the menu bar or system tray. **Quit app (computer stays connected)** exits the app but leaves the background service running.
+- A sleeping computer can't answer launch requests. After it wakes or the network returns, Cotal reconnects on its own when the space is reachable again.
+- **Stop background service** is different from quitting the app. It stops the service and turns off its automatic start until you start it again.
+- The folder picker browses the agent's computer, not the one with your browser open.
+- **Installed** in **Agent apps** doesn't confirm an app is signed in or has a model configured.

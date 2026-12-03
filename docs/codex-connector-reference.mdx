@@ -457,7 +457,7 @@ function-call and custom-tool interfaces, each with its start and its end. Tool 
 tool results are not republished onto this channel. That covers the tools you watch a seat use,
 `shell` and `apply_patch` among them. The channel is
 `events.<owner>.<actor>`, named after the seat's principal, and the rules for it are the same on
-every connector: see [connect-claude.md](connect-claude.mdx#event-plane) for the channel, the grant,
+every connector: see [Claude connector reference](claude-connector-reference.mdx) for the channel, the grant,
 and how to read it. The launcher sets `COTAL_EVENTS` by default; pass `--no-events` to opt out on an
 unrestricted space. A registration that requires events refuses `--no-events`, and its launch
 always carries the flag and the workspace root the event log lives under. A hand-driven user-mode
@@ -495,7 +495,7 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   run with `RUN_ERROR` carrying the fixed message `run failed` and no code. Neither Codex's error
   text nor its `codex_error_info` is published there: both are upstream values that can echo your
   prompt or tool output, and the events channel has a different read ACL. Both reach presence as the
-  agent's condition, and an [ACP thread](acp-clients.mdx#threads) shows them when the turn fails.
+  agent's condition, and an [ACP thread](connect-more-apps.mdx) shows them when the turn fails.
 - **No user-authored text is published, ever.** Your prompts, the peer messages injected into the
   thread, and the developer instructions the persona supplies are all withheld. The events channel
   carries a different read ACL from the channel you typed into, so republishing your own words there
@@ -519,7 +519,7 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   different agent's event channel is refused at the door. That fence is the manager's, it reads
   the concrete form and leaves a pattern such as `events.<owner>.>` to ordinary ACL authority,
   and a foreground `cotal spawn` on your own machine grants whatever you name because it mints
-  from your own signing material. [connect-claude.md](connect-claude.mdx#event-plane) spells all
+  from your own signing material. [Claude connector reference](claude-connector-reference.mdx) spells all
   three out. Who may READ a plane is minted separately and out of band either way, with
   `cotal actor grant` on a user-auth mesh and `cotal auth mint --profile agent --allow-subscribe` on a
   static one. Who may read the plane is still that mint, not the spawn grant.
@@ -534,7 +534,7 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   that ends, or a seat that stops, while a message streams ends that message before the run. A
   reasoning summary streams only when the model provider sends one.
 - **Reasoning is off by default, and published as its summary only.** A seat launched with the
-  [`reasoningEvents` field](connectors.mdx#opt-in-launch-fields) publishes it, and sends a reasoning
+  [`reasoningEvents` field](connector-runtime-reference.mdx) publishes it, and sends a reasoning
   summary setting on every `turn/start`: the `model_reasoning_summary` set with `--opt`, else
   `auto`. Codex's model catalog can default the summary to none, and T3 Code's own Codex provider
   sends the same setting on each turn. A seat without the field publishes no reasoning, journals

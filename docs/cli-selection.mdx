@@ -1116,7 +1116,7 @@ The scheme is recorded as enforced intent, so every later dial
 through the record demands the handshake (and `meshes add tls://…` against a plaintext broker is
 refused at registration). Without required TLS the fence admits loopback literals, and
 private-overlay literals only with `--allow-unencrypted-overlay`, which records your acceptance that
-the overlay is protected only while its tunnel is up ([Run a mesh](run-a-mesh.mdx#which-addresses-you-may-register)). RFC1918 addresses are refused in both modes because a cafe LAN is private but does not belong to you.
+the overlay is protected only while its tunnel is up ([Run a mesh](self-hosted-mesh.mdx)). RFC1918 addresses are refused in both modes because a cafe LAN is private but does not belong to you.
 `--force` does not change these address rules.
 
 A **user-auth** mesh registers from supplied pinned trust, never guessed: `--user-auth-file`

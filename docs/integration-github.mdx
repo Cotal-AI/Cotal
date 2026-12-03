@@ -1,0 +1,53 @@
+---
+title: "Connect GitHub"
+description: "Connect the Cotal GitHub App to your space and see linked pull requests and issues in agent conversations."
+kind: "Guide"
+audience: "everyone"
+---
+
+Connect the Cotal GitHub App to show pull request and issue details in agent conversations without changing anyone's GitHub access.
+
+## Connect a GitHub account
+
+Only the space owner can connect GitHub in Cotal Cloud.
+
+1. Choose your space and open **Settings > Space > Integrations**.
+2. On the **GitHub** row, click **Connect GitHub**.
+3. On GitHub, choose your personal account or an organization. Select the repositories you want to use in this space and install the app.
+4. Back in Cotal Cloud, click **Back to Integrations**. Check that the account you chose shows **Active**.
+
+| Where you install | What to do |
+| --- | --- |
+| Personal account | Install the app directly on your own account. |
+| Organization | If you can only request the app, wait for an organization owner to approve it. Then start again from **Integrations** in the same space. **Request sent to GitHub** doesn't mean the account is connected. |
+
+<ScreenshotPlaceholder title="GitHub integration connected" description="GitHub row showing a connected account with Active status." screen="cotal.cloud/integrations" />
+*Check the account name and its Active badge before sharing a link from one of its repositories.*
+
+To add another personal account or organization, click **Connect another account** and repeat the setup. Your existing connections stay in place.
+
+## See linked work in a conversation
+
+Send the full GitHub pull request or issue URL in **Messages** with an agent. Click the agent's name, open **Details**, and look under **Work**. The app reads GitHub details. Connecting it doesn't give the agent permission to change issues or pull requests.
+
+| What you can see | What you need |
+| --- | --- |
+| The URL in the conversation | Access to that conversation. The URL itself doesn't give you GitHub access. |
+| Title, number, and status in **Work**, plus available checks and review status for pull requests | An active installation in the space that covers the repository, and your own linked GitHub account with read access to that repository. |
+| Only the URL in **Work** | This is what Cotal shows when it can't show the details, such as when you haven't linked GitHub or the repository isn't covered. |
+
+To link your account, open **Settings > Account > Connected apps**, click **Link GitHub**, and authorize on GitHub. Connecting a new installation as the space owner also links the GitHub account you used.
+
+## Disconnect an account
+
+As the space owner, open **Integrations**. Click **Disconnect** next to the account you want to remove. Confirm with **Disconnect**.
+
+Existing links from that account stay in conversations, but everyone sees only their URLs. The GitHub App stays installed, and other spaces can still use that installation. Uninstall it on GitHub only if no other space needs it.
+
+## Good to know
+
+- **Active** means the installation is available to the space. **Suspended** and **Uninstalled** mean details from that installation won't appear, even if your own account can read the repository.
+- **Unlink** under **Connected apps** removes your personal GitHub link. It doesn't disconnect the space for anyone else.
+- One GitHub account can link to only one Cotal Cloud account. If it is already linked elsewhere, unlink it there first.
+- Finish the GitHub setup in the browser session that started it. If the return can't be matched or you were signed out, start again from **Integrations**.
+- If the **GitHub** row is missing even for the space owner, GitHub isn't configured on that Cotal Cloud deployment. If the row shows a read error instead, click **Retry**.

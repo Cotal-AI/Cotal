@@ -210,7 +210,7 @@ in-process plugin does everything.
   once the seat can no longer vouch that it holds a message, for
   example after its link was down for longer than the ack wait, and the broker may then
   redeliver it. Delivery stays at-least-once: see
-  [Durable transport](presence-and-delivery.mdx#durable-transport).
+  [Durable transport](delivery-service-reference.mdx).
 - **An unanswered direct message gets one reminder on 2.x.** When a turn that carried a live
   direct message, role request or `@mention` ends cleanly and no `cotal_dm`, `cotal_send` or
   `cotal_anycast` call succeeded in it, the connector submits one short turn. That turn reminds the
@@ -269,7 +269,7 @@ The generic tool surface and the inbound-message model are shared across connect
 ## Prompts
 
 A seat launches with OpenCode's `permission` set to `allow`, so it asks nothing. A launch with
-[`askPermissions`](connectors.mdx#opt-in-launch-fields) sets T3 Code's approval-required rules
+[`askPermissions`](connector-runtime-reference.mdx) sets T3 Code's approval-required rules
 instead: every tool asks except question, read, glob, grep, lsp, todowrite, task, skill and the
 agent's own `cotal_*` tools, and reading an `.env` file other than `.env.example` asks. Such a
 launch refuses a `permission` launch option, which would override those rules. A persona whose
@@ -410,7 +410,7 @@ A spawned session publishes a structured account of what it did: run
 boundaries per turn, assistant text, and each tool call with its start and its end. Tool
 arguments and tool results are not republished onto this channel.
 The channel is `events.<owner>.<actor>`, named after the session's principal, and the rules for it
-are the same on every connector: see [connect-claude.md](connect-claude.mdx#event-plane) for the
+are the same on every connector: see [Claude connector reference](claude-connector-reference.mdx) for the
 channel, the grant, and how to read it. The launcher sets `COTAL_EVENTS` by default; pass
 `--no-events` to opt out on an unrestricted space. A required registration carries
 `eventsRequired` in launch material, or `COTAL_EVENTS_REQUIRED=1` on the direct env fallback, so a
@@ -508,7 +508,7 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   ends with `RUN_ERROR`.
 
 Reasoning is off by default. A seat launched with the
-[`reasoningEvents` field](connectors.mdx#opt-in-launch-fields) publishes each saved reasoning part,
+[`reasoningEvents` field](connector-runtime-reference.mdx) publishes each saved reasoning part,
 on 1.x and 2.x, as one `REASONING_*` message with its text, ahead of the text that follows it.
 
 ## Session lifecycle
@@ -516,7 +516,7 @@ on 1.x and 2.x, as one `REASONING_*` message with its text, ahead of the text th
 - **No operator session resume.** `cotal spawn --resume <id>` throws on OpenCode, because
   forking into an existing session needs session-creation plumbing, not an argv flag
   ([issue #154](https://github.com/Cotal-AI/Cotal/issues/154)). Connectors that support
-  resume are listed in [the matrix](connectors.mdx).
+  resume are listed in [the matrix](connect-apps.mdx).
 - **Session continuation and delivery controls.** Both lines save a checkpoint at `<workspace>/.cotal/opencode-sessions/<name>-<lifecycleUid>.json`. On 1.x a `/new` cutover updates the checkpoint. Reopen and continuation require the recorded session to exist and never rerun the boot prompt. If the lookup cannot confirm the recorded session, startup exits with an error without creating a session. Before pausing delivery, the connector detaches the viewer and asks OpenCode to confirm the session is idle. If OpenCode cannot confirm, delivery stays active. Stopping and restarting the seat process require a manager with sleep and wake support. A clean shutdown records `quit`.
 - **No tool-sharing.** `connectors.opencode.mcpServers` is not implemented and throws if set.
   OpenCode agents currently inherit the operator's MCP servers wholesale through the config merge

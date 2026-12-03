@@ -192,7 +192,7 @@ without rewriting them. Endpoint names keep their separate DNS-label grammar.
 ## Run admission [#run-admission]
 
 A hosted run is **admitted** under the caller that started it. The caller's credential is an
-issuance ([identity and auth](identity-and-auth.mdx#issued-authority)): its requests ride a
+issuance ([identity and auth](identity-authority.mdx)): its requests ride a
 versioned rail that carries the credential's generation, and the manager resolves that
 generation's recorded permission ceiling and writes it beside the run before the driver starts.
 That ceiling, the caller's own channel scope as it was issued, is what the run may read and post

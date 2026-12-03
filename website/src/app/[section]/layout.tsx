@@ -1,26 +1,24 @@
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
-import { Blocks, BookOpen } from 'lucide-react';
+import { HugeiconsIcon } from '@hugeicons/react';
+import { BookOpen01Icon, Layers01Icon } from '@hugeicons/core-free-icons';
 import { source } from '@/lib/source';
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   return (
     <DocsLayout
       tree={source.getPageTree()}
-      sidebar={{ collapsible: false }}
-      containerProps={{
-        style: {
-          gridTemplateColumns: '0px var(--fd-sidebar-col) minmax(0, 1fr) var(--fd-toc-width) max(0px, calc((100% - var(--fd-layout-width, 97rem)) / 2))',
-        },
-      }}
-      tabMode="top"
       tabs={[
         {
-          title: <span className="cotal-layout-tab"><BookOpen size={16} strokeWidth={1.75} aria-hidden="true" />Docs</span>,
+          icon: <HugeiconsIcon icon={BookOpen01Icon} size={16} strokeWidth={1.5} color="currentColor" aria-hidden="true" />,
+          title: 'Docs',
+          description: 'Guides, apps, and workspace setup',
           url: '/docs/what-is-cotal/',
           urls: new Set(source.getPages().filter(page => page.slugs[0] === 'docs').map(page => page.url)),
         },
         {
-          title: <span className="cotal-layout-tab"><Blocks size={16} strokeWidth={1.75} aria-hidden="true" />API Reference</span>,
+          icon: <HugeiconsIcon icon={Layers01Icon} size={16} strokeWidth={1.5} color="currentColor" aria-hidden="true" />,
+          title: 'API Reference',
+          description: 'CLI, tools, config, SDK, and HTTP',
           url: '/api-reference/overview/',
           urls: new Set(source.getPages().filter(page => page.slugs[0] === 'api-reference' || page.slugs[0] === 'api').map(page => page.url)),
         },

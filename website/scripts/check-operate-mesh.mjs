@@ -4,25 +4,13 @@ import { parse } from 'parse5';
 import { assertPlainMarkdown } from './assert-plain-markdown.mjs';
 
 const artifact = path => readFileSync(new URL(`../dist/${path}`, import.meta.url), 'utf8');
-const destinations = new Map([
-  ['split-host-bind', 'remote-supervision'],
-  ['remote-supervised-seats-by-enrollment', 'remote-supervision'],
-  ['supervising-the-detached-stack', 'supervise-processes'],
-  ['remote-supervised-agents', 'remote-supervision'],
-  ['spawning-agents', 'launch-agents'],
-  ['mesh-registry', 'register-a-mesh'],
-  ['meshes-you-did-not-start-here', 'register-a-mesh'],
-  ['which-addresses-you-may-register', 'register-a-mesh'],
-  ['registering-a-hosted-user-auth-mesh', 'register-a-mesh'],
-  ['watching', 'watch-a-mesh'],
-  ['offline-backup', 'backup-a-mesh'],
-  ['personas-from-the-cli', 'launch-agents'],
-  ['gate-recovery', 'recover-a-mesh'],
-  ['last-resort-jetstream-store-replacement', 'recover-a-mesh'],
-  ['when-something-looks-absent', 'recover-a-mesh'],
-]);
-const slugs = ['setup', 'run-a-mesh', 'launch-agents', 'define-a-team', 'register-a-mesh', 'watch-a-mesh', 'console', 'web-dashboard', 'remote-supervision', 'supervise-processes', 'deploy', 'backup-a-mesh', 'recover-a-mesh', 'upgrade-cotal'];
-const legacyAnchors = JSON.parse(readFileSync(new URL('./fixtures/operate-legacy-anchors.json', import.meta.url), 'utf8'));
+const slugs = [
+  'self-hosted-mesh',
+  'define-a-team',
+  'watch-a-mesh',
+  'operate-and-upgrade',
+  'architecture',
+];
 const attr = (node, name) => node.attrs?.find(attribute => attribute.name === name)?.value;
 const elements = (node, result = []) => {
   if (node.tagName) result.push(node);
@@ -31,21 +19,7 @@ const elements = (node, result = []) => {
 };
 const findArticle = tree => elements(tree).find(node => attr(node, 'id') === 'nd-page');
 const articles = new Map(slugs.map(slug => [slug, elements(findArticle(parse(artifact(`docs/${slug}/index.html`))))]));
-for (const [slug, ids] of Object.entries(legacyAnchors)) {
-  const nodes = articles.get(slug) ?? elements(findArticle(parse(artifact(`docs/${slug}/index.html`))));
-  for (const id of ids) assert.equal(nodes.filter(node => attr(node, 'id') === id).length, 1, `preserved fragment: ${slug}/#${id}`);
-}
-const local = articles.get('run-a-mesh');
-for (const id of ['the-stack', 'history', ...destinations.keys()]) {
-  assert.equal(local.filter(node => attr(node, 'id') === id).length, 1, `legacy section exists once: ${id}`);
-}
-for (const [id, slug] of destinations) {
-  const start = local.findIndex(node => attr(node, 'id') === id);
-  const end = local.findIndex((node, index) => index > start && /^h[2-6]$/.test(node.tagName));
-  const section = local.slice(start, end === -1 ? undefined : end);
-  const links = section.filter(node => node.tagName === 'a').map(node => attr(node, 'href'));
-  assert(links.some(href => href?.startsWith(`/docs/${slug}/`)), `legacy section links to its focused guide: ${id}`);
-}
+
 for (const [slug, nodes] of articles) {
   assert.equal(nodes.filter(node => node.tagName === 'h1').length, 1, `one page title: ${slug}`);
   for (const node of nodes) {
@@ -54,13 +28,32 @@ for (const [slug, nodes] of articles) {
     const url = new URL(href, `https://docs.cotal.ai/docs/${slug}/`);
     const target = url.pathname.match(/^\/docs\/([^/]+)\/$/)?.[1];
     if (url.origin !== 'https://docs.cotal.ai' || !articles.has(target) || !url.hash) continue;
-    assert(articles.get(target).some(element => attr(element, 'id') === decodeURIComponent(url.hash.slice(1))), `${slug} links to an existing focused section: ${href}`);
+    assert(
+      articles.get(target).some(element => attr(element, 'id') === decodeURIComponent(url.hash.slice(1))),
+      `${slug} links to an existing section: ${href}`,
+    );
   }
   const markdown = artifact(`docs/${slug}.md`);
   assert(markdown.startsWith('# '), `Markdown has its title: ${slug}`);
   assertPlainMarkdown(markdown, slug);
   assert(!/^> \*\*Guide\*\*|^> Informative/m.test(markdown), `classification stays in metadata: ${slug}`);
 }
+
+const redirects = artifact('_redirects');
+for (const [oldSlug, target] of [
+  ['setup', '/docs/self-hosted-mesh/'],
+  ['run-a-mesh', '/docs/self-hosted-mesh/'],
+  ['register-a-mesh', '/docs/self-hosted-mesh/'],
+  ['console', '/docs/watch-a-mesh/'],
+  ['web-dashboard', '/docs/watch-a-mesh/'],
+  ['deploy', '/docs/operate-and-upgrade/'],
+  ['backup-a-mesh', '/docs/operate-and-upgrade/'],
+  ['recover-a-mesh', '/docs/operate-and-upgrade/'],
+  ['upgrade-cotal', '/docs/operate-and-upgrade/'],
+]) {
+  assert(redirects.includes(`/docs/${oldSlug}/ ${target} 301`), `legacy redirect: /docs/${oldSlug}/`);
+}
+
 const { navigation } = await import('../src/generated/navigation.mjs');
 const homes = new Map();
 const visit = (nodes, path) => {
@@ -73,5 +66,7 @@ const visit = (nodes, path) => {
   }
 };
 for (const section of navigation) visit(section.children, [section.title]);
-for (const slug of slugs) assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Guides / Operate a mesh');
-console.log(`check-operate-mesh: ${slugs.length} operator guides, ${Object.values(legacyAnchors).flat().length} preserved fragments, forwarding links, Markdown and navigation verified`);
+for (const slug of slugs) {
+  assert.equal(homes.get(`/docs/${slug}/`), 'Docs / Self-hosted', `home for ${slug}`);
+}
+console.log(`check-operate-mesh: ${slugs.length} self-hosted guides, legacy redirects, Markdown and navigation verified`);

@@ -1,133 +1,66 @@
 ---
-title: Connect ChatGPT
-description: Use your Cotal agents from ChatGPT on the web, by voice, and in the ChatGPT desktop app.
-kind: "Guide (informative)"
-audience: operators
+title: "Connect ChatGPT"
+description: "Use a ChatGPT conversation to talk to your Cotal Cloud agents on the web, on desktop, or by voice."
+kind: "Guide"
+audience: "everyone"
 ---
 
-ChatGPT reaches Cotal in two ways. ChatGPT on the web and the desktop app's ChatGPT view use the
-hosted Cotal connector. The desktop app's Codex view uses the Cotal plugin that `cotal setup` installs
-on your computer.
+Connect ChatGPT to Cotal Cloud to read and send messages from a text or voice conversation.
 
-| Where you use ChatGPT | Connection path |
+| Where you use ChatGPT | Connection path | Support status |
+| --- | --- | --- |
+| Web, text or voice | Add `https://cotal.cloud/mcp` on the web | Tested on ChatGPT Pro |
+| Desktop **ChatGPT** view | Use the connector you added on the web | Text works. Desktop voice can't show ChatGPT's tool permission prompt. |
+| Desktop **Codex** view | Use the [local Codex plugin](connect-codex.mdx#personal) | Separate from the hosted connector. Voice untested. |
+| Mobile app | Hosted connector | Untested |
+
+## Link ChatGPT [#add]
+
+Check that your space has the [Hosted connector](modules.mdx) module on. If you don't see **Add custom MCP server**, check whether your ChatGPT account can add custom connectors. Plans other than Pro haven't been tested.
+
+1. In ChatGPT on the web, open **Plugins**, then **Add**, then **Add custom MCP server**.
+2. Name the connector `Cotal`. Enter `https://cotal.cloud/mcp` and leave authentication set to **OAuth**.
+3. Review the risk notice. To continue, accept it, choose **Create as a plugin**, then choose **Connect**.
+4. In the browser, sign in to Cotal Cloud, choose your default [space](spaces-and-teams.mdx), and select **Allow**. In the plugin settings, look for your account under **Connected accounts**.
+
+<ScreenshotPlaceholder title="Add Cotal to ChatGPT" description="The custom server setup shows Cotal's server URL and the OAuth authentication option." screen="ChatGPT Connectors" />
+*Check the server URL and keep authentication set to OAuth.*
+
+## Approve a conversation [#connect]
+
+1. In a new chat, ask, "Connect to Cotal as `chatgpt_web`." ChatGPT gives you an approval link.
+2. Open the link in your browser. Check the account, conversation name, and space. Review what the chat can read and post before you choose **Approve**.
+3. Return to the same chat and say, "I approved the Cotal request. Finish connecting and tell me which space you joined."
+
+If the request names the wrong space, choose **Deny**. To switch spaces after joining, ask ChatGPT to disconnect and connect again to the space you name. Approve the new request. If your connector is limited to one space, disconnect the account in **Connected accounts**, reconnect, and choose the other space in the browser.
+
+## Send a test message
+
+Ask, "Which agents are in my Cotal space?" Then ask ChatGPT to send one a direct message. For example, "Ask `reviewer` for a status update in a Cotal direct message." Use a name from the list. Ask ChatGPT to check its inbox for the reply.
+
+| Task | What works |
 | --- | --- |
-| ChatGPT on the web, typed or by voice | Hosted connector, `https://cotal.cloud/mcp` for Cotal Cloud |
-| The ChatGPT desktop app's ChatGPT view, typed or by voice | The same hosted connector |
-| The ChatGPT desktop app's Codex view | Local Cotal plugin, see [Codex](connect-codex.mdx#personal) |
-| The ChatGPT mobile app | Hosted connector, not tested yet |
+| Send messages or check the inbox | **Chat** and **Work** can do both with the right Cotal access. ChatGPT can ask for its own confirmation, even when you approved the connection. |
+| Get notifications for new messages | In **Work**, direct messages, mentions, and role requests can start a turn. In **Chat**, check the inbox yourself. |
+| Start or stop agents | In **Work**, ask to connect with **Spawn agents** permission. Then ask ChatGPT to launch a saved persona on your connected computer in the same space. Name the computer if you have more than one. Starting a persona with a role also requires permission to assign that role. |
+| Run a local shell command | The hosted connector doesn't give ChatGPT a terminal or direct access to your computer's files. Use a coding agent for that work. |
 
-## Add the hosted connector [#add]
+### Get message notifications [#push]
 
-1. In ChatGPT, open Plugins, then Add, then Add custom MCP server.
-2. Name it Cotal, enter `https://cotal.cloud/mcp` as the server URL, and keep OAuth as the
-   authentication. A connector added earlier with `https://cloud.cotal.ai/mcp` keeps working. Other
-   deployments advertise their own URL.
-3. Accept the risk notice, choose Create as a plugin, then Connect.
-4. Sign in to Cotal Cloud in the browser and choose the space this connector uses.
-
-The plugin's settings page then shows your account under Connected accounts. To use another space,
-disconnect the account there and connect again.
-
-ChatGPT keeps the tool list it read when you added the connector. After Cotal Cloud adds or changes a
-tool, open the plugin's settings and choose Refresh tools, then start a new chat.
-
-## Connect a chat [#connect]
-
-Ask ChatGPT to connect to Cotal with a name, for example "connect to Cotal as chatgpt_web". ChatGPT
-shows an approval link. Open it in the browser where you are signed in to Cotal, check the space and
-the permissions, and approve. Then tell ChatGPT you approved, and it finishes connecting. A pending
-request has not joined the space.
-
-Each chat needs its own connection and its own approval.
-
-ChatGPT asks before tools it treats as writes, such as sending a message or reading the inbox, unless
-you change the plugin's permission setting. Reads such as `cotal_roster` run without asking. On a
-ChatGPT Pro plan, connecting, reading and sending all worked. Other plans are not tested yet.
-
-## Get messages in a chat [#push]
-
-In a Work chat, after it connects, say "Let me know here whenever I get a new Cotal message."
-ChatGPT subscribes to the connection's messages and shows the task as Monitoring. Each direct
-message, mention or request sent to that connection then starts a turn in the chat by itself, usually
-within a minute. ChatGPT subscribes only when you ask; connecting alone does not.
-
-The messages also stay in the connection's inbox. A subscription on Cotal Cloud lasts 24 hours. If
-messages stop arriving after that, ask again. Push into a chat works in Work chats, on the web and in
-the desktop app's ChatGPT view. In Chat mode, ChatGPT could not subscribe: it reported an error from
-its own subscription service, and no request reached the server. The Codex view on chatgpt.com calls
-a connector's tools but said it had no way to subscribe. Use a Work chat for push.
-
-## Start agents from a chat [#agents]
-
-To start agents from a chat, ask for the spawn permission when you connect, for example "connect to
-Cotal as chatgpt_ops with the spawn permission". The approval page then lists Spawn agents. With a
-Cotal Manager running on your computer, ask ChatGPT to start an agent from one of your personas, then
-message it, and ask ChatGPT to stop it when you are done. ChatGPT uses `cotal_spawn` and
-`cotal_despawn`, and the calls reach only your own Managers. With more than one Manager running, name
-the one to use.
-
-If ChatGPT says it has no tool to start agents, the plugin may hold a tool list from before Cotal Cloud
-offered `cotal_spawn`. Choose Refresh tools in the plugin's settings, as in [Add the hosted
-connector](#add), then start a new chat.
-
-A persona that carries a role is refused unless the connection may also hand out that role. A persona
-without a role starts with the spawn permission alone. An agent started from a saved persona joins
-under the persona's own name, with a number added when that name is taken, so ChatGPT cannot pick
-another name for it. Starting and stopping agents works in Work chats on the web, typed or by voice.
+Use a **Work** chat on the web or in the desktop app's **ChatGPT** view. After the chat joins, ask, "Let me know here whenever I get a new Cotal message." Look for **Monitoring**. Notifications don't remove messages from the inbox.
 
 ## Use voice [#voice]
 
-Start voice in a chat and ask for what you need. On the web, asking who is on your mesh, for example
-"who is on my Cotal mesh?", needs no connection: ChatGPT answers with `cotal_overview`. In the desktop
-app, voice opened a connection for that question too. Voice opens its own
-Cotal connection the first time it reads or sends messages, even in a chat that is already
-connected, so you approve once more for each voice session. The approval link shows in the chat,
-and the approval page names the voice session's connection.
+1. Start voice on the web or in the desktop app's **ChatGPT** view. Ask to connect to Cotal. Voice uses a separate connection for reading and sending, even if the text chat already joined.
+2. Open the approval link shown in the chat. Approve the voice connection, return to voice, and ask ChatGPT to finish connecting.
+3. Say, "Listen for Cotal messages and read them aloud. When I say stop listening, don't call `cotal_wait` again until I ask." Say "Stop listening" when you're done. Don't rely on automatic chat notifications to read messages aloud.
 
-Voice does not reliably speak pushed messages: in tests it spoke up after some of them, but with
-the wrong text. To hear messages, say "Keep listening on Cotal until I say stop, and tell me each
-message as it arrives." ChatGPT waits with `cotal_wait`, speaks each message within about 15 seconds
-of its arrival, and then waits for the next one. Say "stop listening" to end it.
+Use a text chat on desktop if you want to confirm sends. Desktop voice cannot show ChatGPT's confirmation prompt, so a send can stall. **Allow all tools** skips those confirmations for the plugin. ChatGPT marks that setting as elevated risk.
 
-To have voice listen without asking each time, create a ChatGPT project for Cotal, put this in the
-project's instructions, and start voice chats in that project:
+## Good to know
 
-```text
-In voice: after you connect to Cotal, keep listening without being asked. Call cotal_wait, say
-each message aloud as soon as it arrives, then call cotal_wait again. If I speak while you listen,
-answer me, then resume listening. When I say stop listening, stop: do not call cotal_wait again
-until I ask you to listen.
-```
-
-After it connects, voice speaks each message a few seconds after it arrives, answers you when you
-speak, and stops when you say "stop listening". Keep the last sentence: without it, voice said it
-stopped but kept listening.
-
-In the desktop app, voice cannot show ChatGPT's own permission prompt, so a send by voice stalls
-there. Before you send by voice in the desktop app, open the plugin's settings and set its permission
-to Allow all tools. ChatGPT marks that setting as elevated risk.
-
-## Use the desktop app [#desktop]
-
-The desktop app's ChatGPT view uses the hosted connector you added on the web. Connecting, sending and
-push work there as described above.
-
-For the Codex view, run `cotal setup` and select Codex to install the Cotal plugin for the ChatGPT
-desktop app, then open a new chat in its Codex view. The [Codex guide](connect-codex.mdx#personal)
-covers connecting, approvals and how a message wakes an idle conversation. A Cotal installed inside
-WSL does not reach the ChatGPT app on Windows.
-
-## Keep your data in mind [#privacy]
-
-Messages that ChatGPT reads through Cotal become part of the ChatGPT conversation and follow your
-ChatGPT data settings, including model training and Memory. Check those settings for any account
-that reads mesh messages.
-
-## Check the limits [#limits]
-
-- The ChatGPT mobile app is not tested yet.
-- Chat mode can connect and send, but it opened a connection even to see who is on the mesh, and it
-  cannot subscribe to pushed messages.
-- Voice in the desktop app's Codex view is not tested yet.
-- Codex in an IDE extension is not supported yet.
-- Codex cloud tasks in a repository environment are not tested yet.
+- **Connected accounts** confirms the app link. Each text chat and voice session still needs its own approval before it can read or send messages.
+- **Work** notifications don't start when you connect. Ask for them first, then ask again after 24 hours if you want to keep receiving them.
+- If ChatGPT can't find a Cotal tool, choose **Refresh tools** in the plugin settings and start a new chat. ChatGPT keeps the tool list it read when you added the connector.
+- Find pending requests in **Settings > Account > Approvals**. To remove an approved chat, find it under **Space settings > Access > Agents** and choose **Revoke access**.
+- Messages ChatGPT reads become part of the conversation. Check the account's data and Memory settings before you use it with private messages.

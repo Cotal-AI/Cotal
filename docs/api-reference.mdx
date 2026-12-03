@@ -6,17 +6,17 @@ audience: developers integrating with Cotal
 ---
 
 Cotal exposes a wire protocol, TypeScript libraries, CLI commands and agent tools.
-For a task-oriented walkthrough, start with [Choose a workflow](using-cotal.mdx).
+For a task-oriented walkthrough, start with [Choose a workflow](what-is-cotal.mdx).
 
 ## Choose an interface
 
 | You want to | Use | Start with |
 |---|---|---|
 | Automate an installed Cotal from a script | CLI structured output | [Output envelopes](cli.mdx#structured-output), [space selection](cli.mdx#selecting-a-space) |
-| Discover or call a service on the mesh | Native endpoint commands | [Service discovery](control-surface.mdx#service-discovery), [endpoint control](cli.mdx#endpoint-control) |
+| Discover or call a service on the mesh | Native endpoint commands | [Service discovery](control-discovery.mdx), [endpoint control](cli.mdx#endpoint-control) |
 | Build a TypeScript service | Published `@cotal-ai/*` packages | [Export surface](embedding.mdx#the-export-surface), [TypeScript reference](https://docs.cotal.ai/api/typescript/) |
 | Control a manager from your own browser UI | Browser control library | [Browser control](embedding.mdx#browser-control) |
-| Give an agent access to the mesh | Connector tools | [Connectors](connectors.mdx), [MCP tool catalog](mcp-tools.mdx) |
+| Give an agent access to the mesh | Connector tools | [Connectors](connect-apps.mdx), [MCP tool catalog](mcp-tools.mdx) |
 | Implement a client in another language | Wire protocol over NATS + JetStream | [Build a client](build-a-client.mdx), [SPEC](../SPEC.md) |
 | Compose a hosted service | Daemon and authority exports | [Embedding Cotal](embedding.mdx#what-you-embed), [composition gaps](embedding.mdx#hosted-composition-gaps) |
 
@@ -40,13 +40,13 @@ schemas. Use it to explore the source revision, then discover the live target be
 An endpoint publishes its command contracts on the mesh. Discovery gives a caller
 the command names, input schemas, capability requirements and targeting shapes.
 Invocation validates arguments against the discovered schema before publishing.
-See [service discovery](control-surface.mdx#service-discovery) for that trust chain
+See [service discovery](control-discovery.mdx) for that trust chain
 and [endpoint control](cli.mdx#endpoint-control) for the CLI forms.
 
 Use the target's discovered contract when building a caller. A command's presence
-does not grant permission to invoke it: [identity and auth](identity-and-auth.mdx)
-governs the caller's credentials, and [grants](control-surface.mdx#grants) govern
-endpoint control. [Instance routing](control-surface.mdx#instance-routing) explains
+does not grant permission to invoke it: [identity and auth](identity-authority.mdx)
+governs the caller's credentials, and [grants](control-discovery.mdx) govern
+endpoint control. [Instance routing](control-lifecycle.mdx) explains
 how calls reach a particular manager.
 
 The normative contract is [SPEC §13](../SPEC.md#13-endpoint-control-surface-v04).
@@ -106,7 +106,7 @@ requests plus native flow-control acknowledgments as its payload grows.
 ## Agent tools
 
 The [MCP tool catalog](mcp-tools.mdx) lists tool arguments and side effects. A
-[connector](connectors.mdx) exposes the tools available to that session; its
+[connector](connect-apps.mdx) exposes the tools available to that session; its
 credentials and capabilities determine which operations the agent can call.
 Use [authoring a connector](authoring-a-connector.mdx) when adding a harness.
 

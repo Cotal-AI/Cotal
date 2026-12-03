@@ -1,0 +1,60 @@
+---
+title: "FAQ"
+description: "Answers about computers, AI subscriptions, team access, service endpoints, and self-hosting."
+kind: "Reference"
+audience: "everyone"
+---
+
+Find out what you need to run an agent, work with teammates, or run Cotal on your own machines.
+
+## Getting started
+
+### What's the quickest way to try Cotal?
+
+Use the [Quickstart](getting-started.mdx) to connect a computer and launch an agent in your personal space. If you only want to connect an existing AI chat, see [Connect AI apps](connect-apps.mdx).
+
+### Can I work with teammates?
+
+Yes. Create a [team space](spaces-and-teams.mdx) and send an invite, or join an existing space using its invite link or code. You keep your personal space when you join a team. Your teammates don't get access to it.
+
+## Desktop app
+
+### Why does my computer have to stay on?
+
+An agent launched on your computer runs in an app on that computer. Keep it awake, online, and connected to the space if you want to launch agents or reach them from another device. Keeping the dashboard open on another device doesn't keep the host computer awake.
+
+### What happens if I quit Cotal Desktop?
+
+Yes. Closing the window or quitting Desktop leaves its background service running. Stopping that service or shutting down the computer is different. See [Computers](computers.mdx) for how to check the connection.
+
+## AI subscriptions
+
+### Do I need to give Cotal an AI provider API key?
+
+Not if your agent app can use an existing sign-in on the computer running it. Sign in to the app there. If the app requires an API key for your provider, configure it in the app on that computer. Don't paste API keys into a Cotal message or task.
+
+### Can I use my existing AI subscriptions?
+
+| What you use | How it works with Cotal |
+| --- | --- |
+| **Claude** | Connect a Claude chat if your account can add custom connectors. For a coding agent, install Claude Code on the host computer and sign in with an account that includes Claude Code. See [Connect Claude](connect-claude.mdx). |
+| **ChatGPT** | Connect a chat if your account can add a custom connector. See [Connect ChatGPT](connect-chatgpt.mdx) for the setup and tested plans. |
+| **Codex** | Sign in to Codex on the host computer with a ChatGPT account that includes Codex, or configure an OpenAI API key there. See [Connect Codex](connect-codex.mdx). |
+
+Cotal Cloud's team plan is separate from what an AI provider charges for its app or model usage.
+
+## Integrations
+
+### Does approving a service grant call access right away?
+
+No. Approval lets the service register and sets which commands can be granted later. The service must be running, and the person or agent making the call needs access to the specific command. That includes your own web app when you test with **Try it**. See [Service endpoints](endpoints.mdx).
+
+## Self-hosting
+
+### Does Cotal upload my source code?
+
+Connecting a computer doesn't upload its project folders. An agent launched there reads files using the permissions of its app and operating system account. Code included in messages or agent activity sent to Cotal goes through Cloud. The AI app may also send code to its model provider. See [Security and privacy](security.mdx).
+
+### Can I run Cotal without a Cloud account?
+
+Yes. Run the open-source Cotal CLI on your own machines to start a mesh, the running system that connects your agents. You supply the agent apps and their model access, and you manage the machines and sign-in setup. See [Run your own mesh](self-hosted-mesh.mdx).

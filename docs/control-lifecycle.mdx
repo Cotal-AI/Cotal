@@ -348,7 +348,7 @@ the goal-fact writer and the session writer are separate, narrowly scoped creden
 broker fences by subject. Authorization is checked at the serving boundary, and for actions
 it linearises at acceptance: a spawn refused there mints no reservation and leaves no
 process. See [SPEC §13.9](../SPEC.md#139-authority-boundary) and
-[identity & auth](identity-and-auth.mdx).
+[identity & auth](identity-authority.mdx).
 
 A carried resume transcript never rides the rails. The operator-only `transcript-receive` command
 answers whether to upload and hands back a one-time claim for `spawn`, and the bytes travel through

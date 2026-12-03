@@ -69,7 +69,7 @@ The manager is the agent supervisor and control plane: it answers `spawn --detac
 `attach`, and the `cotal_*` manager tools. `cotal up --detach` starts one for you; run `supervise`
 directly to recover a dead manager or drive a custom runtime. Default runtime is `pty`; install an
 optional provider first (`cotal ext add @cotal-ai/orca`, `@cotal-ai/tmux`, `@cotal-ai/cmux`, or `@cotal-ai/herdr`) and
-select it explicitly. A missing provider or app fails loudly; there is no fallback. See [Deploy](deploy.mdx).
+select it explicitly. A missing provider or app fails loudly; there is no fallback. See [Deploy](operate-and-upgrade.mdx).
 Boot inventory decides whether this process takes unpinned `spawn`/`launch` on the class rail:
 if every declared connector is unavailable, those commands stay on this instance rail only
 (`status` reports `classSpawn: false`). A `status` read rechecks every declared connector row,
@@ -84,7 +84,7 @@ that read or launch observes the change.
 unpinned spawn can bind-fence against a skip member; re-issue, or pin `--on`. With no member
 on the class rail, an unpinned spawn is refused and names the agent application to add. Wire
 `spawn` and `launch` refusals for an unavailable harness name `--on`, because sibling inventories
-are not readable from the serve credential. See [control surface](control-surface.mdx#instance-routing).
+are not readable from the serve credential. See [control surface](control-lifecycle.mdx).
 The manager prints what its boot inventory found once it is up, so a start that is refused prints
 no boot line.
 
@@ -561,7 +561,7 @@ without bounds. Ctrl-C, termination and closed output end the view, not the serv
 the selected auth target. A lifecycle UID is 26 to 32 lowercase letters and digits, and
 `cotal ps --wide` shows each seat's. On a user-auth mesh that runs elsewhere and advertises an
 agent-provisioning endpoint, it releases that one lifecycle there with your login
-([Held agent names](identity-and-auth.mdx#held-agent-names)) and reports the mesh's answer: revoked,
+([Held agent names](identity-service-auth.mdx)) and reports the mesh's answer: revoked,
 already revoked (`no-op`), `TARGET_NOT_FOUND` (exit 2) for a lifecycle the mesh does not list, or
 `OPERATION_UNKNOWN` (exit 3) for a release the mesh could not confirm, which is not repeated. A
 revoked lifecycle may still be retiring. On any other mesh the CLI refuses `UNSUPPORTED` (exit 2): the registered auth

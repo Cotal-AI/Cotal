@@ -48,7 +48,7 @@ epoch of the process currently animating it, advanced on every restart or takeov
 one live epoch owns an identity, and a superseded epoch must stop serving. Durables and
 credentials key on the lifecycle uid, not the reusable name, which is what lets a
 supervised restart recover the same lifecycle instead of minting a new one. See
-[SPEC §13.1](../SPEC.md#131-lifecycle-identity) and [identity & auth](identity-and-auth.mdx).
+[SPEC §13.1](../SPEC.md#131-lifecycle-identity) and [identity & auth](identity-authority.mdx).
 
 ## Service discovery [#service-discovery]
 
@@ -392,7 +392,7 @@ cancellation does not revoke or resubmit the accepted operation.
 
 "Only one manager per space" is not the current invariant. A split topology that keeps the
 broker host manager-free is still a topology choice: `cotal up --no-manager` on that host starts no
-manager, and `cotal supervise --server` runs the manager elsewhere ([Run a mesh](run-a-mesh.mdx)).
+manager, and `cotal supervise --server` runs the manager elsewhere ([Run a mesh](self-hosted-mesh.mdx)).
 A broker host that already runs a manager stops it only after `✓ manager up` in
 `.cotal/manager.<spaceKey>.log` (detach stdout listing `manager` is pidfile liveness, not a
 teardown boundary). A controller stack stops it with

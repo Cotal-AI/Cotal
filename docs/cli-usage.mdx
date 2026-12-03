@@ -31,7 +31,7 @@ to pass one URL for the new broker to listen on. The refusal does not repeat the
 
 Install as your own user, without sudo. The npm global prefix must be user-writable and its
 executable directory must be on PATH. With distribution Node on macOS or Linux, follow the
-[user-owned prefix and PATH steps](installation.mdx#install-with-npm), or use the shell installer.
+[user-owned prefix and PATH steps](headless-cli.mdx), or use the shell installer.
 
 ```bash
 npm install -g cotal-ai   # needs Node 22.10+ and the prefix/PATH prerequisites above
@@ -625,7 +625,7 @@ interrupted. Ctrl-C ends it at once with exit 130, as it ends the commands above
 The table has one row per command, including the hidden ones `cotal help` leaves out, under the
 section help lists it in.
 Installed extensions add their own: `@cotal-ai/linear` adds the [`linear`](cli-integrations.mdx#linear) command,
-`@cotal-ai/acp` adds the [`acp`](acp-clients.mdx#acp) command, and
+`@cotal-ai/acp` adds the [`acp`](connect-more-apps.mdx) command, and
 `@cotal-ai/web` adds the [web dashboard](cli-observation.mdx#web) as a service preset.
 
 The manifest modes of `up`, `spawn`, and `down` (`-f <cotal.yaml>`) plus `topology` are covered

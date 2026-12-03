@@ -1,8 +1,18 @@
 export const connectorIcons = new Map([
-  ['connect-claude', '/assets/agents/claude-code.svg'],
+  ['connect-claude', '/assets/agents/claudecode-color.svg'],
+  ['connect-chatgpt', '/assets/agents/openai.svg'],
+  ['connect-codex', '/assets/agents/codex-color.svg'],
   ['connect-opencode', '/assets/agents/opencode.svg'],
-  ['connect-codex', '/assets/agents/codex.svg'],
-  ['connect-hermes', '/assets/agents/hermes.png'],
-  ['connect-jcode', '/assets/agents/jcode.png'],
+  ['connect-hermes', '/assets/agents/hermesagent.svg'],
+  ['connect-jcode', '/assets/agents/jcode.svg'],
   ['connect-pi', '/assets/agents/pi.svg'],
+]);
+
+export const brandIcons = new Map([
+  ['connect-claude', { src: '/assets/agents/claudecode-color.svg', mono: false }],
+  ['connect-chatgpt', { src: '/assets/agents/openai.svg', mono: true }],
+  ['connect-codex', { src: '/assets/agents/codex-color.svg', mono: false }],
+  ['connect-opencode', { src: '/assets/agents/opencode.svg', mono: true }],
+  ['integration-github', { src: '/assets/integrations/github.svg', mono: true }],
+  ['integration-linear', { src: '/assets/integrations/linear.svg', mono: true }],
 ]);
