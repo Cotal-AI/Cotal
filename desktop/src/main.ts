@@ -1972,7 +1972,7 @@ async function start(): Promise<void> {
     // The download button names this copy's own package from the first render, not only after Check now.
     if (appPlatform === "linux") await readLinuxPackage();
     // One computer runs one Cotal: the terminal's cotal moves onto this app's command.
-    if (appPlatform === "linux") void request({ op: "command-line" }).catch((error: unknown) => notice(`Cotal could not move the terminal's cotal command onto this app. ${error instanceof Error ? error.message : String(error)}`, true));
+    if (["linux", "darwin", "win32"].includes(appPlatform)) void request({ op: "command-line" }).catch((error: unknown) => notice(`Cotal could not move the terminal's cotal command onto this app. ${error instanceof Error ? error.message : String(error)}`, true));
     renderComputerName(String(info.machine)); text("version", `v${String(info.version)}`);
     const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);

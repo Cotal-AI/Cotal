@@ -92,7 +92,7 @@ function installTerminal(): void {
     // Invoke the documented npm command from PowerShell without changing the account's policy.
     try { ps(`& npm.cmd install --global --prefix ${psQuote(prefix)} --no-audit --no-fund ${psQuote(join(packages, tarballs[0]!))}; exit $LASTEXITCODE`); }
     catch (error) {
-      if (order !== "app-first" || !String(error).includes("COTAL_DESKTOP_ALREADY_INSTALLED")) throw error;
+      if (order !== "app-first" || !String(error).includes("The cotal command already comes from the Cotal app.")) throw error;
       console.log("npm refused a second installation because the desktop runtime is installed");
     }
   } else {
