@@ -73,8 +73,11 @@ async function installApp(): Promise<void> {
   const version = run(bundledNode, [entry, "--version"]);
   assert.match(version, /^cotal-ai \d+\./);
   // Replay the same stdin request as the app's sidecar bridge, with the current user PATH on Windows.
-  const reply = windows ? ps(`${freshPath}; '{"op":"command-line"}' | & ${psQuote(bundledNode)} ${psQuote(entry)} daemon desktop; exit $LASTEXITCODE`)
-    : run(bundledNode, [entry, "daemon", "desktop"], '{"op":"command-line"}\n');
+  const updatedPath = windows ? ps(`${freshPath}; [Console]::Write($env:Path)`) : undefined;
+  const reply = execFileSync(bundledNode, [entry, "daemon", "desktop"], {
+    cwd, env: updatedPath === undefined ? env : { ...Object.fromEntries(Object.entries(env).filter(([name]) => name.toLowerCase() !== "path")), Path: updatedPath },
+    input: '{"op":"command-line"}\n', timeout: 120_000, encoding: "utf8",
+  }).trim();
   console.log(`app command-line request: ${reply}`);
   assert.ok(reply.split(/\r?\n/).some(line => {
     const frame = JSON.parse(line);
@@ -106,7 +109,7 @@ const preload = join(work, "entry.cjs");
 writeFileSync(preload, `require('node:fs').appendFileSync(${JSON.stringify(trace)}, process.argv[1] + ${JSON.stringify("\n")});\n`);
 function terminalCommand(): string {
   writeFileSync(trace, "");
-  env.NODE_OPTIONS = `--require "${preload}"`;
+  env.NODE_OPTIONS = `--require "${windows ? preload.replaceAll("\\", "/") : preload}"`;
   let output: string;
   try {
     if (windows) {
