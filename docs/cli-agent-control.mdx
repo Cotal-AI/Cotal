@@ -84,11 +84,13 @@ On a static-auth space, `ps` prepares access before it asks the manager for seat
 passes its connection check but preparation timed out, `ps` exits 2 with `TARGET_UNAVAILABLE` and
 names the space. The manager did not receive the read. Check the broker connection and JetStream
 health before retrying. A timeout does not show whether a preparation write reached storage.
+If the connection used to prepare access closes before the broker greeting, the CLI also exits 2
+and names the space. A later successful connection check does not repeat preparation or send the request.
 
 On an open mesh, `ps` lists the registered managers and reads their seats on the same broker
 connection. On a static-auth mesh, the second connection uses a credential scoped to the registered
-managers. If a connection times out before opening, `ps` exits 2 with `TARGET_UNAVAILABLE` and
-names the selected space. No manager was asked. Check the broker connection before retrying.
+managers. If the broker connection times out or the socket closes before the NATS greeting,
+`ps` exits 2 with `TARGET_UNAVAILABLE` and names the selected space. No manager was asked. Check the broker connection before retrying.
 
 On any other static or open space, such as a legacy stack started with `--no-manager`, a manager
 registry that lists no live manager makes `ps` refuse `TARGET_UNAVAILABLE`, exit 2: no manager is
