@@ -37,7 +37,10 @@ async function world(label) {
   if (run("ext", "seed").code !== 0) throw new Error(`${label}: seed failed`);
   const added = run("ext", "add", src);
   if (added.code !== 0) throw new Error(`${label}: ext add failed: ${added.out.slice(-400)}`);
-  const sets = join(xdg, "cotal/installs", readdirSync(join(xdg, "cotal/installs"))[0], "sets", version);
+  // An install with retention keeps its copies under installs/<key>/sets/<version>. The desktop app's runtime has had
+  // one copy at <config>/cotal, so a run on unchanged code reads that layout and the cells show what it does.
+  const installs = join(xdg, "cotal/installs");
+  const sets = existsSync(installs) ? join(installs, readdirSync(installs)[0], "sets", version) : undefined;
   const space = `copy-${randomUUID().slice(0, 8)}`;
   run("space", "create", space, "--root", root, "--json");
   const up = run("up", "--server", `nats://127.0.0.1:${await freePort()}`, "--detach", "--json");
@@ -69,8 +72,8 @@ async function world(label) {
       const after = pid();
       return { code: before && after && after !== before ? 0 : 1, out: `stack Manager pid ${before} -> ${after}` };
     },
-    selected: () => JSON.parse(readFileSync(join(sets, "selection.json"), "utf8")).root,
-    copies: () => readdirSync(sets).filter(n => /^cotal(?:-[a-f0-9]{16})?$/.test(n)).map(n => join(sets, n)),
+    selected: () => sets ? JSON.parse(readFileSync(join(sets, "selection.json"), "utf8")).root : join(xdg, "cotal"),
+    copies: () => sets ? readdirSync(sets).filter(n => /^cotal(?:-[a-f0-9]{16})?$/.test(n)).map(n => join(sets, n)) : [join(xdg, "cotal")],
     report: name => { try { return JSON.parse(readFileSync(join(reports, `${name}.json`), "utf8")); } catch { return undefined; } },
     async seat(name) {
       const r = run("spawn", "--space", space, "--on", instance, "--harness", "copy-fixture", "--name", name, "--no-events", "--detach", "--json");

@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
@@ -24,9 +25,19 @@ interface ConnectorHolder {
   root?: string;
 }
 
+/** The current boot, so a holder from an earlier boot is known dead. Linux reads its boot id; macOS has a boot
+ *  session id. Neither changes while a process lives, so it is read once. Elsewhere nothing is known. */
+let bootRead: { value: string | undefined } | undefined;
 function bootIdentity(): string | undefined {
-  try { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined; }
-  catch { return undefined; }
+  if (bootRead) return bootRead.value;
+  let value: string | undefined;
+  try {
+    value = process.platform === "darwin"
+      ? execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim() || undefined
+      : readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
+  } catch { value = undefined; }
+  bootRead = { value };
+  return value;
 }
 
 function holderDead(holder: ConnectorHolder): boolean {
@@ -330,10 +341,6 @@ const retentionKey = (entry: string) => createHash("sha256").update(retentionEnt
 function retentionOs(): boolean {
   return process.platform === "linux" || process.platform === "darwin";
 }
-/** The desktop app's bundled runtime has no retention identity yet: it keeps one connector root. */
-function desktopRuntime(loaded: string, logical: string): boolean {
-  return existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json"));
-}
 function identity(verifiedVersion?: string): { entry: string; version: string; path: string } | undefined {
   if (!retentionOs()) return;
   const execution = executionIdentity();
@@ -341,7 +348,8 @@ function identity(verifiedVersion?: string): { entry: string; version: string; p
   const loaded = dirname(dirname(execution.loadedEntry));
   const logical = dirname(dirname(execution.logicalEntry));
   if ([loaded, logical].some(root => basename(root) === "bin" && (existsSync(join(dirname(root), "implementations")) || existsSync(join(dirname(root), "pnpm-workspace.yaml"))))) return;
-  if (desktopRuntime(loaded, logical)) return;
+  // The desktop app's bundled runtime is keyed by its installed path like any other installation, so a repair or
+  // an add from the app also works on a copy beside the one its running agents use.
   const meta = JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")) as { version?: unknown };
   const version = verifiedVersion ?? meta.version;
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
@@ -611,7 +619,7 @@ function inheritedWrite(id: { path: string }): string | undefined {
  * reads and launches must all stay on the copy it imported from. A later write publishes a new copy beside this one
  * and switches the selection, and this process takes it at its next start. While the process lives, a holder naming
  * the copy keeps it on disk. A crashed process leaves a holder its process identity later proves dead.
- * Installs without retention (a checkout, the app's runtime, Windows) have one copy, and nothing is pinned.
+ * Installs without retention (a checkout, Windows) have one copy, and nothing is pinned.
  */
 export function pinConnectorConfig(): string {
   const id = identity();
@@ -806,7 +814,7 @@ let openWrite: { readonly set: string; readonly root: string; readonly from: str
  * `ext add` children) inherit the copy through {@link CONNECTOR_WRITE_ENV}. One writer per set holds the set lock
  * from the copy to the switch. A lock whose holder can't be read refuses the write rather than being reclaimed.
  *
- * Returns false where there is no copy to switch (a checkout, the app's runtime, Windows, an update snapshot in
+ * Returns false where there is no copy to switch (a checkout, Windows, an update snapshot in
  * progress, or a process that already writes), and the caller writes the selected copy as before.
  */
 export function beginConnectorWrite(): boolean {
