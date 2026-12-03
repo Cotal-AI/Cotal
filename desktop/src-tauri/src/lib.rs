@@ -48,6 +48,9 @@ pub enum DesktopRequest {
     },
     #[serde(rename = "about")]
     About {},
+    /// On Linux, point the shell installer's own `cotal` launcher at this app's command.
+    #[serde(rename = "command-line")]
+    CommandLine {},
     #[serde(rename = "status")]
     Status {},
     #[serde(rename = "status-watch")]
@@ -413,6 +416,8 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check","force":true}"#).is_err());
         assert!(DesktopRequest::UpdateRelease { version: "0.160.5".into() }.validate().is_ok());
         assert!(DesktopRequest::UpdateRelease { version: "../latest".into() }.validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"command-line"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"command-line","launcher":"/tmp/cotal"}"#).is_err(), "the window never names a launcher");
         let latest: DesktopRequest = serde_json::from_str(r#"{"op":"update-latest"}"#).unwrap();
         assert!(latest.validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-latest","url":"https://evil.example"}"#).is_err(), "the feed address is never supplied by the window");
