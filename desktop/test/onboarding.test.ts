@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -75,6 +75,8 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
       }
       assert.equal(cmd, "daemon_request"); const r = args.request!; calls.push(r);
       const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
+      const serviceControl = options.serviceControl?.(r);
+      if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
       if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; return ok({ auto: autoUpdates }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
@@ -1472,6 +1474,73 @@ test("deferred Windows space Restart uses the existing agent confirmation", asyn
     assert.equal(a.calls.some(r => r.op === "restart" && r.confirm === true), false);
     await a.click("service-manage-confirm");
     assert.equal(JSON.stringify(a.calls.filter(r => r.op === "restart" && r.confirm === true)), JSON.stringify([{ op: "restart", confirm: true, agents: ["agent-reviewer"] }]));
+  } finally { a.dom.window.close(); }
+});
+
+const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
+const reviewer = { id: "agent:team:reviewer-1", label: "reviewer in My team", kind: "agent" };
+
+for (const [platform, location] of [
+  ["darwin", "/Applications/Cotal.app/Contents/Resources/runtime/dist/cotal.js"],
+  ["win32", "C:\\Program Files\\Cotal\\runtime\\dist\\cotal.js"],
+  ["linux", "/usr/lib/cotal/runtime/dist/cotal.js"],
+] as const) {
+  test(`Settings shows the service location on ${platform}`, async () => {
+    const a = await app({ installed: true, connected: true, platform, serviceControl: r => r.op === "service" ? { ...runningService, location, agents: [reviewer.label], lines: [reviewer] } : undefined });
+    try {
+      await a.click("view-settings");
+      assert.match(a.node("service-portrait").textContent!, /Running.*version 0\.192\.0/);
+      assert.equal(a.node("service-agent-names").textContent, reviewer.label);
+      assert.ok(a.node("service-manage-row").textContent!.includes(location), "Settings shows the recorded runtime location");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+for (const [op, panel] of [["stop", "service-confirmation"], ["restart", "service-manage-confirmation"]] as const) {
+  test(`Settings still asks before ${op} when no agents are running`, async () => {
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? runningService : r.op === op ? { state: op === "stop" ? "stopped" : "restarted" } : undefined });
+    try {
+      await a.click("view-settings");
+      assert.equal(a.node(`${op}-service`).hidden, false);
+      await a.click(`${op}-service`);
+      assert.equal(a.node(panel).hidden, false, `show an explicit ${op} confirmation even for an empty list`);
+      assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Settings re-prompts when the Remove agent list becomes empty", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : r.op === "remove-service" ? { state: "needs-confirm", agents: [], lines: [] } : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("remove-service");
+    assert.equal(a.node("service-manage-agents").textContent, reviewer.label);
+    await a.click("service-manage-confirm");
+    assert.deepEqual(JSON.parse(JSON.stringify(a.calls.filter(r => r.op === "remove-service"))), [{ op: "remove-service", confirm: true, agents: [reviewer.id] }]);
+    assert.equal(a.node("service-manage-confirmation").hidden, false, "keep confirmation open for the new empty list");
+    assert.equal(a.node("service-manage-agents").textContent, "");
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings Remove warning names what keeps running", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("remove-service");
+    assert.equal(a.node("service-manage-agents").textContent, reviewer.label);
+    assert.match(a.node("service-manage-copy").textContent!, /agents on other computers.*keep running/i);
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings keeps the service state, version and agent list visible after Restart", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? { ...runningService, agents: [reviewer.label], lines: [reviewer] } : r.op === "restart" ? { state: "restarted" } : undefined });
+  try {
+    await a.click("view-settings");
+    await a.click("restart-service");
+    await a.click("service-manage-confirm");
+    assert.equal(a.calls.filter(r => r.op === "service").length, 2, "the service was re-read after Restart");
+    assert.match(a.node("service-portrait").textContent!, /Running.*version 0\.192\.0/);
+    assert.equal(a.node("service-agent-names").textContent, reviewer.label);
   } finally { a.dom.window.close(); }
 });
 

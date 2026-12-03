@@ -296,6 +296,10 @@ try {
     rmSync(paths.socket, { force: true });
     lock.release();
   }
+  const confirmedEmptyRestart = await request({ op: "restart", confirm: true, agents: [] });
+  assert.equal(confirmedEmptyRestart.error?.native?.code, "SERVICE_ABSENT",
+    `confirming an empty list must reach service dispatch: ${JSON.stringify(confirmedEmptyRestart)}`);
+  checks++;
   console.log(`daemon-desktop: ${checks} passed, 0 failed (native Linux IPC; no service install, login or broker)`);
 } finally {
   await daemon?.close();
