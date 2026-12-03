@@ -81,6 +81,7 @@ OpenCode uses the same native cell numbers:
 24. OpenCode refuses a stale runtime, an unsupported write, and a state read for an unseen key.
 26. On 2.4.3, a disposable MCP peer closes without starting a turn. The owner counter advances, the new read reports the closed connection, and the earlier page cursor is refused.
 27. On 2.4.3, a fresh checkpoint view is empty. Two fixture turns then yield two paged conversation points without prompt text, actions, or another model request. OpenCode 2.0.20 refuses the view.
+28. The signed owner searches the running model inventory on 2.0.20 and 2.4.3. The reply contains the selected model and its explicit effort, matches on a second owner connection, and carries no provider configuration or path. The reads start no run.
 
 Run the OpenCode native cases with `@opencode/cli@2.0.20` or `@opencode/cli@2.4.3` on `PATH`:
 

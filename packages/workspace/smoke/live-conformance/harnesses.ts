@@ -210,7 +210,9 @@ export function opencode(provider: MockProvider | undefined): Harness {
       const file = {
         $schema: "https://opencode.ai/config.json",
         autoupdate: false,
-        provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "mock" }, models: Object.fromEntries(["gpt-6.2-sol", "mock-model-2"].map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true }])) } },
+        provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "fixture-live-model-provider-only" },
+          models: Object.fromEntries(["gpt-6.2-sol", "mock-model-2"].map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true,
+            ...(m === "gpt-6.2-sol" && { variants: { "proof-high": { reasoningEffort: "high" } } }) }])) } },
         mcp: {
           "native-live-connected": { type: "local", command: [process.execPath, join(cwd, "native-live-mcp.cjs")] },
           "native-live-unavailable": { type: "local", command: [join(cwd, "native-live-no-such-server")] },

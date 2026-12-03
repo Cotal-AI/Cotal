@@ -296,11 +296,14 @@ cluster document, its closure digest and each distinct schema root.
 ### Owner session reader [#owner-session-reader]
 
 `@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
-cluster revision 11. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+cluster revision 12. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
 takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
-`steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `setModel`,
-`options`, `setOption`, `sentDetail` and `usage`:
+`steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
+`setModel`, `options`, `setOption`, `sentDetail` and `usage`:
 
+- `modelChoices({ query })` searches the selected process's model and effort IDs when the connector
+  serves that read. A reply is discarded if the process changed. Use `setModel` separately to apply
+  a choice. Readers of revision 11 keep their existing native controls.
 - What the agent serves comes from its presence. A control it does not serve rejects with
   `NotServed` before anything is sent, and nothing falls back to another path.
 - Calls are pinned to the process presence shows, and a sent item is read back from the process

@@ -33,6 +33,9 @@ type Kind = keyof typeof ROUTES;
 type Header = ReturnType<typeof nativeHeaders>;
 
 const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
+
+export const qualifiedOpenCode2Version = (version: string | undefined): string | undefined =>
+  QUALIFIED_VERSION.exec(version?.trim() ?? "")?.[1];
 const GOAL_STATUS = "/api/rpc/opencode.goal/get";
 const JOBS = "/api/experimental/job";
 const JOB_EVENT = "experimental.job.updated";
@@ -50,7 +53,7 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
 }
 
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
-  const version = QUALIFIED_VERSION.exec(deps.version?.trim() ?? "")?.[1];
+  const version = qualifiedOpenCode2Version(deps.version);
   const header = deps.header ?? nativeHeaders();
   const readers = nativeReaders(deps, header, version === "2.4.3");
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
