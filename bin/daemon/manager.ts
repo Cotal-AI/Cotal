@@ -18,6 +18,7 @@ import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, findMesh, homeCotalDir,
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
+import { tryServiceAdmission } from "./agent-app-admission.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
 import { CONNECTOR_SETUP_REFUSAL, type HostedManager, type HostedAgents, type ManagerConnection } from "./protocol.js";
 import { HOSTED_AGENT_INVENTORY_BYTES, readHostedAgents, readHostedConnectors, readServeBound } from "./agents.js";
@@ -453,6 +454,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   let generationPending = false;
   let generationPrepared = false;
   let workflowHoldOwner: string | undefined;
+  let serviceHoldOwner: string | undefined;
   let generationTask = Promise.resolve();
   const generationOwners = new Set<string>();
   const generationReleases = new Set<string>();
@@ -464,7 +466,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   };
   const generationAttempts = new Map<ChildProcess, string>();
   const resumeGenerationActivity = () => {
-    generationPending = generationAttempts.size !== 0 || generationAcquisitions !== 0;
+    generationPending = generationAttempts.size !== 0 || generationAcquisitions !== 0 || serviceHoldOwner !== undefined;
     if (!generationPending) for (const l of live.values()) {
       if (!l.child && !l.starting && !l.timer && l.view.state === "restarting") schedule(l);
       else if (l.child) observe(l);
@@ -481,6 +483,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     generationReleases.clear();
     workflowHoldOwner = undefined;
+    serviceHoldOwner = undefined;
     resumeGenerationActivity();
   });
   const rollbackGeneration = async (owner: string, error: unknown): Promise<never> => {
@@ -490,6 +493,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     if (generationAttempts.size === 0) generationOwners.delete(owner);
     workflowHoldOwner = undefined;
+    serviceHoldOwner = undefined;
     resumeGenerationActivity();
     if (error instanceof HostedWorkflowsActive) throw new HostedManagerRefusal("GENERATION_PENDING", error.message, error.message);
     throw error;
@@ -507,6 +511,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         try {
           const start = processBirth(pid);
           if (start !== undefined ? start !== record[3] : probeLiveness(pid) === "dead") {
+            if (owner === serviceHoldOwner) {
+              const release = tryServiceAdmission(daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome));
+              if (!release) continue;
+              release();
+            }
             await abortGenerationRestart(owner);
             console.log(`machine daemon: released the preserving hold of updater ${pid} because that process ended`);
           }
@@ -908,9 +917,15 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       env.COTAL_UPDATE_CLOSURE_START = recovery.owner.start;
       env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
     }
-    const child = spawn(node!, [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version], {
-      cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
-    });
+    if (closed || generationPending || l.stopping) return l.view;
+    const releaseAdmission = tryServiceAdmission(daemonHome === undefined ? daemonPaths(process.env, home) : daemonPathsFor(daemonHome));
+    if (!releaseAdmission) { schedule(l); return l.view; }
+    let child: ChildProcess;
+    try {
+      child = spawn(node!, [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version], {
+        cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
+      });
+    } finally { releaseAdmission(); }
     l.child = child;
     l.view = { ...l.view, pid: child.pid };
     let instanceId: string | undefined;
@@ -1155,11 +1170,36 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       assertNoHostedWorkflows(rows);
       return rows.map(({ l, work }) => ({ space: l.view.space, seats: work.seats }));
     },
+    holdServiceAdmission(owner: string): Promise<void> {
+      generationPending = true;
+      generationAcquisitions++;
+      return queueGeneration(async () => {
+        generationAcquisitions--;
+        if (closed || generationOwners.size || generationAttempts.size) {
+          resumeGenerationActivity();
+          throw new Error("another lifecycle operation is in progress");
+        }
+        serviceHoldOwner = owner;
+        generationOwners.add(owner);
+        try {
+          await Promise.all([...live.values()].flatMap(l => [l.starting, l.healthTask]));
+          for (const l of live.values()) {
+            const child = l.child;
+            if (!child) continue;
+            const attemptId = randomUUID();
+            generationAttempts.set(child, attemptId);
+            await generationCall(child, attemptId, "hold-service");
+            if (l.child !== child) throw new Error("the hosted Manager changed during service confirmation");
+          }
+        } catch (error) { await rollbackGeneration(owner, error); }
+      });
+    },
     prepareGenerationRestart(owner: string, holdWorkflowsOnly = false): Promise<void> {
       generationPending = true;
       generationAcquisitions++;
       return queueGeneration(async () => {
       generationAcquisitions--;
+      if (serviceHoldOwner) throw new Error("a background service operation holds Manager admission");
       if (workflowHoldOwner && workflowHoldOwner !== owner) throw new Error("another updater is checking hosted Manager work; retry after it finishes");
       if (holdWorkflowsOnly && generationPrepared) throw new Error("a restart is already prepared; no new stop was authorized");
       generationOwners.add(owner);

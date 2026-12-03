@@ -73,13 +73,38 @@ function ok(verb, ...flags) {
 
 function desktop(op) {
   const child = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
-    encoding: "utf8", timeout: 60_000, maxBuffer: 256 * 1024, windowsHide: true,
+    encoding: "utf8", timeout: 300_000, maxBuffer: 256 * 1024, windowsHide: true,
     input: `${JSON.stringify(op)}\n`,
   });
   const frame = JSON.parse((child.stdout ?? "").trim().split("\n").at(-1) || "{}");
   report.calls.push({ verb: `desktop ${op.op}`, exit: child.status, ok: frame.ok, code: frame.error?.code });
   check(`desktop ${op.op} completes on the isolated installation`, child.status === 0 && frame.ok === true);
   return frame.result;
+}
+
+async function checkDesktopControls() {
+  const service = desktop({ op: "service" });
+  check("Settings reads the active service's verified entry, version and empty roster", service.availability === "running"
+    && equivalentPath(service.location, cli) && typeof service.version === "string" && service.agents?.length === 0);
+  for (const op of ["stop", "restart"]) {
+    const preview = desktop({ op });
+    check(`Settings ${op} previews an empty roster`, preview.state === "needs-confirm" && preview.lines?.length === 0);
+  }
+  check("confirmed Settings Stop leaves the service registered", desktop({ op: "stop", confirm: true, agents: [] }).state === "stopped" && existsSync(receipt));
+  await statusUntil(false);
+  check("Settings reports the service stopped", desktop({ op: "service" }).availability === "stopped");
+  check("confirmed Settings Restart starts the stopped service", desktop({ op: "restart", confirm: true, agents: [] }).state === "restarted");
+  await statusUntil(true);
+  desktop({ op: "stop", confirm: true, agents: [] });
+  await statusUntil(false);
+  check("Settings Start starts the installed service", desktop({ op: "start" }).state === "start-requested");
+  await statusUntil(true);
+}
+
+function equivalentPath(a, b) {
+  if (typeof a !== "string") return false;
+  const [left, right] = [realpathSync(a), realpathSync(b)];
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
 async function checkCorruptReceiptRecovery(first) {
@@ -294,9 +319,10 @@ try {
     check("install restores the receipt of an unchanged surviving Linux service", ok("install").recovered === true && existsSync(receipt));
     await statusUntil(true);
   }
+  await checkDesktopControls();
   uninstallAttempted = true;
-  const removed = ok("uninstall", "--yes");
-  check("uninstall confirms the planned service", removed.state === "removed" && removed.unit === plan.unit);
+  const removed = desktop({ op: "remove-service", confirm: true, agents: [] });
+  check("confirmed Settings Remove removes the planned service", removed.state === "removed" && removed.unit === plan.unit);
   await verifyRemoved();
   if (process.platform === "win32") {
     // End only the just-installed, receipt-verified direct-Node task. This models a

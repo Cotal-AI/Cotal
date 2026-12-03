@@ -139,6 +139,7 @@ if (process.platform !== "linux") {
     } finally { repairHeld.release(); }
 
     const marker = join(home, "service-stopped-by-you");
+    const confirmedRestart = { op: "restart", confirm: true, agents: [] };
     for (const op of ["stop", "restart"]) {
       const before = operations().length;
       const preview = desktop({ op });
@@ -153,7 +154,7 @@ if (process.platform !== "linux") {
     };
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     const beforeRestart = operations().length;
-    const restarted = desktop({ op: "restart" });
+    const restarted = desktop(confirmedRestart);
     const restartOps = operations().slice(beforeRestart);
     check("restart with no agents is one restart, and the unit stays", restarted.frame?.ok === true && restarted.frame.result?.state === "restarted"
       && restartOps.includes("restart") && !restartOps.some((op) => op === "disable" || op === "stop" || op === "start")
@@ -163,7 +164,7 @@ if (process.platform !== "linux") {
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     patchContext({ restartDelayMs: 35_000, unitFileState: "enabled" });
     const beforeDelay = operations().length;
-    const delayed = desktop({ op: "restart" }, 90_000);
+    const delayed = desktop(confirmedRestart, 90_000);
     const delayOps = operations().slice(beforeDelay);
     patchContext({ restartDelayMs: 0 });
     check("a restart that outlasts the old thirty second wait still restarts and clears the stopped marker", delayed.frame?.ok === true
@@ -173,7 +174,7 @@ if (process.platform !== "linux") {
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     patchContext({ slowRestart: true, unitFileState: "enabled" });
     const beforeBound = operations().length;
-    const still = desktop({ op: "restart" }, 200_000);
+    const still = desktop(confirmedRestart, 200_000);
     const boundOps = operations().slice(beforeBound);
     const stillState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string; activatingUntil?: number };
     let lockHeld = false;
@@ -201,7 +202,7 @@ if (process.platform !== "linux") {
     patchContext({ killOnRestart: true, unitFileState: "enabled" });
     const beforeKill = operations().length;
     const killed = spawnSync(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], {
-      cwd: root, env, encoding: "utf8", timeout: 30_000, input: `${JSON.stringify({ op: "restart" })}\n`,
+      cwd: root, env, encoding: "utf8", timeout: 30_000, input: `${JSON.stringify(confirmedRestart)}\n`,
     });
     const killOps = operations().slice(beforeKill);
     const killedState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
@@ -211,7 +212,7 @@ if (process.platform !== "linux") {
       && !existsSync(marker) && killedState.unitFileState === "enabled", { signal: killed.signal, status: killed.status, killOps, stderr: killed.stderr });
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     patchContext({ failRestart: true });
-    const failedRestart = desktop({ op: "restart" });
+    const failedRestart = desktop(confirmedRestart);
     patchContext({ failRestart: false });
     check("a failed restart says automatic start is still on, keeps the stopped marker, and does not offer a stopped service",
       failedRestart.frame?.ok === false && failedRestart.frame?.error?.native?.code === "RESTART_FAILED"
@@ -220,7 +221,7 @@ if (process.platform !== "linux") {
     rmSync(marker, { force: true });
     patchContext({ failStart: true, failStop: true });
     const beforeIgnored = operations().length;
-    const ignored = desktop({ op: "restart" });
+    const ignored = desktop(confirmedRestart);
     const ignoredOps = operations().slice(beforeIgnored);
     patchContext({ failStart: false, failStop: false });
     check("restart does not call stop or start, so those failures do not apply",
@@ -229,7 +230,7 @@ if (process.platform !== "linux") {
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     patchContext({ failEnable: true, unitFileState: "disabled" });
     const beforeOff = operations().length;
-    const off = desktop({ op: "restart" });
+    const off = desktop(confirmedRestart);
     const offOps = operations().slice(beforeOff);
     const offState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
     patchContext({ failEnable: false, unitFileState: "enabled" });
@@ -244,7 +245,7 @@ if (process.platform !== "linux") {
     let blocked: ReturnType<typeof desktop> | undefined;
     try {
       check("the smoke can hold the agent-app gate", lockExclusiveNb(gate) === true);
-      blocked = desktop({ op: "restart" });
+      blocked = desktop(confirmedRestart);
     } finally { closeSync(gate); }
     const blockedOps = operations().slice(beforeBlocked);
     check("restart during an agent-app change stops nothing", blocked?.frame?.ok === false && blocked.frame.error?.code === "LIFECYCLE_BLOCKED"
@@ -258,14 +259,19 @@ if (process.platform !== "linux") {
     let liveGone = false;
     let addAgentAfter = 0;
     let lateAgent = false;
+    let admissionHeld = false;
     server = createServer((socket: Socket) => {
       let buffer = "";
       socket.on("data", (chunk) => {
         buffer += chunk.toString("utf8");
         const end = buffer.indexOf("\n");
         if (end < 0) return;
-        const request = JSON.parse(buffer.slice(0, end)) as { id?: string };
+        const request = JSON.parse(buffer.slice(0, end)) as { id?: string; op?: string };
         buffer = buffer.slice(end + 1);
+        if (request.op === "service-hold-admission") {
+          admissionHeld = true;
+          socket.once("close", () => { admissionHeld = false; });
+        }
         const result = {
           state: "ready", protocol: 1, version: "0.185.3", pid: process.pid, startedAt: "t", uptimeMs: 1,
           managers: liveGone ? [] : [{ space: "s", state: "starting" }, { space: "twin", state: "starting" }, { space: "ghost", state: "starting" }],
@@ -275,7 +281,7 @@ if (process.platform !== "linux") {
           ] }],
         };
         socket.write(`${JSON.stringify({ v: 1, id: request.id ?? null, ok: true, result })}\n`);
-        if (addAgentAfter > 0 && --addAgentAfter === 0) lateAgent = true;
+        if (addAgentAfter > 0 && --addAgentAfter === 0 && !admissionHeld) lateAgent = true;
       });
     });
     await new Promise<void>((resolve) => server!.listen(livePaths.socket, resolve));
@@ -331,7 +337,7 @@ if (process.platform !== "linux") {
       const confirmed = await desktopLive({ op, confirm: true, agents: ids });
       const steps = operations().slice(before);
       check(`${op} never submits a native action that can stop an agent admitted after the final census`,
-        !lateAgent || !steps.some(step => ["stop", "restart"].includes(step)), { frame: confirmed.frame, steps, lateAgent });
+        confirmed.frame?.ok === true && !lateAgent && steps.includes(op), { frame: confirmed.frame, steps, lateAgent });
     }
     await new Promise<void>((resolve) => server!.close(() => resolve()));
     server = undefined;

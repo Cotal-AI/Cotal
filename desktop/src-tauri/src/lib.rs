@@ -154,12 +154,11 @@ impl DesktopRequest {
         match self {
             Self::Stop { confirm, agents } | Self::Restart { confirm, agents } => match (confirm, agents) {
                 (None, None) => {},
-                (Some(true), Some(names)) if !names.is_empty() && names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 256) => {},
-                _ => return Err("Invalid background service stop confirmation.".into()),
+                (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
+                _ => return Err("Invalid background service confirmation.".into()),
             },
             Self::RemoveService { confirm, agents } => match (confirm, agents) {
-                (None, None) => {},
-                (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 256) => {},
+                (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
                 _ => return Err("Invalid background service removal confirmation.".into()),
             },
             Self::SpaceRecover { space, candidate, holder } => {
@@ -235,6 +234,8 @@ impl DesktopRequest {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
         if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
+        } else if matches!(self, Self::Stop { .. }) {
+            300
         } else {
             150
         }
@@ -323,7 +324,7 @@ mod tests {
     }
     #[test]
     fn background_service_stop_accepts_only_plain_stop_or_named_confirmation() {
-        for input in [r#"{"op":"stop"}"#, r#"{"op":"stop","confirm":true,"agents":["alpha","beta"]}"#] {
+        for input in [r#"{"op":"stop"}"#, r#"{"op":"stop","confirm":true,"agents":[]}"#, r#"{"op":"stop","confirm":true,"agents":["alpha","beta"]}"#] {
             let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
             assert!(request.validate().is_ok());
             assert_eq!(serde_json::to_value(request).unwrap(), serde_json::from_str::<serde_json::Value>(input).unwrap());
@@ -348,11 +349,11 @@ mod tests {
         let service = serde_json::from_str::<DesktopRequest>(r#"{"op":"service"}"#).unwrap();
         assert!(service.validate().is_ok());
         let remove = serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service"}"#).unwrap();
-        assert!(remove.validate().is_ok());
+        assert!(remove.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":["alpha"]}"#).unwrap().validate().is_ok());
-        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":[]}"#).unwrap().validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());
         for input in [
             r#"{"op":"remove-service","path":"/tmp/foreign"}"#,
             r#"{"op":"service","path":"/tmp/foreign"}"#,

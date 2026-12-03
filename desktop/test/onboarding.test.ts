@@ -1498,12 +1498,13 @@ for (const [platform, location] of [
 
 for (const [op, panel] of [["stop", "service-confirmation"], ["restart", "service-manage-confirmation"]] as const) {
   test(`Settings still asks before ${op} when no agents are running`, async () => {
-    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? runningService : r.op === op ? { state: op === "stop" ? "stopped" : "restarted" } : undefined });
+    const a = await app({ installed: true, connected: true, serviceControl: r => r.op === "service" ? runningService : r.op === op ? r.confirm === true ? { state: op === "stop" ? "stopped" : "restarted" } : { state: "needs-confirm", agents: [], lines: [] } : undefined });
     try {
       await a.click("view-settings");
       assert.equal(a.node(`${op}-service`).hidden, false);
       await a.click(`${op}-service`);
       assert.equal(a.node(panel).hidden, false, `show an explicit ${op} confirmation even for an empty list`);
+      assert.match(a.node(panel).textContent!, /No agents are running\./);
       assert.equal(a.calls.some(r => r.op === op && r.confirm === true), false);
     } finally { a.dom.window.close(); }
   });
