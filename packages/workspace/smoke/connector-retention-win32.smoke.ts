@@ -231,6 +231,15 @@ try {
           try { assert.equal(next.record.root, selected); } finally { next.hold.ended(); }
         } finally { writeFileSync(metadata, previous); }
       });
+      await cell("W12 a pinned old process gets actionable repair refusal after package replacement", async () => {
+        const previous = readFileSync(metadata);
+        writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.1","bin":{"cotal":"./dist/cotal.js"}}');
+        try {
+          await assert.rejects(mutate, /run `cotal ext seed --repair` from the installed CLI/);
+          assert.equal(workspace.connectorConfigDir(), selected);
+          assert.equal(contents(selected), "original");
+        } finally { writeFileSync(metadata, previous); }
+      });
       if (native) {
         const module = new URL("../src/connector-retention.ts", import.meta.url).href;
         const fresh = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `

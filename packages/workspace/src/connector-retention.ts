@@ -940,6 +940,8 @@ export function beginConnectorWrite(): boolean {
   const id = identity();
   if (!id || openWrite) return false;
   if (inheritedWrite(id)) return false;
+  if (process.platform === "win32" && pinnedRoot(id) && processPin?.set !== id.path)
+    throw new Error("This process loaded an earlier Cotal version; run `cotal ext seed --repair` from the installed CLI.");
   const release = claimUpdateClosureAccess();
   try {
     if (process.platform !== "win32" && updateSnapshot(id)) return false;
