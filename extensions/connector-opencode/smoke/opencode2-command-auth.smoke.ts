@@ -194,15 +194,16 @@ await checkNativePluginStatus();
 async function checkNativeSkillNames(): Promise<void> {
   for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
     let name = "Review Assistant";
+    let description = "Review diffs.\nFlag defects.\u0000";
     const { dispatcher } = opencodeNative2({
       api: async <T>(path: string): Promise<T> => {
         if (path === "/api/plugin") return { data: [] } as T;
         if (path !== "/api/skill") throw new Error("unexpected native read");
         return { data: [
-          { id: "stored-skill", name, path: "/private/skill/SKILL.md", content: "private skill body" },
-          { id: "unsafe-label", name: "https://private.invalid/skill" },
-          { id: "long-label", name: "a".repeat(121) },
-          { id: "/private/native-id", name: "/private/native-label" },
+          { id: "stored-skill", name, description, path: "/private/skill/SKILL.md", content: "private skill body" },
+          { id: "unsafe-label", name: "https://private.invalid/skill", description: "See /private/skill/SKILL.md" },
+          { id: "long-label", name: "a".repeat(121), description: "🧭".repeat(241) },
+          { id: "/private/native-id", name: "/private/native-label", description: "Use file:private-resource" },
         ] } as T;
       },
       version, signal: new AbortController().signal, profileOwned: false,
@@ -214,9 +215,17 @@ async function checkNativeSkillNames(): Promise<void> {
       first.items.map(row => row.title).join("|") === "Review Assistant|Skill|long-label|unsafe-label" &&
       first.items.every(row => !row.actions.length) && !JSON.stringify(first.items).includes("private") &&
       AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
+    const before = first.items.find(row => row.title === "Review Assistant");
+    check(`${version}: summaries are one line, bounded by code points, and omit path and address syntax`,
+      before?.description === "Review diffs. Flag defects." && first.items.find(row => row.title === "long-label")?.description === `${"🧭".repeat(239)}…` &&
+      first.items.filter(row => row.description !== undefined).length === 2);
+    description = "Review for regressions.";
+    const described = await dispatcher.read(query);
+    const newSummary = described.items.find(row => row.id === before?.id);
+    check(`${version}: changing only the summary updates the snapshot without replacing its row`,
+      newSummary?.description === description && newSummary.title === name && described.snapshot !== first.snapshot);
     name = "Résumé Helper";
     const updated = await dispatcher.read(query);
-    const before = first.items.find(row => row.title === "Review Assistant");
     const after = updated.items.find(row => row.title === name);
     check(`${version}: changing a reported skill label keeps its opaque ID and changes the view snapshot`,
       before !== undefined && after?.id === before.id && updated.snapshot !== first.snapshot);
