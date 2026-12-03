@@ -225,9 +225,10 @@ async function aliveOn(world, name, before, expected) {
 }
 
 const liveChecks = 13;
+const repairChecks = 7;
 
 /** Record refusal evidence separately from the live version-switch verdict. */
-async function reportIncompleteUpdate({ original, repairedManager, update, shown, registry, env, old, repaired, beforeUpdate, beforeSecond, treeBefore, repairedBefore }) {
+async function reportIncompleteUpdate({ original, update, shown, registry, env, old, repaired, occupied, treeBefore, repairedBefore }) {
   console.log(`update --self exit code: ${update.code ?? "no exit status"}\n${update.out.trimEnd()}`);
   const attemptPath = join(env.COTAL_HOME, "update-attempt.json");
   const attempt = existsSync(attemptPath) ? readFileSync(attemptPath, "utf8") : undefined;
@@ -248,17 +249,19 @@ async function reportIncompleteUpdate({ original, repairedManager, update, shown
       changed(treeBefore, tree(join(old, "extensions"))).length === 0 && changed(repairedBefore, tree(join(repaired, "extensions"))).length === 0;
   } catch (error) { details = error.message; }
   check("after refusal: installed version, selection, and both roots stay unchanged", unchanged, details);
-  const seats = await Promise.all([
-    aliveOn(original, "first_seat", beforeUpdate, old),
-    aliveOn(repairedManager, "after_repair_fresh_manager", beforeSecond, repaired),
-  ]);
-  const first = original.report("first_seat"), second = repairedManager.report("after_repair_fresh_manager");
-  console.log(`After refusal: original seat PID ${first?.pid} at ${seatRoot(first)}; repaired seat PID ${second?.pid} at ${seatRoot(second)}`);
-  check("after refusal: the first seat still reads its original root with the same PID", seats[0], `PID ${beforeUpdate?.pid} ${old}`);
-  check("after refusal: the repaired Manager's seat still reads its root with the same PID", seats[1], `PID ${beforeSecond?.pid} ${repaired}`);
+  const intact = await Promise.all(occupied.map(async ({ manager, name, before, root }) => {
+    const alive = await aliveOn(manager, name, before, root);
+    const report = manager.report(name);
+    console.log(`After refusal: ${name}, PID ${report?.pid}, root ${seatRoot(report)}`);
+    check(`after refusal: ${name} still reads its original root with the same PID`, alive, `expected PID ${before?.pid} at ${root}`);
+    return alive;
+  }));
+  if (custodyDeferral && unchanged && intact.every(Boolean))
+    return "NOT DONE (legacy custody refused, seats intact, AGTEC-6461)";
+  return `FAIL (${!unchanged ? "installation or connector selection changed or could not be verified" : intact.includes(false) ? "a seat lost continuity" : "updater did not switch versions for a reason other than legacy custody"})`;
 }
 
-async function upgradeCell() {
+async function upgradeCell(verdict) {
   const scratch = realpathSync.native(mkdtempSync(join(windows ? homedir() : tmpdir(), "cotal-copy-")));
   const env = environment(scratch), prefix = join(scratch, "prefix"), reports = join(scratch, "reports");
   mkdirSync(prefix); mkdirSync(reports);
@@ -296,14 +299,20 @@ async function upgradeCell() {
     const repairedManager = await open("repaired", registry.before);
     check("repair: a fresh Manager launches a seat from the repaired root", await repairedManager.seat("after_repair_fresh_manager") === repaired);
     check("repair: the first seat still reads its original root", await aliveOn(original, "first_seat", beforeRepair, old), `PID ${beforeRepair?.pid} ${old}`);
+    const repairPassed = passed;
+    verdict.repair = repairPassed === repairChecks ? `PASS ${repairPassed}/${repairChecks}` : `FAIL ${repairPassed}/${repairChecks}`;
 
-    const beforeUpdate = original.report("first_seat"), beforeSecond = repairedManager.report("after_repair_fresh_manager");
+    const occupied = [
+      { manager: original, name: "first_seat", root: old },
+      { manager: original, name: "after_repair_same_manager", root: old },
+      { manager: repairedManager, name: "after_repair_fresh_manager", root: repaired },
+    ].map(seat => ({ ...seat, before: seat.manager.report(seat.name) }));
     const repairedBefore = tree(join(repaired, "extensions"));
     const update = await call(entry, original.root, env, ["update", "--self", "--space", original.space], true);
     const shown = await call(entry, original.root, env, ["--version"]);
     const versionChanged = update.code === 0 && shown.code === 0 && shown.out.split(/\r?\n/, 1)[0] === `cotal-ai ${registry.after}`;
     if (!versionChanged) {
-      await reportIncompleteUpdate({ original, repairedManager, update, shown, registry, env, old, repaired, beforeUpdate, beforeSecond, treeBefore, repairedBefore });
+      verdict.update = await reportIncompleteUpdate({ original, update, shown, registry, env, old, repaired, occupied, treeBefore, repairedBefore });
       return;
     }
     check("update: installed CLI switches to the second fixture release", true);
@@ -314,8 +323,10 @@ async function upgradeCell() {
     check("update: the original Manager still launches from the original root", await original.seat("after_update_same_manager") === old);
     const updatedManager = await open("updated", registry.after);
     check("update: a fresh Manager launches from the new version root", await updatedManager.seat("after_update_fresh_manager") === updated);
-    check("update: the first seat still reads its original root", await aliveOn(original, "first_seat", beforeUpdate, old), `PID ${beforeUpdate?.pid} ${old}`);
-    check("update: the repaired Manager's seat still reads its repaired root", await aliveOn(repairedManager, "after_repair_fresh_manager", beforeSecond, repaired));
+    const intact = await Promise.all(occupied.map(({ manager, name, root, before }) => aliveOn(manager, name, before, root)));
+    check("update: the first seat and same-Manager later seat still read their original root", intact[0] && intact[1]);
+    check("update: the repaired Manager's seat still reads its repaired root", intact[2]);
+    verdict.update = passed - repairPassed === liveChecks - repairChecks ? `PASS ${liveChecks - repairChecks}/${liveChecks - repairChecks}` : "FAIL (the live version-switch checks did not all pass)";
   } finally {
     const cleanup = [];
     for (const active of worlds.reverse()) {
@@ -329,10 +340,15 @@ async function upgradeCell() {
 }
 
 if (upgrade) {
-  try { await upgradeCell(); }
-  catch (error) { check("installed live fixture", false, error.stack ?? String(error)); }
-  const total = Math.max(liveChecks, passed + failed.length);
-  console.log(`${passed} of ${total} live repair and update checks passed; ${failed.length} failed, ${total - passed - failed.length} not reached`);
+  const verdict = { repair: undefined, update: "FAIL (update was not reached)" };
+  try { await upgradeCell(verdict); }
+  catch (error) {
+    check("installed live fixture", false, error.stack ?? String(error));
+    if (verdict.repair) verdict.update = `FAIL (${error.message})`;
+  }
+  console.log(`Repair: ${verdict.repair ?? `FAIL ${passed}/${repairChecks}`}`);
+  console.log(`Update with live seats: ${verdict.update}`);
+  console.log(`${passed} live repair and update checks passed; ${failed.length} failed`);
   emitSentinel({ passed, failed: failed.length });
   process.exit(failed.length || passed !== liveChecks ? 1 : 0);
 }
