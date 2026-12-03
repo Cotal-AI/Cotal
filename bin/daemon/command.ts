@@ -153,7 +153,7 @@ function statusView(s: DaemonStatus): Report {
       ? [{ kind: "lines" as const, lines: [inventory.message] }]
       : inventory.agents.length ? inventory.agents.map(agent => ({ kind: "fields" as const, rows: [["Name", agent.name], ["Application", agent.application], ["Model", agent.model ?? "not pinned"], ["Space", inventory.space], ["Folder", agent.cwd], ["Started", agent.startedAt], ["State", agent.state]] as [string, string][] }))
         : [{ kind: "lines" as const, lines: ["No agents running. Start agents from the dashboard."] }] })),
-    ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : [])] as [string, string][] }] })),
+    ...(s.managers ?? []).map((manager) => ({ title: `Manager: ${manager.space}`, blocks: [{ kind: "fields" as const, rows: [["Last observed state", manager.state], ...(manager.connection ? [["Connection", `${manager.connection.state}: ${manager.connection.reason}`]] : []), ["Observed at", manager.observedAt ?? "not yet probed"], ["Instance", manager.instanceId ?? "not registered"], ["PID", String(manager.pid ?? "none")], ["Restarts", String(manager.restarts)], ...(manager.managerVersion ? [["Version", manager.retained ? `${manager.managerVersion} (retained)` : manager.managerVersion]] : []), ...(manager.registrationCleanup ? [["Registration cleanup", manager.registrationCleanup]] : []), ...(manager.lastStop ? [["Last stop", manager.lastStop]] : []), ...(manager.lastExit ? [["Last exit", manager.lastExit]] : []), ...(manager.logError ? [["Log error", manager.logError]] : []), ...(manager.lastRefusal || manager.reason ? [["Last refusal", manager.lastRefusal ?? manager.reason!]] : []), ...(manager.next ? [["Next", manager.next]] : [])] as [string, string][] }] })),
   ] };
 }
 
@@ -755,6 +755,7 @@ async function serve(args: ParsedArgs): Promise<void> {
   };
   try {
     running = await serveDaemon({ paths, updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); }, updateStatus: () => updates?.status() ?? { current: binVersion(), automatic: false, failures: 0, lastResult: "starting" }, version: binVersion(), peerUid, stopAllowed,
+      linuxManagerUnits: process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID,
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
   } catch (e) {
@@ -818,6 +819,14 @@ async function serve(args: ParsedArgs): Promise<void> {
         // The service restart stops every process of this service, the daemon's own update included.
         if (updates?.updating()) throw new Error("this daemon's update is still finishing");
         planUninstall(paths, home);
+        if (await running.prepareHostedHandoff()) {
+          process.stderr.write(`daemon: installed CLI ${version} validated; restarting native service with hosted Managers retained\n`);
+          stopWatching();
+          await updates?.close();
+          await running.close(true);
+          resolve();
+          return;
+        }
         const seats = await running.generationSeats();
         const occupied = seats.filter((row) => row.seats > 0);
         if (occupied.length) throw new Error(`waiting for ${occupied.reduce((sum, row) => sum + row.seats, 0)} seat(s) on ${occupied.map((row) => row.space).join(", ")}`);

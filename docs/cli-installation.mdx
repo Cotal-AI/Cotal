@@ -504,14 +504,12 @@ preservation guard before restarting the recorded native service. A refused prep
 the occupied Managers running.
 
 A direct installed `npm i -g cotal-ai@<version>` replacement is detected by the running daemon.
-It verifies the replacement entry's reported version and its recorded native service, then asks
-every hosted child locally to prepare through the existing preservation fence. Occupied legacy
-Managers keep running while activation waits and retries. Once their seats stop and every child
-confirms preparation, the daemon stops its owned children and exits. The recorded supervisor then
-resumes the daemon and its hosting intents automatically. These are local daemon and child IPC
-operations and require no additional external admin scope. This path does not itself wait for
-restored Manager readiness. Native restart
-requests and endpoint readiness do not establish login or reboot autostart on any OS.
+It verifies the replacement entry's reported version and its recorded native service. On Linux,
+Managers launched in separate systemd user services keep their agents and mesh connections when
+the background service updates or recovers from a crash. Status marks these Managers as retained
+and reports the version they started with. Managers launched after activation use the new version.
+If the running Linux service predates this support, it switches automatically after its agents
+finish. During that first upgrade, the app continues to use the controls the running service supports.
 
 For Managers outside machine-daemon hosting, `update` reads the selected running manager before
 disk reconciliation. A machine with no recorded

@@ -5,6 +5,10 @@ export function parentGenerationHandler(mgr: Pick<Manager, "hostedRunId" | "host
   let pending = Promise.resolve();
   let workflowHold: string | undefined, preservation: string | undefined;
   return (frame: { kind?: unknown; attemptId?: unknown; op?: unknown }) => {
+    if (frame.kind === "machine-supervisor-changed") return pending = pending.then(() => {
+      if (preservation) { mgr.abortPreservation(preservation); preservation = undefined; }
+      if (workflowHold) { mgr.holdWorkflowStarts(false); workflowHold = undefined; }
+    });
     if (frame.kind !== "machine-generation" || typeof frame.attemptId !== "string" || !["inspect", "hold-workflows", "prepare", "abort"].includes(String(frame.op))) return;
     const attemptId = frame.attemptId;
     const reply = (ok: boolean, seats?: number, runId?: string) => send({ kind: "machine-generation-result", attemptId, op: frame.op, ok, ...(seats === undefined ? {} : { seats }), ...(runId === undefined ? {} : { runId }) });

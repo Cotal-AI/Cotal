@@ -249,15 +249,25 @@ try {
   check("status-watch emits closed result when daemon closes", watchFrames.at(-1)?.event === "result" && watchFrames.at(-1)?.ok === true && watchFrames.at(-1)?.result?.closed === true);
 
   daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", peerUid: (sock) => peerCredentials(sock).uid });
-  const skewWatch = await request({ op: "status-watch" });
-  check("status-watch against mismatched daemon version returns explicit VERSION_MISMATCH", skewWatch.ok === false && skewWatch.error.code === "VERSION_MISMATCH" && skewWatch.error.native?.detail?.watchMode === "version-mismatch" && skewWatch.error.native?.detail?.daemonVersion === "0.0.0-test-skew");
+  const skewFrames: any[] = [];
+  const skewDaemon = daemon;
+  const skewOutput = new PassThrough();
+  skewOutput.on("data", bytes => {
+    skewFrames.push(JSON.parse(String(bytes)));
+    if (skewFrames.length === 1) void skewDaemon.close();
+  });
+  await runDesktopBridge({ resolveTarget: () => ({ paths }), version, input: Readable.from(['{"op":"status-watch"}\n']),
+    output: skewOutput });
+  check("status-watch streams the compatible service's actual version", skewFrames[0]?.event === "status" && skewFrames[0]?.result.version === "0.0.0-test-skew");
+  daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", peerUid: (sock) => peerCredentials(sock).uid });
+  const beforeRegister = daemon.counters.framesDecoded;
   const skew = await request({ op: "register", space: "test" });
-  check("app refuses a mutation against another daemon version", skew.ok === false && skew.error.code === "VERSION_MISMATCH");
-  check("version refusal sends no registration", daemon.counters.registersAnswered === 0);
+  check("compatible service decides whether to register", skew.ok === true || skew.error.code !== "VERSION_MISMATCH");
+  check("register request reached the compatible service", daemon.counters.framesDecoded === beforeRegister + 2);
   const savedAcrossUpgrade = await request({ op: "spaces", refresh: false });
   check("a replacement app can list saved spaces without mutating a compatible old daemon", savedAcrossUpgrade.ok === true && Array.isArray(savedAcrossUpgrade.result.spaces));
   const refreshAcrossUpgrade = await request({ op: "spaces", refresh: true });
-  check("catalog refresh remains refused across mismatched versions", refreshAcrossUpgrade.ok === false && refreshAcrossUpgrade.error.code === "VERSION_MISMATCH");
+  check("catalog refresh is forwarded to the compatible service", refreshAcrossUpgrade.ok === true || refreshAcrossUpgrade.error.code !== "VERSION_MISMATCH");
   await daemon.close(); daemon = undefined;
 
   // Simulate an older pre-status-watch daemon that replies UNKNOWN_OP to status-watch and answers status.
@@ -282,14 +292,10 @@ try {
   try {
     const unknownOpReply = await request({ op: "status-watch" });
     check(
-      "pre-status-watch daemon UNKNOWN_OP maps to VERSION_MISMATCH with watchMode refused-unknown-op",
+      "pre-status-watch daemon reports only the unsupported operation",
       unknownOpReply.ok === false &&
-        unknownOpReply.error?.code === "VERSION_MISMATCH" &&
-        unknownOpReply.error?.native?.code === "UNKNOWN_OP" &&
-        unknownOpReply.error?.native?.detail?.watchMode === "refused-unknown-op" &&
-        unknownOpReply.error?.native?.detail?.appVersion === version &&
-        unknownOpReply.error?.native?.detail?.daemonVersion === "0.164.15" &&
-        unknownOpReply.result?.status?.version === "0.164.15",
+        unknownOpReply.error?.code === "UNKNOWN_OP" &&
+        unknownOpReply.error?.message === "The running background service does not support this action.",
     );
   } finally {
     await new Promise<void>((resolve) => oldServer.close(() => resolve()));

@@ -135,8 +135,9 @@ export interface RunningDaemon {
   generationSeats(): Promise<{ space: string; seats: number }[]>;
   generationPending(installed: string | undefined, waiting?: string): void;
   prepareGenerationRestart(): Promise<void>;
+  prepareHostedHandoff(): Promise<boolean>;
   abortGenerationRestart(): Promise<void>;
-  close(): Promise<void>;
+  close(retainManagers?: boolean): Promise<void>;
   readonly stopped: Promise<void>;
 }
 
@@ -160,6 +161,7 @@ export interface ServeOptions {
   readonly stopAllowed?: (peer?: DaemonPeerLifetime) => Promise<boolean | { state: "owned" | "not-owned" | "unknown" }>;
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
+  readonly linuxManagerUnits?: boolean;
 }
 
 /** A published endpoint: closing it stops new connections and removes only what it published. */
@@ -238,7 +240,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let watchNotifyQueued = false;
   let notifyStatusWatchers = (): void => {};
   const services = createServiceConnections(machineHome, observeDiskFull);
-  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote });
+  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.linuxManagerUnits ? paths : undefined);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const serviceDeps = { home: machineHome, services, managers, account, reconciler, observeDiskFull };
@@ -635,7 +637,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   // Read current account intent before resuming saved hosting. A successful reconciliation
   // removes withdrawn intents; an unavailable account leaves them intact for offline recovery.
   // The endpoint is already published, so account or space latency never delays local readiness.
-  const resumed = account.start().then(() => reconciler.serial(async () => {
+  const attached = managers.attachUnits();
+  const resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
     if (closed) return;
     await Promise.all([
       managers.resume().catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
@@ -647,11 +650,12 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   }));
   const stopDiskFullRecheck = diskFull.startRecheck();
 
-  const close = (): Promise<void> => {
+  const close = (retainManagers = false): Promise<void> => {
     closed ??= (async () => {
       stopDiskFullRecheck();
       const servicesClosed = services.close();
-      const managersClosed = managers.close();
+      await attached;
+      const managersClosed = managers.close(retainManagers);
       await account.close();
       // In-flight account work observes service cancellation before shutdown waits for it.
       // An in-flight sign-in is cancelled through the stock fence before the listener goes away.
@@ -673,6 +677,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
 
   return { paths, counters, dirOutcome, status, close, stopped, observeDiskFull,
     generationSeats: () => managers.generationSeats(),
+    async prepareHostedHandoff() { await resumed; return managers.prepareHandoff(); },
     generationPending(installed, waiting = "preparing activation") { generation = installed ? { installed, running: opts.version, waiting } : undefined; notifyStatusWatchers(); },
     async prepareGenerationRestart() { await resumed; await managers.prepareGenerationRestart(daemonRestartOwner); notifyStatusWatchers(); }, abortGenerationRestart: () => managers.abortGenerationRestart(daemonRestartOwner).finally(() => notifyStatusWatchers()) };
 }

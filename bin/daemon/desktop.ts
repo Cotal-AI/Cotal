@@ -537,9 +537,12 @@ function desktopUnsupported() {
 
 function desktopActivation(status: import("./protocol.js").DaemonStatus, version: string) {
   const generation = status.generation;
-  return process.platform === "linux" && generation?.installed === version && status.version !== version && /^waiting for \d+ seat\(s\) on /.test(generation.waiting)
-    ? { generation: { ...generation, waiting: "The background service will switch to the new version after the running agents finish." } }
-    : {};
+  if (process.platform !== "linux" || status.protocol !== DAEMON_PROTOCOL_VERSION || status.version === version) return {};
+  const pending = generation?.installed === version && /^waiting for \d+ seat\(s\) on /.test(generation.waiting);
+  return { compatibleServiceVersion: true, ...(pending ? {
+    generation: { ...generation, waiting: "The background service will switch to the new version after the running agents finish." },
+    serviceActivationPending: true,
+  } : {}) };
 }
 
 /** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */
@@ -830,7 +833,8 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
     if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...desktopActivation(status.result, opts.version), ...ownershipRecovery(paths, home) } }); return; }
     if (req.op === "spaces" && !req.refresh && status.result.protocol === DAEMON_PROTOCOL_VERSION) {
-      emit({ ...await exchangeDesktopRequest(client, req), event: "result" }); return;
+      const reply = await exchangeDesktopRequest(client, req);
+      emit(!reply.ok && reply.error.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { ...reply, event: "result" }); return;
     }
     if (!desktopProtocolMatches(status.result, opts.version)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } });

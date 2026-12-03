@@ -175,6 +175,8 @@ export interface ManagerConnection {
 }
 
 export interface HostedManager {
+  readonly retained?: boolean;
+  readonly managerVersion?: string;
   readonly connectors?: readonly { readonly agent: string; readonly state: string; readonly reason?: string }[];
   readonly space: string;
   readonly state: "starting" | "answering" | "restarting" | "refused" | "stopping" | "stopped";
