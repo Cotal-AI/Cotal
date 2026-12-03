@@ -24,7 +24,7 @@ const browserUseCommand: Command = {
     { name: "max-sessions", type: "string", value: "<n>", description: "open sessions this server allows at once (default 2)" },
     { name: "max-run-cost", type: "string", value: "<usd>", description: "Browser Use's model and search budget for each run, in USD (default 1)" },
     { name: "model", type: "string", value: "<id>", description: "the Browser Use model for every run (default: the project's default)" },
-    { name: "release-start", type: "string", value: "<id>", description: "release a run start that got no definite answer, once Browser Use shows every run from it ended or that it never accepted the start" },
+    { name: "release-start", type: "string", value: "<id>", description: "release a run start that got no definite answer, only once Browser Use positively shows every run from it ended and every browser of its session stopped, or that it never accepted the start" },
     spaceFlag,
     serverFlag,
   ],

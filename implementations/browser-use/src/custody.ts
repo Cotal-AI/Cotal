@@ -4,11 +4,13 @@
  * to start a run, and is removed only once Browser Use refuses that start or confirms every run of
  * its session ended and its browsers stopped. On restart a settled entry's session is torn down. An
  * entry still pending (its start's answer never arrived) holds a session slot and its domain policy
- * until an operator positively reconciles it in Browser Use and restarts serve with
+ * until an operator positively confirms in Browser Use that its runs ended and its browsers stopped,
+ * or that the start was never accepted, and restarts serve with
  * `--release-start <id>`.
  *
  * One writer per endpoint per space: the record sits in the space's protected state folder behind
- * an advisory lock, which `serve` holds for its whole life.
+ * an advisory lock, which `serve` holds for its whole life. The lock coordinates only holders of
+ * this local record, never a server elsewhere that uses the same Browser Use key.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";

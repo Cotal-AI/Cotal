@@ -290,7 +290,9 @@ the Browser Use model. Ctrl-C or SIGTERM stops every browser the server opened.
 
 The server records every run start in a custody file in the space's protected state folder before
 it asks Browser Use, and holds a lock on that file while it runs, so a second server for the same
-endpoint and space refuses to start. A start leaves the file only when Browser Use refuses it, or
+endpoint and space refuses to start. The lock coordinates only servers that use the same local
+custody file. It does not stop a server on another computer, or one with another state folder, from
+using the same Browser Use key. A start leaves the file only when Browser Use refuses it, or
 reports every run of its session ended and its browser stopped. After a crash, the next server
 stops each recorded session first and counts it until then.
 
@@ -300,6 +302,8 @@ limit on how long they last. So that start keeps its session slot, across restar
 never deletes its domain policy: a browser whose policy is deleted keeps running with no domain
 limits. A session with such a start takes no further run. A recorded session that the key's project
 does not know, as after a key from another project, also stays held. The server logs the start id.
-Once Browser Use shows that every run from that start ended (finished, failed or cancelled), or that
-it never accepted the start, stop the server and start it again with `--release-start <id>`. Then
-delete the start's domain policy in Browser Use if it is still there.
+Release it only on positive confirmation in Browser Use: every run from that start ended (finished,
+failed or cancelled) and every browser of its session stopped, or proof that Browser Use never
+accepted the start. A run that ended can leave its browser running, and an empty listing proves
+nothing. Then stop the server and start it again with `--release-start <id>`, and delete the
+start's domain policy in Browser Use if it is still there.

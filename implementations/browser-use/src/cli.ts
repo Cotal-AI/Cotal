@@ -82,7 +82,8 @@ export async function browserUse(args: ParsedArgs): Promise<void> {
 }
 
 /** The operator's positive reconciliation of a start serve cannot clear itself: they saw in Browser
- *  Use that every run from it ended, or that Browser Use never accepted it. A settled start is never
+ *  Use that every run from it ended and every browser of its session stopped, or that Browser Use
+ *  never accepted it. A settled start is never
  *  released by hand, because serve stops its session itself. */
 function releaseStart(custody: HeldCustody, id: string): void {
   const entry = custody.entries.find((e) => e.id === id);

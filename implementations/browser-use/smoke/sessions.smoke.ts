@@ -309,7 +309,7 @@ async function restartHoldsUnknownStart(): Promise<void> {
   const held = await refusal(s.run(bob, { task: "after the restart" }));
   check("after a restart the unknown start still holds the slot, and nothing reached Browser Use", held?.code === "resource-exhausted" && held.message.includes("until an operator releases") && fake.runBodies.length === runs, held);
   check("its policy is kept and the record still holds it as pending", fake.policies.has(policy) && store.entries.length === 1 && store.entries[0]!.id === id && store.entries[0]!.pending && orphan.active);
-  check("the restart logs the start id to release", logs.some((l) => l.includes(`--release-start ${id}`)));
+  check("the restart logs the start id to release, and asks for proof that its runs ended and its browsers stopped", logs.some((l) => l.includes(`--release-start ${id}`) && l.includes("every browser of its session stopped") && l.includes("an empty listing proves nothing")));
   await s.shutdown();
   store.release();
   orphan.active = false;

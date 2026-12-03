@@ -321,7 +321,7 @@ export class BrowserUseSessions {
   #logUnresolved(id: string): void {
     const entry = this.#custody.get(id);
     if (!entry) return;
-    this.log(`run start ${id} (sent ${entry.askedAt}${entry.sessionId ? `, session ${entry.sessionId}` : ""}) has no definite answer from Browser Use; it holds a session slot and its network policy ${entry.policyId ?? "(none)"}. Release it with --release-start ${id} only after Browser Use shows every run from it ended (finished, failed or cancelled) or that it never accepted the start`);
+    this.log(`run start ${id} (sent ${entry.askedAt}${entry.sessionId ? `, session ${entry.sessionId}` : ""}) has no definite answer from Browser Use; it holds a session slot and its network policy ${entry.policyId ?? "(none)"}. Release it with --release-start ${id} only once Browser Use positively shows every run from it ended (finished, failed or cancelled) and every browser of its session stopped, or proves it never accepted the start; an empty listing proves nothing`);
   }
 
   #mark(id: string, pending: boolean, runId?: RunId | null): void {

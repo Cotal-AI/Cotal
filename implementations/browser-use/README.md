@@ -56,14 +56,18 @@ person's own app, never to an agent.
 ## Custody across restarts
 
 Every run start is recorded in a custody file, in the space's protected state folder, before Browser
-Use is asked. The server holds a lock on that file while it runs. A start leaves the file only when
+Use is asked. The server holds a lock on that file while it runs. The lock coordinates only servers
+that use the same local custody file, not a server on another computer or with another state folder
+that uses the same key. A start leaves the file only when
 Browser Use refuses it, or reports every run of its session ended and its browser stopped. An answer
 that names another run or session than the one asked about proves nothing. After a
 crash, the next server stops each recorded session before it counts the slot as free.
 
 A start that got no clear answer (a timeout or a 5xx) keeps its slot and its domain policy across
-restarts: Browser Use offers no way to find what it started. The server logs its id. Once Browser
-Use shows every run from it ended, or that it never accepted the start, restart the server with
+restarts: Browser Use offers no way to find what it started. The server logs its id. Release it only
+on positive confirmation in Browser Use that every run from it ended and every browser of its
+session stopped, or proof that Browser Use never accepted the start. A run that ended can leave its
+browser running, and an empty listing proves nothing. Then restart the server with
 `--release-start <id>`.
 
 ## Tests
