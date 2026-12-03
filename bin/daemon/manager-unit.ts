@@ -199,7 +199,7 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
   const entries = Object.entries(env).filter(([key, value]) => value !== undefined && /^(HOME|USER|LOGNAME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|COTAL_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key));
   const childEnv = { ...daemonUserServiceEnv(), ...Object.fromEntries(entries) };
   await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${where.unit}`, `--working-directory=${root}`,
-    ...entries.map(([key]) => `--setenv=${key}`), "--", ...[node, ...args, "--supervised-linux-manager"].map(value => value.replaceAll("$", "$$$$"))], childEnv);
+    ...entries.map(([key]) => `--setenv=${key}`), "--", ...[node, ...args, "--supervised-linux-manager", where.unit].map(value => value.replaceAll("$", "$$$$"))], childEnv);
   const deadline = Date.now() + 20_000;
   do {
     if (existsSync(where.identity)) return new ManagerUnit(where, ticket, readIdentity(where.identity));
@@ -208,11 +208,11 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
   throw new Error("The hosted Manager unit did not publish its process identity");
 }
 
-export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string) {
+export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, unit: string) {
   const where = locations(home, space, paths);
   const ticket = readTicket(where.file);
   const birth = processBirth(process.pid);
-  if (ticket.version !== version || !birth) throw new Error("Cannot verify the hosted Manager unit's generation");
+  if (ticket.version !== version || locations(home, space, paths, ticket).unit !== unit || !birth) throw new Error("Cannot verify the hosted Manager unit's generation");
   if (existsSync(where.identity) || existsSync(where.socket)) throw new Error("A hosted Manager already owns this control socket");
   const observations = new Map<string, object>();
   const pending = new Map<unknown, import("node:net").Socket>();
