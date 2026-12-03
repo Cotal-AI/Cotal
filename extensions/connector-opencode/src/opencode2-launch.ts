@@ -3,6 +3,7 @@ import { LAUNCH_MATERIAL_ENV } from "@cotal-ai/core";
 import { isAbsolute } from "node:path";
 import { nativeHeaders } from "./native-rows2.js";
 import type { OpenCodeApi } from "./opencode2-http.js";
+import { forkApprovedOpenCodeSession, takeApprovedForkSource } from "./approved-fork2.js";
 import { continuationTargetFromEnv, lookupSession, resolveContinuation, sessionStatePathFromEnv } from "./session-continuation.js";
 import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
 
@@ -17,10 +18,12 @@ function readLaunch() {
   const tuiEndpoint = tuiEndpointFromEnv();
   const sessionStatePath = sessionStatePathFromEnv();
   const target = continuationTargetFromEnv();
+  const forkSource = takeApprovedForkSource();
+  if (forkSource && (!control || !sessionStatePath || target)) throw new Error("opencode connector: an approved fork requires a new managed seat");
   scrubTuiEndpoint();
   scrubLaunchMaterial();
   config.connector = "opencode";
-  return { config, eventsArmed, control, tuiEndpoint, sessionStatePath, target, header: nativeHeaders() };
+  return { config, eventsArmed, control, tuiEndpoint, sessionStatePath, target, forkSource, header: nativeHeaders() };
 }
 
 /** A host reload can run setup again in the same process. It reuses the already parsed launch,
@@ -51,8 +54,11 @@ async function lookupRoot(api: OpenCodeApi, id: string): Promise<RootSession | u
  *  root or ambiguous create result does not authorize another create. */
 export async function resolveOpencode2Root(launch: Launch, api: OpenCodeApi, title: string): Promise<RootSession> {
   if (!launch.root) {
-    launch.root = launch.target ? resolveContinuation(launch.target, (id) => lookupRoot(api, id)) :
-      api<Parameters<typeof rootInfo>[0]>("/api/session", { method: "POST", body: JSON.stringify({ title }) }, 10_000).then(rootInfo);
+    const source = launch.forkSource;
+    launch.forkSource = undefined;
+    if (source) launch.root = forkApprovedOpenCodeSession(api, source);
+    else if (launch.target) launch.root = resolveContinuation(launch.target, (id) => lookupRoot(api, id));
+    else launch.root = api<Parameters<typeof rootInfo>[0]>("/api/session", { method: "POST", body: JSON.stringify({ title }) }, 10_000).then(rootInfo);
     return launch.root;
   }
   const root = await launch.root;

@@ -5,6 +5,7 @@ import type { OpenCode2Event } from "./opencode2-types.js";
 import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
 import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
 import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
+import { qualifiedOpenCode2Version } from "./opencode-line.js";
 
 interface Deps {
   api: OpenCodeApi;
@@ -32,10 +33,7 @@ const ROUTES = {
 type Kind = keyof typeof ROUTES;
 type Header = ReturnType<typeof nativeHeaders>;
 
-const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
-
-export const qualifiedOpenCode2Version = (version: string | undefined): string | undefined =>
-  QUALIFIED_VERSION.exec(version?.trim() ?? "")?.[1];
+export { qualifiedOpenCode2Version } from "./opencode-line.js";
 const GOAL_STATUS = "/api/rpc/opencode.goal/get";
 const JOBS = "/api/experimental/job";
 const JOB_EVENT = "experimental.job.updated";

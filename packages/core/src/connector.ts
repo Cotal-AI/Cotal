@@ -417,6 +417,9 @@ export interface SavedSessionSource {
   readonly cwd: string;
   readonly store: string;
   readonly revision: string;
+  /** Optional exact local export approved at this revision. One-shot launch input, not a request,
+   * transport payload, or retained launch field. */
+  readonly snapshot?: Uint8Array;
 }
 
 export interface SavedSessionListOpts {
