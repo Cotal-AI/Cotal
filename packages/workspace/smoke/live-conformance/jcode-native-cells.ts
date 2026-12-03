@@ -4,7 +4,7 @@
  * of that session; every other kind is a typed refusal. Each cell reads the seat through the owner's own client, and the rename is checked
  * against Jcode's own saved title, read again through the same client after a refusal changed nothing.
  */
-import type { NativeActionOutput, NativeControlsOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput, type NativeControlsOutput } from "@cotal-ai/core";
 import type { Mesh } from "../../src/owner-session/index.js";
 import {
   call, cell, idle, nativeKindRefusal, nativeRead, nativeUnavailable, runStarts, steerKey, token, turnFor, until,
@@ -51,7 +51,9 @@ function jcodeNativeCells(): Record<number, Cell> {
         const expected = `extensions,sessions+,history,${catalog.data.items.some((r) => r.kind === "checkpoints") ? "checkpoints," : ""}tasks,settings`;
         const ok = kinds === expected && served?.nativeControls === true && served.nativeActions === true &&
           again.ok && JSON.stringify(again.data.items) === JSON.stringify(catalog.data.items);
-        return k.cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds} (+ writable); presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection ${again.ok ? "same catalog" : again.code}`);
+        const detail = `catalog ${kinds} (+ writable); presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection ${again.ok ? "same catalog" : again.code}`;
+        if (!ok || !p.providerSaw) return k.cell(16, "native discovery", ok ? "pass" : "fail", detail);
+        return await jcodeModelChoicesProof(p, ctx, catalog.data.runtime.id, other);
       } finally { await other.close(); }
     },
     17: async (p, ctx) => {
@@ -144,6 +146,35 @@ const NAMES: Record<number, string> = {
 export const JCODE_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]>> = Object.fromEntries(
   Object.entries(jcodeNativeCells()).map(([n, run]) => [Number(n), [NAMES[Number(n)]!, run] as const]),
 );
+
+async function jcodeModelChoicesProof(p: SeatProbe, ctx: RunCtx, runtimeId: string, other: Mesh): Promise<CellResult> {
+  const name = "Jcode live model choices";
+  const warm = k.token("JCODE-READY");
+  const ready = await k.turnFor(p, p.harness.prompt(`Reply with ${warm}.`, `ECHO:${warm}`), warm, ctx.turnMs);
+  if (!ready.replied || !await k.until(() => k.idle(p), ctx.turnMs)) return k.cell(16, name, "fail", "the initial fixture turn did not settle");
+  const at = Date.now(), frames = p.frames().length;
+  const query = " MOCK-MODEL-2 ";
+  const first = await k.call<ModelChoicesOutput>(p, "model-choices", { query });
+  if (!first.ok) return k.cell(16, name, "fail", `model-choices ${first.code}: ${first.error}`);
+  const second = await k.call<ModelChoicesOutput>({ ...p, mesh: other }, "model-choices", { query });
+  const missing = await k.call<ModelChoicesOutput>(p, "model-choices", { query: "unlisted-fixture-model" });
+  const denied = await ctx.nativeObserverRefused?.(p.seat, runtimeId, "model-choices");
+  const pinned = AGENT_CONTRACTS["model-choices"].output.validate(first.data) && first.data.runtime.id === runtimeId;
+  const listed = JSON.stringify(first.data.items) === JSON.stringify([{ model: "mock-model-2", variants: [] }]) && !first.data.more;
+  const agrees = second.ok && JSON.stringify(second.data) === JSON.stringify(first.data);
+  const empty = missing.ok && missing.data.items.length === 0 && !missing.data.more;
+  const quiet = p.providerSaw?.(at).length === 0 && k.runStarts(p, frames).length === 0;
+  const note = `closed and pinned ${pinned}; selectable bare ID and no inferred efforts ${listed}; second owner ${agrees}; empty search ${empty}; observer refused ${denied}; no turn ${quiet}`;
+  if (!pinned || !listed || !agrees || !empty || denied === false || !quiet) return k.cell(16, name, "fail", note);
+  const target = first.data.items[0]!.model;
+  const switched = await k.call<{ model: string }>(p, "set-model", { model: target });
+  if (!switched.ok || switched.data.model !== target) return k.cell(16, name, "fail", `the listed model did not switch: ${switched.ok ? switched.data.model : switched.error}`);
+  const marker = k.token("JCODE-MODEL");
+  const nextAt = Date.now();
+  const next = await k.turnFor(p, p.harness.prompt(`Reply with ${marker}.`, `ECHO:${marker}`), marker, ctx.turnMs);
+  const reached = p.harness.modelAtProvider?.(nextAt).split(",").includes(target);
+  return k.cell(16, name, next.replied && reached ? "pass" : "fail", `${note}; next turn reached the selected model ${Boolean(reached)}`);
+}
 
 async function jcodeCheckpointProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "native checkpoints";
