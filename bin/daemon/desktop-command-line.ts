@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, type Stats } from "node:fs";
+import { accessSync, constants, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, type Stats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DaemonPaths } from "./endpoint.js";
-import { recordedSourceIdentity } from "./install-identity.js";
+import { readLocalRecordSource } from "@cotal-ai/workspace";
+import { recordedSystemdArgv } from "./install-identity.js";
 import { readReceipt } from "./install-receipt.js";
 import { sourceEditFile } from "./install-source-edit.js";
-import { servicePolicyRepairFile, serviceRepairFile } from "./service-repair.js";
+import { servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 
 /** The first lines of the launcher the shell installer (get.cotal.ai) writes. */
@@ -14,7 +15,7 @@ const INSTALLER_LAUNCHER = "#!/bin/sh\n# Cotal launcher, written by https://get.
 
 export type CommandLineResult =
   | { readonly state: "app" }
-  | { readonly state: "moved"; readonly launcher: string }
+  | { readonly state: "moved"; readonly launcher: string; readonly kept: string }
   | { readonly state: "service-runs-from-copy"; readonly launcher: string }
   | { readonly state: "service-busy"; readonly launcher: string };
 
@@ -25,19 +26,31 @@ export type ServiceObservation = { readonly entry: string } | { readonly busy: t
 export function linuxAppCommand(runtimeRoot = fileURLToPath(new URL("../..", import.meta.url))): string | undefined {
   if (process.platform !== "linux" || !existsSync(join(runtimeRoot, "desktop-runtime.json"))) return undefined;
   const command = join(dirname(runtimeRoot), "bin", "cotal");
-  return existsSync(command) ? command : undefined;
+  try {
+    if (!statSync(command).isFile()) throw new Error("not a file");
+    accessSync(command, constants.X_OK);
+  } catch { throw new Error("This app's cotal command is missing or can't run. Reinstall the Cotal app."); }
+  return command;
 }
 
 /**
- * Read-only: the entry the recorded service unit runs. A repair or startup recovery in progress, or a
- * parked receipt, is "busy": the receipt may be about to change, so nothing is decided from it.
+ * Read-only: the entry the recorded systemd unit runs. Anything that may be changing, or that does not
+ * match its record, is "busy" and decides nothing: a repair, source edit or startup recovery in
+ * progress (checked before and after the read), a unit that is not systemd's, or unit bytes that
+ * differ from the digest the install recorded (an edit the running service may not have loaded).
  */
 export function observeService(paths: Pick<DaemonPaths, "state">): ServiceObservation {
-  const pending = [serviceRepairFile(paths.state), servicePolicyRepairFile(paths.state), sourceEditFile(paths.state), startupRecoveryParkedReceiptFile(paths)];
-  if (pending.some(file => lstatSync(file, { throwIfNoEntry: false }))) return { busy: true };
+  const pending = () => [serviceRepairFile(paths.state), servicePolicyRepairFile(paths.state), sourceEditFile(paths.state), startupRecoveryParkedReceiptFile(paths)]
+    .some(file => lstatSync(file, { throwIfNoEntry: false }));
+  if (pending()) return { busy: true };
   const receipt = readReceipt(paths);
+  const source = receipt && (receipt.mechanism ?? "systemd-user") === "systemd-user" ? readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8") : undefined;
+  if (pending()) return { busy: true };
   if (!receipt) return undefined;
-  return { entry: recordedSourceIdentity(receipt, receipt.mechanism ?? "systemd-user", [process.execPath, "", "daemon"]).installedEntry };
+  if (source === undefined || sourceDigest(source) !== receipt.unitSha256) return { busy: true };
+  const argv = recordedSystemdArgv(source);
+  const daemon = argv.indexOf("daemon");
+  return { entry: daemon >= 2 ? argv[daemon - 1]! : argv[0]! };
 }
 
 /** The installation root a shell-installer launcher names, or undefined for any other file. */
@@ -79,15 +92,19 @@ export function adoptInstallerCommand(home: string, appCommand: string, service:
   if (found === undefined) return { state: "app" };
   if (service !== undefined && "busy" in service) return { state: "service-busy", launcher };
   if (service !== undefined && inside(service.entry, found.root)) return { state: "service-runs-from-copy", launcher };
-  const staged = join(dirname(launcher), `.cotal-app.${process.pid}.${randomBytes(6).toString("hex")}`);
+  const suffix = `${process.pid}.${randomBytes(6).toString("hex")}`;
+  const staged = join(dirname(launcher), `.cotal-app.${suffix}`);
+  // The replaced launcher is kept beside it, edits and all, so nothing the person wrote is lost.
+  const kept = join(dirname(launcher), `.cotal-before-app.${suffix}`);
   symlinkSync(appCommand, staged);
   try {
+    linkSync(launcher, kept);
     // Replace only the launcher inspected above; another writer's newer file is left alone.
     const now = lstatSync(launcher, { throwIfNoEntry: false });
     if (!now || now.ino !== found.stat.ino || now.dev !== found.stat.dev || now.mtimeMs !== found.stat.mtimeMs || now.size !== found.stat.size) {
       throw new Error(`${launcher} changed while Cotal was moving it onto the app; nothing was replaced`);
     }
     renameSync(staged, launcher);
-  } catch (error) { rmSync(staged, { force: true }); throw error; }
-  return { state: "moved", launcher };
+  } catch (error) { rmSync(staged, { force: true }); rmSync(kept, { force: true }); throw error; }
+  return { state: "moved", launcher, kept };
 }

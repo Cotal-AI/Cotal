@@ -6,7 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
-import { adoptInstallerCommand, installerRoot, observeService } from "../daemon/desktop-command-line.js";
+import { createHash } from "node:crypto";
+import { adoptInstallerCommand, installerRoot, linuxAppCommand, observeService } from "../daemon/desktop-command-line.js";
+import { unitReceiptFile } from "../daemon/install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "../daemon/startup-recovery.js";
 
 if (process.platform === "win32") skipSuite("desktop-command-line smoke: POSIX launchers only");
@@ -46,10 +48,16 @@ try {
     const dir = home("moved", copy);
     const launcher = join(dir, ".local", "bin", "cotal");
     assert.equal(installerRoot(launcher), copy);
-    assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(root, "elsewhere", "dist", "cotal.js") }), { state: "moved", launcher });
+    // A person's edit to the generated launcher survives in the kept copy.
+    writeFileSync(launcher, `${readFileSync(launcher, "utf8")}export ADA_EDIT=1\n`);
+    const edited = readFileSync(launcher, "utf8");
+    const result = adoptInstallerCommand(dir, app, { entry: join(root, "elsewhere", "dist", "cotal.js") });
+    assert.equal(result.state, "moved");
     assert.ok(lstatSync(launcher).isSymbolicLink());
     assert.equal(readlinkSync(launcher), app);
-    assert.deepEqual(readdirSync(join(dir, ".local", "bin")), ["cotal"], "no staged file is left behind");
+    const kept = (result as { kept: string }).kept;
+    assert.equal(readFileSync(kept, "utf8"), edited, "the replaced launcher is kept, edits and all");
+    assert.deepEqual(readdirSync(join(dir, ".local", "bin")).sort(), ["cotal", kept.split("/").pop()!].sort(), "only the kept copy is left beside it");
     assert.deepEqual(adoptInstallerCommand(dir, app, undefined), { state: "app" }, "a moved launcher is the app's");
     cases++;
   }
@@ -105,8 +113,35 @@ try {
     assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(root, "physical", "cotal", "lib", "missing", "cotal.js") }), { state: "service-runs-from-copy", launcher });
     cases++;
   }
+  {
+    // The recorded unit is read without systemd and checked against the digest the install recorded:
+    // a unit edited on disk (which the running service may not have loaded) decides nothing.
+    const state = join(root, "unit-state");
+    mkdirSync(state);
+    const unitPath = join(root, "cotal-daemon.service");
+    const entry = join(root, "shell-share", "cotal", "lib", "node_modules", "cotal-ai", "dist", "cotal.js");
+    const source = `[Service]\nExecStart="/usr/bin/node" "${entry}" daemon serve\n`;
+    writeFileSync(unitPath, source);
+    writeFileSync(unitReceiptFile({ state }), JSON.stringify({ v: 1, mechanism: "systemd-user", unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: "2026-12-03T00:00:00.000Z" }));
+    assert.deepEqual(observeService({ state }), { entry });
+    writeFileSync(unitPath, source.replace(entry, "/usr/lib/Cotal/runtime/dist/cotal.js"));
+    assert.deepEqual(observeService({ state }), { busy: true }, "an edited unit is not believed");
+    cases++;
+  }
+  {
+    // The app's command must be a file that can run before any launcher is touched.
+    const runtime = join(root, "pkg", "runtime");
+    mkdirSync(runtime, { recursive: true });
+    mkdirSync(join(root, "pkg", "bin"));
+    writeFileSync(join(runtime, "desktop-runtime.json"), "{}");
+    writeFileSync(join(root, "pkg", "bin", "cotal"), "#!/bin/sh\n", { mode: 0o644 });
+    assert.throws(() => linuxAppCommand(runtime), /can't run/);
+    execFileSync("chmod", ["0755", join(root, "pkg", "bin", "cotal")]);
+    assert.equal(linuxAppCommand(runtime), join(root, "pkg", "bin", "cotal"));
+    cases++;
+  }
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
-assert.equal(cases, 7);
+assert.equal(cases, 9);
 console.log(`desktop-command-line smoke: ${cases} cases passed`);
