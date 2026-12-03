@@ -862,6 +862,8 @@ function copyConnectorTree(source: string, destination: string, mode = 0): void 
 }
 
 function checkWindowsCopyEntries(source: string): void {
+  const started = process.env.COTAL_CONNECTOR_COPY_TIMING === "1" ? performance.now() : undefined;
+  let entries = 0;
   let batch: { path: string; link: boolean }[] = [];
   const verify = () => {
     if (!batch.length) return;
@@ -873,12 +875,14 @@ function checkWindowsCopyEntries(source: string): void {
   const walk = (path: string): void => {
     if (retentionLockFile(basename(path))) return;
     const stat = lstatSync(path);
+    entries++;
     batch.push({ path, link: stat.isSymbolicLink() });
     if (stat.isDirectory() || batch.length === 32) verify();
     if (stat.isDirectory()) for (const name of readdirSync(path)) walk(join(path, name));
   };
   walk(source);
   verify();
+  if (started !== undefined) console.error(`Windows connector ACL check (${basename(source)}): ${entries} entries in ${Math.round(performance.now() - started)} ms`);
 }
 
 function removeRetiredConnectorTree(path: string): void {

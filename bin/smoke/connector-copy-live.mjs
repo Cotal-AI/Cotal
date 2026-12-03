@@ -291,8 +291,11 @@ async function upgradeCell(verdict) {
     damageClaude(original);
     const treeBefore = tree(join(old, "extensions"));
     const beforeRepair = original.report("first_seat");
-    const repair = await call(entry, original.root, env, ["ext", "seed", "--repair"]);
+    const repairStarted = performance.now();
+    const repair = await call(entry, original.root, { ...env, COTAL_CONNECTOR_COPY_TIMING: "1" }, ["ext", "seed", "--repair"]);
     const afterRepair = Math.max(Date.now(), original.report("first_seat")?.t ?? 0);
+    console.log(`Repair elapsed (includes Windows connector-tree ACL checks): ${Math.round(performance.now() - repairStarted)} ms`);
+    for (const line of repair.out.split(/\r?\n/)) if (line.startsWith("Windows connector ACL check (")) console.log(line);
     check("repair: installed CLI repairs the connector", repair.code === 0, repair.out.slice(-3000));
     if (repair.code !== 0) return;
     const repaired = original.selected();
