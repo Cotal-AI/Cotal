@@ -1,9 +1,12 @@
 /** CI acceptance for copied-install generation changes and guarded manual update admission. */
 import { spawn } from "node:child_process";
+import assert from "node:assert/strict";
+import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") skipSuite("daemon-generation-live: Linux only");
@@ -19,8 +22,23 @@ async function run(args: string[], env = process.env, cpuQuota?: string): Promis
   const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   if (code !== 0) throw new Error(`generation acceptance subprocess exited ${code}`);
 }
-await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"]);
 const args = process.argv.slice(2);
+if (args.length === 0 || args.includes("--retain-hosted-repro")) {
+  const home = join(root, "copy-home"), source = join(root, "copy-source");
+  mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(source, "dist"), { recursive: true, mode: 0o755 });
+  const logicalEntry = join(source, "dist", "cotal.js");
+  writeFileSync(logicalEntry, "", { mode: 0o644 });
+  const mask = process.umask(0o002);
+  try {
+    const worker = new Worker(join(repo, "bin/dist/daemon/manager-runtime-worker.js"), { execArgv: [], workerData: { home, source, logicalEntry } });
+    const [launcher] = await once(worker, "message");
+    assert.match(launcher, /manager-[a-f0-9]{64}\.mjs$/);
+    console.log("daemon-generation-live: protected Manager runtime copy under umask 0002 passed");
+  } finally { process.umask(mask); }
+  if (args.includes("--runtime-copy-only")) process.exit(0);
+}
+await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"]);
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
 if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")) {
   const home = join(root, "cold-home");

@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { parentPort, workerData } from "node:worker_threads";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { executionInventory, executionSha256, protectedExecutionEntry } from "../cotal.js";
+import { protectExecutionCopy } from "../execution-copy-modes.js";
 import { checkDir, ensureDir } from "./endpoint.js";
 
 /** Verify and retain the runtime off the serving thread. A Manager's lazy imports and the
@@ -29,7 +30,9 @@ function retainAppRuntime(home: string, source: string): string {
   if (!existsSync(retained)) {
     const staging = mkdtempSync(join(store, ".copy-"));
     try {
-      cpSync(source, join(staging, "runtime"), { recursive: true, verbatimSymlinks: true });
+      const runtime = join(staging, "runtime");
+      cpSync(source, runtime, { recursive: true, verbatimSymlinks: true });
+      protectExecutionCopy(runtime, false);
       const node = join(staging, "cotal-node");
       copyFileSync(process.execPath, node);
       chmodSync(node, 0o700);
