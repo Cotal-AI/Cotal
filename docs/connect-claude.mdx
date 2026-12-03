@@ -343,9 +343,12 @@ MCP stays read-only in Cloud Session. Claude Code 2.1.332 reconnects by server n
 request cannot check that the name still refers to the registration the owner inspected, even
 when the original server was configured at launch.
 
-Extensions and skills shows what the running seat loaded after Claude Code reports its initial inventory.
-Claude Code 2.1.332 reloads plugins across the session and cannot reload one selected plugin.
-The SDK's prompt-cache check does not limit the reload to one plugin. The panel stays read-only.
+Extensions and skills shows the inventory Claude Code reports for the session. The panel stays
+read-only. When Claude Code lists `/reload-plugins`, the owner can run it without arguments to
+reload all active plugins in that session. There is no per-plugin reload or `--force` option.
+Claude Code holds a reload that would invalidate the prompt cache. After an applied or unconfirmed
+reload, the old inventory is withdrawn until Claude Code reports a fresh one on the next turn.
+Reload does not start a model turn.
 
 The owner can stop a top-level Bash command running in the background through the native task action.
 The task view numbers those commands without exposing their text or output. The action waits for

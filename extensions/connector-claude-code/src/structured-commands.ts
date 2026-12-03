@@ -6,7 +6,7 @@ import { ClaudeControlRefused, record } from "./structured-transport.js";
 import type { AskClaude } from "./claude-initialize.js";
 
 // Only the named operations the structured dispatcher implements, never arbitrary slash input.
-const NATIVE_COMMANDS = new Set(["compact", "context", "cost", "usage"]);
+const NATIVE_COMMANDS = new Set(["compact", "context", "cost", "reload-plugins", "usage"]);
 
 export function structuredCommands(value: unknown): CommandEntry[] {
   if (!Array.isArray(value)) return [];
