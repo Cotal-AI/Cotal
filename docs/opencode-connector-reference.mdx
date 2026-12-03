@@ -533,9 +533,13 @@ its sidecars unchanged. Standalone list and export can make the source database 
 
 The native list filters by exact directory, but export reads the session by ID across directories
 in the same store. Export returns the current transcript and does not honor `If-Match` as a revision
-condition. An earlier export can still be forked without including later turns. Cotal does not offer
-an OpenCode saved-session picker. A launch would need to bind the approved snapshot to its source
-process, directory and session.
+condition. An earlier export can still be forked without including later turns.
+
+On these two builds, a managed seat can prepare an export revision over its authenticated local
+control socket. The revision is a SHA-256 digest of the export bytes. A capture returns the bytes
+only when the digest still matches, the launch session is idle, and it remains in its original
+directory. Exports larger than 2 MiB are refused. This operation does not expose transcripts on the
+mesh. Cotal does not yet offer an OpenCode saved-session picker or launch a fork from this capture.
 
 A private SQLite backup can preserve the selected history for a fork, but it does not provide a
 read-only source path for every profile. When the closed source had no write-ahead log or shared

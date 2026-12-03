@@ -67,6 +67,7 @@ import { opencodeConnector } from "../src/extension.js";
 import { openCodeHistoryRows } from "../src/native-history2.js";
 import { nativeHeaders } from "../src/native-rows2.js";
 import { opencodeNative2 } from "../src/native2.js";
+import { openCodeForkSource } from "../src/fork-source2.js";
 import { nativeShellStop } from "../src/native-shell-stop2.js";
 import { compactOpenCode2, supportsCompact2 } from "../src/compact2.js";
 import { OpenCodeHttpError } from "../src/opencode2-http.js";
@@ -522,6 +523,51 @@ async function checkNativeCheckpoints(version: string): Promise<void> {
   check(`${version}: refuses checkpoints if the current session moves during the read`, await denied());
 }
 for (const version of ["2.0.20", "2.4.3"]) await checkNativeCheckpoints(version);
+
+async function checkForkSource() {
+  const id = "ses_owned";
+  const directory = "/work/fixture";
+  let nativeDirectory = directory;
+  let connectorBusy = false, nativeBusy = false, staged = false, moveDuringExport = false;
+  let exports = 0;
+  const info = () => ({ id, location: { directory: nativeDirectory }, time: { updated: 100 }, ...(staged && { revert: {} }) });
+  const bytes = () => Buffer.from(JSON.stringify({ data: { info: info(), messages: [] } }));
+  const signal = new AbortController().signal;
+  const forkSource = openCodeForkSource({
+    api: async <T>(path: string) => {
+      if (path === "/api/session/active") return { data: nativeBusy ? { [id]: {} } : {} } as T;
+      if (path !== `/api/session/${id}`) throw new Error("unexpected fork source route");
+      return { data: info() } as T;
+    },
+    exportBytes: async (target, _signal, limit) => {
+      if (target !== id || limit !== 2 * 1024 * 1024) throw new Error("unexpected fork source scope");
+      exports++;
+      const captured = bytes();
+      if (moveDuringExport) nativeDirectory = "/work/moved";
+      return captured;
+    },
+    signal, root: () => ({ id, directory }), busy: () => connectorBusy,
+  });
+  const request = { op: "fork-source", directory };
+  const read = (options = {}) => forkSource({ ...request, ...options }, signal);
+  const prepared = await read();
+  check("fork source prepares only a digest and capture returns exactly its bytes", prepared.ok === true &&
+    typeof prepared.revision === "string" && prepared.snapshot === undefined && (await read({ revision: prepared.revision })).snapshot === bytes().toString("base64"));
+  const before = exports;
+  connectorBusy = true;
+  check("fork source does not export a busy connector session", (await read()).ok === false && exports === before);
+  connectorBusy = false; nativeBusy = true;
+  check("fork source does not export a natively running session", (await read()).ok === false && exports === before);
+  nativeBusy = false; staged = true;
+  check("fork source does not export while a revert is staged", (await read()).ok === false && exports === before);
+  staged = false;
+  check("fork source rejects directory and selector overrides without exporting", (await read({ directory: "/work/other" })).ok === false &&
+    (await read({ sessionId: "ses_other" })).ok === false && exports === before);
+  moveDuringExport = true;
+  check("fork source discards export if the root moves during the read", (await read({ revision: prepared.revision })).ok === false && exports === before + 1);
+}
+await checkForkSource();
+
 const historyPaths: string[] = [];
 const historyRows = await openCodeHistoryRows(async (path) => {
   historyPaths.push(path);

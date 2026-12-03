@@ -49,7 +49,8 @@ import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
 import { opencodeNative2, qualifiedOpenCode2Version } from "./native2.js";
 import { listOpenCode2ModelChoices } from "./model-choices2.js";
-import { OpenCodeHttpError, privateOpenCodeApi, type OpenCodeApi } from "./opencode2-http.js";
+import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
+import { openCodeForkSource } from "./fork-source2.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
 import { resolveManagedSession } from "./session-continuation.js";
@@ -694,6 +695,13 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   const controlServer = control && startOpencode2Control({
     agent, control, sessionStatePath, sessionId: () => sessionID, tuiEndpoint, opencodeApi,
+    ...(qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION) && { forkSource: openCodeForkSource({
+      signal: controller.signal,
+      api: opencodeApi,
+      exportBytes: (id, signal, maxBytes) => readOpenCodeExport(serverUrl, serverAuth, id, signal, maxBytes),
+      root: () => createdSession && sessionID === createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,
+      busy: () => quiescing || agent.quiesced || execution !== undefined || submitting !== undefined || batch.open || activeNativeHooks > 0 || bootPending(),
+    }) }),
     stopping: () => controller.signal.aborted, shutdown: () => shutdown(0),
     turnOrBatch: () => execution !== undefined || batch.open, submitting: () => submitting !== undefined,
     bootPending, nativeHook: () => activeNativeHooks > 0,
@@ -749,6 +757,7 @@ function startOpencode2Control(seat: {
   control: NonNullable<ReturnType<typeof opencode2Launch>["control"]>;
   sessionStatePath: ReturnType<typeof opencode2Launch>["sessionStatePath"];
   sessionId(): string | undefined;
+  forkSource?: ReturnType<typeof openCodeForkSource>;
   tuiEndpoint: ReturnType<typeof opencode2Launch>["tuiEndpoint"];
   opencodeApi: OpenCodeApi;
   stopping(): boolean;
@@ -762,6 +771,7 @@ function startOpencode2Control(seat: {
 }): ReturnType<typeof startSleepControl> {
   return startSleepControl(seat.agent, seat.control, {
     statePath: seat.sessionStatePath,
+    ...(seat.forkSource && { forkSource: seat.forkSource }),
     stopping: seat.stopping,
     shutdown: seat.shutdown,
     seat: {
