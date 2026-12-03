@@ -10,20 +10,36 @@ import { windowsWriterGap, type WindowsSecurity } from "./windows-writer-gap.js"
  *  cover. An entry that cannot be read is a gap: the caller refuses on doubt. A binding that cannot
  *  be loaded throws its own error, which tells the person to reinstall. */
 export function localWriterGapWin32(path: string): { path: string; reason: string } | undefined {
-  const paths = parentChain(path);
-  const { chain, self } = readWindowsBinding((binding, paths) => {
-    const chain = [];
+  return localWriterGapBatchWin32([{ path, link: false }]);
+}
+
+/** Use one native query for a batch of entries, sharing descriptor reads of their common ancestors. */
+export function localWriterGapBatchWin32(entries: readonly { path: string; link: boolean }[]): { path: string; reason: string } | undefined {
+  const chains = entries.map(({ path }) => parentChain(path));
+  const paths = [...new Set(chains.flat())];
+  const { security, self } = readWindowsBinding((binding, paths) => {
+    const security = [];
     for (const path of paths) {
-      try { chain.push({ path, security: binding.securityInfo(path) }); }
-      catch { break; }
+      try { security.push(binding.securityInfo(path)); }
+      catch { security.push(null); }
     }
     let self;
     try { self = binding.userSid(); } catch { /* Account ownership cannot be checked. */ }
-    return { chain, self };
+    return { security, self };
   }, paths);
-  if (chain.length !== paths.length) return { path: paths[chain.length]!, reason: "could not be read" };
-  if (!self) return { path: paths[0]!, reason: "could not read this account" };
-  return windowsWriterGap(chain, self);
+  const descriptors = new Map(paths.map((path, i) => [path, security[i]]));
+  for (const [i, paths] of chains.entries()) {
+    const chain = [];
+    for (const [depth, path] of paths.entries()) {
+      const descriptor = descriptors.get(path);
+      if (!descriptor) return { path, reason: "could not be read" };
+      // Copy the link entry without traversing it, but still check its owner and ACL.
+      chain.push({ path, security: depth === 0 && entries[i]!.link ? { ...descriptor, reparse: false } : descriptor });
+    }
+    if (!self) return { path: paths[0]!, reason: "could not read this account" };
+    const gap = windowsWriterGap(chain, self);
+    if (gap) return gap;
+  }
 }
 
 /** The walk behind {@link localWriterGapWin32}, with the reader and this account's SID passed in.

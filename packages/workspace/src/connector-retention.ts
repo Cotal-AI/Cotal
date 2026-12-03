@@ -14,7 +14,7 @@ import { probeLiveness } from "./liveness.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
 import { CommandFailure } from "./output.js";
 import { restoreManifestAccess } from "./manifest-access.js";
-import { localWriterGapWin32 } from "./windows-writer-check.js";
+import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
 import { nativeWin32CreationToken, readWindowsBinding, windowsHolderEvidence } from "./win32-process.js";
 
 interface ConnectorHolder {
@@ -845,10 +845,12 @@ function sameConnectorTree(left: string, right: string): boolean {
 const retentionLockFile = (name: string) => /^reconcile\.(?:lock(?:\..*)?|child\.json)$/.test(name);
 
 function copyConnectorTree(source: string, destination: string, mode = 0): void {
+  if (process.platform === "win32") checkWindowsCopyEntries(source);
   const junctions: { target: string; path: string }[] = [];
   cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, filter: (path, copy) => {
     if (retentionLockFile(basename(path))) return false;
-    if (process.platform !== "win32" || !lstatSync(path).isSymbolicLink()) return true;
+    if (process.platform !== "win32") return true;
+    if (!lstatSync(path).isSymbolicLink()) return true;
     const target = readlinkSync(path);
     // Node's recursive copy requests symlink privilege even for absolute directory links.
     // npm and the extension peer binder use junctions for these paths on Windows.
@@ -857,6 +859,26 @@ function copyConnectorTree(source: string, destination: string, mode = 0): void 
     return false;
   } });
   for (const { target, path } of junctions) symlinkSync(target, path, "junction");
+}
+
+function checkWindowsCopyEntries(source: string): void {
+  let batch: { path: string; link: boolean }[] = [];
+  const verify = () => {
+    if (!batch.length) return;
+    const gap = localWriterGapBatchWin32(batch);
+    if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
+    batch = [];
+  };
+  // Verify a directory before entering it. Non-directory siblings can share one native query.
+  const walk = (path: string): void => {
+    if (retentionLockFile(basename(path))) return;
+    const stat = lstatSync(path);
+    batch.push({ path, link: stat.isSymbolicLink() });
+    if (stat.isDirectory() || batch.length === 32) verify();
+    if (stat.isDirectory()) for (const name of readdirSync(path)) walk(join(path, name));
+  };
+  walk(source);
+  verify();
 }
 
 function removeRetiredConnectorTree(path: string): void {

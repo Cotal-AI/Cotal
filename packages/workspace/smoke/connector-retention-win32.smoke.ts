@@ -195,6 +195,22 @@ try {
         assert.equal(contents(selected), "original");
       }
     });
+    await cell("W11 an explicitly writable descendant refuses the copy", () => {
+      const selected = seed();
+      const nested = join(selected, "extensions", "dependency"), proof = join(nested, "entry.js");
+      mkdirSync(nested);
+      writeFileSync(proof, "fixture");
+      const users = "*S-1-5-32-545";
+      if (native) execFileSync("icacls", [proof, "/grant", `${users}:(M)`]);
+      else writable = proof;
+      try { assert.throws(() => workspace.beginConnectorWrite(), /entry\.js.*lets another account write/); }
+      finally {
+        writable = undefined;
+        if (native) execFileSync("icacls", [proof, "/remove:g", users]);
+        workspace.abandonConnectorWrite();
+      }
+      assert.equal(workspace.connectorConfigDir(), selected);
+    });
     await cell("W7 same-Manager launch stays on the original root", async () => {
       const selected = seed();
       assert.equal(workspace.pinConnectorConfig(), selected);
