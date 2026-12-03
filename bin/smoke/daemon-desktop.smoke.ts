@@ -147,6 +147,14 @@ try {
   const status = await request({ op: "status" });
   check("kernel-authenticated bridge reaches the actual daemon pid", status.ok === true && status.result.pid === process.pid);
   check("local readiness is explicit", status.result.state === "ready");
+  for (const id of ["hold", "hold-again"]) {
+    const peer = await openVerified({ paths });
+    try {
+      peer.write(`${JSON.stringify({ v: 1, id, op: "service-hold-admission" })}\n`);
+      const reply = JSON.parse(await readLine(peer, 5000));
+      check("the live daemon grants a connection-scoped hold with a fresh agent list", reply.ok === true && reply.id === id && Array.isArray(reply.result.agents) && reply.result.agents.length === 0);
+    } finally { peer.end(); await new Promise<void>(resolve => peer.once("close", resolve)); }
+  }
   const managed = join(root, "managed"); mkdirSync(managed, { mode: 0o700 });
   const selected = await request({ op: "status" }, { daemonHome: managed });
   check("lazy resolution preserves the explicitly selected daemon home", selected.ok === false && selected.error.code === "NOT_RUNNING");

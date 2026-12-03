@@ -557,6 +557,11 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
   return assets;
 }
 
+function desktopCommandLine(opts: DesktopBridgeOptions) {
+  const app = linuxAppCommand();
+  return app ? adoptInstallerCommands(homedir(), app, observeService(opts.resolveTarget().paths), process.env.PATH ?? "") : { state: "app" };
+}
+
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */
 export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void> {
   const output = opts.output ?? process.stdout;
@@ -576,24 +581,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result: settings });
       return;
     }
-    if (req.op === "about") {
-      emit({ v: 1, event: "result", ok: true, result: { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() } });
-      return;
-    }
-    if (req.op === "command-line") {
-      const app = linuxAppCommand();
-      if (!app) { emit({ v: 1, event: "result", ok: true, result: { state: "app" } }); return; }
-      emit({ v: 1, event: "result", ok: true, result: adoptInstallerCommands(homedir(), app, observeService(opts.resolveTarget().paths), process.env.PATH ?? "") });
-      return;
-    }
-    // Answered here, before the service is looked up, so Check now works with it stopped or not set up.
-    if (req.op === "update-latest") {
-      emit({ v: 1, event: "result", ok: true, result: await readLatestRelease() });
-      return;
-    }
-    if (req.op === "update-release") {
-      emit({ v: 1, event: "result", ok: true, result: { assets: await readReleaseAssets(req.version) } }); return;
-    }
+    if (req.op === "about") { emit({ v: 1, event: "result", ok: true, result: { version: opts.version, machine: defaultComputerName(), platform: platform(), arch: arch(), release: release(), memoryBytes: totalmem() } }); return; }
+    if (req.op === "command-line") { emit({ v: 1, event: "result", ok: true, result: desktopCommandLine(opts) }); return; }
+    // These reads work with the service stopped or absent.
+    if (req.op === "update-latest") { emit({ v: 1, event: "result", ok: true, result: await readLatestRelease() }); return; }
+    if (req.op === "update-release") { emit({ v: 1, event: "result", ok: true, result: { assets: await readReleaseAssets(req.version) } }); return; }
     if (req.op === "status" || req.op === "status-watch" || req.op === "install" || req.op === "setup") assertDesktopSetupComplete();
     target = opts.resolveTarget();
     const { paths, home } = target;

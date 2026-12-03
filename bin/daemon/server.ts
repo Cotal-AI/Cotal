@@ -412,8 +412,12 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       };
       if (req.op === "service-hold-admission") {
         managerResult(async () => {
+          if (sock.destroyed) throw new Error("the service request connection closed");
           const owner = admissionOwner ??= restartOwner(randomUUID());
-          serviceAdmission ??= resumed.then(() => managers.holdServiceAdmission(owner));
+          serviceAdmission ??= resumed.then(() => {
+            if (sock.destroyed) throw new Error("the service request connection closed");
+            return managers.holdServiceAdmission(owner);
+          });
           await serviceAdmission;
           return snapshotStatus(false);
         });
