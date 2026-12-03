@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { connectorConfigDir, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
+import { connectorConfigDir, copyConnectorTree, canRecoverConnectorConfig, claimExtensionMutationLock, claimUpdateClosureAccess, inspectLock, installationWriter, previousUpdateConnectorConfig, processStartToken, protectedLocalDirectory, protectedResolvedDirectory, assertProtectedFileAccess, readLocalRecordSource } from "@cotal-ai/workspace";
 import { claimExtensionMutation } from "./ext-mutation.js";
 import { repairInstallModes } from "./install-umask.js";
 
@@ -137,8 +137,14 @@ export function stageExtensions(): ExtensionStage {
   const stage = mkdtempSync(join(config, ".extensions.stage-"));
   const stageConfig = join(stage, "config"), prefix = join(stageConfig, "cotal", "extensions");
   mkdirSync(dirname(prefix), { recursive: true, mode: 0o700 });
-  if (existsSync(root)) cpSync(root, prefix, { recursive: true, verbatimSymlinks: true });
-  else { mkdirSync(prefix, { mode: 0o755 }); writeFileSync(join(prefix, "package.json"), JSON.stringify({ name: "cotal-extensions", private: true })); }
+  try {
+    if (existsSync(root)) copyConnectorTree(root, prefix, 0, () => true);
+    else { mkdirSync(prefix, { mode: 0o755 }); writeFileSync(join(prefix, "package.json"), JSON.stringify({ name: "cotal-extensions", private: true })); }
+  } catch (error) {
+    if (process.platform === "win32") try { rmSync(stage, { recursive: true, force: true }); }
+    catch { /* Preserve the original staging failure. */ }
+    throw error;
+  }
   // The stage is this process's own: under a umask of 0002 the folder above, and on Node before
   // 24.22 every copied folder, would be group-writable and the protected-path rule would refuse it.
   repairInstallModes(prefix);

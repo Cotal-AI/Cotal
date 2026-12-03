@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 
@@ -55,7 +55,10 @@ try {
     };
     Object.defineProperty(process, "platform", { value: "win32" });
   }
-  const workspace = await import("../src/connector-retention.js");
+  const workspace = await import("@cotal-ai/workspace");
+  const { snapshotUpdateClosure } = await import("../../../implementations/cli/src/lib/update-snapshot.js");
+  const { stageExtensions } = await import("../../../implementations/cli/src/lib/extension-stage.js");
+  const { runSeed } = await import("../../../implementations/cli/src/seed/reconcile.js");
   const { win32ProcessBinding } = await import("../src/win32-process.js");
   const { processStartToken } = await import("../src/advisory-lock.js");
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
@@ -63,6 +66,22 @@ try {
   try {
     await once(child, "spawn");
     const pid = child.pid!;
+    await cell("W10 initial selection refusal removes the uncommitted lineage", () => {
+      const rename = fs.renameSync;
+      let directory: string | undefined;
+      fs.renameSync = (source, destination) => {
+        if (typeof destination === "string" && basename(destination) === "selection.json" && basename(dirname(destination)) === "1.0.0") {
+          directory = dirname(destination);
+          throw new Error("injected initial selection refusal");
+        }
+        rename(source, destination);
+      };
+      syncBuiltinESMExports();
+      try { assert.throws(workspace.retainConnectorConfig, /injected initial selection refusal/); }
+      finally { fs.renameSync = rename; syncBuiltinESMExports(); }
+      assert.ok(directory);
+      assert.equal(existsSync(join(dirname(directory), "current.json")), false);
+    });
     const seed = () => {
       const selected = workspace.retainConnectorConfig();
       mkdirSync(join(selected, "extensions"), { recursive: true });
@@ -128,11 +147,24 @@ try {
         finally { unreadable = undefined; hold.ended(); }
       }
     });
-    await cell("W4 inherited update gets a new set and keeps live predecessor", () => {
+    await cell("W4 inherited update gets a new set and keeps live predecessor", async () => {
       const selected = seed();
       const { hold } = reserve("predecessor", selected);
       writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.1","bin":{"cotal":"./dist/cotal.js"}}');
       try {
+        await cell("W10 inherited selection refusal preserves earlier lineage", () => {
+          const lineage = join(dirname(dirname(selected)), "current.json");
+          const previous = readFileSync(lineage, "utf8");
+          const rename = fs.renameSync;
+          fs.renameSync = (source, destination) => {
+            if (destination === join(dirname(lineage), "1.0.1", "selection.json")) throw new Error("injected inheritance refusal");
+            rename(source, destination);
+          };
+          syncBuiltinESMExports();
+          try { assert.throws(workspace.inheritConnectorConfig, /injected inheritance refusal/); }
+          finally { fs.renameSync = rename; syncBuiltinESMExports(); }
+          assert.deepEqual(JSON.parse(readFileSync(lineage, "utf8")), JSON.parse(previous));
+        });
         workspace.prepareConnectorConfigForUpdate();
         workspace.inheritConnectorConfig();
         const next = workspace.connectorConfigDir();
@@ -168,13 +200,23 @@ try {
       const junction = (constants as unknown as { UV_FS_SYMLINK_JUNCTION: number }).UV_FS_SYMLINK_JUNCTION;
       assert.equal(typeof junction, "number");
       binding.symlink = function (...args) {
-        if (typeof args[1] === "string" && args[1].endsWith(join("extensions", "peer")) && args[2] !== junction)
+        if (typeof args[1] === "string" && basename(args[1]) === "peer" && args[2] !== junction)
           throw Object.assign(new Error("creating an ordinary symlink requires privilege"), { code: "EPERM" });
         return symlink.apply(this, args);
       };
       try {
         const copy = await mutate();
         assert.equal(realpathSync.native(join(copy, "extensions", "peer")), realpathSync.native(target));
+        await cell("W8 snapshot preserves the peer junction", () => {
+          const snapshot = snapshotUpdateClosure();
+          try { assert.equal(realpathSync.native(join(snapshot.path, "extensions", "peer")), realpathSync.native(target)); }
+          finally { snapshot.discard(); }
+        });
+        await cell("W8 extension staging preserves the peer junction", () => {
+          const stage = stageExtensions();
+          try { assert.equal(realpathSync.native(join(stage.prefix, "peer")), realpathSync.native(target)); }
+          finally { stage.discard(); }
+        });
       } finally { binding.symlink = symlink; }
     });
     await cell("W10 lineage publication failure does not move the selection", async () => {
@@ -195,7 +237,7 @@ try {
         assert.equal(contents(selected), "original");
       }
     });
-    await cell("W11 an explicitly writable descendant refuses the copy", () => {
+    await cell("W11 an explicitly writable descendant refuses the copy", async () => {
       const selected = seed();
       const nested = join(selected, "extensions", "dependency"), proof = join(nested, "entry.js");
       mkdirSync(nested);
@@ -203,7 +245,13 @@ try {
       const users = "*S-1-5-32-545";
       if (native) execFileSync("icacls", [proof, "/grant", `${users}:(M)`]);
       else writable = proof;
-      try { assert.throws(() => workspace.beginConnectorWrite(), /entry\.js.*lets another account write/); }
+      try {
+        assert.throws(() => workspace.beginConnectorWrite(), /entry\.js.*lets another account write/);
+        assert.throws(() => snapshotUpdateClosure().discard(), /entry\.js.*lets another account write/);
+        await cell("W11 extension staging also refuses a writable descendant", () => {
+          assert.throws(() => stageExtensions().discard(), /entry\.js.*lets another account write/);
+        });
+      }
       finally {
         writable = undefined;
         if (native) execFileSync("icacls", [proof, "/remove:g", users]);
@@ -233,17 +281,30 @@ try {
       });
       await cell("W12 a pinned old process gets actionable repair refusal after package replacement", async () => {
         const previous = readFileSync(metadata);
+        const lineage = join(dirname(dirname(selected)), "current.json");
+        const selection = readFileSync(lineage, "utf8");
         writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.1","bin":{"cotal":"./dist/cotal.js"}}');
         try {
-          await assert.rejects(mutate, (error: unknown) => {
+          await assert.rejects(runSeed({ repair: true }), (error: unknown) => {
             assert.ok(error instanceof Error && "native" in error);
             assert.equal((error.native as { code?: string }).code, "GENERATION_PENDING");
             assert.doesNotMatch(error.message, /cotal ext seed/);
             return true;
           });
+          assert.equal(readFileSync(lineage, "utf8"), selection, "repair cannot publish a new-version lineage before refusal");
           assert.equal(workspace.connectorConfigDir(), selected);
           assert.equal(contents(selected), "original");
         } finally { writeFileSync(metadata, previous); }
+      });
+      await cell("W13 pinned reads survive a missing installed manifest", () => {
+        const aside = `${metadata}.aside`;
+        renameSync(metadata, aside);
+        try {
+          assert.equal(workspace.connectorConfigDir(), selected);
+          assert.equal(workspace.pinConnectorConfig(), selected);
+          const next = reserve("seat-without-installed-manifest", selected);
+          try { assert.equal(next.record.root, selected); } finally { next.hold.ended(); }
+        } finally { renameSync(aside, metadata); }
       });
       if (native) {
         const module = new URL("../src/connector-retention.ts", import.meta.url).href;
