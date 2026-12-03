@@ -20,6 +20,8 @@ interface ConnectorHolder {
   manager: string;
   agent: string;
   custody?: { pid: number; start: string; boot: string };
+  /** The connector copy the holding process loaded from. Older holders omit it and keep every copy in their set. */
+  root?: string;
 }
 
 function bootIdentity(): string | undefined {
@@ -36,21 +38,32 @@ function holderDead(holder: ConnectorHolder): boolean {
     (boot === c.boot && start !== undefined && start !== c.start);
 }
 
-function setHasHolders(path: string, unpublished = false): boolean {
+/** Every live or unproven holder in a set, as the copy it pins. `undefined` pins every copy: a holder with no
+ *  copy recorded, an unreadable holder, or a set from before holders were recorded. */
+function liveHolderRoots(path: string, unpublished = false): Set<string | undefined> {
+  const live = new Set<string | undefined>();
   // No marker means this release predates durable seat provenance.
   const marker = readLocalRecordSource(join(path, "holders-v1.json"), 128, true);
-  if (marker ? marker.toString("utf8") !== '{"v":1}\n' : !unpublished) return true;
+  if (marker ? marker.toString("utf8") !== '{"v":1}\n' : !unpublished) return live.add(undefined);
   const directory = join(path, "holders");
-  if (unpublished && !lstatSync(directory, { throwIfNoEntry: false })) return false;
+  if (unpublished && !lstatSync(directory, { throwIfNoEntry: false })) return live;
   ownedAncestors(directory);
   for (const name of readdirSync(directory)) {
     const file = join(directory, name);
     const bytes = readLocalRecordSource(file, 8192, true);
-    if (!bytes) return true;
-    const holder = JSON.parse(bytes.toString("utf8")) as ConnectorHolder;
-    if (holder.v !== 1 || typeof holder.manager !== "string" || typeof holder.agent !== "string" || !holderDead(holder)) return true;
+    if (!bytes) { live.add(undefined); continue; }
+    let holder: ConnectorHolder;
+    try { holder = JSON.parse(bytes.toString("utf8")) as ConnectorHolder; }
+    catch { live.add(undefined); continue; }
+    if (holder.v !== 1 || typeof holder.manager !== "string" || typeof holder.agent !== "string") { live.add(undefined); continue; }
+    if (holderDead(holder)) continue;
+    live.add(typeof holder.root === "string" && holder.root ? holder.root : undefined);
   }
-  return false;
+  return live;
+}
+
+function setHasHolders(path: string, unpublished = false): boolean {
+  return liveHolderRoots(path, unpublished).size > 0;
 }
 
 /** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. */
@@ -62,6 +75,10 @@ export function retainConnectorSeat(manager: string, agent: string, localLaunch 
   const holder: ConnectorHolder = { v: 1, manager, agent };
   try {
     if (localLaunch && currentConfig(id) === undefined) return { active: false, launched() {}, ended() {} };
+    // The seat launches from the copy this process loaded its connectors from, or the selected one if it has
+    // loaded none yet. Read under the same closure as the reservation, so a switch can't fall between them.
+    const root = pinnedRoot(id) ?? currentConfig(id);
+    if (root !== undefined) holder.root = root;
     ownedAncestors(id.path);
     const directory = join(id.path, "holders");
     mkdirSync(directory, { mode: 0o700, recursive: true });
@@ -112,6 +129,32 @@ function retainedSetReason(id: NonNullable<ReturnType<typeof identity>>, path: s
       if (inspectLock(join(config, file)).state === "active") return "a connector writer is active";
     }
   }
+}
+
+/**
+ * Remove earlier copies of this version's connectors that nothing still uses. A copy goes only when it isn't the
+ * selected one, isn't the update rollback's, no live holder names it, and no holder in the set leaves its copy
+ * unrecorded. Anything unreadable keeps every copy. Called with the update closure held.
+ */
+function pruneRetiredCopies(id: { entry: string; version: string; path: string }): void {
+  try {
+    const selected = currentConfig(id);
+    if (selected === undefined) return;
+    const snapshot = readUpdateRecovery()?.snapshot;
+    const rollback = snapshot && /^\.update-snapshot-/.test(basename(snapshot)) ? dirname(resolve(snapshot)) : undefined;
+    const live = liveHolderRoots(id.path);
+    if (live.has(undefined)) return;
+    for (const name of readdirSync(id.path)) {
+      if (!/^cotal(?:-[a-f0-9]{16})?$/.test(name)) continue;
+      const root = join(id.path, name);
+      if (sameConfigPath(root, selected) || (rollback && sameConfigPath(root, rollback))) continue;
+      if ([...live].some(held => held !== undefined && sameConfigPath(held, root))) continue;
+      try {
+        ownedDirectory(root);
+        removeRetiredConnectorTree(root);
+      } catch { console.error(`connector copy cleanup: could not remove ${name}; the newer copy stays selected`); }
+    }
+  } catch { /* Unreadable holder or selection state keeps every copy. */ }
 }
 
 function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holders?: readonly (string | undefined)[]) {
@@ -283,14 +326,22 @@ function retentionEntryKey(logicalEntry: string): string {
   return logicalEntry.replace(/([/\\]pnpm[/\\]dlx[/\\][^/\\]+[/\\])[^/\\]+(?=[/\\]node_modules[/\\])/, "$1*");
 }
 const retentionKey = (entry: string) => createHash("sha256").update(retentionEntryKey(entry)).digest("hex");
+/** Platforms where connector retention is on. */
+function retentionOs(): boolean {
+  return process.platform === "linux" || process.platform === "darwin";
+}
+/** The desktop app's bundled runtime has no retention identity yet: it keeps one connector root. */
+function desktopRuntime(loaded: string, logical: string): boolean {
+  return existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json"));
+}
 function identity(verifiedVersion?: string): { entry: string; version: string; path: string } | undefined {
-  if (process.platform !== "linux" && process.platform !== "darwin") return;
+  if (!retentionOs()) return;
   const execution = executionIdentity();
   if (!execution) return;
   const loaded = dirname(dirname(execution.loadedEntry));
   const logical = dirname(dirname(execution.logicalEntry));
   if ([loaded, logical].some(root => basename(root) === "bin" && (existsSync(join(dirname(root), "implementations")) || existsSync(join(dirname(root), "pnpm-workspace.yaml"))))) return;
-  if (existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json"))) return;
+  if (desktopRuntime(loaded, logical)) return;
   const meta = JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")) as { version?: unknown };
   const version = verifiedVersion ?? meta.version;
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
@@ -529,9 +580,56 @@ function currentConfig(id: { entry: string; version: string; path: string }, pre
   return selected ? root : undefined;
 }
 
-/** Read selected, update snapshot, predecessor or legacy state, then the fresh installation's future root. */
+/** Read selected, update snapshot, predecessor or legacy state, then the fresh installation's future root.
+ *  Once this process has loaded connector code from a copy, it keeps reading that copy: see pinConnectorConfig. */
 export function connectorConfigDir(): string {
-  return selectedConnectorConfig();
+  const id = identity();
+  return (id && (pinnedRoot(id) ?? inheritedWrite(id))) ?? selectedConnectorConfig();
+}
+
+/** The copy this process loaded connector code from, keyed by its set so a process that points
+ *  XDG_CONFIG_HOME at a stage reads the stage, never the live pin. */
+let processPin: { readonly set: string; readonly root: string; holder?: string } | undefined;
+function pinnedRoot(id: { path: string }): string | undefined {
+  return processPin && processPin.set === id.path ? processPin.root : undefined;
+}
+
+/** The unpublished working copy a parent connector writer handed this child. A child that reads another config
+ *  (a stage verifier points XDG_CONFIG_HOME into its stage) is not writing that set, and ignores it. */
+function inheritedWrite(id: { path: string }): string | undefined {
+  const root = process.env[CONNECTOR_WRITE_ENV];
+  if (!root || dirname(root) !== id.path) return undefined;
+  if (resolve(root) !== root || !/^cotal-[a-f0-9]{16}$/.test(basename(root)))
+    throw new Error("the inherited connector working copy is not in this installation's connector set");
+  ownedAncestors(root);
+  return root;
+}
+
+/**
+ * Pin the selected connector copy for the rest of this process, before it imports connector code from it.
+ * A Manager imports each connector once, and its launches run that module's files, so its manifest reads, package
+ * reads and launches must all stay on the copy it imported from. A later write publishes a new copy beside this one
+ * and switches the selection, and this process takes it at its next start. While the process lives, a holder naming
+ * the copy keeps it on disk. A crashed process leaves a holder its process identity later proves dead.
+ * Installs without retention (a checkout, the app's runtime, Windows) have one copy, and nothing is pinned.
+ */
+export function pinConnectorConfig(): string {
+  const id = identity();
+  if (!id) return globalConfigDir();
+  const pinned = pinnedRoot(id) ?? inheritedWrite(id);
+  if (pinned) return pinned;
+  const release = claimUpdateClosureAccess();
+  try {
+    const root = currentConfig(id);
+    if (root === undefined) return selectedConnectorConfig();
+    // Pin only with a holder on disk: an unheld pinned copy could be removed under this process. Without process
+    // identity or a writable holder, the process follows the selection as before and pins nothing.
+    try { pinTo(id, root, true); } catch { /* unpinned: reads follow the selection */ }
+    // A process starting on the selected copy is when an earlier one most often becomes free: a Manager restarted
+    // after a repair. Exit handlers can't wait for the closure, so freeing happens here and at the next write.
+    pruneRetiredCopies(id);
+    return root;
+  } finally { release(); }
 }
 
 function selectedConnectorConfig(prepare?: (path: string) => void): string {
@@ -691,6 +789,141 @@ function recoverRetiredCanonical(set: string, onChange?: () => void): void {
     } else renameSync(aside, canonical);
     onChange?.();
   } finally { release(); }
+}
+
+/** The environment variable a connector writer hands its children, naming its unpublished working copy. */
+export const CONNECTOR_WRITE_ENV = "COTAL_CONNECTOR_WRITE";
+
+/** This process's open connector write: the copy it writes into, the copy it came from, and its set lock. */
+let openWrite: { readonly set: string; readonly root: string; readonly from: string; readonly lock?: { release(): void } } | undefined;
+
+/**
+ * Start a connector write on a working copy that nothing launches from.
+ *
+ * Every connector write (ext seed and its repair, ext add, ext remove, offline update) runs inside this. With
+ * retention on, the selected copy is cloned beside itself (`<set>/cotal-<random>`, copy-on-write where the file
+ * system clones), and this process reads and writes only that copy until it publishes. Its children (the seed's
+ * `ext add` children) inherit the copy through {@link CONNECTOR_WRITE_ENV}. One writer per set holds the set lock
+ * from the copy to the switch. A lock whose holder can't be read refuses the write rather than being reclaimed.
+ *
+ * Returns false where there is no copy to switch (a checkout, the app's runtime, Windows, an update snapshot in
+ * progress, or a process that already writes), and the caller writes the selected copy as before.
+ */
+export function beginConnectorWrite(): boolean {
+  const id = identity();
+  if (!id || openWrite) return false;
+  if (inheritedWrite(id)) return false;
+  const release = claimUpdateClosureAccess();
+  try {
+    if (updateSnapshot(id)) return false;
+    const from = currentConfig(id);
+    if (from === undefined) return false;
+    ownedAncestors(id.path);
+    ownedDirectory(from);
+    const lock = acquireLock(join(id.path, ".connector-write.lock"), { label: "a connector write", waitMs: 300_000 });
+    let root: string | undefined;
+    try {
+      root = join(id.path, `cotal-${randomBytes(8).toString("hex")}`);
+      mkdirSync(root, { mode: 0o700 });
+      for (const name of ["seed", "extensions"]) {
+        const source = join(from, name), stat = lstatSync(source, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`cannot copy non-directory connector state: ${source}`);
+        // Clone where the file system can, copy bytes elsewhere. Never hard links: npm rewrites files in place.
+        cpSync(source, join(root, name), { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE, filter: path => !retentionLockFile(basename(path)) });
+      }
+      if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
+    } catch (error) {
+      if (root) try { removeRetiredConnectorTree(root); } catch { /* An unselected, unheld copy is removed by the next prune. */ }
+      lock.release();
+      throw error;
+    }
+    openWrite = { set: id.path, root, from, lock };
+    pinTo(id, root);
+    process.env[CONNECTOR_WRITE_ENV] = root;
+    return true;
+  } finally { release(); }
+}
+
+/** Switch new launches to this process's working copy. The earlier copy stays while anything holds it. */
+export function publishConnectorWrite(): void {
+  const write = openWrite;
+  if (!write) return;
+  const id = identity();
+  if (!id || id.path !== write.set) throw new Error("the connector write's installation changed before it was published");
+  const release = claimUpdateClosureAccess();
+  try {
+    if (currentConfig(id) !== write.from) throw new Error("another write changed the connector selection; this write was not published");
+    mkdirSync(join(id.path, "holders"), { mode: 0o700, recursive: true });
+    if (!existsSync(join(id.path, "holders-v1.json"))) writeFileSync(join(id.path, "holders-v1.json"), '{"v":1}\n', { flag: "wx", mode: 0o600 });
+    const record: Selection = { v: 1, entry: id.entry, version: id.version, root: write.root };
+    writeSelection(join(dirname(id.path), "current.json"), record);
+    writeSelection(join(id.path, "selection.json"), record);
+    endWrite();
+    pruneRetiredCopies(id);
+  } finally { release(); }
+}
+
+/** Discard this process's working copy. The selection never moved, so nothing else saw the write. */
+export function abandonConnectorWrite(): void {
+  const write = openWrite;
+  if (!write) return;
+  const id = identity();
+  if (id && id.path === write.set) pinTo(id, write.from);
+  endWrite();
+  try { removeRetiredConnectorTree(write.root); }
+  catch { console.error(`connector write: could not remove the unpublished copy ${basename(write.root)}; it is removed later`); }
+}
+
+function endWrite(): void {
+  const write = openWrite;
+  openWrite = undefined;
+  if (process.env[CONNECTOR_WRITE_ENV] === write?.root) delete process.env[CONNECTOR_WRITE_ENV];
+  write?.lock?.release();
+}
+
+/** Run one connector write: on a working copy published at the end, or abandoned if it throws. */
+export async function withConnectorWrite<T>(write: () => Promise<T>): Promise<T> {
+  const own = beginConnectorWrite();
+  try {
+    const result = await write();
+    if (own) publishConnectorWrite();
+    return result;
+  } catch (error) {
+    if (own) abandonConnectorWrite();
+    throw error;
+  }
+}
+
+/** Point this process at a copy, holding it. With `held`, a pin that can't write its holder throws and pins nothing. */
+function pinTo(id: { path: string }, root: string, held = false): void {
+  if (processPin?.set === id.path && processPin.root === root) return;
+  const boot = bootIdentity(), start = processStartToken(process.pid);
+  if (processPin?.set === id.path && processPin.holder) {
+    const file = processPin.holder;
+    try {
+      const holder = JSON.parse(readFileSync(file, "utf8")) as ConnectorHolder;
+      const pending = `${file}.${randomBytes(8).toString("hex")}`;
+      writeFileSync(pending, JSON.stringify({ ...holder, root }), { flag: "wx", mode: 0o600 });
+      renameSync(pending, file);
+      processPin = { ...processPin, root };
+      return;
+    } catch { /* fall through to a fresh holder */ }
+  }
+  if (!boot || !start) {
+    if (held) throw new Error("this process's identity can't be read, so no holder can keep its connector copy");
+    processPin = { set: id.path, root };
+    return;
+  }
+  ownedAncestors(id.path);
+  const directory = join(id.path, "holders");
+  mkdirSync(directory, { mode: 0o700, recursive: true });
+  ownedAncestors(directory);
+  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
+  const holder: ConnectorHolder = { v: 1, manager: "process", agent: String(process.pid), root, custody: { pid: process.pid, start, boot } };
+  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+  processPin = { set: id.path, root, holder: file };
+  process.once("exit", () => { try { rmSync(file, { force: true }); } catch { /* A stale holder keeps the copy until proven dead. */ } });
 }
 
 /** Inherit a complete prefix without replacing a graph held by a seat or the updater. */

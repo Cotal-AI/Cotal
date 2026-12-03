@@ -1370,6 +1370,7 @@ export class MeshAgent extends EventEmitter {
 
   /** Sending: channel sends, anycasts, DMs and the reply correlation they carry. Every dependency reads through at its use. */
   private readonly messaging = new AgentMessaging({
+    addressAuthority: () => this.options.ownDmAddress,
     config: () => this.config,
     ep: () => this.ep,
     id: () => this.id,
@@ -1395,15 +1396,7 @@ export class MeshAgent extends EventEmitter {
   async anycastStatus(seq: number): Promise<AnycastStatus> { return this.messaging.anycastStatus(seq); }
   async cancelAnycast(seq: number): Promise<AnycastStatus> { return this.messaging.cancelAnycast(seq); }
   resolvePeer(target: string): Presence | undefined { return this.messaging.resolvePeer(target); }
-  async dm(target: string, text: string, opts: { replyTo?: string } = {}): Promise<{
-    msg: CotalMessage;
-    /** The roster row the target resolved to; absent when it resolved to an unrostered sender. */
-    peer?: Presence;
-    recipient: { id: string; name: string };
-    ack: { seq: number; duplicate: boolean };
-    /** `unrostered`: the recipient is a peer that messaged us and has no roster row (#384). */
-    recipientStatusAtSend: Presence["status"] | "unrostered";
-  }> { return this.messaging.dm(target, text, opts); }
+  dm(target: string, text: string, opts: { replyTo?: string } = {}) { return this.messaging.dm(target, text, opts); }
 
   /** Run turns: the native lease, the turn relay and pull, surfacing, once claims and yields. Every dependency reads through at its use. */
   private readonly turns = new AgentTurns({

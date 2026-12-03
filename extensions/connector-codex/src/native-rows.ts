@@ -266,7 +266,7 @@ export function limitRows(limits: unknown, idOf: (native: string) => string): Na
       });
     }
   }
-  return rows;
+  return rows.sort(byTitle);
 }
 
 // ---- hooks --------------------------------------------------------------------------------------
@@ -277,13 +277,19 @@ const HOOK_SCOPE: Record<string, NativeScope> = {
 };
 const HANDLERS: Record<string, string> = { command: "Runs a command", mcpTool: "Calls an MCP tool", prompt: "Adds a prompt", agent: "Runs an agent" };
 const TRUST: Record<string, string> = { managed: "managed", untrusted: "not trusted", trusted: "trusted", modified: "changed since it was trusted" };
+// Codex 0.172.0 and 0.173.0 put omitted JSON hook sources in thread-level warnings, not errors.
+const HOOK_JSON_PARSE_FAILURE = /^failed to parse (?:plugin )?hooks config /;
 
 /** The hooks Codex runs on the seat's thread (`hooks/list`). A row names the event, what kind of
  *  handler it runs and whether it is trusted, never the command, its path or its arguments. A hook
- *  from a source this seat cannot place is left out. */
+ *  from a source this seat cannot place is left out. An omitted JSON source makes the read unavailable. */
 export function hookRows(hooks: unknown, idOf: (native: string) => string): NativeHookRow[] {
   const rows: NativeHookRow[] = [];
   for (const entry of list(record(hooks)?.data, "hooks/list").map(record)) {
+    const warnings = entry?.warnings;
+    if (Array.isArray(warnings) && warnings.some(warning => typeof warning === "string" && HOOK_JSON_PARSE_FAILURE.test(warning))) {
+      throw new Error("Codex did not load a complete hooks inventory");
+    }
     for (const h of list(entry?.hooks ?? [], "hooks/list").map(record)) {
       const key = str(h?.key);
       const event = typeof h?.eventName === "string" && /^[^\s\p{C}]{1,80}$/u.test(h.eventName) ? h.eventName : undefined;

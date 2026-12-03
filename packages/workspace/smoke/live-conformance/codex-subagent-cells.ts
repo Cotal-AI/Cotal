@@ -5,11 +5,12 @@ const name = "native direct subagents";
 const fail = (reason: string) => cell(23, name, "fail", reason);
 
 export async function codexSubagentProof(peer: SeatProbe, ctx: RunCtx): Promise<CellResult> {
-  const p = await ctx.respawn({ name: "codex-subagent-proof", launchOptions: { features: "{ multi_agent_v2 = true }" } });
+  const p = await ctx.respawn({ name: "codex-subagent-proof", launchOptions: { features: "{ multi_agent_v2 = true, goals = false }" } });
   const privateText = token("CODEX-DELEGATION");
   try {
     const first = await nativeRead(p, "tasks");
-    if (!first.ok || first.data.items.length) return fail("the fresh fixture has no empty Tasks view");
+    if (!first.ok) return fail(`Tasks refused with Goals disabled (${first.code})`);
+    if (first.data.items.length) return fail("the fresh fixture has no empty Tasks view");
     const initial = p.mesh.nativeCounter?.(p.seat);
     if (!initial) return fail("the fixture has no native presence counter");
     const child = { message: `Reply with ${privateText}`, task_name: CODEX_HELD_TEST_WORKER, fork_turns: "none" };
@@ -44,7 +45,7 @@ async function ownedSubagentRow(p: SeatProbe, peer: SeatProbe, ctx: RunCtx, priv
   if (!hint) return fail("the direct worker retired without a native presence hint");
   if (!peerCounter || advanced(peer, peerCounter) || before !== p.providerSaw?.(0).length)
     return fail("the worker retirement moved another seat or started inference");
-  return cell(23, name, "pass", "owned active worker shown without native fields or actions; retirement advanced its presence hint before a new read, spared the other seat and needed no inference");
+  return cell(23, name, "pass", "with Goals disabled, the owned active worker had no native fields or actions; retirement advanced its presence hint before a new read, spared the other seat and needed no inference");
 }
 
 function advanced(p: SeatProbe, initial: { runtime: string; seq: number }): boolean {

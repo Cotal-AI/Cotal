@@ -1,5 +1,5 @@
 /**
- * One owner session over one seat, at agent cluster revision 10: one observable state a UI subscribes
+ * One owner session over one seat: one observable state a UI subscribes
  * to, and typed methods for what the owner does. The session holds the frames of its transport's one
  * seat and refuses, and counts, any other seat's. The session reads what the seat serves from its
  * presence and never asks which harness it is. A control the seat does not serve is refused with a
@@ -14,10 +14,11 @@
  * not sent again, since the agent may hold no key for it and would take it as a new steer.
  */
 import {
-  AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
+  AGENT_CMD_COMMAND, AGENT_CMD_COMMAND_CANCEL, AGENT_CMD_COMMAND_STATE, AGENT_CMD_COMMANDS, AGENT_CMD_INTERRUPT, AGENT_CMD_MODEL_CHOICES, AGENT_CMD_OPTIONS, AGENT_CMD_PROMPT,
   AGENT_CMD_PROMPT_ANSWER, AGENT_CMD_PROMPTS, AGENT_CMD_SENT, AGENT_CMD_SENT_ITEM, AGENT_CMD_SET_MODEL, AGENT_CMD_SET_OPTION, AGENT_CMD_STEER, AGENT_CMD_TURN, AGENT_CMD_USAGE,
   AGENT_PROMPT_STATE_DETAIL,
-  type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
+  type AgentPrompt, type CommandInput, type CommandState, type CommandsOutput, type InterruptOutput, type ModelChoicesInput, type ModelChoicesOutput,
+  type NativeActionName, type NativeKind, type PresenceAgentEndpoint,
   type PromptState, type PromptsOutput, type SentItemOutput, type SentOutput, type SetModelInput, type SetModelOutput, type TurnImage, type UsageOutput,
 } from "@cotal-ai/core/agent-contract";
 import { FrameLog, joinHistory, type FrameGap, type SessionFrame } from "./frames.js";
@@ -632,6 +633,17 @@ export class OwnerSession {
   /** Read how far a sent item got, at the process that queued it. */
   follow(id: string): Promise<SentItem | undefined> {
     return this.readItem(id, AGENT_CMD_COMMAND_STATE);
+  }
+
+  /** Read the live harness's model choices without changing it or caching the answer across processes. */
+  async modelChoices(input: ModelChoicesInput = {}): Promise<ModelChoicesOutput> {
+    if (this.closed) throw new Error("the owner session is closed");
+    const pin = this.need("setModel", "model choices");
+    const out = await within(this.call<ModelChoicesOutput>(AGENT_CMD_MODEL_CHOICES, { ...input }, pin),
+      this.readDeadlineMs, "the agent's model choices read");
+    this.stillCurrent(pin, "its model choices");
+    if (this.closed || out.runtime?.id !== pin.runtimeId) throw new Error("the model choices no longer match the session");
+    return out;
   }
 
   async setModel(input: SetModelInput): Promise<SetModelOutput> {

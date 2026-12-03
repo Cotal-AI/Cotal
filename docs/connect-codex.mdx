@@ -92,6 +92,8 @@ Each launch is checked against the catalog: a reasoning effort or mode that the 
 Codex itself accepts any effort and drops a service tier it does not know without saying so.
 An unspecified effort remains absent from presence rather than showing a guessed default.
 
+For running Codex 0.172.0 and 0.173.0 seats, the owner can search visible models and reasoning efforts with `model-choices`. It reads the app-server catalog for the loaded thread's provider. It does not change model settings or start a turn. Launch policies that lock model switching also lock this search. The catalog reports what Codex lists for the provider; it does not verify each model against the provider service.
+
 `--mode fast=true` runs the model on Codex's Fast service tier, and `--mode fast=false` runs it at standard speed.
 The connector renders the choice as Codex's `service_tier` setting.
 Without `--mode fast`, the model runs on its own default tier, which the catalog shows as the mode's default.

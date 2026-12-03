@@ -236,6 +236,8 @@ run the operator's own profile, which the connector does not edit, so they answe
 and show `setModel` false. Hermes has no `options` on the seat: its `/reasoning` is the same effort
 `set-model` switches.
 
+On Linux, the owner can search live models with `model-choices` on a managed Hermes 0.19.0 seat that uses a custom OpenAI-compatible Chat Completions endpoint. The running gateway reads the model IDs from its configured provider. The listed efforts are settings Hermes accepts for its gateway. The provider may ignore an effort or refuse it for a particular model. Searching does not start a turn or change a setting. Other provider types, adopted profiles, and unqualified versions do not serve this read.
+
 The seat never runs a command that widens the approvals its launch set. `commands` does not list
 `/yolo` or any alias Hermes resolves to it, so `command` refuses it with `not-found`. A `turn` or
 `command` that would run `/yolo`, `/approve session`, `/approve always`, `/memory approval` or

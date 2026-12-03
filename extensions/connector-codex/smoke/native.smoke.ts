@@ -365,6 +365,26 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
 
 // ---- tasks, accounts, limits, hooks -------------------------------------------------------------
 {
+  const message = "goals feature is disabled";
+  const host = new FakeHost({ ...base(),
+    "thread/backgroundTerminals/list": () => ({ data: [{ processId: "fixture-terminal" }], nextCursor: null }),
+    "thread/goal/get": () => { throw new AppServerRpcError(-32600, message); },
+  });
+  const lane = laneFor(host);
+  const withoutGoals = await page(lane, "tasks");
+  check("tasks: a native Goals-disabled reply omits only the goal", valid(withoutGoals) && withoutGoals.items.length === 1 &&
+    withoutGoals.items[0]?.taskType === "terminal" && withoutGoals.items[0].actions.length === 0, withoutGoals.items);
+  for (const [label, error] of [
+    ["another invalid request", new AppServerRpcError(-32600, "thread not found")],
+    ["the same message with a different RPC code", new AppServerRpcError(-32601, message)],
+    ["a local failure with the same message", new Error(message)],
+  ] as const) {
+    host.answers["thread/goal/get"] = () => { throw error; };
+    const r = await read(lane, "tasks");
+    check(`tasks: ${label} is unavailable`, !r.ok && r.code === "unavailable", r);
+  }
+}
+{
   let state = "active", childParent = THREAD, nextCursor: string | null = null;
   const spawned = (id: string, status: string, parent = THREAD) => ({ id, parentThreadId: parent, status: { type: status },
     source: { subAgent: { thread_spawn: { parent_thread_id: parent } } }, preview: "private-worker-prompt" });
@@ -450,6 +470,58 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
   } });
   const scoped = (await page(laneFor(sources), "hooks")).items.map((r) => r.scope);
   check("hooks: a managed source is managed, a source the seat cannot place is left out", JSON.stringify(scoped) === JSON.stringify(["managed", "managed"]), scoped);
+}
+
+{
+  const reply = structuredClone(fixtures["hooks/list"]) as { data: { hooks: unknown[]; warnings: string[] }[] };
+  const entry = reply.data[0]!;
+  const lane = laneFor(new FakeHost({ ...base(), "hooks/list": () => reply }));
+  for (const prefix of ["failed to parse hooks config", "failed to parse plugin hooks config"]) {
+    entry.warnings = [`${prefix} /home/someone/private/hooks.json: fixture parser failure`];
+    const incomplete = await read(lane, "hooks");
+    check(`hooks: ${prefix} refuses a partial inventory without a diagnostic`,
+      !incomplete.ok && incomplete.code === "unavailable" && leaks(incomplete).length === 0 && !JSON.stringify(incomplete).includes("fixture parser failure"), incomplete);
+  }
+  const healthy = entry.hooks;
+  entry.hooks = [];
+  const broken = await read(lane, "hooks");
+  check("hooks: a failed load is not an empty inventory", !broken.ok && broken.code === "unavailable");
+  entry.warnings = [];
+  check("hooks: a genuinely empty inventory is served", (await page(lane, "hooks")).items.length === 0);
+  entry.hooks = healthy;
+  entry.warnings = ["loading hooks from both /home/someone/private/hooks.json and /home/someone/private/config.toml; prefer a single representation for this layer"];
+  const both = await page(lane, "hooks");
+  check("hooks: advice about using both formats does not hide a complete inventory", both.items.length === 1 && leaks(both).length === 0);
+}
+
+{
+  const codex = { primary: { usedPercent: 20, windowDurationMins: 300 }, secondary: { usedPercent: 5, windowDurationMins: 10080 } };
+  const other = { limitName: "Other policy", primary: { usedPercent: 8, windowDurationMins: 60 } };
+  const response = { rateLimitsByLimitId: { codex, other }, rateLimitResetCredits: { availableCount: 1 } };
+  const host = new FakeHost({ ...base(), "account/rateLimits/read": () => response });
+  const lane = laneFor(host);
+  const first = await page(lane, "limits", { limit: 1 });
+  if (!first.nextCursor) throw new Error("missing Rate limits fixture cursor");
+  const seq = lane.seq;
+  const next = await page(lane, "limits", { cursor: first.nextCursor });
+  response.rateLimitsByLimitId = { other, codex };
+  response.rateLimitResetCredits.availableCount = 8;
+  const same = await page(lane, "limits", { cursor: first.nextCursor });
+  check("limits: reversing native policy order and changing private credits preserves the page",
+    same.revision === first.revision && next.items[0]?.id === same.items[0]?.id && next.items[0]?.id !== first.items[0]?.id);
+  codex.primary.usedPercent = 60;
+  codex.secondary.usedPercent = 17;
+  const stale = await read(lane, "limits", { cursor: first.nextCursor });
+  check("limits: a silent change refuses the old cursor", lane.seq === seq && !stale.ok && stale.code === "failed-precondition", stale);
+  const fresh = await page(lane, "limits", { limit: 1 });
+  if (!fresh.nextCursor) throw new Error("missing refreshed Rate limits cursor");
+  const freshNext = await page(lane, "limits", { cursor: fresh.nextCursor });
+  check("limits: a fresh read offers a continuation for the new measurements",
+    fresh.revision !== first.revision && fresh.revision === freshNext.revision && fresh.items[0]?.id === first.items[0]?.id &&
+    freshNext.items[0]?.id === next.items[0]?.id && !JSON.stringify(fresh).includes("availableCount"));
+  host.emit("native", "account/rateLimits/updated", {});
+  const invalidated = await read(lane, "limits", { cursor: fresh.nextCursor });
+  check("limits: a native notification still retires a cursor", lane.seq === seq + 1 && !invalidated.ok && invalidated.code === "not-found");
 }
 
 // ---- failures, staleness, and the driver's read gate --------------------------------------------

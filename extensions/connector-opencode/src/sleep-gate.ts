@@ -173,12 +173,13 @@ export function persistQuitState(
 }
 
 /** The authenticated control server a sleep-gated line serves. The hook-frame handle stays a
- *  refusal: both lines serve hooks in-process, so the control plane is lifecycle only. */
+ *  refusal because both lines serve hooks in-process. */
 export function startSleepControl(
   agent: MeshAgent,
   control: ControlEndpoint,
   opts: {
     statePath: string | undefined;
+    forkSource?: (request: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
     stopping(): boolean;
     shutdown(): void;
     seat: QuiesceSeatState;
@@ -196,6 +197,7 @@ export function startSleepControl(
     fatalBind: true,
     onShutdown: opts.shutdown,
     onSession: () => opts.stopping() ? undefined : opts.seat.sessionId(),
+    ...(opts.forkSource && { onForkSource: opts.forkSource }),
     onQuiesce: () => quiesceSeat(agent, opts.stopping, opts.seat, opts.statePath, quiescing),
     onUnquiesce: () => unquiesceSeat(agent, opts.stopping, opts.seat, opts.wake),
   });

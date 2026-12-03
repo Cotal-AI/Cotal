@@ -578,7 +578,7 @@ export class CotalEndpoint extends EventEmitter {
   async unicastAttributed(
     instanceId: string,
     text: string,
-    opts?: { parts?: Part[]; replyTo?: string; contextId?: string },
+    opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
   ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
     return this.messaging.unicastAttributed(instanceId, text, opts);
   }
@@ -1226,6 +1226,12 @@ export class CotalEndpoint extends EventEmitter {
    */
   async provisionDmInbox(owner: string, actor: string, lifecycleUid: string): Promise<void> {
     return this.provisioning.provisionDmInbox(owner, actor, lifecycleUid);
+  }
+
+  /** Issuer check before exposing a new lifecycle's address or credentials. Invalidate the
+   * predecessor before opening this activation revision. Reads consumer metadata, not DMs. */
+  async assertDmAddressInbox(owner: string, actor: string, uid: string, activation: number): Promise<void> {
+    return this.provisioning.assertDmAddressInbox(owner, actor, uid, activation);
   }
 
   /**

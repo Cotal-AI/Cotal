@@ -60,7 +60,7 @@ cannot show it, with the reason).
 16. pi's native catalog matches on two owner connections. Structured Claude Code lists MCP status, applied settings, selected effective preferences, configured and launch permission effects, and hook events. The owner sees no raw configuration, matchers or handlers. A second owner connection confirms the MCP server; stale runtimes, native rate limits, and MCP writes are refused. Context stays on `usage`. After two turns, the owner reads two private conversation points and the matching session history. The reads start no model turn. Interactive Claude Code does not serve native controls (revision 11).
 17. A restricted static observer cannot read pi's native controls. The catalog contains no private rows.
 18. Stock pi refuses native MCP reads.
-19. pi lists the loaded skill fixture without a package or reload offer.
+19. pi lists the loaded skill fixture without a package or reload offer. Structured Claude Code reloads active plugins with no model request, refuses `--force`, and keeps its Cotal tool connection. The old inventory is withdrawn until the next turn reports the changed skill. A guarded reload that would add an MCP server leaves the existing inventory in place.
 20. pi pages the launched session's transcript and refuses an unrelated history handle.
 21. pi adds a conversation point as its native branch grows, without describing it as a file snapshot. Structured Claude Code distinguishes an empty Compact from one with a manual boundary. The fixture delays a provider reply past the ordinary replay deadline. The owner still reads the confirmed result, the native view changes, and a later normal turn works.
 22. pi reports the configured automatic compaction and retry flags without offering edits or starting a turn. An older embedded API without the getter refuses the read. The separate `ask-before-tools` option stays locked.
@@ -81,6 +81,7 @@ OpenCode uses the same native cell numbers:
 24. OpenCode refuses a stale runtime, an unsupported write, and a state read for an unseen key.
 26. On 2.4.3, a disposable MCP peer closes without starting a turn. The owner counter advances, the new read reports the closed connection, and the earlier page cursor is refused.
 27. On 2.4.3, a fresh checkpoint view is empty. Two fixture turns then yield two paged conversation points without prompt text, actions, or another model request. OpenCode 2.0.20 refuses the view.
+28. The signed owner searches the running model inventory on 2.0.20 and 2.4.3. The reply contains the selected model and its explicit effort, matches on a second owner connection, and carries no provider configuration or path. The reads start no run.
 
 Run the OpenCode native cases with `@opencode/cli@2.0.20` or `@opencode/cli@2.4.3` on `PATH`:
 
@@ -99,12 +100,12 @@ Codex runs its own cells 16 to 24 against its real app-server, from `codex-nativ
 20. The seat's own thread is the one current session, and its history pages back from the reply to the user's words. An unlisted session is `not-found`.
 21. Codex 0.172.0 and 0.173.0 both start with no conversation points, then list two private points over two pages after two turns. Reads make no model request and offer no actions. Other builds refuse the view.
 22. The account carries no identity, limits are a percent or refused without a login, hooks and the selected configured settings are read-only, `rules` is refused, and a locked option still refuses a wider value. Reading the settings starts no turn.
-23. The thread's tasks offer no Stop. On scripted Codex 0.172.0 and 0.173.0, an active direct subagent appears without its name or prompt. Another seat does not see it. When the native turn ends, the owning seat's presence counter advances before a new read, which then drops the row. Two private background processes page under one revision; after one exits, the old cursor is refused. The reads do not start a model request.
+23. The thread's tasks offer no Stop. On scripted Codex 0.172.0 and 0.173.0 with Goals disabled, an active direct subagent appears without its name or prompt. Another seat does not see it. When the native turn ends, the owning seat's presence counter advances before a new read, which then drops the row. Two private background processes page under one revision; after one exits, the old cursor is refused. The reads do not start a model request.
 24. A read pinned to another runtime is refused, a second owner connection reads the same view, and a finished turn makes the earlier view's revision and cursor stale, so a rename on it is refused. Only the seat's own session offers `session-rename`. A slash command or a URL as a title is refused with nothing written. Two owner connections racing one rename write exactly one line to that seat's `session_index.jsonl`, and the second connection reads the new title back.
 
 Jcode runs its own cells 16 to 24 against its real binary, from `jcode-native-cells.ts`:
 
-16. The catalog lists `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags.
+16. The catalog lists `extensions`, `sessions` (writable), `history`, `tasks` and `settings`. Jcode 0.99.0 and 1.3.2 also list `checkpoints`. A second owner connection reads the same catalog, and presence shows both native flags. With the scripted provider, both owners see live bare model IDs without inferred effort levels, browsing starts no inference, and the next explicit turn reaches a model chosen from the list.
 17. A restricted static observer cannot read Jcode's native controls, and session rows carry no native session id or seat path.
 18. Jcode refuses native MCP reads.
 19. Jcode lists the project skill fixture as a project skill, with no path and no install or reload offer.
@@ -131,9 +132,10 @@ Hermes uses the same native cell numbers, on a managed profile:
 22. A seat launched with `askPermissions` reads its approval mode as `manual` and read-only. `/yolo`, `/YOLO@cotal`, `/approve always` and `/memory approval off` turns are refused, the mode is unchanged, and the next dangerous command still asks. Managed Hermes 0.19.0 reports automatic context compression after the first fixture turn and reflects a disabled setting only after the next turn applies it. Neither settings read starts a turn.
 23. Managed Hermes 0.19.0 reads an empty Tasks view without a model request. The scripted provider starts a real background delegation. The owner sees its running and completed state under the same opaque id, without its goal or actions. Other versions refuse Tasks.
 24. A stale runtime is refused. Archiving the current session is locked, and a slash title is refused. Two owner connections send one rename with one key: one applies, the other is refused, and the second owner reads the title back. The profile's `state.db`, read with sqlite, shows exactly that session renamed. Archive and unarchive land on that session alone.
+28. Managed Hermes 0.19.0 on Linux answers live model search from its custom endpoint. The signed result matches the gateway's model and effort list, and a second owner agrees. The observer is refused and browsing starts no inference.
 
 ```sh
-COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24 packages/workspace/smoke/live-conformance/run.sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24,28 packages/workspace/smoke/live-conformance/run.sh
 ```
 
 ## The scripted provider

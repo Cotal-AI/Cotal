@@ -28,23 +28,37 @@ export type OpenCodeApi = <T>(path: string, init?: RequestInit, timeoutMs?: numb
 
 export function privateOpenCodeApi(serverUrl: string, serverAuth: string): OpenCodeApi {
   return async <T>(path: string, init?: RequestInit, timeoutMs = 10_000, maxJsonBytes?: number): Promise<T> => {
-    const res = await fetch(`${serverUrl}${path}`, {
-      ...init,
-      signal: init?.signal ?? AbortSignal.timeout(timeoutMs),
-      headers: { authorization: serverAuth, "content-type": "application/json", ...(init?.headers ?? {}) },
-    });
+    const res = await request(serverUrl, serverAuth, path, init, timeoutMs);
     if (!res.ok) {
       if (maxJsonBytes === undefined) throw await OpenCodeHttpError.from(res, path);
       await res.body?.cancel().catch(() => undefined);
       throw new OpenCodeHttpError(res.status, undefined, undefined, `OpenCode HTTP ${res.status}`);
     }
     if (res.status === 204) return undefined as T;
-    return (await (maxJsonBytes === undefined ? res.json() : boundedOpenCodeJson(res, maxJsonBytes))) as T;
+    return (maxJsonBytes === undefined ? await res.json() : JSON.parse((await boundedBody(res, maxJsonBytes)).toString("utf8"))) as T;
   };
 }
 
-/** Read a bounded native JSON body. A large response is unavailable, not a truncated view. */
-async function boundedOpenCodeJson(res: Response, maxBytes: number): Promise<unknown> {
+function request(serverUrl: string, serverAuth: string, path: string, init?: RequestInit, timeoutMs = 10_000) {
+  return fetch(`${serverUrl}${path}`, {
+    ...init,
+    signal: init?.signal ?? AbortSignal.timeout(timeoutMs),
+    headers: { authorization: serverAuth, "content-type": "application/json", ...(init?.headers ?? {}) },
+  });
+}
+
+/** Read the native export as bytes so its revision hashes the same payload the caller receives. */
+export async function readOpenCodeExport(serverUrl: string, serverAuth: string, id: string, signal: AbortSignal, maxBytes: number): Promise<Buffer> {
+  const res = await request(serverUrl, serverAuth, `/api/experimental/session/${encodeURIComponent(id)}/export`, { redirect: "error", signal });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new OpenCodeHttpError(res.status, undefined, undefined, `OpenCode HTTP ${res.status}`);
+  }
+  return boundedBody(res, maxBytes);
+}
+
+/** A large native response is unavailable, not a truncated view. */
+async function boundedBody(res: Response, maxBytes: number): Promise<Buffer> {
   const reader = res.body?.getReader();
   if (!reader) throw new Error("OpenCode returned no JSON body");
   const chunks: Uint8Array[] = [];
@@ -61,5 +75,5 @@ async function boundedOpenCodeJson(res: Response, maxBytes: number): Promise<unk
     await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  return Buffer.concat(chunks, bytes);
 }

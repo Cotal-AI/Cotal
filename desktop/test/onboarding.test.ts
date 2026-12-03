@@ -27,13 +27,14 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
   let autoUpdates = options.autoUpdates ?? true;
   const callbacks = new Map<number, (frame: unknown) => void>(); let next = 0;
   const listeners = new Map<string, number>();
-  let installed = options.installed ?? false, stopped = false, stoppedByYou = false, connected = options.connected ?? false;
+  let installed = options.installed ?? false, stopped = false, stoppedByYou = false;
   let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
   let holdManualCheck = false;
   let releaseManualCheck: (() => void) | undefined;
   let closeWatch: ((frame: Frame) => void) | undefined;
   let pushWatchStatus: (() => void) | undefined;
   const manager = { space: "team", state: "answering", instanceId: "instance", connectors: [{ state: "available" }] };
+  const managers = new Map(options.connected ? [[manager.space, manager]] : []);
   let tick: (() => Promise<void>) | undefined;
   let clock: (() => void) | undefined;
   let now = Date.now();
@@ -116,7 +117,7 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
           { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", failed: "Cotal couldn't set up the agent app connectors. Details shows what the background service said.", detail: SEED_REASON },
           { step: "spaces", outcome: "fix", spaces: ["team"], found: "1 space has stopped on this computer.", change: "Start those spaces again." },
         ] });
-        options.seedFailed = false; connected = true;
+        options.seedFailed = false; managers.set(manager.space, manager);
         return ok({ repaired: true, remaining: [], steps: [
           { step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." },
           { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", changed: "The agent app connectors were set up again." },
@@ -147,12 +148,12 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
           const out = typeof options.logoutError === "function" ? options.logoutError(r) : options.logoutError;
           if (out) return { v: 1, event: "result", ok: false, error: out } satisfies Frame;
         }
-        connected = false;
+        managers.clear();
         options.account = { idpUrl: r.idp ?? COTAL_CLOUD_IDP, mode: "signed-out", hostSupport: "unknown", spaces: [] };
         return ok({ idp: r.idp ?? COTAL_CLOUD_IDP, localLoginCleared: true, idpSessionRevoked: !(r as Record<string, unknown>).localOnly, disconnectedSpaces: ["team"] });
       }
       if (stopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", ...(stoppedByYou ? { detail: { installed: true, stopped: "by-you", ...(options.account?.mode !== "signed-out" ? { account: { idpUrl: String(options.account?.idpUrl ?? COTAL_CLOUD_IDP) } } : {}) } } : {}) } } satisfies Frame;
-      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : connected ? [manager] : [] });
+      const statusPayload = () => ({ ...(options.recovery ? { recovery: { reason: "another-installation", owner: { kind: "cli" } } } : {}), account: options.account ? { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", mode: "static", hostSupport: "none", spaces: [], ...options.account } : undefined, state: "ready", version: options.mismatch ? "old" : (options.appVersion ?? "test"), update: update ?? (options.registryLatest ? { channel: "desktop", current: options.appVersion ?? "test", latest: options.registryLatest, automatic: false, notify: true, lastResult: "available" } : undefined), managers: options.seedFailed ? [{ space: "team", state: "refused", restarts: 0, hostingIntent: true, reason: SEED_REASON, next: "correct the connector cause, run `cotal ext seed --repair` with the daemon's installed CLI, then retry setup; the daemon will retry automatically" }] : options.managerRefused ? [{ space: "team", state: "refused", restarts: 3, reason: "Manager cleanup identity differs from its recorded instance", next: "inspect the registration, then run `cotal endpoint deregister manager i-old --space team --yes`" }] : options.managerStarting ? [{ space: "team", state: "starting", reason: options.managerStarting.reason, observedAt: new Date(now - options.managerStarting.startedAgoMs).toISOString() }] : [...managers.values()] });
       if (r.op === "status-watch") {
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: "NOT_ANSWERING", message: "The service did not answer." } };
@@ -187,7 +188,7 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
         if (r.op === "service") return ok({ availability: "running", version: "test", kind: "app", own: true, identityKnown: true, agents: [line.label], lines: [line] });
         if (r.op === "restart") return ok(r.confirm === true ? { state: "restarted" } : { state: "needs-confirm", agents: [line.label], lines: [line] });
       }
-      if (r.op === "service-disconnect") { connected = false; return ok({ state: "disconnected" }); }
+      if (r.op === "service-disconnect") { managers.delete(String(r.space)); return ok({ state: "disconnected" }); }
       if (r.op === "login") {
         send({ v: 1, event: "login-prompt", prompt: { verificationUriComplete: "https://example.com/device?user_code=ABCD", userCode: "ABCD", expiresAt: new Date(now + 581000).toISOString() } }, 0);
         await new Promise<void>(resolve => { releaseLogin = resolve; }); return options.loginReason ? ok({ outcome: "failed", reason: options.loginReason, message: `Exact sign-in reason: ${options.loginReason}` }) : ok({ outcome: "signed-in", ...(options.switched || options.credentialsKept ? { previousSub: "previous-account" } : {}), ...(options.credentialsKept ? { credentialsKept: options.credentialsKept } : {}) });
@@ -202,7 +203,13 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
         metadata.forEach((progress, i) => send({ v: 1, event: "setup-progress", line: `opaque diagnostic ${i}`, progress }, i));
         await new Promise<void>(resolve => { releaseSetup = resolve; });
         if (options.setupCode) return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Exact setup reason: ${options.setupCode}`, native: { code: options.setupCode } } };
-        connected = true; return ok({ launchReady: true, manager });
+        assert.ok(r.space);
+        const added = r.space === manager.space ? manager : { ...manager, space: r.space, instanceId: `instance-${r.space}` };
+        managers.set(added.space, added);
+        if (options.account?.hostSupport === "supported" && Array.isArray(options.account.spaces)) {
+          options.account.spaces = [...options.account.spaces.filter(row => row.space !== added.space), { space: added.space, desired: true, observed: "connected" }];
+        }
+        return ok({ launchReady: true, manager: added });
       }
       throw new Error(`Unexpected ${r.op}`);
     },
@@ -219,7 +226,7 @@ async function app(options: { relocated?: string; moveFails?: string; openFails?
   const click = async (id: string) => { node<HTMLButtonElement>(id).click(); await settle(); };
   const pauseCheck = () => { holdManualCheck = true; };
   const finishCheck = async () => { assert.ok(releaseManualCheck); holdManualCheck = false; releaseManualCheck(); await settle(); };
-  return { pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { connected = true; }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  return { pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -1430,6 +1437,24 @@ test("Ready removes a space and adds another only after confirmation", async () 
     await a.click("connect"); assert.equal(a.calls.filter(r => r.op === "setup").at(-1)?.space, "other");
     await a.setup();
     assert.match(a.node("connected-spaces").textContent!, /Other team/);
+  } finally { a.dom.window.close(); }
+});
+
+test("Open dashboard keeps the explicitly added account space without retargeting the tray", async () => {
+  const a = await app({ installed: true, count: 2, connected: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] } });
+  const destination = () => new URL(a.urls.at(-1)!);
+  try {
+    await a.click("dashboard"); assert.equal(destination().search, "");
+    await a.click("another-space");
+    const select = a.node<HTMLSelectElement>("space");
+    assert.equal(select.querySelector<HTMLOptionElement>('[value="team"]')?.disabled, true);
+    select.value = "other"; select.dispatchEvent(new a.dom.window.Event("change")); await settle();
+    await a.click("connect"); await a.setup(); await a.push();
+    assert.deepEqual(a.calls.filter(r => r.op === "setup").map(r => r.space), ["other"]);
+    assert.equal(a.calls.some(r => r.op === "service-disconnect"), false);
+    assert.deepEqual([...a.doc.querySelectorAll<HTMLElement>('[data-testid="connected-space-row"]')].filter(row => row.querySelector(".dot.connected")).map(row => row.dataset.space).sort(), ["other", "team"]);
+    await a.click("dashboard"); assert.equal(destination().href, new URL("/machines?space=sp_other", COTAL_CLOUD_IDP).href);
+    await a.emit("desktop-open-dashboard"); assert.equal(destination().search, "");
   } finally { a.dom.window.close(); }
 });
 

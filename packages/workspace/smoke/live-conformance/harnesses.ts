@@ -14,6 +14,7 @@
 import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { claudeCompactProof, claudeTasksProof, type Cell, type RunCtx, type SeatProbe } from "./cells.js";
+import { claudeReloadProof } from "./claude-reload-proof.js";
 import { CODEX_NATIVE_CELLS } from "./codex-native-cells.js";
 import { JCODE_NATIVE_CELLS } from "./jcode-native-cells.js";
 import type { MockProvider } from "./mock-provider.js";
@@ -209,7 +210,9 @@ export function opencode(provider: MockProvider | undefined): Harness {
       const file = {
         $schema: "https://opencode.ai/config.json",
         autoupdate: false,
-        provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "mock" }, models: Object.fromEntries(["gpt-6.2-sol", "mock-model-2"].map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true }])) } },
+        provider: { mock: { npm: "@ai-sdk/openai-compatible", name: "Mock", options: { baseURL: p!.url, apiKey: "fixture-live-model-provider-only" },
+          models: Object.fromEntries(["gpt-6.2-sol", "mock-model-2"].map((m) => [m, { name: m, attachment: true, reasoning: true, tool_call: true,
+            ...(m === "gpt-6.2-sol" && { variants: { "proof-high": { reasoningEffort: "high" } } }) }])) } },
         mcp: {
           "native-live-connected": { type: "local", command: [process.execPath, join(cwd, "native-live-mcp.cjs")] },
           "native-live-unavailable": { type: "local", command: [join(cwd, "native-live-no-such-server")] },
@@ -256,7 +259,7 @@ rl.on("line", line => {
   if (request.id === undefined) return;
   const result = request.method === "initialize" ? {
     protocolVersion: request.params.protocolVersion,
-    serverInfo: { name: "native-live-connected", version: "1" },
+    serverInfo: { name: "native-live-connected", version: "1", title: "Local Fixture Service" },
     capabilities: { tools: {} },
   } : request.method === "tools/list" ? { tools: [] } : {};
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
@@ -401,7 +404,7 @@ export function claudeStructured(provider: MockProvider | undefined): Harness {
   return {
     ...interactive, name: "claude-structured", connector: "claude", structured: true,
     model: realModel("claude", "claude-opus-5-5"),
-    nativeCells: { 21: ["Claude native Compact", claudeCompactProof], 23: ["Claude live background tasks", claudeTasksProof] },
+    nativeCells: { 19: ["Claude reloads active plugins", claudeReloadProof], 21: ["Claude native Compact", claudeCompactProof], 23: ["Claude live background tasks", claudeTasksProof] },
     command: (listed) => runnable(listed, ["context", "usage", "cost"]),
     writeFilePrompt: (file) => say(`Append one line containing done to ${file}, using Bash.`, `TOOL:Bash:{"command":"printf 'done\\n' >> ${file}","description":"append one sentinel line"}`),
     setup(dirs, p) {

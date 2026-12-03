@@ -95,6 +95,7 @@ class CotalAdapter(BasePlatformAdapter):
         # its processing completes, so the id is not reused. The sidecar starts the owner's next
         # turn only while this is empty (``busy``).
         self._busy: dict[int, tuple[Any, Optional[str]]] = {}
+        self._listing_models = False
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect the bridge and start receiving.
@@ -365,8 +366,7 @@ class CotalAdapter(BasePlatformAdapter):
             raise
 
     def _on_request(self, frame: dict) -> None:
-        """A request from the sidecar (reader thread): ``interrupt``, ``usage``, ``commands``, ``model``,
-        ``native`` or ``native_act``, answered once it ran on the gateway loop."""
+        """Run a request from the sidecar on the gateway loop, then answer the bridge."""
         request_id = str(frame.get("id") or "")
         if os.name == "nt" and frame.get("t") == "shutdown":
             if self._loop is not None and self.gateway_runner is not None:
@@ -375,6 +375,8 @@ class CotalAdapter(BasePlatformAdapter):
         work = {"interrupt": self._interrupt, "usage": self._usage, "commands": self._commands}.get(str(frame.get("t")))
         if frame.get("t") == "model":
             work = lambda: self._switch_model(frame)  # noqa: E731
+        elif frame.get("t") == "model_choices":
+            work = self._model_choices
         elif frame.get("t") in ("native", "native_act"):
             work = lambda: self._native(frame)  # noqa: E731
         loop = self._loop
@@ -425,6 +427,18 @@ class CotalAdapter(BasePlatformAdapter):
         if runner is None:
             raise RuntimeError("the gateway gave the cotal adapter no runner, so its commands cannot be read")
         return {"commands": await asyncio.to_thread(operator_commands, runner.config, self._operator_source())}
+
+    async def _model_choices(self) -> dict:
+        """Keep at most one provider catalog request in flight without blocking the gateway."""
+        if self.gateway_runner is None or self._listing_models:
+            raise RuntimeError("the gateway cannot list models right now")
+        self._listing_models = True
+        try:
+            return await asyncio.to_thread(models.live_catalog)
+        except Exception:
+            raise RuntimeError("the gateway could not list its live model choices") from None
+        finally:
+            self._listing_models = False
 
     async def _switch_model(self, frame: dict) -> dict:
         """The owner's set-model: the model and reasoning effort the whole gateway runs from its next

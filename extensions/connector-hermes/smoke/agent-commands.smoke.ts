@@ -214,6 +214,28 @@ async function setModel(a: Adapter): Promise<void> {
   check("an answer naming no model is an error", !odd.out.ok && odd.out.e.message.includes("invalid model"), odd.out);
 }
 
+async function modelChoices(a: Adapter): Promise<void> {
+  check("an operator's own profile serves no model choices", ownProfile.listModelChoices === undefined);
+  const controller = new AbortController();
+  const data = { models: ["m-two", "m-one", "m-two"], efforts: ["none", "high"], provider: "not a choice" };
+  const first = await answered(a, () => commands.listModelChoices!(controller.signal), { ok: true, data });
+  const want = ["m-two", "m-one"].map((model) => ({ model, variants: data.efforts }));
+  check("the read sends only its frame kind and ID", first.frame.t === "model_choices" && Object.keys(first.frame).length === 2, first.frame);
+  check("the read returns only valid model and effort tokens", first.out.ok && JSON.stringify(first.out.v) === JSON.stringify(want), first.out);
+  const invalid = await answered(a, () => commands.listModelChoices!(controller.signal), { ok: true, data: { ...data, models: ["bad id"] } });
+  check("an invalid ID refuses the catalog", !invalid.out.ok && invalid.out.e.message.includes("invalid model ID"), invalid.out);
+
+  const read = settled(commands.listModelChoices!(controller.signal));
+  const abandoned = await a.next();
+  controller.abort();
+  const ended = await Promise.race([read, tick().then(() => undefined)]);
+  check("the pending read rejects without an adapter reply on abort", ended?.ok === false);
+  send(a.sock, { t: "answer", id: abandoned.id, ok: true, data });
+  await read;
+  const again = await answered(a, () => commands.listModelChoices!(new AbortController().signal), { ok: true, data });
+  check("a late answer does not affect a fresh read", again.out.ok && JSON.stringify(again.out.v) === JSON.stringify(want), again.out);
+}
+
 const LISTED = [
   { name: "status", target: "command", description: "Show session info", inputHint: "" },
   { name: "model", target: "command", description: "Switch model", inputHint: "[model]" },
@@ -389,6 +411,7 @@ try {
   await section("usage", () => usage(a));
   await section("interrupt", () => interrupt(a));
   await section("set-model", () => setModel(a));
+  await section("model-choices", () => modelChoices(a));
   await section("the command list", () => commandList(a));
   await section("command dispatch", () => commandDispatch(a));
   await section("the busy gate", () => busyGate(a));

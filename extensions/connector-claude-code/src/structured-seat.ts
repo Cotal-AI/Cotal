@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { CommandEntry, CommandTarget, SetModelOutput } from "@cotal-ai/core";
+import type { CommandEntry, CommandTarget, ModelChoice, SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
-import { StructuredOptions, setStructuredModel, structuredCommands, structuredUsage } from "./structured-commands.js";
+import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
 import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
@@ -38,18 +38,21 @@ export class StructuredSeat implements CommandDispatcher {
   private changing = false;
   private turnState?: Turn;
   private entries: CommandEntry[] = [];
+  private models: ModelChoice[] | undefined;
   private pullHint = false;
   private readonly terminals = new Set<string>();
   private completedInputs: ReadonlySet<string> = new Set();
 
   constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport,
     private readonly prompts: StructuredPrompts, private readonly threadId: string,
-    private readonly events: StructuredEvents | undefined, private readonly fatal: () => void, private readonly nativeChanged: () => void) {
+    private readonly events: StructuredEvents | undefined, private readonly fatal: () => void, private readonly nativeChanged: () => void,
+    private readonly invalidateExtensions: () => void) {
     this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions);
   }
 
   open(initialized: Frame): void {
     this.entries = structuredCommands(initialized.commands);
+    this.models = structuredModelChoices(initialized.models);
     this.options.observe(initialized.current_permission_mode);
     this.ready = true;
     this.agent.on("command", this.kick);
@@ -69,10 +72,17 @@ export class StructuredSeat implements CommandDispatcher {
   list = async () => this.entries;
   usage = () => structuredUsage(this.transport.ask);
 
+  async listModelChoices(signal: AbortSignal): Promise<ModelChoice[]> {
+    signal.throwIfAborted();
+    if (!this.ready || this.dead || this.models === undefined) throw new Error("Claude Code did not report a model catalog for this seat.");
+    return this.models;
+  }
+
   async dispatch(command: AgentCommand): Promise<{ output: string }> {
     if (command.target !== "command" || !this.entries.some((entry) => entry.name === command.name)) throw new CommandRefused("not-found", "Claude Code does not serve that command.");
     if (command.args) throw new CommandRefused("failed-precondition", "This Claude Code command takes no arguments.");
     if (command.name === "compact") return this.compact();
+    if (command.name === "reload-plugins") return this.reloadPlugins();
     if (command.name === "cost") {
       const result = await this.transport.ask({ subtype: "get_session_cost" });
       return { output: typeof result.text === "string" ? result.text : "Claude Code did not report its session cost." };
@@ -80,6 +90,25 @@ export class StructuredSeat implements CommandDispatcher {
     const usage = await this.usage();
     const rows = [usage.context && `Context: ${usage.context.used} of ${usage.context.size} tokens`, usage.cost && `Cost: ${usage.cost.amount} ${usage.cost.currency}`];
     return { output: rows.filter(Boolean).join("\n") || "Claude Code has not reported usage." };
+  }
+
+  private async reloadPlugins(): Promise<{ output: string }> {
+    if (this.turnState || this.changing || this.dead) throw new CommandRefused("failed-precondition", "Wait until the current Claude Code turn ends.");
+    const reply = await this.transport.ask({ subtype: "reload_plugins", hold_on_cache_impact: true, refuse_if_busy: true }).catch(() => {
+      this.invalidateExtensions();
+      throw new Error("Claude Code did not confirm plugin reload.");
+    });
+    if (reply.held === true) return { output: "Claude Code held plugin reload to preserve the prompt cache." };
+    // The reply includes commands, not the distinct skill inventory. Wait for the next scoped init.
+    this.invalidateExtensions();
+    if (reply.held !== false || typeof reply.error_count !== "number" || !Number.isSafeInteger(reply.error_count) || reply.error_count < 0 ||
+        !Array.isArray(reply.plugins) || !Array.isArray(reply.commands)) throw new Error("Claude Code did not confirm plugin reload.");
+    const { mcpServers } = await this.transport.ask({ subtype: "mcp_status" });
+    if (!Array.isArray(mcpServers) || !mcpServers.some(server => {
+      const row = record(server);
+      return row?.name === "cotal" && row.status === "connected";
+    })) throw new Error("Claude Code did not confirm the Cotal tool connection after plugin reload.");
+    return { output: reply.error_count === 0 ? "Claude Code reloaded its active plugins." : "Claude Code reported plugin reload errors." };
   }
 
   private async compact(): Promise<{ output: string }> {

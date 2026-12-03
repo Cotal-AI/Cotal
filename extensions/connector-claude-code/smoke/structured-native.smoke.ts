@@ -8,9 +8,17 @@ import { claudeCheckpointRow, claudeHistoryRow } from "../src/structured-history
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
 import { structuredTasks } from "../src/structured-tasks.js";
+import { structuredModelChoices } from "../src/structured-commands.js";
 
 const hidden = "fixture-secret-value";
 const accountKey = { apiKey: hidden };
+const opus = { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-5-5", supportsEffort: true,
+  supportedEffortLevels: ["medium", "high", "unsupported"], provider: accountKey };
+assert.deepEqual(structuredModelChoices([opus, { value: "haiku", supportsEffort: false }]),
+  [{ model: "opus", variants: ["medium", "high"] }, { model: "haiku", variants: [] }]);
+assert.equal(structuredModelChoices([opus, opus]), undefined);
+assert.equal(structuredModelChoices([{ ...opus, value: "claude/opus" }]), undefined);
+assert.equal(structuredModelChoices([{ ...opus, supportedEffortLevels: "high" }]), undefined);
 const mcpServers = [
   { name: "cotal", status: "connected", config: { type: "stdio", command: "/private/bridge", env: accountKey }, tools: [{ description: hidden }] },
   { name: "Unavailable", status: "failed", config: { type: "http", url: `https://example.invalid/${hidden}` }, error: hidden },

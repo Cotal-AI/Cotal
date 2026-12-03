@@ -17,7 +17,7 @@
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, openSync, readlinkSync, readSync } from "node:fs";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve, toNamespacedPath } from "node:path";
 import { createInterface } from "node:readline";
 import { findRollout } from "./agui-rollout.js";
 
@@ -81,7 +81,10 @@ function windowsImage(pid: number): string {
  *  finds that same file and its first record is that thread's own session record. */
 function checkRollout(codexHome: string, threadId: string, reported: string): string {
   const found = findRollout(codexHome, threadId);
-  if (!found || resolve(found) !== resolve(reported)) throw new Error("Codex's record of this conversation is not in its own home");
+  // Codex on Windows may report the extended-length spelling. Derive that spelling from
+  // the file we found, not from caller input; still open only the result of the trusted walk.
+  if (!found || (resolve(found) !== resolve(reported) && toNamespacedPath(resolve(found)) !== reported))
+    throw new Error("Codex's record of this conversation is not in its own home");
   const fd = openSync(found, "r");
   let first: string;
   try {

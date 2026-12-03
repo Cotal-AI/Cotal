@@ -132,6 +132,8 @@ The same lifecycle can receive pending DMs after reconnect, while a new agent sp
 The [NATS binding](../SPEC.md#8-nats--jetstream-binding) defines that interval.
 [`cotal pending`](cli-messaging.mdx#pending) exposes the pending DM count.
 
+An inbox can still exist after the recipient disappears from presence. A sender that never saw the recipient needs its host to resolve the name to the approved session. Without that lookup, an unknown name sends nothing. When a signed-in host supplies an offline address for the sender's own agent, the broker checks that address as it stores the DM. If the address expired or changed, the sender must resolve it again. If the acknowledgement was lost, check before resending: the broker may already have stored the message.
+
 Connectors acknowledge a durable copy at their handoff boundary, which varies by integration.
 A queued DM evicted from a full local inbox stays unacknowledged so that the broker can offer it again.
 A connector that holds a message through a turn can renew its acknowledgement wait while that turn runs.

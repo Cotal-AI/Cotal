@@ -5,6 +5,7 @@ import type { OpenCode2Event } from "./opencode2-types.js";
 import { openCodeCheckpointRows, openCodeHistoryRows } from "./native-history2.js";
 import { array, byTitle, identity, nativeHeaders, object, page, safeName, time } from "./native-rows2.js";
 import { nativeShellStop, runningShellId } from "./native-shell-stop2.js";
+import { qualifiedOpenCode2Version } from "./opencode-line.js";
 
 interface Deps {
   api: OpenCodeApi;
@@ -32,10 +33,11 @@ const ROUTES = {
 type Kind = keyof typeof ROUTES;
 type Header = ReturnType<typeof nativeHeaders>;
 
-const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
+export { qualifiedOpenCode2Version } from "./opencode-line.js";
 const GOAL_STATUS = "/api/rpc/opencode.goal/get";
 const JOBS = "/api/experimental/job";
 const JOB_EVENT = "experimental.job.updated";
+const REVERT_EVENT = /^session\.revert\.(?:staged|cleared|committed)$/;
 const TASK_JOBS = {
   subagent: { title: "Background subagent", taskType: "agent" },
   shell: { title: "Background command", taskType: "terminal" },
@@ -49,15 +51,15 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
 }
 
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
-  const version = QUALIFIED_VERSION.exec(deps.version?.trim() ?? "")?.[1];
+  const version = qualifiedOpenCode2Version(deps.version);
   const header = deps.header ?? nativeHeaders();
   const readers = nativeReaders(deps, header, version === "2.4.3");
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
-  if (version) kinds.add("history");
-  if (version === "2.4.3") {
-    kinds.add("tasks");
+  if (version) {
+    kinds.add("history");
     kinds.add("checkpoints");
   }
+  if (version === "2.4.3") kinds.add("tasks");
   const stop = version === "2.4.3" ? nativeShellStop(deps, async (get, sessionID, resourceId) => {
     const jobs = await get(taskJobPath(sessionID, "shell"));
     const matches = jobRecords(header, sessionID, "shell", jobs).filter(job => job.row.id === resourceId);
@@ -101,14 +103,15 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
       const session = deps.session();
       const sessionChanged = session && ev.durable?.aggregateID === session &&
         (ev.type === "session.updated" || ev.type.startsWith("session.execution.") ||
-          (version === "2.4.3" && (ev.type.startsWith("session.revert.") ||
-            (ev.data?.sessionID === session &&
-              (ev.type === "session.permissions" || ev.type === "session.archived" || ev.type === "session.unarchived" || ev.type === "session.renamed")))));
+          (version !== undefined && ev.data?.sessionID === session &&
+            (ev.type === "session.renamed" || ev.type === "session.permissions" || REVERT_EVENT.test(ev.type) ||
+              (version === "2.4.3" && (ev.type === "session.archived" || ev.type === "session.unarchived")))));
       const directory = deps.localDirectory?.();
-      const local = version === "2.4.3" && directory !== undefined &&
+      const local = version !== undefined && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
-      const viewChanged = local && (ev.type === "mcp.status.changed" || ev.type === "skill.updated" || ev.type === "config.updated" ||
-        (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session));
+      const viewChanged = local && (ev.type === "skill.updated" || ev.type === "mcp.status.changed" ||
+        (version === "2.4.3" && (ev.type === "config.updated" ||
+          (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session))));
       const jobChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
         ev.type === JOB_EVENT && isTaskJob(ev.data?.info, session);
       if (sessionChanged || viewChanged || jobChanged) {
@@ -123,14 +126,14 @@ type Get = (path: string) => Promise<unknown>;
 
 function nativeReaders(deps: Deps, header: Header, v243: boolean): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
-    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
+    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0]), v243),
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
-      return extensions(header, plugins, skills);
+      return extensions(header, plugins, skills, v243);
     },
-    sessions: async (get) => sessionRows(header, deps, get, v243),
+    sessions: async (get) => sessionRows(header, deps, get),
     rules: async (get) => rules(header, await ownedSession(deps, get, ROUTES.rules[0])),
-    settings: async (get) => settings(header, await get(ROUTES.settings[0]), v243),
+    settings: async (get) => settings(header, await get(ROUTES.settings[0])),
     accounts: async (get) => accounts(header, await get(ROUTES.accounts[0])),
   };
 }
@@ -169,11 +172,17 @@ function jobRecords(header: Header, sessionID: string, kind: TaskJobKind, value:
   }).sort((a, b) => byTitle(a.row, b.row));
 }
 
-function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
+const PLAIN_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
+
+function mcpRows(header: Header, value: unknown, v243: boolean): NativeRows["mcp"][] {
   return array(object(value).data).map((value): NativeRows["mcp"] => {
     const entry = object(value);
     const name = identity(entry.name);
-    return { ...header("mcp", name, safeName(name) ?? "MCP server", "profile"), origin: "configured", transport: "other", connection: mcpState(object(entry.status).status) };
+    const row = header("mcp", name, safeName(name) ?? "MCP server", "profile");
+    const connection = mcpState(object(entry.status).status);
+    const title = entry.title;
+    const description = v243 && connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
+    return { ...row, origin: "configured", transport: "other", connection, ...(description && { description }) };
   }).sort(byTitle);
 }
 
@@ -186,11 +195,20 @@ function mcpState(value: unknown): NativeRows["mcp"]["connection"] {
   }
 }
 
-function extensions(header: Header, plugins: unknown, skills: unknown): NativeRows["extensions"][] {
-  const project = array(object(skills).data).map((value): NativeRows["extensions"] => {
-    const { id } = object(value);
+const SKILL_ADDRESS_SYNTAX = /[/\\@]|\b[A-Za-z][A-Za-z0-9+.-]*:\S/u;
+
+function extensions(header: Header, plugins: unknown, skills: unknown, v243: boolean): NativeRows["extensions"][] {
+  const skillRows = array(object(skills).data).map((value): NativeRows["extensions"] => {
+    const { id, name, path, description } = object(value);
     const key = identity(id);
-    return { ...header("extensions", `skill:${key}`, safeName(key) ?? "Skill", "project"), category: "skill" };
+    const title = typeof name === "string" && PLAIN_LABEL.test(name) ? name : safeName(key) ?? "Skill";
+    const summary = typeof description === "string" && !SKILL_ADDRESS_SYNTAX.test(description)
+      ? oneLine(description.replace(/\p{C}+/gu, " "), 240) : "";
+    // These are the bundled registrations of the two qualified builds, not a guess from the display name.
+    const builtin = (key === "opencode" || key === "report" || (v243 && key === "browser")) &&
+      path === (v243 ? `skill://${key}/SKILL.md` : `/builtin/${key}.md`);
+    return { ...header("extensions", `skill:${key}`, title, builtin ? "managed" : "project"), category: "skill",
+      ...(builtin && { origin: "builtin" }), ...(summary && { description: summary }) };
   });
   const runtime = array(object(plugins).data).map((value): NativeRows["extensions"] => {
     const { id, state, source } = object(value);
@@ -206,14 +224,14 @@ function extensions(header: Header, plugins: unknown, skills: unknown): NativeRo
       ...(status === "active" ? { enabled: true } : { description: "Failed to load" }), ...(version && { version }),
     };
   });
-  return [...runtime, ...project].sort(byTitle);
+  return [...runtime, ...skillRows].sort(byTitle);
 }
 
-async function sessionRows(header: Header, deps: Deps, get: Get, v243: boolean): Promise<NativeRows["sessions"][]> {
+async function sessionRows(header: Header, deps: Deps, get: Get): Promise<NativeRows["sessions"][]> {
   const row = await ownedSession(deps, get, ROUTES.sessions[0]);
   const clock = object(row.time);
   const updatedAt = time(clock.updated);
-  const title = v243 && typeof row.title === "string" ? oneLine(row.title.replace(/\p{C}+/gu, " "), 120) : "";
+  const title = typeof row.title === "string" ? oneLine(row.title.replace(/\p{C}+/gu, " "), 120) : "";
   return [{
     ...sessionHeader(header, identity(row.id), title || undefined), current: true,
     state: time(clock.archived) !== undefined ? "archived" : deps.running() ? "active" : "saved",
@@ -246,9 +264,12 @@ async function historyPage(deps: Deps, header: Header, get: Get, query: NativeRe
 
 async function ownedSession(deps: Deps, get: Get, route: string) {
   const id = deps.session() ?? await deps.sessionReady();
-  if (!id || !/^ses[a-zA-Z0-9_-]+$/.test(id)) throw new Error("OpenCode has not confirmed the seat's session");
+  const directory = deps.localDirectory?.();
+  if (!id || !/^ses[a-zA-Z0-9_-]+$/.test(id) || !directory) throw new Error("OpenCode has not confirmed the seat's session and launch directory");
   const row = object(object(await get(route.replace("{id}", encodeURIComponent(id)))).data);
-  if (row.id !== id || deps.session() !== id) throw new Error("OpenCode did not confirm the seat's session");
+  if (row.id !== id || deps.session() !== id || object(row.location).directory !== directory || deps.localDirectory?.() !== directory) {
+    throw new Error("OpenCode did not confirm the seat's session at its launch directory");
+  }
   return row;
 }
 
@@ -265,9 +286,10 @@ function rules(header: Header, session: Record<string, unknown>): NativeRows["ru
   }).sort(byTitle);
 }
 
-function settings(header: Header, value: unknown, compactionSetting: boolean): NativeRows["settings"][] {
+function settings(header: Header, value: unknown): NativeRows["settings"][] {
   const values = new Set<"disable" | "notify" | "auto">();
   let autoCompaction: boolean | undefined;
+  // Documents are ordered from lowest to highest priority for the server's launch location.
   for (const raw of array(value)) {
     const entry = object(raw);
     if (entry.type === "directory") continue;
@@ -275,7 +297,7 @@ function settings(header: Header, value: unknown, compactionSetting: boolean): N
     const info = object(entry.info);
     if (info.update === "disable" || info.update === "notify" || info.update === "auto") values.add(info.update);
     else if (info.update !== undefined) throw new Error("OpenCode returned an invalid auto-update setting");
-    if (compactionSetting && info.compaction !== undefined) {
+    if (info.compaction !== undefined) {
       const auto = object(info.compaction).auto;
       if (typeof auto === "boolean") autoCompaction = auto;
       else if (auto !== undefined) throw new Error("OpenCode returned an invalid automatic compaction setting");
@@ -285,7 +307,6 @@ function settings(header: Header, value: unknown, compactionSetting: boolean): N
   const rows: NativeRows["settings"][] = [];
   const autoUpdate = values.values().next().value;
   if (autoUpdate !== undefined) rows.push({ ...header("settings", "auto-update", "Auto-update", "profile"), setting: "auto-update", value: autoUpdate, editable: false });
-  // 2.4.3 returns documents from lowest to highest priority for the server's launch location.
   if (autoCompaction !== undefined) rows.push({ ...header("settings", "auto-compaction", "Automatic compaction", "session"), setting: "auto-compaction", value: autoCompaction, editable: false });
   return rows;
 }

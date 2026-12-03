@@ -32,3 +32,9 @@ package. Set `SMOKE_NATIVE_CODEX_BIN` to an absolute path to Codex to run the cr
 native reopen and continuation cells. On Linux, also set `SMOKE_NATIVE_CODEX_TUI=1` to
 exercise the real TUI in a pseudo-terminal using util-linux `script`. These cells do not start
 a model turn.
+
+### Check a reopened personal conversation
+
+Run `node smoke/personal-native-reopen.mjs <absolute-native-codex-path> <absolute-personal.js-path>` from this package. The second path can be `dist/personal.js` from a build or an installed connector package. Use the actual `codex` executable (`codex.exe` on Windows), not its npm launcher. The check was exercised with Codex CLI 0.172.0.
+
+The check uses an empty temporary Codex home. It saves a thread, reopens it in a new Codex process, and calls the personal connector through Codex. The identity command records one approval-required request for that thread, then refuses. It does not call a model, read your chats or connect to a mesh.

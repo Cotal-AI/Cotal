@@ -417,7 +417,13 @@ export interface SavedSessionSource {
   readonly cwd: string;
   readonly store: string;
   readonly revision: string;
+  /** Optional exact local export approved at this revision. One-shot launch input, not a request,
+   * transport payload, or retained launch field. */
+  readonly snapshot?: Uint8Array;
 }
+
+/** Largest raw snapshot carried through the local fork-source operation. */
+export const LOCAL_FORK_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
 
 export interface SavedSessionListOpts {
   /** The canonical directory whose sessions are listed. A connector lists only sessions recorded for
@@ -513,6 +519,9 @@ export interface Connector extends Extension {
    *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} offers
    *  them. */
   readonly sessions?: ConnectorSessions;
+  /** Can capture a process-pinned local fork source and accept its approved snapshot at launch.
+   * Does not enable raw-ID resume or listing a closed store. */
+  readonly supportsSnapshotFork?: true;
   /** The channel this connector publishes an agent's AG-UI event plane to (see
    *  {@link LaunchOpts.events}). OPTIONAL: only connectors that actually emit implement it, and
    *  asking for `events` from one that does not FAILS LOUD in the manager rather than minting a

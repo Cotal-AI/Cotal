@@ -23,14 +23,15 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
-import { accessSync, closeSync, constants, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
 import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
-import { opencodeLine } from "./opencode-line.js";
+import { opencodeLine, qualifiedOpenCode2Version } from "./opencode-line.js";
+import { FORK_FILE_ENV, FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { freePort } from "./private-serve.js";
 import { mintTuiEndpoint, startTuiControl, TUI_SOCKET_ENV, TUI_TOKEN_ENV } from "./tui-control.js";
 
@@ -221,6 +222,18 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const line = opencodeLine(versionRaw, BIN);
 
   mkdirSync(agentHome, { recursive: true });
+  if (process.env[FORK_FILE_ENV] !== undefined || process.env[FORK_REVISION_ENV] !== undefined) {
+    if (!process.env[FORK_FILE_ENV] || !process.env[FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
+      throw new Error("approved OpenCode forks require a qualified OpenCode 2.x build and a local snapshot");
+    // Reserve an empty destination database under this launch's existing name lock. `wx` also
+    // refuses a symlink, hard link or previous database; stale SQLite sidecars cannot be reused.
+    try {
+      if (["-wal", "-shm", "-journal"].some(suffix => lstatSync(dbPath + suffix, { throwIfNoEntry: false }))) throw new Error();
+      closeSync(openSync(dbPath, "wx", 0o600));
+    } catch {
+      throw new Error("approved OpenCode forks require a fresh private database in the destination seat");
+    }
+  }
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that
   // the next launch cannot see, so the record has to exist before the serve does: the process writes
   // its own pid and only then becomes the serve, which keeps that pid. Windows has no exec, so there

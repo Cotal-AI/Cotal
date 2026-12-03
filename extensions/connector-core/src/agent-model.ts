@@ -1,21 +1,33 @@
 /**
- * The model an agent runs, on its `agent` endpoint (SPEC 13.22): the `set-model` handler. The
- * connector's dispatcher switches its harness, and the agent's card then shows the model and variant
- * the harness runs.
+ * Models on the agent endpoint (SPEC 13.22). `model-choices` searches the live harness inventory;
+ * `set-model` changes what the harness runs and records the model and variant on the agent card.
  */
 import {
-  AGENT_CONTRACTS, EpEnvelopeError,
-  type EpErrorCode, type EpPrincipalCommandDef, type EpPrincipalServeContext, type SetModelInput, type SetModelOutput,
+  AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, AGENT_MODEL_CHOICES_MAX, AGENT_MODEL_CHOICES_REPLY_MAX_BYTES, EpEnvelopeError, processRuntime,
+  type EpErrorCode, type EpPrincipalCommandDef, type EpPrincipalServeContext, type ModelChoice, type ModelChoicesInput, type ModelChoicesOutput,
+  type SetModelInput, type SetModelOutput,
 } from "@cotal-ai/core";
 import { CommandRefused, notSelf, type CommandDispatcher } from "./agent-commands.js";
 
 export interface ModelLane {
   readonly handler: EpPrincipalCommandDef;
-  /** Refuse every later `set-model` as `unavailable`. */
+  readonly choices: EpPrincipalCommandDef;
+  /** Refuse later model changes and reads as `unavailable`. */
   close(): void;
 }
 
 const refused = (code: EpErrorCode, message: string) => new EpEnvelopeError(code, message, undefined, "not-executed");
+const MODEL_LIST_MS = 8500;
+
+function matchingChoices(choices: ModelChoice[], query: string): Pick<ModelChoicesOutput, "items" | "more"> {
+  const needle = query.toLowerCase();
+  const matches = choices.filter(({ model }) => model.toLowerCase().includes(needle));
+  matches.sort((a, b) => a.model === b.model ? 0 : a.model === query ? -1 : b.model === query ? 1 : a.model < b.model ? -1 : 1);
+  return {
+    items: matches.slice(0, AGENT_MODEL_CHOICES_MAX).map(({ model, variants }) => ({ model, variants: [...variants].sort() })),
+    more: matches.length > AGENT_MODEL_CHOICES_MAX,
+  };
+}
 
 /** What the model lane needs besides the dispatcher. */
 export interface ModelLaneOptions {
@@ -24,6 +36,8 @@ export interface ModelLaneOptions {
   warn(msg: string): void;
   /** The role whose `modelPolicy` the agent launched under. Such an agent refuses every switch. */
   policed?: string;
+  /** The connection authenticates the owner. Open meshes do not expose the live catalog. */
+  authed?: boolean;
   /** Run each switch as one operation of the settings lane, in FIFO order with `options` and
    *  `set-option` (SPEC 13.22). Without it, switches run one at a time on their own. */
   exclusive?<T>(fn: () => Promise<T>): Promise<T>;
@@ -60,6 +74,32 @@ export function createModelLane(dispatcher: CommandDispatcher | undefined, o: Mo
     return switched;
   }
 
+  async function list(ctx: EpPrincipalServeContext): Promise<ModelChoicesOutput> {
+    notSelf(ctx, "lists its own model choices");
+    if (!o.authed || !dispatcher?.setModel || !dispatcher.listModelChoices || dispatcher.unsupported?.() !== undefined)
+      throw refused("unimplemented", "this agent does not serve live model choices");
+    if (o.policed !== undefined) throw refused("failed-precondition", "this agent's launch policy locks its model");
+    if (closed) throw refused("unavailable", "this agent is stopping");
+    const { query } = ctx.request.args as unknown as ModelChoicesInput;
+    const remaining = (ctx.request.deadlineMs ?? 30_000) - (performance.now() - ctx.receivedAtMonotonicMs);
+    if (remaining <= 0) throw refused("unavailable", "the model choices request expired");
+    const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(Math.ceil(Math.min(MODEL_LIST_MS, remaining)))]);
+    let matches: Pick<ModelChoicesOutput, "items" | "more">;
+    try {
+      matches = matchingChoices(await dispatcher.listModelChoices(signal), query?.trim() ?? "");
+    } catch {
+      // A native model inventory can carry credentials, including in an error. Never forward it.
+      throw refused("unavailable", "the harness could not list this session's model choices");
+    }
+    if (closed || signal.aborted) throw refused("unavailable", "the model choices read ended before it could reply");
+    const runtime = { id: ctx.principal.runtimeId, startedAt: processRuntime(ctx.principal.uid).startedAt };
+    const answer = { runtime, ...matches };
+    if (matches.items.some(({ variants }) => variants.length > AGENT_MODEL_CHOICE_VARIANTS_MAX))
+      throw refused("resource-exhausted", "a model has too many variants to list");
+    if (!ctx.replyFits(answer, AGENT_MODEL_CHOICES_REPLY_MAX_BYTES)) throw refused("resource-exhausted", "the model choices reply is too large; refine the search");
+    return answer;
+  }
+
   return {
     handler: {
       command: "set-model",
@@ -73,6 +113,7 @@ export function createModelLane(dispatcher: CommandDispatcher | undefined, o: Mo
         return run;
       },
     },
+    choices: { command: "model-choices", contract: AGENT_CONTRACTS["model-choices"], handler: list },
     close() {
       closed = true;
     },
