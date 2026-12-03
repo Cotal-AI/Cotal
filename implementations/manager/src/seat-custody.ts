@@ -208,6 +208,7 @@ export class SeatCustody {
     const identity = record.agent.identity;
     if (identity.mode !== "static" || identity.id !== row.actor || identity.lifecycleUid !== row.lifecycleUid) return undefined;
     if (record.instanceId !== this.managerInstanceId || record.agent.space !== this.config.space) return undefined;
+    if (record.state === "waking") return "held";
     if (record.state === "asleep" && row.phase === "active") {
       return "asleep";
     }

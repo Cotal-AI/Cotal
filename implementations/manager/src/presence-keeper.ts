@@ -428,7 +428,7 @@ export async function checkUserSleepExpiry(
           actor: entry.identity.actor,
           actorToken,
           sentinelCreds,
-          rootExpiryBroker: { server: config.servers ?? DEFAULT_SERVER },
+          includeRootExpiry: true,
         });
     if (adopted.owner !== entry.identity.owner || adopted.actor !== entry.identity.actor ||
         adopted.lifecycleUid !== entry.identity.lifecycleUid) {

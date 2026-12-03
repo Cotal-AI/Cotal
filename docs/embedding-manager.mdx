@@ -70,7 +70,9 @@ or starts a new conversation under the same lifecycle when the saved one is gone
 A user-auth seat can sleep only if its authority reports the retained root expiry. `wakeBy` is one
 hour before that expiry, or earlier if the embedding sets `sleepMaxDurationMs`. The Manager refuses
 sleep before touching the process if it cannot establish the expiry or there are fewer than five
-minutes available. On restart, the Manager restores sleeping seats without launching them.
+minutes available. On a local user-auth mesh, the auth service reads the expiry from its existing
+lifecycle registry. On restart, the Manager restores sleeping seats without launching them. An
+interrupted wake keeps the name reserved and starts no keeper while its process may still exist.
 
 
 ### Signer custody

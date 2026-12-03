@@ -36,12 +36,15 @@
  *    without claiming `"it is still running"`.
  */
 import assert from "node:assert/strict";
+import { spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -295,6 +298,28 @@ function writePersona(workspaceRoot: string, name: string, extraFrontmatter = ""
   );
 }
 
+async function wakeCrashHost(): Promise<void> {
+  const [workspaceRoot, space, servers] = process.argv.slice(2);
+  const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
+  await manager.start();
+  const awaitReadiness = manager["awaitReadiness"].bind(manager);
+  manager["awaitReadiness"] = async (...args) => {
+    const ready = await awaitReadiness(...args);
+    if (!ready.ok) return ready;
+    const [agent] = args;
+    process.send!({ pid: agent.handle.pid, start: agent.handle.pid && processStartToken(agent.handle.pid) });
+    return new Promise(() => {});
+  };
+  const result = await manager.wake("crash-seat");
+  process.send!({ result });
+  await manager.stop();
+}
+
+if (process.send && process.env.COTAL_SLEEP_SMOKE_CRASH_HOST === "1") {
+  await wakeCrashHost();
+  process.exit(0);
+}
+
 const scratch = mkdtempSync(join(tmpdir(), "cotal-sleep-wake-"));
 const prevHome = process.env.HOME;
 const prevUserProfile = process.env.USERPROFILE;
@@ -335,7 +360,7 @@ try {
   const staticBroker = await bootBroker(staticAuth);
   const staticWs = realpathSync(mkdtempSync(join(scratch, "ws-static-")));
   saveSpaceAuth(authDir(staticWs), staticAuth);
-  for (const alias of [" sleeper-a", "claude-seat", "parent-seat", "child-seat", "stopper-seat", "fresh-seat", "cap-seat", "blocker-seat", "expired-cred-seat", "timeout-seat"].map((s) => s.trim())) {
+  for (const alias of ["sleeper-a", "claude-seat", "parent-seat", "child-seat", "stopper-seat", "fresh-seat", "cap-seat", "blocker-seat", "expired-cred-seat", "timeout-seat", "timeout-exit-seat", "timeout-despawn-seat", "crash-seat"]) {
     writePersona(staticWs, alias, alias === "parent-seat" ? "capabilities: [spawn]\n" : "");
   }
   writeFileSync(
@@ -349,6 +374,7 @@ try {
   let peerA: CotalEndpoint | undefined;
   let peerB: CotalEndpoint | undefined;
   let allowEviction = true;
+  let onEviction: (() => Promise<void>) | undefined;
   const evictedPrincipals: string[] = [];
 
   try {
@@ -358,9 +384,10 @@ try {
       servers: staticBroker.servers,
       auth: staticAuth,
       reloadStoreIdentity: workspaceSecretStore(staticWs).identity,
-      onEvict: (principals) => {
+      onEvict: async (principals) => {
         evictedPrincipals.push(...principals);
         if (!allowEviction) throw new Error("smoke: simulated eviction failure");
+        await onEviction?.();
       },
     });
 
@@ -765,8 +792,9 @@ try {
     const realWaitForExit = timeoutManaged.handle.waitForExit!.bind(timeoutManaged.handle);
     timeoutManaged.handle.stop = () => { /* simulate wedged stop so waitForExit times out */ };
     timeoutManaged.handle.waitForExit = () => new Promise<void>(() => {});
-    const prevStopWaitMs = (mgr as unknown as { config: { sleepStopTimeoutMs?: number } }).config.sleepStopTimeoutMs;
-    (mgr as unknown as { config: { sleepStopTimeoutMs?: number } }).config.sleepStopTimeoutMs = 400;
+    const stopConfig: { sleepStopTimeoutMs?: number } = mgr["config"];
+    const prevStopWaitMs = stopConfig.sleepStopTimeoutMs;
+    stopConfig.sleepStopTimeoutMs = 400;
     try {
       const unconfirmedSleep = await mgr.sleep("timeout-seat");
       check("Addendum 2b: waitForExit timeout keeps live custody in agents + v1/live seat record, writes no asleep presence, and reports unconfirmed without 'still running'",
@@ -778,11 +806,67 @@ try {
         readSeatRecord(staticWs, staticSpace, "timeout-seat")?.state === "live",
         unconfirmedSleep);
     } finally {
-      (mgr as unknown as { config: { sleepStopTimeoutMs?: number } }).config.sleepStopTimeoutMs = prevStopWaitMs;
+      stopConfig.sleepStopTimeoutMs = prevStopWaitMs;
       timeoutManaged.handle.stop = realStop;
       timeoutManaged.handle.waitForExit = realWaitForExit;
       await ask("stop", { name: "timeout-seat", graceful: true });
     }
+
+    const exitSpawn = await mgr.startAgent({ name: "timeout-exit-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.ok(exitSpawn.ok, JSON.stringify(exitSpawn));
+    const exiting = mgr["agents"].get("timeout-exit-seat")!;
+    const provedExit = exiting.handle.waitForExit!.bind(exiting.handle);
+    exiting.handle.stop = () => {};
+    exiting.handle.waitForExit = () => new Promise<void>(() => {});
+    let activeDuringRollback = false;
+    onEviction = async () => {
+      onEviction = undefined;
+      exiting.handle.waitForExit = provedExit;
+      process.kill(exiting.handle.pid!, "SIGTERM");
+      await provedExit();
+      // Let the already-armed exit callback run while rollback owns the exit.
+      await wait(100);
+      const slot = await mgr!["readStaticReconcileSlot"](exiting.name);
+      activeDuringRollback = mgr!["agents"].get(exiting.name) === exiting && slot?.phase === "active" && slot.lifecycleUid === exiting.lifecycleUid;
+    };
+    stopConfig.sleepStopTimeoutMs = 400;
+    const sleepThenExit = await mgr.sleep("timeout-exit-seat");
+    stopConfig.sleepStopTimeoutMs = prevStopWaitMs;
+    onEviction = undefined;
+    const normallyRetired = await until(async () => (await mgr!["readStaticReconcileSlot"]("timeout-exit-seat"))?.phase === "retired", 15_000);
+    check("Blocker P1a: stop timeout rollback keeps the lifecycle intact until the natural exit can take its normal retirement path",
+      !sleepThenExit.ok && sleepThenExit.outcome === "unknown" && activeDuringRollback && normallyRetired,
+      { sleepThenExit, activeDuringRollback, normallyRetired });
+
+    assert.ok((await mgr.startAgent({ name: "timeout-despawn-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false })).ok);
+    const despawning = mgr["agents"].get("timeout-despawn-seat")!;
+    const despawnStop = despawning.handle.stop.bind(despawning.handle);
+    const despawnExit = despawning.handle.waitForExit!.bind(despawning.handle);
+    let stopCalls = 0;
+    despawning.handle.stop = () => { stopCalls++; };
+    despawning.handle.waitForExit = () => stopCalls === 1 ? new Promise<void>(() => {}) : despawnExit();
+    let terminal: Promise<Awaited<ReturnType<Manager["wake"]>>> | undefined;
+    let terminalSettled = false;
+    onEviction = async () => {
+      onEviction = undefined;
+      const request = mgr!["opStop"]({ name: despawning.name }, "operator", true);
+      terminal = request;
+      void request.then(() => { terminalSettled = true; });
+    };
+    stopConfig.sleepStopTimeoutMs = 400;
+    const sleepThenDespawn = await mgr.sleep(despawning.name);
+    stopConfig.sleepStopTimeoutMs = prevStopWaitMs;
+    assert.ok(terminal, "concurrent stop never reached rollback");
+    await until(() => stopCalls > 1 || terminalSettled, 5_000);
+    const slotBeforeExit = await mgr["readStaticReconcileSlot"](despawning.name);
+    const keptUntilExit = mgr["agents"].get(despawning.name) === despawning && !terminalSettled && slotBeforeExit?.phase === "active";
+    despawnStop({ graceful: false });
+    await despawnExit();
+    const terminalReply = await terminal;
+    const despawnRetired = await until(async () => (await mgr!["readStaticReconcileSlot"](despawning.name))?.phase === "retired", 15_000);
+    check("Blocker P1b: concurrent despawn waits for sleep rollback and proves exit before retiring",
+      !sleepThenDespawn.ok && sleepThenDespawn.outcome === "unknown" && keptUntilExit && terminalReply.ok && despawnRetired,
+      { sleepThenDespawn, keptUntilExit, terminalReply, despawnRetired, stopCalls });
 
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
     const expSpawn = await mgr.startAgent({ name: "expired-cred-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
@@ -846,6 +930,49 @@ try {
     check("Cell 20b: expired-cred-seat renews its expired static credential before broker probe and wakes cleanly",
       wakeExpiredStatic?.ok === true,
       wakeExpiredStatic);
+
+    const crashSpawn = await mgr.startAgent({ name: "crash-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+    assert.equal(crashSpawn.ok, true, JSON.stringify(crashSpawn));
+    assert.equal((await mgr.sleep("crash-seat")).ok, true);
+    await mgr.stop();
+    mgr = undefined;
+    const crashHost = spawnProcess(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), staticWs, staticSpace, staticBroker.servers], {
+      env: { ...process.env, COTAL_SLEEP_SMOKE_CRASH_HOST: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"],
+    });
+    const crashExit = new Promise((resolveExit) => crashHost.once("exit", resolveExit));
+    let crashEvent: { pid?: number; start?: string; result?: unknown } | undefined;
+    crashHost.on("message", (value) => { crashEvent = value as typeof crashEvent; });
+    let transitionRecorded = false;
+    try {
+      assert.ok(await until(() => crashEvent, 45_000), "wake never reached process readiness");
+      assert.equal(typeof crashEvent?.pid, "number", JSON.stringify(crashEvent));
+      assert.ok(crashEvent?.start);
+      // Keep the placed process alive across the manager's death, even if its PTY sends SIGHUP.
+      process.kill(crashEvent!.pid!, "SIGSTOP");
+      const record = JSON.parse(readFileSync(seatRecordPath(staticWs, staticSpace, "crash-seat"), "utf8"));
+      transitionRecorded = record.state === "waking";
+    } finally {
+      crashHost.kill("SIGKILL");
+      await crashExit;
+    }
+    mgr = new Manager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
+    const wakeProcessLive = () => {
+      const fields = crashEvent?.pid === undefined ? undefined : processStatFields(crashEvent.pid);
+      return fields !== undefined && fields[19] === crashEvent?.start && fields[0] !== "Z" && fields[0] !== "X";
+    };
+    try {
+      await mgr.start();
+      const rebootRecord = readSeatRecord(staticWs, staticSpace, "crash-seat");
+      const keeperCount = rebootRecord?.version === "cotal-seat-record/v2" ? rebootRecord.sleep?.keepers?.length ?? 0 : 0;
+      const originalProcess = Number(wakeProcessLive());
+      const liveSlot = mgr["agents"].has("crash-seat");
+      const sameLifecycle = rebootRecord?.agent.identity.lifecycleUid === (crashSpawn.data as { lifecycleUid?: string })?.lifecycleUid;
+      check("Blocker P0: crash after placement before proof, reboot preserves single-writer custody",
+        transitionRecorded && sameLifecycle && !liveSlot && keeperCount + originalProcess === 1,
+        { transitionRecorded, sameLifecycle, liveSlot, keeperCount, originalProcess });
+    } finally {
+      if (wakeProcessLive()) process.kill(crashEvent!.pid!, "SIGKILL");
+    }
   } finally {
     await provEp?.stop().catch(() => {});
     await peerA?.stop().catch(() => {});
@@ -951,6 +1078,7 @@ try {
         publicFace: { port: 0, trustedProxy: false },
         platformControl: { observeAssignment: async () => assignment },
       });
+      authPkg.saveAuthServiceInfo(acc.stateDir, { url: authService.url, cap: authService.cap, pid: process.pid });
 
       const humanCall = async (request: any) => {
         const res = await fetch(`${authService!.publicUrl}/manager-service-authority`, {
@@ -1015,7 +1143,7 @@ try {
           store: acc.store,
           dir: acc.stateDir,
           space: acc.space,
-          rootExpiryBroker: { server: fx.servers },
+          includeRootExpiry: true,
         });
       };
 
@@ -1069,12 +1197,7 @@ try {
       const origHandlePause = handleWithPauseProbe.pause;
       unknownManaged.handle.stop = (opts) => { stopAttempts++; origHandleStop(opts); };
       handleWithPauseProbe.pause = async () => { pauseAttempts++; };
-      userMgr.remote.validateRetainedAgent = async (input) => {
-        const res = await origValidate(input);
-        const copy = { ...res };
-        delete copy.rootExpiresAt;
-        return copy;
-      };
+      userMgr.remote.validateRetainedAgent = baseValidateRetained;
       try {
         const unknownSleep = await userMgr.manager.sleep("user_unknown_exp", {
           caller: principalKey(owner, "launcher").key,
@@ -1215,7 +1338,7 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-const EXPECTED_CHECKS = 52;
+const EXPECTED_CHECKS = 55;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

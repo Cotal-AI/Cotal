@@ -649,6 +649,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       deregisterEndpoint: plane.deregisterEndpoint,
       maintainRemoteManager: plane.maintainRemoteManager,
       validateRetainedAgent: plane.validateRetainedAgent,
+      readRetainedRootExpiresAt: plane.readRetainedRootExpiresAt,
       verifyManagedAgentEnrollment: plane.verifyManagedAgentEnrollment,
       verifyManagedAgentPrepareRetirement: plane.verifyManagedAgentPrepareRetirement,
       verifyManagedAgentRuntime: plane.verifyManagedAgentRuntime,

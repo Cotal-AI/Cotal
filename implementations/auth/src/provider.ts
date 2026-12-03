@@ -26,8 +26,8 @@ import { parseServiceAuthorityEnvelope, parseServiceAuthorityRequest } from "@co
 import { parseRemoteEndpointDeregisterRequest, parseRemoteEndpointDeregisterResult } from "@cotal-ai/core";
 import { CommandFailure, type ConversationAccount } from "@cotal-ai/workspace";
 import { readRemoteServiceAuthorityInfo, postRemoteServiceAuthority, serviceAuthorityUrl, withServiceAuthorityBudget, assertServiceViewFreshness } from "./service-authority-client.js";
-import { openAuthorityClient, serviceHostDiscoveryGrants } from "./authority-client.js";
-import { openLifecycleRegistry } from "./lifecycle-registry.js";
+import { parseOptionalRootExpiresAt } from "@cotal-ai/core";
+import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
@@ -859,24 +859,26 @@ export const cotalAuthProvider: AuthProvider = {
   },
 
   async validateRetainedAgent(opts) {
-    if (!opts.rootExpiryBroker) return validateRetainedManagedAgent(opts);
-    const keys = await loadServiceKeys(opts.store, opts.space);
-    if (!keys) return validateRetainedManagedAgent(opts);
-    const reader = await openAuthorityClient({
-      server: opts.rootExpiryBroker.server,
-      space: opts.space,
-      dataAccount: keys.dataAccount,
-      label: `cotal:retained-root-reader:${opts.space}`,
-      grants: (id) => serviceHostDiscoveryGrants(opts.space, id),
-      noReconnect: true,
-      log: (line) => console.error(line),
+    const authority = await validateRetainedManagedAgent(opts);
+    if (!opts.includeRootExpiry) return authority;
+    const info = loadAuthServiceInfo(opts.dir);
+    if (!info || !pidAlive(info.pid)) return authority;
+    const url = new URL(LOCAL_RETAINED_EXPIRY_PATH, info.url);
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.username || url.password)
+      throw new Error("local retained expiry requires the auth service's loopback listener");
+    const res = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      headers: { authorization: `Bearer ${info.cap}`, "content-type": "application/json" },
+      body: JSON.stringify({ space: opts.space, owner: authority.owner, actor: authority.actor, actorToken: opts.actorToken, sentinelCreds: opts.sentinelCreds }),
+      signal: AbortSignal.timeout(5_000),
     });
-    try {
-      const registry = await openLifecycleRegistry(reader.nc, opts.space);
-      return await validateRetainedManagedAgent({ ...opts, registry });
-    } finally {
-      await reader.close();
-    }
+    const result = await readAuthResponseJson(res, "local retained agent expiry") as { lifecycleUid?: unknown; rootExpiresAt?: unknown; error?: string };
+    if (res.status === 404) return authority;
+    if (!res.ok) throw new Error(result.error ?? `local retained agent expiry returned HTTP ${res.status}`);
+    if (result.lifecycleUid !== authority.lifecycleUid) throw new Error("retained agent lifecycle changed while reading root expiry");
+    const rootExpiresAt = parseOptionalRootExpiresAt(result.rootExpiresAt, "local retained agent expiry");
+    return rootExpiresAt === undefined ? authority : { ...authority, rootExpiresAt };
   },
 
   agentBearerCommand: "agent-bearer",

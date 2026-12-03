@@ -256,11 +256,14 @@ const seatSleep = z.strictObject({
 });
 const seatRecordV2 = seatRecordV1.extend({
   version: z.literal("cotal-seat-record/v2"),
-  state: z.enum(["live", "asleep", "ended"]),
+  state: z.enum(["live", "asleep", "waking", "ended"]),
   agentUid,
   sleep: seatSleep.optional(),
-}).refine((record) => (record.state === "asleep") === (record.sleep !== undefined), {
-  path: ["sleep"], message: "required on an asleep seat and forbidden on a live or ended seat",
+  wakeProcess: z.strictObject({ boot: z.string().min(1), pid: z.number().int().positive(), start: z.string().regex(/^\d+$/) }).optional(),
+}).refine((record) => (record.state === "asleep" || record.state === "waking") === (record.sleep !== undefined), {
+  path: ["sleep"], message: "required on an asleep or waking seat and forbidden otherwise",
+}).refine((record) => record.wakeProcess === undefined || record.state === "waking", {
+  path: ["wakeProcess"], message: "allowed only during wake",
 }).refine((record) => record.agent.identity.mode !== "static" || record.sleep?.wakeBy === record.sleep?.keptUntil, {
   path: ["sleep", "wakeBy"], message: "must equal keptUntil for a static-auth seat",
 });
@@ -269,7 +272,7 @@ export type PersistedKeeperEntry = z.infer<typeof keeperEntry>;
 export type SeatSleepRecord = z.infer<typeof seatSleep>;
 type SeatRecordV1 = Omit<z.infer<typeof seatRecordV1>, "agent"> & { agent: ManagerResumeAgent };
 export type SeatRecordV2 = Omit<z.infer<typeof seatRecordV2>, "agent"> & { agent: ManagerResumeAgent };
-export type AsleepSeatRecord = Omit<SeatRecordV2, "state" | "sleep"> & { state: "asleep"; sleep: SeatSleepRecord };
+export type AsleepSeatRecord = Omit<SeatRecordV2, "state" | "sleep"> & { state: "asleep" | "waking"; sleep: SeatSleepRecord };
 export type SeatRecord = (SeatRecordV1 & { state: "live"; agentUid?: undefined }) | SeatRecordV2;
 
 export class HeldSeatRecordError extends Error {
@@ -294,6 +297,7 @@ export function reportHeldSeatRecord(manager: object, error: HeldSeatRecordError
 
 function seatRecordHold(record: SeatRecord): string | undefined {
   if (record.state === "asleep") return "it describes an asleep seat";
+  if (record.state === "waking") return "its wake may have left a live process";
   if (record.agentUid === undefined) return undefined;
   if (record.state !== "ended") return "its agent ID cannot be verified";
   return "its ended agent ID cannot be verified for compaction. The record was kept and nothing was deleted. " +

@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
+import { bootToken, processStartToken } from "@cotal-ai/seat";
 import {
+  SpawnRefused,
   DEV_OWNER,
   copyPersonaEndpoints,
   ensureDirNoSymlink,
@@ -160,9 +162,9 @@ export function buildAsleepPsRow(
     agent: rec.agent.launch.connector,
     space: config.space,
     mode: rec.agent.launch.runtime,
-    status: "asleep",
+    status: rec.state,
     uptimeMs: Math.max(0, observedAt - startedAtMs),
-    mesh: "asleep",
+    mesh: rec.state === "asleep" ? "asleep" : seen?.status ?? "offline",
     meshView: viewState,
     presenceIdentityVerified: seen !== undefined,
     ...(viewState === "current" && seen !== undefined ? { presenceObservedAt: observedAt } : {}),
@@ -312,6 +314,7 @@ export interface WokenLaunchDeps {
   config: Readonly<ManagerConfig>;
   state: ManagerStartState;
   parts: ManagerParts;
+  recordPlacement: (process?: AsleepSeatRecord["wakeProcess"]) => void;
 }
 
 /** Relaunch a sleeping `sleepPolicy === "stop"` seat with its wake notice injected into a transient persona snapshot. */
@@ -364,7 +367,7 @@ export async function relaunchSleepingSeat(
     const reply = await spawnWokenProcess(deps, record, wakeEntry, origSource, persisted);
     if (!reply.ok) {
       const disappeared = sessionFile ? !existsSync(sessionFile) : !sessionExistsOnHost(sleepInfo.sessionId);
-      if (conversation === "same" && persisted && disappeared && !deps.m["agents"].has(record.agent.name)) {
+      if (reply.code !== "OPERATION_UNKNOWN" && conversation === "same" && persisted && disappeared && !deps.m["agents"].has(record.agent.name)) {
         return relaunchSleepingSeat(deps, record, sessionFile, wokeAt);
       }
       return { ok: false, code: reply.code, error: reply.error ?? `could not wake ${record.agent.name}` };
@@ -486,7 +489,14 @@ async function spawnWokenProcess(
   const resumeId = seatIdOf(record);
   const custody = isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
   if (custody) await deps.m["recordSlotCustody"]({ name: wakeEntry.name, id: resumeId, lifecycleUid: wakeEntry.identity.lifecycleUid }, custody);
-  const handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
+  deps.recordPlacement();
+  let handle;
+  try {
+    handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
+  } catch (error) {
+    if (error instanceof SpawnRefused) return { ok: false, error: error.message };
+    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${rejectionText(error)}` };
+  }
   const idObj = record.agent.identity;
   const managed: ManagedAgent = {
     name: wakeEntry.name,
@@ -545,6 +555,10 @@ async function spawnWokenProcess(
   deps.m["agents"].set(wakeEntry.name, managed);
   deps.parts.namesCapacity.placed(wakeEntry.name);
   try {
+    const pid = handle.pid;
+    const boot = bootToken();
+    const start = pid === undefined ? undefined : processStartToken(pid);
+    if (pid !== undefined && boot && start) deps.recordPlacement({ pid, boot, start });
     await deps.m["recordSlotRuntime"](managed);
     const readiness = await deps.m["awaitReadiness"](managed, readinessTimeoutMs, { joinedAfter, reapOnExit: false });
     if (!readiness.ok) throw new Error(readiness.detail);
