@@ -82,10 +82,10 @@ Cotal lets you, your teammates, and AI coding agents work together in shared spa
 | Reference | Covers |
 |---|---|
 | [CLI reference](cli.mdx) | Global flags, output modes, space targeting, and command index. |
-| [Setup and lifecycle](cli-startup.mdx) | `setup`, `up`, `down`, `space`, `use`, `backup`, `reset`, `update`, `ext`, `config`, and `doctor`. |
-| [Agents and teams](cli-agents.mdx) | `spawn`, `ps`, `attach`, `input`, `stop`, `persona`, `team`, `models`, and `runtimes`. |
-| [Messaging and observation](cli-messaging.mdx) | `send`, `chat`, `channel`, `history`, `watch`, `who`, `whoami`, and `status`. |
-| [Services and endpoints](cli-endpoints.mdx) | `service`, `endpoint`, `describe`, and `invoke`. |
+| [Lifecycle commands](cli-startup.mdx) | `setup`, `up`, `down`, `space`, `use`, `backup`, `reset`, `update`, `ext`, `config`, and `doctor`. |
+| [Agent commands](cli-agents.mdx) | `spawn`, `ps`, `attach`, `input`, `stop`, `persona`, `team`, `models`, and `runtimes`. |
+| [Messaging commands](cli-messaging.mdx) | `send`, `chat`, `channel`, `history`, `watch`, `who`, `whoami`, and `status`. |
+| [Endpoint commands](cli-endpoints.mdx) | `service`, `endpoint`, `describe`, and `invoke`. |
 | [Authentication](cli-auth.mdx) | `login`, `logout`, `trust`, `auth`, and `app-identity`. |
 | [Workflows](cli-runs.mdx) | `run` subcommands for starting, inspecting, answering, and validating workflow runs. |
 
@@ -102,7 +102,7 @@ Cotal lets you, your teammates, and AI coding agents work together in shared spa
 |---|---|
 | [Agent files](agent-files.mdx) | `.cotal/agents/<name>.md` frontmatter fields, permissions, and persona body. |
 | [Mesh manifest](manifest.mdx) | `cotal.yaml` fields and defaults. |
-| [Channels and permissions](channels-and-permissions.mdx) | Channel read, publish, and subscription rules. |
+| [Channel permissions](channels-and-permissions.mdx) | Channel read, publish, and subscription rules. |
 | [Configuration](config.mdx) | Workstation preferences, precedence, and environment variables. |
 
 ### SDK

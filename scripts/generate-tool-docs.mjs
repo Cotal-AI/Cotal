@@ -241,7 +241,7 @@ lines.push(
 );
 lines.push("");
 lines.push(
-  "`cotal_orientation` is the entry point. The card it returns reflects the same gated tool list the connector exposes; it never claims a tool the agent can't call. In auth mode the manager-op tools (`cotal_spawn`, `cotal_persona`, `cotal_personas`) are injected only for personas declaring `capabilities: [spawn]`, and `cotal_run` only for `capabilities: [run]` ([identity & auth](identity-and-auth.md)).",
+  "`cotal_orientation` is the entry point. The card it returns reflects the same gated tool list the connector exposes; it never claims a tool the agent can't call. In auth mode the manager-op tools (`cotal_spawn`, `cotal_persona`, `cotal_personas`) are injected only for personas declaring `capabilities: [spawn]`, and `cotal_run` only for `capabilities: [run]` ([identity & auth](identity-authority.mdx)).",
 );
 lines.push("");
 lines.push(
@@ -298,7 +298,7 @@ for (const s of specs) {
   }
   if (s.name === "cotal_dm") {
     lines.push(
-      "On success the tool answers `Sent to <name>. Other agents can't read it. If others could use it, post it on the task's channel.`, appending ` duplicate publication.` when the publish was a duplicate. The broker stored the DM. The answer does not confirm delivery. When the recipient was `offline`, the answer says so and explains that only the original lifecycle can receive the message, and only if its inbox still exists. A new session with the same name does not inherit that inbox ([SPEC §8](../SPEC.md#8-nats--jetstream-binding)). When `to` names a peer with no roster row that sent you a DM or anycast, such as a one-shot [`cotal send`](cli.md#send), the DM goes to that sender's id and the answer says it has no roster row. The space's DM history keeps the DM, so an operator's DM view shows it, but it may never reach an inbox. A name that two such senders share is refused with their ids.",
+      "On success the tool answers `Sent to <name>. Other agents can't read it. If others could use it, post it on the task's channel.`, appending ` duplicate publication.` when the publish was a duplicate. The broker stored the DM. The answer does not confirm delivery. When the recipient was `offline`, the answer says so and explains that only the original lifecycle can receive the message, and only if its inbox still exists. A new session with the same name does not inherit that inbox ([SPEC §8](../SPEC.md#8-nats--jetstream-binding)). When `to` names a peer with no roster row that sent you a DM or anycast, such as a one-shot [`cotal send`](cli-messaging.mdx#cotal-send), the DM goes to that sender's id and the answer says it has no roster row. The space's DM history keeps the DM, so an operator's DM view shows it, but it may never reach an inbox. A name that two such senders share is refused with their ids.",
     );
     lines.push("");
   }

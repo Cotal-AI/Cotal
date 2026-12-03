@@ -210,7 +210,7 @@ export async function readDocument(sourcePath) {
 
 /** @param {string} kind @param {string} sourcePath */
 export function documentationCategory(kind, sourcePath) {
-  const categories = ['Start here', 'Tutorial', 'Guide', 'Explanation', 'Concept', 'Reference', 'Project'];
+  const categories = ['Start here', 'Guide', 'Concept', 'Reference', 'Project'];
   const category = categories.find(value => kind === value || kind.startsWith(value + ' (') || kind.startsWith(value + ':'));
   if (!category) throw new Error(`${sourcePath} has no supported documentation category`);
   return category;
