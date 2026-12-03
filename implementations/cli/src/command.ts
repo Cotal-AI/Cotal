@@ -1269,6 +1269,8 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     try {
       cmd = await materializeExtensionCommand(cmd);
     } catch (e) {
+      // The local text can name the extension folder, so the intake gets the class and a fixed line.
+      recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed extension that provides this command could not be loaded");
       stderrLine("✗ ", displayRemedy((e as Error).message), c.red);
       process.exit(1);
     }

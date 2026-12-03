@@ -353,6 +353,26 @@ for (const denied of [false, true]) {
     event.errorStack === null && !JSON.stringify(r.sent).includes(marker) && !JSON.stringify(r.sent).includes(bytes), shown(r));
 }
 
+{
+  // An extension command whose package is older than the binary, as after `npm i -g` without
+  // `cotal update --self`: the command refuses before it runs, and the intake gets its class.
+  const s = sandbox(), pkg = "@cotal-ai/acp", extensions = join(s.home, ".config", "cotal", "extensions");
+  const pkgDir = join(extensions, "node_modules", "@cotal-ai", "acp"), marker = join(s.home, "imported");
+  mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: pkg, version: "0.0.1", type: "module", main: "index.js" }));
+  writeFileSync(join(pkgDir, "index.js"), `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "imported");\n`);
+  writeFileSync(join(extensions, "extensions.json"), JSON.stringify({
+    extensions: [{ pkg, version: "0.0.1", spec: `${pkg}@0.0.1`, provides: [{ kind: "command", name: "acp" }], commands: [{ name: "acp", summary: "fixture", reads: true }] }],
+  }));
+  const r = await s.run(["acp"]);
+  const event = r.sent.find(row => row.event === "command" && row.command === "acp");
+  check("an extension command that cannot load sends its refusal class without the local text",
+    r.status === 1 && r.stderr.includes(`${pkg} is 0.0.1 and this cotal is`) && r.stderr.includes("cotal update --self") && !existsSync(marker) &&
+    event?.outcome === "refused" && event.exitCode === 1 && event.errorCode === "DEPENDENCY_UNAVAILABLE" &&
+    event.errorMessage === "the installed extension that provides this command could not be loaded" && event.errorStack === null &&
+    !JSON.stringify(r.sent).includes(s.home), { ...shown(r), event });
+}
+
 for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
   const s = sandbox("fixture-private-version-root"), config = join(s.home, "fixture-private-version-config");
   const manifest = join(config, "cotal", "extensions", "extensions.json");
