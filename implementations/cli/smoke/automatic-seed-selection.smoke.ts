@@ -256,7 +256,10 @@ async function checkInstalledSeedCollection(): Promise<void> {
     }
     const automatic = invoke(["ext", "remove", "@fixture/absent"], true);
     assert.equal(automatic.status, 0, automatic.stdout + automatic.stderr);
-    assert.equal(JSON.parse(readFileSync(join(own, "cotal/seed/stamp.json"), "utf8")).generation, version);
+    // The seed writes a new copy beside the old one and selects it, so read the stamp from the selected copy.
+    const selectedRoot = JSON.parse(readFileSync(join(own, "selection.json"), "utf8")).root as string;
+    assert.equal(dirname(selectedRoot), own, "the selected connector copy stays inside this installation's set");
+    assert.equal(JSON.parse(readFileSync(join(selectedRoot, "seed/stamp.json"), "utf8")).generation, version);
     const afterAutomatic = invoke(["status", "--json"]);
     reclaimedOrUnknown(idleSet, afterAutomatic);
     assert.ok([fdSet, cwdSet].every(existsSync), "automatic seed keeps the marked sets open in a process or in use as its working directory");
