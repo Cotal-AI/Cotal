@@ -124,7 +124,7 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
       if (path !== "/api/session/ses_fixture") throw new Error("unexpected native read");
       return { data: { id: "ses_fixture", title, time: {} } } as T;
     },
-    version, signal: new AbortController().signal, profileOwned: false,
+    version, signal: new AbortController().signal, profileOwned: false, localDirectory: () => "/work/fixture",
     session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
   });
   const current = version === "opencode v2.4.3";
@@ -148,6 +148,16 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     event({ type, durable: { aggregateID: "ses_fixture", seq: 4 }, data: { sessionID: "ses_fixture", ...payload } });
     check(`${version}: only qualified builds forward ${type}`, hints - before === Number(qualified));
   }
+  const beforeSkills = hints;
+  event({ type: "skill.updated" });
+  event({ type: "skill.updated", location: { directory: "/work/other" } });
+  event({ type: "skill.updated", location: { directory: "/work/fixture", workspaceID: "other-workspace" } });
+  check(`${version}: skill notices need the launch directory without a workspace ID`, hints === beforeSkills);
+  event({ type: "skill.updated", location: { directory: "/work/fixture" } });
+  check(`${version}: both qualified builds forward launch-directory skill notices`, hints - beforeSkills === Number(qualified));
+  const beforeMcp = hints;
+  event({ type: "mcp.status.changed", location: { directory: "/work/fixture" } });
+  check(`${version}: launch-directory MCP notices still require 2.4.3`, hints - beforeMcp === Number(current));
   if (!qualified) {
     check(`${version}: an unqualified build cannot read the session title`,
       await dispatcher.read({ kind: "sessions", limit: 1 }).then(() => false, () => true));
