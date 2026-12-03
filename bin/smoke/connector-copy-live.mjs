@@ -210,5 +210,24 @@ const damageClaude = w => rmSync(join(w.selected(), "extensions/node_modules/@co
   } finally { w.down(); }
 }
 
+// 6. A malformed inventory reaches the seed's own repair: it is quarantined byte for byte and rebuilt, on a new copy.
+{
+  const w = await world("malformed inventory");
+  try {
+    const before = w.selected();
+    const damaged = Buffer.from("{ broken");
+    writeFileSync(join(before, "extensions/extensions.json"), damaged);
+    const r = w.run("ext", "seed", "--repair");
+    check("malformed inventory: repair succeeds", r.code === 0, r.out.split("\n").filter(Boolean).slice(-1)[0]);
+    const after = w.selected();
+    check("malformed inventory: new launches use a new copy", after !== before, after);
+    const quarantined = readdirSync(join(after, "extensions")).filter(name => name.startsWith("extensions.json.corrupt."));
+    check("malformed inventory: the damaged bytes are quarantined unchanged", quarantined.length === 1 && readFileSync(join(after, "extensions", quarantined[0])).equals(damaged), quarantined.join(","));
+    let rebuilt;
+    try { rebuilt = JSON.parse(readFileSync(join(after, "extensions/extensions.json"), "utf8")); } catch { rebuilt = undefined; }
+    check("malformed inventory: the inventory is rebuilt", Array.isArray(rebuilt?.extensions) && rebuilt.extensions.some(entry => entry.pkg === "@cotal-ai/connector-claude-code"));
+  } finally { w.down(); }
+}
+
 console.log(`${passed} of ${passed + failed.length} connector copy cells passed${failed.length ? `; failed: ${failed.join(", ")}` : ""}`);
 process.exit(failed.length ? 1 : 0);
