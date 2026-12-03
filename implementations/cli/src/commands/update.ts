@@ -12,6 +12,7 @@ import {
   writeResult,
   type OutputWarning,
   claimUpdateClosureAccess,
+  withConnectorWrite,
   updateClosureOwner, withWindowsUpdateIdentity,
   homeCotalDir,
   readUpdateRecovery,
@@ -722,6 +723,16 @@ async function reconcileCurrent(
     else recordTelemetryFailure("failed", "OPERATION_FAILED", "could not reconcile built-in connectors and extensions");
     return finish(false);
   }
+  const windows = process.platform === "win32";
+  let extensionsCurrent: boolean;
+  if (windows) {
+    // Replay before refreshing integrations, which imports connectors and pins their root.
+    try { if (!await replayWindowsExtensions(rt, current)) return finish(false); }
+    catch (e) {
+      rt.err(c.red(`✗ could not complete the extension update pass: ${message(e)}`));
+      return finish(false);
+    }
+  }
   try {
     rt.out("Refreshing connector integrations");
     const refreshStarted = Date.now();
@@ -734,7 +745,13 @@ async function reconcileCurrent(
     return finish(false);
   }
 
+  if (windows) {
+    reportManagedPiUpdate(rt);
+    const latest = selfUpdate ? undefined : latestVersion(rt);
+    return finish(await refreshClients(rt), false, latest);
+  }
   let releaseMutation: () => void;
+  let latest: ReturnType<typeof latestVersion> | undefined;
   try {
     releaseMutation = rt.claimUpdatePass();
   } catch (e) {
@@ -742,17 +759,34 @@ async function reconcileCurrent(
     recordTelemetryFailure("failed", "OPERATION_FAILED", "the extension update pass could not be reserved");
     return finish(false);
   }
-  let extensionsCurrent: boolean, latest: ReturnType<typeof latestVersion> | undefined;
   try {
     extensionsCurrent = await updateOperatorExtensions(rt, current);
-    if (extensionsCurrent && rt.env.COTAL_AUTO_UPDATE !== "1") {
-      rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
-    }
+    if (extensionsCurrent) reportManagedPiUpdate(rt);
     if (!selfUpdate) latest = latestVersion(rt);
   } finally {
     releaseMutation();
   }
   return finish(extensionsCurrent && await refreshClients(rt), false, latest);
+}
+
+function reportManagedPiUpdate(rt: UpdateRuntime): void {
+  if (rt.env.COTAL_AUTO_UPDATE !== "1") rt.out("Cotal updates the managed pi connector, not your standalone pi extension. If you copied it, wait for the update to succeed, then reinstall `@cotal-ai/pi` at the version shown by `cotal --version` and repeat the copy. See https://docs.cotal.ai/docs/connect-pi/#load-the-extension-into-your-own-host");
+}
+
+async function replayWindowsExtensions(rt: UpdateRuntime, current: string): Promise<boolean> {
+  const incomplete = new Error("operator extension replay did not finish");
+  try {
+    return await withConnectorWrite(async () => {
+      const release = rt.claimUpdatePass();
+      try {
+        if (!await updateOperatorExtensions(rt, current)) throw incomplete;
+        return true;
+      } finally { release(); }
+    });
+  } catch (error) {
+    if (error === incomplete) return false;
+    throw error;
+  }
 }
 
 /** Point the ACP clients' Cotal entries at this Cotal. A client provider

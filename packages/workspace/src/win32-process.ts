@@ -80,6 +80,27 @@ export function nativeWin32CreationToken(pid: number): string | undefined {
   return win32ProcessBinding().creationToken(pid);
 }
 
+/** Read boot and process evidence without leaving a handle open on the installed addon. */
+export function windowsHolderEvidence(pid: number): { boot: number; start: string; exited: boolean } {
+  return readWindowsBinding((binding, pid) => {
+    const boot = binding.bootId(), pin = binding.pinProcess(pid);
+    try { return { boot, start: pin.token, exited: pin.exited() }; }
+    finally { pin.close(); }
+  }, pid);
+}
+
+/** A self-contained, read-only native query. Self-update runs it in a helper so npm can replace the addon.
+ * The callback must close over no values and return JSON data. */
+export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A): T {
+  if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
+  const script = `const binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
+  const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], {
+    timeout: 5_000, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error || result.status !== 0) throw new Error("could not read Windows identity through the update helper");
+  return JSON.parse(result.stdout) as T;
+}
+
 /** One argument as the Microsoft C runtime parses it back, quoted the way libuv quotes a spawn's
  *  arguments, so a job launch passes the same argv a Node spawn did. */
 function quoteArgument(arg: string): string {
