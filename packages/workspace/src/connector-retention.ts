@@ -836,13 +836,15 @@ export function beginConnectorWrite(): boolean {
       }
       if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
       rebaseCopiedManifest(join(root, "extensions", "extensions.json"), from, root);
+      // The holder is recorded before this process counts as writing: a holder that can't be written refuses the
+      // write and leaves neither the copy nor the set lock behind.
+      pinTo(id, root);
     } catch (error) {
       if (root) try { removeRetiredConnectorTree(root); } catch { /* An unselected, unheld copy is removed by the next prune. */ }
       lock.release();
       throw error;
     }
     openWrite = { set: id.path, root, from, lock };
-    pinTo(id, root);
     process.env[CONNECTOR_WRITE_ENV] = root;
     return true;
   } finally { release(); }
@@ -944,8 +946,9 @@ export function abandonConnectorWrite(): void {
   const write = openWrite;
   if (!write) return;
   const id = identity();
-  if (id && id.path === write.set) pinTo(id, write.from);
-  endWrite();
+  // A holder that can't be moved back still names the working copy, so that copy stays; the write ends either way.
+  try { if (id && id.path === write.set) pinTo(id, write.from); }
+  finally { endWrite(); }
   try { removeRetiredConnectorTree(write.root); }
   catch { console.error(`connector write: could not remove the unpublished copy ${basename(write.root)}; it is removed later`); }
 }
