@@ -10,7 +10,7 @@ registered endpoint, while a person watches the live view. Install it into the p
 ## Serving
 
 ```bash
-cotal browser-use serve --key-file <path> --endpoint <reverse-dns-name> [--lease <s>] [--max-sessions <n>] [--max-run-cost <usd>] [--model <id>] [--space <s>] [--server <url>]
+cotal browser-use serve --key-file <path> --endpoint <reverse-dns-name> [--lease <s>] [--max-sessions <n>] [--max-run-cost <usd>] [--model <id>] [--release-start <id>] [--space <s>] [--server <url>]
 ```
 
 `serve` reads the Browser Use API key from `--key-file`, which must be a regular file you own with no
@@ -47,10 +47,24 @@ person's own app, never to an agent.
   run is cancelled and its browser stopped. A caller whose grant is removed can no longer call, so
   its sessions close this way. An agent must call `status` at least once per lease period while a run
   is going. A stop that fails is tried again until the browser stops.
-- `--max-sessions` (default 2): open sessions this server allows at once. One more is refused with
-  `resource-exhausted`.
+- `--max-sessions` (default 2): sessions this server holds at once. One more is refused with
+  `resource-exhausted`. A closing session counts until Browser Use reports its runs ended and its
+  browser stopped.
 - `--max-run-cost` (default 1): the model and search budget in USD that Browser Use enforces on each run.
 - `--model`: the Browser Use model for every run. Without it, the project's default is used.
+
+## Custody across restarts
+
+Every run start is recorded in a custody file, in the space's protected state folder, before Browser
+Use is asked. The server holds a lock on that file while it runs. A start leaves the file only when
+Browser Use refuses it, or reports every run of its session ended and its browser stopped. An answer
+that names another run or session than the one asked about proves nothing. After a
+crash, the next server stops each recorded session before it counts the slot as free.
+
+A start that got no clear answer (a timeout or a 5xx) keeps its slot and its domain policy across
+restarts: Browser Use offers no way to find what it started. The server logs its id. Once Browser
+Use shows every run from it ended, or that it never accepted the start, restart the server with
+`--release-start <id>`.
 
 ## Tests
 

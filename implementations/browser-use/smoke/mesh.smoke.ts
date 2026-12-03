@@ -53,12 +53,12 @@ globalThis.fetch = (input, init) => {
 };\n`, { mode: 0o600 });
 
 /** Start the real CLI with the stand-in in place of Browser Use. Output is collected as it arrives. */
-function startServer(key: string): { child: ChildProcess; out: () => string } {
+function startServer(key: string, { maxSessions = 2, extra = [] as string[] } = {}): { child: ChildProcess; out: () => string } {
   const bin = resolve(import.meta.dirname, "../../../bin/dist/cotal.js");
   const extension = pathToFileURL(resolve(import.meta.dirname, "../dist/index.js")).href;
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_"))), COTAL_HOME: cotalHome, HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1" };
   const child = spawn(process.execPath, ["--import", pathToFileURL(hook).href, "--import", extension, bin, "browser-use", "serve",
-    "--key-file", key, "--endpoint", endpoint, "--space", space, "--lease", "2", "--max-sessions", "2"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    "--key-file", key, "--endpoint", endpoint, "--space", space, "--lease", "2", "--max-sessions", String(maxSessions), ...extra], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   child.stdout!.on("data", (d) => { out += d; });
   child.stderr!.on("data", (d) => { out += d; });
@@ -138,6 +138,43 @@ async function leaseAndLimit(alice: Seat, bob: Seat, out: () => string): Promise
   check("a third session beyond --max-sessions 2 is refused over the mesh", !third.reply.ok && third.reply.error.code === "resource-exhausted", third.reply);
 }
 
+/** A start whose reply is lost, then a crash: the restarted serve still holds the slot until the
+ *  operator releases that start, and only then admits a new session. */
+async function restartGate(alice: Seat): Promise<void> {
+  const first = startServer(keyFile, { maxSessions: 1 });
+  await until("the first server to register", () => first.out().includes(`serving ${endpoint}`));
+  fake.acceptThenFail = 1;
+  const lost = await call(alice, "run", { task: "reply lost, then a crash", allowedDomains: ["example.com"] });
+  const id = /run start ([0-9a-f-]{36}) /.exec(first.out())?.[1];
+  const orphan = [...fake.browsers.values()].find((b) => b.active)!;
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  check("a start whose reply is lost is answered as an unknown outcome, and serve logs its start id", !lost.reply.ok && lost.reply.error.outcome === "unknown" && id !== undefined, lost.reply);
+  first.child.kill("SIGKILL");
+  await exited(first.child);
+  const second = startServer(keyFile, { maxSessions: 1 });
+  await until("the restarted server to register", () => second.out().includes(`serving ${endpoint}`));
+  const runs = fake.runBodies.length;
+  const held = await call(alice, "run", { task: "after the crash" });
+  check("after SIGKILL and a restart, serve refuses a new session while the unknown start is held, and nothing reaches Browser Use",
+    !held.reply.ok && held.reply.error.code === "resource-exhausted" && held.reply.error.message.includes("until an operator releases") && fake.runBodies.length === runs, held.reply);
+  check("the restarted serve logs the start to release and keeps its policy", second.out().includes(`--release-start ${id}`) && fake.policies.has(policy));
+  second.child.kill("SIGTERM");
+  await exited(second.child);
+  check("a clean shutdown still keeps the unknown start's policy", fake.policies.has(policy));
+  // The operator sees in Browser Use that the run from that start ended.
+  orphan.active = false;
+  for (const run of fake.runs.values()) if (run.sessionId === orphan.sessionId) run.status = "cancelled";
+  const third = startServer(keyFile, { maxSessions: 1, extra: ["--release-start", id!] });
+  await until("the released server to register", () => third.out().includes(`serving ${endpoint}`));
+  const admitted = await call(alice, "run", { task: "after the release" });
+  check("serve started with --release-start drops that start and admits a session again",
+    third.out().includes(`released run start ${id}`) && admitted.reply.ok, { reply: admitted.reply, out: third.out().slice(-300) });
+  if (admitted.reply.ok) await call(alice, "close", { sessionId: data(admitted).sessionId });
+  third.child.kill("SIGTERM");
+  check("the released server exits 0", (await exited(third.child)) === 0);
+  fake.policies.delete(policy);
+}
+
 try {
   for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await wait(20);
   await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
@@ -155,6 +192,7 @@ try {
   server.kill("SIGTERM");
   const code = await exited(server);
   check("SIGTERM stops both open browsers (2 of 2) and exits 0", code === 0 && fake.stops.length === stops + 2 && started.out().includes("shutdown closed 2 session(s) and stopped 2 browser(s)"), { code, stops: fake.stops.length - stops });
+  await restartGate(alice);
   check("no browser the stand-in started is still running", [...fake.browsers.values()].every((b) => !b.active));
   check("the key never appeared in the server's output", !started.out().includes(KEY));
   check("every request reached the stand-in with the key", fake.badKey === 0, fake.badKey);

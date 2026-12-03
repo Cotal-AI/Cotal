@@ -33,6 +33,19 @@ export interface FakeBrowserUse {
   acceptThenFail: number;
   /** The next this many run starts are answered 429 and start nothing. */
   refuseStarts: number;
+  /** The next this many cancels answer without ending the run, as a run that takes its last step would. */
+  slowCancels: number;
+  /** Run ids the run listing leaves out, as a lagging or partial index would. */
+  readonly unlisted: Set<string>;
+  /** The next this many stop calls answer 200 with the browser still active, and stop nothing. */
+  stopsLeftActive: number;
+  /** Run starts wait this long before answering. */
+  startDelayMs: number;
+  /** The next this many answers of each kind name another session (or, for `cancelRun`, another
+   *  run) than the one asked about, while the call itself acts as asked. */
+  readonly misattribute: { list: number; cancelRun: number; cancelSession: number; start: number };
+  /** Called when a run start arrives, before it is answered. */
+  onStartRun: (() => void) | null;
   close(): Promise<void>;
 }
 
@@ -41,7 +54,7 @@ const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 export async function startFakeBrowserUse(key: string): Promise<FakeBrowserUse> {
   const fake = {
     runs: new Map<string, FakeRun>(), browsers: new Map<string, FakeBrowser>(), policies: new Map<string, string[]>(),
-    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0, stopDelayMs: 0, acceptThenFail: 0, refuseStarts: 0,
+    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0, stopDelayMs: 0, acceptThenFail: 0, refuseStarts: 0, slowCancels: 0, startDelayMs: 0, unlisted: new Set<string>(), stopsLeftActive: 0, onStartRun: null as (() => void) | null, misattribute: { list: 0, cancelRun: 0, cancelSession: 0, start: 0 },
   };
   const server = createServer((req, res) => void answer(fake, key, req, res));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -68,7 +81,21 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string
   for await (const part of req) raw += part;
   const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
   const segments = path.split("/").filter(Boolean);
-  if (req.method === "POST" && path === "/runs") return startRun(fake, body, send);
+  if (req.method === "POST" && path === "/runs") {
+    if (fake.startDelayMs) await new Promise((r) => setTimeout(r, fake.startDelayMs));
+    return startRun(fake, body, send);
+  }
+  if (req.method === "GET" && segments[0] === "sessions" && segments.length === 2)
+  {
+    const runs = [...fake.runs.values()].filter((r) => r.sessionId === segments[1]);
+    return runs.length ? send(200, { sessionId: segments[1], latestRunId: runs.at(-1)!.id, status: TERMINAL.has(runs.at(-1)!.status) ? "idle" : "running" }) : send(404, { detail: "session not found" });
+  }
+  if (req.method === "GET" && path === "/runs") {
+    const session = url.searchParams.get("sessionId");
+    const runs = [...fake.runs.values()].filter((r) => (!session || r.sessionId === session) && !fake.unlisted.has(r.id)).map(summary);
+    if (runs.length && fake.misattribute.list > 0) { fake.misattribute.list--; runs[0] = { ...runs[0]!, sessionId: randomUUID() }; }
+    return send(200, { runs, nextCursor: null, hasMore: false });
+  }
   const run = segments[0] === "runs" ? fake.runs.get(segments[1] ?? "") : undefined;
   if (segments[0] === "runs" && !run) return send(404, { detail: "run not found" });
   if (req.method === "GET" && run && segments.length === 2) {
@@ -77,7 +104,10 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string
   }
   if (req.method === "POST" && run && segments[2] === "cancel") {
     fake.cancels.push(run.id);
+    if (fake.slowCancels > 0) { fake.slowCancels--; return send(200, summary(run)); }
     if (!TERMINAL.has(run.status)) run.status = "cancelled";
+    if (fake.misattribute.cancelRun > 0) { fake.misattribute.cancelRun--; return send(200, { ...summary(run), id: randomUUID() }); }
+    if (fake.misattribute.cancelSession > 0) { fake.misattribute.cancelSession--; return send(200, { ...summary(run), sessionId: randomUUID() }); }
     return send(200, summary(run));
   }
   if (req.method === "GET" && path === "/browsers") {
@@ -90,6 +120,7 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string
   if (req.method === "PATCH" && browser && body.action === "stop") {
     if (fake.stopDelayMs) await new Promise((r) => setTimeout(r, fake.stopDelayMs));
     if (fake.failStops > 0) { fake.failStops--; return send(503, { detail: "service unavailable" }); }
+    if (fake.stopsLeftActive > 0) { fake.stopsLeftActive--; return send(200, { id: browser.id, status: "active", liveUrl: browser.liveUrl, cdpUrl: null }); }
     browser.active = false;
     fake.stops.push(browser.id);
     return send(200, { id: browser.id, status: "stopped", liveUrl: null, cdpUrl: null });
@@ -108,6 +139,7 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string
 
 function startRun(fake: Omit<FakeBrowserUse, "local" | "close">, body: Record<string, unknown>, send: (status: number, body?: unknown) => void): void {
   fake.runBodies.push(body);
+  fake.onStartRun?.();
   if (fake.refuseStarts > 0) { fake.refuseStarts--; return send(429, { detail: "too many concurrent active sessions" }); }
   const sessionId = typeof body.sessionId === "string" ? body.sessionId : randomUUID();
   const prior = [...fake.runs.values()].filter((r) => r.sessionId === sessionId);
@@ -120,7 +152,8 @@ function startRun(fake: Omit<FakeBrowserUse, "local" | "close">, body: Record<st
     fake.browsers.set(id, { id, sessionId, active: true, liveUrl: `https://live.browser-use.invalid/?token=${id}` });
   }
   if (fake.acceptThenFail > 0) { fake.acceptThenFail--; return send(502, { detail: "bad gateway" }); }
-  send(200, { id: run.id, status: "queued", model: "bu-fast", sessionId, workspaceId: randomUUID(), eventsUrl: `/runs/${run.id}/events` });
+  const answered = fake.misattribute.start > 0 && fake.misattribute.start-- > 0 ? randomUUID() : sessionId;
+  send(200, { id: run.id, status: "queued", model: "bu-fast", sessionId: answered, workspaceId: randomUUID(), eventsUrl: `/runs/${run.id}/events` });
 }
 
 /** Route the pinned Browser Use origin to `local` in this process. Returns the restore. */

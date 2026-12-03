@@ -6,12 +6,13 @@
  *
  * Run: pnpm --filter @cotal-ai/browser-use test   (needs `pnpm build` of core and workspace first)
  */
-import { chmodSync, existsSync, lstatSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EpEnvelopeError } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { BrowserUseApi, BrowserUseError, BROWSER_USE_ORIGIN, readKeyFile, type RunId } from "../src/api.js";
+import { BrowserUseApi, BrowserUseError, BROWSER_USE_ORIGIN, readKeyFile, type RunId, type SessionId } from "../src/api.js";
+import { openCustody, type HeldCustody } from "../src/custody.js";
 import { BrowserUseSessions, type Caller, type SessionLimits } from "../src/sessions.js";
 import { routeToFake, startFakeBrowserUse } from "./fake-browser-use.js";
 
@@ -25,7 +26,16 @@ const alice: Caller = { owner: "local", actor: "alice" };
 const bob: Caller = { owner: "local", actor: "bob" };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const limits = (over: Partial<SessionLimits> = {}): SessionLimits => ({ leaseMs: 60_000, maxSessions: 2, maxRunCostUsd: 1, model: "bu-fast", ...over });
-const registry = (over: Partial<SessionLimits> = {}) => new BrowserUseSessions(new BrowserUseApi(KEY), limits(over), (line) => logs.push(line));
+const registry = (over: Partial<SessionLimits> = {}, store?: HeldCustody) => new BrowserUseSessions(new BrowserUseApi(KEY), limits(over), (line) => logs.push(line), store);
+const custodyDir = () => mkdtempSync(join(home, "custody-"));
+const recorded = (dir: string) => { const c = openCustody(dir, "test.example.browser-use"); const entries = c.entries; c.release(); return entries; };
+/** A store whose process "dies" at release: later writes from that registry are lost, as after a crash. */
+function crashable(dir: string): HeldCustody {
+  const store = openCustody(dir, "test.example.browser-use");
+  let dead = false;
+  return { get entries() { return store.entries; }, save: (e) => { if (!dead) store.save(e); }, release: () => { dead = true; store.release(); } };
+}
+const activeOf = (sessionId: string) => [...fake.browsers.values()].filter((b) => b.active && b.sessionId === sessionId).length;
 
 /** A Browser Use error as the endpoint error the contract would answer with. */
 const asEnvelope = (e: unknown): never => {
@@ -236,9 +246,258 @@ async function shutdownKeepsUnresolvedPolicy(): Promise<void> {
   const orphan = [...fake.browsers.values()].find((b) => b.active)!;
   const policy = (fake.runBodies.at(-1)?.browserSettings as { networkPolicyId: string }).networkPolicyId;
   await s.shutdown();
-  check("shutdown keeps the policy of a start it cannot account for, and logs it", fake.policies.has(policy) && logs.some((l) => l.includes(policy) && l.includes("kept")));
+  check("shutdown keeps the policy of a start it cannot account for, and logs how to release it", fake.policies.has(policy) && logs.some((l) => l.includes(policy) && l.includes("--release-start")));
   orphan.active = false;
   fake.policies.delete(policy);
+}
+
+async function custodyRecordsBeforeAsking(): Promise<void> {
+  const dir = custodyDir();
+  const store = openCustody(dir, "test.example.browser-use");
+  const s = registry({ maxSessions: 1 }, store);
+  let seen: { pending: boolean; sessionId: string | null }[] = [];
+  fake.onStartRun = () => { seen = JSON.parse(readFileSync(join(dir, readdirSync(dir).find((f) => f.endsWith(".custody.json"))!), "utf8")).entries; };
+  const opened = await s.run(alice, { task: "recorded first", allowedDomains: ["example.com"] });
+  fake.onStartRun = null;
+  check("the start is on disk as pending, with no session, before Browser Use is asked", seen.length === 1 && seen[0]!.pending && seen[0]!.sessionId === null, seen);
+  check("once answered, the record names the session and is no longer pending", store.entries.length === 1 && store.entries[0]!.sessionId === opened.sessionId && !store.entries[0]!.pending);
+  const second = openCustody.bind(null, dir, "test.example.browser-use");
+  let busy: string | undefined;
+  try { second().release(); } catch (e) { busy = (e as { code?: string }).code; }
+  check("a second process cannot take the custody lock while serve holds it", busy === "CONFLICT", busy);
+  await s.close(alice, opened.sessionId);
+  check("a confirmed close removes the session from the record", store.entries.length === 0);
+  await s.shutdown();
+  store.release();
+}
+
+async function restartStopsRecordedSession(): Promise<void> {
+  const dir = custodyDir();
+  const first = crashable(dir);
+  const crashed = registry({ maxSessions: 1, leaseMs: 60_000 }, first);
+  const opened = await crashed.run(alice, { task: "left by a crash", allowedDomains: ["example.com"] });
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  first.release(); // the process dies: no shutdown, no teardown
+  const store = openCustody(dir, "test.example.browser-use");
+  const s = registry({ maxSessions: 1, leaseMs: 400 }, store);
+  const runs = fake.runBodies.length;
+  const during = await refusal(s.run(bob, { task: "before the old session stops" }));
+  check("after a crash the recorded session still holds its slot", during?.code === "resource-exhausted" && fake.runBodies.length === runs, during);
+  for (let i = 0; i < 40 && (activeOf(opened.sessionId) || fake.policies.has(policy)); i++) await wait(100);
+  check("the restarted server cancels the recorded run, stops its browser and deletes its policy", activeOf(opened.sessionId) === 0 && fake.runs.get(opened.runId)?.status === "cancelled" && !fake.policies.has(policy));
+  check("then the record is empty and the slot is free", store.entries.length === 0 && (await refusal(s.run(bob, { task: "after" }).then((r) => s.close(bob, r.sessionId)))) === undefined);
+  await s.shutdown();
+  store.release();
+  check("the record on disk is empty after the restarted server shut down", recorded(dir).length === 0);
+  await crashed.shutdown();
+}
+
+async function restartHoldsUnknownStart(): Promise<void> {
+  const dir = custodyDir();
+  const first = crashable(dir);
+  const crashed = registry({ maxSessions: 1 }, first);
+  fake.acceptThenFail = 1;
+  await refusal(crashed.run(alice, { task: "reply lost, then a crash", allowedDomains: ["example.com"] }).catch(asEnvelope));
+  const orphan = [...fake.browsers.values()].find((b) => b.active)!;
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  const id = first.entries[0]?.id;
+  first.release();
+  const store = openCustody(dir, "test.example.browser-use");
+  const s = registry({ maxSessions: 1, leaseMs: 400 }, store);
+  await wait(1000); // several sweeps
+  const runs = fake.runBodies.length;
+  const held = await refusal(s.run(bob, { task: "after the restart" }));
+  check("after a restart the unknown start still holds the slot, and nothing reached Browser Use", held?.code === "resource-exhausted" && held.message.includes("until an operator releases") && fake.runBodies.length === runs, held);
+  check("its policy is kept and the record still holds it as pending", fake.policies.has(policy) && store.entries.length === 1 && store.entries[0]!.id === id && store.entries[0]!.pending && orphan.active);
+  check("the restart logs the start id to release", logs.some((l) => l.includes(`--release-start ${id}`)));
+  await s.shutdown();
+  store.release();
+  orphan.active = false;
+  fake.policies.delete(policy);
+  await crashed.shutdown();
+}
+
+async function followUpUnknownKeepsSession(): Promise<void> {
+  const dir = custodyDir();
+  const store = openCustody(dir, "test.example.browser-use");
+  const s = registry({ maxSessions: 1 }, store);
+  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"] });
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  await s.status(alice, opened.runId); await s.status(alice, opened.runId);
+  fake.acceptThenFail = 1;
+  const lost = await refusal(s.run(alice, { task: "second turn, reply lost", sessionId: opened.sessionId }).catch(asEnvelope));
+  await s.close(alice, opened.sessionId);
+  check("a follow-up start with no answer leaves the session pending in the record", lost?.outcome === "unknown" && store.entries.length === 1 && store.entries[0]!.pending, store.entries);
+  check("close still stops its browser but keeps its policy and slot", activeOf(opened.sessionId) === 0 && fake.policies.has(policy) && (await refusal(s.run(bob, { task: "next" })))?.code === "resource-exhausted");
+  await s.shutdown();
+  store.release();
+  fake.policies.delete(policy);
+}
+
+async function unconfirmedCancelKeepsSession(): Promise<void> {
+  const s = registry({ maxSessions: 1, leaseMs: 1000 });
+  const opened = await s.run(alice, { task: "slow to end", allowedDomains: ["example.com"] });
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  fake.slowCancels = 1;
+  const closed = await s.close(alice, opened.sessionId).then(() => undefined, (e: unknown) => (e as Error).message);
+  check("a cancel Browser Use does not report as ended fails the close, yet the browser is stopped", closed?.includes("has not reported the end of run") === true && activeOf(opened.sessionId) === 0, closed);
+  check("the policy stays and the slot stays held until the run is reported ended", fake.policies.has(policy) && (await refusal(s.run(bob, { task: "meanwhile" })))?.code === "resource-exhausted");
+  for (let i = 0; i < 40 && fake.policies.has(policy); i++) await wait(100);
+  check("the next sweep sees the run cancelled, then deletes the policy and frees the slot", !fake.policies.has(policy) && (await refusal(s.run(bob, { task: "after" }).then((r) => s.close(bob, r.sessionId)))) === undefined);
+  await s.shutdown();
+}
+
+async function mismatchedAnswersKeepCustody(): Promise<void> {
+  const cases = [
+    ["a run list that shows a run of another session", "list"],
+    ["a cancel answered for another run", "cancelRun"],
+    ["a cancel answered for another session", "cancelSession"],
+  ] as const;
+  for (const [what, knob] of cases) {
+    const s = registry({ maxSessions: 1, leaseMs: 1000 });
+    const opened = await s.run(alice, { task: "closed against a mismatched answer", allowedDomains: ["example.com"] });
+    const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+    fake.misattribute[knob] = 1;
+    const closed = await s.close(alice, opened.sessionId).then(() => undefined, (e: unknown) => (e as Error).message);
+    check(`${what} is not taken as proof: the close fails, and the policy and slot stay held`,
+      closed !== undefined && fake.policies.has(policy) && (await refusal(s.run(bob, { task: "meanwhile" })))?.code === "resource-exhausted", closed);
+    for (let i = 0; i < 40 && fake.policies.has(policy); i++) await wait(100);
+    check(`after ${what}, a sweep with matching answers deletes the policy and frees the slot`, !fake.policies.has(policy) && (await refusal(s.run(bob, { task: "after" }).then((r) => s.close(bob, r.sessionId)))) === undefined);
+    await s.shutdown();
+  }
+  const dir = custodyDir();
+  const store = openCustody(dir, "test.example.browser-use");
+  const s = registry({ maxSessions: 1 }, store);
+  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"] });
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  await s.status(alice, opened.runId); await s.status(alice, opened.runId);
+  fake.misattribute.start = 1;
+  const answered = await refusal(s.run(alice, { task: "second turn, answered for another session", sessionId: opened.sessionId }).catch(asEnvelope));
+  await s.close(alice, opened.sessionId).catch(() => {});
+  check("a continuation answered for another session is not settled: the start stays pending, and close keeps its policy and slot",
+    answered?.outcome === "unknown" && store.entries.length === 1 && store.entries[0]!.pending && fake.policies.has(policy) && (await refusal(s.run(bob, { task: "next" })))?.code === "resource-exhausted", { answered, entries: store.entries });
+  await s.shutdown();
+  store.release();
+  fake.policies.delete(policy);
+}
+
+async function onePendingStartPerSession(): Promise<void> {
+  const s = registry({ maxSessions: 1 });
+  const opened = await s.run(alice, { task: "first turn" });
+  await s.status(alice, opened.runId); await s.status(alice, opened.runId);
+  fake.startDelayMs = 300;
+  const slow = s.run(alice, { task: "second turn, answered late", sessionId: opened.sessionId });
+  await wait(50);
+  const runs = fake.runBodies.length;
+  const concurrent = await refusal(s.run(alice, { task: "third turn while the second waits", sessionId: opened.sessionId }).catch(asEnvelope));
+  const reachedDuring = fake.runBodies.length - runs;
+  fake.startDelayMs = 0;
+  const late = await slow;
+  check("a follow-up while another start awaits its answer is refused as conflict, and never reaches Browser Use", concurrent?.code === "conflict" && concurrent.outcome === "not-executed" && reachedDuring === 0, { concurrent, reachedDuring });
+  check("the late answer still settles its own start", typeof late.runId === "string");
+  await s.status(alice, late.runId); await s.status(alice, late.runId);
+  fake.acceptThenFail = 1;
+  const lost = await refusal(s.run(alice, { task: "fourth turn, reply lost", sessionId: opened.sessionId }).catch(asEnvelope));
+  const after = fake.runBodies.length;
+  const next = await refusal(s.run(alice, { task: "fifth turn after the lost one", sessionId: opened.sessionId }));
+  check("after a follow-up with no answer, later follow-ups are refused, so none can clear its pending mark", lost?.outcome === "unknown" && next?.code === "conflict" && fake.runBodies.length === after, next);
+  await s.close(alice, opened.sessionId);
+  check("close stops the session but the lost start keeps its slot", (await refusal(s.run(bob, { task: "new" })))?.code === "resource-exhausted");
+  await s.shutdown();
+}
+
+async function foreignSessionNeverCleared(): Promise<void> {
+  const dir = custodyDir();
+  const first = crashable(dir);
+  const crashed = registry({ maxSessions: 1, leaseMs: 60_000 }, first);
+  const opened = await crashed.run(alice, { task: "recorded under project A" });
+  first.release();
+  // Serve restarts with a key from another project: Browser Use there has never heard of the session.
+  const moved = [...fake.runs.values()].filter((r) => r.sessionId === opened.sessionId);
+  for (const run of moved) fake.runs.delete(run.id);
+  const hidden = [...fake.browsers.values()].filter((b) => b.sessionId === opened.sessionId && b.active);
+  for (const b of hidden) b.active = false;
+  const store = openCustody(dir, "test.example.browser-use");
+  const s = registry({ maxSessions: 1, leaseMs: 400 }, store);
+  await wait(1200);
+  const held = await refusal(s.run(bob, { task: "after the key changed" }));
+  check("a recorded session the key's project does not know stays held and recorded, never cleared from empty listings",
+    held?.code === "resource-exhausted" && store.entries.some((e) => e.sessionId === opened.sessionId) && logs.some((l) => l.includes("may belong to another project")), held);
+  await s.shutdown();
+  store.release();
+  for (const run of moved) fake.runs.set(run.id, run);
+  for (const b of hidden) b.active = true;
+  await crashed.shutdown();
+  for (const b of hidden) b.active = false;
+}
+
+async function oldTeardownCannotReleaseNewerStart(): Promise<void> {
+  const dir = custodyDir();
+  const store = openCustody(dir, "test.example.browser-use");
+  const s = registry({ maxSessions: 2, leaseMs: 400 }, store);
+  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"] });
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  await s.status(alice, opened.runId); await s.status(alice, opened.runId);
+  fake.startDelayMs = 300;
+  const late = s.run(alice, { task: "second turn, answered after close began", sessionId: opened.sessionId }).catch((e: unknown) => e);
+  await wait(30);
+  fake.stopDelayMs = 600; // holds the close's teardown after it listed the session's runs
+  const closing = s.close(alice, opened.sessionId).catch((e: unknown) => e);
+  await wait(120);
+  fake.slowCancels = 1; // the late run's cancel is not yet reported as ended
+  await wait(600);
+  const newer = [...fake.runs.values()].find((r) => r.sessionId === opened.sessionId && r.task.startsWith("second turn"));
+  check("while the late run is not reported ended, the old teardown keeps the policy and the record",
+    newer?.status === "running" && fake.policies.has(policy) && store.entries.some((e) => e.sessionId === opened.sessionId), { status: newer?.status, policy: fake.policies.has(policy), entries: store.entries.length });
+  fake.startDelayMs = 0; fake.stopDelayMs = 0;
+  const other = await s.run(bob, { task: "uses the second slot while both teardowns run" }).catch((e: unknown) => e);
+  check("the closing session holds one slot, not one per teardown attempt (--max-sessions 2 admits one more)", !(other instanceof Error), other);
+  if (!(other instanceof Error)) await s.close(bob, (other as { sessionId: SessionId }).sessionId).catch(() => {});
+  await Promise.all([late, closing]);
+  for (let i = 0; i < 60 && (fake.policies.has(policy) || store.entries.length); i++) await wait(100);
+  check("once Browser Use reports the late run cancelled, a sweep deletes the policy and empties the record", newer?.status === "cancelled" && !fake.policies.has(policy) && store.entries.length === 0);
+  const both = await Promise.all([s.run(alice, { task: "slot one" }), s.run(bob, { task: "slot two" })].map((p) => p.catch((e: unknown) => e)));
+  check("right after the fenced cleanup both slots are free (--max-sessions 2 admits two)", both.every((r) => !(r instanceof Error)), both);
+  for (const r of both) if (!(r instanceof Error)) await s.close(r === both[0] ? alice : bob, (r as { sessionId: SessionId }).sessionId);
+  const asked = () => fake.calls.filter((c) => c === `GET /sessions/${opened.sessionId}`).length;
+  const before = asked();
+  await wait(1000);
+  check("once its record is gone, no teardown of the closed session is retried over the next ten sweeps", asked() === before, { before, after: asked() });
+  await s.shutdown();
+  store.release();
+}
+
+async function listingWithoutKnownRunProvesNothing(): Promise<void> {
+  const dir = custodyDir();
+  const first = crashable(dir);
+  const crashed = registry({ maxSessions: 1, leaseMs: 60_000 }, first);
+  const opened = await crashed.run(alice, { task: "recorded, then its run drops out of the listing" });
+  first.release();
+  fake.unlisted.add(opened.runId);
+  const store = openCustody(dir, "test.example.browser-use");
+  const s = registry({ maxSessions: 1, leaseMs: 400 }, store);
+  await wait(1200);
+  check("a run list that does not show the recorded run is not taken as proof: the session stays held and recorded",
+    (await refusal(s.run(bob, { task: "meanwhile" })))?.code === "resource-exhausted" && store.entries.length === 1 && logs.some((l) => l.includes(`does not show run ${opened.runId}`)));
+  fake.unlisted.clear();
+  for (let i = 0; i < 40 && store.entries.length; i++) await wait(100);
+  check("once the listing shows it, the restarted server cancels it, stops the browser and empties the record", store.entries.length === 0 && activeOf(opened.sessionId) === 0);
+  await s.shutdown();
+  store.release();
+  await crashed.shutdown();
+}
+
+async function stopMustReportStopped(): Promise<void> {
+  const s = registry({ maxSessions: 1, leaseMs: 400 });
+  const opened = await s.run(alice, { task: "stop answered but not stopped", allowedDomains: ["example.com"] });
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  fake.stopsLeftActive = 1;
+  const closed = await s.close(alice, opened.sessionId).then(() => undefined, (e: unknown) => (e as Error).message);
+  check("a stop answer that does not say stopped fails the close and keeps the policy and slot",
+    closed?.includes("did not report browser") === true && fake.policies.has(policy) && (await refusal(s.run(bob, { task: "meanwhile" })))?.code === "resource-exhausted", closed);
+  for (let i = 0; i < 40 && fake.policies.has(policy); i++) await wait(100);
+  check("a later stop that reports stopped releases them", !fake.policies.has(policy) && activeOf(opened.sessionId) === 0);
+  await s.shutdown();
 }
 
 async function shutdown(): Promise<void> {
@@ -272,6 +531,17 @@ try {
   await closingSessionsCount();
   await unknownStartKeepsCustody();
   await shutdownKeepsUnresolvedPolicy();
+  await custodyRecordsBeforeAsking();
+  await restartStopsRecordedSession();
+  await restartHoldsUnknownStart();
+  await followUpUnknownKeepsSession();
+  await unconfirmedCancelKeepsSession();
+  await onePendingStartPerSession();
+  await mismatchedAnswersKeepCustody();
+  await foreignSessionNeverCleared();
+  await oldTeardownCannotReleaseNewerStart();
+  await listingWithoutKnownRunProvesNothing();
+  await stopMustReportStopped();
   await shutdown();
   await wrongKey();
   const active = [...fake.browsers.values()].filter((b) => b.active).length;

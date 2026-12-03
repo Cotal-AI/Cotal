@@ -255,7 +255,7 @@ See the [current command contract](cli-integrations.mdx#native-linear-service) f
 
 ```bash
 cotal ext add @cotal-ai/browser-use
-cotal browser-use serve --key-file <path> --endpoint <reverse-dns-name> [--lease <s>] [--max-sessions <n>] [--max-run-cost <usd>] [--model <id>] [--space <s>] [--server <url>]
+cotal browser-use serve --key-file <path> --endpoint <reverse-dns-name> [--lease <s>] [--max-sessions <n>] [--max-run-cost <usd>] [--model <id>] [--release-start <id>] [--space <s>] [--server <url>]
 ```
 
 Serves hosted [Browser Use](https://browser-use.com) browsers as a registered endpoint that granted
@@ -283,14 +283,23 @@ A session whose caller makes no call for `--lease` seconds (default 180) closes:
 cancelled and its browser stopped. An agent must call `status` at least once per lease period while
 a run is going. A caller whose grant is removed can no longer call, so its sessions close the same
 way. A stop that fails is tried again until the browser stops. `--max-sessions` (default 2) limits
-sessions, and a closing session counts until Browser Use confirms its browser stopped.
+sessions, and a closing session counts until Browser Use reports each of its runs ended and its
+browser stopped.
 `--max-run-cost` (default 1) is the USD budget Browser Use enforces on each run, and `--model` picks
 the Browser Use model. Ctrl-C or SIGTERM stops every browser the server opened.
 
+The server records every run start in a custody file in the space's protected state folder before
+it asks Browser Use, and holds a lock on that file while it runs, so a second server for the same
+endpoint and space refuses to start. A start leaves the file only when Browser Use refuses it, or
+reports every run of its session ended and its browser stopped. After a crash, the next server
+stops each recorded session first and counts it until then.
+
 If Browser Use gives no clear answer when a run starts (a timeout or a 5xx), it may have started a
 run and a browser the server cannot name. Browser Use offers no way to look them up and documents no
-limit on how long they last, so that start keeps its session slot until the server stops, and the
-server never deletes its domain policy. A browser whose policy is deleted keeps running with no domain
-limits. The slot is held in memory only: after a restart the server no longer counts it, but the
-policy stays at Browser Use. Shutdown logs each such policy id. Delete it only after Browser Use shows
-no run or browser from that start.
+limit on how long they last. So that start keeps its session slot, across restarts, and the server
+never deletes its domain policy: a browser whose policy is deleted keeps running with no domain
+limits. A session with such a start takes no further run. A recorded session that the key's project
+does not know, as after a key from another project, also stays held. The server logs the start id.
+Once Browser Use shows that every run from that start ended (finished, failed or cancelled), or that
+it never accepted the start, stop the server and start it again with `--release-start <id>`. Then
+delete the start's domain policy in Browser Use if it is still there.

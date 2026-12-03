@@ -5,17 +5,19 @@ import {
   workspaceSecretStore, type MeshTarget,
 } from "@cotal-ai/workspace";
 import { BrowserUseApi, readKeyFile } from "./api.js";
+import { openCustody, type HeldCustody } from "./custody.js";
 import { BrowserUseSessions, type SessionLimits } from "./sessions.js";
 import { assertBrowserUseEndpointName, registerBrowserUseEndpoint, renewalDelayMs, runBrowserUseEndpoint, type BrowserUseRegistration } from "./serve.js";
 import { serveBrowserUseUserAuth } from "./user-auth-serve.js";
 
-export const USAGE = "cotal browser-use serve --key-file <path> --endpoint <reverse-dns-name> [--lease <s>] [--max-sessions <n>] [--max-run-cost <usd>] [--model <id>] [--space <s>] [--server <url>]";
-export const SERVE_FLAGS = ["key-file", "endpoint", "lease", "max-sessions", "max-run-cost", "model", "space", "server"] as const;
+export const USAGE = "cotal browser-use serve --key-file <path> --endpoint <reverse-dns-name> [--lease <s>] [--max-sessions <n>] [--max-run-cost <usd>] [--model <id>] [--release-start <id>] [--space <s>] [--server <url>]";
+export const SERVE_FLAGS = ["key-file", "endpoint", "lease", "max-sessions", "max-run-cost", "model", "release-start", "space", "server"] as const;
 
 interface ServeOptions {
   keyFile: string;
   endpoint: string;
   limits: SessionLimits;
+  releaseStart?: string;
   space?: string;
   server?: string;
 }
@@ -38,6 +40,8 @@ export function serveOptions(args: ParsedArgs): ServeOptions {
   try { if (typeof v.endpoint !== "string") throw new Error(); assertBrowserUseEndpointName(v.endpoint); }
   catch { throw usage("choose --endpoint with a full reverse-DNS endpoint name in a namespace you own"); }
   if (v.model !== undefined && (typeof v.model !== "string" || !/^[a-z0-9][a-z0-9.-]{0,63}$/.test(v.model))) throw usage("--model must be one Browser Use model id, such as bu-fast");
+  if (v["release-start"] !== undefined && (typeof v["release-start"] !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v["release-start"])))
+    throw usage("--release-start takes the run start id the server logged");
   return {
     keyFile: v["key-file"], endpoint: v.endpoint,
     limits: {
@@ -46,6 +50,7 @@ export function serveOptions(args: ParsedArgs): ServeOptions {
       maxRunCostUsd: positive(v["max-run-cost"], "max-run-cost", 1, false),
       ...(typeof v.model === "string" ? { model: v.model } : {}),
     },
+    ...(typeof v["release-start"] === "string" ? { releaseStart: v["release-start"] } : {}),
     ...(typeof v.space === "string" ? { space: v.space } : {}),
     ...(typeof v.server === "string" ? { server: v.server } : {}),
   };
@@ -61,14 +66,30 @@ export async function browserUse(args: ParsedArgs): Promise<void> {
   // A key Browser Use refuses never becomes an advertised endpoint.
   try { await api.activeBrowserCount(); }
   catch (e) { throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `Browser Use did not accept the key: ${(e as Error).message}; nothing was registered`); }
-  const sessions = new BrowserUseSessions(api, opts.limits);
-  if (!auth) {
-    return serveBrowserUseUserAuth({
-      endpoint: opts.endpoint, space: target.space, servers: target.server, tls: target.tlsRequired, sessions,
-      provider: resolveAuthProvider(), store: workspaceSecretStore(target.root), dir: userAuthStateDir(target.root, target.space, { readOnly: true }),
-    });
-  }
-  await serveStatic(target, auth, opts, sessions);
+  const dir = userAuthStateDir(target.root, target.space, { readOnly: true });
+  const custody = openCustody(dir, opts.endpoint);
+  try {
+    if (opts.releaseStart) releaseStart(custody, opts.releaseStart);
+    const sessions = new BrowserUseSessions(api, opts.limits, undefined, custody);
+    if (!auth) {
+      return await serveBrowserUseUserAuth({
+        endpoint: opts.endpoint, space: target.space, servers: target.server, tls: target.tlsRequired, sessions,
+        provider: resolveAuthProvider(), store: workspaceSecretStore(target.root), dir,
+      });
+    }
+    await serveStatic(target, auth, opts, sessions);
+  } finally { custody.release(); }
+}
+
+/** The operator's positive reconciliation of a start serve cannot clear itself: they saw in Browser
+ *  Use that every run from it ended, or that Browser Use never accepted it. A settled start is never
+ *  released by hand, because serve stops its session itself. */
+function releaseStart(custody: HeldCustody, id: string): void {
+  const entry = custody.entries.find((e) => e.id === id);
+  if (!entry) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `the custody record holds no run start ${id}; nothing was released`);
+  if (!entry.pending) throw usage(`run start ${id} got a definite answer; serve stops its session itself, so it is not released by hand`);
+  custody.save(custody.entries.filter((e) => e.id !== id));
+  console.error(`released run start ${id}${entry.policyId ? `; its network policy ${entry.policyId} is still at Browser Use, so delete it there once you are sure` : ""}`);
 }
 
 /** The static issuer of the selected root. User-auth serving never enters this signer path. */

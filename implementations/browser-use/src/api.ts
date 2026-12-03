@@ -131,7 +131,9 @@ export class BrowserUseApi {
       ...(req.networkPolicyId ? { browserSettings: { networkPolicyId: req.networkPolicyId } } : {}),
     };
     const r = record(await this.#call("POST", "/runs", body), "the started run");
-    return { runId: browserUseId(r.id, "the run id"), sessionId: browserUseId(r.sessionId, "the run's session id") };
+    const started = { runId: browserUseId<RunId>(r.id, "the run id"), sessionId: browserUseId<SessionId>(r.sessionId, "the run's session id") };
+    if (req.sessionId && started.sessionId !== req.sessionId) throw new BrowserUseError("malformed", `Browser Use answered a run start in session ${req.sessionId} for session ${started.sessionId}`);
+    return started;
   }
 
   async run(id: RunId): Promise<RunSummary> {
@@ -140,7 +142,34 @@ export class BrowserUseApi {
 
   /** Idempotent upstream: a finished run comes back as it was. */
   async cancelRun(id: RunId): Promise<RunSummary> {
-    return runSummary(await this.#call("POST", `/runs/${id}/cancel`));
+    const run = runSummary(await this.#call("POST", `/runs/${id}/cancel`));
+    if (run.runId !== id) throw new BrowserUseError("malformed", `Browser Use answered the cancel of run ${id} for run ${run.runId}`);
+    return run;
+  }
+
+  /** The session's latest run as this key's project knows it, or null when the project answers 404. */
+  async sessionLatestRun(sessionId: SessionId): Promise<RunId | null> {
+    let body: Record<string, unknown>;
+    try { body = record(await this.#call("GET", `/sessions/${sessionId}`), "the session"); }
+    catch (e) { if (e instanceof BrowserUseError && e.status === 404) return null; throw e; }
+    if (body.sessionId !== sessionId) throw new BrowserUseError("malformed", `Browser Use answered for another session than ${sessionId}`);
+    return browserUseId<RunId>(body.latestRunId, "the session's latest run id");
+  }
+
+  /** Every run of the session with its state, across all pages. */
+  async sessionRuns(sessionId: SessionId): Promise<{ runId: RunId; status: RunState }[]> {
+    const runs: { runId: RunId; status: RunState }[] = [];
+    for (let cursor: string | null = null, first = true; first || cursor; first = false) {
+      const page = record(await this.#call("GET", `/runs?sessionId=${sessionId}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`), "the run list");
+      if (!Array.isArray(page.runs)) throw new BrowserUseError("malformed", "the run list has no runs");
+      for (const run of page.runs.map((r) => runSummary(r))) {
+        if (run.sessionId !== sessionId) throw new BrowserUseError("malformed", `Browser Use's run list for session ${sessionId} shows run ${run.runId} of session ${run.sessionId}`);
+        runs.push({ runId: run.runId, status: run.status });
+      }
+      cursor = page.hasMore === true ? nullableString(page.nextCursor, "the run list cursor") : null;
+      if (page.hasMore === true && !cursor) throw new BrowserUseError("malformed", "the run list says it has more but gives no cursor");
+    }
+    return runs;
   }
 
   /** The session's running browsers. A session has at most one at a time, so one page holds them. */
@@ -160,8 +189,10 @@ export class BrowserUseApi {
     return page.totalItems as number;
   }
 
+  /** Throws unless Browser Use answers with this browser marked stopped. */
   async stopBrowser(id: BrowserId): Promise<void> {
-    await this.#call("PATCH", `/browsers/${id}`, { action: "stop" });
+    const view = record(await this.#call("PATCH", `/browsers/${id}`, { action: "stop" }), "the stopped browser");
+    if (view.id !== id || view.status !== "stopped") throw new BrowserUseError("malformed", `Browser Use did not report browser ${id} stopped`);
   }
 
   /** A policy that blocks every domain except `allow` and its subdomains. */
