@@ -15,7 +15,7 @@ import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
-import { assertStageVerifier, stageExtensions } from "../lib/extension-stage.js";
+import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
 import { connectorConfigDir, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
@@ -617,8 +617,8 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
   // can validate it. A failed update must restore the previously working prefix byte-for-byte.
   const updating = manifest.extensions.some((entry) => entry.pkg === pkg) || existsSync(extensionPackageDir(pkg));
   const staging = !seeding && expectedPkg === undefined && !updating && !existsSync(extensionPackageDir(pkg));
-  const rollbackRoot = updating ? mkdtempSync(join(dirname(liveDir), ".extensions.rollback-")) : undefined;
-  const stageRoot = staging ? mkdtempSync(join(dirname(liveDir), ".extensions.stage-")) : undefined;
+  const rollbackRoot = updating ? createExtensionScratch(dirname(liveDir), "rollback") : undefined;
+  const stageRoot = staging ? createExtensionScratch(dirname(liveDir), "stage") : undefined;
   const rollbackDir = rollbackRoot ? join(rollbackRoot, "extensions") : undefined;
   const stageDir = stageRoot ? join(stageRoot, "cotal", "extensions") : undefined;
   if (stageDir) {

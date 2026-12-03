@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -66,6 +67,26 @@ try {
   try {
     await once(child, "spawn");
     const pid = child.pid!;
+    await cell("W14 legacy Windows selections migrate without moving a held root", () => {
+      const previousConfig = process.env.XDG_CONFIG_HOME!;
+      process.env.XDG_CONFIG_HOME = join(root, "migration");
+      try {
+        const key = createHash("sha256").update(entry).digest("hex");
+        const sets = join(process.env.XDG_CONFIG_HOME, "cotal", "installs", key, "sets");
+        const prior = join(sets, "1.0.0", "cotal");
+        mkdirSync(join(prior, "extensions"), { recursive: true, mode: 0o700 });
+        writeFileSync(join(prior, "extensions", "proof"), "held legacy graph");
+        const record = JSON.stringify({ v: 1, entry, version: "1.0.0", root: prior });
+        writeFileSync(join(sets, "current.json"), record);
+        writeFileSync(join(dirname(prior), "selection.json"), record);
+        assert.equal(workspace.connectorConfigDir(), prior);
+        const migrated = workspace.retainConnectorConfig();
+        assert.equal(basename(dirname(dirname(dirname(migrated)))), key.slice(0, 24));
+        assert.equal(readFileSync(join(migrated, "extensions", "proof"), "utf8"), "held legacy graph");
+        assert.equal(readFileSync(join(sets, "current.json"), "utf8"), record);
+        assert.equal(readFileSync(join(prior, "extensions", "proof"), "utf8"), "held legacy graph");
+      } finally { process.env.XDG_CONFIG_HOME = previousConfig; }
+    });
     await cell("W10 initial selection refusal removes the uncommitted lineage", () => {
       const rename = fs.renameSync;
       let directory: string | undefined;

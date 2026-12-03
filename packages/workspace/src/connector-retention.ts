@@ -308,10 +308,12 @@ function connectorNotes(kept?: ReadonlyMap<string, string>): string[] {
     ownedAncestors(installs);
     for (const key of readdirSync(installs)) {
       const sets = join(installs, key, "sets");
-      if (!/^[a-f0-9]{64}$/.test(key) || sets === dirname(id.path)) continue;
+      const shortKey = process.platform === "win32" && /^[a-f0-9]{24}$/.test(key);
+      if ((!shortKey && !/^[a-f0-9]{64}$/.test(key)) || sets === dirname(id.path) ||
+          (process.platform === "win32" && sets === legacyWindowsSets(id.entry))) continue;
       try {
         const record = readLineage(sets);
-        if (!record || retentionKey(record.entry) !== key || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version) || comparePeerVersions(record.version, id.version) !== -1) continue;
+        if (!record || (shortKey ? windowsRetentionKey(record.entry) : retentionKey(record.entry)) !== key || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version) || comparePeerVersions(record.version, id.version) !== -1) continue;
         const path = join(sets, record.version);
         selectedRoot(record.root, path, selectionDiffers);
         notes.push(keptSetNote(path, `it belongs to a separate installation at ${record.entry.replace(/[\p{Cc}\p{Cf}]/gu, "?")}`, checkBudget, true));
@@ -354,6 +356,7 @@ function retentionEntryKey(logicalEntry: string): string {
   return logicalEntry.replace(/([/\\]pnpm[/\\]dlx[/\\][^/\\]+[/\\])[^/\\]+(?=[/\\]node_modules[/\\])/, "$1*");
 }
 const retentionKey = (entry: string) => createHash("sha256").update(retentionEntryKey(entry)).digest("hex");
+const windowsRetentionKey = (entry: string) => retentionKey(entry).slice(0, 24);
 /** Platforms where connector retention is on. */
 function retentionOs(): boolean {
   return process.platform === "linux" || process.platform === "darwin" || process.platform === "win32";
@@ -374,7 +377,7 @@ function identity(verifiedVersion?: string): { entry: string; version: string; p
   const version = verifiedVersion ?? meta.version;
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
   const entry = retentionEntryKey(execution.logicalEntry);
-  const key = retentionKey(execution.logicalEntry);
+  const key = process.platform === "win32" ? windowsRetentionKey(entry) : retentionKey(entry);
   return { entry, version, path: join(globalConfigDir(), "installs", key, "sets", version) };
 }
 function ownedDirectory(path: string): void {
@@ -511,13 +514,22 @@ function readLineage(sets: string): Selection | undefined {
 }
 
 function previousConfig(id: { entry: string; path: string }, prepare?: (path: string) => void): string | undefined {
-  const sets = dirname(id.path);
-  const record = readLineage(sets);
+  let sets = dirname(id.path);
+  let record = readLineage(sets);
+  if (!record && process.platform === "win32") {
+    // Inherit into the short layout without moving a root that an older process may still use.
+    sets = legacyWindowsSets(id.entry);
+    record = readLineage(sets);
+  }
   if (!record) return;
   const versionDir = join(sets, record.version);
   const mismatch = "invalid previous connector retention selection";
   if (record.entry !== id.entry || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version)) throw new Error(mismatch);
   return selectedRoot(record.root, versionDir, mismatch, prepare);
+}
+
+function legacyWindowsSets(entry: string): string {
+  return join(globalConfigDir(), "installs", retentionKey(entry), "sets");
 }
 
 function rejectLinkedSet(id: { entry: string; version: string; path: string }, refuse: () => never): void {
@@ -583,13 +595,16 @@ function snapshotConfig(path: string | undefined, previous?: string, selectedPat
   const config = dirname(path);
   const base = resolve(globalConfigDir());
   if (sameConfigPath(config, base)) return config;
-  const selected = selectedPath ?? identity()?.path;
+  const id = !selectedPath || process.platform === "win32" ? identity() : undefined;
+  const selected = selectedPath ?? id?.path;
   const generation = dirname(config), version = basename(generation);
-  if (!selected || !sameConfigPath(dirname(generation), dirname(selected)) || (previous !== undefined && version !== previous) ||
+  const sets = selected && (sameConfigPath(dirname(generation), dirname(selected)) ? dirname(selected)
+    : process.platform === "win32" && id && sameConfigPath(dirname(generation), legacyWindowsSets(id.entry)) ? legacyWindowsSets(id.entry) : undefined);
+  if (!sets || (previous !== undefined && version !== previous) ||
       !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) || !/^cotal(?:-[a-f0-9]{16})?$/.test(basename(config))) return;
   if (!lstatSync(base, { throwIfNoEntry: false })) return config;
   resolveRetentionDirectory(base, "the connector config folder");
-  const expected = join(dirname(selected), version, basename(config));
+  const expected = join(sets, version, basename(config));
   let parent = base;
   for (const part of relative(base, expected).split(sep)) {
     parent = join(parent, part);
@@ -601,7 +616,9 @@ function snapshotConfig(path: string | undefined, previous?: string, selectedPat
 
 function updateSnapshot(id: { entry: string; version: string; path: string }): string | undefined {
   // Extension validation temporarily selects its private stage through XDG_CONFIG_HOME.
-  if (basename(dirname(globalConfigDir())) === "config" && basename(dirname(dirname(globalConfigDir()))).startsWith(".extensions.stage-")) return;
+  const parent = dirname(globalConfigDir());
+  if ((basename(parent) === "config" && basename(dirname(parent)).startsWith(".extensions.stage-")) ||
+      (process.platform === "win32" && /^\.s-[A-Za-z0-9]{6}$/.test(basename(parent)))) return;
   if (process.env.COTAL_UPDATE_PARENT !== String(process.ppid)) return;
   const record = readUpdateRecovery();
   if (!record || record.phase !== "replacing" || record.target !== id.version || record.owner?.pid !== process.ppid || !liveUpdateClosureOwner(record) || !record.snapshot) return;
@@ -964,7 +981,7 @@ export function beginConnectorWrite(): boolean {
   const release = claimUpdateClosureAccess();
   try {
     if (process.platform !== "win32" && updateSnapshot(id)) return false;
-    const from = currentConfig(id);
+    const from = currentConfig(id) ?? (process.platform === "win32" && previousConfig(id) ? selectConnectorConfig(id) : undefined);
     if (from === undefined) return false;
     ownedAncestors(id.path);
     ownedDirectory(from);
