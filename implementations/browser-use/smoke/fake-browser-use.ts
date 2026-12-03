@@ -26,6 +26,13 @@ export interface FakeBrowserUse {
   badKey: number;
   /** The next this many stop calls are answered 503 and stop nothing, as an outage would. */
   failStops: number;
+  /** Stop calls wait this long before answering, as a slow provider would. */
+  stopDelayMs: number;
+  /** The next this many run starts create their run and browser, then answer 502: Browser Use
+   *  accepted the start but the reply was lost. */
+  acceptThenFail: number;
+  /** The next this many run starts are answered 429 and start nothing. */
+  refuseStarts: number;
   close(): Promise<void>;
 }
 
@@ -34,7 +41,7 @@ const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 export async function startFakeBrowserUse(key: string): Promise<FakeBrowserUse> {
   const fake = {
     runs: new Map<string, FakeRun>(), browsers: new Map<string, FakeBrowser>(), policies: new Map<string, string[]>(),
-    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0,
+    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0, stopDelayMs: 0, acceptThenFail: 0, refuseStarts: 0,
   };
   const server = createServer((req, res) => void answer(fake, key, req, res));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -81,6 +88,7 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string
   }
   const browser = segments[0] === "browsers" ? fake.browsers.get(segments[1] ?? "") : undefined;
   if (req.method === "PATCH" && browser && body.action === "stop") {
+    if (fake.stopDelayMs) await new Promise((r) => setTimeout(r, fake.stopDelayMs));
     if (fake.failStops > 0) { fake.failStops--; return send(503, { detail: "service unavailable" }); }
     browser.active = false;
     fake.stops.push(browser.id);
@@ -100,6 +108,7 @@ async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string
 
 function startRun(fake: Omit<FakeBrowserUse, "local" | "close">, body: Record<string, unknown>, send: (status: number, body?: unknown) => void): void {
   fake.runBodies.push(body);
+  if (fake.refuseStarts > 0) { fake.refuseStarts--; return send(429, { detail: "too many concurrent active sessions" }); }
   const sessionId = typeof body.sessionId === "string" ? body.sessionId : randomUUID();
   const prior = [...fake.runs.values()].filter((r) => r.sessionId === sessionId);
   if (body.sessionId !== undefined && !prior.length) return send(404, { detail: "session not found" });
@@ -110,6 +119,7 @@ function startRun(fake: Omit<FakeBrowserUse, "local" | "close">, body: Record<st
     const id = randomUUID();
     fake.browsers.set(id, { id, sessionId, active: true, liveUrl: `https://live.browser-use.invalid/?token=${id}` });
   }
+  if (fake.acceptThenFail > 0) { fake.acceptThenFail--; return send(502, { detail: "bad gateway" }); }
   send(200, { id: run.id, status: "queued", model: "bu-fast", sessionId, workspaceId: randomUUID(), eventsUrl: `/runs/${run.id}/events` });
 }
 

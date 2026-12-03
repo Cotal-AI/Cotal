@@ -27,6 +27,12 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const limits = (over: Partial<SessionLimits> = {}): SessionLimits => ({ leaseMs: 60_000, maxSessions: 2, maxRunCostUsd: 1, model: "bu-fast", ...over });
 const registry = (over: Partial<SessionLimits> = {}) => new BrowserUseSessions(new BrowserUseApi(KEY), limits(over), (line) => logs.push(line));
 
+/** A Browser Use error as the endpoint error the contract would answer with. */
+const asEnvelope = (e: unknown): never => {
+  if (e instanceof BrowserUseError) throw new EpEnvelopeError("unavailable", e.message, undefined, e.outcome);
+  throw e;
+};
+
 /** The endpoint error a refused command rejects with, or undefined when it succeeded. */
 async function refusal(p: Promise<unknown>): Promise<{ code: string; outcome?: string; message: string } | undefined> {
   try { await p; return undefined; }
@@ -173,6 +179,65 @@ async function shutdownStopsQueued(): Promise<void> {
   check("shutdown stops a browser whose failed lapse teardown is still queued (1 of 1)", failed() && stopped === 1 && stopCalls() === 2 && stops() === 1 && !browser.active, { stopped, calls: stopCalls(), stops: stops() });
 }
 
+async function closingSessionsCount(): Promise<void> {
+  const s = registry({ maxSessions: 1, leaseMs: 1000 });
+  const opened = await s.run(alice, { task: "closed during an outage" });
+  const { browser, stops } = browserOf(opened.sessionId);
+  fake.failStops = 1;
+  const closed = await refusal(s.close(alice, opened.sessionId).catch(asEnvelope));
+  const runs = fake.runBodies.length;
+  const queued = await refusal(s.run(bob, { task: "while the first browser still runs" }));
+  check("a session whose failed teardown is queued still counts against --max-sessions 1", closed !== undefined && browser.active && queued?.code === "resource-exhausted" && fake.runBodies.length === runs, { closed, queued });
+  const stopped = () => logs.some((l) => l.startsWith(`session ${opened.sessionId}: a retried teardown stopped 1`));
+  for (let i = 0; i < 50 && !stopped(); i++) await wait(100);
+  const freed = await s.run(bob, { task: "after the stop is confirmed" });
+  check("the slot frees only once the retried stop is confirmed", stopped() && stops() === 1 && !browser.active && freed.sessionId !== opened.sessionId);
+  fake.stopDelayMs = 400;
+  // close counts the session as retiring before its first upstream call, so no wait is needed.
+  const closing = s.close(bob, freed.sessionId);
+  const during = await refusal(s.run(alice, { task: "while a stop is in flight" }));
+  check("a session whose stop is still in flight counts against --max-sessions 1", during?.code === "resource-exhausted", during);
+  await closing;
+  fake.stopDelayMs = 0;
+  check("after the in-flight stop answers, the slot is free again", (await refusal(s.run(alice, { task: "after it answered" }))) === undefined);
+  await s.shutdown();
+}
+
+async function unknownStartKeepsCustody(): Promise<void> {
+  const s = registry({ maxSessions: 1, leaseMs: 1000, browserLifetimeMs: 1500 });
+  fake.refuseStarts = 1;
+  const policiesBefore = fake.policies.size;
+  const definite = await refusal(s.run(alice, { task: "refused by Browser Use", allowedDomains: ["example.com"] }).catch(asEnvelope));
+  check("a start Browser Use refuses (429) deletes its policy and frees its slot at once",
+    definite?.outcome === "not-executed" && fake.policies.size === policiesBefore && (await refusal(s.run(bob, { task: "next" }).then((r) => s.close(bob, r.sessionId)))) === undefined, definite);
+  fake.acceptThenFail = 1;
+  const unknown = await refusal(s.run(alice, { task: "reply lost", allowedDomains: ["example.com"] }).catch(asEnvelope));
+  const orphan = [...fake.browsers.values()].find((b) => b.active)!;
+  const policy = fake.runBodies.at(-1)?.browserSettings as { networkPolicyId?: string } | undefined;
+  check("a start whose reply is lost is reported as an unknown outcome", unknown?.outcome === "unknown" && orphan !== undefined, unknown);
+  check("the unresolved start keeps its domain policy while its browser may run", policy?.networkPolicyId !== undefined && fake.policies.has(policy.networkPolicyId) && !fake.deletedPolicies.includes(policy.networkPolicyId));
+  const runs = fake.runBodies.length;
+  const held = await refusal(s.run(bob, { task: "while the unknown start is held" }));
+  check("the unresolved start counts against --max-sessions 1", held?.code === "resource-exhausted" && fake.runBodies.length === runs, held);
+  orphan.active = false; // Browser Use ends the browser by its lifetime.
+  const released = () => logs.some((l) => l.includes(`policy ${policy?.networkPolicyId}`) && l.includes("released"));
+  for (let i = 0; i < 40 && !released(); i++) await wait(100);
+  check("after the browser lifetime bound the policy is deleted and the slot freed", released() && fake.deletedPolicies.includes(policy!.networkPolicyId!) && (await refusal(s.run(bob, { task: "after the bound" }))) === undefined);
+  await s.shutdown();
+}
+
+async function shutdownKeepsUnresolvedPolicy(): Promise<void> {
+  const s = registry({ maxSessions: 2, browserLifetimeMs: 60_000 });
+  fake.acceptThenFail = 1;
+  await refusal(s.run(alice, { task: "reply lost before shutdown", allowedDomains: ["example.com"] }).catch(asEnvelope));
+  const orphan = [...fake.browsers.values()].find((b) => b.active)!;
+  const policy = (fake.runBodies.at(-1)?.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  await s.shutdown();
+  check("shutdown keeps the policy of a start it cannot account for, and logs it", fake.policies.has(policy) && logs.some((l) => l.includes(policy) && l.includes("kept")));
+  orphan.active = false;
+  fake.policies.delete(policy);
+}
+
 async function shutdown(): Promise<void> {
   const s = registry({ maxSessions: 3 });
   await s.run(alice, { task: "one" });
@@ -201,6 +266,9 @@ try {
   await leaseExpiry();
   await failedTeardownRetried();
   await shutdownStopsQueued();
+  await closingSessionsCount();
+  await unknownStartKeepsCustody();
+  await shutdownKeepsUnresolvedPolicy();
   await shutdown();
   await wrongKey();
   const active = [...fake.browsers.values()].filter((b) => b.active).length;

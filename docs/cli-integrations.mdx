@@ -283,5 +283,11 @@ A session whose caller makes no call for `--lease` seconds (default 180) closes:
 cancelled and its browser stopped. An agent must call `status` at least once per lease period while
 a run is going. A caller whose grant is removed can no longer call, so its sessions close the same
 way. A stop that fails is tried again until the browser stops. `--max-sessions` (default 2) limits
-open sessions, `--max-run-cost` (default 1) is the USD budget Browser Use enforces on each run, and
-`--model` picks the Browser Use model. Ctrl-C or SIGTERM stops every browser the server opened.
+sessions, and a closing session counts until Browser Use confirms its browser stopped.
+`--max-run-cost` (default 1) is the USD budget Browser Use enforces on each run, and `--model` picks
+the Browser Use model. Ctrl-C or SIGTERM stops every browser the server opened.
+
+If Browser Use gives no clear answer when a run starts (a timeout or a 5xx), it may have opened a
+browser the server cannot name. That start keeps its session slot and its domain policy for 4 hours
+and 5 minutes, the longest a Browser Use browser lives. A shutdown in that window leaves the policy in
+place and logs its id and the time after which it is safe to delete.
