@@ -7,8 +7,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { NativeActionOutput } from "@cotal-ai/core";
-import { call, cell, idle, nativeRead, nativeUnavailable, notServed, steerKey, token, turnFor, until, type Cell, type CellResult, type PiRead, type SeatProbe } from "./cells.js";
+import { AGENT_CONTRACTS, type ModelChoicesOutput, type NativeActionOutput } from "@cotal-ai/core";
+import { call, cell, idle, nativeRead, nativeUnavailable, notServed, runStarts, steerKey, token, turnFor, until, type Cell, type CellResult, type PiRead, type SeatProbe } from "./cells.js";
 import { codexExtensionCursorProof } from "./codex-extension-cells.js";
 import { codexSubagentProof } from "./codex-subagent-cells.js";
 
@@ -29,6 +29,7 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
       const expected = checkpointsExpected(ctx.codexVersion) ? KINDS.replace("history,", "history,checkpoints,") : KINDS;
       const ok = kinds === expected && writable === "sessions" && served?.nativeControls === true && served.nativeActions === true &&
         again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data);
+      if (ok && p.providerSaw && checkpointsExpected(ctx.codexVersion)) return codexModelsProof(p, ctx, catalog.data.runtime.id);
       return cell(16, "native discovery", ok ? "pass" : "fail", `catalog ${kinds}; writable ${writable || "none"}; presence nativeControls ${served?.nativeControls}, nativeActions ${served?.nativeActions}; second owner connection identical ${again.ok && JSON.stringify(again.data) === JSON.stringify(catalog.data)}`);
     } finally { await other.close(); }
   }],
@@ -82,6 +83,29 @@ export const CODEX_NATIVE_CELLS: Readonly<Record<number, readonly [string, Cell]
   }],
   24: ["Codex native reads fence a stale runtime, revision and cursor; the seat renames its own session once", async (p, ctx) => codexFenceProof(p, ctx)],
 };
+
+async function codexModelsProof(p: SeatProbe, ctx: Parameters<Cell>[1], runtime: string): Promise<CellResult> {
+  const name = "native discovery and live model choices";
+  const at = Date.now(), frames = p.frames().length;
+  const model = "gpt-6.2-astra", effort = "medium", query = ` ${model.toUpperCase()} `;
+  const first = await call<ModelChoicesOutput>(p, "model-choices", { query });
+  if (!first.ok) return cell(16, name, "fail", `model-choices refused: ${first.code}`);
+  const row = first.data.items[0];
+  const listed = first.data.items.length === 1 && row?.model === model && row.variants.includes(effort) && !first.data.more;
+  const closed = AGENT_CONTRACTS["model-choices"].output.validate(first.data) && !JSON.stringify(first.data).includes(ctx.cwd);
+  const empty = await call<ModelChoicesOutput>(p, "model-choices", { query: "absent-fixture-model" });
+  const other = await ctx.connectOwner();
+  let agrees: boolean;
+  try {
+    const again = await call<ModelChoicesOutput>({ ...p, mesh: other }, "model-choices", { query });
+    agrees = again.ok && JSON.stringify(again.data) === JSON.stringify(first.data);
+  } finally { await other.close(); }
+  const denied = await ctx.nativeObserverRefused?.(p.seat, first.data.runtime.id, "model-choices");
+  const quiet = p.providerSaw?.(at).length === 0 && runStarts(p, frames).length === 0;
+  const pinned = runtime === first.data.runtime.id;
+  const ok = listed && closed && agrees && empty.ok && empty.data.items.length === 0 && denied !== false && quiet && pinned;
+  return cell(16, name, ok ? "pass" : "fail", `listed ${listed}; closed ${closed}; second owner ${agrees}; empty ${empty.ok && !empty.data.items.length}; observer refused ${denied}; quiet ${quiet}; pinned ${pinned}`);
+}
 
 async function codexTaskCursorProof(p: SeatProbe, ctx: Parameters<Cell>[1]): Promise<CellResult> {
   const name = "native task cursor";
