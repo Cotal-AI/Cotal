@@ -184,10 +184,10 @@ async function settings(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     !settings.items.some((r) => r.setting === "auto-compaction");
   if (!ok) return result(22, name, "fail", "read-only account, rules, auto-update, or omitted compaction did not match the fixture");
   const disabled = await compactionPreference(ctx, false);
-  const enabled = ctx.openCode243 ? await compactionPreference(ctx, true) : undefined;
-  const matched = disabled === (ctx.openCode243 ? false : "absent") && (!ctx.openCode243 || enabled === true);
+  const enabled = await compactionPreference(ctx, true);
+  const matched = disabled === false && enabled === true;
   return result(22, name, matched ? "pass" : "fail",
-    `omitted compaction absent; explicit false ${disabled}; explicit true ${enabled ?? "not run"}; read-only account, rules and auto-update preserved`);
+    `omitted compaction absent; explicit false ${disabled}; explicit true ${enabled}; read-only account, rules and auto-update preserved`);
 }
 
 async function compactionPreference(ctx: RunCtx, auto: boolean): Promise<boolean | string> {
@@ -207,7 +207,7 @@ async function compactionPreference(ctx: RunCtx, auto: boolean): Promise<boolean
       const row = view.items.find(r => r.setting === "auto-compaction");
       if (!row) return "absent";
       if (row.scope !== "session" || row.editable || row.actions.length || typeof row.value !== "boolean") return "invalid row";
-      if (!auto && row.value === false && ctx.openCode243) {
+      if (!auto && row.value === false) {
         const failed = await settingsRefresh(p, path, config(true));
         if (failed) return failed;
       }
