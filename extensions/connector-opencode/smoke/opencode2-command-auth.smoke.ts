@@ -191,6 +191,39 @@ async function checkNativePluginStatus(): Promise<void> {
 }
 await checkNativePluginStatus();
 
+async function checkNativeSkillNames(): Promise<void> {
+  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
+    let name = "Review Assistant";
+    const { dispatcher } = opencodeNative2({
+      api: async <T>(path: string): Promise<T> => {
+        if (path === "/api/plugin") return { data: [] } as T;
+        if (path !== "/api/skill") throw new Error("unexpected native read");
+        return { data: [
+          { id: "stored-skill", name, path: "/private/skill/SKILL.md", content: "private skill body" },
+          { id: "unsafe-label", name: "https://private.invalid/skill" },
+          { id: "long-label", name: "a".repeat(121) },
+          { id: "/private/native-id", name: "/private/native-label" },
+        ] } as T;
+      },
+      version, signal: new AbortController().signal, profileOwned: false,
+      session: () => undefined, sessionReady: async () => undefined, running: () => false,
+    });
+    const query = { kind: "extensions", limit: 20 } as const;
+    const first = await dispatcher.read(query);
+    check(`${version}: plain skill labels replace storage IDs without exposing paths, URLs or content`,
+      first.items.map(row => row.title).join("|") === "Review Assistant|Skill|long-label|unsafe-label" &&
+      first.items.every(row => !row.actions.length) && !JSON.stringify(first.items).includes("private") &&
+      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
+    name = "Résumé Helper";
+    const updated = await dispatcher.read(query);
+    const before = first.items.find(row => row.title === "Review Assistant");
+    const after = updated.items.find(row => row.title === name);
+    check(`${version}: changing a reported skill label keeps its opaque ID and changes the view snapshot`,
+      before !== undefined && after?.id === before.id && updated.snapshot !== first.snapshot);
+  }
+}
+await checkNativeSkillNames();
+
 async function checkNativeGoal(): Promise<void> {
   const sessionId = "ses_private_native_fixture";
   let current = sessionId, changeSession = false;

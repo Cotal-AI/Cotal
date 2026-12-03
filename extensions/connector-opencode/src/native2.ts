@@ -186,11 +186,14 @@ function mcpState(value: unknown): NativeRows["mcp"]["connection"] {
   }
 }
 
+const SKILL_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
+
 function extensions(header: Header, plugins: unknown, skills: unknown): NativeRows["extensions"][] {
   const project = array(object(skills).data).map((value): NativeRows["extensions"] => {
-    const { id } = object(value);
+    const { id, name } = object(value);
     const key = identity(id);
-    return { ...header("extensions", `skill:${key}`, safeName(key) ?? "Skill", "project"), category: "skill" };
+    const title = typeof name === "string" && SKILL_LABEL.test(name) ? name : safeName(key) ?? "Skill";
+    return { ...header("extensions", `skill:${key}`, title, "project"), category: "skill" };
   });
   const runtime = array(object(plugins).data).map((value): NativeRows["extensions"] => {
     const { id, state, source } = object(value);
