@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import {
   CommandFailure,
+  assertConnectorWriteGeneration,
   claimUpdateClosureAccess,
   waitForUpdateClosure,
   waitForLocalLaunchClosure,
@@ -211,6 +212,7 @@ async function reconcile(mode: Mode, automatic = false, resumeFirstSeed = false,
 }
 
 async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean): Promise<ReconcileResult> {
+  assertConnectorWriteGeneration();
   const generation = seedGeneration();
   const downgrade = seedDowngradeRefusal(generation);
   if (downgrade) throw downgrade;
