@@ -132,9 +132,10 @@ Hermes uses the same native cell numbers, on a managed profile:
 22. A seat launched with `askPermissions` reads its approval mode as `manual` and read-only. `/yolo`, `/YOLO@cotal`, `/approve always` and `/memory approval off` turns are refused, the mode is unchanged, and the next dangerous command still asks. Managed Hermes 0.19.0 reports automatic context compression after the first fixture turn and reflects a disabled setting only after the next turn applies it. Neither settings read starts a turn.
 23. Managed Hermes 0.19.0 reads an empty Tasks view without a model request. The scripted provider starts a real background delegation. The owner sees its running and completed state under the same opaque id, without its goal or actions. Other versions refuse Tasks.
 24. A stale runtime is refused. Archiving the current session is locked, and a slash title is refused. Two owner connections send one rename with one key: one applies, the other is refused, and the second owner reads the title back. The profile's `state.db`, read with sqlite, shows exactly that session renamed. Archive and unarchive land on that session alone.
+28. Managed Hermes 0.19.0 on Linux answers live model search from its custom endpoint. The signed result matches the gateway's model and effort list, and a second owner agrees. The observer is refused and browsing starts no inference.
 
 ```sh
-COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24 packages/workspace/smoke/live-conformance/run.sh
+COTAL_LIVE_STATIC_AUTH=1 COTAL_LIVE_HARNESSES=hermes COTAL_LIVE_CELLS=16,17,18,19,20,21,22,23,24,28 packages/workspace/smoke/live-conformance/run.sh
 ```
 
 ## The scripted provider
