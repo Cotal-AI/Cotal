@@ -20,6 +20,11 @@ if (process.env.COTAL_TEST_REAL_SERVICE !== "1" || (!disposableLinux && (process
 const packageRoot = process.env.COTAL_TEST_PACKAGE_ROOT ? resolve(process.env.COTAL_TEST_PACKAGE_ROOT) : fileURLToPath(new URL("..", import.meta.url));
 const cli = join(packageRoot, "dist", "cotal.js");
 const installedImport = name => pathToFileURL(join(packageRoot, "dist", "daemon", name)).href;
+if (process.platform === "darwin") {
+  // The CLI install fixture supplies the same login-shell PATH the desktop bridge sends to install.
+  const { discoverDesktopApplicationPath } = await import(installedImport("desktop-path.js"));
+  process.env.PATH = (await discoverDesktopApplicationPath()).path;
+}
 const coreRoot = join(packageRoot, "node_modules", "@cotal-ai", "core");
 const coreManifest = JSON.parse(readFileSync(join(coreRoot, "package.json"), "utf8"));
 assert.equal(coreManifest.name, "@cotal-ai/core");
