@@ -213,12 +213,20 @@ const file = join(home, "hosted.json");
 writeFileSync(file, JSON.stringify(bundle()));
 const userRoot = projectRoot("hosted-root");
 const emptyInventory = await run(["space", "--plain"]);
-const registrationTemplate = /^[ \t]*(cotal space add <name> --server <url>[^\n]*?)[ \t]{2,}Register an existing broker/m;
+const registrationTemplate = /^[ \t]*(\S.*? space add <name> --server <url>[^\n]*?)[ \t]{2,}Register an existing broker/m;
 const emptyCommand = registrationTemplate.exec(emptyInventory.stdout)?.[1];
-const outsideCommand = "cotal space add <name> --server <url> --root <dir>";
+const outsideCommand = " space add <name> --server <url> --root <dir>";
 check("empty inventory outside a project names the required root and which folder to use",
-  emptyInventory.status === 0 && emptyCommand === outsideCommand &&
+  emptyInventory.status === 0 && emptyCommand?.endsWith(outsideCommand) === true &&
     emptyInventory.stdout.includes("any existing folder for an open space") && emptyInventory.stdout.includes(".cotal/auth"), shown(emptyInventory));
+// Its Next rows carry the launcher this CLI runs from, which works from any folder with no global cotal.
+const printedLauncher = emptyCommand?.endsWith(outsideCommand) ? emptyCommand.slice(0, -outsideCommand.length) : undefined;
+const launcherRead = printedLauncher === undefined ? undefined
+  : spawnSync("sh", ["-c", `${printedLauncher} space --plain`], { cwd: mkdtempSync(join(home, "elsewhere-")), env: runEnv, encoding: "utf8", timeout: 120_000 });
+check("empty inventory's Next commands use one launcher that runs from another folder",
+  launcherRead?.status === 0 && /No spaces registered\./.test(launcherRead.stdout) &&
+    emptyInventory.stdout.includes(`${printedLauncher} login`) && emptyInventory.stdout.includes(`${printedLauncher} setup`) &&
+    emptyInventory.stdout.includes(`\`${printedLauncher} login\``), { printedLauncher, launcherRead, inventory: shown(emptyInventory) });
 recordMesh({ space: "keep", server: DEAD, root, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
 setCurrent("keep");
 
@@ -298,11 +306,11 @@ for (const origin of ["manual", "up"] as const) {
   const outside = await run(["space", "--plain"]);
   const inside = await run(["space", "--plain"], {}, root);
   check("nonempty inventory names --root only when the project cannot be inferred",
-    outside.status === 0 && registrationTemplate.exec(outside.stdout)?.[1] === outsideCommand &&
-    inside.status === 0 && registrationTemplate.exec(inside.stdout)?.[1] === "cotal space add <name> --server <url>", { outside: shown(outside), inside: shown(inside) });
-  if (!emptyCommand) throw new Error(`inventory printed no registration command: ${emptyInventory.stdout}`);
+    outside.status === 0 && registrationTemplate.exec(outside.stdout)?.[1] === `${printedLauncher}${outsideCommand}` &&
+    inside.status === 0 && registrationTemplate.exec(inside.stdout)?.[1] === `${printedLauncher} space add <name> --server <url>`, { outside: shown(outside), inside: shown(inside) });
+  if (!emptyCommand || printedLauncher === undefined) throw new Error(`inventory printed no registration command: ${emptyInventory.stdout}`);
   const args: Record<string, string> = { "<name>": "open1", "<url>": LIVE, "<dir>": root };
-  const added = await json(emptyCommand.split(" ").slice(1).map((arg) => args[arg] ?? arg));
+  const added = await json(emptyCommand.slice(printedLauncher.length + 1).split(" ").map((arg) => args[arg] ?? arg));
   const r = added.env?.result;
   check("an open broker is added: ok, verified, not a replacement", added.status === 0 && added.env?.outcome === "ok" && r?.kind === "space-added" && r.verified === true && r.replaced === false, shown(added));
   check("its record is the space show detail: open, manual, reachable", r?.space?.space === "open1" && r.space.mode === "open" && r.space.origin === "manual" && r.space.check === "reachable" && r.space.root === root, r?.space);
