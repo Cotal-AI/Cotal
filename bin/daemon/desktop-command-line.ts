@@ -88,7 +88,9 @@ function inside(path: string, root: string): boolean {
 export function launcherFolders(home: string, pathEnv: string): string[] {
   const folders = new Set<string>();
   for (const dir of [join(home, ".local", "bin"), ...pathEnv.split(":").filter(entry => entry.startsWith("/"))]) {
-    try { folders.add(realpathSync.native(dir)); } catch (error) {
+    // The kernel's own search check on the entry as PATH spells it: libc realpath can resolve
+    // `locked/../bin` that the kernel refuses to search.
+    try { accessSync(dir, constants.X_OK); folders.add(realpathSync.native(dir)); } catch (error) {
       if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
   }

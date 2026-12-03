@@ -169,10 +169,10 @@ try {
     mkdirSync(join(locked, "bin"), { recursive: true });
     execFileSync("chmod", ["000", locked]);
     try {
-      const result = adoptInstallerCommands(dir, app, undefined, `${join(locked, "bin")}:${root}/link/../bin`);
+      const result = adoptInstallerCommands(dir, app, undefined, `${join(locked, "bin")}:${locked}/../bin:${root}/link/../bin`);
       assert.deepEqual(result.launchers.map(item => item.state === "app" ? "" : item.launcher), [join(root, "deep", "bin", "cotal")]);
       assert.equal(readlinkSync(join(root, "deep", "bin", "cotal")), app);
-      assert.ok(lstatSync(join(root, "bin", "cotal")).isFile(), "the lexically tidied folder is not touched");
+      assert.ok(lstatSync(join(root, "bin", "cotal")).isFile(), "neither a lexically tidied folder nor one the kernel refuses is touched");
     } finally { execFileSync("chmod", ["700", locked]); }
     cases++;
   }
