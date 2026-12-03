@@ -1,0 +1,173 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import "@cotal-ai/core";
+import { emitSentinel } from "@cotal-ai/smoke-kit";
+
+const native = process.platform === "win32";
+const root = mkdtempSync(join(homedir(), "connector-retention-win32-"));
+const entry = join(realpathSync.native(root), "node_modules", "cotal-ai", "dist", "cotal.js");
+const start = "134098765432100000";
+const boot = 42;
+let passed = 0;
+let failed = 0;
+
+async function cell(name: string, run: () => void | Promise<void>): Promise<void> {
+  try { await run(); console.log(`PASS ${name}`); passed++; }
+  catch (error) { console.error(`FAIL ${name}`, error); failed++; }
+}
+
+try {
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, "// installed fixture\n");
+  const metadata = join(dirname(dirname(entry)), "package.json");
+  writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.0","bin":{"cotal":"./dist/cotal.js"}}');
+  for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+  process.env.COTAL_HOME = join(root, "home");
+  process.env.XDG_CONFIG_HOME = join(root, "config");
+  Object.defineProperty(globalThis, Symbol.for("cotal.execution.identity"), { value: Object.freeze({ logicalEntry: entry, loadedEntry: entry }) });
+
+  let unreadable: "boot" | "start" | undefined;
+  let writable: string | undefined;
+  if (!native) {
+    // Keep the installed workspace entry points, locks, copies, and child process real on Linux.
+    // Substitute the Windows system queries and leave the ACL walk itself in production code.
+    const Module = (await import("node:module")).default as unknown as { _load(id: string, ...args: unknown[]): unknown };
+    const load = Module._load;
+    Module._load = function (id, ...args) {
+      if (!id.endsWith("creation.node")) return load.call(this, id, ...args);
+      return {
+        bootId: () => { if (unreadable === "boot") throw new Error("unreadable boot"); return boot; },
+        creationToken: (pid: number) => unreadable === "start" && pid !== process.pid ? undefined : start,
+        pinProcess: (pid: number) => {
+          if (unreadable === "start" && pid !== process.pid) throw new Error("unreadable process");
+          return { token: start, exited: () => false, close() {} };
+        },
+        userSid: () => "self",
+        securityInfo: (path: string) => ({ owner: "self", directory: true, reparse: false, dacl: path === writable ? [{ sid: "other", type: 0, flags: 0, mask: 2 }] : [] }),
+        processTree() {}, systemId() {}, accounting() {}, drain() {}, launch() {}, rootExit() {}, jobProcesses() {}, inJob() {}, terminate() {},
+      };
+    };
+    Object.defineProperty(process, "platform", { value: "win32" });
+  }
+  const workspace = await import("../src/connector-retention.js");
+  const { win32ProcessBinding } = await import("../src/win32-process.js");
+  const { processStartToken } = await import("../src/advisory-lock.js");
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+  const exited = once(child, "exit");
+  try {
+    await once(child, "spawn");
+    const pid = child.pid!;
+    const seed = () => {
+      const selected = workspace.retainConnectorConfig();
+      mkdirSync(join(selected, "extensions"), { recursive: true });
+      writeFileSync(join(selected, "extensions", "proof"), "original");
+      return selected;
+    };
+    const mutate = () => workspace.withConnectorWrite(async () => {
+      const copy = workspace.connectorConfigDir();
+      writeFileSync(join(copy, "extensions", "proof"), "new");
+      return copy;
+    });
+    const contents = (path: string) => readFileSync(join(path, "extensions", "proof"), "utf8");
+    const reserve = (name: string, selected: string) => {
+      const hold = workspace.retainConnectorSeat("smoke", name);
+      assert.equal(hold.active, true);
+      hold.launched(pid);
+      const directory = join(dirname(selected), "holders");
+      for (const file of readdirSync(directory)) {
+        const path = join(directory, file);
+        const record = JSON.parse(readFileSync(path, "utf8"));
+        if (record.agent === name) return { hold, record, path };
+      }
+      throw new Error("seat holder was not recorded");
+    };
+    await cell("W1 repair publishes a sibling and keeps the live seat's original", async () => {
+      const selected = seed();
+      const { record, hold } = reserve("live", selected);
+      const binding = win32ProcessBinding();
+      assert.deepEqual(record.custody, { pid, start: binding.creationToken(pid), boot: String(binding.bootId()) });
+      const copy = await mutate();
+      assert.equal(dirname(copy), dirname(selected));
+      assert.notEqual(copy, selected);
+      assert.equal(contents(selected), "original");
+      assert.equal(contents(copy), "new");
+      assert.equal(workspace.connectorConfigDir(), copy);
+      hold.ended();
+      await mutate();
+      assert.equal(existsSync(selected), false);
+    });
+    await cell("W2 known PID reuse and a known different boot permit prune", async () => {
+      for (const field of ["start", "boot"] as const) {
+        const selected = seed();
+        const { record, path } = reserve(field, selected);
+        record.custody[field] = String(BigInt(record.custody[field]) - 1n);
+        writeFileSync(path, JSON.stringify(record));
+        await mutate();
+        assert.equal(existsSync(selected), false, field);
+      }
+    });
+    await cell("W3 missing custody and unreadable process or boot keep the root", async () => {
+      for (const missing of native ? ["record", "pid"] : ["record", "start", "boot"]) {
+        const selected = seed();
+        const { record, path, hold } = reserve(String(missing), selected);
+        if (missing === "record") delete record.custody.boot;
+        else if (missing === "pid") record.custody.pid = 2147483647;
+        else {
+          unreadable = missing as "start" | "boot";
+          const other = missing === "start" ? "boot" : "start";
+          record.custody[other] = String(BigInt(record.custody[other]) - 1n);
+        }
+        writeFileSync(path, JSON.stringify(record));
+        try { await mutate(); assert.equal(contents(selected), "original", String(missing)); }
+        finally { unreadable = undefined; hold.ended(); }
+      }
+    });
+    await cell("W4 inherited update gets a new set and keeps live predecessor", () => {
+      const selected = seed();
+      const { hold } = reserve("predecessor", selected);
+      writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.1","bin":{"cotal":"./dist/cotal.js"}}');
+      try {
+        workspace.prepareConnectorConfigForUpdate();
+        workspace.inheritConnectorConfig();
+        const next = workspace.connectorConfigDir();
+        assert.equal(dirname(next), join(dirname(dirname(selected)), "1.0.1"));
+        assert.equal(contents(next), "original");
+        workspace.pruneRetainedConnectorConfig([]);
+        assert.equal(contents(selected), "original");
+      } finally { hold.ended(); }
+    });
+    await cell("W5 a writable retained root is refused before a write", () => {
+      const selected = seed();
+      const users = "*S-1-5-32-545";
+      if (native) execFileSync("icacls", [selected, "/grant", `${users}:(M)`]);
+      else writable = selected;
+      try { assert.throws(() => workspace.beginConnectorWrite(), /lets another account write/); }
+      finally {
+        writable = undefined;
+        if (native) execFileSync("icacls", [selected, "/remove:g", users]);
+      }
+      assert.equal(contents(selected), "original");
+    });
+    await cell("W6 the Windows advisory lock token is still undefined", () => {
+      assert.equal(processStartToken(pid), undefined);
+    });
+    await cell("W7 a process keeps its imported root when it writes a different copy", async () => {
+      const selected = seed();
+      assert.equal(workspace.pinConnectorConfig(), selected);
+      const copy = await mutate();
+      assert.notEqual(copy, selected);
+      assert.equal(workspace.connectorConfigDir(), selected);
+      assert.equal(contents(selected), "original");
+      assert.equal(contents(copy), "new");
+    });
+  } finally { child.kill(); await exited; }
+} finally {
+  if (!native) Object.defineProperty(process, "platform", { value: "linux" });
+  rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+}
+emitSentinel({ passed, failed });
+if (failed) process.exitCode = 1;

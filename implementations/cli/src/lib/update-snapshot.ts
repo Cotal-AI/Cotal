@@ -54,6 +54,15 @@ export function snapshotUpdateClosure(existing?: string): UpdateSnapshot {
     path,
     restore() {
       if (restored) throw new Error("update snapshot was already restored");
+      // On Windows a retained snapshot is only a source for the new copy. The old
+      // root is still in place and may be in use; never move its connectors away.
+      if (process.platform === "win32" && resolve(config) !== resolve(globalConfigDir())) {
+        const recovery = readUpdateRecovery();
+        if (!recovery || recovery.snapshot !== path || updateSnapshotConfig(recovery) !== config || recovery.renames)
+          throw new Error("update snapshot does not match its recovery journal");
+        restored = true;
+        return;
+      }
       // Keep the lock's original directory in place until its holder releases it.
       const restoreRoot = recordedConfig();
       const seedLock = acquireReconcileLock(restoreRoot);
