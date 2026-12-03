@@ -36,5 +36,6 @@ try {
   console.log(`personal rollout: plain, different path, ${process.platform === "win32" ? "namespaced" : "native"}, and wrong thread checked`);
 } finally {
   controller.close();
-  rmSync(home, { recursive: true, force: true });
+  // close() signals the app-server; Windows releases its working directory after process exit.
+  rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
