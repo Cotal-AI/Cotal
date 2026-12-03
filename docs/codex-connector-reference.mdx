@@ -310,7 +310,8 @@ A Codex notification that changes a view moves presence `nativeControls.seq`.
 Such notifications include a thread that starts, ends a turn, is renamed or archived, and an MCP server that starts.
 A background process can exit without a notification. When the task list changes, a cursor from
 an earlier Tasks page is refused and the client must read from the first page again.
-A read Codex refuses or does not answer is `unavailable`, never an empty list.
+If Codex explicitly reports that Goals are disabled, Tasks keeps showing the thread's background
+terminals and supported subagents. Any other refused or unanswered Tasks read is `unavailable`.
 
 Codex goals are read-only in Cloud Session. On 0.172.0, Pause and Clear act on the goal the
 thread has when the request reaches Codex. Neither request can check that it is still the goal
