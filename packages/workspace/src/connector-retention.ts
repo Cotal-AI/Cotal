@@ -78,15 +78,18 @@ export function retainConnectorSeat(manager: string, agent: string, localLaunch 
   try {
     if (localLaunch && currentConfig(id) === undefined) return { active: false, launched() {}, ended() {} };
     // The seat launches from the copy this process loaded its connectors from, or the selected one if it has
-    // loaded none yet. Read under the same closure as the reservation, so a switch can't fall between them.
-    const root = pinnedRoot(id) ?? currentConfig(id);
-    if (root !== undefined) holder.root = root;
-    ownedAncestors(id.path);
-    const directory = join(id.path, "holders");
-    mkdirSync(directory, { mode: 0o700, recursive: true });
-    ownedAncestors(directory);
-    file = join(directory, `${randomBytes(16).toString("hex")}.json`);
-    writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+    // loaded none yet. Read under the same closure as the reservation, so a switch can't fall between them, and
+    // under the set's pin lock, so another home's prune can't either.
+    file = withSetPin(id, () => {
+      const root = pinnedRoot(id) ?? currentConfig(id);
+      if (root !== undefined) holder.root = root;
+      const directory = join(id.path, "holders");
+      mkdirSync(directory, { mode: 0o700, recursive: true });
+      ownedAncestors(directory);
+      const path = join(directory, `${randomBytes(16).toString("hex")}.json`);
+      writeFileSync(path, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+      return path;
+    });
   } finally { release(); }
   return {
     active: true,
@@ -134,12 +137,38 @@ function retainedSetReason(id: NonNullable<ReturnType<typeof identity>>, path: s
 }
 
 /**
+ * Run `body` holding this set's pin lock. The update closure belongs to one Cotal home, but the copies live in the
+ * shared config folder, where a process of another home (a Manager started with another COTAL_HOME) reads the
+ * selection and writes its holder. This lock sits in the set itself, so reading the selection and writing the holder
+ * that names it is one step for every home, and a prune never runs between them. It is held for milliseconds.
+ */
+function withSetPin<T>(id: { path: string }, body: () => T): T {
+  // Only for a set that exists (a selection was read from it): the lock never creates the set.
+  ownedAncestors(id.path);
+  const lock = acquireLock(join(id.path, ".connector-pin.lock"), { label: "a connector copy pin", waitMs: 60_000 });
+  try { return body(); } finally { lock.release(); }
+}
+
+/** Free earlier copies only if the set's pin lock is free now. A pin in progress keeps its copy, and the next start
+ *  or write frees what is left, so a cleanup never waits on another process (one that may be waiting on this one). */
+function pruneIfPinFree(id: { entry: string; version: string; path: string }): void {
+  let lock: { release(): void };
+  try { lock = acquireLock(join(id.path, ".connector-pin.lock"), { label: "a connector copy pin", waitMs: 0 }); }
+  catch { return; }
+  try { pruneRetiredCopies(id); } finally { lock.release(); }
+}
+
+/**
  * Remove earlier copies of this version's connectors that nothing still uses. A copy goes only when it isn't the
  * selected one, isn't the update rollback's, no live holder names it, and no holder in the set leaves its copy
- * unrecorded. Anything unreadable keeps every copy. Called with the update closure held.
+ * unrecorded. Anything unreadable keeps every copy. Nothing goes while another process is writing this set: its
+ * unpublished working copy is not selected and not yet held. The caller holds this set's pin lock, so no process
+ * of any Cotal home is between reading the selection and writing the holder that names it.
  */
 function pruneRetiredCopies(id: { entry: string; version: string; path: string }): void {
   try {
+    const writer = inspectLock(join(id.path, ".connector-write.lock"));
+    if (writer.state === "active" && writer.owner.pid !== process.pid) return;
     const selected = currentConfig(id);
     if (selected === undefined) return;
     const snapshot = readUpdateRecovery()?.snapshot;
@@ -622,15 +651,19 @@ export function pinConnectorConfig(): string {
   if (pinned) return pinned;
   const release = claimUpdateClosureAccess();
   try {
-    const root = currentConfig(id);
-    if (root === undefined) return selectedConnectorConfig();
-    // Pin only with a holder on disk: an unheld pinned copy could be removed under this process. Without process
-    // identity or a writable holder, the process follows the selection as before and pins nothing.
-    try { pinTo(id, root, true); } catch { /* unpinned: reads follow the selection */ }
-    // A process starting on the selected copy is when an earlier one most often becomes free: a Manager restarted
-    // after a repair. Exit handlers can't wait for the closure, so freeing happens here and at the next write.
-    pruneRetiredCopies(id);
-    return root;
+    // Before any retained set exists there is nothing to pin or prune, and a read must not create the set.
+    if (currentConfig(id) === undefined) return selectedConnectorConfig();
+    return withSetPin(id, () => {
+      const root = currentConfig(id);
+      if (root === undefined) return selectedConnectorConfig();
+      // Pin only with a holder on disk: an unheld pinned copy could be removed under this process. Without process
+      // identity or a writable holder, the process follows the selection as before and pins nothing.
+      try { pinTo(id, root, true); } catch { /* unpinned: reads follow the selection */ }
+      // A process starting on the selected copy is when an earlier one most often becomes free: a Manager restarted
+      // after a repair. Exit handlers can't wait for the closure, so freeing happens here and at the next write.
+      pruneRetiredCopies(id);
+      return root;
+    });
   } finally { release(); }
 }
 
@@ -826,7 +859,8 @@ export function beginConnectorWrite(): boolean {
     let root: string | undefined;
     try {
       root = join(id.path, `cotal-${randomBytes(8).toString("hex")}`);
-      mkdirSync(root, { mode: 0o700 });
+      // Created under the pin lock: a cleanup holding it either saw this write's lock or sees no such copy yet.
+      withSetPin(id, () => mkdirSync(root!, { mode: 0o700 }));
       for (const name of ["seed", "extensions"]) {
         const source = join(from, name), stat = lstatSync(source, { throwIfNoEntry: false });
         if (!stat) continue;
@@ -937,7 +971,7 @@ export function publishConnectorWrite(): void {
     writeSelection(join(dirname(id.path), "current.json"), record);
     writeSelection(join(id.path, "selection.json"), record);
     endWrite();
-    pruneRetiredCopies(id);
+    pruneIfPinFree(id);
   } finally { release(); }
 }
 
