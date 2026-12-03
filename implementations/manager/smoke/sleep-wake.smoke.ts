@@ -87,6 +87,7 @@ import { bootBroker } from "./_boot-broker.js";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 import { Manager, type ManagerOptions } from "../dist/index.js";
 import { readSeatRecord, seatRecordPath } from "../src/resume.js";
+import { CustodialPtyRuntime } from "../src/runtime/custodial-pty.js";
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
 const piBinDir = process.env.COTAL_SMOKE_PI_BIN_DIR ?? join(repoRoot, "extensions", "pi", "node_modules", ".bin");
@@ -299,22 +300,19 @@ function writePersona(workspaceRoot: string, name: string, extraFrontmatter = ""
 }
 
 async function wakeCrashHost(): Promise<void> {
-  const [workspaceRoot, space, servers] = process.argv.slice(2);
+  const [workspaceRoot, space, servers, custodyRoot] = process.argv.slice(2);
   const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
   await manager.start();
+  // Keep the real Pi writer and its PTY alive when the Manager dies.
+  const custodian = new CustodialPtyRuntime(custodyRoot!);
   const spawn = manager["spawnCustodied"].bind(manager);
-  manager["spawnCustodied"] = (runtime, name, spec, cwd, custody) => spawn(runtime, name, {
-    ...spec,
-    // Keep this real Pi process alive when the crash closes the PTY master.
-    command: "/bin/sh",
-    args: ["-c", 'trap "" HUP; exec "$@"', "wake-crash-smoke", spec.command, ...spec.args],
-  }, cwd, custody);
+  manager["spawnCustodied"] = (_runtime, name, spec, cwd, custody) => spawn(custodian, name, spec, cwd, custody);
   const awaitReadiness = manager["awaitReadiness"].bind(manager);
   manager["awaitReadiness"] = async (...args) => {
     const ready = await awaitReadiness(...args);
     if (!ready.ok) return ready;
     const [agent] = args;
-    process.send!({ pid: agent.handle.pid, start: agent.handle.pid && processStartToken(agent.handle.pid) });
+    process.send!({ pid: agent.handle.pid, start: agent.handle.pid && processStartToken(agent.handle.pid), reference: agent.handle.reference });
     return new Promise(() => {});
   };
   const result = await manager.wake("crash-seat");
@@ -943,17 +941,20 @@ try {
     assert.equal((await mgr.sleep("crash-seat")).ok, true);
     await mgr.stop();
     mgr = undefined;
-    const crashHost = spawnProcess(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), staticWs, staticSpace, staticBroker.servers], {
+    const crashCustodyRoot = mkdtempSync(join(tmpdir(), "crash-"));
+    const crashCustody = new CustodialPtyRuntime(crashCustodyRoot);
+    const crashHost = spawnProcess(process.execPath, ["--import", "tsx", fileURLToPath(import.meta.url), staticWs, staticSpace, staticBroker.servers, crashCustodyRoot], {
       env: { ...process.env, COTAL_SLEEP_SMOKE_CRASH_HOST: "1" }, stdio: ["ignore", "ignore", "inherit", "ipc"],
     });
     const crashExit = new Promise((resolveExit) => crashHost.once("exit", resolveExit));
-    let crashEvent: { pid?: number; start?: string; result?: unknown } | undefined;
+    let crashEvent: { pid?: number; start?: string; reference?: NonNullable<AgentHandle["reference"]>; result?: unknown } | undefined;
     crashHost.on("message", (value) => { crashEvent = value as typeof crashEvent; });
     let transitionRecorded = false;
     try {
       assert.ok(await until(() => crashEvent, 45_000), "wake never reached process readiness");
       assert.equal(typeof crashEvent?.pid, "number", JSON.stringify(crashEvent));
       assert.ok(crashEvent?.start);
+      assert.ok(crashEvent.reference);
       const record = JSON.parse(readFileSync(seatRecordPath(staticWs, staticSpace, "crash-seat"), "utf8"));
       transitionRecorded = record.state === "waking";
     } finally {
@@ -979,10 +980,10 @@ try {
           !retry.ok && retry.code === "OPERATION_UNKNOWN" && !despawn.ok && despawn.code === "OPERATION_UNKNOWN",
         { transitionRecorded, sameLifecycle, liveSlot, keeperCount, originalProcess, retry, despawn });
     } finally {
-      if (wakeProcessLive()) {
-        process.kill(crashEvent!.pid!, "SIGKILL");
-        assert.ok(await until(() => !wakeProcessLive(), 5_000), "the crash fixture Pi did not exit");
-      }
+      const evidence = await crashCustody.reap(crashEvent!.reference!);
+      assert.equal(evidence.outcome, "reaped");
+      assert.ok(!wakeProcessLive(), "the crash fixture Pi did not exit");
+      rmSync(crashCustodyRoot, { recursive: true, force: true });
     }
     await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
   } finally {
@@ -1145,7 +1146,7 @@ try {
         return (userMgr!.manager as unknown as { agents: Map<string, { lifecycleUid: string }> }).agents.get(name)!.lifecycleUid;
       };
 
-      // Exercise the local provider's registry read alongside the released v1 remote reply.
+      // Keep the remote v1 assertion and exercise the real local provider's loopback read.
       const baseValidateRetained = userMgr.remote.validateRetainedAgent;
       userMgr.remote.validateRetainedAgent = async (input) => {
         const retained = await baseValidateRetained(input);
@@ -1181,10 +1182,9 @@ try {
         }
       };
 
-      // --- Addendum 3: rootExpiresAt undefined refuses DEPENDENCY_UNAVAILABLE before quiesce/pause/stop ---
+      // --- Addendum 3: a 0.192.0-shaped loopback service has no retained expiry route ---
       const { createServer: createNetServer } = await import("node:net");
       const unknownUid = await spawnUserSeat("user_unknown_exp");
-      const origValidate = userMgr.remote.validateRetainedAgent!;
       const unknownManaged = (userMgr.manager as unknown as {
         agents: Map<string, {
           lifecycleUid: string;
@@ -1209,15 +1209,24 @@ try {
       const origHandlePause = handleWithPauseProbe.pause;
       unknownManaged.handle.stop = (opts) => { stopAttempts++; origHandleStop(opts); };
       handleWithPauseProbe.pause = async () => { pauseAttempts++; };
-      userMgr.remote.validateRetainedAgent = baseValidateRetained;
+      let legacyExpiryReads = 0;
+      const legacyService = createServer((req, res) => {
+        if (req.method === "POST" && req.url === "/managed-lifecycle/retained-expiry") legacyExpiryReads++;
+        req.resume();
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "unknown path - /health, /jwks, /exchange, /manager-service-authority, /manager-instances, /manager-service-authority/verify-enrollment, /interactive-lifecycle/retire, /managed-lifecycle/activate, /managed-lifecycle/retire, /chat-session/open, /chat-session/bearer, /chat-session/retire" }));
+      });
+      await new Promise<void>((r) => legacyService.listen(0, "127.0.0.1", r));
+      const legacyUrl = `http://127.0.0.1:${(legacyService.address() as { port: number }).port}`;
       try {
+        authPkg.saveAuthServiceInfo(acc.stateDir, { url: legacyUrl, cap: authService.cap, pid: process.pid });
         const unknownSleep = await userMgr.manager.sleep("user_unknown_exp", {
           caller: principalKey(owner, "launcher").key,
           admin: false,
           epCaller: { owner, actor: "launcher", uid: epCaller.uid },
         });
-        check("Addendum 3: Missing rootExpiresAt from validateRetainedAgent refuses DEPENDENCY_UNAVAILABLE before quiesce/pause/stop",
-          unknownSleep?.ok === false &&
+        check("Addendum 3: 0.192.0-shaped auth service refuses sleep with DEPENDENCY_UNAVAILABLE before quiesce/pause/stop",
+          legacyExpiryReads === 1 && unknownSleep?.ok === false &&
           unknownSleep.code === "DEPENDENCY_UNAVAILABLE" &&
           String(unknownSleep.error).includes("this Manager cannot tell when user_unknown_exp's credential expires, so it cannot sleep it safely; update the auth service") &&
           quiesceAttempts === 0 &&
@@ -1225,9 +1234,10 @@ try {
           stopAttempts === 0 &&
           unknownManaged.lifecycleUid === unknownUid &&
           unknownManaged.handle.status() === "running",
-          { unknownSleep, quiesceAttempts, pauseAttempts, stopAttempts });
+          { unknownSleep, legacyExpiryReads, quiesceAttempts, pauseAttempts, stopAttempts });
       } finally {
-        userMgr.remote.validateRetainedAgent = origValidate;
+        authPkg.saveAuthServiceInfo(acc.stateDir, { url: authService.url, cap: authService.cap, pid: process.pid });
+        await new Promise<void>((r) => legacyService.close(() => r()));
         unknownManaged.handle.stop = origHandleStop;
         handleWithPauseProbe.pause = origHandlePause;
         unknownManaged.control = origControl;
