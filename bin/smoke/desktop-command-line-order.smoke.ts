@@ -1,0 +1,153 @@
+/** Run one real install order on a clean native-cell runner, using the desktop build for this source. */
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
+import { dirname, join, relative } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { skipSuite } from "@cotal-ai/smoke-kit";
+
+const windows = process.platform === "win32";
+if (!windows && process.platform !== "darwin") skipSuite("desktop command-line order needs macOS or Windows");
+assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted", "this suite installs the desktop app on a disposable runner");
+const order = process.env.COTAL_TEST_INSTALL_ORDER;
+assert.ok(order === "app-first" || order === "terminal-first", "select one install order per runner");
+const runnerTemp = process.env.RUNNER_TEMP!;
+const packages = join(runnerTemp, "cotal-desktop-order-package");
+const suffix = windows ? "x64-setup.exe" : ".dmg";
+const assets = readdirSync(packages, { recursive: true, encoding: "utf8" }).filter(file => file.endsWith(suffix));
+assert.equal(assets.length, 1, `expected one desktop installer ending in ${suffix}: ${assets.join(", ")}`);
+const asset = join(packages, assets[0]!);
+const repo = fileURLToPath(new URL("../..", import.meta.url));
+const work = mkdtempSync(join(runnerTemp, "cotal-order-"));
+const home = windows ? userInfo().homedir : join(work, "home");
+mkdirSync(home, { recursive: true });
+const app = windows ? join(process.env.LOCALAPPDATA!, "Cotal") : "/Applications/Cotal.app";
+assert.ok(!existsSync(app), `${app} already exists`);
+const resources = windows ? app : join(app, "Contents", "Resources");
+const runtime = join(resources, "runtime");
+const entry = join(runtime, "dist", "cotal.js");
+const bundledNode = windows ? join(app, "node.exe") : join(app, "Contents", "MacOS", "cotal-node");
+const appCommand = join(resources, "bin", windows ? "cotal.cmd" : "cotal");
+const prefix = windows ? join(work, "npm") : join(home, ".local", "share", "cotal");
+const cliEntry = windows ? join(prefix, "node_modules", "cotal-ai", "dist", "cotal.js") : join(prefix, "lib", "node_modules", "cotal-ai", "dist", "cotal.js");
+const launcher = windows ? join(prefix, "cotal.ps1") : join(home, ".local", "bin", "cotal");
+const shell = userInfo().shell ?? "/bin/zsh";
+const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, SHELL: shell, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
+const npmVersion = "0.192.0";
+const cwd = work;
+const run = (file: string, args: string[], input?: string) => execFileSync(file, args, { env, cwd, input, timeout: 180_000, encoding: "utf8" }).trim();
+const ps = (script: string) => run(join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
+  "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(`$ErrorActionPreference='Stop'; ${script}`, "utf16le").toString("base64"),
+]);
+const psQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
+const freshPath = "$env:Path = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User')) | Where-Object { $_ }) -join ';'";
+
+if (windows) {
+  // npm expects its prefix to be on PATH before a global install; put it there in both orders.
+  ps(`$old = [Environment]::GetEnvironmentVariable('Path', 'User'); [Environment]::SetEnvironmentVariable('Path', ${psQuote(`${prefix};${dirname(process.execPath)};`)} + $old, 'User')`);
+}
+
+async function installApp(): Promise<void> {
+  if (windows) {
+    run(asset, ["/S", "/NS"]);
+  } else {
+    const mount = join(work, "dmg");
+    mkdirSync(mount);
+    run("hdiutil", ["attach", asset, "-mountpoint", mount, "-nobrowse", "-readonly", "-quiet"]);
+    try { run("/usr/bin/ditto", [join(mount, "Cotal.app"), app]); }
+    finally { run("hdiutil", ["detach", mount, "-quiet"]); }
+    // macOS adds its PATH entry on first launch, not when copying off the disk image.
+    const log: string[] = [];
+    const desktop = spawn(join(app, "Contents", "MacOS", "cotal-desktop"), [], { cwd, env });
+    desktop.stdout.on("data", chunk => log.push(String(chunk)));
+    desktop.stderr.on("data", chunk => log.push(String(chunk)));
+    const receipt = join(home, "Library", "Application Support", "ai.cotal.desktop", "command-line.json");
+    try {
+      for (let i = 0; i < 60 && !existsSync(receipt) && desktop.exitCode === null; i++) await delay(1_000);
+      assert.ok(existsSync(receipt), `the app did not set up its command-line PATH: ${log.join("")}`);
+    } finally { desktop.kill(); } // Only the app process launched above; no service is installed.
+  }
+  assert.ok(existsSync(join(runtime, "desktop-runtime.json")), "installed app runtime marker");
+  const version = run(bundledNode, [entry, "--version"]);
+  assert.match(version, /^cotal-ai \d+\./);
+  // Replay the same stdin request as the app's sidecar bridge, with the current user PATH on Windows.
+  const reply = windows ? ps(`${freshPath}; '{"op":"command-line"}' | & ${psQuote(bundledNode)} ${psQuote(entry)} daemon desktop; exit $LASTEXITCODE`)
+    : run(bundledNode, [entry, "daemon", "desktop"], '{"op":"command-line"}\n');
+  console.log(`app command-line request: ${reply}`);
+  assert.ok(reply.split(/\r?\n/).some(line => {
+    const frame = JSON.parse(line);
+    return frame.event === "result" && frame.ok === true;
+  }), "the packaged runtime must accept the app's command-line request");
+}
+
+function installTerminal(): void {
+  if (windows) {
+    // Invoke the documented npm command from PowerShell without changing the account's policy.
+    try { ps(`& npm.cmd install --global --prefix ${psQuote(prefix)} --no-audit --no-fund cotal-ai@${npmVersion}; exit $LASTEXITCODE`); }
+    catch (error) {
+      if (order !== "app-first" || !String(error).includes("COTAL_DESKTOP_ALREADY_INSTALLED")) throw error;
+      console.log("npm refused a second installation because the desktop runtime is installed");
+    }
+  } else {
+    // Go through main(), including desktop detection, package staging, launcher and PATH setup.
+    const result = run("/bin/sh", [join(repo, "install.sh"), "--no-setup", "--version", npmVersion]);
+    console.log(result);
+  }
+}
+
+// Trace the first JS entry opened by the command. Version text alone cannot distinguish the two
+// installations when the app and npm happen to ship the same version.
+const trace = join(work, "entry.txt");
+const preload = join(work, "entry.cjs");
+writeFileSync(preload, `require('node:fs').appendFileSync(${JSON.stringify(trace)}, process.argv[1] + '\n');\n`);
+function terminalCommand(): string {
+  writeFileSync(trace, "");
+  env.NODE_OPTIONS = `--require "${preload}"`;
+  let output: string;
+  try {
+    if (windows) {
+      output = ps(`${freshPath}; (Get-Command cotal).Source; & cotal --version; exit $LASTEXITCODE`);
+    } else {
+      // Start without the driver's PATH: the app and shell installer must supply theirs on login.
+      const result = spawnSync(shell, ["-lic", "command -v cotal && cotal --version"], {
+        cwd, env: { ...env, PATH: "/usr/bin:/bin:/usr/sbin:/sbin" }, encoding: "utf8", timeout: 120_000,
+      });
+      assert.equal(result.status, 0, `fresh shell: ${result.stdout}\n${result.stderr}\n${result.error ?? ""}`);
+      output = result.stdout.trim();
+    }
+  } finally { delete env.NODE_OPTIONS; }
+  console.log(`fresh terminal:\n${output}`);
+  assert.match(output, /(?:^|\n)cotal-ai \d+\./);
+  const launched = readFileSync(trace, "utf8").split(/\r?\n/)[0];
+  assert.ok(launched, "recorded the entry executed by cotal");
+  return realpathSync(launched);
+}
+
+const editedLine = windows ? "\r\n# local edit\r\n" : "\n# local edit\n";
+let edited: Buffer | undefined;
+if (order === "app-first") {
+  await installApp();
+  assert.equal(terminalCommand(), realpathSync(entry), `app alone runs ${appCommand}`);
+  installTerminal();
+} else {
+  installTerminal();
+  assert.equal(terminalCommand(), realpathSync(cliEntry), "terminal-only install is runnable");
+  appendFileSync(launcher, editedLine);
+  edited = readFileSync(launcher);
+  await installApp();
+}
+
+const actual = terminalCommand();
+const failures: string[] = [];
+if (actual !== realpathSync(entry)) failures.push(`fresh terminal ran the second runtime: ${actual}; expected ${entry}`);
+if (order === "app-first" && existsSync(cliEntry)) failures.push(`terminal installer wrote a second runtime: ${cliEntry}`);
+if (edited) {
+  const dir = dirname(launcher);
+  const preserved = [launcher, ...readdirSync(dir).filter(name => name.startsWith(".cotal-before-app.")).map(name => join(dir, name))]
+    .some(file => existsSync(file) && readFileSync(file).equals(edited));
+  if (!preserved) failures.push(`edited launcher was lost: ${relative(home, launcher)}`);
+}
+assert.deepEqual(failures, [], `${process.platform} ${order}: ${failures.join("; ")}`);
+console.log(`${process.platform} ${order}: terminal and app use the bundled runtime`);

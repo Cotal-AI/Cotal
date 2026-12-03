@@ -9,8 +9,16 @@ on:
         description: "Repository path of one smoke file, for example implementations/manager/smoke/list-dir-native.smoke.ts"
         type: string
         required: true
+      desktop_run:
+        description: "Desktop apps run ID providing the packages (desktop command-line order suite only)"
+        type: string
+      install_order:
+        description: "Install order (desktop command-line order suite only)"
+        type: choice
+        options: [app-first, terminal-first]
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -26,6 +34,7 @@ jobs:
       DO_NOT_TRACK: "1"
       COTAL_TELEMETRY: "off"
       SUITE: ${{ inputs.suite }}
+      COTAL_TEST_INSTALL_ORDER: ${{ inputs.install_order }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -71,6 +80,19 @@ jobs:
           if errorlevel 1 exit /b 1
           node packages/seat/scripts/build-native.mjs --host
           if errorlevel 1 exit /b 1
+      - name: Download the desktop package built from the source under test
+        if: runner.os != 'Linux' && inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKTOP_RUN: ${{ inputs.desktop_run }}
+        shell: bash
+        run: |
+          [[ "$DESKTOP_RUN" =~ ^[0-9]+$ ]]
+          built=$(gh run view "$DESKTOP_RUN" --json headSha --jq .headSha)
+          # A proof-only commit can sit on top of the desktop artifact's source.
+          git fetch origin "$built" --depth=1
+          git diff --exit-code "$built" HEAD -- . ':!.github/workflows/native-cell.yml' ':!bin/smoke/desktop-command-line-order.smoke.ts'
+          gh run download "$DESKTOP_RUN" --name "desktop-validation-$RUNNER_OS-$RUNNER_ARCH" --dir "$RUNNER_TEMP/cotal-desktop-order-package"
       - name: Run the suite
         if: runner.os != 'Windows' || inputs.suite != 'packages/core/smoke/secret-fs-long-path.smoke.ts'
         shell: bash
