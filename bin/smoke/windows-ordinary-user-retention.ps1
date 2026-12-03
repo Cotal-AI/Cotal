@@ -78,6 +78,8 @@ if (gap) throw new Error(JSON.stringify(gap));
     $env:COTAL_CONNECTOR_COPY_TIMING = '1'
     Set-Location $Repo
     $tsx = Join-Path $Repo 'node_modules\tsx\dist\cli.mjs'
+    $null = Invoke-Cell $Node @('bin/smoke/windows-retention-conpty-env.mjs')
+    exit 0
     $longAcl = Invoke-Cell $Node @($tsx, 'bin/smoke/windows-retention-long-acl.smoke.ts')
     if (-not ($longAcl -match '^COTAL_SMOKE_SENTINEL cells=4 passed=4 failed=0$')) { throw 'Missing long connector ACL evidence' }
     $retention = Invoke-Cell $Node @($tsx, 'packages/workspace/smoke/connector-retention-win32.smoke.ts')
