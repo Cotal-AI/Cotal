@@ -768,6 +768,7 @@
     "smoke:read-history:auth": "tsx packages/core/smoke/read-history-auth.smoke.ts",
     "smoke:history-reader-consumers:auth": "tsx packages/core/smoke/history-reader-consumers-auth.smoke.ts",
     "smoke:dm-only-consume:auth": "tsx packages/core/smoke/dm-only-consume-auth.smoke.ts",
+    "smoke:offline-dm-address:auth": "tsx implementations/auth/smoke/offline-dm-address.smoke.ts",
     "smoke:history-reader-callout:auth": "tsx implementations/auth/smoke/history-reader-callout.smoke.ts",
     "smoke:user-inbox-binding:auth": "tsx implementations/auth/smoke/user-inbox-binding.smoke.ts",
     "smoke:acl-cas": "tsx packages/core/smoke/acl-cas.smoke.ts",

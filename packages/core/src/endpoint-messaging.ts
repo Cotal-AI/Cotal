@@ -13,6 +13,8 @@ import { isCasLoss } from "./endpoint-records.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import {
   anycastSubject,
+  dmAddressFenceSubject,
+  dmStream,
   assertValidOwnerToken,
   assertValidRole,
   chatStream,
@@ -370,7 +372,7 @@ export class EndpointMessaging {
   async unicastAttributed(
     instanceId: string,
     text: string,
-    opts?: { parts?: Part[]; replyTo?: string; contextId?: string },
+    opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
   ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     const msg: CotalMessage = {
@@ -391,10 +393,16 @@ export class EndpointMessaging {
     // Publish DIRECTLY rather than through publishMsg, the way multicastExpecting does: this path
     // must read the ack, and publishMsg deliberately discards it.
     const subject = unicastSubject(this.identity.space, recip.owner, recip.actor, this.identity.owner, this.identity.actor);
+    const fence = opts?.addressFence;
+    if (fence && (!Number.isSafeInteger(fence.sequence) || fence.sequence <= 0))
+      throw new Error("offline DM requires a positive address revision; nothing sent");
+    const expect = fence ? { streamName: dmStream(this.identity.space), lastSubjectSequence: fence.sequence,
+      lastSubjectSequenceSubject: dmAddressFenceSubject(this.identity.space, recip.owner, recip.actor, fence.lifecycleUid) } : undefined;
     try {
-      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id });
+      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id, ...(expect ? { expect } : {}) });
       return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
+      if (fence && isCasLoss(error)) throw new Error("the offline recipient address changed or expired; the message was not stored", { cause: error });
       if (error instanceof TimeoutError)
         throw new Error(
           `${error.message} publishing to ${JSON.stringify(subject)}. The send outcome is unknown: the broker may have stored the message. Check before resending.`,
