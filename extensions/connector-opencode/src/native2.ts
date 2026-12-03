@@ -124,7 +124,7 @@ type Get = (path: string) => Promise<unknown>;
 
 function nativeReaders(deps: Deps, header: Header, v243: boolean): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
-    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
+    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0]), v243),
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
       return extensions(header, plugins, skills, v243);
@@ -170,11 +170,17 @@ function jobRecords(header: Header, sessionID: string, kind: TaskJobKind, value:
   }).sort((a, b) => byTitle(a.row, b.row));
 }
 
-function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
+const PLAIN_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
+
+function mcpRows(header: Header, value: unknown, v243: boolean): NativeRows["mcp"][] {
   return array(object(value).data).map((value): NativeRows["mcp"] => {
     const entry = object(value);
     const name = identity(entry.name);
-    return { ...header("mcp", name, safeName(name) ?? "MCP server", "profile"), origin: "configured", transport: "other", connection: mcpState(object(entry.status).status) };
+    const row = header("mcp", name, safeName(name) ?? "MCP server", "profile");
+    const connection = mcpState(object(entry.status).status);
+    const title = entry.title;
+    const description = v243 && connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
+    return { ...row, origin: "configured", transport: "other", connection, ...(description && { description }) };
   }).sort(byTitle);
 }
 
@@ -187,14 +193,13 @@ function mcpState(value: unknown): NativeRows["mcp"]["connection"] {
   }
 }
 
-const SKILL_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
 const SKILL_ADDRESS_SYNTAX = /[/\\@]|\b[A-Za-z][A-Za-z0-9+.-]*:\S/u;
 
 function extensions(header: Header, plugins: unknown, skills: unknown, v243: boolean): NativeRows["extensions"][] {
   const skillRows = array(object(skills).data).map((value): NativeRows["extensions"] => {
     const { id, name, path, description } = object(value);
     const key = identity(id);
-    const title = typeof name === "string" && SKILL_LABEL.test(name) ? name : safeName(key) ?? "Skill";
+    const title = typeof name === "string" && PLAIN_LABEL.test(name) ? name : safeName(key) ?? "Skill";
     const summary = typeof description === "string" && !SKILL_ADDRESS_SYNTAX.test(description)
       ? oneLine(description.replace(/\p{C}+/gu, " "), 240) : "";
     // These are the bundled registrations of the two qualified builds, not a guess from the display name.

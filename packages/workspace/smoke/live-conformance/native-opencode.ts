@@ -60,13 +60,16 @@ async function discovery(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   return result(16, "native discovery", ok ? "pass" : "fail", `catalog ${actual}; closed readonly panels ${closed}; second owner ${agrees}; limits ${declined}; revision ${AGENT_CLUSTER_REVISION}`);
 }
 
-async function mcp(p: SeatProbe): Promise<CellResult> {
+async function mcp(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const r = await read(p, "mcp");
   const rows = r.kind === "mcp" ? r.items : [];
   if (route() !== "mock") return result(18, "native MCP", "no-evidence", "the operator route has no disposable connected and failed fixture");
-  const ok = rows.some((row) => row.title === "native-live-connected" && row.connection === "connected") &&
-    rows.some((row) => row.title === "native-live-unavailable" && row.connection === "failed") && rows.every((row) => row.actions.length === 0);
-  return result(18, "native MCP", ok ? "pass" : "fail", `${rows.length} rows, connected and failed fixtures ${ok}, no writes`);
+  const connected = rows.find(row => row.title === "native-live-connected");
+  const failed = rows.find(row => row.title === "native-live-unavailable");
+  const label = connected?.description === (ctx.openCode243 ? "Local Fixture Service" : undefined);
+  const ok = connected?.connection === "connected" && failed?.connection === "failed" && failed.description === undefined &&
+    label && rows.every(row => row.actions.length === 0);
+  return result(18, "native MCP", ok ? "pass" : "fail", `${rows.length} rows; connected and failed states, versioned title and no writes: ${ok}`);
 }
 
 async function mcpRefresh(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
@@ -81,11 +84,12 @@ async function mcpRefresh(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   writeFileSync(join(ctx.cwd, "native-live-mcp.closed"), "close");
   const changed = await until(() => (p.mesh.nativeCounter?.(p.seat)?.seq ?? -1) > seq ? true : undefined, 5_000);
   const after = await read(p, "mcp");
-  const status = after.kind === "mcp" && after.items.find(r => r.title === "native-live-connected")?.connection;
-  const updated = status === "failed" || status === "disconnected";
+  const closed = after.kind === "mcp" ? after.items.find(r => r.title === "native-live-connected") : undefined;
+  const updated = closed?.connection === "failed" || closed?.connection === "disconnected";
+  const sameRegistration = closed?.id === before.items[0].id && closed?.description === undefined;
   const stale = await refused(p, "native-controls", { kind: "mcp", cursor: before.nextCursor });
-  const ok = updated && changed && stale === "not-found/not-executed" && after.revision !== before.revision;
-  return result(26, name, ok ? "pass" : "fail", `native connection closed ${updated}; owner counter advanced ${Boolean(changed)}; older cursor ${stale}`);
+  const ok = updated && sameRegistration && changed && stale === "not-found/not-executed" && after.revision !== before.revision;
+  return result(26, name, ok ? "pass" : "fail", `native connection closed ${updated}; registration kept without handshake title ${sameRegistration}; owner counter advanced ${Boolean(changed)}; older cursor ${stale}`);
 }
 
 async function extensions(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
