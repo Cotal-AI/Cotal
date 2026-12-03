@@ -1122,6 +1122,15 @@ the seed keeps stdout to itself:
 | `--reset` | Discard the record and re-seed all seven built-ins (the six connectors plus the web dashboard). **Resurrects any you removed.** Rebuilds cleanly over corrupt seed state. |
 | `--force` | Re-seed the built-ins even when the version stamp is current. Refuses to downgrade a newer shared store. |
 
+On Linux and macOS, an installed CLI's `cotal ext seed` (with or without a flag), `cotal ext add`
+and `cotal ext remove` work on a copy beside the current connectors. They switch new launches to
+it only when the change is complete.
+Agents that are already running keep the copy they started with until they exit. A change that
+fails leaves the current connectors selected and removes its copy. Cotal removes an earlier copy
+once no running process uses it. It keeps every copy while it cannot read which copy a running
+process uses. This doesn't apply on Windows, in a source checkout or in the desktop app, which
+still change their single copy in place.
+
 After a successful seed, Cotal can remove older connector sets from this installation when it
 can verify that nothing running or recovering needs them. This also applies after an upgrade
 that uses the package manager instead of `cotal update`. A Manager from the same installation
