@@ -224,7 +224,25 @@ async function aliveOn(world, name, before, expected) {
   return false;
 }
 
-const liveChecks = 13;
+const liveChecks = windows ? 10 : 13;
+
+/** Prove the Windows cold-update boundary without counting it as a live update. */
+async function checkWindowsDeferral({ original, update, shown, registry, old, repaired, beforeUpdate, treeBefore }) {
+  // The manual command prints the legacy-custody verdict; only automatic update writes the deferral record.
+  check("Windows admission: update refuses until legacy seats stop",
+    update.code === 1 && /legacy manager custody: PTY continuity is impossible; this update is not a hot update/i.test(update.out) && update.out.includes("first_seat"),
+    update.out.slice(-3000));
+  const sets = dirname(original.sets);
+  const lineage = JSON.parse(readFileSync(join(sets, "current.json"), "utf8"));
+  check("Windows admission: installed version, selection, and original root stay unchanged",
+    shown.code === 0 && shown.out.split(/\r?\n/, 1)[0] === `cotal-ai ${registry.before}` &&
+    lineage.version === registry.before && realpathSync.native(lineage.root) === repaired && original.selected() === repaired &&
+    !existsSync(join(sets, registry.after, "selection.json")) && existsSync(old) &&
+    changed(treeBefore, tree(join(old, "extensions"))).length === 0);
+  check("Windows admission: the first seat still reads its original root with the same PID",
+    await aliveOn(original, "first_seat", beforeUpdate, old), `PID ${beforeUpdate?.pid} ${old}`);
+  console.log("Windows live version switch: not exercised; legacy PTY custody requires a cold update.");
+}
 
 async function upgradeCell() {
   const scratch = realpathSync.native(mkdtempSync(join(windows ? homedir() : tmpdir(), "cotal-copy-")));
@@ -268,6 +286,10 @@ async function upgradeCell() {
     const beforeUpdate = original.report("first_seat"), beforeSecond = repairedManager.report("after_repair_fresh_manager");
     const update = await call(entry, original.root, env, ["update", "--self", "--space", original.space], true);
     const shown = await call(entry, original.root, env, ["--version"]);
+    if (windows) {
+      await checkWindowsDeferral({ original, update, shown, registry, old, repaired, beforeUpdate, treeBefore });
+      return;
+    }
     const versionChanged = update.code === 0 && shown.code === 0 && shown.out.split(/\r?\n/, 1)[0] === `cotal-ai ${registry.after}`;
     check("update: installed CLI switches to the second fixture release", versionChanged, (update.out + shown.out).slice(-4000));
     if (!versionChanged) {
@@ -298,7 +320,7 @@ async function upgradeCell() {
 if (upgrade) {
   try { await upgradeCell(); }
   catch (error) { check("installed live fixture", false, error.stack ?? String(error)); }
-  console.log(`${passed} of ${liveChecks} live repair and update checks passed; ${failed.length} failed, ${Math.max(0, liveChecks - passed - failed.length)} not reached`);
+  console.log(`${passed} of ${liveChecks} ${windows ? "live Repair and update deferral" : "live repair and update"} checks passed; ${failed.length} failed, ${Math.max(0, liveChecks - passed - failed.length)} not reached`);
   emitSentinel({ passed, failed: failed.length });
   process.exit(failed.length || passed !== liveChecks ? 1 : 0);
 }
