@@ -25,6 +25,10 @@ On OpenCode 2.0.20 and 2.4.3, an authenticated owner can read these kinds throug
 | `tasks` | On 2.4.3 only, the current session's goal, direct background subagents, and background commands. Foreground commands and jobs owned by other sessions are excluded. Rows omit objectives, prompts, commands, output, paths, descriptions and native IDs. |
 | `checkpoints` | On 2.4.3 only, saved prompt boundaries in the current idle session, newest first. The same 1,024-record bound applies. A staged revert makes the view unavailable. Rows omit prompt text and native IDs, and do not offer file restore, revert or fork. |
 
+Extensions and skills shows OpenCode's reported skill names when they are short, plain labels.
+Otherwise it shows a safe skill ID or a generic label. The command catalog still uses the skill ID.
+The view does not show skill paths or bodies.
+
 This dispatcher does not serve limits or hooks. Stop for a running background command is its only action.
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
