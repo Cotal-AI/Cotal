@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants, existsSync, linkSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { homedir } from "node:os";
 import type { DaemonPaths } from "./endpoint.js";
 import { readLocalRecordSource } from "@cotal-ai/workspace";
 import { recordedServiceProgram, recordedSystemdArgv } from "./install-identity.js";
@@ -11,6 +12,9 @@ import { servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./serv
 import { startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { temporaryCopy } from "./temporary-copy.js";
+import { launchAgentLabel } from "./install-darwin.js";
+import { darwinLaunchdJob } from "@cotal-ai/seat";
+import { recordedUnit } from "./install.js";
 
 /** The first lines of the launcher the shell installer (get.cotal.ai) writes. */
 const INSTALLER_LAUNCHER = "#!/bin/sh\n# Cotal launcher, written by https://get.cotal.ai\n";
@@ -48,15 +52,25 @@ export function observeService(paths: Pick<DaemonPaths, "state">, native = false
   const receipt = readReceipt(paths);
   if (native) {
     const mechanism = process.platform === "darwin" ? "launchd-agent" : "scheduled-task";
-    if (!receipt) return pending() ? { busy: true } : undefined;
+    if (!receipt) {
+      // The service source is published before its receipt. A lost receipt or a loaded job with
+      // no matching source also gives us no authority to adopt a launcher.
+      const label = launchAgentLabel(undefined);
+      const unrecorded = mechanism === "launchd-agent"
+        ? lstatSync(join(homedir(), "Library", "LaunchAgents", `${label}.plist`), { throwIfNoEntry: false }) || darwinLaunchdJob(label).state !== "absent"
+        : lstatSync(join(paths.state, "service-task.xml"), { throwIfNoEntry: false });
+      return unrecorded || pending() || readReceipt(paths) ? { busy: true } : undefined;
+    }
     if (receipt.mechanism !== mechanism || !isAbsolute(receipt.unitPath)) return { busy: true };
     const bytes = readLocalRecordSource(receipt.unitPath, 64 * 1024, true);
-    const current = readReceipt(paths);
-    if (!bytes || createHash("sha256").update(bytes).digest("hex") !== receipt.unitSha256 ||
-        JSON.stringify(current) !== JSON.stringify(receipt) || pending()) return { busy: true };
+    if (!bytes || createHash("sha256").update(bytes).digest("hex") !== receipt.unitSha256) return { busy: true };
     try {
+      const current = recordedUnit(paths, receipt.daemonHome).receipt;
+      if (JSON.stringify(current) !== JSON.stringify(receipt) || pending()) return { busy: true };
       const { entry } = recordedServiceProgram(bytes, mechanism);
-      return isAbsolute(entry) ? { entry } : { busy: true };
+      // A retained npm generation may be a sibling of node_modules. Only treat a known
+      // owning entry as safe to compare to the launcher's installation root.
+      return isAbsolute(entry) && !entry.split(/[\\/]/).includes(".cotal-generations") ? { entry } : { busy: true };
     } catch { return { busy: true }; }
   }
   const source = receipt && (receipt.mechanism ?? "systemd-user") === "systemd-user" ? readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8") : undefined;
