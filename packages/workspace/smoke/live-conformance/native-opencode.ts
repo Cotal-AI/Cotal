@@ -71,7 +71,6 @@ async function mcp(p: SeatProbe): Promise<CellResult> {
 
 async function mcpRefresh(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "OpenCode native MCP status refresh";
-  if (!ctx.openCode243) return result(26, name, "not-served", "the MCP event fixture is qualified only on 2.4.3");
   if (route() !== "mock") return result(26, name, "no-evidence", "the operator route does not stop MCP servers");
   const before = await read(p, "mcp", { limit: 1 });
   if (before.kind !== "mcp" || !before.nextCursor || before.items[0]?.connection !== "connected") {
