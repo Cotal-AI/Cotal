@@ -107,8 +107,8 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
       const directory = deps.localDirectory?.();
       const local = version !== undefined && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
-      const viewChanged = local && (ev.type === "skill.updated" || (version === "2.4.3" &&
-        (ev.type === "mcp.status.changed" || ev.type === "config.updated" ||
+      const viewChanged = local && (ev.type === "skill.updated" || ev.type === "mcp.status.changed" ||
+        (version === "2.4.3" && (ev.type === "config.updated" ||
           (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session))));
       const jobChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
         ev.type === JOB_EVENT && isTaskJob(ev.data?.info, session);
