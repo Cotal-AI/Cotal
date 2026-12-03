@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
-import type { LaunchOpts } from "@cotal-ai/core";
+import { LOCAL_FORK_SNAPSHOT_MAX_BYTES as MAX_OPENCODE_EXPORT_BYTES, type LaunchOpts } from "@cotal-ai/core";
 import { object } from "./native-rows2.js";
 import { qualifiedOpenCode2Version } from "./opencode-line.js";
 import type { OpenCodeApi } from "./opencode2-http.js";
 import { lookupSession } from "./session-continuation.js";
-import { MAX_OPENCODE_EXPORT_BYTES, FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV } from "./fork-snapshot2.js";
+import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV } from "./fork-snapshot2.js";
 
 const ID = /^ses[a-zA-Z0-9_-]+$/;
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -33,7 +33,7 @@ function approvedExport(bytes: Uint8Array, revision: string, directory: string) 
 export function approvedForkLaunch(opts: LaunchOpts): { text: string; revision: string } | undefined {
   const source = opts.resumeSource;
   if (opts.resume === undefined && source?.snapshot === undefined) return undefined;
-  if (process.platform !== "linux" || !opts.resumeFromHandle || !opts.lifecycleUid || !opts.workspaceRoot ||
+  if (process.platform !== "linux" || !opts.resumeFromHandle || (!opts.validateOnly && !opts.lifecycleUid) || !opts.workspaceRoot ||
     !opts.cwd || !isAbsolute(opts.cwd) || source?.cwd !== opts.cwd || !(source.snapshot instanceof Uint8Array)) throw new Error(INVALID);
   const snapshot = approvedExport(source.snapshot, source.revision, opts.cwd);
   if (snapshot.id !== opts.resume) throw new Error(INVALID);

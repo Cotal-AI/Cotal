@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 61. 48 commands.
+Cluster `ai.cotal.manager`, revision 62. 48 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -1595,7 +1595,7 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "manager.sessions.read",
-  "inputDigest": "sha256:d4a6920db0b4cf30245ac13f493045cc2e2d14aa0500238f4f5f5c5725fc1431",
+  "inputDigest": "sha256:047b409cae1fe1cad3535eb43f9b9337e25d383fdefc525429aacb1d0afccb5e",
   "outputDigest": "sha256:6fbca82f52d832cecd76ea1cb728b6d8ea5acd6cd22d713b6a6e00d9da2c5040"
 }
 ```
@@ -1629,6 +1629,29 @@ Input schema:
       "type": "integer",
       "minimum": 1,
       "maximum": 32
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actor",
+        "uid",
+        "runtimeId"
+      ],
+      "properties": {
+        "actor": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_]{1,64}$"
+        },
+        "uid": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{26,32}$"
+        },
+        "runtimeId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        }
+      }
     }
   }
 }
