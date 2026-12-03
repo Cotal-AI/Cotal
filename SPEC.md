@@ -1297,6 +1297,8 @@ Revision 59 adds the `harness-sessions` launch read, defined with the agent's co
 saved sessions before launch), and the connector-owned `launchOptions["seat-mode"]` value it lists.
 Every revision 58 command keeps its schemas, digests and capability. `spawn`'s schema is unchanged:
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
+Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
+or grant.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -7850,8 +7852,9 @@ that never serves its endpoint never runs it, and `command-state` then gets no a
 
 **Saved sessions before launch.** A launcher lists the saved sessions a harness keeps for a directory,
 and forks one into a new agent, through the Manager that launches it. Both are part of the Manager
-contract, revision 59 (§13.6). A connector lists sessions only when it implements `Connector.sessions`.
-For any other connector the read answers `supported: false`.
+contract (§13.6). A connector lists saved stores only when it implements `Connector.sessions`.
+Revision 62 also lets a connector with `supportsSnapshotFork` offer a live source. Without a
+supported store or live source the read answers `supported: false`.
 
 The Manager command `harness-sessions` is an untargeted ephemeral read with capability
 `manager.sessions.read`. It MUST be minted only into a `manager-caller` view issued from an
@@ -7860,10 +7863,11 @@ MUST NOT be minted into a managed agent's view, a static mint, an operator instr
 standing or workflow grant. The Manager MUST answer it only when the caller's owner is the owner it
 is registered for. A Manager registered for no single owner, a runtime that starts seats outside its
 host and NONE answer `unimplemented`, `not-executed`. Its closed input is
-`{ agent: string, cwd: string, cursor?: string, limit?: integer }`: `agent` is 1 to 64 characters,
-`cwd` an absolute directory on the Manager's host of at most 1024 characters that it resolves as
-`resolve-cwd` does, `cursor` 24 to 96 base64url characters, and `limit` 1 to 32, default 20. Its
-closed output is:
+`{ agent: string, cwd: string, cursor?: string, limit?: integer, source?: { actor, uid, runtimeId } }`.
+`agent` is 1 to 64 characters, `cwd` an absolute directory on the Manager's host of at most 1024
+characters that it resolves as `resolve-cwd` does, `cursor` 24 to 96 base64url characters, and `limit`
+1 to 32, default 20. `source` uses the principal actor, lifecycle UID and runtime token grammars
+(§13.1, §13.22). It cannot be combined with `cursor`. Its closed output is:
 
 ```ts
 {
@@ -7903,8 +7907,8 @@ write to the record. Neither leaves the Manager's host. A listing without a stor
 `resume` starts with `ncs1_` names a handle. Before anything is provisioned, the Manager MUST resolve
 it to the session it was issued for only when that same Manager process issued it within 120 s, to
 the same caller triple, for the connector and canonical `cwd` the spawn resolves, and either no
-spawn request took it or this same request took it. The Manager MUST then list the connector's
-sessions again and refuse when the listing names another store or none, or that session is gone, or
+spawn request took it or this same request took it. For a store listing, the Manager MUST then list
+the connector's sessions again and refuse when the listing names another store or none, or that session is gone, or
 its revision or `updatedAt` changed. The Manager claims the handle for the request before that
 listing and, after it, MUST check again that the handle is still held, still claimed by this request
 and not expired, so two requests at once never both resolve it and a listing that ends after the
@@ -7917,6 +7921,16 @@ If the connector supports side-effect-free launch validation, the Manager valida
 handle launch before provisioning the seat.
 The resolved id forks as any `resume` does: the source session is not written. A Manager that
 restarts holds no handle. A `resume` that does not start with `ncs1_` is unchanged.
+
+A live `source` MUST name a seat that the answering Manager runs on its host for this owner,
+connector and canonical directory. The Manager MUST verify the runtime on the seat's authenticated
+local control endpoint. A live read yields one opaque row and no cursor, or `supported: false` if
+that source is unavailable. The handle binds the same caller and spawn request as a store handle,
+plus the seat's lifecycle, runtime and export digest. On redemption the Manager MUST obtain bytes
+matching that digest and confirm it is still the same local seat before provisioning. If the source
+changed or is unavailable, the handle is revoked and the caller must list again. The connector forks
+the captured bytes in an independent destination. The source ID, export digest and bytes MUST NOT
+appear in mesh replies or retained launch state. Recovery reopens the destination only.
 
 A `spawn` that names `launchOptions["seat-mode"]` MUST be refused before anything is provisioned
 when the connector lists no seat modes or does not list that value, and when the value is not the

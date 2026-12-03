@@ -175,6 +175,7 @@ export const opencodeConnector: Connector = {
   // The mappers publish reasoning as REASONING_* when the launch material asks (agui-map.ts, agui-map2.ts).
   supportsReasoningEvents: true,
   supportsLaunchValidation: true,
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
     // holds the one definition of a legal continued/reopened launch.

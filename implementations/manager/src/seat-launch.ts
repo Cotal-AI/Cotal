@@ -13,7 +13,7 @@ import type { ManagerParts } from "./manager-parts.js";
 import type { RunHosting } from "./run-hosting.js";
 import type { Runtime } from "./runtime/index.js";
 import { SeatStart } from "./seat-start.js";
-import type { SpawnHooks, StartAgentOpts } from "./seat-types.js";
+import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { onceTurnNote, turnHoldToken } from "./turn-relay.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -167,6 +167,7 @@ export function foreignEventChannels(channels: readonly string[], owner: string,
 export interface SeatLaunchDeps {
   installedExtensions: () => boolean;
   ep: () => CotalEndpoint;
+  agentFor: (name: string) => ManagedAgent | undefined;
   runHosting: () => RunHosting | undefined;
   requiredRuntime: () => Runtime;
   meshMode: () => "open" | "static" | "user";
@@ -216,6 +217,7 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
   return {
     installedExtensions: () => m["installedExtensions"],
     ep: () => m["ep"],
+    agentFor: (name) => m["agents"].get(name),
     runHosting: () => m["runHosting"],
     requiredRuntime: () => m["requiredRuntime"],
     meshMode: () => m["meshMode"],
@@ -277,6 +279,12 @@ export class SeatLaunch {
       owner: () => config.remoteAuthority?.owner,
       runtime: () => deps.requiredRuntime(),
       resolveSpawnCwd: (value) => this.resolveSpawnCwd(value),
+      liveControl: (pin, owner, agent, cwd) => {
+        const seat = deps.agentFor(pin.actor);
+        if (seat?.userOwner !== owner || seat.agent !== agent || seat.lifecycleUid !== pin.uid || seat.launch.cwd !== cwd ||
+          seat.handedOff || seat.terminalizing || seat.suppressCleanup || seat.restart?.recovering || seat.handle.status() !== "running") return undefined;
+        return seat.control;
+      },
     });
     this.seatStart = new SeatStart(config, deps, parts, {
       sessionChoice: (...args) => this.sessionChoice(...args),
@@ -721,7 +729,7 @@ export class SeatLaunch {
     if (modeRefused) return modeRefused;
     if (!isSessionHandle(opts.resume)) return undefined;
     if (opts.resumeClaim !== undefined) return "resume: a saved-session handle names a session on this host, so it carries no resumeClaim";
-    if (!connector.sessions) return `resume: ${connector.name} lists no saved sessions, so it takes no saved-session handle`;
+    if (!connector.sessions && !connector.supportsSnapshotFork) return `resume: ${connector.name} lists no saved sessions, so it takes no saved-session handle`;
     const resolved = await this.harnessSessions.resolve(opts.resume, { caller, connector, cwd, requestId: opts.served, ...harness });
     if ("refusal" in resolved) return resolved.refusal;
     opts.resume = resolved.sessionId;

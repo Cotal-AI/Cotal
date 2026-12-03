@@ -262,7 +262,7 @@ export class SeatStart {
     // Resume is a connector capability: reject an unsupported resume HERE, before the reserve/mint, so
     // it can never provision creds + durables and then throw at buildLaunch (mint-then-orphan). Same
     // reject-before-side-effects window as the harness preflight above; buildLaunch stays the backstop.
-    if (opts.resume && !connector.supportsResume)
+    if (opts.resume && !connector.supportsResume && !(connector.supportsSnapshotFork && isSessionHandle(opts.resume)))
       return { ok: false, error: `${agent} connector does not support resuming an existing session (resume)` };
     // A carried resume (#1499) is checked here too, before anything is minted. The claim is only
     // looked at: the connector may still refuse the launch, and a refused launch leaves it unspent.
@@ -978,6 +978,15 @@ export class SeatStart {
           launchOpts.carried = { home: seatHome, transcript: carried.path, cwd };
         }
         spec = connector.buildLaunch(launchOpts);
+        if (launchOpts.resumeSource?.snapshot !== undefined) {
+          // The connector has staged its one-shot launch artifact. Recovery reopens the new native
+          // session using the destination checkpoint; it must never replay or retain the source.
+          delete launchOpts.resumeSource;
+          delete launchOpts.resumeFromHandle;
+          delete launchOpts.resume;
+          delete hostFields.resumeSource;
+          delete opts.resume;
+        }
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
         handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, !this.userMode && !this.remoteAuthority);

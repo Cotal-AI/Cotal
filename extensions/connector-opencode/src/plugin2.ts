@@ -14,7 +14,7 @@
  * differ from 1.x's (`{data:...}` wrapping, no `prompt_async`).
  */
 import { randomUUID } from "node:crypto";
-import { loadAgentFile, principalKey, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
+import { loadAgentFile, principalKey, processRuntime, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
 import {
   hasIdentity,
   MeshAgent,
@@ -700,6 +700,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
       api: opencodeApi,
       exportBytes: (id, signal, maxBytes) => readOpenCodeExport(serverUrl, serverAuth, id, signal, maxBytes),
       root: () => createdSession && sessionID === createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,
+      runtimeId: () => processRuntime(config.lifecycleUid).id,
       busy: () => quiescing || agent.quiesced || execution !== undefined || submitting !== undefined || batch.open || activeNativeHooks > 0 || bootPending(),
     }) }),
     stopping: () => controller.signal.aborted, shutdown: () => shutdown(0),

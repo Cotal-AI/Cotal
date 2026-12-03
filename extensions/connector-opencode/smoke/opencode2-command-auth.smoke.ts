@@ -547,7 +547,7 @@ async function checkForkSource() {
       if (moveDuringExport) nativeDirectory = "/work/moved";
       return captured;
     },
-    signal, root: () => ({ id, directory }), busy: () => connectorBusy,
+    signal, root: () => ({ id, directory }), runtimeId: () => "fork-runtime", busy: () => connectorBusy,
   });
   const request = { op: "fork-source", directory };
   const read = (options = {}) => forkSource({ ...request, ...options }, signal);

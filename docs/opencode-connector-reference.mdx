@@ -541,8 +541,9 @@ mesh.
 
 On Linux, the managed launcher can verify a private copy of that capture and fork it inside a fresh
 destination database. It removes the temporary import and adopts the new native session ID. An
-ordinary reopen uses that ID without the capture. Manager does not yet offer this path in the
-OpenCode saved-session picker.
+ordinary reopen uses that ID without the capture. Manager revision 62 can offer the exact running
+source in [the saved-session read](control-discovery.mdx#harness-sessions). It does not list closed
+OpenCode stores.
 
 A private SQLite backup can preserve the selected history for a fork, but it does not provide a
 read-only source path for every profile. When the closed source had no write-ahead log or shared

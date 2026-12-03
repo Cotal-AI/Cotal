@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
 import { object, time } from "./native-rows2.js";
 import type { OpenCodeApi } from "./opencode2-http.js";
-import { MAX_OPENCODE_EXPORT_BYTES as MAX_BYTES } from "./fork-snapshot2.js";
+import { LOCAL_FORK_SNAPSHOT_MAX_BYTES as MAX_BYTES } from "@cotal-ai/core";
+
 const TIMEOUT_MS = 6_000;
 
 /** Prepare a revision without transcript bytes, then capture only an export matching that revision.
@@ -13,6 +14,7 @@ export function openCodeForkSource(deps: {
   api: OpenCodeApi;
   exportBytes(id: string, signal: AbortSignal, maxBytes: number): Promise<Buffer>;
   root(): { id: string; directory: string } | undefined;
+  runtimeId(): string;
   busy(): boolean;
 }) {
   let reading = false;
@@ -48,8 +50,9 @@ export function openCodeForkSource(deps: {
       const current = deps.root();
       if (signal.aborted || deps.busy() || current?.id !== id || current.directory !== directory) return { ok: false };
       const digest = createHash("sha256").update(bytes).digest("hex");
-      if (revision === undefined) return { ok: true, revision: digest };
-      return revision === digest ? { ok: true, revision: digest, snapshot: bytes.toString("base64") } : { ok: false };
+      const proof = { ok: true, revision: digest, sessionId: id, runtimeId: deps.runtimeId() };
+      if (revision === undefined) return proof;
+      return revision === digest ? { ...proof, snapshot: bytes.toString("base64") } : { ok: false };
     } catch {
       // Neither native diagnostics nor partial export bytes belong in a refusal.
       return { ok: false };
