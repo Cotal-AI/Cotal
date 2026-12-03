@@ -226,8 +226,9 @@ async function aliveOn(world, name, before, expected, after) {
   return false;
 }
 
-const liveChecks = 13;
 const repairChecks = 7;
+const updateChecks = 7;
+const liveChecks = repairChecks + updateChecks;
 
 /** Record refusal evidence separately from the live version-switch verdict. */
 async function reportIncompleteUpdate({ original, update, shown, registry, env, old, repaired, occupied, treeBefore, repairedBefore }) {
@@ -330,7 +331,7 @@ async function upgradeCell(verdict) {
     const intact = await Promise.all(occupied.map(({ manager, name, root, before, after }) => aliveOn(manager, name, before, root, after)));
     check("update: the first seat and same-Manager later seat still read their original root", intact[0] && intact[1]);
     check("update: the repaired Manager's seat still reads its repaired root", intact[2]);
-    verdict.update = passed - repairPassed === liveChecks - repairChecks ? `PASS ${liveChecks - repairChecks}/${liveChecks - repairChecks}` : "FAIL (the live version-switch checks did not all pass)";
+    verdict.update = passed - repairPassed === updateChecks ? `PASS ${updateChecks}/${updateChecks}` : "FAIL (the live version-switch checks did not all pass)";
   } finally {
     const cleanup = [];
     for (const active of worlds.reverse()) {
