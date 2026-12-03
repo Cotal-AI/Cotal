@@ -535,7 +535,7 @@ function desktopUnsupported() {
   return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", message: "The running background service does not support this action." } };
 }
 
-const unsupportedDesktopRequest = (code: string): boolean => process.platform === "linux" && ["UNKNOWN_OP", "UNKNOWN_FIELD", "BAD_FIELD", "BAD_VERSION"].includes(code);
+const unsupportedDesktopRequest = (code?: string): boolean => process.platform === "linux" && code !== undefined && ["UNKNOWN_OP", "UNKNOWN_FIELD", "BAD_FIELD", "BAD_VERSION"].includes(code);
 
 function desktopReply(reply: DaemonResponse) {
   return !reply.ok && unsupportedDesktopRequest(reply.error.code) ? desktopUnsupported() : { ...reply, event: "result" };

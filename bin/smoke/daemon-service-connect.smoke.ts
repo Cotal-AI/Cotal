@@ -2712,6 +2712,10 @@ process.stdin.once('data', () => {
        let serviceProxy = false;
        const fixtureDaemonUnit = realFixtureUnit;
        const realNativeEnv = { ...process.env, DBUS_SESSION_BUS_ADDRESS: realUserBus };
+       if (realManagerUnits && retainedAutoUpdate) {
+         const state = spawnSync("/usr/bin/systemctl", ["--user", "show", "--property=LoadState", "--value", fixtureDaemonUnit], { env: realNativeEnv, encoding: "utf8", timeout: 5000 });
+         assert.equal(state.stdout?.trim(), "not-found", "the automatic-update native fixture requires a disposable user's free cotal-daemon.service name");
+       }
        const stopRealDaemon = () => promisify(execFile)("/usr/bin/systemctl", ["--user", "--no-ask-password", "stop", fixtureDaemonUnit], { env: realNativeEnv, timeout: 95_000 });
        const startDaemon = async (managedHome = explicitHome) => {
         const socket = managedHome ? daemonPathsFor(managedHome, env).socket : paths.socket;
