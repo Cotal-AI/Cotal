@@ -80,14 +80,36 @@ function inside(path: string, root: string): boolean {
   return physical(path).startsWith(`${physical(root).replace(/\/+$/, "")}/`);
 }
 
+/** Folders where a launcher could run ahead of the app: the installer's default, then each absolute PATH folder. */
+export function launcherFolders(home: string, pathEnv: string): string[] {
+  const seen = new Set<string>();
+  return [join(home, ".local", "bin"), ...pathEnv.split(":").filter(dir => dir.startsWith("/"))].filter(dir => {
+    let key: string;
+    try { key = realpathSync(dir); } catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+      throw error;
+    }
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 /**
- * One computer runs one Cotal. When the shell installer's launcher in ~/.local/bin would run its own
- * copy ahead of the app's /usr/bin/cotal, point that launcher at the app's command instead. The
- * background service keeps running from wherever it runs: a service started from that copy, or one
- * whose record is mid-change, is left as it is, because moving a running service is the live update's job.
+ * One computer runs one Cotal. Every shell-installer launcher that would run its own copy ahead of the
+ * app's /usr/bin/cotal (in ~/.local/bin or a COTAL_BIN_DIR folder on PATH) is pointed at the app's
+ * command instead. Only the installer's own launchers are reported or touched.
  */
-export function adoptInstallerCommand(home: string, appCommand: string, service: ServiceObservation): CommandLineResult {
-  const launcher = join(home, ".local", "bin", "cotal");
+export function adoptInstallerCommands(home: string, appCommand: string, service: ServiceObservation, pathEnv: string): { readonly launchers: readonly CommandLineResult[] } {
+  return { launchers: launcherFolders(home, pathEnv).map(dir => adoptLauncher(join(dir, "cotal"), appCommand, service)).filter(result => result.state !== "app") };
+}
+
+/**
+ * Point one installer launcher at the app's command. The background service keeps running from wherever
+ * it runs: a service started from that copy, or one whose record is mid-change, is left as it is,
+ * because moving a running service is the live update's job.
+ */
+export function adoptLauncher(launcher: string, appCommand: string, service: ServiceObservation): CommandLineResult {
   const found = readInstallerLauncher(launcher);
   if (found === undefined) return { state: "app" };
   if (service !== undefined && "busy" in service) return { state: "service-busy", launcher };

@@ -22,7 +22,7 @@ import type { ServiceOwner } from "./repair.js";
 import { discoverDesktopApplicationPath } from "./desktop-path.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { readLatestRelease } from "./desktop-latest.js";
-import { adoptInstallerCommand, linuxAppCommand, observeService } from "./desktop-command-line.js";
+import { adoptInstallerCommands, linuxAppCommand, observeService } from "./desktop-command-line.js";
 import type { AgentAppRequest } from "./desktop-agent-apps.js";
 import { desktopAppRequest } from "./desktop-app-routing.js";
 import { withAppMutation } from "./agent-app-admission.js";
@@ -599,7 +599,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (req.op === "command-line") {
       const app = linuxAppCommand();
       if (!app) { emit({ v: 1, event: "result", ok: true, result: { state: "app" } }); return; }
-      emit({ v: 1, event: "result", ok: true, result: adoptInstallerCommand(homedir(), app, observeService(opts.resolveTarget().paths)) });
+      emit({ v: 1, event: "result", ok: true, result: adoptInstallerCommands(homedir(), app, observeService(opts.resolveTarget().paths), process.env.PATH ?? "") });
       return;
     }
     // Answered here, before the service is looked up, so Check now works with it stopped or not set up.

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { createHash } from "node:crypto";
-import { adoptInstallerCommand, installerRoot, linuxAppCommand, observeService } from "../daemon/desktop-command-line.js";
+import { adoptInstallerCommands, adoptLauncher, installerRoot, linuxAppCommand, observeService } from "../daemon/desktop-command-line.js";
 import { unitReceiptFile } from "../daemon/install-receipt.js";
 import { startupRecoveryParkedReceiptFile } from "../daemon/startup-recovery.js";
 
@@ -22,6 +22,7 @@ const take = (name: string) => {
 // The launcher comes from the shipped installer's own function, not a restated copy.
 const writeLauncherScript = `${take("shquote")}${take("write_launcher")}write_launcher\n`;
 
+const adoptDefault = (dir: string, app: string, service: Parameters<typeof adoptLauncher>[2]) => adoptLauncher(join(dir, ".local", "bin", "cotal"), app, service);
 const root = mkdtempSync(join(tmpdir(), "dcl-"));
 let cases = 0;
 try {
@@ -40,7 +41,7 @@ try {
 
   {
     const dir = home("none");
-    assert.deepEqual(adoptInstallerCommand(dir, app, undefined), { state: "app" });
+    assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" });
     cases++;
   }
   {
@@ -51,14 +52,14 @@ try {
     // A person's edit to the generated launcher survives in the kept copy.
     writeFileSync(launcher, `${readFileSync(launcher, "utf8")}export ADA_EDIT=1\n`);
     const edited = readFileSync(launcher, "utf8");
-    const result = adoptInstallerCommand(dir, app, { entry: join(root, "elsewhere", "dist", "cotal.js") });
+    const result = adoptDefault(dir, app, { entry: join(root, "elsewhere", "dist", "cotal.js") });
     assert.equal(result.state, "moved");
     assert.ok(lstatSync(launcher).isSymbolicLink());
     assert.equal(readlinkSync(launcher), app);
     const kept = (result as { kept: string }).kept;
     assert.equal(readFileSync(kept, "utf8"), edited, "the replaced launcher is kept, edits and all");
     assert.deepEqual(readdirSync(join(dir, ".local", "bin")).sort(), ["cotal", kept.split("/").pop()!].sort(), "only the kept copy is left beside it");
-    assert.deepEqual(adoptInstallerCommand(dir, app, undefined), { state: "app" }, "a moved launcher is the app's");
+    assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" }, "a moved launcher is the app's");
     cases++;
   }
   {
@@ -66,7 +67,7 @@ try {
     const dir = home("service", copy);
     const launcher = join(dir, ".local", "bin", "cotal");
     const before = readFileSync(launcher, "utf8");
-    assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(copy, "lib", "node_modules", "cotal-ai", "dist", "cotal.js") }), { state: "service-runs-from-copy", launcher });
+    assert.deepEqual(adoptDefault(dir, app, { entry: join(copy, "lib", "node_modules", "cotal-ai", "dist", "cotal.js") }), { state: "service-runs-from-copy", launcher });
     assert.equal(readFileSync(launcher, "utf8"), before, "the launcher stays while the service runs from that copy");
     cases++;
   }
@@ -82,7 +83,7 @@ try {
     mkdirSync(join(root, "npm", "lib", "node_modules", "cotal-ai", "dist"), { recursive: true });
     writeFileSync(npmEntry, "");
     symlinkSync(npmEntry, join(dir, ".local", "bin", "cotal"));
-    assert.deepEqual(adoptInstallerCommand(dir, app, undefined), { state: "app" });
+    assert.deepEqual(adoptDefault(dir, app, undefined), { state: "app" });
     assert.equal(readlinkSync(join(dir, ".local", "bin", "cotal")), npmEntry, "a launcher this installer did not write is left alone");
     cases++;
   }
@@ -97,7 +98,7 @@ try {
     const dir = home("busy", join(root, "busy-share", "cotal"));
     const launcher = join(dir, ".local", "bin", "cotal");
     const before = readFileSync(launcher, "utf8");
-    assert.deepEqual(adoptInstallerCommand(dir, app, service), { state: "service-busy", launcher });
+    assert.deepEqual(adoptDefault(dir, app, service), { state: "service-busy", launcher });
     assert.equal(readFileSync(launcher, "utf8"), before);
     cases++;
   }
@@ -109,8 +110,8 @@ try {
     const copy = join(root, "alias", "cotal");
     const dir = home("alias", copy);
     const launcher = join(dir, ".local", "bin", "cotal");
-    assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(copy, "lib", "missing", "cotal.js") }), { state: "service-runs-from-copy", launcher });
-    assert.deepEqual(adoptInstallerCommand(dir, app, { entry: join(root, "physical", "cotal", "lib", "missing", "cotal.js") }), { state: "service-runs-from-copy", launcher });
+    assert.deepEqual(adoptDefault(dir, app, { entry: join(copy, "lib", "missing", "cotal.js") }), { state: "service-runs-from-copy", launcher });
+    assert.deepEqual(adoptDefault(dir, app, { entry: join(root, "physical", "cotal", "lib", "missing", "cotal.js") }), { state: "service-runs-from-copy", launcher });
     cases++;
   }
   {
@@ -121,7 +122,7 @@ try {
     const unitPath = join(root, "cotal-daemon.service");
     const entry = join(root, "shell-share", "cotal", "lib", "node_modules", "cotal-ai", "dist", "cotal.js");
     const source = `[Service]\nExecStart="/usr/bin/node" "${entry}" daemon serve\n`;
-    writeFileSync(unitPath, source);
+    writeFileSync(unitPath, source, { mode: 0o600 }); // installed units are private
     writeFileSync(unitReceiptFile({ state }), JSON.stringify({ v: 1, mechanism: "systemd-user", unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: "2026-12-03T00:00:00.000Z" }));
     assert.deepEqual(observeService({ state }), { entry });
     writeFileSync(unitPath, source.replace(entry, "/usr/lib/Cotal/runtime/dist/cotal.js"));
@@ -140,8 +141,22 @@ try {
     assert.equal(linuxAppCommand(runtime), join(root, "pkg", "bin", "cotal"));
     cases++;
   }
+  {
+    // A launcher the installer wrote to a COTAL_BIN_DIR folder on PATH is moved too; the same folder
+    // named twice is handled once, and folders that do not exist are skipped.
+    const dir = home("custom");
+    const custom = join(root, "custom-bin");
+    mkdirSync(custom);
+    execFileSync("/bin/sh", ["-c", writeLauncherScript], { env: { PATH: process.env.PATH, INSTALL_DIR: join(root, "custom-share", "cotal"), BIN_DIR: custom } });
+    const result = adoptInstallerCommands(dir, app, undefined, `${custom}:relative:${join(root, "missing")}:${custom}/:/usr/bin`);
+    assert.equal(result.launchers.length, 1);
+    assert.equal(result.launchers[0]!.state, "moved");
+    assert.equal(readlinkSync(join(custom, "cotal")), app);
+    assert.deepEqual(adoptInstallerCommands(dir, app, undefined, custom), { launchers: [] }, "nothing left to move");
+    cases++;
+  }
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
-assert.equal(cases, 9);
+assert.equal(cases, 10);
 console.log(`desktop-command-line smoke: ${cases} cases passed`);
