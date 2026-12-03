@@ -165,6 +165,7 @@ function pruneRetiredCopies(id: { entry: string; version: string; path: string }
     if (process.platform === "win32" && inspectLock(join(id.path, ".connector-write.lock")).state === "active") return;
     const selected = currentConfig(id);
     if (selected === undefined) return;
+    const lineage = process.platform === "win32" ? previousConfig(id) : undefined;
     const snapshot = readUpdateRecovery()?.snapshot;
     const rollback = snapshot && /^\.update-snapshot-/.test(basename(snapshot)) ? dirname(resolve(snapshot)) : undefined;
     const live = liveHolderRoots(id.path);
@@ -173,6 +174,7 @@ function pruneRetiredCopies(id: { entry: string; version: string; path: string }
       if (!/^cotal(?:-[a-f0-9]{16})?$/.test(name)) continue;
       const root = join(id.path, name);
       if (sameConfigPath(root, selected) || (rollback && sameConfigPath(root, rollback))) continue;
+      if (lineage && sameConfigPath(lineage, root)) continue;
       if ([...live].some(held => held !== undefined && sameConfigPath(held, root))) continue;
       try {
         if (process.platform === "win32" && connectorWriterReason(root)) continue;
@@ -965,12 +967,31 @@ export function publishConnectorWrite(): void {
     const snapshot = process.platform === "win32" ? updateSnapshot(id) : undefined;
     const record: Selection = { v: 1, entry: id.entry, version: id.version, root: write.root, ...(snapshot ? { snapshot } : {}) };
     const lineage = join(dirname(id.path), "current.json");
-    if (process.platform !== "win32") writeSelection(lineage, record);
-    writeSelection(join(id.path, "selection.json"), record);
+    const selection = join(id.path, "selection.json");
+    if (process.platform === "win32") publishWindowsSelection(lineage, selection, record);
+    else {
+      writeSelection(lineage, record);
+      writeSelection(selection, record);
+    }
     endWrite();
-    if (process.platform === "win32") writeSelection(lineage, record);
     pruneRetiredCopies(id);
   } finally { release(); }
+}
+
+function publishWindowsSelection(lineage: string, selection: string, record: Selection): void {
+  const previous = readRetentionRecord(lineage, 8192);
+  writeSelection(lineage, record);
+  try { writeSelection(selection, record); }
+  catch (error) {
+    try {
+      if (previous) writeSelection(lineage, parseSelection(previous, lineage));
+      else rmSync(lineage, { force: true });
+    } catch (rollback) {
+      // Pruning keeps the root named by either pointer if the lineage cannot be restored.
+      throw new AggregateError([error, rollback], "connector selection was not switched and its lineage could not be restored");
+    }
+    throw error;
+  }
 }
 
 /** Discard this process's working copy. The selection never moved, so nothing else saw the write. */

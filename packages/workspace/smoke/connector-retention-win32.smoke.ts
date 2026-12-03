@@ -3,6 +3,8 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
@@ -174,6 +176,24 @@ try {
         const copy = await mutate();
         assert.equal(realpathSync.native(join(copy, "extensions", "peer")), realpathSync.native(target));
       } finally { binding.symlink = symlink; }
+    });
+    await cell("W10 lineage publication failure does not move the selection", async () => {
+      const selected = seed();
+      const lineage = join(dirname(dirname(selected)), "current.json");
+      const before = readFileSync(lineage);
+      for (const blocked of [lineage, join(dirname(selected), "selection.json")]) {
+        const rename = fs.renameSync;
+        fs.renameSync = (source, destination) => {
+          if (destination === blocked) throw Object.assign(new Error("injected pointer refusal"), { code: "EPERM" });
+          rename(source, destination);
+        };
+        syncBuiltinESMExports();
+        try { await assert.rejects(mutate, /injected pointer refusal/); }
+        finally { fs.renameSync = rename; syncBuiltinESMExports(); }
+        assert.deepEqual(JSON.parse(readFileSync(lineage, "utf8")), JSON.parse(before.toString("utf8")));
+        assert.equal(workspace.connectorConfigDir(), selected);
+        assert.equal(contents(selected), "original");
+      }
     });
     await cell("W7 same-Manager launch stays on the original root", async () => {
       const selected = seed();
