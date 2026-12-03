@@ -833,6 +833,7 @@ export function beginConnectorWrite(): boolean {
         cpSync(source, join(root, name), { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE, filter: path => !retentionLockFile(basename(path)) });
       }
       if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
+      rebaseCopiedManifest(join(root, "extensions", "extensions.json"), from, root);
     } catch (error) {
       if (root) try { removeRetiredConnectorTree(root); } catch { /* An unselected, unheld copy is removed by the next prune. */ }
       lock.release();
@@ -843,6 +844,29 @@ export function beginConnectorWrite(): boolean {
     process.env[CONNECTOR_WRITE_ENV] = root;
     return true;
   } finally { release(); }
+}
+
+/**
+ * A seeded entry records its spec as an absolute path into the copy it was seeded in (`<copy>/seed/store/...`), and
+ * the seed checks that spec against this copy's store. Rewrite those specs to the new copy, so the copy reads as
+ * its own and a later check does not take every built-in for damaged. Only specs inside the source copy change.
+ */
+function rebaseCopiedManifest(path: string, from: string, to: string): void {
+  const bytes = readLocalRecordSource(path, 4 * 1024 * 1024, true);
+  if (!bytes) return;
+  const manifest = JSON.parse(bytes.toString("utf8")) as { extensions?: { spec?: unknown }[] };
+  if (!Array.isArray(manifest.extensions)) return;
+  const prefix = `${from}${sep}`;
+  let changed = false;
+  for (const entry of manifest.extensions) {
+    if (typeof entry?.spec !== "string" || !entry.spec.startsWith(prefix)) continue;
+    entry.spec = join(to, entry.spec.slice(prefix.length));
+    changed = true;
+  }
+  if (!changed) return;
+  const pending = `${path}.${randomBytes(8).toString("hex")}`;
+  writeFileSync(pending, `${JSON.stringify(manifest, null, 2)}\n`, { flag: "wx", mode: lstatSync(path).mode & 0o777 });
+  renameSync(pending, path);
 }
 
 /** Switch new launches to this process's working copy. The earlier copy stays while anything holds it. */

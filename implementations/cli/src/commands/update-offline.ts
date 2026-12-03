@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { acquireLock, claimExtensionMutationLock, extensionPackageDir, inheritConnectorConfig, installedExtensionPackage, isReleaseExtension, oneLine, resolveExtensionEntry, SEEDED_EXTENSIONS, type InstalledExtension } from "@cotal-ai/workspace";
+import { acquireLock, claimExtensionMutationLock, extensionPackageDir, inheritConnectorConfig, installedExtensionPackage, isReleaseExtension, oneLine, resolveExtensionEntry, SEEDED_EXTENSIONS, withConnectorWrite, type InstalledExtension } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy } from "../lib/self-exec.js";
 import { readStamp } from "../seed/authority.js";
 import { assertSharedSeedManagers } from "../seed/manager-guard.js";
@@ -66,16 +66,27 @@ async function repairBundledAndUnpinned(current: string, rt: UpdateRuntime, admi
       const lock = acquireLock(reconcileLockPath(), { label: "a connector reconcile", waitMs: 0 });
       releaseSeed = () => lock.release();
     }
-    release = claimExtensionMutationLock();
-    for (const { pkg, name } of repairs()) {
+    // Open the connector write first, so the writer lock below is the working copy's, which is where
+    // installExtensionSet writes. Taken on the selected copy instead, the set finds its own copy unlocked.
+    await withConnectorWrite(async () => {
+      release = claimExtensionMutationLock();
       try {
-        const spec = name === undefined ? `${pkg}@${current}` : stageSeedPayload(current, name, { force: true, quiet: true, bundledOnly: skewed });
-        await installExtensionSet([{ pkg, version: current, spec, ...(name === undefined ? {} : { source: "seeded" as const }) }], line => rt.err(line), { offline: true });
-      } catch (error) {
-        if (error instanceof ExtensionAddInterrupted) throw error;
-        report(pkg, name, message(error));
+        for (const { pkg, name } of repairs()) {
+          try {
+            const spec = name === undefined ? `${pkg}@${current}` : stageSeedPayload(current, name, { force: true, quiet: true, bundledOnly: skewed });
+            await installExtensionSet([{ pkg, version: current, spec, ...(name === undefined ? {} : { source: "seeded" as const }) }], line => rt.err(line), { offline: true });
+          } catch (error) {
+            if (error instanceof ExtensionAddInterrupted) throw error;
+            report(pkg, name, message(error));
+          }
+        }
+      } finally {
+        // Release before the write publishes or is abandoned: the lock lives in the working copy.
+        const held = release;
+        release = undefined;
+        held?.();
       }
-    }
+    });
   } catch (error) {
     if (error instanceof ExtensionAddInterrupted) throw error;
     for (const { pkg, name } of planned) report(pkg, name, message(error));
@@ -133,12 +144,14 @@ export async function repairOfflineExtensions(current: string, rt: UpdateRuntime
     if (!requests.length) return;
     packages = requests.map(entry => entry.spec).join(", ");
     if (!await admitOnce()) return report("continuity or installation checks did not permit changes.");
-    const release = claimExtensionMutationLock();
-    try {
-      requests = repairs();
-      if (!requests.length) return;
-      packages = requests.map(entry => entry.spec).join(", ");
-      await installExtensionSet(requests, line => rt.err(line), { offline: true });
-    } finally { release(); }
+    await withConnectorWrite(async () => {
+      const release = claimExtensionMutationLock();
+      try {
+        requests = repairs();
+        if (!requests.length) return;
+        packages = requests.map(entry => entry.spec).join(", ");
+        await installExtensionSet(requests, line => rt.err(line), { offline: true });
+      } finally { release(); }
+    });
   } catch (error) { report(message(error)); }
 }
