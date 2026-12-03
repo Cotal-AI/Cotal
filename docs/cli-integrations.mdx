@@ -287,7 +287,10 @@ sessions, and a closing session counts until Browser Use confirms its browser st
 `--max-run-cost` (default 1) is the USD budget Browser Use enforces on each run, and `--model` picks
 the Browser Use model. Ctrl-C or SIGTERM stops every browser the server opened.
 
-If Browser Use gives no clear answer when a run starts (a timeout or a 5xx), it may have opened a
-browser the server cannot name. That start keeps its session slot and its domain policy for 4 hours
-and 5 minutes, the longest a Browser Use browser lives. A shutdown in that window leaves the policy in
-place and logs its id and the time after which it is safe to delete.
+If Browser Use gives no clear answer when a run starts (a timeout or a 5xx), it may have started a
+run and a browser the server cannot name. Browser Use offers no way to look them up and documents no
+limit on how long they last, so that start keeps its session slot until the server stops, and the
+server never deletes its domain policy. A browser whose policy is deleted keeps running with no domain
+limits. The slot is held in memory only: after a restart the server no longer counts it, but the
+policy stays at Browser Use. Shutdown logs each such policy id. Delete it only after Browser Use shows
+no run or browser from that start.

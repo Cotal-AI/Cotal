@@ -204,7 +204,7 @@ async function closingSessionsCount(): Promise<void> {
 }
 
 async function unknownStartKeepsCustody(): Promise<void> {
-  const s = registry({ maxSessions: 1, leaseMs: 1000, browserLifetimeMs: 1500 });
+  const s = registry({ maxSessions: 1, leaseMs: 1000 });
   fake.refuseStarts = 1;
   const policiesBefore = fake.policies.size;
   const definite = await refusal(s.run(alice, { task: "refused by Browser Use", allowedDomains: ["example.com"] }).catch(asEnvelope));
@@ -218,16 +218,19 @@ async function unknownStartKeepsCustody(): Promise<void> {
   check("the unresolved start keeps its domain policy while its browser may run", policy?.networkPolicyId !== undefined && fake.policies.has(policy.networkPolicyId) && !fake.deletedPolicies.includes(policy.networkPolicyId));
   const runs = fake.runBodies.length;
   const held = await refusal(s.run(bob, { task: "while the unknown start is held" }));
-  check("the unresolved start counts against --max-sessions 1", held?.code === "resource-exhausted" && fake.runBodies.length === runs, held);
-  orphan.active = false; // Browser Use ends the browser by its lifetime.
-  const released = () => logs.some((l) => l.includes(`policy ${policy?.networkPolicyId}`) && l.includes("released"));
-  for (let i = 0; i < 40 && !released(); i++) await wait(100);
-  check("after the browser lifetime bound the policy is deleted and the slot freed", released() && fake.deletedPolicies.includes(policy!.networkPolicyId!) && (await refusal(s.run(bob, { task: "after the bound" }))) === undefined);
+  check("the unresolved start counts against --max-sessions 1, and the refusal says why", held?.code === "resource-exhausted" && held.message.includes("1 held by run starts with an unknown outcome") && fake.runBodies.length === runs, held);
+  await wait(1200); // about five sweeps at leaseMs 1000
+  const later = await refusal(s.run(bob, { task: "after several sweeps" }));
+  check("several sweeps later the slot is still held and the policy never deleted",
+    later?.code === "resource-exhausted" && fake.policies.has(policy!.networkPolicyId!) && !fake.deletedPolicies.includes(policy!.networkPolicyId!) && fake.runBodies.length === runs, later);
   await s.shutdown();
+  check("shutdown does not delete the unresolved start's policy either", fake.policies.has(policy!.networkPolicyId!));
+  orphan.active = false;
+  fake.policies.delete(policy!.networkPolicyId!);
 }
 
 async function shutdownKeepsUnresolvedPolicy(): Promise<void> {
-  const s = registry({ maxSessions: 2, browserLifetimeMs: 60_000 });
+  const s = registry({ maxSessions: 2 });
   fake.acceptThenFail = 1;
   await refusal(s.run(alice, { task: "reply lost before shutdown", allowedDomains: ["example.com"] }).catch(asEnvelope));
   const orphan = [...fake.browsers.values()].find((b) => b.active)!;

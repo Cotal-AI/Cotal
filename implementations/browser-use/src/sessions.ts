@@ -10,9 +10,12 @@
  * browser this server opened.
  *
  * A session counts against `maxSessions` from the moment it starts opening until Browser Use confirms
- * its browser stopped. A start whose outcome is unknown (no answer, or a 5xx) may have a browser this
- * server has no id for, so it keeps its slot and its domain policy until Browser Use's browser
- * lifetime has passed.
+ * its browser stopped. A start whose outcome is unknown (no answer, or a 5xx) may have a run and a
+ * browser this server has no id for. Browser Use v4 gives no way to find them (a run start takes no
+ * idempotency key or label) and documents no bound on how long such a run or its browsers last. So
+ * that start keeps its slot until this server stops, and the server never deletes its domain policy:
+ * a browser whose policy is deleted keeps running with no domain limits. The slot is held in memory
+ * only, so a restart forgets it; the policy stays at Browser Use either way.
  */
 import { EpEnvelopeError, type EpErrorCode } from "@cotal-ai/core";
 import { BrowserUseError, type BrowserUseApi, type PolicyId, type RunId, type RunSummary, type SessionId } from "./api.js";
@@ -32,21 +35,15 @@ interface SessionLease {
   readonly policyId: PolicyId | null;
 }
 
-/** Browser Use ends every browser 4 hours after it starts ("never past the browser's 4 h lifetime",
- *  v4 `keepAlive`), plus five minutes for its once-a-minute cleanup. */
-export const BROWSER_LIFETIME_MS = (4 * 60 + 5) * 60_000;
-
 export interface SessionLimits {
   readonly leaseMs: number;
   readonly maxSessions: number;
   readonly maxRunCostUsd: number;
   readonly model?: string;
-  /** How long an unknown start keeps its slot and policy. Defaults to `BROWSER_LIFETIME_MS`. */
-  readonly browserLifetimeMs?: number;
 }
 
 /** A start Browser Use may have accepted without telling us which session it opened. */
-interface UnresolvedStart { readonly policyId: PolicyId | null; readonly until: number }
+interface UnresolvedStart { readonly policyId: PolicyId | null; readonly askedAt: Date }
 
 export interface RunArgs {
   task: string;
@@ -130,7 +127,7 @@ export class BrowserUseSessions {
     const leases = [...this.#leases.values(), ...this.#retiring.keys()];
     this.#leases.clear();
     for (const start of this.#unresolved)
-      this.log(`a start with an unknown outcome is still within Browser Use's browser lifetime; its network policy ${start.policyId ?? "(none)"} is kept and is safe to delete after ${new Date(start.until).toISOString()}`);
+      this.log(`a run start sent at ${start.askedAt.toISOString()} has an unknown outcome; its network policy ${start.policyId ?? "(none)"} is kept. Delete it only after Browser Use shows no run or browser from that start`);
     let stopped = 0;
     for (const result of await Promise.allSettled(leases.map((lease) => this.#retire(lease)))) {
       if (result.status === "fulfilled") stopped += result.value;
@@ -150,18 +147,17 @@ export class BrowserUseSessions {
 
   async #open(caller: Caller, args: RunArgs): Promise<{ sessionId: SessionId; runId: RunId }> {
     if (this.#leases.size + this.#opening + this.#retiring.size + this.#unresolved.size >= this.limits.maxSessions)
-      throw refuse("resource-exhausted", `this endpoint already holds its limit of ${this.limits.maxSessions} open sessions; close one first`);
+      throw refuse("resource-exhausted", `this endpoint already holds its limit of ${this.limits.maxSessions} open sessions; close one first${this.#unresolved.size ? ` (${this.#unresolved.size} held by run starts with an unknown outcome until the server restarts)` : ""}`);
     this.#opening++;
     try {
       const policyId = args.allowedDomains ? await this.api.createPolicy(args.allowedDomains) : null;
-      const asked = Date.now();
+      const askedAt = new Date();
       const started = await this.api.startRun(this.#request(args, policyId)).catch(async (e: unknown) => {
         if (e instanceof BrowserUseError && e.outcome === "not-executed") {
           if (policyId) await this.api.deletePolicy(policyId).catch(() => this.log(`network policy ${policyId} of a run that did not start could not be deleted`));
         } else {
-          const until = asked + (this.limits.browserLifetimeMs ?? BROWSER_LIFETIME_MS);
-          this.#unresolved.add({ policyId, until });
-          this.log(`a run start got no definite answer (${(e as Error).message}); its slot and network policy ${policyId ?? "(none)"} are held until ${new Date(until).toISOString()}`);
+          this.#unresolved.add({ policyId, askedAt });
+          this.log(`a run start got no definite answer (${(e as Error).message}); its slot is held until the server restarts and its network policy ${policyId ?? "(none)"} is never deleted by this server`);
         }
         throw e;
       });
@@ -248,18 +244,6 @@ export class BrowserUseSessions {
     };
     for (const [lease, attempt] of this.#retiring) if (!attempt) teardown(lease, `session ${lease.sessionId}: a retried teardown`);
     const now = Date.now();
-    for (const start of this.#unresolved) {
-      if (now < start.until) continue;
-      // Deleting twice is harmless: a policy Browser Use answers 404 for counts as deleted.
-      const done = (start.policyId ? this.api.deletePolicy(start.policyId).catch((e: unknown) => {
-        if (!(e instanceof BrowserUseError && e.status === 404)) throw e;
-      }) : Promise.resolve()).then(
-        () => { this.#unresolved.delete(start); this.log(`a start with an unknown outcome passed Browser Use's browser lifetime; its slot and network policy ${start.policyId ?? "(none)"} are released`); },
-        (e: unknown) => this.log(`deleting network policy ${start.policyId} after the browser lifetime failed: ${(e as Error).message}; the next sweep tries again`),
-      );
-      this.#inflight.add(done);
-      void done.finally(() => this.#inflight.delete(done));
-    }
     for (const lease of [...this.#leases.values()]) {
       if (now - lease.lastCallAt < this.limits.leaseMs) continue;
       this.#leases.delete(lease.sessionId);
