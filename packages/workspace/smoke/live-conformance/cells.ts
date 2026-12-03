@@ -264,6 +264,7 @@ export const CELLS: [number, string, Cell][] = [
   }],
 
   [8, "set-model answers the new model; the next turn replies", async (p, ctx) => {
+    if (p.harness.structured && p.providerSaw) return structuredModelSwitchProof(p, ctx);
     const target = ctx.otherModel;
     if (!target) return cell(8, "set-model", "no-evidence", p.providerSaw ? "the harness lists only its own catalog, so the mock route offers it no second model; COTAL_LIVE_MODEL_<HARNESS>_2 names one" : "no second model: set COTAL_LIVE_MODEL_<HARNESS>_2");
     const r = await call<{ model: string; variant?: string }>(p, "set-model", { model: target });
@@ -722,6 +723,45 @@ async function piOptionProof(ctx: RunCtx): Promise<CellResult> {
   } finally { await p.mesh.despawn(p.seat).catch(() => {}); }
 }
 
+async function structuredModelSwitchProof(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
+  const name = "structured model and effort switch";
+  const at = Date.now(), frames = p.frames().length;
+  const medium = await call<{ model: string; variant?: string }>(p, "set-model", { model: "sonnet", variant: "medium" });
+  if (!medium.ok) return cell(8, name, "fail", `model and medium effort refused: ${medium.code}: ${medium.error}`);
+  const high = await call<{ model: string; variant?: string }>(p, "set-model", { variant: "high" });
+  if (!high.ok) return cell(8, name, "fail", `high effort not confirmed: ${high.code}: ${high.error}`);
+  const quiet = p.providerSaw?.(at).length === 0 && runStarts(p, frames).length === 0;
+  const applied = medium.data.model.includes("sonnet") && medium.data.variant === "medium" &&
+    high.data.model === medium.data.model && high.data.variant === "high";
+  const marker = token("CLAUDE-MODEL");
+  const next = await turnFor(p, p.harness.prompt(`Reply with ${marker}.`, `ECHO:${marker}`), marker, ctx.turnMs);
+  const atProvider = p.harness.modelAtProvider?.(at)?.split(",").includes(medium.data.model);
+  return cell(8, name, quiet && applied && next.replied && atProvider ? "pass" : "fail",
+    `model and both efforts confirmed ${applied}; no inference before explicit turn ${quiet}; next turn replied ${next.replied}; provider saw new model ${atProvider}`);
+}
+
+async function structuredModelReadProof(p: SeatProbe, ctx: RunCtx, runtimeId: string): Promise<CellResult> {
+  const name = "structured native model choices";
+  const at = Date.now(), frames = p.frames().length;
+  const args = { query: " OPUS " };
+  const first = await call<ModelChoicesOutput>(p, "model-choices", args);
+  if (!first.ok) return cell(16, name, "fail", `model-choices refused: ${first.code}`);
+  const empty = await call<ModelChoicesOutput>(p, "model-choices", { query: "no-such-fixture-model" });
+  const other = await ctx.connectOwner();
+  try {
+    const again = await call<ModelChoicesOutput>({ ...p, mesh: other }, "model-choices", args);
+    const same = again.ok && JSON.stringify(again.data) === JSON.stringify(first.data);
+    const row = first.data.items[0];
+    const listed = first.data.items.length === 1 && row?.model === "opus" && row.variants.includes("high") && !first.data.more;
+    const pinned = runtimeId === first.data.runtime.id && AGENT_CONTRACTS["model-choices"].output.validate(first.data);
+    const noMatch = empty.ok && empty.data.items.length === 0;
+    const denied = await ctx.nativeObserverRefused?.(p.seat, runtimeId, "model-choices");
+    const quiet = p.providerSaw?.(at).length === 0 && runStarts(p, frames).length === 0;
+    return cell(16, name, listed && pinned && same && noMatch && denied !== false && quiet ? "pass" : "fail",
+      `listed ${listed}; closed and pinned ${pinned}; second owner ${same}; empty search ${noMatch}; observer refused ${denied}; no turn ${quiet}`);
+  } finally { await other.close(); }
+}
+
 async function claudeNativeDiscovery(parent: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   if (!parent.harness.structured) {
     const sent = await call<SentOutput>(parent, "sent");
@@ -745,6 +785,8 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const read = (kind: string) => call<NativeControlsOutput>(p, "native-controls", { runtimeId, kind });
   const catalog = await read("catalog");
   if (!catalog.ok || catalog.data.kind !== "catalog") return cell(16, "native discovery", "fail", `native catalog: ${catalog.ok ? "wrong kind" : catalog.code}`);
+  const models = p.providerSaw ? await structuredModelReadProof(p, ctx, runtimeId) : undefined;
+  if (models && models.verdict !== "pass") return models;
   const { items } = catalog.data;
   const available = ["mcp", "settings", "rules", "hooks"].every((kind) => items.some((entry) => entry.kind === kind)) && !items.some((entry) => entry.kind === "limits");
   const pinnedCatalog = catalog.data.runtime.id === runtimeId && /^[A-Za-z0-9_-]{16,64}$/.test(catalog.data.revision);
@@ -780,7 +822,7 @@ async function structuredNativeReadProof(p: SeatProbe, ctx: RunCtx): Promise<Cel
   const saved = p.providerSaw ? await structuredSavedReadProof(p, ctx, runtimeId, items.map(({ kind }) => kind)) : { ok: true, detail: "not observed outside fixture" };
   const extensions = p.providerSaw ? await structuredExtensionsProof(p, ctx, runtimeId) : true;
   const ok = serves?.nativeControls === true && serves.nativeActions === true && available && pinnedCatalog && server && context && limitsRefused && mode && preferences && readOnly && sameServer && staleRefused && quiet && policy && saved.ok && unobserved && extensions;
-  return cell(16, "native discovery", ok ? "pass" : "fail", `owner settings ${p.providerSaw ? preferences : "not observed"}; owner policy reads ${p.providerSaw ? policy : "not observed"}; catalog ${available}, pinned ${pinnedCatalog}, MCP ${Boolean(server)}, context ${context}, limits refused ${limitsRefused}, mode ${mode}, write refused ${readOnly}, second owner ${sameServer}, stale refused ${staleRefused}, quiet ${p.providerSaw ? quiet : "not observed"}; saved: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
+  return cell(16, "native discovery", ok ? "pass" : "fail", `${models ? `models: ${models.detail}; ` : ""}owner settings ${p.providerSaw ? preferences : "not observed"}; owner policy reads ${p.providerSaw ? policy : "not observed"}; catalog ${available}, pinned ${pinnedCatalog}, MCP ${Boolean(server)}, context ${context}, limits refused ${limitsRefused}, mode ${mode}, write refused ${readOnly}, second owner ${sameServer}, stale refused ${staleRefused}, quiet ${p.providerSaw ? quiet : "not observed"}; saved: ${saved.detail}; extensions unobserved before turn ${unobserved}, owner snapshot ${p.providerSaw ? extensions : "not observed"}`);
 }
 
 async function structuredPolicyProof(p: SeatProbe, runtimeId: string): Promise<boolean> {

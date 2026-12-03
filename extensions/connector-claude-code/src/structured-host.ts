@@ -31,6 +31,7 @@ function dispatcherFor(read: () => StructuredSeat, canSwitchMode: boolean, nativ
     interrupt: () => read().interrupt(),
     usage: () => read().usage(),
     setModel: (model, variant) => read().setModel(model, variant),
+    listModelChoices: signal => read().listModelChoices(signal),
     options: {
       options: () => read().options.options(),
       ...(canSwitchMode ? { setOption: (id, value) => read().changeOption(id, value) } : {}),
