@@ -664,8 +664,9 @@ export function cotalToolSpecs(
           const offline = recipientStatusAtSend === "offline"
             ? ` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`
             : "";
-          const asleep = sleepingDmNotice(recipientStatusAtSend);
-          const receipt = `Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
+          const unobserved = recipientStatusAtSend === "unobserved" ? " The message is stored; delivery is not confirmed." : "";
+          const asleep = sleepingDmNotice(recipientStatusAtSend === "unobserved" ? undefined : recipientStatusAtSend);
+          const receipt = `Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
           return ok(receipt + `\nmessage_id: ${sent.id}`);
         } catch (e) {
           if (e instanceof AmbiguousPeerError) {

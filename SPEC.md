@@ -875,6 +875,28 @@ inherits none of its predecessor's pending state: its consumers start after its 
 activation frontier (which is ≥ the predecessor's retirement cutoff), the cutoffs bound the
 predecessor's interval, they are never the successor's start.
 
+A host MAY resolve an approved offline agent name for a signed-in sender within the sender's own
+space and owner. Presence expiry alone MUST NOT retire an address. The issuer MUST NOT resolve an
+ambiguous name, a closed conversation retained for its children, or a retired lifecycle. No lookup
+may return credentials. This lookup is optional; a sender without it MUST NOT guess a principal.
+
+In the JetStream binding, the issuer records a positive DM stream sequence for an activation marker
+on `cotal.<space>.inst.dm-fence.<owner>-<actor>-<lifecycleUid>`. The marker is not a DM. Before
+activating a successor, the issuer MUST invalidate the predecessor's marker. Before releasing the
+new address or credentials, it MUST verify that the successor's original inbox starts strictly
+after the new activation marker. Binding again to the same durable does not move its start. A
+restore may recreate the durable at a later acknowledgement checkpoint. That checkpoint does not
+prove when the address was issued. Before admitting senders to a restored DM stream, the host MUST
+reconcile its restored markers with current issuer state and invalidate any superseded revisions.
+Closing the address MUST invalidate it even if the host keeps other resources for children. A host
+that cannot enforce these conditions across issuance, retirement and restore MUST NOT enable lookup.
+
+The sender publishes the DM on the ordinary unicast subject under its own identity. The broker MUST
+compare the current sequence of the recipient's marker with the resolved sequence in the same
+operation that appends the DM. A failed comparison stores nothing. A missing marker, an uncertain
+lookup, or a broker refusal MUST NOT lead to an unconditional send. A storage acknowledgement does
+not confirm delivery; a missing acknowledgement leaves the outcome unknown.
+
 **Durable backstop (§4).** The per-subscriber durable copy is a delivery contract, not a pinned
 layout: each member has a private durable store, written on publish for a `durable` channel's current
 members and, for an `@mention` on a `live` channel, for each mentioned target authorized to read that
