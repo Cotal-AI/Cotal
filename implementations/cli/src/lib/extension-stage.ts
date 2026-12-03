@@ -138,7 +138,7 @@ export function stageExtensions(): ExtensionStage {
   const stageConfig = join(stage, "config"), prefix = join(stageConfig, "cotal", "extensions");
   mkdirSync(dirname(prefix), { recursive: true, mode: 0o700 });
   try {
-    if (existsSync(root)) copyConnectorTree(root, prefix, 0, () => true);
+    if (existsSync(root)) copyConnectorTree(root, prefix);
     else { mkdirSync(prefix, { mode: 0o755 }); writeFileSync(join(prefix, "package.json"), JSON.stringify({ name: "cotal-extensions", private: true })); }
   } catch (error) {
     if (process.platform === "win32") try { rmSync(stage, { recursive: true, force: true }); }

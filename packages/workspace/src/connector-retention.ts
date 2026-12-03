@@ -855,13 +855,17 @@ function sameConnectorTree(left: string, right: string): boolean {
 }
 
 const retentionLockFile = (name: string) => /^reconcile\.(?:lock(?:\..*)?|child\.json)$/.test(name);
+const includeRetainedEntry = (path: string) => !retentionLockFile(basename(path));
 
-export function copyConnectorTree(source: string, destination: string, mode = 0, include = (path: string) => !retentionLockFile(basename(path))): void {
-  if (process.platform === "win32") checkWindowsCopyEntries(source, include);
+export function copyConnectorTree(source: string, destination: string, mode = 0, include?: (path: string) => boolean): void {
+  if (process.platform !== "win32") {
+    cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, ...(include ? { filter: include } : {}) });
+    return;
+  }
+  checkWindowsCopyEntries(source, include);
   const junctions: { target: string; path: string }[] = [];
   cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, filter: (path, copy) => {
-    if (!include(path)) return false;
-    if (process.platform !== "win32") return true;
+    if (include && !include(path)) return false;
     if (!lstatSync(path).isSymbolicLink()) return true;
     const target = readlinkSync(path);
     // Node's recursive copy requests symlink privilege even for absolute directory links.
@@ -873,7 +877,7 @@ export function copyConnectorTree(source: string, destination: string, mode = 0,
   for (const { target, path } of junctions) symlinkSync(target, path, "junction");
 }
 
-function checkWindowsCopyEntries(source: string, include: (path: string) => boolean): void {
+function checkWindowsCopyEntries(source: string, include?: (path: string) => boolean): void {
   const started = process.env.COTAL_CONNECTOR_COPY_TIMING === "1" ? performance.now() : undefined;
   let entries = 0;
   let batch: { path: string; link: boolean }[] = [];
@@ -885,7 +889,7 @@ function checkWindowsCopyEntries(source: string, include: (path: string) => bool
   };
   // Verify a directory before entering it. Non-directory siblings can share one native query.
   const walk = (path: string): void => {
-    if (!include(path)) return;
+    if (include && !include(path)) return;
     const stat = lstatSync(path);
     entries++;
     batch.push({ path, link: stat.isSymbolicLink() });
@@ -976,7 +980,7 @@ export function beginConnectorWrite(): boolean {
         if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`cannot copy non-directory connector state: ${source}`);
         if (process.platform === "win32") ownedDirectory(source);
         // Clone where the file system can, copy bytes elsewhere. Never hard links: npm rewrites files in place.
-        copyConnectorTree(source, join(root, name), constants.COPYFILE_FICLONE);
+        copyConnectorTree(source, join(root, name), constants.COPYFILE_FICLONE, includeRetainedEntry);
       }
       if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
     } catch (error) {
@@ -1260,7 +1264,7 @@ function selectConnectorConfig(id: NonNullable<ReturnType<typeof identity>>, pre
       try {
         for (const name of names) {
           const source = join(current, name), destination = join(staging, name);
-          if (existsSync(source)) copyConnectorTree(source, destination);
+          if (existsSync(source)) copyConnectorTree(source, destination, 0, includeRetainedEntry);
         }
         if (!hasRoot) renameSync(staging, root);
         else {

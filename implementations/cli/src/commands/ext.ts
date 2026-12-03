@@ -628,7 +628,7 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
   if (rollbackDir) {
     // Snapshot beside the prefix (same filesystem), preserving npm's relative symlinks verbatim.
     // npm mutates the live tree; rollback removes it and atomically renames this snapshot back.
-    try { copyConnectorTree(liveDir, rollbackDir, 0, () => true); }
+    try { copyConnectorTree(liveDir, rollbackDir); }
     catch (error) {
       if (process.platform === "win32") try { rmSync(rollbackRoot!, { recursive: true, force: true }); }
       catch { /* Preserve the original snapshot failure. */ }
@@ -670,7 +670,7 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
       const liveLock = existsSync(lockPath) ? metadata(lockPath, liveDir) : {};
       const stagedLock = metadata(join(stageDir, "package-lock.json"));
       unlinkReplacedLinks(join(stageDir, "node_modules"), join(liveDir, "node_modules"));
-      copyConnectorTree(join(stageDir, "node_modules"), join(liveDir, "node_modules"), 0, () => true);
+      copyConnectorTree(join(stageDir, "node_modules"), join(liveDir, "node_modules"));
       writeFileSync(join(liveDir, "package.json"), JSON.stringify({ ...livePackage, dependencies }, null, 2) + "\n");
       writeFileSync(lockPath, JSON.stringify({ ...liveLock, ...stagedLock,
         packages: { ...liveLock.packages, ...stagedLock.packages, "": { ...stagedLock.packages?.[""], dependencies } },
