@@ -687,6 +687,18 @@ async function privateServiceLog(args: ParsedArgs): Promise<void> {
   else log.captureNativeDaemonOutput(paths.state);
 }
 
+async function prepareInstalledActivation(running: Awaited<ReturnType<typeof serveDaemon>>, version: string): Promise<boolean> {
+  if (await running.prepareHostedHandoff()) {
+    process.stderr.write(`daemon: installed CLI ${version} validated; restarting native service with hosted Managers retained\n`);
+    return true;
+  }
+  const occupied = (await running.generationSeats()).filter(row => row.seats > 0);
+  if (occupied.length) throw new Error(`waiting for ${occupied.reduce((sum, row) => sum + row.seats, 0)} seat(s) on ${occupied.map(row => row.space).join(", ")}`);
+  await running.prepareGenerationRestart();
+  process.stderr.write(`daemon: installed CLI ${version} validated; stopping owned children for native service restart\n`);
+  return false;
+}
+
 async function serve(args: ParsedArgs): Promise<void> {
   // The app's Background service log reads a private daemon.log; set it up before anything below can fail.
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.platform !== "win32") await privateServiceLog(args);
@@ -819,24 +831,12 @@ async function serve(args: ParsedArgs): Promise<void> {
         // The service restart stops every process of this service, the daemon's own update included.
         if (updates?.updating()) throw new Error("this daemon's update is still finishing");
         planUninstall(paths, home);
-        if (await running.prepareHostedHandoff()) {
-          process.stderr.write(`daemon: installed CLI ${version} validated; restarting native service with hosted Managers retained\n`);
-          stopWatching();
-          await updates?.close();
-          await running.close(true);
-          resolve();
-          return;
-        }
-        const seats = await running.generationSeats();
-        const occupied = seats.filter((row) => row.seats > 0);
-        if (occupied.length) throw new Error(`waiting for ${occupied.reduce((sum, row) => sum + row.seats, 0)} seat(s) on ${occupied.map((row) => row.space).join(", ")}`);
-        await running.prepareGenerationRestart();
         // The new daemon reconciles before it launches any Manager. The old generation never
         // mutates the shared connector store or reopens admission over a partial replacement.
-        process.stderr.write(`daemon: installed CLI ${version} validated; stopping owned children for native service restart\n`);
+        const retainManagers = await prepareInstalledActivation(running, version);
         stopWatching();
         await updates?.close();
-        await running.close();
+        await running.close(retainManagers);
         resolve();
       }, (line) => process.stderr.write(`${line}\n`), (version, reason) => running.generationPending(version, reason), verified, workflowWait);
     });

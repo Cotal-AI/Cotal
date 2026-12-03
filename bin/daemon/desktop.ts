@@ -535,6 +535,10 @@ function desktopUnsupported() {
   return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", message: "The running background service does not support this action." } };
 }
 
+function desktopReply(reply: DaemonResponse) {
+  return !reply.ok && reply.error.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { ...reply, event: "result" };
+}
+
 function desktopActivation(status: import("./protocol.js").DaemonStatus, version: string) {
   const generation = status.generation;
   if (process.platform !== "linux" || status.protocol !== DAEMON_PROTOCOL_VERSION || status.version === version) return {};
@@ -590,6 +594,137 @@ async function readReleaseAssets(version: string): Promise<{ name: string; url: 
   if (release.tag_name !== `v${version}` || !Array.isArray(release.assets)) throw new Error("The release response is unsupported.");
   const assets = release.assets.filter((asset: { name?: unknown; browser_download_url?: unknown }) => typeof asset.name === "string" && typeof asset.browser_download_url === "string").map((asset: { name: string; browser_download_url: string }) => ({ name: asset.name, url: asset.browser_download_url }));
   return assets;
+}
+
+async function watchDesktopStatus(client: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, home: string | undefined, version: string, emit: (frame: unknown) => void): Promise<void> {
+  const { paths } = client;
+  const sock = await openVerified({ ...client, timeoutMs: 5000 });
+  type WatchOutcome =
+    | { readonly kind: "closed" }
+    | { readonly kind: "unknown-op" }
+    | { readonly kind: "refused"; readonly frame: Extract<DaemonResponse, { readonly ok: false }> }
+    | { readonly kind: "version-mismatch"; readonly status: import("./protocol.js").DaemonStatus };
+  let outcome: WatchOutcome;
+  try {
+    const id = randomUUID().replaceAll("-", "");
+    outcome = await new Promise<WatchOutcome>((resolve, reject) => {
+      let buf = "";
+      let seenFirst = false;
+      let settled = false;
+      const finish = (err?: Error, value?: WatchOutcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(initialTimer);
+        sock.removeAllListeners("data");
+        sock.removeAllListeners("end");
+        sock.removeAllListeners("close");
+        sock.removeAllListeners("error");
+        if (err) reject(err);
+        else resolve(value!);
+      };
+      const initialTimer = setTimeout(() => finish(new Error("timed out waiting for the daemon's reply")), 20_000);
+      sock.setEncoding("utf8");
+      sock.on("data", (chunk: string) => {
+        buf += chunk;
+        for (;;) {
+          const nl = buf.indexOf("\n");
+          if (nl === -1) {
+            if (Buffer.byteLength(buf, "utf8") > MAX_LINE_BYTES) finish(new Error("daemon reply exceeds the line limit"));
+            return;
+          }
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          if (Buffer.byteLength(line, "utf8") + 1 > MAX_LINE_BYTES) {
+            finish(new Error("daemon reply exceeds the line limit"));
+            return;
+          }
+          let frame: DaemonResponse;
+          try { frame = JSON.parse(line) as DaemonResponse; }
+          catch (err) { finish(err as Error); return; }
+          if (frame.v !== DAEMON_PROTOCOL_VERSION || frame.id !== id) {
+            finish(new Error("mismatched daemon reply"));
+            return;
+          }
+          if (!seenFirst) {
+            seenFirst = true;
+            clearTimeout(initialTimer);
+            if (!frame.ok) {
+              if (frame.error.code === "UNKNOWN_OP") finish(undefined, { kind: "unknown-op" });
+              else finish(undefined, { kind: "refused", frame });
+              return;
+            }
+          }
+          if (!frame.ok || !("event" in frame) || frame.event !== "status") {
+            finish(new Error("mismatched daemon status-watch event"));
+            return;
+          }
+          if (!desktopProtocolMatches(frame.result, version)) {
+            finish(undefined, { kind: "version-mismatch", status: frame.result });
+            return;
+          }
+          emit({ v: 1, event: "status", ok: true, watchMode: "push", result: { ...frame.result, ...desktopActivation(frame.result, version), ...ownershipRecovery(paths, home) } });
+        }
+      });
+      sock.once("end", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
+      sock.once("close", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
+      sock.once("error", (err) => finish(err));
+      sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
+    });
+  } finally {
+    sock.destroy();
+  }
+  if (outcome.kind === "unknown-op") {
+    if (process.platform === "linux") { emit(desktopUnsupported()); return; }
+    let currentStatus: Awaited<ReturnType<typeof queryDaemon>> | undefined;
+    try { currentStatus = await queryDaemon(client); } catch {}
+    const daemonVersion = currentStatus?.ok ? currentStatus.result.version : undefined;
+    emit({
+      v: 1,
+      event: "result",
+      ok: false,
+      error: {
+        code: "VERSION_MISMATCH",
+        message: "The running daemon and this app have different versions. Update them together before making changes.",
+        native: {
+          code: "UNKNOWN_OP",
+          detail: {
+            watchMode: "refused-unknown-op",
+            appVersion: version,
+            ...(daemonVersion !== undefined ? { daemonVersion } : {}),
+          },
+        },
+      },
+      ...(currentStatus?.ok ? { result: { status: currentStatus.result } } : {}),
+    });
+    return;
+  }
+  if (outcome.kind === "refused") {
+    emit({ ...outcome.frame, event: "result" });
+    return;
+  }
+  if (outcome.kind === "version-mismatch") {
+    emit({
+      v: 1,
+      event: "result",
+      ok: false,
+      error: {
+        code: "VERSION_MISMATCH",
+        message: "The running daemon and this app have different versions. Update them together before making changes.",
+        native: {
+          code: "VERSION_MISMATCH",
+          detail: {
+            watchMode: "version-mismatch",
+            appVersion: version,
+            daemonVersion: outcome.status.version,
+          },
+        },
+      },
+      result: { status: outcome.status },
+    });
+    return;
+  }
+  emit({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } });
+  return;
 }
 
 /** Run one app operation through the stock local client. Closing the UI never stops the service. */
@@ -699,142 +834,13 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         await new Promise((resolve) => setTimeout(resolve, 250));
       }
     });
-    if (req.op === "status-watch") {
-      const sock = await openVerified({ ...client, timeoutMs: 5000 });
-      type WatchOutcome =
-        | { readonly kind: "closed" }
-        | { readonly kind: "unknown-op" }
-        | { readonly kind: "refused"; readonly frame: Extract<DaemonResponse, { readonly ok: false }> }
-        | { readonly kind: "version-mismatch"; readonly status: import("./protocol.js").DaemonStatus };
-      let outcome: WatchOutcome;
-      try {
-        const id = randomUUID().replaceAll("-", "");
-        outcome = await new Promise<WatchOutcome>((resolve, reject) => {
-          let buf = "";
-          let seenFirst = false;
-          let settled = false;
-          const finish = (err?: Error, value?: WatchOutcome) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(initialTimer);
-            sock.removeAllListeners("data");
-            sock.removeAllListeners("end");
-            sock.removeAllListeners("close");
-            sock.removeAllListeners("error");
-            if (err) reject(err);
-            else resolve(value!);
-          };
-          const initialTimer = setTimeout(() => finish(new Error("timed out waiting for the daemon's reply")), 20_000);
-          sock.setEncoding("utf8");
-          sock.on("data", (chunk: string) => {
-            buf += chunk;
-            for (;;) {
-              const nl = buf.indexOf("\n");
-              if (nl === -1) {
-                if (Buffer.byteLength(buf, "utf8") > MAX_LINE_BYTES) finish(new Error("daemon reply exceeds the line limit"));
-                return;
-              }
-              const line = buf.slice(0, nl);
-              buf = buf.slice(nl + 1);
-              if (Buffer.byteLength(line, "utf8") + 1 > MAX_LINE_BYTES) {
-                finish(new Error("daemon reply exceeds the line limit"));
-                return;
-              }
-              let frame: DaemonResponse;
-              try { frame = JSON.parse(line) as DaemonResponse; }
-              catch (err) { finish(err as Error); return; }
-              if (frame.v !== DAEMON_PROTOCOL_VERSION || frame.id !== id) {
-                finish(new Error("mismatched daemon reply"));
-                return;
-              }
-              if (!seenFirst) {
-                seenFirst = true;
-                clearTimeout(initialTimer);
-                if (!frame.ok) {
-                  if (frame.error.code === "UNKNOWN_OP") finish(undefined, { kind: "unknown-op" });
-                  else finish(undefined, { kind: "refused", frame });
-                  return;
-                }
-              }
-              if (!frame.ok || !("event" in frame) || frame.event !== "status") {
-                finish(new Error("mismatched daemon status-watch event"));
-                return;
-              }
-              if (!desktopProtocolMatches(frame.result, opts.version)) {
-                finish(undefined, { kind: "version-mismatch", status: frame.result });
-                return;
-              }
-              emit({ v: 1, event: "status", ok: true, watchMode: "push", result: { ...frame.result, ...desktopActivation(frame.result, opts.version), ...ownershipRecovery(paths, home) } });
-            }
-          });
-          sock.once("end", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
-          sock.once("close", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
-          sock.once("error", (err) => finish(err));
-          sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
-        });
-      } finally {
-        sock.destroy();
-      }
-      if (outcome.kind === "unknown-op") {
-        if (process.platform === "linux") { emit(desktopUnsupported()); return; }
-        let currentStatus: Awaited<ReturnType<typeof queryDaemon>> | undefined;
-        try { currentStatus = await queryDaemon(client); } catch {}
-        const daemonVersion = currentStatus?.ok ? currentStatus.result.version : undefined;
-        emit({
-          v: 1,
-          event: "result",
-          ok: false,
-          error: {
-            code: "VERSION_MISMATCH",
-            message: "The running daemon and this app have different versions. Update them together before making changes.",
-            native: {
-              code: "UNKNOWN_OP",
-              detail: {
-                watchMode: "refused-unknown-op",
-                appVersion: opts.version,
-                ...(daemonVersion !== undefined ? { daemonVersion } : {}),
-              },
-            },
-          },
-          ...(currentStatus?.ok ? { result: { status: currentStatus.result } } : {}),
-        });
-        return;
-      }
-      if (outcome.kind === "refused") {
-        emit({ ...outcome.frame, event: "result" });
-        return;
-      }
-      if (outcome.kind === "version-mismatch") {
-        emit({
-          v: 1,
-          event: "result",
-          ok: false,
-          error: {
-            code: "VERSION_MISMATCH",
-            message: "The running daemon and this app have different versions. Update them together before making changes.",
-            native: {
-              code: "VERSION_MISMATCH",
-              detail: {
-                watchMode: "version-mismatch",
-                appVersion: opts.version,
-                daemonVersion: outcome.status.version,
-              },
-            },
-          },
-          result: { status: outcome.status },
-        });
-        return;
-      }
-      emit({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } });
-      return;
-    }
+    if (req.op === "status-watch") { await watchDesktopStatus(client, home, opts.version, emit); return; }
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
     if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...desktopActivation(status.result, opts.version), ...ownershipRecovery(paths, home) } }); return; }
     if (req.op === "spaces" && !req.refresh && status.result.protocol === DAEMON_PROTOCOL_VERSION) {
-      const reply = await exchangeDesktopRequest(client, req);
-      emit(!reply.ok && reply.error.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { ...reply, event: "result" }); return;
+      emit(desktopReply(await exchangeDesktopRequest(client, req))); return;
     }
     if (!desktopProtocolMatches(status.result, opts.version)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } });
@@ -848,8 +854,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit(!result.ok && result.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
-    const reply = await exchangeDesktopRequest(client, req);
-    emit(!reply.ok && reply.error.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { ...reply, event: "result" });
+    emit(desktopReply(await exchangeDesktopRequest(client, req)));
   } catch (e) {
     if (process.platform === "linux" && e instanceof CommandFailure && e.native?.code === "UNKNOWN_OP") { emit(desktopUnsupported()); return; }
     // The app's Disk full screen. A service that is not running yet cannot report it in its status.

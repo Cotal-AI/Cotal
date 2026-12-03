@@ -151,6 +151,17 @@ export class ManagerUnit extends EventEmitter {
     return reply.observations as Frame[];
   }
 
+  async readyInstance(): Promise<string> {
+    const deadline = Date.now() + 15_000;
+    do {
+      const ready = (await this.observations()).find(frame => frame.kind === "manager-ready");
+      if (typeof ready?.instanceId === "string") return ready.instanceId;
+      if (!this.connected) break;
+      await pause(250);
+    } while (Date.now() < deadline);
+    throw new Error("The hosted Manager did not confirm its original instance");
+  }
+
   release(): void { this.connected = false; clearInterval(this.watch); }
 }
 

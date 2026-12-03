@@ -1,7 +1,8 @@
 /** Per-space stock Manager children. Only an answered instance records a hosting intent. */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { findManagerUnit, launchManagerUnit, ManagerUnit, type ManagerChild } from "./manager-unit.js";
+import { launchManagerUnit, ManagerUnit, type ManagerChild } from "./manager-unit.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff } from "./manager-adoption.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -429,6 +430,47 @@ async function staleCleanupDeps(home: string, space: string, live: {
   };
 }
 
+/** The Manager's own grade of its serve connection. A Manager that came up and then lost it reports
+ *  why. Once it reconnects the problem clears, and a Manager a failed status probe left `starting`
+ *  is read again until it answers. */
+async function observeConnection(l: Live, child: ManagerChild, current: () => boolean, describeLoss: (space: string) => Promise<ManagerConnection>, refresh: (space: string) => Promise<HostedManager>, notify: () => void): Promise<void> {
+  if (l.starting || !l.view.instanceId) return;
+  let bound: boolean;
+  // A Manager built before this question does not answer it, which says nothing about its connection.
+  try { bound = await readServeBound(child); } catch { return; }
+  if (!current()) return;
+  if (bound) {
+    l.unboundSamples = 0;
+    if (l.view.connection) {
+      console.log(`machine daemon: the hosted Manager for ${l.view.space} is connected again`);
+      l.view = { ...l.view, connection: undefined };
+      notify();
+    }
+    // A status read that failed during a loss, or just after it while the space's exchange was not
+    // back yet, leaves `starting`. While the app only watches, nothing else reads again. Each read
+    // dials the space, so the first comes at once and later ones wait longer, up to 30 s.
+    if (l.view.state !== "starting") { l.rereadWait = undefined; l.rereadAt = undefined; return; }
+    if (Date.now() < (l.rereadAt ?? 0)) return;
+    l.rereadWait = Math.min(30_000, (l.rereadWait ?? 2500) * 2);
+    l.rereadAt = Date.now() + l.rereadWait;
+    void refresh(l.view.space).catch(() => {});
+    return;
+  }
+  l.rereadWait = undefined; l.rereadAt = undefined;
+  // One unbound check can be a re-dial already under way; a loss is two checks in a row.
+  l.unboundSamples = (l.unboundSamples ?? 0) + 1;
+  if (l.unboundSamples < 2) return;
+  const connection = await describeLoss(l.view.space);
+  if (!current() || l.starting) return;
+  const known = l.view.connection;
+  if (known?.state === connection.state && known.reason === connection.reason) return;
+  l.view = { ...l.view, connection };
+  // The service's log is bounded. A lookup that fails with a different code each time changes only
+  // the reason, which the feed carries, so the log gets one line per loss and per change of state.
+  if (known?.state !== connection.state) console.log(`machine daemon: the hosted Manager for ${l.view.space} lost its connection (${connection.state}): ${connection.reason}`);
+  notify();
+}
+
 export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, linuxUnits?: DaemonPaths) {
   const notify = () => { try { onChange?.(); } catch {} };
   const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
@@ -696,46 +738,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return { state: "unreachable", reason: `the space is not answering, and its address could not be checked: ${safeDiagnostic(error instanceof Error ? error.message : String(error)).slice(0, 300)}` };
     }
   };
-  /** The Manager's own grade of its serve connection. A Manager that came up and then lost it reports
-   *  why. Once it reconnects the problem clears, and a Manager a failed status probe left `starting`
-   *  is read again until it answers. */
-  const observeConnection = async (l: Live, child: ManagerChild, current: () => boolean) => {
-    if (l.starting || !l.view.instanceId) return;
-    let bound: boolean;
-    // A Manager built before this question does not answer it, which says nothing about its connection.
-    try { bound = await readServeBound(child); } catch { return; }
-    if (!current()) return;
-    if (bound) {
-      l.unboundSamples = 0;
-      if (l.view.connection) {
-        console.log(`machine daemon: the hosted Manager for ${l.view.space} is connected again`);
-        l.view = { ...l.view, connection: undefined };
-        notify();
-      }
-      // A status read that failed during a loss, or just after it while the space's exchange was not
-      // back yet, leaves `starting`. While the app only watches, nothing else reads again. Each read
-      // dials the space, so the first comes at once and later ones wait longer, up to 30 s.
-      if (l.view.state !== "starting") { l.rereadWait = undefined; l.rereadAt = undefined; return; }
-      if (Date.now() < (l.rereadAt ?? 0)) return;
-      l.rereadWait = Math.min(30_000, (l.rereadWait ?? 2500) * 2);
-      l.rereadAt = Date.now() + l.rereadWait;
-      void refresh(l.view.space).catch(() => {});
-      return;
-    }
-    l.rereadWait = undefined; l.rereadAt = undefined;
-    // One unbound check can be a re-dial already under way; a loss is two checks in a row.
-    l.unboundSamples = (l.unboundSamples ?? 0) + 1;
-    if (l.unboundSamples < 2) return;
-    const connection = await describeLoss(l.view.space);
-    if (!current() || l.starting) return;
-    const known = l.view.connection;
-    if (known?.state === connection.state && known.reason === connection.reason) return;
-    l.view = { ...l.view, connection };
-    // The service's log is bounded. A lookup that fails with a different code each time changes only
-    // the reason, which the feed carries, so the log gets one line per loss and per change of state.
-    if (known?.state !== connection.state) console.log(`machine daemon: the hosted Manager for ${l.view.space} lost its connection (${connection.state}): ${connection.reason}`);
-    notify();
-  };
   const observe = (l: Live) => {
     if (l.healthTimer) clearTimeout(l.healthTimer);
     if (closed || generationPending || l.stopping || !l.child) return;
@@ -770,7 +772,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
                 if (prevState !== "unreadable") notify();
               }
             }
-            await observeConnection(l, child, current);
+            await observeConnection(l, child, current, describeLoss, refresh, notify);
           }
         } catch (error) {
           if (!current()) return;
@@ -1114,57 +1116,28 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return l.starting;
   };
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
-    const unit = await findManagerUnit(home, space, linuxUnits!);
-    if (!unit) return false;
-    const l: Live = existing ?? { view: { space, state: "starting", restarts: 0 }, stopping: false, failures: 0 };
-    l.child = unit;
-    l.view = { ...l.view, state: "starting", pid: unit.pid, managerVersion: unit.version, retained: unit.version !== version };
-    live.set(space, l);
-    l.exited = new Promise(resolve => unit.once("exit", () => {
-      resolve();
-      blockedUnits.delete(space);
-      closeProbeSession(l);
-      l.child = undefined;
-      if (!closed && !l.stopping) schedule(l);
-    }));
-    let ready: Record<string, unknown> | undefined;
-    const deadline = Date.now() + 15_000;
-    do {
-      const frames = await unit.observations();
-      ready = frames.find(frame => frame.kind === "manager-ready");
-      if (ready || l.child !== unit) break;
-      await pause(250);
-    } while (Date.now() < deadline);
-    const cleanup = readManagerCleanup(home, space);
-    if (!cleanup || cleanup.phase !== "hosted") throw new Error("The retained hosted Manager has no matching cleanup record");
-    if (typeof ready?.instanceId !== "string" || ready.instanceId !== cleanup.instanceId) throw new Error("The hosted Manager did not confirm its original instance");
-    l.view = { ...l.view, instanceId: ready.instanceId };
-    if (!existsSync(daemonManagerIntentFile(space, home))) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
-    const reply = await probe(l, ready.instanceId);
-    if (reply.ok) l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, observedAt: new Date().toISOString() };
-    observe(l);
-    return true;
+    return attachHostedManagerUnit({ home, version, paths: linuxUnits!, live, intent: space => daemonManagerIntentFile(space, home),
+      exited(l) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); },
+      async ready(l, instanceId) {
+        const reply = await probe(l, instanceId);
+        if (reply.ok) l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, observedAt: new Date().toISOString() };
+        observe(l);
+      },
+    }, space, existing);
   }
   return {
     attachUnits() {
       if (!linuxUnits) return Promise.resolve();
-      return attachingUnits ??= Promise.all(spaces(true).map(async space => {
-        try { await attachUnit(space); }
-        catch (error) { blockedUnits.set(space, error instanceof Error ? error.message : String(error)); }
-      })).then(() => {});
+      return attachingUnits ??= attachHostedManagerUnits(spaces(true), attachUnit, blockedUnits);
     },
     async prepareHandoff(): Promise<boolean> {
       if (!linuxUnits) return false;
       if (generationPending) throw new Error("another generation transition is in progress");
       handoffPending = generationPending = true;
       try {
-        await Promise.all([...live.values()].flatMap(l => [l.starting, l.stopTask, l.healthTask]));
-        if (blockedUnits.size) throw new Error("a retained Manager could not be verified; the service will retry without stopping it");
-        const children = [...live.values()].flatMap(l => l.child ? [l.child] : []);
-        if (children.some(child => !(child instanceof ManagerUnit))) { handoffPending = false; resumeGenerationActivity(); return false; }
-        await Promise.all(children.map(child => (child as ManagerUnit).observations()));
-        return true;
+        if (await verifyHostedHandoff(live, blockedUnits)) return true;
       } catch (error) { handoffPending = false; resumeGenerationActivity(); throw error; }
+      handoffPending = false; resumeGenerationActivity(); return false;
     },
     start, status, refresh, repairConnectors, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
