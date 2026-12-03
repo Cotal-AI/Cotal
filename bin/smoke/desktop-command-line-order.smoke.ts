@@ -103,7 +103,7 @@ function installTerminal(): void {
 // installations when the app and npm happen to ship the same version.
 const trace = join(work, "entry.txt");
 const preload = join(work, "entry.cjs");
-writeFileSync(preload, `require('node:fs').appendFileSync(${JSON.stringify(trace)}, process.argv[1] + '\n');\n`);
+writeFileSync(preload, `require('node:fs').appendFileSync(${JSON.stringify(trace)}, process.argv[1] + ${JSON.stringify("\n")});\n`);
 function terminalCommand(): string {
   writeFileSync(trace, "");
   env.NODE_OPTIONS = `--require "${preload}"`;

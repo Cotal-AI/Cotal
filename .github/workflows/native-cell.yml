@@ -101,8 +101,8 @@ jobs:
           done
       - name: Pack the npm CLI under test
         if: runner.os == 'Windows' && inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts'
-        shell: bash
-        run: pnpm --dir bin pack --pack-destination "$RUNNER_TEMP/cotal-desktop-order-package"
+        shell: pwsh
+        run: pnpm --dir bin pack --pack-destination "$env:RUNNER_TEMP/cotal-desktop-order-package"
       - name: Run the suite
         if: runner.os != 'Windows' || inputs.suite != 'packages/core/smoke/secret-fs-long-path.smoke.ts'
         shell: bash
