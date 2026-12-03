@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { mkSecretDir, writeSecretFile } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
-import { recordMesh } from "@cotal-ai/workspace";
+import { pinConnectorConfig, recordMesh, retainConnectorConfig } from "@cotal-ai/workspace";
 import { createHostedManagers } from "../daemon/manager.js";
 
 if (process.platform !== "win32") skipSuite("Windows deferred Manager refusal requires Windows");
@@ -13,6 +13,7 @@ if (process.platform !== "win32") skipSuite("Windows deferred Manager refusal re
 const { check, finish } = createSuite();
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "win-deferred-manager-")));
 const oldHome = process.env.COTAL_HOME;
+const oldConfig = process.env.XDG_CONFIG_HOME;
 const identityKey = Symbol.for("cotal.execution.identity");
 const previousIdentity = Object.getOwnPropertyDescriptor(globalThis, identityKey);
 const source = "0.0.1", target = "0.0.2";
@@ -22,11 +23,17 @@ try {
   const home = join(root, "home"), pkg = join(root, "node_modules", "cotal-ai");
   mkSecretDir(home);
   process.env.COTAL_HOME = home;
+  process.env.XDG_CONFIG_HOME = join(root, "config");
   mkdirSync(join(pkg, "dist"), { recursive: true });
-  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "cotal-ai", version: target, bin: { cotal: "./dist/cotal.js" } }));
+  const metadata = join(pkg, "package.json");
+  const install = (version: string) => writeFileSync(metadata, JSON.stringify({ name: "cotal-ai", version, bin: { cotal: "./dist/cotal.js" } }));
+  install(source);
   const entry = join(pkg, "dist", "cotal.js");
   writeFileSync(entry, "");
   Object.defineProperty(globalThis, identityKey, { configurable: true, value: Object.freeze({ logicalEntry: entry, loadedEntry: entry }) });
+  const pinned = retainConnectorConfig();
+  assert.equal(pinConnectorConfig(), pinned);
+  install(target);
   writeSecretFile(join(home, "update-windows-activation.json"), JSON.stringify({ v: 1, nonce: "a".repeat(32), source, target, activation: "deferred", observedAt: Date.now() }));
   recordMesh({ space, server: "nats://127.0.0.1:1", root: home, mode: "user", origin: "manual", ts: new Date().toISOString(), userAuth: { provider: "cotal", remote: true, idp: { url: idp, issuer: idp, audience: idp }, endpoints: { url: idp } } });
   saveIdpSession(home, idp, { token: "synthetic-fixture-session", sub: "fixture", expiresAt: Math.floor(Date.now() / 1000) + 3600 });
@@ -34,6 +41,7 @@ try {
   const view = await managers.start(space);
   assert.equal(view.state, "refused", "fixture must reach the Manager launch refusal");
   assert.equal(view.startupFailure, "update-pending", "fixture must reach the generation mismatch rather than another refusal");
+  check("a replaced daemon keeps its connector pin and reports update pending for a hosted Manager", pinConnectorConfig() === pinned && view.pid === undefined, view);
   check("a Windows Manager launch blocked by deferred activation names the next start and the confirmed restart", view.pid === undefined
     && view.reason?.includes("The installed release takes effect the next time the background service starts.") === true
     && view.next?.includes("Restart") === true
@@ -51,6 +59,8 @@ try {
   await managers?.close();
   if (oldHome === undefined) delete process.env.COTAL_HOME;
   else process.env.COTAL_HOME = oldHome;
+  if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = oldConfig;
   if (previousIdentity) Object.defineProperty(globalThis, identityKey, previousIdentity);
   else Reflect.deleteProperty(globalThis, identityKey);
   rmSync(root, { recursive: true, force: true });

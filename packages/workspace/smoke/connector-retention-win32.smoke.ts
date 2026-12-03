@@ -235,7 +235,12 @@ try {
         const previous = readFileSync(metadata);
         writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.1","bin":{"cotal":"./dist/cotal.js"}}');
         try {
-          await assert.rejects(mutate, /run `cotal ext seed --repair` from the installed CLI/);
+          await assert.rejects(mutate, (error: unknown) => {
+            assert.ok(error instanceof Error && "native" in error);
+            assert.equal((error.native as { code?: string }).code, "GENERATION_PENDING");
+            assert.doesNotMatch(error.message, /cotal ext seed/);
+            return true;
+          });
           assert.equal(workspace.connectorConfigDir(), selected);
           assert.equal(contents(selected), "original");
         } finally { writeFileSync(metadata, previous); }

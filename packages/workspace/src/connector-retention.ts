@@ -945,7 +945,10 @@ export function beginConnectorWrite(): boolean {
   if (!id || openWrite) return false;
   if (inheritedWrite(id)) return false;
   if (process.platform === "win32" && pinnedRoot(id) && processPin?.set !== id.path)
-    throw new Error("This process loaded an earlier Cotal version; run `cotal ext seed --repair` from the installed CLI.");
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "This process loaded an earlier Cotal version and cannot repair the installed connectors.", {
+      remedy: "Retry the repair from the current Cotal installation.",
+      native: { code: "GENERATION_PENDING", outcome: "not-executed" },
+    });
   const release = claimUpdateClosureAccess();
   try {
     if (process.platform !== "win32" && updateSnapshot(id)) return false;
