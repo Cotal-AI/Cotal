@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import type { CommandEntry, CommandTarget, SetModelOutput } from "@cotal-ai/core";
+import type { CommandEntry, CommandTarget, ModelChoice, SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
-import { StructuredOptions, setStructuredModel, structuredCommands, structuredUsage } from "./structured-commands.js";
+import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
 import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
 import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
 import type { StructuredPrompts } from "./structured-prompts.js";
@@ -38,6 +38,7 @@ export class StructuredSeat implements CommandDispatcher {
   private changing = false;
   private turnState?: Turn;
   private entries: CommandEntry[] = [];
+  private models: ModelChoice[] | undefined;
   private pullHint = false;
   private readonly terminals = new Set<string>();
   private completedInputs: ReadonlySet<string> = new Set();
@@ -51,6 +52,7 @@ export class StructuredSeat implements CommandDispatcher {
 
   open(initialized: Frame): void {
     this.entries = structuredCommands(initialized.commands);
+    this.models = structuredModelChoices(initialized.models);
     this.options.observe(initialized.current_permission_mode);
     this.ready = true;
     this.agent.on("command", this.kick);
@@ -69,6 +71,12 @@ export class StructuredSeat implements CommandDispatcher {
 
   list = async () => this.entries;
   usage = () => structuredUsage(this.transport.ask);
+
+  async listModelChoices(signal: AbortSignal): Promise<ModelChoice[]> {
+    signal.throwIfAborted();
+    if (!this.ready || this.dead || this.models === undefined) throw new Error("Claude Code did not report a model catalog for this seat.");
+    return this.models;
+  }
 
   async dispatch(command: AgentCommand): Promise<{ output: string }> {
     if (command.target !== "command" || !this.entries.some((entry) => entry.name === command.name)) throw new CommandRefused("not-found", "Claude Code does not serve that command.");
