@@ -44,7 +44,8 @@ export class StructuredSeat implements CommandDispatcher {
 
   constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport,
     private readonly prompts: StructuredPrompts, private readonly threadId: string,
-    private readonly events: StructuredEvents | undefined, private readonly fatal: () => void, private readonly nativeChanged: () => void) {
+    private readonly events: StructuredEvents | undefined, private readonly fatal: () => void, private readonly nativeChanged: () => void,
+    private readonly invalidateExtensions: () => void) {
     this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions);
   }
 
@@ -73,6 +74,7 @@ export class StructuredSeat implements CommandDispatcher {
     if (command.target !== "command" || !this.entries.some((entry) => entry.name === command.name)) throw new CommandRefused("not-found", "Claude Code does not serve that command.");
     if (command.args) throw new CommandRefused("failed-precondition", "This Claude Code command takes no arguments.");
     if (command.name === "compact") return this.compact();
+    if (command.name === "reload-plugins") return this.reloadPlugins();
     if (command.name === "cost") {
       const result = await this.transport.ask({ subtype: "get_session_cost" });
       return { output: typeof result.text === "string" ? result.text : "Claude Code did not report its session cost." };
@@ -80,6 +82,25 @@ export class StructuredSeat implements CommandDispatcher {
     const usage = await this.usage();
     const rows = [usage.context && `Context: ${usage.context.used} of ${usage.context.size} tokens`, usage.cost && `Cost: ${usage.cost.amount} ${usage.cost.currency}`];
     return { output: rows.filter(Boolean).join("\n") || "Claude Code has not reported usage." };
+  }
+
+  private async reloadPlugins(): Promise<{ output: string }> {
+    if (this.turnState || this.changing || this.dead) throw new CommandRefused("failed-precondition", "Wait until the current Claude Code turn ends.");
+    const reply = await this.transport.ask({ subtype: "reload_plugins", hold_on_cache_impact: true, refuse_if_busy: true }).catch(() => {
+      this.invalidateExtensions();
+      throw new Error("Claude Code did not confirm plugin reload.");
+    });
+    if (reply.held === true) return { output: "Claude Code held plugin reload to preserve the prompt cache." };
+    // The reply includes commands, not the distinct skill inventory. Wait for the next scoped init.
+    this.invalidateExtensions();
+    if (reply.held !== false || typeof reply.error_count !== "number" || !Number.isSafeInteger(reply.error_count) || reply.error_count < 0 ||
+        !Array.isArray(reply.plugins) || !Array.isArray(reply.commands)) throw new Error("Claude Code did not confirm plugin reload.");
+    const { mcpServers } = await this.transport.ask({ subtype: "mcp_status" });
+    if (!Array.isArray(mcpServers) || !mcpServers.some(server => {
+      const row = record(server);
+      return row?.name === "cotal" && row.status === "connected";
+    })) throw new Error("Claude Code did not confirm the Cotal tool connection after plugin reload.");
+    return { output: reply.error_count === 0 ? "Claude Code reloaded its active plugins." : "Claude Code reported plugin reload errors." };
   }
 
   private async compact(): Promise<{ output: string }> {
