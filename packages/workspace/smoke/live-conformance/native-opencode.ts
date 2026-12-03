@@ -367,8 +367,7 @@ async function compact(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
   const name = "OpenCode native Compact";
   const list = await call<{ commands: { name: string; target: string }[] }>(p, "commands");
   const count = list.ok ? list.data.commands.filter(c => c.target === "command" && c.name === "compact").length : -1;
-  if (count !== (ctx.openCode243 ? 1 : 0)) return result(21, name, "fail", `Compact count ${count}`);
-  if (!ctx.openCode243) return result(21, name, "not-served", "Compact not listed");
+  if (count !== 1) return result(21, name, "fail", `Compact count ${count}`);
   if (!p.providerSaw || !ctx.delayNextMockReply) return result(21, name, "no-evidence", "the Compact fixture requires the scripted provider");
   const seat = await ctx.respawn({ name: "opencode-native-compact-proof" });
   try { return await compactFixture(seat, ctx, name); }

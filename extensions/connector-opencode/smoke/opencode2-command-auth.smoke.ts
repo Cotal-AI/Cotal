@@ -574,8 +574,8 @@ async function checkCompact(): Promise<void> {
     check(`OpenCode Compact cannot confirm a ${kind === "move" ? "replaced session" : "different record"}`, !result.ok &&
       result.error instanceof Error && result.error.message === "OpenCode did not confirm the result of Compact.");
   }
-  check("only the exact OpenCode 2.4.3 build qualifies for Compact", supportsCompact2("opencode v2.4.3") &&
-    [undefined, "2.4.2", "2.0.20", "2.4.3-rc.1", "2.4.4"].every(v => !supportsCompact2(v)));
+  check("only the qualified OpenCode builds offer Compact", ["opencode v2.0.20", "opencode v2.4.3"].every(supportsCompact2) &&
+    [undefined, "2.0.19", "2.0.20-rc.1", "2.4.2", "2.4.3-rc.1", "2.4.4"].every(v => !supportsCompact2(v)));
 }
 await checkCompact();
 const WAIT = 15_000;
