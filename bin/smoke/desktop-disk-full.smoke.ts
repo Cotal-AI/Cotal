@@ -5,7 +5,7 @@ import { CommandFailure } from "@cotal-ai/workspace";
 import { runDesktopBridge } from "../daemon/desktop.js";
 
 const enospc = () => Object.assign(new Error("ENOSPC: no space left on device, mkdir '/home/ada/.cotal/daemon'"), { code: "ENOSPC", errno: -28, syscall: "mkdir" });
-const wrapped = () => new CommandFailure("failed", "OPERATION_FAILED", "could not write the receipt", { native: { code: "ENOSPC" }, cause: enospc() });
+const wrapped = () => new CommandFailure("failed", "OPERATION_FAILED", "could not write the receipt", { cause: enospc() });
 
 async function ask(request: object, failure: () => Error): Promise<Record<string, unknown>> {
   const output = new PassThrough();
