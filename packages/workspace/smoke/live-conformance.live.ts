@@ -202,6 +202,7 @@ try {
           } : {}),
           ...(h.name === "pi" && ["0.84.3", "1.5.2", "1.7.0"].includes(result.version) ? {
             piSettingsExpected: result.version !== "0.84.3",
+            piVersion: result.version,
           } : {}),
           ...(h.name === "codex" ? {
             codexSessionIndex: () => codexSessionIndex(sandbox.ROOT),
