@@ -28,6 +28,7 @@ export * from "./manager-shutdown.js";
 export * from "./manager-name.js";
 export { loadRoster } from "./manager-roster.js";
 export * from "./seat-cap.js";
+export * from "./manager-max-agents.js";
 export * from "./flags.js";
 // Lifted to @cotal-ai/core so the connector roster escapes presence text by the same rule;
 // re-exported here so the package surface is unchanged.
@@ -39,7 +40,11 @@ export * from "./updates.js";
 export * from "./update-windows-state.js";
 export * from "./update-recovery.js";
 export * from "./execution-identity.js";
-export * from "./update-closure.js";
+export {
+  claimLocalLaunchClosure, claimUpdateClosureAccess, deferredUpdateActivation, installationWriter,
+  liveUpdateClosureOwner, recordUpdateActivation, updateActivationBlocked, updateClosureChildEnv,
+  updateClosureOwner, waitForLocalLaunchClosure, waitForUpdateClosure,
+} from "./update-closure.js";
 export * from "./update-check.js";
 export * from "./chat-name.js";
 export * from "./present.js";
@@ -103,6 +108,8 @@ export {
   assertExternalCredentialExport, decodeLocalJson, ProtectedRecordStore,
   type LocalRecordAccess, type SavedLocalRecord, type LocalRecordSnapshot, type AccountDatabase, type ProtectedPathPolicy,
 } from "./protected-records.js";
+export { windowsWriterGap, type WindowsAce, type WindowsSecurity } from "./windows-writer-gap.js";
+export { localWriterGapWin32 } from "./windows-writer-check.js";
 export * from "./agent-grants.js";
 export * from "./signer-export.js";
 export * from "./credential-actions.js";

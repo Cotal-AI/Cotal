@@ -1,5 +1,15 @@
 # @cotal-ai/connector-opencode
 
+## 0.192.0
+
+### Minor Changes
+
+- 96625ef: Read OpenCode 2.0.20 native controls as the seat's owner without exposing raw native configuration or credentials.
+
+## 0.191.0
+
+No changes in this release.
+
 ## 0.190.0
 
 ### Patch Changes

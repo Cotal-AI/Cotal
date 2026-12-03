@@ -3,10 +3,11 @@
 // re-exports the ones other modules import, so their import paths are unchanged.
 import { spaceDeletionStreams } from "./space-deletion-targets.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
-import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant, isTransferStream } from "./subjects.js";
+import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant, isTransferStream } from "./subjects.js";
 import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, type EpCapability } from "./endpoint-grants.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
+import { MANAGER_SET_LIMITS_COMMAND } from "./endpoint-grants.js";
 import { epCallerReplyFilter, assertGeneration, isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
 import { acceptedReadGrant, issuedStoreStreamNames, type ListingBinding } from "./issued-authority.js";
 import { REGISTRY_ENDPOINTS_GRANT } from "./registry-contract.js";
@@ -61,6 +62,11 @@ const SPAWN_VIEW_READS = Object.freeze(["status", "models", "resolve-cwd", "list
  * both to the caller's owner unless the caller holds admin. */
 const PERSON_VIEW_READS = Object.freeze(["inspect", "ps"] as const);
 
+/** The saved-session read a person's own manager view carries when it also holds `spawn` (Manager
+ * revision 59). Only an interactive ledger row mints it: a managed seat, a static mint and the
+ * operator instruments never hold it, and the Manager answers it only for the owner it runs for. */
+const PERSON_SESSION_READS = Object.freeze(["harness-sessions"] as const);
+
 /** The person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21): its inbox,
  *  the `owner` row for each command the agent cluster admits with that word, and the reply read. It
  *  holds no presence, channel or serve row. No agent mint carries these rows, and the auth callout
@@ -91,10 +97,16 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
     ...(caps.includes(MANAGER_VITALS_SCOPE) ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_VITALS_COMMAND }] : []),
     ...(caps.includes("run") ? runCallerCapabilities(pr.owner) : []),
     ...(caps.includes("admin") ? operatorInstrumentCapabilities("admin", pr.owner) : []),
+    ...(opts.ledgerKind === "interactive" && caps.includes("admin")
+      ? [{ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command: MANAGER_SET_LIMITS_COMMAND }]
+      : []),
     // A person controls the agents under their own owner (SPEC 13.21), keyed on the ledger row's
     // kind.
     ...(opts.ledgerKind === "interactive"
       ? [...personSeatCapabilities(pr.owner), ...PERSON_VIEW_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))]
+      : []),
+    ...(opts.ledgerKind === "interactive" && caps.includes("spawn")
+      ? PERSON_SESSION_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))
       : []),
   ];
   const caller = issuedCallerFor({ owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) }, opts);
@@ -114,6 +126,51 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
       ],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`, ...rows.sub, ...listing.sub] },
+  };
+}
+
+/** PRESENCE-KEEPER: the one-shot credential for one sleeping agent's presence key, minted and
+ *  re-minted before expiry by the holding Manager while the seat sleeps.
+ *
+ *  Broker boundary: publish allow carries only `$JS.API.INFO` and `$KV.cotal_presence_<space>.<owner>.<actor>`,
+ *  and subscribe allow carries only `_INBOX_${pr.connId}.>` (on NATS 2.14 an empty `sub.allow`
+ *  leaves subscriptions unrestricted when `sub.deny` is absent, whereas scoping `sub.allow` to the
+ *  keeper's own reply inbox denies every other subscription). The broker denies every other
+ *  presence key, the bucket wildcard, every chat/DM/anycast plane, native subscriptions, consumer
+ *  create/info/next/ack verbs, and JetStream stream-admin API verbs (`$JS.API.STREAM.*`).
+ *
+ *  Manager and authority boundary: NATS KV operations on that one `<owner>.<actor>` key (including
+ *  `kv.put` and native key-level `KV-Operation` delete/purge markers) all publish to the same
+ *  `$KV.cotal_presence_<space>.<owner>.<actor>` subject, and the broker JWT neither inspects KV
+ *  headers/payloads (`status: "asleep"` vs other KV writes on that key) nor binds to `lifecycleUid`
+ *  (`lifecycleUid` is syntax-validated on the mint pin). Verifying the `asleep` table or current
+ *  lifecycle head before minting, writing `status: "asleep"`, and closing and revoking the keeper
+ *  before wake, retirement, or alias handoff are enforced by the holding Manager and authority. */
+export function presenceKeeperPermissions(
+  space: string,
+  pr: MintPrincipal,
+  target: { owner?: unknown; actor?: unknown; lifecycleUid?: unknown } | undefined,
+): Record<string, unknown> {
+  if (!target)
+    throw new Error("permissionsFor: presence-keeper requires opts.presenceKeeper ({owner, actor, lifecycleUid} of the sleeping agent)");
+  // Validate all three fields on the mint pin so missing or malformed tokens fail loud with the
+  // field name; `owner` and `actor` derive the single `$KV` publish subject via
+  // `presenceAsleepKeySubject`, while `lifecycleUid` is syntax-checked here and enforced against
+  // the `asleep` table / lifecycle head by the Manager and issuing authority.
+  const owner = target.owner, actor = target.actor, lifecycleUid = target.lifecycleUid;
+  for (const [k, v] of [["owner", owner], ["actor", actor], ["lifecycleUid", lifecycleUid]] as const)
+    if (typeof v !== "string" || v.length === 0)
+      throw new Error(`presence-keeper requires the sleeping agent's ${k} (the target pin is {owner, actor, lifecycleUid})`);
+  const ownerTok = owner as string, actorTok = actor as string;
+  assertLifecycleToken(lifecycleUid as string, "presenceKeeper.lifecycleUid");
+  return {
+    pub: {
+      allow: [
+        "$JS.API.INFO",
+        presenceAsleepKeySubject(space, ownerTok, actorTok),
+      ],
+    },
+    sub: { allow: [`_INBOX_${pr.connId}.>`] },
   };
 }
 

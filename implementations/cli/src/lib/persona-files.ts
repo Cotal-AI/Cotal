@@ -12,6 +12,7 @@ import {
   localWriteFailure, personaDefinitionProblem, preparedNeverStarted, preparedSpaceAt, resolveMeshTarget, resolvePreference, retainedLegacyBroker, retainedOpenSpace, stackJournalPath, targetErrorCode, workspaceErrorParts, type Presentation,
 } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
+import { spaceInventoryCommand } from "./choose-target.js";
 import { DEFAULT_AGENT_NAME } from "./default-persona.js";
 import { shellWord } from "./endpoint-errors.js";
 import { execWords } from "./exec-words.js";
@@ -26,7 +27,7 @@ export function personaCatalog(values: { space?: string; server?: string }): Per
   return personaCatalogContext(values).catalog;
 }
 
-export function personaCatalogContext(values: { space?: string; server?: string }): { catalog: PersonaCatalog; userMode: boolean; prepared?: boolean } {
+export function personaCatalogContext(values: { space?: string; server?: string }, presentation?: Presentation): { catalog: PersonaCatalog; userMode: boolean; prepared?: boolean } {
   try {
     const target = resolveMeshTarget(process.cwd(), { ...values, readOnly: true });
     // A `--server` that no registration names resolves to this folder's project, as launch does.
@@ -55,7 +56,9 @@ export function personaCatalogContext(values: { space?: string; server?: string 
     // Every other no-mesh refusal is a machine with nothing selected: the catalog is read offline,
     // and some callers take no --server, so the shared remedy's `--server` would name a flag they refuse.
     const none = error.code === "no-meshes" && error.details.root === undefined;
-    const next = none ? "run `cotal up` in a project, or name a prepared or registered space with `--space <name>`" : remedy;
+    const next = none ? "run `cotal up` in a project, or name a prepared or registered space with `--space <name>`"
+      : presentation !== undefined && error.code === "unknown-space" && values.space !== undefined && !error.details.selected
+        ? `see ${spaceInventoryCommand(presentation)}` : remedy;
     throw new CommandFailure("refused", targetErrorCode(error.code), none ? "no space is selected, and this folder is not a space's project" : message, next ? { remedy: next } : {});
   }
 }

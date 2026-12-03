@@ -72,7 +72,7 @@ const settingsNow = () => ({
 function seen(msg) {
   if (msg.method === "turn/start")
     return { input: msg.params?.input, model: msg.params?.model, effort: msg.params?.effort, runs: { model: msg.params?.model ?? thread.model, effort: msg.params?.effort ?? thread.effort, mode: thread.mode } };
-  if (msg.method === "thread/settings/update" || msg.method === "model/list") return { params: msg.params };
+  if (["thread/resume", "thread/settings/update", "model/list"].includes(msg.method)) return { params: msg.params };
   return {};
 }
 
@@ -119,11 +119,20 @@ function onMessage(msg) {
     reply(msg.id, { userAgent: "fake-skills", codexHome: process.env.CODEX_HOME ?? null });
     notify("mcpServer/startupStatus/updated", { name: "cotal", status: "ready" });
   } else if (msg.method === "account/read") reply(msg.id, { account: { type: "fake" }, requiresOpenaiAuth: true });
-  else if (msg.method === "thread/start") {
+  else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+    if (msg.method === "thread/resume" && msg.params?.threadId !== THREAD) {
+      return void write({ jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "thread not found" } });
+    }
     thread.mode = "default";
     reply(msg.id, { thread: { id: THREAD }, model: thread.model, reasoningEffort: thread.effort, approvalPolicy: "never", sandbox: { type: "workspaceWrite", networkAccess: true } });
   }
   else if (msg.method === "skills/list") reply(msg.id, { data: [{ cwd, skills: SKILLS, errors: [] }] });
+  // The native controls' reads, as codex-cli 0.172.0 answers them for this thread.
+  else if (msg.method === "mcpServerStatus/list") reply(msg.id, { data: [{ name: "cotal", runtimeStatus: "connected", tools: { cotal_dm: {}, cotal_send: {} }, toolsError: null, authStatus: "bearerToken", httpOrigin: "http://127.0.0.1:1" }], nextCursor: null });
+  else if (msg.method === "config/read") reply(msg.id, { config: { mcp_servers: { cotal: { url: "http://127.0.0.1:1/mcp", enabled: true } } }, origins: { "mcp_servers.cotal.url": { name: { type: "sessionFlags" }, version: "x" } }, layers: null });
+  else if (msg.method === "thread/read") reply(msg.id, { thread: { id: THREAD, name: null, preview: "first words", status: { type: "idle" }, updatedAt: 1796113493 } });
+  else if (msg.method === "thread/list") reply(msg.id, { data: [], nextCursor: null });
+  else if (msg.method === "plugin/installed") reply(msg.id, { marketplaces: [], marketplaceLoadErrors: [] });
   else if (msg.method === "model/list") listModels(msg);
   else if (msg.method === "thread/settings/update") updateSettings(msg);
   else if (msg.method === "turn/start") {

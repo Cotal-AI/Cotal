@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  configFromEnv, MeshAgent, NameTaken,
+  appIdentityDiagnostic, configFromEnv, MeshAgent, NameTaken,
   type GatewayConnection, type GatewayHost,
 } from "@cotal-ai/connector-core";
 import type { ConversationSelection } from "@cotal-ai/core";
@@ -35,9 +35,10 @@ export function createMcpHost(space?: string): GatewayHost & { closeAll(): Promi
     return next;
   };
   const plumbing = (args: string[]): Promise<IdentityReply> => new Promise((resolve, reject) => {
-    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { timeout: 60_000, windowsHide: true }, (_error, stdout) => {
+    execFile(cotal[0]!, [...cotal.slice(1), "app-identity", ...args], { timeout: 60_000, windowsHide: true }, (error, stdout, stderr) => {
       try { resolve(JSON.parse(stdout) as IdentityReply); }
-      catch { reject(new Error("the CLI returned no identity result; any recovery record was retained")); }
+      catch { reject(new Error((typeof error?.code === "number" ? appIdentityDiagnostic(stderr) : undefined)
+        ?? "the CLI returned no identity result; any recovery record was retained")); }
     });
   });
   const release = async (): Promise<void> => {

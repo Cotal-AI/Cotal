@@ -1,5 +1,34 @@
 # @cotal-ai/connector-core
 
+## 0.192.0
+
+### Minor Changes
+
+- 514ac83: An agent's owner can read its harness's native controls (MCP servers, extensions, saved sessions and their history, checkpoints, tasks, accounts, rate limits, permission rules, hooks and settings) as typed rows with `native-controls`, act on an offered row with `native-action`, and read how far an action got with `native-action-state`. One action runs at a time per seat, and an action whose outcome is not known stays `unknown` until the harness settles it. No connector serves them yet; presence shows `nativeControls` and `nativeActions` flags and a `nativeControls` counter when one does.
+- 7d64339: Tell the person and agent once when a running Claude Code conversation needs a restart to load a newer Cotal plugin.
+- 88aee3d: Retry stalled Claude Code hook delivery at the next main tool batch and show unread queue details in Claude's tool results and to peers in the roster.
+
+### Patch Changes
+
+- 7b06f82: The Connect ChatGPT page gives the hosted connector's address as `https://cotal.cloud/mcp`. A connector added with `https://cloud.cotal.ai/mcp` keeps working. `cotal_docs` serves the updated page.
+- 254847c: The Connect ChatGPT page says what to do when ChatGPT reports no tool to start agents: choose Refresh tools in the plugin's settings. A ChatGPT plugin added before Cotal Cloud offered `cotal_spawn` keeps its old tool list until then. `cotal_docs` serves the updated page.
+- b1f4bce: The Connect Claude page gives the hosted connector's address as `https://cotal.cloud/mcp`. A connector added with `https://cloud.cotal.ai/mcp` keeps working. `cotal_docs` serves the updated page.
+- 80e3722: Add an opt-in structured Claude Code seat with session turns, images, approvals and events, while keeping the interactive terminal as the default.
+- 32eb7a8: Show the reason when `cotal_connect` fails during CLI startup or the account service rejects the computer's sign-in.
+- 37a1e8f: Native controls are safer at their edges. A read that finishes after a native change keeps nothing, and admission keeps its own copy of what the owner saw. An action left `unknown` stays `unknown` until the harness settles it. A sign-in link expires on its own and follows one rule on both sides. No connector text reaches a reply or a log, and presence writes the native flag and its counter in one record and reads back only the counter.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+
+## 0.191.0
+
+### Minor Changes
+
+- 937fcd5: A Codex agent's approvals and sandbox can now be changed with `set-option`, but only to values its launch allows. A launch names the values in `fixedOptions`. The Manager keeps the map with the launch, writes it into the seat's launch material on every start, resume and restart, and refuses it on a runtime that starts seats elsewhere, or for a setting the connector does not enforce. A setting the launch does not name stays locked, and so does every setting on a seat launched without the map. A launch whose own approval policy or sandbox lies outside its allowed values is refused. If the attached terminal or another client of Codex writes a wider value, the seat writes the allowed value back and interrupts a turn that started outside the allowed values. That happens after Codex took the value, so Codex's managed requirements remain the real boundary. No launch command names `fixedOptions` yet.
+
+### Patch Changes
+
+- e265ae1: A new docs page, Connect ChatGPT, covers adding the hosted connector in ChatGPT, connecting a chat, getting messages pushed into a Work chat, using voice, and the ChatGPT desktop app. `cotal_docs` serves it.
+- 61b921d: Summarize repeated event emitter halts instead of logging each one in full, and reset the halt backoff when the cause changes, the emitter recovers, or a failure is not a halt.
+
 ## 0.190.0
 
 ### Patch Changes

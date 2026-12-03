@@ -298,6 +298,9 @@ export function displayRemedy(remedy: string, cmd?: string): string {
     command.startsWith("cotal ") ? codeSpan(`${cmd ??= displayCmd()}${command.slice("cotal".length)}`) : span);
 }
 
+/** Render commands the operator will run outside the invoking folder. */
+export const crossFolderRemedy = (remedy: string): string => displayRemedy(remedy, displayCmd({ fromAnyFolder: true }));
+
 /** Adapt the project-trust command for human output without changing the machine-readable error. */
 export function displayProjectTrustFailure(message: string): string {
   return message.replace(/(?<=If you trust this folder, run `)cotal(?= trust )/g, () => displayCmd());
@@ -322,6 +325,10 @@ export function selfCotal(): string {
  * this installation. A command never fills this itself.
  */
 let serviceHiddenNote: { readonly command: string; readonly names: readonly string[] } | undefined;
+let serviceWorkflowUpdateNote: string | undefined;
+
+export function noteServiceWorkflowUpdate(reason: string | undefined): void { serviceWorkflowUpdateNote = reason; }
+export function serviceWorkflowUpdate(): string | undefined { return serviceWorkflowUpdateNote; }
 
 /** Record the applications the service's cached report says this shell can see and the service cannot,
  *  with the command that refreshes this installation. No command means the line stays as it is. */

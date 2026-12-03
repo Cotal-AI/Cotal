@@ -12,15 +12,19 @@ import { claimExtensionMutation, extensionUpdatePassOwnedBy } from "../lib/ext-m
 import { withInstallUmask } from "../lib/install-umask.js";
 import { npmInvocation, npmLifecycleEnvironment } from "../lib/npm-invocation.js";
 import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
-import { runSeed } from "../seed/reconcile.js";
+import { readUpdatePending } from "../lib/update-pending.js";
+import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
+import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
 import { assertStageVerifier, stageExtensions } from "../lib/extension-stage.js";
 import { connectorConfigDir, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
-import { displayCmd, selfArgv } from "../lib/self-exec.js";
+import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
 import { spawnSync } from "node:child_process";
 import { isAuthenticSeedChild, markSeedChildLive, clearChildMarker } from "../seed/lock.js";
 import { cliVersion, seedStoreDir } from "../seed/paths.js";
 import { localDiagnostic } from "../telemetry.js";
+import { archiveDigests, archiveMatchesIntegrity, releaseArchiveMetadata } from "../lib/release-archive.js";
+import { runNpm, runNpmAsync, STRICT_SEMVER } from "./update-process.js";
 
 export const extFlags = [
   jsonFlag,
@@ -278,7 +282,8 @@ async function addExtensionOnCopy(spec: string, expectedPkg: string | undefined,
       const selector = resolved.slice(pkg.length + 1);
       const officialRelease = !isPath && pkg.startsWith("@cotal-ai/") && /^[a-z0-9._~^*<>=|+ -]*$/i.test(selector)
         && !/\.(?:tgz|tar(?:\.gz)?)$/i.test(selector);
-      await installExtensionSet([{ pkg, spec: resolved }], announce, { checkCorePeer: expectedPkg === undefined && !officialRelease, ...(isPath ? { localOperand: spec } : {}) });
+      await installExtensionSet([{ pkg, spec: resolved }], announce, { checkCorePeer: expectedPkg === undefined && !officialRelease,
+        ...(isPath ? { localOperand: spec } : {}), verifyOfflineReleases: borrowMutation });
     }
   } finally {
     if (seeding) clearChildMarker();
@@ -293,6 +298,122 @@ export interface ExtensionInstallRequest {
   readonly source?: "seeded";
 }
 
+const cacheOnly = ["--offline", "--update-notifier=false"];
+const cacheMetadataFlags = [...cacheOnly, "--json", "--logs-max=0"];
+
+function configuredNpmCache(): string | undefined {
+  const config = runNpm(["config", "get", "cache", "--json=false", "--logs-max=0", ...cacheOnly]);
+  const cache = config.stdout.replace(/\r?\n$/, "");
+  if (config.status === 0 && isAbsolute(cache) && !/[\r\n\0]/.test(cache)) return cache;
+}
+
+/** npm also stores tarballs by integrity without keeping an HTTP response for their URL. */
+function copyCachedArchive(path: string, cache: string | undefined, digests: ReturnType<typeof archiveDigests>): boolean {
+  if (!cache) return false;
+  for (const { algorithm, digest } of digests) {
+    const hex = Buffer.from(digest, "base64").toString("hex");
+    if (hex.length < 6) continue;
+    // This is npm cacache's content-v2 path. Only fixed algorithm names and hex reach the path.
+    const content = join(cache, "_cacache", "content-v2", algorithm, hex.slice(0, 2), hex.slice(2, 4), hex.slice(4));
+    if (!lstatSync(content, { throwIfNoEntry: false })?.isFile()) continue;
+    copyFileSync(content, path);
+    return true;
+  }
+  return false;
+}
+
+/** Resolve the cached install packument without unpacking archives or running scripts. */
+async function cachedInstallMetadata(stage: string, pkg: string, version: string) {
+  const dir = mkdtempSync(join(stage, "metadata-"));
+  const spec = `${pkg}@${version}`;
+  try {
+    writeFileSync(join(dir, "package.json"), '{"name":"cotal-extension-resolution","private":true}\n');
+    const result = await runNpmAsync(["install", spec, "--prefix", dir, "--package-lock-only", "--package-lock=true", "--lockfile-version=3",
+      "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", "--dry-run=false", ...cacheMetadataFlags]);
+    if (result.status !== 0) {
+      const code = /^npm (?:error|ERR!) code ([A-Z0-9_]+)\b/m.exec(result.stderr)?.[1];
+      throw new Error(`metadata for ${spec} is unavailable${code ? `: npm ${code}` : ""}`);
+    }
+    try {
+      const lock = JSON.parse(readFileSync(join(dir, "package-lock.json"), "utf8")) as {
+        packages?: Record<string, { name?: unknown; version?: unknown; resolved?: unknown; integrity?: unknown; link?: unknown }>;
+      };
+      const entry = lock.packages?.[`node_modules/${pkg}`];
+      if (entry && !entry.link && (entry.name === undefined || entry.name === pkg) && entry.version === version &&
+          typeof entry.resolved === "string" && typeof entry.integrity === "string")
+        return { tarball: entry.resolved, integrity: entry.integrity };
+    } catch { /* Missing or unreadable resolution is not trustworthy metadata. */ }
+    throw new Error(`metadata for ${spec} is incomplete or invalid`);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/** npm resolves metadata and bytes from its configured cache. Install only the private file we checked. */
+async function verifiedCachedArchive(stage: string, cache: string | undefined, pkg: string, version: string) {
+  const spec = `${pkg}@${version}`;
+  const view = await runNpmAsync(["view", spec, ...cacheMetadataFlags]);
+  if (view.status !== 0 && !/\bENOTCACHED\b/.test(view.stdout + view.stderr))
+    throw new Error(`metadata for ${spec} is unavailable: ${npmInstallFailure(view.error ?? view.stderr, view.scrub)}`);
+  const dist = view.status === 0 ? releaseArchiveMetadata(view.stdout, pkg, version).dist : await cachedInstallMetadata(stage, pkg, version);
+  const digests = archiveDigests(dist.integrity);
+  if (!/^https?:\/\//i.test(dist.tarball) || !digests.length) throw new Error(`metadata for ${spec} is incomplete or invalid`);
+  const dir = mkdtempSync(join(stage, "archive-"));
+  const local = join(dir, `${pkg.slice(1).replace("/", "-")}-${version}.tgz`);
+  if (!copyCachedArchive(local, cache, digests)) {
+    // Read the cached HTTP response without asking npm for a second packument representation.
+    const packed = await runNpmAsync(["pack", dist.tarball, "--ignore-scripts", "--dry-run=false", "--pack-destination", dir, ...cacheMetadataFlags]);
+    if (packed.status !== 0) {
+      const code = /^npm (?:error|ERR!) code ([A-Z0-9_]+)\b/m.exec(packed.stderr)?.[1];
+      throw new Error(`archive for ${spec} could not be verified${code ? `: npm ${code}` : ""}`);
+    }
+  }
+  const files = readdirSync(dir);
+  const path = files.length === 1 && files[0]!.endsWith(".tgz") ? join(dir, files[0]!) : undefined;
+  if (!path || !lstatSync(path).isFile() || !await archiveMatchesIntegrity(path, digests))
+    throw new Error(`archive for ${spec} does not match the cached integrity value`);
+  return { path, version, ...dist };
+}
+
+type CachedArchive = Awaited<ReturnType<typeof verifiedCachedArchive>>;
+
+async function cachedUpdateArchives(stage: string, requests: readonly ExtensionInstallRequest[], forced: boolean, update: boolean) {
+  const releases = requests.filter(({ pkg, spec }) => /^@cotal-ai\/[a-z0-9][a-z0-9._-]*$/.test(pkg) && spec.startsWith(`${pkg}@`)
+    && !isPathSpec(spec) && STRICT_SEMVER.test(spec.slice(pkg.length + 1)));
+  const offline = forced || (update && releases.length > 0 && process.env.COTAL_AUTO_UPDATE !== "1"
+    && runNpm(["config", "get", "offline", "--json=false", "--logs-max=0", "--update-notifier=false"]).stdout.trim() === "true");
+  const archives = new Map<string, CachedArchive>();
+  const cache = offline && releases.length > 0 ? configuredNpmCache() : undefined;
+  if (offline) for (const { pkg, spec } of releases) {
+    try { archives.set(pkg, await verifiedCachedArchive(stage, cache, pkg, spec.slice(pkg.length + 1))); }
+    catch (error) {
+      const detail = `extension set npm install failed: ${oneLine((error as Error).message)}`;
+      if (forced) throw new Error(detail);
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", detail, {
+        remedy: displayRemedy("When npm can reach the configured registry and offline mode is off, run `cotal update` again."),
+      });
+    }
+  }
+  return { offline, archives };
+}
+
+function recordRegistryArchives(prefix: string, archives: ReadonlyMap<string, CachedArchive>): void {
+  if (!archives.size) return;
+  const manifestPath = join(prefix, "package.json"), lockPath = join(prefix, "package-lock.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { dependencies?: Record<string, string> };
+  const lock = JSON.parse(readFileSync(lockPath, "utf8")) as { packages?: Record<string, { dependencies?: Record<string, string>; integrity?: string; resolved?: string }> };
+  for (const [pkg, archive] of archives) {
+    // Keep the installed dependency and lock registry-based, not bound to a deleted staging file.
+    const root = lock.packages?.[""]?.dependencies;
+    const entry = lock.packages?.[`node_modules/${pkg}`];
+    if (!manifest.dependencies || !root || !entry) throw new Error(`staged extension lock is missing ${pkg}`);
+    manifest.dependencies[pkg] = root[pkg] = archive.version;
+    entry.resolved = archive.tarball;
+    entry.integrity = archive.integrity;
+  }
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+  writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n");
+  rmSync(join(prefix, "node_modules", ".package-lock.json"), { force: true });
+}
+
 // Out-of-prefix extraneous entries describe another tree, not dependencies of this prefix.
 function dropForeignLockEntries(lock: { packages?: Record<string, { extraneous?: boolean }> }): void {
   for (const [key, entry] of Object.entries(lock.packages ?? {})) {
@@ -304,7 +425,7 @@ function dropForeignLockEntries(lock: { packages?: Record<string, { extraneous?:
 export async function installExtensionSet(
   requests: readonly ExtensionInstallRequest[],
   announce: (line: string) => void = console.error,
-  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean },
+  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean; automatic?: true; verifyOfflineReleases?: boolean },
 ): Promise<void> {
   if (!requests.length) return;
   // Inside an add, remove or seed this joins that write's copy; called alone (offline update) it writes its own.
@@ -314,7 +435,7 @@ export async function installExtensionSet(
 async function installExtensionSetOnCopy(
   requests: readonly ExtensionInstallRequest[],
   announce: (line: string) => void,
-  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean },
+  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean; automatic?: true; verifyOfflineReleases?: boolean },
 ): Promise<void> {
   const ownerConfig = connectorConfigDir();
   const owner = inspectLock(join(ownerConfig, ".extensions.lock"));
@@ -362,16 +483,22 @@ async function installExtensionSetOnCopy(
       rmSync(join(stage.prefix, "node_modules", request.pkg), { recursive: true, force: true });
     }
     const mutationPath = extensionNpmMutationPath();
-    const specs = requests.map(({ spec }) => isPathSpec(spec) ? realpathSync(spec) : spec);
+    const { offline, archives } = await cachedUpdateArchives(stage.config, requests, opts?.offline === true, opts?.verifyOfflineReleases === true)
+      .finally(() => { if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg); });
+    const specs = requests.map(({ pkg, spec }) => archives.get(pkg)?.path ?? (isPathSpec(spec) ? realpathSync(spec) : spec));
     // npm's own update notifier can query the registry even in offline mode.
-    const cacheOnly = opts?.offline ? ["--offline", "--update-notifier=false"] : [];
-    const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...cacheOnly, ...specs], npmPrefix);
-    if (existsSync(mutationPath)) stage.retain();
+    const registryFlags = offline ? cacheOnly : opts?.automatic ? ["--update-notifier=false"] : [];
+    const result = await npm(["install", "--save", "--no-audit", "--no-fund", "--install-links", ...registryFlags, ...specs], npmPrefix);
+    const pendingMutation = existsSync(mutationPath);
+    if (pendingMutation) stage.retain();
     if (interrupted) throw new ExtensionAddInterrupted(requests[0]!.pkg);
     if (result.status !== 0) {
       const localFailure = opts?.localOperand === undefined ? undefined : localTarballFailure(result.output, npmPrefix, requests[0]!, opts.localOperand);
-      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output, result.scrub)}`);
+      const stopped = result.status !== null && !pendingMutation;
+      const reason = stopped && opts?.automatic ? (await import("./update-release.js")).npmRegistryFailure(result.output) : undefined;
+      throw new Error(localFailure ?? `extension set npm install failed: ${npmInstallFailure(result.output, result.scrub)}`, reason ? { cause: reason } : undefined);
     }
+    recordRegistryArchives(npmPrefix, archives);
     process.env.XDG_CONFIG_HOME = stage.config;
     for (const request of requests) {
       let meta: InstalledExtensionPackage | undefined;
@@ -389,7 +516,8 @@ async function installExtensionSetOnCopy(
           target: { package: request.pkg },
           remedy: "check npm's `package-lock-only` and `dry-run` settings. Configure npm to install package files rather than only write a lockfile or report a dry run, then retry the original command",
         }));
-      if (request.version !== undefined && meta.version !== request.version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
+      const version = request.version ?? archives.get(request.pkg)?.version;
+      if (version !== undefined && meta.version !== version) throw new Error(`extension set installed an unexpected version of ${request.pkg}`);
       if (opts?.checkCorePeer) assertExtensionCorePeer(request.pkg, meta.peerDependencies?.["@cotal-ai/core"]);
       const dir = extensionPackageDir(request.pkg);
       const entry = resolveExtensionEntry(dir, meta);
@@ -768,6 +896,7 @@ async function remove(pkg: string): Promise<void> {
   await withConnectorWrite(async () => {
     const releaseMutation = claimExtensionMutation();
     try {
+      assertSeedRemovalIdle();
       await removeUnlocked(pkg);
     } finally {
       releaseMutation();
@@ -775,12 +904,33 @@ async function remove(pkg: string): Promise<void> {
   });
 }
 
+/** A package the extensions prefix lists as its own dependency, still present on disk. A dependency
+ *  inside one of those packages is not. */
+function prefixInstalledPackage(pkg: string): boolean {
+  let declared = false;
+  try {
+    const meta = JSON.parse(readFileSync(join(extensionsDir(), "package.json"), "utf8")) as { dependencies?: Record<string, unknown> };
+    declared = typeof meta.dependencies?.[pkg] === "string";
+  } catch {
+    declared = false;
+  }
+  if (!declared) return false;
+  return lstatSync(extensionPackageDir(pkg), { throwIfNoEntry: false })?.isDirectory() === true
+    && installedExtensionPackage(pkg) !== undefined;
+}
+
 async function removeUnlocked(pkg: string): Promise<void> {
   const manifest = loadExtensionsManifest();
   const entry = manifest.extensions.find((e) => e.pkg === pkg);
   if (!entry) {
-    console.log(`${pkg} is already absent. Nothing was removed.`);
+    const installed = prefixInstalledPackage(pkg);
+    console.log(installed
+      ? `${pkg} is not registered, and its files remain in ${extensionPackageDir(pkg)}. Nothing was removed. Run \`${displayCmd()} ext add\` with its original spec to register it.`
+      : `${pkg} is already absent. Nothing was removed.`);
     return;
+  }
+  if (offlineRemovalNeedsCache(extensionsDir(), pkg, manifest.extensions)) {
+    throw new Error(`Removing ${pkg} needs the npm registry or a populated cache because the built-in dependencies are incomplete for npm. Nothing was changed. When back online, run ${codeSpan(`${displayCmd()} ext remove ${pkg}`)}.`);
   }
   assertExtensionServiceInstancesStopped(pkg);
   const processes = await extensionProcesses(entry);
@@ -921,7 +1071,11 @@ function list(presentation: Presentation): void {
     if (presentation !== "json" || !(error instanceof CorruptExtensionsManifestError)) throw error;
     throw new CommandFailure("refused", "SCHEMA_INVALID", error.diagnosis, { remedy: error.remedy, cause: error });
   }
-  const warnings = entries.flatMap((entry): OutputWarning[] => {
+  const pending = readUpdatePending(cliVersion());
+  const missing = pending.kind === "unreadable" && pending.source === "manifest" && pending.error === "the extensions inventory is missing"
+    ? [{ code: "EXTENSION_INVENTORY_UNREADABLE" as const, target: null, message: pending.error }]
+    : [];
+  const warnings = [...missing, ...entries.flatMap((entry): OutputWarning[] => {
     const dir = extensionPackageDir(entry.pkg);
     const path = join(dir, "package.json");
     let problem: string;
@@ -938,18 +1092,18 @@ function list(presentation: Presentation): void {
         : `could not be checked: ${path} is unreadable`;
     }
     return [{ code: "DEPENDENCY_UNAVAILABLE", target: { pkg: entry.pkg }, message: `Extension ${entry.pkg} ${problem}. ${extensionReinstallAdvice(entry)}` }];
-  });
+  })];
   writeResult(presentation, {
     command: "ext", target: null, result: { kind: "extensions", root: extensionsDir(), items: entries.map(extensionRow) },
     warnings,
-    ...(warnings.length ? { completeness: "partial", partial: { message: "Some recorded extension packages could not be verified." } } : {}),
-  }, extensionsView);
+    ...(missing.length ? { completeness: "partial" as const, partial: { message: "the installed extensions could not be listed", remedy: pending.kind === "unreadable" ? pending.instruction : undefined } } : warnings.length ? { completeness: "partial" as const, partial: { message: "Some recorded extension packages could not be verified." } } : {}),
+  }, (result) => extensionsView(result, missing.length > 0));
 }
 
-function extensionsView(r: { readonly root: string; readonly items: readonly ExtensionRow[] }): Report {
+function extensionsView(r: { readonly root: string; readonly items: readonly ExtensionRow[] }, inventoryMissing = false): Report {
   return {
     sections: [
-      { title: "Extensions", blocks: r.items.length ? [{
+      { title: "Extensions", blocks: inventoryMissing ? [{ kind: "lines", lines: ["The extensions inventory is missing."] }] : r.items.length ? [{
         kind: "table",
         columns: [{ key: "pkg", label: "Package" }, { key: "version", label: "Version" }, { key: "source", label: "Source" }, { key: "provides", label: "Provides" }],
         rows: r.items.map((row) => ({ pkg: row.pkg, version: row.version, source: row.seeded ? "included" : "added", provides: { text: row.provides.join(", "), tone: "hint" } })),

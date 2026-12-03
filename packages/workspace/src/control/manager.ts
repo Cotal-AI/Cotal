@@ -4,6 +4,7 @@ import {
   AGENT_ASLEEP_CODE,
   AGENT_ASLEEP_DETAIL,
   BASELINE_LIFECYCLE_ENDPOINT,
+  MANAGER_SET_LIMITS_COMMAND,
   DEV_OWNER,
   EP_UNANSWERED,
   EpEnvelopeError,
@@ -91,6 +92,7 @@ export const START_TIMEOUT_MS = 40_000;
  *  despawn/attach reach; the wire target is (owner, actor, lifecycleUid), never an alias). */
 const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: boolean }> = {
   managerStatus: { command: "status" },
+  setLimits: { command: MANAGER_SET_LIMITS_COMMAND },
   start: { command: "spawn" },
   resolveAgent: { command: "resolve-agent" },
   resolveCwd: { command: "resolve-cwd" },
@@ -104,6 +106,7 @@ const EP_COMMANDS: Record<string, { command: string; targeted?: boolean; self?: 
   slots: { command: "slots" },
   models: { command: "models" },
   listPersonas: { command: "list-personas" },
+  harnessSessions: { command: "harness-sessions" },
   launch: { command: "launch" },
   purge: { command: "purge" },
   resumePreserved: { command: "resume-preserved" },
@@ -201,6 +204,10 @@ async function askManagerEp(
     const service = await resolveService(nc, space, BASELINE_LIFECYCLE_ENDPOINT, caller, { deadlineMs: 10_000, commands: resolveCommands, ...(followsGoal ? { optionalCommands: ["goal-result"] } : {}), ...(instanceId !== undefined ? { instanceId } : {}), ...(pin?.signal ? { signal: pin.signal } : {}) });
     let target: EpVerbTarget | undefined;
     let sendArgs = args;
+    if (mapped.command === "prepare-preservation" && args) {
+      const wide = { ...args, resumeVersion: 3 };
+      if (service.commands.get(mapped.command)?.contract.input.validate(wide)) sendArgs = wide;
+    }
     if (mapped.self) target = { mode: "self" };
     else if (mapped.targeted) {
       const name = String(args?.name ?? "").trim();
@@ -419,6 +426,8 @@ function epRailMessage(client: ControlClient, e: EpEnvelopeError, pin?: ManagerP
   const instanceId = pin?.instanceId;
   const detail = `${e.code}: ${e.message}`;
   if (unansweredRequest(e)) {
+    // A published command can time out even after the manager carried it out.
+    if (e.code === "deadline-exceeded" && e.details?.some(d => d.kind === EP_UNANSWERED && d.command !== "describe" && typeof d.requestId === "string")) return detail;
     // The verdict is SCOPED TO THE RAIL the request rode (SPEC 13.15). The legacy and versioned rails are
     // disjoint subject spaces at the broker and an endpoint is required to serve both, so a manager
     // built before the versioned rail subscribes `ep` alone and an issued caller can never see it.
@@ -842,7 +851,9 @@ function managerScatterFailure(client: ControlClient, e: unknown, roster: boolea
   // reconcile uses a separate marked error and does not carry this cause.
   if (roster && e instanceof EpEnvelopeError && e.code === "failed-precondition" && e.cause instanceof TimeoutError)
     return { ok: false, error: error ?? e.message, code: e.code, preSubmitRefusal: true, targetRefusal: "TARGET_UNAVAILABLE" };
-  return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(freezing && noLiveInstances(e) ? { noLiveManager: true as const } : {}) };
+  // The roster's second freeze can also establish that the live registration set is empty.
+  const noLiveManager = (freezing || roster) && noLiveInstances(e);
+  return { ok: false, error: error ?? "error", ...(code === undefined ? {} : { code }), ...(unanswered ? { unanswered } : {}), ...(noLiveManager ? { noLiveManager: true as const } : {}) };
 }
 
 /** Resolve and read the class using the connection that holds this caller's permissions. */
@@ -914,14 +925,14 @@ export function startStackManagerRemedy(space: string, server: string): string {
  *  manager, rather than after the read's describe has waited out its whole deadline. Only the
  *  operator instrument holds the registry rows, so a caller passes a user's manager view or a pinned
  *  call straight to the read. Any other registry outcome, an unreadable registry included, leaves
- *  the read to decide. `purpose` completes "no manager is running for this space to …". Returns the
- *  live instance ids the registry listed, or undefined when it could not be read. */
+ *  the read to decide. `purpose` completes "no live manager is registered for this space to …".
+ *  Returns the live instance ids the registry listed, or undefined when it could not be read. */
 export async function refuseWithoutLiveManager(space: string, server: string, auth: ControlAuth, target: unknown, purpose: string): Promise<string[] | undefined> {
   try {
     return await liveManagerIds(space, server, auth);
   } catch (e) {
     if (!(e instanceof EpEnvelopeError) || !noLiveInstances(e)) return undefined;
-    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no manager is running for this space to ${purpose}`, { target, native: { code: e.code, detail: `${e.code}: ${e.message}` }, remedy: startStackManagerRemedy(space, server) });
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `no live manager is registered for this space to ${purpose}. A manager may still be starting or unable to register`, { target, native: { code: e.code, detail: `${e.code}: ${e.message}` }, remedy: startStackManagerRemedy(space, server) });
   }
 }
 

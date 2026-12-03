@@ -2,8 +2,7 @@ import { Bucket, KvWatchInclude } from "@nats-io/kv/internal";
 import type { KV, KvEntry, KvWatchEntry } from "@nats-io/kv";
 import { DeliverPolicy, JetStreamApiError, type ConsumerAPI, type ConsumerInfo, type MsgRequest, type NextMsgRequest } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/nats-core";
-import { isPublishPermissionDenied } from "./endpoint.js";
-import { openPublishDenialWatch } from "./endpoint-publish-denial.js";
+import { isPublishPermissionDenied, openPublishDenialWatch } from "./endpoint-publish-denial.js";
 import { isConsumerNotFound } from "./jetstream-missing.js";
 
 /**

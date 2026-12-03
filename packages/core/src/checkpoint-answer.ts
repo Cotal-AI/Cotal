@@ -87,10 +87,9 @@ function parseAnswer(raw: unknown, key: string): CheckpointAnswerValue {
  *
  * A resolver that wrote its record and then crashed before presenting the token has to be able to
  * retry, and a fresh random id on the retry would file a second answer and leave the first one
- * unnameable. Deriving from the answer's own content makes the retry land on the same key with the
- * same bytes; two resolvers who genuinely answer the same thing are then indistinguishable, which
- * is correct, and two who answer differently get different ids and race on the settle, which is
- * what the settle is for.
+ * unnameable. The content-derived id makes the retry land on the same key even when filed at a
+ * different time. Two different answers get different ids and race on the settle, which is what
+ * the settle is for.
  *
  * An amendment is never filed under this id: see {@link newAmendmentId}.
  */
@@ -124,10 +123,9 @@ export function newAmendmentId(): string {
 /**
  * File an answer, create-only.
  *
- * A retry of the SAME answer is not a conflict: the id is derived from the content, so an existing
- * record under this id with identical bytes is this resolver's own earlier attempt and the call
- * succeeds. Different bytes under the same id would be a digest collision, which is refused rather
- * than overwritten.
+ * A retry of the same answer succeeds without changing the existing record or its filing time.
+ * Other differences in a record under the same id are conflicts. An amendment has a fresh id for
+ * each filing, so its filing time must also match if the id is reused.
  */
 export async function recordCheckpointAnswer(
   kv: KV,
@@ -144,7 +142,8 @@ export async function recordCheckpointAnswer(
     const existing = await readCheckpointAnswer(kv, endpoint, value.token, value.answerId);
     if (existing === undefined)
       throw new EpEnvelopeError("internal", `checkpoint answer ${key} lost its create CAS but is not readable; reconcile the store`);
-    if (canonicalJson(existing) !== canonicalJson(value))
+    const comparable = existing.supersedes === undefined ? { ...existing, at: value.at } : existing;
+    if (canonicalJson(comparable) !== canonicalJson(value))
       throw new EpEnvelopeError("conflict", `checkpoint answer ${key} already exists with different content; an answer id is derived from its answer, so a differing one under the same id is never overwritten`);
     return { key, created: false };
   }

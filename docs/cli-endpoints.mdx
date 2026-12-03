@@ -558,7 +558,7 @@ Existing names are not silently overwritten.
 `endpoint remove <name>` defaults to cancel, or takes `--yes` for scripted confirmation. It
 compares the held revision and content under the private writer lock before forgetting metadata.
 It never deregisters a native endpoint, stops a process, removes credential files or revokes grants.
-The confirmation command keeps `--json` or `--plain` if you passed it.
+The confirmation command names the space that holds the reference, even if you did not pass `--space`. You can change folders or select another space before running it. It keeps `--json` or `--plain` if you passed it.
 If several spaces match, Next lists a retry for each space in the same output format without
 `--yes`. Choose a space before confirming removal.
 
@@ -591,6 +591,8 @@ the same bytes before invocation. `--on` must agree with a saved instance pin. A
 instance does not fall back to the class queue. Unknown native effects are not blindly retried.
 
 Both read the endpoint's contract first, and so do `describe`, `invoke` and `auth mint --endpoint`.
+If the caller's broker connection times out before it opens, describe and invoke refuse with
+`TARGET_UNAVAILABLE`. No endpoint request was sent. Check the broker connection before retrying.
 `endpoint invoke` and `invoke` give that read their `--timeout` (default 10000 ms), the one deadline
 for the whole call. `endpoint describe`, `describe` and `auth mint --endpoint` have no `--timeout`
 and give it 10 seconds. When no instance answers an unpinned read within its deadline, the command refuses
@@ -645,18 +647,23 @@ instance. Invocation receipts attribute resolution to the native responder that 
 ### Native registration inventory
 
 `endpoint --space <s>` lists saved references for that space without contacting a broker.
+The suggested add and show commands keep the listed space and any `--plain` option. They omit
+`--live`, `--server` and `--creds` because saved references are local.
+When `endpoint show` offers a choice of spaces, each suggested read keeps the reference name, including a name supplied after `--`.
 For inventory, `--server` and `--creds` require `--live`.
 `endpoint --live` adds authorized native service-registration metadata to the local reference
 inventory. It uses the existing scoped service-record read rows, without adding grants or reading
 message bodies. The SDK paginates the filtered metadata list; per-key spec/status reads come from
-the leader. The list can lag concurrent changes and is not an atomic whole-space snapshot.
+the leader. The list shows native classes under their full endpoint names, including dots.
+The list can lag concurrent changes and is not an atomic whole-space snapshot.
 
 The snapshot reads at most 1000 registration keys. Omitted keys, unreadable records or unavailable
-registry access make the requested live portion partial and return exit 4, while preserving the
-local references. If a broker connection fails, the report shows the diagnostic and any recovery
-step. If the selected local space was stopped, the report names the completed stop and the project
-folder where you can restart it. If an explicit `--server` does not answer and the selected space has a recorded
-broker, the report suggests dropping `--server` and using the named `--space` on the retry.
+registry access make the requested live portion partial and return exit 4. The report keeps saved
+references and any readable registrations. If a broker connection fails, the report shows the
+diagnostic and any recovery step. If the selected local space was stopped, the report names the
+completed stop and the project folder where you can restart it. If an explicit `--server` does not
+answer and the selected space has a recorded broker, the report suggests dropping `--server` and
+using the named `--space` on the retry.
 That keeps the inventory on the same space even if you selected a different one with `cotal use`.
 Status projection, reported state, process ownership and a serving response are separate.
 A registration row does not imply an active probe or process control.

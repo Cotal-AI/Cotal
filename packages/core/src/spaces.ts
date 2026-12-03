@@ -4,29 +4,19 @@
 // open/dev mesh — one server, every space's streams visible to a bare connection. Under auth a
 // server hosts a single account/space, so this is really an open-mode admin capability.
 
-import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { JetStreamApiCodes, JetStreamApiError, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { DEFAULT_SERVER, dialerFor } from "./endpoint.js";
+import { DEFAULT_SERVER } from "./endpoint.js";
 import { CHANNEL_DEFAULTS_KEY, channelBucket, chatStream, isPrincipalOwnerToken, parseSubject, isTransferStream, mintLifecycleUid, isPresenceRow } from "./subjects.js";
 import { decodeChannelEntry } from "./channels.js";
 import { isEventChannel } from "./event-channel.js";
 import { spaceDeletionStreams } from "./space-deletion-targets.js";
 import { pluginChannelStream } from "./plugin-channel-route.js";
-import { idFromCreds, newIdentity } from "./identity.js";
+import { newIdentity } from "./identity.js";
 import { mintCreds, type SpaceAuth } from "./provision.js";
 import { lastKvEntries } from "./kv-scan.js";
-
-/** Connect opts for a possibly-scoped cred: an authenticator plus the per-id `inboxPrefix` a scoped
- *  cred needs (its `sub.allow` is `_INBOX_<id>.>`, so JS API replies must land there, not the default
- *  `_INBOX.<nuid>`). Bare/open mode → default inbox. Mirrors `streams.ts authConnectOpts`. */
-function scopedConnectOpts(creds?: string): Record<string, unknown> {
-  if (!creds) return {};
-  return {
-    authenticator: credsAuthenticator(new TextEncoder().encode(creds)),
-    inboxPrefix: `_INBOX_${idFromCreds(creds)}`,
-  };
-}
+import { connectOperation } from "./standalone-connect.js";
 
 /** One row of the space overview. */
 export interface SpaceInfo {
@@ -39,6 +29,8 @@ export interface SpaceInfo {
 export interface ListSpacesOptions {
   servers?: string;
   creds?: string;
+  tls?: boolean;
+  space?: string;
   timeoutMs?: number;
 }
 
@@ -46,12 +38,10 @@ export interface ListSpacesOptions {
  *  short-lived connection (bare, or with `creds`) and closes it. Per-space stats are best-effort:
  *  a stream/bucket that can't be inspected just leaves its counts at 0. */
 export async function listSpaces(opts: ListSpacesOptions = {}): Promise<SpaceInfo[]> {
-  const nc = await dialerFor(opts.servers ?? DEFAULT_SERVER)({
-    servers: opts.servers ?? DEFAULT_SERVER,
+  const nc = await connectOperation(opts.servers ?? DEFAULT_SERVER, opts, {
     timeout: opts.timeoutMs ?? 2000,
     reconnect: false,
     maxReconnectAttempts: 0,
-    ...scopedConnectOpts(opts.creds),
   });
   try {
     const jsm = await jetstreamManager(nc);
@@ -142,12 +132,10 @@ async function listTransferStreams(nc: NatsConnection, space: string): Promise<s
   return names;
 }
 
-async function withSpaceConnection<T>(servers: string | undefined, creds: string | undefined, fn: (nc: NatsConnection) => Promise<T>): Promise<T> {
-  const nc = await dialerFor(servers ?? DEFAULT_SERVER)({
-    servers: servers ?? DEFAULT_SERVER,
+async function withSpaceConnection<T>(opts: ListSpacesOptions & { space: string }, fn: (nc: NatsConnection) => Promise<T>): Promise<T> {
+  const nc = await connectOperation(opts.servers ?? DEFAULT_SERVER, opts, {
     reconnect: false,
     maxReconnectAttempts: 0,
-    ...scopedConnectOpts(creds),
   });
   try {
     return await fn(nc);
@@ -164,16 +152,16 @@ const mintTeardown = (auth: SpaceAuth, transferStreams: string[]): Promise<strin
  *  mode, a `creds` whose grants cover every delete, or the space's trust material (`auth`), from
  *  which it mints its own `teardown`. Not-found streams are ignored (idempotent); any other refusal
  *  throws, naming every stream that survived. */
-export async function deleteSpace(opts: { servers?: string; creds?: string; auth?: SpaceAuth; space: string }): Promise<void> {
+export async function deleteSpace(opts: { servers?: string; creds?: string; tls?: boolean; auth?: SpaceAuth; space: string }): Promise<void> {
   if (opts.auth && opts.creds !== undefined) throw new Error("deleteSpace: pass creds or auth, not both");
   if (opts.auth && opts.auth.space !== opts.space) throw new Error(`deleteSpace: the trust material is for ${opts.auth.space}, not ${opts.space}`);
   // A teardown grant names each transfer stream it may delete, and those names are found only by
   // listing the space's streams, so trust material mints one teardown to list them and a second
   // that names them.
   const creds = opts.auth
-    ? await mintTeardown(opts.auth, await withSpaceConnection(opts.servers, await mintTeardown(opts.auth, []), (nc) => listTransferStreams(nc, opts.space)))
+    ? await mintTeardown(opts.auth, await withSpaceConnection({ ...opts, creds: await mintTeardown(opts.auth, []) }, (nc) => listTransferStreams(nc, opts.space)))
     : opts.creds;
-  await withSpaceConnection(opts.servers, creds, async (nc) => {
+  await withSpaceConnection({ ...opts, creds }, async (nc) => {
     const jsm = await jetstreamManager(nc);
     // Delete EVERY stream + KV bucket `setupSpaceStreams` creates — otherwise `down` leaves the DLV/INBOX
     // streams and the members/acl/membership/delivery/manager buckets orphaned (a space leak), and since

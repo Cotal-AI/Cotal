@@ -1,7 +1,8 @@
 /** @module index */
 export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescenceObservation } from "./space-quiescence.js";
-export { foldManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
-export { signOutIdpSession, type SignOutIdpSessionResult } from "./logout.js";
+export { foldManagerAuthorityRoute, ManagerAuthorityTransportError, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
+export { retireConversations, signOutIdpSession, type ConversationCleanupResult, type SignOutIdpSessionResult } from "./logout.js";
+export { clearSharedServiceSessions } from "./service-sessions.js";
 export { mintServiceCallerPayloadObserverCreds, type ServiceCallerPayloadBootstrap } from "./service-caller-payload-bootstrap.js";
 export { deriveOwnerToken, deriveOwnerForIdpSubject, platformControlOwner } from "./derive.js";
 export { parsePlatformControlAuthorityRequest, type ManagerAuthorityHolder } from "./platform-control.js";
@@ -96,6 +97,7 @@ export {
   IdpDeviceAuthorizationRefusedError,
   IdpSessionRejectedError,
   IdpRateLimitedError,
+  IdpTokenServerError,
   type IdpSession,
   type IdpLoginPins,
   type StagedIdpSession,
@@ -158,6 +160,13 @@ export {
   type ActorKind,
   type ActorRow,
 } from "./ledger.js";
+export {
+  snapshotManagedGrantSubtree,
+  commitManagedGrantSubtreeRevoke,
+  ManagedGrantSubtreeRevokeError,
+  type ManagedGrantCoordinate,
+  type ManagedGrantSubtreeSnapshot,
+} from "./managed-grant-subtree.js";
 export { runAuthService, startAuthService, type AuthServiceHandle, type PlatformControlInput } from "./service-host.js";
 export { parseAuthHostManifest, type AuthHostEntry, type AuthServiceRuntimeOptions, type OpenAuthAuthorityPlaneOptions, type AuthAuthorityPlaneHandle, type PublicFaceInput, openAuthAuthorityPlane, dispatchManagerAuthorityRequest, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx, handleToolResultHumanProof, type ToolResultHumanProofCtx, TOOL_RESULT_HUMAN_PROOF_PATH, handleToolResultConsent, TOOL_RESULT_CONSENT_PATH, JWKS_MAX_AGE_SEC, INTERACTIVE_RETIRE_PATH, CHAT_SESSION_PATHS, MANAGED_ACTIVATE_PATH, MANAGED_RETIRE_PATH, VERIFY_ENROLLMENT_PATH, composeUserBundle, finalizeUserBundleEndpoint, checkAdvertisedServer, checkAgentProvisioningUrl, type ManagedLifecycleActivationRequest, type ManagedLifecycleActivationResult, type AuthAuthorityPlane } from "./service.js";
 export { remoteManagerIssuerGrants } from "./authority-client.js";
@@ -209,7 +218,7 @@ export {
 export type { EndpointDeregisterGranter } from "./endpoint-deregister.js";
 export { cotalAuthProvider } from "./provider.js"; // self-registers the "auth-provider" extension
 import "./service-adapter.js"; // self-registers the native auth service preset and child
-export { chooseAccount, chooseAccountChoice } from "./commands.js";
+export { chooseAccount, chooseAccountChoice, type DaemonLogoutCoordinator } from "./commands.js";
 import "./commands.js"; // self-registers `login` / `logout` / `actor` / `auth-service` into the core Registry
 // NB: writeEndpointGate (the D14 endpoint-registration stand-in) is deliberately NOT
 // re-exported here (import it directly from the module in smokes/provisioning). The public

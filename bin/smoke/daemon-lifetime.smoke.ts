@@ -87,6 +87,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { flockExclusiveNb, peerCredentials } from "@cotal-ai/seat";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 
@@ -263,9 +264,18 @@ try {
     const rec = lockRecord();
     check("L1 its record names the live holder", rec?.v === 1 && rec?.pid === first.pid, rec);
     const socketIno = ino(paths.socket);
-    const second = await cli("serve", "--json");
+    const intake = await openTelemetryIntake();
+    const second = await shippedCli({ HOME: root, DO_NOT_TRACK: undefined, CI: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, "serve", "--json")
+      .finally(() => intake.server.close());
     check("L1 a second serve refuses CONFLICT / LOCK_HELD, exit 2", second.status === 2 && second.doc.error?.code === "CONFLICT" && second.doc.error?.cause?.code === "LOCK_HELD", { status: second.status, out: second.out.slice(0, 300) });
     check("L1 the refusal names the live holder's pid", String(second.doc.error?.message ?? "").includes(`pid ${first.pid}`), second.doc.error?.message);
+    const events = intake.received.filter(event => event.event === "command"), [event] = events;
+    const payload = JSON.stringify(event ?? {});
+    const holderFree = !payload.includes(`pid ${first.pid}`) && typeof rec?.startedAt === "string" && !payload.includes(rec.startedAt);
+    check("L1 lock refusal telemetry keeps the holder identity local", events.length === 1 && event?.command === "daemon" && event.subcommand === "serve" &&
+      event.exitCode === 2 && event.outcome === "refused" && event.errorCode === "CONFLICT" &&
+      event.errorMessage === "the selected daemon lifetime lock was held" && event.errorStack === null && holderFree,
+    { events: events.length, code: event?.errorCode, holderFree });
     const secondPlain = await cli("serve", "--plain");
     check("L1 its Next names `cotal daemon status` in backticks, in plain and --json alike", String(second.doc.error?.remedy).endsWith("run `cotal daemon status`") && secondPlain.status === 2 && sameText(second, secondPlain), { remedy: second.doc.error?.remedy, plain: secondPlain.out + secondPlain.err });
     check("L1 the first daemon's socket keeps its inode, so 0 replacements", ino(paths.socket) === socketIno);

@@ -342,7 +342,7 @@ async function runStartedDelivery(
   // filesystem, both of which report "workstation" for a hosted daemon and would emit a CLI repair
   // the host cannot run. It selects the REPAIR IDIOM only; failure semantics never fork on it.
   const scanTarget: ScanTarget = {
-    root,
+    root, tls,
     named: v.root !== undefined,
     expectedAccount: accountFromCreds(creds.initial),
     source: store === undefined
@@ -787,7 +787,7 @@ async function runStartedDelivery(
     // creds, so a wrong root was wrong for both) and a hosted composition has none.
     try {
       const { handle, down } = await startMembership(
-        { space, server, accountId: scanTarget.expectedAccount, root },
+        { space, server, tls, accountId: scanTarget.expectedAccount, root },
         store,
         log,
       );

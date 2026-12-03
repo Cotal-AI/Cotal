@@ -50,14 +50,20 @@ import { rootStoreProblem } from "../lib/store-dir.js";
 import { stackStoreWarnings } from "../lib/store-identity.js";
 import { statusFlags, type Selected, type SelectedPreflight, UnregisteredRoot, type PersonaCatalog, type StatusResult, type SelectedResult, Gaps, displayStatusBroker } from "./status-model.js";
 import { servedStack } from "./status-render.js";
+import { usesRecordedBroker } from "./status-legacy.js";
 
 export async function readStatusPreflight(selected: Selected, gaps: Gaps, hints: string[]): Promise<{ preflight: SelectedPreflight; pidfileUnreadable: boolean }> {
   if (!selected.ok || selected.target.mode === "user") return { preflight: undefined, pidfileUnreadable: false };
   const { root, space } = selected.target;
   let pidfileUnreadable = false;
-  const preflight = await preflightTarget(selected.target, undefined, (path, error) => {
+  const preflight = await preflightTarget(selected.target, undefined, (path, error, code) => {
     pidfileUnreadable = true;
     gaps.add("PIDFILE_UNREADABLE", `the nats pidfile could not be read: ${error.message}`, { root, space, process: "nats" });
+    if (code === "EISDIR" || code === "ELOOP") {
+      const reason = code === "EISDIR" ? "the broker PID file path is a directory" : "too many symbolic links to resolve the broker PID file";
+      hints.push(`inspect ${shellPath(path)}: ${reason}; no process state was inferred`);
+      return;
+    }
     const folder = unsearchableFolder(path);
     hints.push(`make it readable by you, for example with chmod ${folder === undefined ? "u+r" : "u+rx"} ${shellPath(folder ?? path)}`);
   });
@@ -378,8 +384,7 @@ export async function readSelected(selected: Selected, responder: { state: Deliv
     hints.push(moved.remedy);
     return { resolved: false, code: "moved-folder", message: moved.message };
   }
-  const overridden = (target.source === "flag-server" || target.source === "flag-space-override") &&
-    (target.recordedServer === undefined || brokerUrlKey(target.recordedServer) !== brokerUrlKey(target.server));
+  const overridden = !usesRecordedBroker(target);
   if (base.rootGone && !overridden) return { ...base, connection: "root-gone", snapshot: { state: "skipped", reason: "the stack's project folder was moved or deleted" } };
   if (target.mode === "user") {
     // Status never static-mints on a user-auth mesh (the flip). Everything here is offline
@@ -408,7 +413,7 @@ export async function readSelected(selected: Selected, responder: { state: Deliv
     const result = { ...base, connection: live ? "reachable" : "unreachable", login };
     if (!live) return { ...result, snapshot: { state: "skipped", reason: "broker unreachable" } };
     if (!granted) return { ...result, snapshot: { state: "skipped", reason: "needs a signed-in, granted login" } };
-    return { ...result, ...(await readSnapshot(() => userSnapshotEndpoint(target, stateDir), target.space, true, gaps)) };
+    return { ...result, ...(await readSnapshot(() => userSnapshotEndpoint(target, stateDir), target, gaps)) };
   }
   if (preflight === undefined) throw new Error("status: selected non-user target has no preflight observation");
   if (!preflight.ok) {
@@ -437,7 +442,7 @@ export async function readSelected(selected: Selected, responder: { state: Deliv
   // delivery PROCESS is doing; this says whether the SPACE currently has a bound responder, which is
   // the question "can I spawn into this mesh right now" actually reduces to. An operator reading a
   // reachable broker and a running daemon had, before this, no row that said otherwise.
-  return { ...base, connection: "ok", deliveryResponder: target.mode === "open" && !responder.leased ? null : responder.state, ...(await readSnapshot(() => snapshotEndpoint(target), target.space, spaceStreamsExpected(target.space, target.mode), gaps)) };
+  return { ...base, connection: "ok", deliveryResponder: target.mode === "open" && !responder.leased ? null : responder.state, ...(await readSnapshot(() => snapshotEndpoint(target), target, gaps)) };
 }
 
 async function snapshotEndpoint(target: MeshTarget): Promise<CotalEndpoint> {
@@ -488,21 +493,21 @@ async function userSnapshotEndpoint(target: MeshTarget, stateDir: string): Promi
   });
 }
 
-/** The absent streams of `space`, with this machine's stack of it. */
-function absentStreams(space: string): Extract<SelectedResult, { resolved: true }>["spaceStreams"] {
-  const local = stackState(space);
+/** Report the broker's absent streams, with local stack state only for the recorded broker. */
+function absentStreams(target: MeshTarget): Extract<SelectedResult, { resolved: true }>["spaceStreams"] {
+  const local = usesRecordedBroker(target) ? stackState(target.space) : undefined;
   return { state: "absent", root: local?.root ?? null, stack: local?.stack ?? null };
 }
 
-/** The selected space's channels and membership feed, read over one short-lived connection, and
- *  where `streams` says `cotal up` created them, whether its streams are still on the broker. The
- *  roster is not part of status: who is present is a separate read. */
+/** Read the selected space's channels, membership feed and expected streams over one connection.
+ *  The roster is a separate read. */
 async function readSnapshot(
   endpoint: () => Promise<CotalEndpoint>,
-  space: string,
-  streams: boolean,
+  target: MeshTarget,
   gaps: Gaps,
 ): Promise<Pick<Extract<SelectedResult, { resolved: true }>, "snapshot" | "channels" | "membershipFeed" | "spaceStreams" | "storedBytes">> {
+  const { space } = target;
+  const streams = spaceStreamsExpected(space, target.mode);
   let ep: CotalEndpoint;
   try {
     ep = await endpoint();
@@ -525,7 +530,7 @@ async function readSnapshot(
       snapshot: { state: "read", reason: null },
       channels: channels.map((ch) => ({ channel: ch.channel, messages: ch.messages })),
       membershipFeed: feed ? { entries: feed.members.length, asOf: feed.asOf ? new Date(feed.asOf).toISOString() : null } : null,
-      spaceStreams: !streams ? { state: "not-checked", root: null, stack: null } : gone ? absentStreams(space) : { state: "present", root: null, stack: null },
+      spaceStreams: !streams ? { state: "not-checked", root: null, stack: null } : gone ? absentStreams(target) : { state: "present", root: null, stack: null },
       storedBytes,
     };
   } catch (e) {

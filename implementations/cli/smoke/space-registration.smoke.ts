@@ -167,6 +167,37 @@ const SERVED = ["open1", "open3", "open4", "open5"];
   await seedChannelRegistry({ servers: LIVE, space: "open1", file: { channels: { general: { description: "General" } } } });
 }
 
+{
+  const client = mkdtempSync(join(home, "registration-after-seed-failure-"));
+  const project = join(client, "project"), config = join(client, "xdg"), seed = join(config, "cotal", "seed");
+  mkdirSync(project, { recursive: true, mode: 0o700 });
+  mkdirSync(seed, { recursive: true, mode: 0o700 });
+  const cursor = join(seed, "reconcile.cursor.json");
+  const failed = JSON.stringify({ nonce: "fixture-seed-attempt", package: "claude", phase: "add", failed: "fixture unrelated connector installation failed" });
+  writeFileSync(cursor, failed, { mode: 0o600 });
+  const clientEnv = { HOME: client, USERPROFILE: client, LOCALAPPDATA: config, XDG_CONFIG_HOME: config, COTAL_HOME: join(client, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "0" };
+  const register = async (...args: string[]) => {
+    const child = await run([...args, "--json"], clientEnv, project);
+    const report = child.stdout ? JSON.parse(child.stdout) as { outcome?: string; error?: { code: string; message: string }; result?: { verified?: boolean; space?: { space: string } } } : {};
+    return { status: child.status, report };
+  };
+  const added = await register("space", "add", "open1", "--server", LIVE, "--root", project, "--mode", "open");
+  check("space add verifies the real broker and saves its registration without repairing connectors",
+    added.status === 0 && added.report.outcome === "ok" && added.report.result?.verified === true && added.report.result.space?.space === "open1",
+    { exit: added.status, code: added.report.error?.code });
+  const listed = await register("space", "show", "open1");
+  check("the standalone client reads the new saved registration", listed.status === 0 && listed.report.outcome === "ok", { exit: listed.status, code: listed.report.error?.code });
+  const trust = await register("space", "add", "fixture-no-trust", "--server", LIVE, "--root", project, "--mode", "auth");
+  check("space add still refuses an auth registration without its trust",
+    trust.status === 2 && trust.report.error?.code === "DEPENDENCY_UNAVAILABLE" && trust.report.error.message.includes("trust material"),
+    { exit: trust.status, code: trust.report.error?.code });
+  const create = await register("space", "create", "fixture-seed-needed");
+  check("space create still refuses the retained connector seed failure",
+    create.status === 2 && create.report.error?.code === "DEPENDENCY_UNAVAILABLE" && create.report.error.message.includes("previous connector seed failed"),
+    { exit: create.status, code: create.report.error?.code });
+  check("the failed connector journal is unchanged", readFileSync(cursor, "utf8") === failed);
+}
+
 const root = projectRoot("proj");
 const ISSUER = "https://idp.example.test/";
 const bundle = (over: Record<string, unknown> = {}) => ({
@@ -190,6 +221,19 @@ check("empty inventory outside a project names the required root and which folde
     emptyInventory.stdout.includes("any existing folder for an open space") && emptyInventory.stdout.includes(".cotal/auth"), shown(emptyInventory));
 recordMesh({ space: "keep", server: DEAD, root, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
 setCurrent("keep");
+
+// An option-shaped legacy name goes after the separator even when the option would exit successfully.
+for (const origin of ["manual", "up"] as const) {
+  const space = "--help", folder = origin === "up" ? join(home, "no-longer-here") : root;
+  recordMesh({ space, server: DEAD, root: folder, mode: "open", origin, ts: new Date(0).toISOString() });
+  const offline = await json(["ps", `--space=${space}`]);
+  const command = /`(?:pnpm )?cotal (space forget [^`]+)`/.exec(offline.env?.error?.remedy ?? "")?.[1];
+  const kept = findMesh(space)?.root === folder;
+  const followed = command && kept && await run(command.split(" "));
+  check(`${origin} broker refusal keeps the registration until its forget command removes only that space`,
+    refused(offline, 2, "TARGET_UNAVAILABLE") && !!followed && followed.status === 0 && !findMesh(space) &&
+    findMesh("keep")?.server === DEAD && getCurrent() === "keep", shown(offline));
+}
 
 // ── Usage refusals, before anything is read or dialed ─────────────────────────────────────────────────
 {
@@ -1555,6 +1599,15 @@ if (process.platform === "linux") {
   const raw = await json(["history", "general", "--space", "not-prepared", "--server", DEAD]);
   check("without preparation, an unreachable explicit broker only gives an address check",
     refused(raw, 2, "TARGET_UNAVAILABLE") && raw.env?.error?.remedy === "check that address and that a broker runs there", shown(raw));
+  // The HTTP fixture accepts TCP but never sends the NATS greeting.
+  const silent = exchangeUrl.replace("http:", "nats:");
+  for (const space of ["demo", "not-prepared"]) {
+    const timed = await json(["history", "general", "--space", space, "--server", silent]);
+    const { message, remedy } = timed.env?.error ?? {};
+    check(`a handshake timeout for ${space} keeps retry advice and the requested target`,
+      refused(timed, 2, "TARGET_UNAVAILABLE") && message?.includes("accepted the connection but is not answering") && remedy?.startsWith("retry;")
+        && !remedy.includes("cotal up") && timed.env?.target?.space === space && timed.env.target.root === (space === "demo" ? fresh : undefined), shown(timed));
+  }
   const live = ["--space", "demo", "--server", LIVE];
   const sent = await json(["send", "-c", "general", "explicit broker control", ...live]);
   const history = await json(["history", "general", ...live]);

@@ -7,7 +7,7 @@ import { EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { excludeLifetime } from "./lifetime.js";
 
 function retryable(error: unknown): boolean {
-  if (isCommandFailure(error)) return error.native?.code === "SEATS_ACTIVE" ||
+  if (isCommandFailure(error)) return error.native?.code === "SEATS_ACTIVE" || error.native?.code === "GENERATION_PENDING" ||
     error.native?.code === "MANAGER_UNAVAILABLE" && /hosted Manager (?:did not confirm the generation request|still holds seats or cannot confirm an idle preservation fence)/.test(error.message);
   return false;
 }

@@ -58,7 +58,10 @@ try {
   const watchEnv = intake ? { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url, DO_NOT_TRACK: "0" } : env;
   const plain = cli("plain", ["watch", "--view", "roster", "--plain"], watchEnv);
   const json = cli("json", ["watch", "--view", "roster", "--json"], watchEnv);
-  terminal = cotalPty(["watch", "--view", "roster", "--space", space, "--server", server], { cwd: root, env, cols: 180, rows: 40 });
+  // Ink's CI renderer waits until unmount to print. This PTY checks frames while the observer runs.
+  terminal = cotalPty(["watch", "--view", "roster", "--space", space, "--server", server], {
+    cwd: root, env: { ...env, CI: "false", CONTINUOUS_INTEGRATION: "false" }, cols: 180, rows: 40,
+  });
   terminal.onData((data) => { terminalOut += data; });
   terminal.onExit(({ exitCode }) => { terminalExit = exitCode; });
   if (!await until(() => snapshots(json).length > 0 && plain.out.includes("snapshot") && clean(terminalOut).includes("q leave"), 20_000)) throw new Error("observers did not start");

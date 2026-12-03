@@ -65,7 +65,7 @@ import {
   type HistoryLimit,
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
-import { standaloneConnectOpts } from "./standalone-connect.js";
+import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
 
 export { standaloneConnectOpts, type StandaloneAuth } from "./standalone-connect.js";
 export {
@@ -1018,13 +1018,14 @@ export async function setupSpaceStreams(opts: {
 export async function clearSpaceHistory(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   creds?: string;
   /** User mode: a `purger`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
   includeDms?: boolean;
 }): Promise<ClearSpaceHistoryResult> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     const jsm = await jetstreamManager(nc);
     // A missing stream holds no retained messages. Keep going so a later stream is still purged.
@@ -1086,6 +1087,7 @@ export class ChannelRegistryRemovalFailed extends Error {
 export async function clearChannel(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   channel: string;
   /** Trusted space state; the legacy chat path is unchanged when plugin channels are off. */
   pluginChannels?: boolean;
@@ -1097,7 +1099,7 @@ export async function clearChannel(opts: {
   if (!isConcreteChannel(opts.channel))
     throw new Error(`"${opts.channel}" is a wildcard, not a deletable channel`);
   const route = opts.pluginChannels ? channelRoute(opts.space, "*", "*", opts.channel, "isolated") : undefined;
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     const jsm = await jetstreamManager(nc);
     if (route?.rail.kind === PLUGIN_CHANNEL_ROOT) {

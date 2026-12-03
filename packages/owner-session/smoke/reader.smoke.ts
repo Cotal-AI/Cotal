@@ -57,10 +57,28 @@ for (const [what, plane, subject] of [
 for (const [what, over] of [["no epoch", { epoch: undefined }], ["an empty epoch", { epoch: "" }], ["an empty thread", { threadId: "" }], ["an empty run", { runId: "" }], ["seq -1", { seq: -1 }]] as const)
   check(`decodeFrame drops a frame with ${what}`, decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part(over)])) === undefined, decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part(over)])));
 check("decodeFrame reads seq 0", decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ seq: 0 })]))?.seq === 0);
+// Each rail carries its own events (SPEC 13.19): tool arguments and results only on the payload rail.
+{
+  const mixed = [{ type: "TOOL_CALL_ARGS", toolCallId: "c", delta: "{}" }, { type: "TOOL_CALL_RESULT", toolCallId: "c", content: "out" }, { type: "RUN_FINISHED" }];
+  const onEvents = decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ events: mixed })]));
+  check("decodeFrame drops tool arguments and results that arrive on the event channel", JSON.stringify(onEvents?.events.map((e) => e.type)) === '["RUN_FINISHED"]', onEvents?.events);
+  const onPayloads = decodeFrame(msg("events.u_alice.coder", "u_alice.coder", [part({ events: mixed })]), "payloads");
+  check("decodeFrame drops an event that is not a tool argument or result from the payload rail", JSON.stringify(onPayloads?.events.map((e) => e.type)) === '["TOOL_CALL_ARGS","TOOL_CALL_RESULT"]', onPayloads?.events);
+}
 
 const f = (plane: SessionFrame["plane"], epoch: string, seq: number, events: AguiEventLike[] = [{ type: "CUSTOM" }]): SessionFrame =>
   ({ plane, owner: "u_alice", actor: "coder", threadId: "t", runId: "r", epoch, seq, events, ts: seq });
 const id = (x: SessionFrame) => `${x.plane[0]}${x.epoch}${x.seq}`;
+{
+  // A bound of three: an epoch seen live first, then history listing the older epoch before it. The
+  // bound drops the oldest frames once the order is the writer's, not the first epoch to arrive.
+  const log = new FrameLog(SEAT, 3);
+  log.add(f("events", "active", 1));
+  log.add(f("events", "active", 2));
+  log.addHistory([f("events", "old", 1), f("events", "old", 2), f("events", "active", 1)], new Set());
+  check("a bounded log fed history after live frames keeps the newest frames in the writer's order",
+    log.frames().map(id).join(",") === "eold2,eactive1,eactive2", log.frames().map(id));
+}
 {
   // One log is one seat's: another seat's frame in the same slot neither merges nor displaces.
   const log = new FrameLog(SEAT);
@@ -103,6 +121,21 @@ const id = (x: SessionFrame) => `${x.plane[0]}${x.epoch}${x.seq}`;
   try { joinHistory(SEAT, { error: "event history unreadable" }, { frames: [] }); } catch (e) { threw = (e as Error).message; }
   check("a failed event read is the history's own failure", threw === "event history unreadable", threw);
 }
+// Review-3 D1: the slot is the epoch and seq, but a companion also keeps its event frame's thread and run.
+{
+  const log = new FrameLog(SEAT);
+  log.add(f("events", "e1", 1));
+  log.add({ ...f("payloads", "e1", 1), runId: "other" });
+  log.add(f("events", "e1", 3));
+  log.add({ ...f("payloads", "e1", 3), threadId: "elsewhere" });
+  check("a payload frame whose run or thread contradicts the event frame at its slot is not placed in the transcript", log.frames().map(id).join(",") === "ee11,ee13", log.frames().map((x) => [id(x), x.threadId, x.runId]));
+  check("...and it is counted as contradicted, one per frame", (log as unknown as { contradicted?: number }).contradicted === 2, (log as unknown as { contradicted?: number }).contradicted);
+  log.add(f("payloads", "e1", 2));
+  log.add(f("events", "e1", 2));
+  check("an agreeing companion still goes right before its event frame (control)", log.frames().map(id).join(",") === "ee11,pe12,ee12,ee13", log.frames().map(id));
+  const joined = joinHistory(SEAT, { frames: [f("events", "e2", 1)] }, { frames: [{ ...f("payloads", "e2", 1), runId: "other" }] });
+  check("joinHistory leaves out a contradicting companion too", joined.frames.map(id).join(",") === "ee21", joined.frames.map(id));
+}
 
 // ── prompts ──
 const content: PromptContent = {
@@ -118,6 +151,9 @@ check("a prompt whose digest does not match is refused", (await promptRefusal(aw
 const dup = await prompt({ content: { ...content, options: [content.options[0]!, { ...content.options[1]!, id: "allow" }] } });
 check("a prompt with two options sharing an id is refused", (await promptRefusal(dup)) === "two of its options share an id");
 check("hidden characters show as visible code points", neutralise(content.title) === "Allow Bash: rm<U+202E> -rf?", neutralise(content.title));
+// Review-7 X4: every direction mark is shown, U+061C ARABIC LETTER MARK among them.
+for (const [name, ch] of [["U+061C", "\u061C"], ["U+200E", "\u200E"], ["U+200F", "\u200F"], ["U+2066", "\u2066"]] as const)
+  check(`neutralise shows ${name} as a visible code point`, neutralise(`a${ch}b`) === `a<${name}>b`, neutralise(`a${ch}b`));
 const classes = content.options.map(classifyOption);
 check("options classify as proceed, persists, needs a note and submits a form",
   classes[0]!.effect === "proceed" && !classes[0]!.persists && classes[1]!.persists && classes[2]!.needsNote && classes[2]!.effect === "refuse" && classes[3]!.submitsForm, classes);
@@ -186,7 +222,17 @@ const reply = (runtime: string, seq: number, open: PromptSummary[]): PromptsOutp
     f("events", "e", 1, [{ type: "TOOL_CALL_ARGS", toolCallId: "on-events", cotal: { view } }]),
     f("payloads", "e", 2, [args("p1", { view }), args("p2"), args("p3", { view: { kind: "nope", title: "t" } })]),
   ]);
-  check("toolViews keys the payload rail's valid views by call id and skips the rest", JSON.stringify([...views.keys()]) === JSON.stringify(["p1"]), [...views.keys()]);
+  check("toolViews keeps the payload rail's valid views and skips the rest", views.size === 1 && [...views.values()][0]?.title === "Edit a.ts", [...views.keys()]);
+  // Two runs that reuse one call id each keep their own view. Read through the values, so the cell
+  // holds whatever the map's key is.
+  const first = { ...view, title: "First" };
+  const second = { ...view, title: "Second" };
+  const reused = toolViews([
+    { ...f("payloads", "e", 3, [args("call-1", { view: first })]), runId: "run-a" },
+    { ...f("payloads", "e", 4, [args("call-1", { view: second })]), runId: "run-b" },
+  ]);
+  const titles = [...reused.values()].map((v) => v.title).sort();
+  check("two runs that reuse a call id each keep their own view", JSON.stringify(titles) === '["First","Second"]', titles);
 }
 
 finish();

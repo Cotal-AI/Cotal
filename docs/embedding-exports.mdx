@@ -100,7 +100,9 @@ in one process ([Connect Claude](connect-claude.mdx#host-sessions-in-one-process
 `@cotal-ai/core` also publishes `./browser-control`, `./browser-validators-build` and the node-free
 `./contract-validator` interpreter
 ([Browser control](embedding.mdx#browser-control)), and the node-free `./agent-contract` for a
-reader of an agent's own endpoint ([Agent contract in a browser](embedding-remote-clients.mdx#agent-contract-in-a-browser)). Type-only names are marked; import them with `import type`.
+reader of an agent's own endpoint ([Agent contract in a browser](embedding-remote-clients.mdx#agent-contract-in-a-browser)).
+`@cotal-ai/owner-session` is the browser-safe reader of one agent's session
+([Owner session reader](embedding-remote-clients.mdx#owner-session-reader)). Type-only names are marked; import them with `import type`.
 
 ## Endpoint presence metadata
 
@@ -151,6 +153,12 @@ absent. The reported path is kept byte for byte, whitespace included; an empty s
 serve actor and serializes it through `principalKey`, validating both tokens. Use it when a
 host derives the serve principal from an instance id. APIs that already receive a serve actor
 serialize that supplied actor with `principalKey(owner, serveActor).key`.
+
+`remoteManagerKeeperActor(instanceId, targetActor)` and
+`remoteManagerKeeperPrincipal(owner, instanceId, targetActor)` from `@cotal-ai/core` derive the
+keeper actor and principal for one Manager instance and target alias. The principal is distinct
+from the Manager's serve principal. Use it with `evict-family-principal` to check that the
+keeper's live connections are gone. This check does not revoke a preloaded JWT before expiry.
 
 
 ### Pooled renewal authority

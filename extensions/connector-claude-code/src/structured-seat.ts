@@ -1,0 +1,306 @@
+import { randomUUID } from "node:crypto";
+import type { CommandEntry, CommandTarget, ModelChoice, SetModelOutput } from "@cotal-ai/core";
+import { CommandRefused, OptionRefused, formatInjection, type AgentCommand, type AgentTurn, type CommandDispatcher, type InboxItem, type MeshAgent, type OptionValue } from "@cotal-ai/connector-core";
+import { StructuredOptions, setStructuredModel, structuredCommands, structuredModelChoices, structuredUsage } from "./structured-commands.js";
+import { ClaudeControlRefused, ClaudeFrameTooLarge, record, type ClaudeStructuredTransport } from "./structured-transport.js";
+import type { StructuredEvents, StructuredRunEvents } from "./structured-events.js";
+import type { StructuredPrompts } from "./structured-prompts.js";
+
+const ACK_MS = 8_000;
+const TERMINAL_MS = 8_000;
+const COMPACT_MS = 90_000;
+const INBOX_MAX_CHARS = 16_000;
+const MAX_CHECKPOINT_INPUTS = 256;
+type Frame = Record<string, unknown>;
+type Compact = { manual: boolean; finish(output: string | undefined): void };
+type Turn = {
+  uuid: string;
+  sent?: string;
+  event?: StructuredRunEvents;
+  compact?: Compact;
+  delivered: readonly string[];
+  acknowledged: boolean;
+  terminal: boolean;
+  interrupted: boolean;
+  ack: { resolve(): void; reject(error: Error): void };
+  timer?: NodeJS.Timeout;
+  stopped?: () => void;
+};
+
+/** Exactly one native foreground turn, including the interval between stop ack and terminal. */
+export class StructuredSeat implements CommandDispatcher {
+  readonly targets: ReadonlySet<CommandTarget> = new Set(["command"]);
+  readonly images = true;
+  readonly options: StructuredOptions;
+  private ready = false;
+  private dead = false;
+  private driving = false;
+  private changing = false;
+  private turnState?: Turn;
+  private entries: CommandEntry[] = [];
+  private models: ModelChoice[] | undefined;
+  private pullHint = false;
+  private readonly terminals = new Set<string>();
+  private completedInputs: ReadonlySet<string> = new Set();
+
+  constructor(private readonly agent: MeshAgent, private readonly transport: ClaudeStructuredTransport,
+    private readonly prompts: StructuredPrompts, private readonly threadId: string,
+    private readonly events: StructuredEvents | undefined, private readonly fatal: () => void, private readonly nativeChanged: () => void,
+    private readonly invalidateExtensions: () => void) {
+    this.options = new StructuredOptions(transport.ask, agent.config.fixedOptions);
+  }
+
+  open(initialized: Frame): void {
+    this.entries = structuredCommands(initialized.commands);
+    this.models = structuredModelChoices(initialized.models);
+    this.options.observe(initialized.current_permission_mode);
+    this.ready = true;
+    this.agent.on("command", this.kick);
+    this.agent.on("wake", this.kick);
+    this.agent.on("incoming", this.kick);
+    this.agent.on("mention-wake", this.mention);
+    this.kick();
+  }
+
+  /** The exact input IDs of settled turns, only while this seat is idle. The reference changes
+   * after each successful turn so an in-flight reader can discard an older selection. */
+  checkpointInputs(): ReadonlySet<string> | undefined {
+    if (!this.ready || this.dead || this.turnState || this.changing) return undefined;
+    return this.completedInputs;
+  }
+
+  list = async () => this.entries;
+  usage = () => structuredUsage(this.transport.ask);
+
+  async listModelChoices(signal: AbortSignal): Promise<ModelChoice[]> {
+    signal.throwIfAborted();
+    if (!this.ready || this.dead || this.models === undefined) throw new Error("Claude Code did not report a model catalog for this seat.");
+    return this.models;
+  }
+
+  async dispatch(command: AgentCommand): Promise<{ output: string }> {
+    if (command.target !== "command" || !this.entries.some((entry) => entry.name === command.name)) throw new CommandRefused("not-found", "Claude Code does not serve that command.");
+    if (command.args) throw new CommandRefused("failed-precondition", "This Claude Code command takes no arguments.");
+    if (command.name === "compact") return this.compact();
+    if (command.name === "reload-plugins") return this.reloadPlugins();
+    if (command.name === "cost") {
+      const result = await this.transport.ask({ subtype: "get_session_cost" });
+      return { output: typeof result.text === "string" ? result.text : "Claude Code did not report its session cost." };
+    }
+    const usage = await this.usage();
+    const rows = [usage.context && `Context: ${usage.context.used} of ${usage.context.size} tokens`, usage.cost && `Cost: ${usage.cost.amount} ${usage.cost.currency}`];
+    return { output: rows.filter(Boolean).join("\n") || "Claude Code has not reported usage." };
+  }
+
+  private async reloadPlugins(): Promise<{ output: string }> {
+    if (this.turnState || this.changing || this.dead) throw new CommandRefused("failed-precondition", "Wait until the current Claude Code turn ends.");
+    const reply = await this.transport.ask({ subtype: "reload_plugins", hold_on_cache_impact: true, refuse_if_busy: true }).catch(() => {
+      this.invalidateExtensions();
+      throw new Error("Claude Code did not confirm plugin reload.");
+    });
+    if (reply.held === true) return { output: "Claude Code held plugin reload to preserve the prompt cache." };
+    // The reply includes commands, not the distinct skill inventory. Wait for the next scoped init.
+    this.invalidateExtensions();
+    if (reply.held !== false || typeof reply.error_count !== "number" || !Number.isSafeInteger(reply.error_count) || reply.error_count < 0 ||
+        !Array.isArray(reply.plugins) || !Array.isArray(reply.commands)) throw new Error("Claude Code did not confirm plugin reload.");
+    const { mcpServers } = await this.transport.ask({ subtype: "mcp_status" });
+    if (!Array.isArray(mcpServers) || !mcpServers.some(server => {
+      const row = record(server);
+      return row?.name === "cotal" && row.status === "connected";
+    })) throw new Error("Claude Code did not confirm the Cotal tool connection after plugin reload.");
+    return { output: reply.error_count === 0 ? "Claude Code reloaded its active plugins." : "Claude Code reported plugin reload errors." };
+  }
+
+  private async compact(): Promise<{ output: string }> {
+    let finish!: Compact["finish"];
+    const result = new Promise<string | undefined>((resolve) => { finish = resolve; });
+    const timeout = setTimeout(() => { finish(undefined); this.fatal(); }, COMPACT_MS);
+    try {
+      await this.submit({ text: "/compact", images: [] }, [], { manual: false, finish });
+      const output = await result;
+      if (output === undefined) throw new Error("Claude Code did not confirm the Compact command.");
+      return { output };
+    } finally { clearTimeout(timeout); }
+  }
+
+  async setModel(model: string | undefined, variant: string | undefined): Promise<SetModelOutput> {
+    if (this.turnState || this.driving || this.changing || this.dead) throw new CommandRefused("failed-precondition", "Wait until the current Claude Code turn ends.");
+    this.changing = true;
+    try { return await setStructuredModel(this.transport.ask, model, variant); }
+    finally { this.changing = false; this.kick(); }
+  }
+
+  async changeOption(id: string, value: OptionValue): Promise<void> {
+    if (this.turnState || this.driving || this.changing || this.dead) throw new OptionRefused("Wait until the current Claude Code turn ends.");
+    this.changing = true;
+    try { await this.options.setOption(id, value); }
+    finally { this.changing = false; this.kick(); }
+  }
+
+  turn(turn: AgentTurn): Promise<void> {
+    // Claude recognizes a leading slash as a command, even in its SDK user envelope.
+    if (turn.text.trimStart().startsWith("/")) throw new CommandRefused("failed-precondition", "Use the command list for Claude Code commands.");
+    return this.submit(turn, []);
+  }
+
+  async interrupt(): Promise<"idle" | "interrupted"> {
+    const target = this.turnState;
+    if (!target) return "idle";
+    if (target.interrupted) throw new Error("Claude Code is already stopping this turn.");
+    target.interrupted = true;
+    let timer: NodeJS.Timeout | undefined;
+    const terminal = new Promise<void>((resolve, reject) => {
+      target.stopped = resolve;
+      timer = setTimeout(() => reject(new Error("Claude Code did not report the interrupted turn's terminal frame.")), TERMINAL_MS);
+    });
+    void terminal.catch(() => {});
+    try {
+      await this.transport.ask({ subtype: "interrupt" });
+      await terminal;
+      if (this.dead) throw new Error("Claude Code exited before the interrupt settled.");
+      this.finish(target, "interrupted");
+      return "interrupted";
+    } catch (error) {
+      if (error instanceof ClaudeControlRefused && !target.terminal) {
+        target.interrupted = false;
+        target.stopped = undefined;
+        throw new CommandRefused("failed-precondition", "Claude Code did not accept the interrupt.");
+      }
+      this.fatal();
+      throw error;
+    } finally { clearTimeout(timer); }
+  }
+
+  frame(frame: Frame): void {
+    const target = this.turnState;
+    if (frame.type === "control_request") { this.prompts.request(frame, Boolean(target?.acknowledged && !target.terminal && !target.interrupted)); return; }
+    if (frame.type === "control_cancel_request") { this.prompts.cancel(frame.request_id); return; }
+    if (frame.session_id !== this.threadId || frame.parent_tool_use_id != null || !target) return;
+    // The pinned CLI can send this boundary before it replays the command's user UUID.
+    if (target.compact && !target.terminal && frame.type === "system" && frame.subtype === "compact_boundary" && record(frame.compact_metadata)?.trigger === "manual") {
+      target.compact.manual = true;
+      return;
+    }
+    if (frame.type === "user" && frame.uuid === target.uuid && frame.isReplay === true && !target.acknowledged) {
+      this.accept(target);
+      return;
+    }
+    if (!target.acknowledged || target.terminal) return;
+    if (frame.type === "user") this.prompts.observed(frame);
+    if (frame.type !== "result") { target.event?.frame(frame, this.agent.config.reasoningEvents === true); return; }
+    if (target.compact && frame.local_command !== "compact") return;
+    if (typeof frame.uuid === "string") {
+      if (this.terminals.has(frame.uuid)) return;
+      this.terminals.add(frame.uuid);
+      if (this.terminals.size > 512) this.terminals.delete(this.terminals.values().next().value!);
+    }
+    target.terminal = true;
+    if (target.interrupted) target.stopped?.();
+    else this.finish(target, frame.subtype === "success" && frame.is_error !== true ? "success" : "failed");
+  }
+
+  close(): void {
+    this.dead = true;
+    this.agent.off("command", this.kick);
+    this.agent.off("wake", this.kick);
+    this.agent.off("incoming", this.kick);
+    this.agent.off("mention-wake", this.mention);
+    const target = this.turnState;
+    if (target) {
+      target.ack.reject(new Error("Claude Code disconnected before confirming the turn."));
+      target.stopped?.();
+      this.finish(target, "failed");
+    }
+  }
+
+  private async submit(turn: AgentTurn, delivered: readonly string[], compact?: Compact): Promise<void> {
+    if (!this.ready || this.dead || this.turnState || this.changing) throw new CommandRefused("failed-precondition", "Claude Code is not ready for a turn.");
+    const uuid = randomUUID();
+    let ack!: Turn["ack"];
+    const accepted = new Promise<void>((resolve, reject) => { ack = { resolve, reject }; });
+    void accepted.catch(() => {});
+    // Compact can summarize before replaying its input. Its own deadline covers both phases.
+    const timer = compact ? undefined : setTimeout(this.fatal, ACK_MS);
+    const target: Turn = { uuid, sent: turn.id, event: compact ? undefined : this.events?.track(`${this.threadId}:${uuid}`), compact, delivered,
+      ack, timer, acknowledged: false, terminal: false, interrupted: false };
+    this.turnState = target;
+    const content = [
+      ...(turn.text ? [{ type: "text", text: turn.text }] : []),
+      ...turn.images.map((image) => ({ type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data } })),
+    ];
+    try {
+      await this.transport.send({ type: "user", uuid, session_id: this.threadId, message: { role: "user", content }, parent_tool_use_id: null });
+    } catch (error) {
+      if (error instanceof ClaudeFrameTooLarge) {
+        this.finish(target, "failed");
+        throw new CommandRefused("failed-precondition", error.message);
+      }
+      this.fatal();
+      throw error;
+    }
+    await accepted;
+  }
+
+  private accept(target: Turn): void {
+    target.acknowledged = true;
+    clearTimeout(target.timer);
+    target.event?.start();
+    if (target.sent && target.event) this.agent.reportSentRun(target.sent, { threadId: this.threadId, runId: `${this.threadId}:${target.uuid}` });
+    if (target.delivered.length) this.agent.drainInboxDeliveries(target.delivered);
+    void this.agent.setStatus("working").catch(() => {});
+    target.ack.resolve();
+  }
+
+  private finish(target: Turn, outcome: "success" | "interrupted" | "failed"): void {
+    clearTimeout(target.timer);
+    this.prompts.finish();
+    target.event?.close(outcome);
+    this.agent.releaseInFlight(target.delivered);
+    this.turnState = undefined;
+    if (target.compact) {
+      if (outcome === "success" && target.compact.manual) this.nativeChanged();
+      target.compact.finish(outcome !== "success" ? undefined : target.compact.manual ? "Conversation compacted." : "Claude Code did not report a compaction.");
+    } else if (outcome === "success" && target.acknowledged) {
+      const next = new Set(this.completedInputs);
+      if (next.size >= MAX_CHECKPOINT_INPUTS) next.delete(next.values().next().value!);
+      next.add(target.uuid);
+      this.completedInputs = next;
+      this.nativeChanged();
+    }
+    if (!this.dead) {
+      void this.agent.setStatus("idle").catch(() => {});
+      this.kick();
+    }
+  }
+
+  private readonly mention = (): void => { this.pullHint = true; this.kick(); };
+  private readonly kick = (): void => {
+    if (!this.ready || this.dead || this.turnState || this.driving || this.changing) return;
+    this.driving = true;
+    void this.drive().then((progress) => {
+      this.driving = false;
+      if (!this.turnState && (this.agent.queuedCommands || progress)) this.kick();
+    }, this.fatal);
+  };
+
+  private async drive(): Promise<boolean> {
+    if (this.agent.queuedCommands && await this.agent.dispatchNextCommand() !== "empty") return true;
+    if (this.turnState || this.dead || (!this.pullHint && !this.agent.inboxWake())) return false;
+    const items = await this.agent.takeChosen("automatic", (pending) => {
+      const fitting: InboxItem[] = [];
+      for (const item of pending) {
+        const text = formatInjection([...fitting, item]);
+        if (text && text.length <= INBOX_MAX_CHARS) fitting.push(item);
+      }
+      return fitting;
+    });
+    const hint = this.pullHint ? "A Cotal mention is waiting. Read it with cotal_inbox." : "";
+    const text = [formatInjection(items), hint].filter(Boolean).join("\n\n");
+    if (!text || this.dead) return false;
+    const keys = items.map((item) => item.recvKey);
+    if (!this.agent.holdInFlight(keys)) return false;
+    this.pullHint = false;
+    await this.submit({ text, images: [] }, keys);
+    return true;
+  }
+}

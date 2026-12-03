@@ -19,6 +19,7 @@ import { askAppServer } from "./app-server-once.js";
 import type { CodexSkill } from "./app-server.js";
 import { codexSkillEntries } from "./skills.js";
 import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
+import { codexSessionEnv, prepareCodexSessionState } from "./session.js";
 
 /** The bundled host loop (self-contained — core + connector-core inlined, see package.json's
  *  bundle script) run with this same node; from SOURCE (dev), the `.ts` entry through tsx. */
@@ -78,6 +79,14 @@ async function listCodexModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalo
   return { source: "codex app-server model/list", models };
 }
 
+/** Codex reports a model that lists no reasoning levels and has no default of its own with the default
+ *  effort "none", filling in the absent value (`default_reasoning_level.unwrap_or(None)`). That row has
+ *  no variants, so it names no default variant. A row that lists levels, or that names any other default
+ *  beside an empty list, keeps its default so the catalog check still refuses a contradiction. */
+function namesNoDefault(m: CodexModelEntry): boolean {
+  return !m.supportedReasoningEfforts?.length && m.defaultReasoningEffort === "none";
+}
+
 /** One catalog row from a `model/list` entry, with the defaults Codex names. A model that offers the
  *  fast tier gets the `fast` toggle, labeled as Codex names that tier. */
 function codexModelInfo(m: CodexModelEntry): ModelInfo {
@@ -96,7 +105,7 @@ function codexModelInfo(m: CodexModelEntry): ModelInfo {
             .map((e) => ({ name: e.reasoningEffort!, ...(e.description ? { options: { description: e.description } } : {}) })),
         }
       : {}),
-    ...(typeof m.defaultReasoningEffort === "string" ? { defaultVariant: m.defaultReasoningEffort } : {}),
+    ...(typeof m.defaultReasoningEffort === "string" && !namesNoDefault(m) ? { defaultVariant: m.defaultReasoningEffort } : {}),
     ...(modes ? { modes } : {}),
   };
 }
@@ -131,17 +140,8 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
 
 /** Refuse a launch this connector cannot honour, before anything is written. */
 function refuseUnsupported(opts: LaunchOpts): void {
-  if (opts.continueSession) throw new Error("codex connector does not support exact-session continuation");
-  // Resuming isn't wired: a thread brought up with `thread/resume` does not carry the cotal_*
-  // MCP surface. Verified against codex-cli 0.145.0 — the resume succeeds and the turn runs,
-  // but the model answers "mesh_ping tool unavailable" — so a resumed agent would come up mute
-  // on the mesh (silent degradation). Throw until a resumed thread gets its configured MCP
-  // servers. (`codex exec resume` is a same-thread HIJACK and is never an option.)
-  if (opts.resume)
-    throw new Error(
-      "codex connector: resuming an existing session (resume) is not supported — a resumed codex " +
-        "thread comes up without the cotal_* MCP tools, so the agent would be mute on the mesh",
-    );
+  if (opts.resume !== undefined)
+    throw new Error("codex connector: resuming an existing session (resume) requires forking, which is not supported");
   // Tool-sharing isn't wired: rendering operator MCP servers into the per-agent codex config
   // means resolving `${VAR}` secret refs into a child config surface; that expansion story is a
   // separate feature. Throw rather than silently ignore (no fallbacks).
@@ -157,6 +157,9 @@ export const codexConnector: Connector = {
   name: "codex",
   setup: { kind: "connector-setup", name: "codex" },
   supportsFreshStart: true,
+  supportsSessionContinuation: true,
+  supportsSessionReopen: true,
+  supportsSleep: true,
   requires: ["codex"],
   install: {
     title: "Codex",
@@ -200,6 +203,7 @@ export const codexConnector: Connector = {
 
   supportsLaunchValidation: true,
   buildLaunch(opts: LaunchOpts): LaunchSpec {
+    const sessionEnv = codexSessionEnv(opts);
     refuseUnsupported(opts);
 
     // The launch's artifact list (core launch-artifacts): the launcher removes every entry once the
@@ -210,6 +214,7 @@ export const codexConnector: Connector = {
       ...aclEnv(opts),
       COTAL_SPACE: opts.space,
       ...nameEnv(opts),
+      ...sessionEnv,
     };
     // The machine-wide COTAL_CODEX_BIN is an operator pin and already rides launchEnv. The boot
     // inventory is a fallback for the common no-override case, carried separately so a managed spawn
@@ -320,6 +325,7 @@ export const codexConnector: Connector = {
     // signal-less runtime. Minted here, after every refusal, because minting makes its socket
     // directory; held in memory by the manager, served by the host. The key goes into the material.
     if (opts.validateOnly) return { command: "", args: [] };
+    const sessionStatePath = prepareCodexSessionState(env, opts);
     const control = controlEndpoint(opts.space, opts.name, artifacts);
     env.COTAL_CONTROL_SOCKET = control.path;
 
@@ -330,7 +336,7 @@ export const codexConnector: Connector = {
     Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
 
-    return { command: HOST_COMMAND, args: [HOST_ENTRY], env, control, ...(artifacts.length > 0 ? { artifacts } : {}) };
+    return { command: HOST_COMMAND, args: [HOST_ENTRY], env, control, sessionStatePath, ...(artifacts.length > 0 ? { artifacts } : {}) };
   },
 };
 

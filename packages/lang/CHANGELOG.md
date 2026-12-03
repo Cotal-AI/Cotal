@@ -1,5 +1,15 @@
 # @cotal-ai/lang
 
+## 0.192.0
+
+### Patch Changes
+
+- 3be50e0: Keep workflows running when an update removes the previous release files before the first worker starts.
+
+## 0.191.0
+
+No changes in this release.
+
 ## 0.190.0
 
 No changes in this release.

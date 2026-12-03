@@ -311,6 +311,13 @@ try {
 
   process.chdir(neutral);
 
+  for (const [flag, selector] of [["file", "manifest with --file <cotal.yaml>"], ["run", "deployment with --run <id>"]] as const) {
+    for (const preview of [true, false]) {
+      const refusal = await rejection(run([], { [flag]: "  ", ...(preview ? { "dry-run": true } : {}) }));
+      check(`a blank --${flag} keeps the deployment selector in ${preview ? "preview" : "teardown"} advice`,
+        refusal?.code === "USAGE_INVALID" && refusal.remedy === `name a ${selector}${preview ? "; keep --dry-run to preview it" : ""}`, refusal);
+    }
+  }
   const ledgerSelectors: Record<string, string>[] = [{ file: "plan with spaces.yaml" }, { run: "run01" }, { file: "plan with spaces.yaml", run: "run01" }];
   for (const selectors of ledgerSelectors) for (const format of ["json", "plain"]) {
     const refusal = await rejection(run([], { ...selectors, "dry-run": true, [format]: true }));
@@ -395,6 +402,9 @@ try {
     namedAgents?.code === "USAGE_INVALID" && /named down does not accept --with-agents/.test(namedAgents.message ?? "") &&
       /cotal service stop <manager-name> --instance <full-id> --with-agents/.test(namedAgents.remedy ?? ""),
     namedAgents?.message);
+  const previewAgents = await rejection(run(["manager"], { "with-agents": true, "dry-run": true, space: "teamA", json: true }));
+  check("a named agent-stop preview keeps the dry run and its scope in the service retry",
+    previewAgents?.code === "USAGE_INVALID" && previewAgents.remedy?.includes("replace `down` with `service stop` in the original command, keeping --dry-run, --with-agents and the same selection and output options") === true, previewAgents);
   await assert.rejects(run([], { "with-agents": true, file: "cotal.yaml" }), /--with-agents is bare-whole-stack only/);
   check("--with-agents with --file is refused", true);
   await assert.rejects(run([], { "with-agents": true, run: "abc" }), /--with-agents is bare-whole-stack only/);
@@ -934,6 +944,9 @@ try {
       check(`down --${flag} --space sb in another stack's folder refuses CONFLICT, naming sb's root, this folder's stack, and \`${again}\` from sb's root`,
         r.error?.code === "CONFLICT" && Boolean(r.error.message?.includes(elsewhere)) && Boolean(r.error.message?.includes("this folder's stack is sa")) && [again, `pnpm ${again}`].some((command) => r.error?.remedy === `run \`${command}\` from ${sb}`), r);
     }
+    const previewUnknown = await bareDownIn(sa, { space: "nosuch", "dry-run": true, json: true });
+    check("a preview for an unknown project keeps the requested space and output options",
+      previewUnknown.error?.code === "CONFLICT" && previewUnknown.error.remedy === 'locate the project folder for space "nosuch", then repeat the original preview there with the same options', previewUnknown);
     const unknown = await bareDownIn(sa, { space: "nosuch", yes: true });
     check("a --space no local stack holds names this folder's stack and the step to stop it",
       unknown.error?.code === "CONFLICT" && Boolean(unknown.error.message?.includes("--space nosuch is not this folder's stack")) && Boolean(unknown.error.remedy?.includes("drop --space to stop sa here")), unknown);

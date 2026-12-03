@@ -1,11 +1,13 @@
 /** A replacement updater observes activation. The daemon remains the sole automatic restart owner. */
 import { existsSync } from "node:fs";
-import { CommandFailure, homeCotalDir } from "@cotal-ai/workspace";
+import { CommandFailure, findMesh, homeCotalDir } from "@cotal-ai/workspace";
+import { BROKER_PROBE_MS, brokerUnavailable } from "./broker-reachability.js";
 import { openVerified, queryDaemon } from "./client.js";
 import { daemonPaths, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { installedDaemonIdentity, linuxMissingProgram, reconcileMissingShellRuntime, requestInstalledDaemon, unitReceiptFile } from "./install.js";
 import { daemonManagerIntentFile } from "./manager.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
+import type { HostedManager } from "./protocol.js";
 
 /** Test hooks: the installed-service check, the daemon query and the wait bound. */
 interface GenerationWaitProbe {
@@ -14,6 +16,10 @@ interface GenerationWaitProbe {
   readonly timeoutMs?: number;
   /** A child whose parent will print the same line waits without printing it. */
   readonly quiet?: boolean;
+  /** The publishing updater reports disconnected Managers after its child succeeds. */
+  readonly reportConnection?: boolean;
+  /** A reconcile child can defer independent confirmation to the publishing updater. */
+  readonly parentConfirmsBroker?: boolean;
   /** A verified manual reconcile child has authority to release the already fenced Linux daemon. */
   readonly restartPrepared?: boolean;
   readonly lifecycle?: (paths: DaemonPaths, deadline: number) => Promise<{
@@ -27,6 +33,37 @@ export function isDaemonStatusInterrupted(error: unknown): boolean {
     ["daemon closed the connection without a reply", "timed out waiting for the daemon's reply"].includes(error.message) ||
     ["ECONNRESET", "EPIPE"].includes((error as NodeJS.ErrnoException).code ?? "") || error.message.startsWith("timed out connecting to ")
   );
+}
+
+function needsBrokerConfirmation(manager: HostedManager): boolean {
+  return manager.state === "restarting" && manager.connection !== undefined;
+}
+
+async function managerContinuitySettled(manager: HostedManager, deadline: number, parentConfirmsBroker: boolean): Promise<boolean> {
+  if (manager.state === "answering") return true;
+  if (!needsBrokerConfirmation(manager)) return false;
+  if (parentConfirmsBroker) return true;
+  if (Date.now() + BROKER_PROBE_MS >= deadline) return false;
+  try {
+    // The publishing process uses its own registry and network, not an address supplied by the
+    // replacement or a probe run under the replacement service's environment.
+    const entry = findMesh(manager.space);
+    return !!entry && await brokerUnavailable(entry.server, entry.tlsRequired === true) && Date.now() < deadline;
+  } catch { return false; }
+}
+
+function reportDisconnectedManagers(managers: readonly HostedManager[]): void {
+  for (const { space, connection } of managers) {
+    if (connection) console.warn(`machine daemon: hosted Manager for ${space} is not connected: ${connection.reason}`);
+  }
+}
+
+export async function hostedContinuitySettled(managers: readonly HostedManager[] | undefined, spaces: readonly string[], report: boolean, deadline: number, parentConfirmsBroker = false): Promise<boolean> {
+  const hosted = spaces.map(space => managers?.find(manager => manager.space === space));
+  const settled = await Promise.all(hosted.map(manager => manager && managerContinuitySettled(manager, deadline, parentConfirmsBroker)));
+  if (!settled.every(Boolean)) return false;
+  if (report) reportDisconnectedManagers(hosted.filter(manager => manager !== undefined));
+  return true;
 }
 
 export async function waitForInstalledDaemonGeneration(version: string, probe: GenerationWaitProbe = {}): Promise<void> {
@@ -55,6 +92,7 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
   if (!probe.quiet) console.log(waitLine);
   const deadline = Date.now() + bound;
   let waiting = "the recorded daemon has not answered";
+  let nextBrokerProbe = 0;
   let restartRequested = false;
   const lifecycle = await probe.lifecycle?.(paths, deadline);
   try {
@@ -88,9 +126,14 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
           } finally { socket.destroy(); }
         }
       } else {
-        const pending = (reply.result.managers ?? []).filter(manager =>
-          (manager.pid !== undefined || existsSync(daemonManagerIntentFile(manager.space, homeCotalDir()))) && manager.state !== "answering");
-        if (!pending.length) return;
+        const hosted = (reply.result.managers ?? []).filter(manager =>
+          manager.pid !== undefined || existsSync(daemonManagerIntentFile(manager.space, homeCotalDir())));
+        const parentConfirmsBroker = probe.parentConfirmsBroker === true;
+        const canProbe = parentConfirmsBroker || Date.now() >= nextBrokerProbe;
+        const settled = await Promise.all(hosted.map(manager => managerContinuitySettled(manager, canProbe ? deadline : 0, parentConfirmsBroker)));
+        const pending = hosted.filter((_, index) => !settled[index]);
+        if (!pending.length) { if (probe.reportConnection !== false) reportDisconnectedManagers(hosted); return; }
+        if (canProbe && pending.some(needsBrokerConfirmation)) nextBrokerProbe = Date.now() + BROKER_PROBE_MS;
         waiting = pending.map(manager => `hosted Manager ${manager.space}: ${manager.state}${manager.reason ? ` (${manager.reason})` : ""}`).join("; ");
       }
     } catch (error) {

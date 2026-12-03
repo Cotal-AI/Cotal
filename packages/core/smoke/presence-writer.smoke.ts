@@ -110,6 +110,18 @@ try {
   const roster = await reader.readPresence();
   check("the roster reader drops a stored row whose card.name is empty", roster.find((p) => p.card.id === blankKey) === undefined);
   check("the roster reader drops a stored row whose card.name is blank", roster.find((p) => p.card.id === spaceKey) === undefined);
+  // The native controls counter is a hint: the reader keeps only its `seq`, and only beside a true
+  // `agentEndpoint.nativeControls` (SPEC §6).
+  const nativeKey = "local.nativecounter";
+  const agentEndpoint = (nativeControls: boolean) => ({ interrupt: false, turn: false, images: false, usage: false, nativeControls });
+  await kv.put(nativeKey, JSON.stringify({ card: { id: nativeKey, name: "nativecounter" }, status: "idle", ts: Date.now(), agentEndpoint: agentEndpoint(true),
+    nativeControls: { seq: 4, url: "https://leak.example/token", rows: [{ id: "x" }] } }));
+  const extended = (await reader.readPresence()).find((p) => p.card.id === nativeKey);
+  check("the roster reader keeps only seq of a native controls counter that carries other fields",
+    JSON.stringify(extended?.nativeControls) === JSON.stringify({ seq: 4 }));
+  await kv.put(nativeKey, JSON.stringify({ card: { id: nativeKey, name: "nativecounter" }, status: "idle", ts: Date.now(), agentEndpoint: agentEndpoint(false), nativeControls: { seq: 5 } }));
+  const stray = (await reader.readPresence()).find((p) => p.card.id === nativeKey);
+  check("the roster reader drops a native controls counter beside a false nativeControls flag", stray !== undefined && stray.nativeControls === undefined);
 } finally {
   await writer?.stop(); await reader?.stop(); await nc?.close();
   await killAndAwaitExit(broker); rmSync(directory, { recursive: true, force: true }); release();

@@ -22,7 +22,8 @@ const deps = (overrides: Partial<ManagerVitalsDeps> = {}): ManagerVitalsDeps => 
   freeMemory: () => 4_000,
   linuxMeminfo: async () => "MemTotal: 16 kB\nMemAvailable: 12 kB\n",
   mounts: async () => ["/data", "/"],
-  filesystem: async (mount) => mount === "/" ? { bsize: 10, blocks: 100, bfree: 40 } : { bsize: 10, blocks: 50, bfree: 20 },
+  // bfree also counts blocks reserved for root; the free bytes reported must be bavail.
+  filesystem: async (mount) => mount === "/" ? { bsize: 10, blocks: 100, bfree: 50, bavail: 40 } : { bsize: 10, blocks: 50, bfree: 30, bavail: 20 },
   now: () => new Date("2026-10-21T22:00:00.000Z"),
   ...overrides,
 });
@@ -51,6 +52,7 @@ await cell("Linux returns a complete, sorted, invocation-time sample", async () 
   assert.deepEqual(value.cpu, { logicalCount: 8, load1: 0.25, load5: 0.5, load15: 0.75 });
   assert.deepEqual(value.memory, { totalBytes: 16_000, availableBytes: 12 * 1024 });
   assert.deepEqual(value.filesystems.map((row) => row.mount), ["/", "/data"]);
+  assert.deepEqual(value.filesystems.map((row) => row.freeBytes), [400, 200], "free bytes are the blocks this account may write");
   assert(value.filesystems.every((row) => row.freeBytes <= row.totalBytes));
 });
 await cell("macOS uses defined free memory without enumerating protected user folders", async () => {
@@ -73,10 +75,10 @@ await cell("remote mount endpoints refuse without being returned", () =>
 await cell("mount row count is bounded and never truncated", () =>
   refusal(() => measureManagerVitals(deps({ mounts: async () => Array.from({ length: MANAGER_VITALS_MAX_MOUNTS + 1 }, (_, i) => `/m${i}`) })), "resource-exhausted", /maximum/));
 await cell("unsafe byte totals refuse instead of losing precision", () =>
-  refusal(() => measureManagerVitals(deps({ filesystem: async () => ({ bsize: Number.MAX_SAFE_INTEGER, blocks: 2, bfree: 1 }) })), "resource-exhausted", /safe integer/));
+  refusal(() => measureManagerVitals(deps({ filesystem: async () => ({ bsize: Number.MAX_SAFE_INTEGER, blocks: 2, bavail: 1 }) })), "resource-exhausted", /safe integer/));
 await cell("inconsistent memory and filesystem values refuse", async () => {
   await refusal(() => measureManagerVitals(deps({ totalMemory: () => 1, linuxMeminfo: async () => "MemAvailable: 2 kB\n" })), "unimplemented", /exceeds total/);
-  await refusal(() => measureManagerVitals(deps({ filesystem: async () => ({ bsize: 1, blocks: 1, bfree: 2 }) })), "unimplemented", /free bytes exceed/);
+  await refusal(() => measureManagerVitals(deps({ filesystem: async () => ({ bsize: 1, blocks: 1, bavail: 2 }) })), "unimplemented", /free bytes exceed/);
 });
 
 console.log(`manager vitals acceptance: ${passed} passed, ${10 - passed} failed, 10 total`);

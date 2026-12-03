@@ -39,11 +39,11 @@ function writableDirectories(path: string): void {
  * dir and renamed into place, so a crash mid-copy never leaves a half-written payload at the final
  * path for a later run to `ext add` from.
  */
-export function stageSeedPayload(generation: string, name: string, opts: { force?: boolean; quiet?: boolean } = {}): string {
+export function stageSeedPayload(generation: string, name: string, opts: { force?: boolean; quiet?: boolean; bundledOnly?: boolean } = {}): string {
   const dest = seedStorePath(generation, name);
   if (!opts.force && existsSync(join(dest, "package.json"))) return dest;
   assertReleasedSeedWriter(generation, "write");
-  const src = shippedSourceDir(name);
+  const src = shippedSourceDir(name, opts.bundledOnly);
   const shared = sharedPlacements(name, src);
   const staging = `${dest}.staging`;
   writableDirectories(staging);

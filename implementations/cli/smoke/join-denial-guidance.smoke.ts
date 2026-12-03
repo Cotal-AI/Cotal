@@ -71,6 +71,16 @@ function cli(...args: string[]): { status: number | null; text: string } {
   return { status: r.status, text: strip(`${r.stdout ?? ""}${r.stderr ?? ""}`) };
 }
 
+function checkLinkDial(link: string, host: string, port: number): void {
+  const r = spawnSync(TSX, [CLI, "join", "--link", link], {
+    cwd: root, env: { ...env, DO_NOT_TRACK: "1", NODE_DEBUG: "net" }, encoding: "utf8", timeout: 25_000,
+  });
+  const stderr = strip(r.stderr ?? "");
+  const dials = [...stderr.matchAll(/^NET \d+: connect: attempting to connect to (\S+):(\d+) \(/gm)];
+  check(`join link dials ${host}:${port}`, !r.error && dials.length > 0 &&
+    dials.every(([, dialHost, dialPort]) => dialHost === host && Number(dialPort) === port), stderr);
+}
+
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
 let broker: ChildProcess | undefined;
@@ -78,6 +88,24 @@ let broker: ChildProcess | undefined;
 // is not in scope there, and a suite that fails to compile proves nothing about broker ownership.
 let releaseBroker: (() => void) | undefined;
 try {
+  // Trace the TCP socket, not just the address printed in a broker refusal.
+  checkLinkDial("cotals://127.77.116.89:443/s", "127.77.116.89", 443);
+  checkLinkDial("cotal://127.77.116.89:80/s", "127.77.116.89", 80);
+  checkLinkDial("cotals://127.77.116.89:4443/s", "127.77.116.89", 4443);
+  checkLinkDial("cotals://127.77.116.89/s", "127.77.116.89", 4222);
+  checkLinkDial("cotals://[::1]:443/s", "::1", 443);
+
+  for (const [link, reason] of [
+    ["cotal://fixture-token@host", /Cotal link has no space/],
+    ["cotal://fixture-user:fixture-password@host", /Cotal link has no space/],
+    ["https://fixture-user:fixture-password@host/s", /not a Cotal link/],
+    ["cotal://fixture-token@/s", /Invalid URL/],
+  ] as const) {
+    const refused = cli("join", "--link", link);
+    check(`invalid join link reports ${reason.source} without credentials`, refused.status === 1 &&
+      reason.test(refused.text) && !/fixture-(token|user|password)/.test(refused.text));
+  }
+
   // ONE space, one operator. A second independently-created space cannot share this broker (the
   // product refuses to compose trust across operators, correctly), so the denial is produced the way
   // a real unauthorized joiner produces it: a credential from THIS broker whose profile does not

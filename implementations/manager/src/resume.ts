@@ -3,15 +3,10 @@ import { dirname, join } from "node:path";
 import { assertValidName, parseAgentUid, parseFixedOptions, parsePersonaEndpoints, parseShareSelection, rejectionText, writeSecretFileAtomic } from "@cotal-ai/core";
 import { heldSeatRecordRemedies, seatRecordPath } from "@cotal-ai/workspace";
 import { z } from "zod";
-import type { ManagerResumeInventory } from "./manager.js";
+import type { ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
 
 export const MAX_RESUME_CONTROL_BYTES = 512 * 1024;
 export const MAX_RESUME_COMMIT_BYTES = 1024;
-/** Concurrency ceiling — the manager refuses to hold more than this many live + in-flight +
- *  cooling slots at once (P4a). Bounds a fork-bomb: spawn is a full agent process per call.
- *  Declared here (not in manager.ts) so the resume inventory schema and the spawn/resume
- *  capacity checks share one value; manager.ts imports it. */
-export const MAX_AGENTS = 50;
 const TOKEN = /^[A-Za-z0-9_]+$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 
@@ -23,6 +18,9 @@ const path = z.string().min(1).max(4096);
 const digest = z.string().regex(SHA256, "must be a lowercase SHA-256 digest");
 const stringList = z.array(z.string().min(1).max(512)).max(256);
 const fileRef = z.strictObject({ kind: z.literal("file"), path, sha256: digest });
+const agentUid = z.string().superRefine((value, ctx) => {
+  try { parseAgentUid(value); } catch (error) { ctx.addIssue({ code: "custom", message: rejectionText(error) }); }
+}).optional();
 
 // The original incarnation UID (`[a-z0-9]{26,32}`, mirrors core assertLifecycleToken). A resumed
 // agent MUST recover it: its dm/dlv durables are keyed by it, so a fresh mint would orphan them.
@@ -149,10 +147,16 @@ const agent = z.strictObject({
 
 const inventory = z.discriminatedUnion("version", [
   z.strictObject({
+    version: z.literal("cotal-manager-resume/v3"),
+    space: label,
+    createdAt: z.string().min(1).max(64),
+    agents: z.array(agent.extend({ agentUid })),
+  }),
+  z.strictObject({
     version: z.literal("cotal-manager-resume/v2"),
     space: label,
     createdAt: z.string().min(1).max(64),
-    agents: z.array(agent).max(MAX_AGENTS),
+    agents: z.array(agent),
   }),
   // v1 stored shareTools as the `--share-tools` flag string. A cut taken before the upgrade still
   // resumes: its selection is parsed here, once, into the list v2 carries.
@@ -160,7 +164,7 @@ const inventory = z.discriminatedUnion("version", [
     version: z.literal("cotal-manager-resume/v1"),
     space: label,
     createdAt: z.string().min(1).max(64),
-    agents: z.array(agent.extend({ launch: agent.shape.launch.extend({ shareTools: z.string().max(4096).optional() }) })).max(MAX_AGENTS),
+    agents: z.array(agent.extend({ launch: agent.shape.launch.extend({ shareTools: z.string().max(4096).optional() }) })),
   }).transform(({ agents, ...rest }) => ({
     ...rest,
     version: "cotal-manager-resume/v2" as const,
@@ -246,9 +250,7 @@ const seatSleep = z.strictObject({
 const seatRecordV2 = seatRecordV1.extend({
   version: z.literal("cotal-seat-record/v2"),
   state: z.enum(["live", "asleep", "ended"]),
-  agentUid: z.string().superRefine((value, ctx) => {
-    try { parseAgentUid(value); } catch (error) { ctx.addIssue({ code: "custom", message: rejectionText(error) }); }
-  }).optional(),
+  agentUid,
   sleep: seatSleep.optional(),
 }).refine((record) => (record.state === "asleep") === (record.sleep !== undefined), {
   path: ["sleep"], message: "required on an asleep seat and forbidden on a live or ended seat",
@@ -256,9 +258,9 @@ const seatRecordV2 = seatRecordV1.extend({
   path: ["sleep", "wakeBy"], message: "must equal keptUntil for a static-auth seat",
 });
 
-type SeatRecordV1 = Omit<z.infer<typeof seatRecordV1>, "agent"> & { agent: ManagerResumeInventory["agents"][number] };
+type SeatRecordV1 = Omit<z.infer<typeof seatRecordV1>, "agent"> & { agent: ManagerResumeAgent };
 export type SeatRecord = (SeatRecordV1 & { state: "live"; agentUid?: undefined }) |
-  (Omit<z.infer<typeof seatRecordV2>, "agent"> & { agent: ManagerResumeInventory["agents"][number] });
+  (Omit<z.infer<typeof seatRecordV2>, "agent"> & { agent: ManagerResumeAgent });
 
 export class HeldSeatRecordError extends Error {
   constructor(path: string, reason: string) {

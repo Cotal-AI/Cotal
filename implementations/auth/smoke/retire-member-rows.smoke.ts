@@ -33,7 +33,7 @@ import { chatHolderHash } from "../src/chat-session-authority.js";
 import { CHAT_PARENT_ACTOR } from "../src/chat-parent-pin.js";
 import { grantActor } from "../src/ledger.js";
 import { openLifecycleRegistry } from "../src/lifecycle-registry.js";
-import { ensureRootCredential } from "../src/root-credential.js";
+import { ensureRootCredential, ROOT_CREDENTIAL_TTL_MS } from "../src/root-credential.js";
 import type { EvictPrincipal } from "../src/credential-ledger.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { SMOKE_BROKER_TOKEN, emitSentinel, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -122,6 +122,15 @@ try {
     request: { ...manager, kind: "manager-managed-agent-enrollment", requestId: `enroll${mintLifecycleUid()}`, target: { actor: "worker", tokenHash: newActorToken().tokenHash, subscribe: [], allowSubscribe: READ, allowPublish: [] } },
   });
   const workerUid = enrolled.material.lifecycleUid;
+  check("v1 enrollment material has only the keys accepted by existing Managers",
+    enrolled.v === 1 && Object.keys(enrolled.material).sort().join(",") ===
+      "actor,agentBearerExchangeUrl,allowPublish,allowSubscribe,lifecycleUid,owner,sentinelCreds,subscribe");
+  const worker = { owner: OWNER, actor: "worker", lifecycleUid: workerUid };
+  check("before the root is minted the local lookup leaves expiry absent", await plane.readRetainedRootExpiresAt(worker) === undefined);
+  const now = Date.now();
+  await ensureRootCredential(await openLifecycleRegistry(writer.nc, space), { ...worker, managerInstance: "smoke", now: () => now });
+  const expiry = await plane.readRetainedRootExpiresAt(worker);
+  check("the local lookup returns the minted root's exact expiry", expiry === now + ROOT_CREDENTIAL_TTL_MS, expiry);
   const workerPrincipal = principalKey(OWNER, "worker").key;
   for (const channel of JOINED) await daemon.durableJoinFor(workerPrincipal, channel, workerUid, { aclFence: true });
   const workerJoined = (await listLifecycleMemberChannels(members, workerPrincipal, workerUid)).sort();

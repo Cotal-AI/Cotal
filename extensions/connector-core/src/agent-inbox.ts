@@ -444,7 +444,7 @@ export class AgentInbox {
         // a seat whose turn ran long lost its oldest DMs exactly that way (#2215).
         if (!sacrificingDirected) {
           this.omittedChannelCount++;
-          evicted.ack();
+          this.safeAck(evicted.ack);
         }
       }
     }
@@ -593,6 +593,7 @@ export class AgentInbox {
    *  subjects. Shared by live ingest and focus recall ({@link recallAmbient}). */
   private toInboxItem(m: CotalMessage, kind: InboxItem["kind"], historical: boolean): InboxItem {
     const text = partsToText(m.parts);
+    const replyExcerpt = this.deps.replyExcerpt(m, kind);
     return {
       id: m.id,
       // The wire id when there is one; a minted opaque key when the id is the empty string (#624:
@@ -614,6 +615,7 @@ export class AgentInbox {
         previewText: m.parts.flatMap((p) => p.kind === "text" ? [p.text] : []).join(" "),
       } : {}),
       replyTo: m.replyTo,
+      ...(replyExcerpt ? { replyExcerpt } : {}),
       contextId: m.contextId,
     };
   }
@@ -970,11 +972,22 @@ export class AgentInbox {
 
   private commitPending(taken: Pending[]): InboxItem[] {
     for (const p of taken) {
-      p.ack();
+      this.safeAck(p.ack);
       this.markHandled(p.item.id, p.pullOnly);
       this.evictedClassifications.delete(p.item.id);
     }
     return taken.map((p) => p.item);
+  }
+
+  /** Ack a delivery handle whose underlying connection may already have been closed by a reconnect;
+   *  once recorded in `handledIds`, its redelivered durable copy on the live connection is acked in
+   *  `ingest`. */
+  private safeAck(ack: () => void): void {
+    try {
+      ack();
+    } catch {
+      /* connection closed across reconnect; ingest acks the redelivered copy */
+    }
   }
 
   private inScope(p: Pending, scope: InboxScope): boolean {

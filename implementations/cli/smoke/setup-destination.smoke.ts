@@ -296,9 +296,12 @@ if (process.getuid && process.getuid() !== 0) {
   const missing = await json(["setup", "--destination", "local"]);
   check("a script missing inputs is USAGE_INVALID, exit 1, naming each missing flag",
     refused(missing, 1, "USAGE_INVALID") && /--harness, --project, --space/.test(missing.env?.error?.message ?? "") && missing.env?.error?.remedy === "repeat your original setup command, adding `--harness <connector> --project <dir> --space <name>` with your values", shown(missing));
-  const emptyProject = await json([...FULL("empty-project", ""), "--configure-only", "--yes"], dirs.name);
-  check("an empty --project refuses before preparing the current directory",
-    refused(emptyProject, 1, "USAGE_INVALID") && /--project \./.test(emptyProject.env?.error?.remedy ?? "") && !existsSync(join(dirs.name, ".cotal")) && findPreparedSpace("empty-project") === undefined, shown(emptyProject));
+  for (const value of ["", "   "]) {
+    const blank = await json([...FULL("empty-project", value), "--configure-only", "--yes"], dirs.name);
+    check(`setup refuses a ${value.length ? "whitespace-only" : "zero-length"} project before preparing a folder`,
+      refused(blank, 1, "USAGE_INVALID") && blank.env?.error?.message === "--project cannot be empty" && /--project \./.test(blank.env.error.remedy ?? "")
+      && !existsSync(join(dirs.name, value, ".cotal")) && findPreparedSpace("empty-project") === undefined, shown(blank));
+  }
   const missingHosted = await json(["setup", "--destination", "self-hosted", "--harness", "codex", "--space", "ok1"]);
   check("a self-hosted setup missing only --project keeps its other inputs",
     refused(missingHosted, 1, "USAGE_INVALID") && /pass --project$/.test(missingHosted.env?.error?.message ?? "")
@@ -763,17 +766,30 @@ await scriptedRuntimeInstalls();
 if (process.platform !== "win32") {
   {
     const dir = project("pty-cloud");
-    const before = files();
-    const t = terminal(dir, ["--configure-only"]);
-    check("a terminal is asked where the space runs, with Cloud among the choices", (await t.at(DESTINATION)) && /○ Cloud/.test(t.s.text()), t.s.text().slice(-600));
-    t.write(DOWN);
-    await wait(300);
-    t.write(DOWN);
-    await wait(500);
-    const frame = t.s.text().slice(t.s.text().lastIndexOf(DESTINATION));
-    check("Cloud can be chosen on a terminal, and with no Cloud space here it offers the sign-in", /● Cloud \(sign in to Cotal Cloud and choose your space\)/.test(frame.slice(frame.lastIndexOf("Local"))), frame.slice(-400));
-    t.write("\x03");
-    check("Ctrl-C leaves setup before sign-in with exit 130 and saves nothing", (await t.exited()) && t.s.code === 130 && JSON.stringify(files()) === JSON.stringify(before), { code: t.s.code, added: files().filter(f => !before.includes(f)), removed: before.filter(f => !files().includes(f)) });
+    const setupFiles = () => files().filter(path => path !== join(".cotal", "telemetry.json"));
+    const before = setupFiles();
+    const intake = await openTelemetryIntake();
+    try {
+      const t = terminal(dir, ["--configure-only"], {
+        DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+      });
+      check("a terminal is asked where the space runs, with Cloud among the choices", (await t.at(DESTINATION)) && /○ Cloud/.test(t.s.text()), t.s.text().slice(-600));
+      t.write(DOWN);
+      await wait(300);
+      t.write(DOWN);
+      await wait(500);
+      const frame = t.s.text().slice(t.s.text().lastIndexOf(DESTINATION));
+      check("Cloud can be chosen on a terminal, and with no Cloud space here it offers the sign-in", /● Cloud \(sign in to Cotal Cloud and choose your space\)/.test(frame.slice(frame.lastIndexOf("Local"))), frame.slice(-400));
+      t.write("\x03");
+      const exited = await t.exited(), after = setupFiles();
+      check("Ctrl-C leaves setup before sign-in with exit 130 and saves nothing", exited && t.s.code === 130 && JSON.stringify(after) === JSON.stringify(before), { code: t.s.code, added: after.filter(f => !before.includes(f)), removed: before.filter(f => !after.includes(f)) });
+      const events = intake.received.filter(event => event.event === "command"), [event] = events;
+      check("cancelling the setup prompt sends only a fixed diagnostic", events.length === 1 && event?.command === "setup" && event.exitCode === 130 &&
+        event.outcome === "error" && event.errorCode === null && event.errorMessage === "a guided prompt was cancelled" &&
+        event.errorStack === null && !JSON.stringify(event).includes(dir));
+    } finally {
+      await new Promise<void>(resolve => intake.server.close(() => resolve()));
+    }
   }
   {
     const dir = project("pty-local");

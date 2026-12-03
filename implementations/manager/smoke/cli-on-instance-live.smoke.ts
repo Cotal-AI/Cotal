@@ -182,6 +182,46 @@ function envelopeOf(r: Run): PsEnvelope | undefined {
   try { return JSON.parse(lines[0]!) as PsEnvelope; } catch { return undefined; }
 }
 
+async function checkEndpointCallerDial(root: string): Promise<void> {
+  const sockets = new Set<Socket>();
+  let accepted = 0, allow = Infinity;
+  const listener = createServer(client => {
+    sockets.add(client);
+    client.on("error", () => client.destroy());
+    client.once("close", () => sockets.delete(client));
+    if (++accepted > allow) { client.resume(); return; }
+    const upstream = tcpConnect(PORT, "127.0.0.1");
+    upstream.once("error", () => client.destroy());
+    upstream.once("close", () => client.destroy());
+    client.once("close", () => upstream.destroy());
+    client.pipe(upstream).pipe(client);
+  });
+  await new Promise<void>(resolve => listener.listen(0, "127.0.0.1", resolve));
+  try {
+    const server = `nats://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+    for (const verb of ["describe", "invoke"]) {
+      const args = ["endpoint", verb, "manager", ...(verb === "invoke" ? ["status"] : []), "--space", space, "--server", server, "--json"];
+      accepted = 0;
+      allow = Infinity;
+      const healthy = await cotal(args, root);
+      mustHaveRun(healthy, `healthy endpoint ${verb} through the relay`);
+      if (healthy.status !== 0 || accepted < 2) throw new Error(`endpoint ${verb} did not reach the live peer through its preflights`);
+      allow = accepted - 1;
+      accepted = 0;
+      const held = await cotal(args, root);
+      mustHaveRun(held, `endpoint ${verb} with only the caller handshake held`);
+      const doc = JSON.parse(held.stdout) as { outcome: string; target: { space?: string }; result: unknown; error?: { code: string; message: string; cause?: { code?: string; outcome?: string } } };
+      check(`endpoint ${verb} names the broker dial timeout without claiming a request was sent`,
+        accepted === allow + 1 && held.status === 2 && doc.outcome === "refused" && doc.target?.space === space && doc.result === null &&
+        doc.error?.code === "TARGET_UNAVAILABLE" && doc.error.message === "the endpoint caller's broker connection timed out" &&
+        doc.error.cause?.code === "connect-timeout" && doc.error.cause.outcome === "not-executed", { accepted, allow, status: held.status });
+    }
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => listener.close(() => resolve()));
+  }
+}
+
 async function checkRelativeDirectoryRefusals(root: string, instance: string): Promise<void> {
   const relative = "../relative-directory-probe";
   const remedy = "pass an absolute path on the manager host";
@@ -439,6 +479,7 @@ try {
         parsed.result.contractSource === "fresh-native-resolution" && parsed.result.responder?.instanceId === IID1,
       { status: refreshDescribe.status, stdout: refreshDescribe.stdout.slice(0, 400) });
   }
+  await checkEndpointCallerDial(root1);
 
   // ---- 4. THE PIN ROUTES: IT DOES NOT FALL THROUGH TO THE CLASS QUEUE -------------------------
   // THE DISCRIMINATOR, and the reason cell 3's two green exits are not vacuous. A `--on` that were

@@ -1,11 +1,11 @@
 import { findCommand, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
-import { cachedUpdateSummary, CommandFailure, jsonFlag, paintFor, writeResult } from "@cotal-ai/workspace";
+import { cachedUpdateSummary, CommandFailure, jsonFlag, paintFor, recordOperationContext, writeResult } from "@cotal-ai/workspace";
 import { commandSurface } from "../ext-loader.js";
 import { printCommandList, printHelpPath } from "../help.js";
 import { metadataPositionals } from "../lib/command-path.js";
 import { unknownCommandMessage } from "../lib/nearest-word.js";
 import { findServicePreset, servicePresetCommand } from "../lib/service-presets.js";
-import { printVersion, readVersionState } from "../lib/version.js";
+import { partialVersionInventory, printVersion, readVersionState } from "../lib/version.js";
 import { managerServiceCommand } from "./manager-service.js";
 import { manifestRepair } from "../lib/update-pending.js";
 
@@ -43,21 +43,21 @@ export const versionFlags = [jsonFlag] as const;
 export async function version(args: ParsedArgs): Promise<void> {
   if ((args.values as FlagValues<typeof versionFlags>).json) {
     const { current, versions, unreadable, remedy, reconciliation } = readVersionState();
-    // An unreadable manifest leaves the extension list unread, so the read is partial rather than an
-    // empty complete list.
+    const receipt = reconciliation.kind === "unreadable" && reconciliation.source === "receipt" ? reconciliation : undefined;
+    const receiptMessage = "the local update recovery record could not be read";
+    const partial = unreadable !== undefined ? { message: partialVersionInventory.diagnostic, remedy: remedy ?? manifestRepair }
+      : receipt && { message: receiptMessage, remedy: receipt.instruction };
+    if (partial) recordOperationContext({ reportedFailure: { outcome: "partial", code: "OPERATION_PARTIAL", diagnostic: partial.message } });
     writeResult(
       "json",
       {
         command: "version",
         target: null,
         result: { version: current, update: cachedUpdateSummary(current), reconciliation, extensions: versions.map((e) => ({ package: e.pkg, version: e.version })) },
-        ...(unreadable === undefined
-          ? {}
-          : {
-              completeness: "partial",
-              warnings: [{ code: "EXTENSIONS_UNREADABLE", target: null, message: `the extensions manifest could not be read: ${unreadable}` }],
-              partial: { message: "the installed extensions could not be listed", remedy: remedy ?? manifestRepair },
-            }),
+        ...(partial && { completeness: "partial", partial, warnings: [
+          ...(unreadable === undefined ? [] : [{ code: "EXTENSIONS_UNREADABLE", target: null, message: `the extensions manifest could not be read: ${unreadable}` }]),
+          ...(receipt ? [{ code: "RECONCILIATION_UNREADABLE", target: null, message: receiptMessage }] : []),
+        ] }),
       },
       () => ({ sections: [] }),
     );

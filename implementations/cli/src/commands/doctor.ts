@@ -74,6 +74,8 @@ import {
 } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
+import { targetWords } from "../lib/confirmation-required.js";
+import { showSpaceCommand } from "../lib/space-show-command.js";
 import { channelSeedRestartBlock } from "../lib/channel-seed.js";
 import { controlFileProblem, preparedRootWriteProblem } from "../lib/paths.js";
 import { rootStoreProblem } from "../lib/store-dir.js";
@@ -146,16 +148,19 @@ export function validateDoctorArguments(args: ParsedArgs): void {
 
 /** The space recorded as open at this root, in its stack journal or registration. Missing signing
  *  trust alone is never read as an open space. */
-function recordedOpenSpace(root: string, space: string | undefined, fix: boolean, cwd?: string): { root: string; space: string; checked: boolean } | undefined {
+function recordedOpenSpace(root: string, space: string | undefined, values: FlagValues<typeof doctorFlags>, cwd?: string): { root: string; space: string; checked: boolean } | undefined {
   const stack = readStackJournal(root)?.journal;
   // Bare, the scope is the one space registered at this root, not a selection made for other
   // commands: resolving the selection names another folder's space, and the open branch is missed.
   const here = space === undefined ? meshesForRoot(root) : [];
   const open = here.filter((entry) => entry.mode === "open").map((entry) => entry.space);
-  if (open.length > 1) throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `this root has ${open.length} open spaces (${open.join(", ")}); doctor auth diagnoses one space`, {
-    target: { root, space: null, candidates: open },
-    remedy: `run \`cotal doctor auth${fix ? " --fix" : ""} --space ${shellWord(open[0]!)}\` here, or name another listed space with --space`,
-  });
+  if (open.length > 1) {
+    const format = values.json ? " --json" : values.plain ? " --plain" : "";
+    const retry = `cotal doctor auth${values.fix ? " --fix" : ""}${targetWords({ space: open[0] })}${format}`;
+    throw new CommandFailure("refused", "TARGET_AMBIGUOUS", `this root has ${open.length} open spaces (${open.join(", ")}); doctor auth diagnoses one space`, {
+      target: { root, space: null, candidates: open }, remedy: `run ${codeSpan(retry)} here, or name another listed space with --space`,
+    });
+  }
   if (stack?.mode === "open" && (space === undefined || space === stack.space)) return { root, space: stack.space, checked: true };
   const named = space ?? (here.length === 1 ? here[0]!.space : undefined);
   try {
@@ -274,14 +279,14 @@ export async function doctor(args: ParsedArgs): Promise<void> {
     try { files = accountInventory(authDir(root)).corrupt.map((file) => join(authDir(root), file)); } catch { /* the trust folder itself could not be read */ }
     throw new CommandFailure("refused", "SCHEMA_INVALID", `the local authority inventory under ${authDir(root)} could not be validated${files.length ? ` (${files.join(", ")})` : ""}; no repair was attempted`, { target: { root, space: values.space ?? null }, remedy: `restore ${files.length ? files.join(", ") : "the trust records in that folder"} from backup; do not remove other account records, then re-run \`cotal up\`` });
   }
-  const registeredOpen = recordedOpenSpace(root, values.space ?? auth?.space, values.fix === true, values.space && !auth ? cwd : undefined);
+  const registeredOpen = recordedOpenSpace(root, values.space ?? auth?.space, values, values.space && !auth ? cwd : undefined);
   const legacy = !registeredOpen && !auth ? legacyOpenRecord(root) : undefined;
   const retained = legacy?.space !== undefined && (values.space === undefined || values.space === legacy.space)
     ? { root, space: legacy.space, checked: true } : undefined;
   const open = registeredOpen ?? retained;
   if (open !== undefined && (!auth || auth.space === open.space)) {
     const target = { root: open.root, space: open.space };
-    const warnings = open.checked ? [] : [{ code: "MODE_NOT_CHECKED", target, message: `The registration records open mode without checking the broker. Run ${codeSpan(`cotal space show ${shellWord(open.space)}`)} to see how to verify its mode.` }];
+    const warnings = open.checked ? [] : [{ code: "MODE_NOT_CHECKED", target, message: `The registration records open mode without checking the broker. Run ${showSpaceCommand(open.space, presentationOf(values))} to see how to verify its mode.` }];
     writeResult(presentationOf(values), {
       command: "doctor auth", target, warnings, noOp: true,
       result: { kind: "credential-health", update: cachedUpdateSummary(cliVersion()), ...target, localFindings: null, credentialScope: "open-space", brokerAuthorization: "not-checked", repair },
@@ -705,8 +710,13 @@ function inventory(root: string, space: string, sysPub?: string, readOnly = fals
   let files: string[] = [];
   try { files = readdirSync(agentDir); } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOTDIR" && lstatSync(agentDir, { throwIfNoEntry: false })?.isFile())
-      throw new CommandFailure("refused", "CONFLICT", "a regular file occupies the selected space's agent credential directory", { target: { root, space, path: agentDir }, remedy: `move the file at ${codeSpan(agentDir)} aside without discarding it, restore the credential directory if one was present, then retry` });
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") {
+      const entry = lstatSync(agentDir, { throwIfNoEntry: false });
+      if (entry?.isSymbolicLink())
+        throw new CommandFailure("refused", "CONFLICT", "the selected space's agent credential directory link does not resolve to a directory", { target: { root, space, path: agentDir }, remedy: `restore the directory that ${codeSpan(agentDir)} links to, or correct the link, then retry` });
+      if (code === "ENOTDIR" && entry?.isFile())
+        throw new CommandFailure("refused", "CONFLICT", "a regular file occupies the selected space's agent credential directory", { target: { root, space, path: agentDir }, remedy: `move the file at ${codeSpan(agentDir)} aside without discarding it, restore the credential directory if one was present, then retry` });
+    }
     if (code === "EACCES" || code === "EPERM")
       throw new CommandFailure("refused", "PERMISSION_DENIED", "this account cannot list the selected space's agent credential directory", {
         target: { root, space, path: agentDir }, remedy: credentialDirectoryAccessRemedy(agentDir),

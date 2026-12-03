@@ -6,9 +6,10 @@
  */
 import { agentPromptDigestAsync, type AgentPrompt, type PromptOption, type PromptState, type PromptsOutput } from "@cotal-ai/core/agent-contract";
 
-/** Direction overrides, isolates and invisible format characters, which a renderer neutralises
- *  (SPEC 13.22). The digest covers the exact content, so only the shown text changes. */
-const HIDDEN = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+/** Direction marks (U+061C ARABIC LETTER MARK, U+200E, U+200F), overrides, isolates and invisible
+ *  format characters, which a renderer neutralises (SPEC 13.22). The digest covers the exact
+ *  content, so only the shown text changes. */
+const HIDDEN = /[\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
 
 /** `text` as a renderer shows it: each hidden character as a visible `<U+XXXX>`. */
 export function neutralise(text: string): string {
@@ -47,44 +48,70 @@ export function plainOptions(prompt: AgentPrompt): PromptOption[] {
 const rank = (s: PromptState): number => (s.kind === "open" ? 0 : s.kind === "sent" ? (s.delivery === "unconfirmed" ? 1 : 2) : 3);
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isText = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const EFFECTS = new Set(["proceed", "refuse", "cancel"]);
 
+// The patterns of the closed prompt-state schema (core `agent-endpoint-schema.ts`): a state that
+// reached the reader outside a reply the host checked is read against the same contract.
+const TIMESTAMP = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/;
+const ANSWERER_ID = /^[A-Za-z0-9_]{1,64}\.[A-Za-z0-9_]{1,64}$/;
+const ANSWERER_UID = /^[a-z0-9]{26,32}$/;
+const OPTION_ID = /^[a-z0-9-]{1,32}$/;
+
+/** Why `v` is not an object with exactly the `required` members and at most the `optional` ones. */
+function shapeDefect(v: unknown, what: string, required: readonly string[], optional: readonly string[] = []): string | undefined {
+  if (!isRecord(v)) return `${what} is not an object`;
+  for (const k of required) if (!(k in v)) return `${what} has no ${k}`;
+  for (const k of Object.keys(v)) if (!required.includes(k) && !optional.includes(k)) return `${what} carries ${k}, which the closed schema does not allow`;
+  return undefined;
+}
+
+const matches = (v: unknown, re: RegExp): boolean => typeof v === "string" && re.test(v);
+
 function answerDefect(v: unknown): string | undefined {
-  if (!isRecord(v)) return "its answer is not an object";
-  const by = v.by;
-  if (!isRecord(by) || !isText(by.id) || !isText(by.uid) || !isText(by.authority)) return "its answer does not name who answered";
-  if (!isText(v.option) || !EFFECTS.has(v.effect as string) || !isText(v.at)) return "its answer lacks an option, effect or time";
+  const shape = shapeDefect(v, "its answer", ["by", "option", "effect", "at"]);
+  if (shape) return shape;
+  const a = v as Record<string, unknown>;
+  const by = shapeDefect(a.by, "who answered", ["id", "uid", "authority"]);
+  if (by) return by;
+  const b = a.by as Record<string, unknown>;
+  if (!matches(b.id, ANSWERER_ID) || !matches(b.uid, ANSWERER_UID) || (b.authority !== "owner" && b.authority !== "grant")) return "its answer does not name who answered";
+  if (!matches(a.option, OPTION_ID) || !EFFECTS.has(a.effect as string) || !matches(a.at, TIMESTAMP)) return "its answer lacks a valid option, effect or time";
   return undefined;
 }
 
 function seenDefect(v: unknown): string | undefined {
-  if (!isRecord(v)) return "what was seen is not an object";
-  if (v.tie === "none") return undefined;
-  return (v.tie === "prompt" || v.tie === "subject") && EFFECTS.has(v.effect as string) ? undefined : "what was seen has no known tie and effect";
+  if (isRecord(v) && v.tie === "none") return shapeDefect(v, "what was seen", ["tie"]);
+  const shape = shapeDefect(v, "what was seen", ["tie", "effect"]);
+  if (shape) return shape;
+  const s = v as Record<string, unknown>;
+  return (s.tie === "prompt" || s.tie === "subject") && EFFECTS.has(s.effect as string) ? undefined : "what was seen has no known tie and effect";
 }
 
 function outcomeDefect(v: unknown): string | undefined {
   if (!isRecord(v)) return "its outcome is not an object";
   switch (v.kind) {
-    case "answered": case "undelivered": return answerDefect(v.answer);
-    case "unconfirmed": return answerDefect(v.answer) ?? seenDefect(v.seen);
-    case "local": return seenDefect(v.seen) ?? (v.late === undefined ? undefined : answerDefect(v.late));
-    case "withdrawn": return seenDefect(v.seen);
-    case "expired": return undefined;
+    case "answered": case "undelivered": return shapeDefect(v, "its outcome", ["kind", "answer"]) ?? answerDefect(v.answer);
+    case "unconfirmed": return shapeDefect(v, "its outcome", ["kind", "answer", "seen"]) ?? answerDefect(v.answer) ?? seenDefect(v.seen);
+    case "local": return shapeDefect(v, "its outcome", ["kind", "seen"], ["late"]) ?? seenDefect(v.seen) ?? (v.late === undefined ? undefined : answerDefect(v.late));
+    case "withdrawn": return shapeDefect(v, "its outcome", ["kind", "seen"]) ?? seenDefect(v.seen);
+    case "expired": return shapeDefect(v, "its outcome", ["kind"]);
     default: return `its outcome kind ${JSON.stringify(v.kind)} is not one a prompt closes with`;
   }
 }
 
-/** Why a value is not a prompt state (SPEC 13.22), or undefined when it is one. A reader applies it
- *  to a state that reached it outside a reply the host checked against its schema, as the `details`
- *  of a refusal do: a value that is not a state must never rank as one. */
+/** Why a value is not a prompt state (SPEC 13.22), or undefined when it is one: the closed schema of
+ *  core's prompt state, members, patterns and all. A reader applies it to a state that reached it
+ *  outside a reply the host checked against its schema, as the `details` of a refusal do: a value
+ *  that is not a state must never rank as one. */
 export function promptStateDefect(v: unknown): string | undefined {
   if (!isRecord(v)) return "the state is not an object";
   switch (v.kind) {
-    case "open": return undefined;
-    case "sent": return v.delivery === "unconfirmed" || v.delivery === "delivered" ? answerDefect(v.answer) : "a sent state has no known delivery";
-    case "closed": return isText(v.at) ? outcomeDefect(v.outcome) : "a closed state has no time";
+    case "open": return shapeDefect(v, "an open state", ["kind"]);
+    case "sent":
+      return shapeDefect(v, "a sent state", ["kind", "answer", "delivery"])
+        ?? (v.delivery === "unconfirmed" || v.delivery === "delivered" ? answerDefect(v.answer) : "a sent state has no known delivery");
+    case "closed":
+      return shapeDefect(v, "a closed state", ["kind", "at", "outcome"]) ?? (matches(v.at, TIMESTAMP) ? outcomeDefect(v.outcome) : "a closed state has no valid time");
     default: return `the state kind ${JSON.stringify(v.kind)} is not a prompt state`;
   }
 }
@@ -101,6 +128,17 @@ export interface PromptCursor {
   readonly seq: number;
 }
 
+/** At most this many runtimes keep their highest `seq` in a reader's list, oldest dropped first. A
+ *  runtime that has gone does not come back, so only the recent ones fence a late reply. */
+export const RUNTIMES_KEPT_MAX = 8;
+
+
+
+/** Keep the last {@link RUNTIMES_KEPT_MAX} runtimes of a `highest` map, by insertion. */
+export function boundRuntimes(highest: Map<string, number>): void {
+  while (highest.size > RUNTIMES_KEPT_MAX) highest.delete(highest.keys().next().value!);
+}
+
 /**
  * The prompt list of one seat, kept by the reader rule of SPEC 13.22. It is dirty while the cursor
  * presence shows differs from the one the last successful `prompts` reply carried. A failed read
@@ -115,14 +153,98 @@ export class PromptList {
   private readonly states = new Map<string, PromptState>();
   private list?: PromptsOutput;
   private failedRead?: string;
+  private generation = 0;
+  /** Per runtime a call found gone (`unavailable`), the generation that finding started: a list read
+   *  of that runtime sent before it is not taken, so a read already out when its process went cannot
+   *  bring its prompts back. A read sent after it is taken as usual, since presence may still show
+   *  the process and `unavailable` can be passing. */
+  private readonly retired = new Map<string, number>();
+  /** Reads of one prompt (`prompt`, `prompt-answer`) still out: its number, and the prompt it is about. */
+  private readonly outstanding = new Map<number, string>();
+  private reads = 0;
+  /** States a list dropped (the prompt left the seat's bounded lists) while a read of that prompt that
+   *  started before was still out: that read may still answer an older snapshot, which must not take
+   *  it back from `closed` (SPEC 13.22). One per prompt such a read is out for, so there is no cap to
+   *  overflow: a tombstone goes only when the last read that needs it ends. */
+  private readonly tombstones = new Map<string, { state: PromptState; after: number }>();
 
-  /** Record what presence shows now; undefined while the seat serves no prompts. */
+  /** The runtime the prompts on hand belong to: the one presence shows, which is the newest the
+   *  reader has seen, else the list's. */
+  private get current(): string | undefined {
+    return this.shown?.runtime ?? this.list?.runtime.id;
+  }
+
+  /** A read of prompt `id` starts: the number it gets is handed back to {@link endRead} and to
+   *  {@link observe}. */
+  beginRead(id: string): number {
+    const n = ++this.reads;
+    this.outstanding.set(n, id);
+    return n;
+  }
+
+  /** The read numbered `n` is over: a tombstone no read still out of that prompt can need is let go. */
+  endRead(n: number): void {
+    const id = this.outstanding.get(n);
+    this.outstanding.delete(n);
+    if (id === undefined) return;
+    const t = this.tombstones.get(id);
+    if (t && ![...this.outstanding].some(([m, other]) => other === id && m <= t.after)) this.tombstones.delete(id);
+  }
+
+  /** Whether a read of `id` that started at or before `after` is still out. */
+  private readOut(id: string, after: number): boolean {
+    for (const [m, other] of this.outstanding) if (other === id && m <= after) return true;
+    return false;
+  }
+
+  private holdsRead(runtime: string, ticket: number): boolean {
+    const gone = this.retired.get(runtime);
+    return gone === undefined || ticket >= gone;
+  }
+
+  /** Whether a reply from `runtime`, to a call sent at generation `ticket`, speaks for the prompts on
+   *  hand: it is the runtime they belong to, and no call found it gone after that call was sent. */
+  holds(runtime: string, ticket = this.generation): boolean {
+    return runtime === this.current && this.holdsRead(runtime, ticket);
+  }
+
+  /** Record what presence shows now; undefined while the seat serves no prompts. A process that
+   *  exits takes its prompts with it (SPEC 13.22): presence that shows no prompts, or another
+   *  runtime, drops the list on hand, so no prompt of a process that is gone stays shown as open. */
   presence(cursor: PromptCursor | undefined): void {
     this.shown = cursor;
-    if (cursor && this.list && this.list.runtime.id !== cursor.runtime) {
-      this.list = undefined;
-      this.states.clear();
-    }
+    if (this.list && (!cursor || this.list.runtime.id !== cursor.runtime)) this.drop();
+    // A gap in presence is no proof the process restarted: it may come back at the same runtime and
+    // counter (SPEC 13.22). What was dropped for the gap is read again then, so the cursor goes too.
+    if (!cursor) this.read = undefined;
+  }
+
+  /** A call to `runtime` answered `unavailable`: that process is gone and takes its prompts with it
+   *  (SPEC 13.22). Only that runtime's prompts go: a refusal from a process presence has already
+   *  replaced changes nothing the current one shows. A list read of that runtime already out when it
+   *  went is not taken when it lands. */
+  gone(runtime: string, why: string): void {
+    if (this.current !== runtime) return;
+    this.drop();
+    this.invalidate();
+    this.retired.delete(runtime);
+    this.retired.set(runtime, this.generation);
+    while (this.retired.size > RUNTIMES_KEPT_MAX) this.retired.delete(this.retired.keys().next().value!);
+    this.failedRead = why;
+  }
+
+  /** Drop the list on hand. The rank of a prompt with a read of it still out is kept as a tombstone,
+   *  as when a list leaves the prompt out: that read may land once presence shows the same process
+   *  again, and must not take the prompt back from `closed` (SPEC 13.22). */
+  private drop(): void {
+    this.list = undefined;
+    for (const [id, state] of this.states) this.tombstone(id, state);
+    this.states.clear();
+  }
+
+  /** Keep `state` for `id` while a read of it started before now is out. */
+  private tombstone(id: string, state: PromptState): void {
+    if (this.readOut(id, this.reads)) this.tombstones.set(id, { state: laterState(this.tombstones.get(id)?.state, state), after: this.reads });
   }
 
   /** The list must be read again. */
@@ -135,16 +257,33 @@ export class PromptList {
     return this.dirty ? this.failedRead : undefined;
   }
 
-  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). */
+  /** The list must be read again whatever presence shows, as after a reconnect (SPEC 13.22). A read
+   *  already out when this is called answers for before it, so its reply does not make the list clean. */
   invalidate(): void {
     this.read = undefined;
+    this.generation++;
   }
 
-  /** Take a `prompts` reply. False when it was dropped: older than one taken for its runtime, or
-   *  from a runtime presence does not show now. A dropped reply leaves the list dirty and says why. */
-  take(reply: PromptsOutput): boolean {
-    if (this.shown && reply.runtime.id !== this.shown.runtime) {
+  /** What a read must hand back to {@link take}: the generation it started in. */
+  get ticket(): number {
+    return this.generation;
+  }
+
+  /** Take a `prompts` reply. False when it was dropped: older than one taken for its runtime, from a
+   *  runtime presence does not show now, or while presence shows no prompts at all. A dropped reply
+   *  leaves the list dirty and says why. `ticket` is {@link ticket} when the read started: a reply to
+   *  a read that an invalidation overtook is taken but leaves the list dirty, so it is read again. */
+  take(reply: PromptsOutput, ticket = this.generation): boolean {
+    if (!this.shown) {
+      this.failedRead = "the agent answered while presence shows it serves no prompts";
+      return false;
+    }
+    if (reply.runtime.id !== this.shown.runtime) {
       this.failedRead = "the agent answered from a runtime presence does not show now";
+      return false;
+    }
+    if (!this.holdsRead(reply.runtime.id, ticket)) {
+      this.failedRead = "the agent answered for a process that a call found gone after this read was sent";
       return false;
     }
     const top = this.highest.get(reply.runtime.id);
@@ -153,8 +292,17 @@ export class PromptList {
       return false;
     }
     this.highest.set(reply.runtime.id, reply.seq);
-    this.read = { runtime: reply.runtime.id, seq: reply.seq };
+    boundRuntimes(this.highest);
+    if (ticket === this.generation) this.read = { runtime: reply.runtime.id, seq: reply.seq };
     this.failedRead = undefined;
+    // States are kept for the prompts this list names. A prompt the list does not name has left the
+    // seat's lists, and its state is not needed to rank a later snapshot of it.
+    const named = new Set([...reply.open, ...reply.closed].map((s) => s.id));
+    for (const [id, state] of [...this.states]) if (!named.has(id)) {
+      this.states.delete(id);
+      // A read of it started before now may still bring an older snapshot of it.
+      this.tombstone(id, state);
+    }
     for (const s of [...reply.open, ...reply.closed]) this.states.set(s.id, laterState(this.states.get(s.id), s.state));
     this.list = reply;
     return true;
@@ -166,10 +314,20 @@ export class PromptList {
   }
 
   /** Take a state from any other reply about one prompt: `prompt`, `prompt-answer`, or the details
-   *  of a `conflict` or `failed-precondition`. A value that is not a prompt state is dropped. Returns
-   *  the state kept. */
-  observe(id: string, state: unknown): PromptState | undefined {
-    if (promptStateDefect(state) !== undefined) return this.states.get(id);
+   *  of a `conflict` or `failed-precondition`, from the process at `runtime`. A value that is not a
+   *  prompt state, or a state from a runtime other than the one whose prompts are on hand, is dropped.
+   *  Returns the state kept for the prompt, the most advanced one seen (SPEC 13.22). */
+  observe(id: string, state: unknown, runtime?: string, ticket?: number, read?: number): PromptState | undefined {
+    // A declined reply says nothing about the prompts on hand, and nothing is returned for it.
+    if (promptStateDefect(state) !== undefined) return undefined;
+    if (runtime !== undefined && !this.holds(runtime, ticket)) return undefined;
+    const tomb = this.tombstones.get(id);
+    if (!this.states.has(id) && tomb && read !== undefined && read <= tomb.after) {
+      // The prompt left the lists while this read was out: its reply ranks against the state it had
+      // then, the rank is kept for the next read still out, and the prompt is not listed again.
+      tomb.state = laterState(tomb.state, state as PromptState);
+      return tomb.state;
+    }
     const kept = laterState(this.states.get(id), state as PromptState);
     this.states.set(id, kept);
     return kept;

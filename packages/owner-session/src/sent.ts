@@ -26,30 +26,84 @@ export interface SentItem {
   readonly state: SentState;
   /** When the reply named the id, epoch ms of this reader's clock. */
   readonly at: number;
-  /** A steer's key and the run it was for. */
-  readonly steer?: { readonly key: string; readonly run: SteerRun };
+  /** A steer's key, the run it was for, the process it went to (`pin`, the runtime whose steer lane
+   *  holds the key) and when it was first sent, epoch ms of this reader's clock. */
+  readonly steer?: { readonly key: string; readonly run: SteerRun; readonly pin?: { readonly uid: string; readonly runtimeId: string }; readonly sentAt?: number };
 }
 
 const FINAL = new Set(["started", "cancelled", "refused", "unknown", "lost"]);
 const rank = (s: SentState): number => (s.kind === "queued" ? 0 : s.kind === "taken" ? 1 : 2);
+
+/** At most this many items are kept: the oldest final ones go first, and only when every item is
+ *  still waiting do the oldest waiting ones go. */
+export const SENT_ITEMS_MAX = 256;
+/** A label keeps at most this many code points, the rest cut and marked. The words themselves stay
+ *  with the seat, which `sent-item` reads back. */
+export const SENT_LABEL_MAX = 2000;
+
+const shortLabel = (label: string): string => {
+  const points = Array.from(label);
+  return points.length <= SENT_LABEL_MAX ? label : `${points.slice(0, SENT_LABEL_MAX).join("")}…`;
+};
 
 /** True when nothing more will happen to the item. */
 export function isFinal(state: SentState): boolean {
   return FINAL.has(state.kind);
 }
 
-/** The items the owner sent this session, by id, in the order they were sent. */
+/** The items the owner sent this session, by id, in the order they were sent. Past
+ *  {@link SENT_ITEMS_MAX} items the oldest final ones are dropped, then the oldest waiting ones, and each
+ *  label keeps at most {@link SENT_LABEL_MAX} code points. */
 export class SentTracker {
   private readonly items = new Map<string, SentItem>();
   private locals = 0;
+
+  constructor(private readonly max = SENT_ITEMS_MAX, private readonly onDrop: (id: string) => void = () => {}) {}
+
+  /** Drop the oldest final items past the bound. When every item is still waiting and the tracker is
+   *  past the bound anyway, the oldest waiting ones go as well: a bound that holds only while the
+   *  seat answers is no bound. A dropped waiting item is still the seat's to report; the read-back
+   *  list (`sent`) shows it. */
+  private bound(): void {
+    if (this.items.size <= this.max) return;
+    for (const [id, item] of this.items) {
+      if (this.items.size <= this.max) break;
+      if (!isFinal(item.state)) continue;
+      this.items.delete(id);
+      this.onDrop(id);
+    }
+    for (const id of this.items.keys()) {
+      if (this.items.size <= this.max) break;
+      this.items.delete(id);
+      this.onDrop(id);
+    }
+  }
+
+  /** Take the states the seat's read-back list shows for items this tracker holds (SPEC 13.22: only
+   *  a list changes an item's status). Each moves forward only, as with `command-state`, so an item
+   *  the seat has seen end is final here too, and can be dropped by the bound. */
+  reconcile(rows: Iterable<{ readonly id: string; readonly status: string; readonly code?: string }>): void {
+    for (const r of rows) {
+      if (!this.items.has(r.id)) continue;
+      const state: CommandState | undefined =
+        r.status === "queued" || r.status === "taken" || r.status === "started" || r.status === "cancelled" ? { kind: r.status }
+          : r.status === "refused" && (r.code === "not-found" || r.code === "failed-precondition" || r.code === "unavailable") ? { kind: "refused", code: r.code, message: "the agent refused it" }
+          : r.status === "unknown" ? { kind: "unknown", code: "internal", message: "the agent does not know whether it ran" }
+          : undefined;
+      if (state) this.update(r.id, state);
+    }
+    this.bound();
+  }
 
   /** Record an id a `turn` or `command` reply named. An id already held keeps its item: a seat never
    *  names one id twice, so a caller checks {@link get} first and records a repeat with
    *  {@link unconfirmed}. */
   sent(id: string, kind: SentKind, label: string, at: number): SentItem {
-    const item: SentItem = { id, kind, label, state: { kind: "queued" }, at };
+    const item: SentItem = { id, kind, label: shortLabel(label), state: { kind: "queued" }, at };
     if (!this.items.has(id)) this.items.set(id, item);
-    return this.items.get(id)!;
+    const kept = this.items.get(id)!;
+    this.bound();
+    return kept;
   }
 
   /** Take a state from `command-state` or `command-cancel`. A state at or below the one held is
@@ -77,8 +131,9 @@ export class SentTracker {
    *  held. It is `lost` from the start, under a local id, so it shows and is never sent again. A
    *  steer keeps its key, so a later answer for that key replaces it. */
   unconfirmed(kind: SentKind, label: string, at: number, message: string, steer?: SentItem["steer"]): SentItem {
-    const item: SentItem = { id: `local-${++this.locals}`, kind, label, state: { kind: "lost", message }, at, ...(steer ? { steer } : {}) };
+    const item: SentItem = { id: `local-${++this.locals}`, kind, label: shortLabel(label), state: { kind: "lost", message }, at, ...(steer ? { steer } : {}) };
     this.items.set(item.id, item);
+    this.bound();
     return item;
   }
 
@@ -89,9 +144,10 @@ export class SentTracker {
     const held = this.items.get(id);
     if (held) return this.update(id, state) ?? held;
     const local = [...this.items.values()].find((i) => i.id.startsWith("local-") && i.steer?.key === steer.key);
-    const item: SentItem = { id, kind: "steer", label, state, at: local?.at ?? at, steer };
+    const item: SentItem = { id, kind: "steer", label: shortLabel(label), state, at: local?.at ?? at, steer };
     if (!local) {
       this.items.set(id, item);
+      this.bound();
       return item;
     }
     // Keep the owner's order: the item takes the local one's place.

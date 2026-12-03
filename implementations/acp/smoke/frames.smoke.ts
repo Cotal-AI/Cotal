@@ -109,6 +109,13 @@ const good = { kind: "ag-ui.frame", protocol: "ag-ui", threadId: "t", runId: "r"
 for (const [what, over] of [["no epoch", { epoch: undefined }], ["an empty epoch", { epoch: "" }], ["an empty thread", { threadId: "" }], ["an empty run", { runId: "" }], ["seq -1", { seq: -1 }], ["seq 1.5", { seq: 1.5 }], ["seq past the safe integers", { seq: 2 ** 53 }]] as const)
   check(`frameOf ignores a frame with ${what}, which the seat's emitter refuses to write`, frameOf(message("events.local.a1", [{ ...good, ...over }])) === undefined, frameOf(message("events.local.a1", [{ ...good, ...over }])));
 check("frameOf reads seq 0, which the emitter writes", frameOf(message("events.local.a1", [{ ...good, seq: 0 }]))?.seq === 0);
+// Each rail carries its own events (SPEC 13.19): tool arguments and results only on the payload rail.
+const railed = (events: unknown[]) => message("events.local.a1", [{ ...good, events }]);
+const mixed = [{ type: "TOOL_CALL_ARGS", toolCallId: "c", delta: "{}" }, { type: "TOOL_CALL_RESULT", toolCallId: "c", content: "out" }, { type: "RUN_FINISHED" }];
+const onEvents = frameOf(railed(mixed));
+check("frameOf drops tool arguments and results that arrive on the event channel", JSON.stringify(onEvents?.events.map((e) => e.type)) === '["RUN_FINISHED"]', onEvents?.events);
+const onPayloads = frameOf(railed(mixed), "payloads");
+check("frameOf drops an event that is not a tool argument or result from the payload rail", JSON.stringify(onPayloads?.events.map((e) => e.type)) === '["TOOL_CALL_ARGS","TOOL_CALL_RESULT"]', onPayloads?.events);
 
 // The payload rail: arguments and results on the calls they belong to.
 {

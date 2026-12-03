@@ -100,18 +100,21 @@ for (const args of [["reviewer", "Audit text"], ["--name", "reviewer", "--text=-
     missing.envelope.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.message?.includes('"fifth_missing"') === true, shown(missing));
 }
 
-const emptyInputPin = cotal("input", "--name", "reviewer", "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
-const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
-const inputInstance = "a".repeat(26);
-const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
-const inputArgs = inputWords.slice(inputWords.indexOf("input"));
-check("an empty input pin keeps the text, --no-enter, target and JSON format in its retry",
-  emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
-  same(inputArgs, ["input", "reviewer", "/compact", "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
-const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
-check("replacing only the manager instance placeholder keeps the retry refusal on JSON stdout",
-  retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
-  retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+for (const name of ["reviewer", "-reviewer"]) {
+  const emptyInputPin = cotal("input", `--name=${name}`, "--text", "/compact", "--no-enter", "--on", "", "--space", "fifth_missing", "-j");
+  const inputRetry = /`((?:pnpm )?cotal input [^`]+)`/.exec(emptyInputPin.envelope?.error?.message ?? "")?.[1];
+  const inputInstance = "a".repeat(26);
+  const inputWords = inputRetry ? execWords(inputRetry.replace("<instance>", inputInstance)) : [];
+  const inputArgs = inputWords.slice(inputWords.indexOf("input"));
+  const targetAndText = name === "reviewer" ? [name, "/compact"] : ["--name=-reviewer", "--text=/compact"];
+  check(`an empty input pin keeps the text, --no-enter, target and JSON format for ${name}`,
+    emptyInputPin.status === 1 && emptyInputPin.stderr === "" && emptyInputPin.envelope?.error?.code === "USAGE_INVALID" &&
+    same(inputArgs, ["input", ...targetAndText, "--no-enter", "--json", "--space", "fifth_missing", "--on", inputInstance]), shown(emptyInputPin));
+  const retriedInput = inputArgs[0] === "input" ? cotal(...inputArgs) : undefined;
+  check(`replacing only the manager instance placeholder keeps the retry refusal on JSON stdout for ${name}`,
+    retriedInput?.status === 2 && retriedInput.stderr === "" && retriedInput.envelope?.outcome === "refused" &&
+    retriedInput.envelope.error?.code === "TARGET_NOT_FOUND", retriedInput && shown(retriedInput));
+}
 
 const prepared = cotal("space", "create", "opsp", "--root", ".");
 check("fixture: the space is prepared and not started", prepared.status === 0, shown(prepared));
@@ -261,6 +264,13 @@ const emptyPsPin = cotal("ps", "--slots", "--space", "elsewhere", "--json", "--o
 const lookupHint = emptyPsPin.envelope?.error?.message ?? "";
 check("an empty slot pin names the JSON manager lookup and a separate JSON slot retry", emptyPsPin.status === 1
   && lookupHint.includes("`cotal ps --json --space elsewhere`") && lookupHint.includes("`cotal ps --slots --json --space elsewhere --on <instance>`"), shown(emptyPsPin));
+for (const flags of [[], ["--components"]]) {
+  for (const pin of ["", "local.U123"]) {
+    const result = cotal("status", ...flags, "--space", "elsewhere", `--on=${pin}`);
+    check(`${flags.length ? "component" : "infrastructure"} status rejects ${pin ? "a principal" : "an empty pin"} without offering another pin`,
+      result.status === 1 && result.stderr.includes("--on selects a named agent read") && !result.stderr.includes("--on <instance>"), shown(result));
+  }
+}
 const widePsPin = cotal("ps", "--wide", "--plain", "--on", "local.U123");
 check("a roster principal leaves the wide plain view on the pin retry", widePsPin.status === 1
   && widePsPin.stderr.includes("cotal ps --wide --plain --on <instance>"), shown(widePsPin));
@@ -275,6 +285,20 @@ for (const [verb, ...args] of [["stop", "target"], ["attach", "target"], ["statu
 const namedStatusPin = cotal("status", "target", "--space", "elsewhere", "--plain", "--on", "bad");
 check("named status keeps plain output on the manager lookup", namedStatusPin.status === 1 &&
   namedStatusPin.stderr.includes("`cotal ps --plain --space elsewhere`"), shown(namedStatusPin));
+const statusBroker = "nats://127.0.0.1:39200";
+const brokerUser = "demo-user", brokerPassword = "demo-pass";
+const brokerWithUserinfo = `nats://${brokerUser}:${brokerPassword}@127.0.0.1:39200`;
+for (const [server, source] of [[brokerWithUserinfo, "with user info"], [statusBroker, "without user info"]] as const) {
+  for (const [flags, retry] of [[[], "status"], [["target", "--json"], "status target --json"]] as const) {
+    const refused = cotal("status", ...flags, "--on", "", "--server", server);
+    const output = refused.stdout + refused.stderr;
+    const message = refused.envelope?.error?.message ?? refused.stderr;
+    check(`an empty status pin on a broker ${source} keeps the broker in the ${flags.length ? "JSON" : "terminal"} retry without user info`,
+      refused.status === 1 && (!flags.length || refused.envelope?.error?.code === "USAGE_INVALID") &&
+      ["cotal", "pnpm cotal"].some(cli => message.includes(`\`${cli} ${retry} --server ${statusBroker} --on <instance>\``)) &&
+      !output.includes(brokerUser) && !output.includes(brokerPassword), { status: refused.status, code: refused.envelope?.error?.code });
+  }
+}
 const createPin = cotal("persona", "create", "h1", "--prompt", "keep this definition private", "--on", "bad", "--space", "opsp", "--server", "nats://127.0.0.1:39200", "--json");
 check("persona create with a malformed pin tells JSON callers to replace only the original --on value",
   createPin.status === 1 && createPin.envelope?.error?.code === "USAGE_INVALID" &&
@@ -780,6 +804,19 @@ const noVariantResult = (noVariant.envelope as { result?: Preview } | undefined)
 check("direct preview passes connector validation after removing the persona variant",
   noVariant.status === 0 && noVariantResult?.variant === null && noVariantResult.connectorArgumentValidation === "checked"
     && noVariant.envelope?.result?.allocated === false && noVariant.envelope.result.launched === false, shown(noVariant));
+const unsupportedPrompt = previewVariant("--json", "--prompt", "fixture-request");
+check("direct preview refuses an initial prompt the connector cannot deliver without quoting it",
+  unsupportedPrompt.status === 1 && unsupportedPrompt.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedPrompt.envelope.error.message === `${NO_VARIANT_HARNESS} connector does not support an initial prompt (prompt)`
+    && !unsupportedPrompt.stdout.includes("fixture-request"), shown(unsupportedPrompt));
+const supportedPrompt = previewVariant("--json", "--harness", "claude", "--prompt", "fixture-request");
+check("direct preview accepts an initial prompt the connector supports",
+  supportedPrompt.status === 0 && (supportedPrompt.envelope?.result as Preview)?.connectorArgumentValidation === "checked"
+    && supportedPrompt.envelope?.result?.launched === false, shown(supportedPrompt));
+const unsupportedMode = previewVariant("--json", "--mode", "sample=true");
+check("direct preview refuses a mode the connector does not support",
+  unsupportedMode.status === 1 && unsupportedMode.envelope?.error?.code === "USAGE_INVALID"
+    && unsupportedMode.envelope.error.remedy === "omit `--mode`" && unsupportedMode.envelope.target?.path === variantPersona, shown(unsupportedMode));
 const variantFlag = previewVariant("--json", "--variant", "high");
 check("direct preview names only the variant flag when the file has no variant",
   variantFlag.status === 1 && variantFlag.envelope?.error?.remedy === "omit `--variant`", shown(variantFlag));

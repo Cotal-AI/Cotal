@@ -2,9 +2,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isMainThread, Worker } from "node:worker_threads";
+import { isMainThread, Worker, workerData } from "node:worker_threads";
 import {
   acquireLock,
   globalConfigPath,
@@ -192,9 +192,13 @@ const MARKETPLACE = "cotal-mesh";
 
 /** Desktop includes a Code executable even when the person has not installed the terminal CLI. */
 function findClaudeCommand(): string | undefined {
-  const terminal = spawnSync("claude", ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
-  if (terminal.status === 0) return "claude";
-  if ((terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
+  // The wake worker gets the exact harness found by the retained Manager, even when it
+  // is outside the service's inherited PATH. Never fall back if that selected copy fails.
+  const pinned: string | undefined = workerData?.machineWakeClaude;
+  if (pinned !== undefined && !isAbsolute(pinned)) throw new Error("The machine Manager did not provide an absolute Claude Code executable path.");
+  const terminal = spawnSync(pinned ?? "claude", ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
+  if (terminal.status === 0) return pinned ?? "claude";
+  if (pinned !== undefined || (terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
     throw new Error("The installed Claude Code command could not run. Repair it before running `cotal setup`.");
   const config = desktopConfigPath();
   const app = config ? dirname(config) : process.platform === "linux"
@@ -800,7 +804,7 @@ function materializeSkills({ skillsDir, version, stateDir }: ConnectorSkillsSetu
 }
 
 /** Late discovery uses the boot installer without blocking the Manager's other requests. */
-function installMachineWake(cotal: readonly string[]): Promise<string> {
+function installMachineWake(cotal: readonly string[], machineWakeClaude?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(`
       const { parentPort, workerData } = require('node:worker_threads');
@@ -808,7 +812,7 @@ function installMachineWake(cotal: readonly string[]): Promise<string> {
         const result = await claudeSetupProvider.connector.run({ cotal: workerData.cotal, machineHost: true });
         parentPort.postMessage({ result });
       }).catch(error => parentPort.postMessage({ error: error instanceof Error ? error.message : String(error) }));
-    `, { eval: true, workerData: { module: import.meta.url, cotal } });
+    `, { eval: true, workerData: { module: import.meta.url, cotal, machineWakeClaude } });
     worker.once("message", (reply: { result: string } | { error: string }) => {
       if ("error" in reply) reject(new Error(reply.error));
       else resolve(reply.result);
@@ -828,9 +832,9 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
     title: "Install the Claude Code plugin",
     explain: "Installs Cotal messaging for Claude Code, including supported local sessions in Desktop's Code tab. Reopen Claude after setup.",
     context: [DOCS_URL],
-    run({ cotal, signedIn, machineHost }) {
+    run({ cotal, signedIn, machineHost, resolvedBinaries }) {
       if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
-      if (machineHost && isMainThread) return installMachineWake(cotal);
+      if (machineHost && isMainThread) return installMachineWake(cotal, resolvedBinaries?.claude);
       return withPluginLock(() => {
         if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
         assertRegistrationHome();
@@ -890,7 +894,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
           const warnings = refreshInstalls("cotal", current, version!);
           if (promoted !== undefined)
             parts.push(`cotal@${MARKETPLACE} (user scope${promoted ? `, replacing ${promoted} project install${promoted === 1 ? "" : "s"}` : ""})`);
-          parts.push(`cotal@${MARKETPLACE} ${version}; reload plugins or reopen Claude to load it in running sessions`, ...warnings);
+          parts.push(`cotal@${MARKETPLACE} ${version}; start a new Claude Code process to use the updated connector`, ...warnings);
           parts.push(...deferred, registerUserServer(cotal, true));
         }
         if (skillInstalls.length) {

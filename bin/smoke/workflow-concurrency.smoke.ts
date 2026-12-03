@@ -19,6 +19,13 @@
  * is exactly why it needs a static guard: the behaviour it protects cannot be tested on the pull
  * request that changes it.
  *
+ * ONE DELIBERATE EXCEPTION. `docs.yml` keeps a single pending slot on a push to main and queues
+ * only a release. A docs deploy publishes the whole site at its commit, so the newest waiting
+ * deploy covers every push before it, while a queue of one deploy per push cannot keep up on a
+ * day with many merges. The deploy in progress is never cancelled on a push, so main still
+ * completes a build between pushes. The exception is named in `MAIN_SINGLE` with that reason, and
+ * a release of that workflow must still queue.
+ *
  * It also refuses rather than guesses. An expression it does not recognise is a FAILURE, not a skip,
  * because a skip is how a reader turns into a green that means nothing.
  *
@@ -99,12 +106,35 @@ const EXPECTED_PUSH_TO_MAIN = 9;
  *  running side by side; a manual `workflow_dispatch` sweep joins the same queue. */
 const EXPECTED_GROUPED = 7;
 
+/** Workflows whose push to main deliberately keeps the single pending slot, with the reason. Every
+ *  other grouped workflow must resolve to `max` there. A release of these must still resolve to `max`. */
+const MAIN_SINGLE: Record<string, string> = {
+  "docs.yml": "a deploy publishes the whole site at its commit, so the newest waiting deploy covers every earlier push",
+};
+
+/** The events that reach these workflows and the GitHub name each resolves against. */
+const EVENTS = [
+  { label: "pull_request", name: "pull_request" },
+  { label: "push", name: "push" },
+  { label: "release", name: "release" },
+] as const;
+
 /** What a concurrency key can be: absent, a literal, or one of the expressions this repo uses.
  *  `unknown` is deliberately terminal. */
-type Resolved = { kind: "literal"; value: string } | { kind: "byEvent"; pr: string; push: string } | { kind: "unknown"; raw: string };
+type Resolved =
+  | { kind: "literal"; value: string }
+  | { kind: "byEvent"; event: string; then: string; otherwise: string }
+  | { kind: "unknown"; raw: string };
+
+/** The value a resolved key takes for one GitHub event name. Not defined for `unknown`. */
+function valueOn(r: Exclude<Resolved, { kind: "unknown" }>, eventName: string): string {
+  if (r.kind === "literal") return r.value;
+  return eventName === r.event ? r.then : r.otherwise;
+}
 
 /**
- * Evaluate a concurrency value for the two events that reach these workflows.
+ * Evaluate a concurrency value for the events that reach these workflows: a pull request, a push
+ * and a release.
  *
  * Only the forms actually present are understood. Anything else returns `unknown` and fails its
  * cell, which is the point: a future edit that introduces a third form gets a red here instead of
@@ -113,13 +143,12 @@ type Resolved = { kind: "literal"; value: string } | { kind: "byEvent"; pr: stri
 function resolve(raw: string): Resolved {
   const v = raw.trim();
   if (!v.startsWith("${{")) return { kind: "literal", value: v };
-  // `${{ github.event_name == 'pull_request' }}` -> true on PR, false on push.
-  if (/^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*\}\}$/.test(v)) {
-    return { kind: "byEvent", pr: "true", push: "false" };
-  }
-  // `${{ github.event_name == 'pull_request' && 'a' || 'b' }}` -> 'a' on PR, 'b' on push.
-  const m = v.match(/^\$\{\{\s*github\.event_name\s*==\s*'pull_request'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}$/);
-  if (m) return { kind: "byEvent", pr: m[1], push: m[2] };
+  // `${{ github.event_name == 'E' }}` -> true on event E, false on every other.
+  const bare = v.match(/^\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*\}\}$/);
+  if (bare) return { kind: "byEvent", event: bare[1], then: "true", otherwise: "false" };
+  // `${{ github.event_name == 'E' && 'a' || 'b' }}` -> 'a' on event E, 'b' on every other.
+  const m = v.match(/^\$\{\{\s*github\.event_name\s*==\s*'([a-z_]+)'\s*&&\s*'([^']+)'\s*\|\|\s*'([^']+)'\s*\}\}$/);
+  if (m) return { kind: "byEvent", event: m[1], then: m[2], otherwise: m[3] };
   return { kind: "unknown", raw: v };
 }
 
@@ -237,7 +266,18 @@ for (const g of grouped.flatMap((w) => w.groups)) {
   check(`${g.where}: declares \`queue\``, q !== undefined);
   if (!q) continue;
   check(`${g.where}: \`queue\` is a form this check understands`, q.kind !== "unknown", { raw: g.queue });
-  const onPush = q.kind === "literal" ? q.value : q.kind === "byEvent" ? q.push : undefined;
+  const onPush = q.kind === "unknown" ? undefined : valueOn(q, "push");
+  const reason = MAIN_SINGLE[g.where];
+  if (reason !== undefined) {
+    // A named exception: the push keeps one pending slot, and a release still queues in order.
+    const onRelease = q.kind === "unknown" ? undefined : valueOn(q, "release");
+    check(`${g.where}: resolves to \`single\` on a push to main, by design: ${reason} (got ${onPush ?? "unresolvable"})`, onPush === "single");
+    check(`${g.where}: resolves to \`max\` on a release (got ${onRelease ?? "unresolvable"})`, onRelease === "max");
+    const cancel = g.cancel === undefined ? undefined : resolve(g.cancel);
+    const cancelOnPush = g.cancel === undefined ? "false" : cancel?.kind === "unknown" ? undefined : cancel && valueOn(cancel, "push");
+    check(`${g.where}: does not cancel the deploy in progress on a push to main (got ${cancelOnPush ?? "unresolvable"})`, cancelOnPush === "false");
+    continue;
+  }
   check(`${g.where}: resolves to \`max\` on a push to main (got ${onPush ?? "unresolvable"})`, onPush === "max");
 }
 
@@ -254,10 +294,10 @@ for (const g of all.flatMap((w) => w.groups)) {
     check(`${g.where}: both concurrency keys are resolvable`, false, { queue: g.queue, cancel: g.cancel });
     continue;
   }
-  for (const ev of ["pr", "push"] as const) {
-    const qv = q.kind === "literal" ? q.value : q[ev];
-    const cv = c.kind === "literal" ? c.value : c[ev];
-    check(`${g.where}: on ${ev === "pr" ? "pull_request" : "push"}, not (queue=max AND cancel-in-progress=true)`,
+  for (const ev of EVENTS) {
+    const qv = valueOn(q, ev.name);
+    const cv = valueOn(c, ev.name);
+    check(`${g.where}: on ${ev.label}, not (queue=max AND cancel-in-progress=true)`,
       !(qv === "max" && cv === "true"), { queue: qv, cancel: cv });
   }
 }

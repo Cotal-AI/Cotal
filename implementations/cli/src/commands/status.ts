@@ -13,7 +13,7 @@ import {
   type ParsedArgs,
 } from "@cotal-ai/core";
 import {
-  UnreadableConnectorSelection,
+  UnreadableConnectorSelection, retainedConnectorNotes,
   stackRunsUnderOtherHome,
   accountInventory,
   authDir,
@@ -68,12 +68,12 @@ import { agentSkillsSkew } from "../lib/agent-skills.js";
 import { managerHasDeliveryMarker } from "../lib/manager-proc.js";
 import { signedInSpace } from "../lib/conversation-identity.js";
 import { clientStatusRows, connectorHarnesses, connectorStatusRows, machineStatus, recordedWebUrl, webInstalled, type HarnessStatus } from "../lib/status.js";
-import { legacyManagerStopped, statusRuntimeSpace } from "./status-legacy.js";
+import { legacyManagerStopped, statusRuntimeSpace, targetAtFolder, usesRecordedBroker } from "./status-legacy.js";
 import { deliveryResponderState, deliveryRowSuffix, type DeliveryResponderState } from "../lib/delivery-responder.js";
 import { brokerStoreWrite, storeFull } from "../lib/broker-store-health.js";
 import { pidfileState, type PidfileState } from "./down.js";
 import { selectResetTarget } from "./reset-store-apply.js";
-import { displayCmd, serviceHiddenApplicationNames } from "../lib/self-exec.js";
+import { displayCmd, serviceHiddenApplicationNames, serviceWorkflowUpdate } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { readPersonas } from "../lib/personas.js";
 import { defaultPersonaPin, directPersonaPath } from "../lib/spawn-defaults.js";
@@ -168,16 +168,18 @@ export function validateStatusArguments(args: ParsedArgs): void {
   const values = args.values as FlagValues<typeof statusFlags>;
   if (!args.positionals.length && values.components && (values.json || values.plain || values.all))
     throw new CommandFailure("refused", "USAGE_INVALID", "--components checks the selected mesh and writes its own records - it takes no --json, --plain or --all", {
-      remedy: `run ${values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server ? "the same command" : codeSpan(onRerun(`${displayCmd()} status --components`, values, [...(values.wide ? ["--wide"] : []), ...(values.verbose ? ["--verbose"] : [])]))} without --json, --plain or --all`,
+      remedy: values.on !== undefined || values.creds !== undefined
+        ? "remove --json, --plain or --all from the original command without changing its target options. The component check also does not support --on or --creds"
+        : `run ${values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server ? "the same command" : codeSpan(onRerun(`${displayCmd()} status --components`, values, [...(values.wide ? ["--wide"] : []), ...(values.verbose ? ["--verbose"] : [])]))} without --json, --plain or --all`,
     });
   const presentation = presentationOf(values);
   if (args.positionals.length > 1 || args.positionals.length && !args.positionals[0]?.trim())
     throw new CommandFailure("refused", "USAGE_INVALID", "status takes at most one agent name");
   if (args.positionals.length && (args.values.all || args.values.components || args.values.wide || args.values.verbose))
     throw new CommandFailure("refused", "USAGE_INVALID", "a named agent status takes no --all, --components, --wide or --verbose");
-  if (typeof values.on === "string") onInstance(values.on, onRerun("cotal status", values, [...args.positionals, ...(presentation === "rich" ? [] : [`--${presentation}`])]), managerRosterHint(values));
-  if (!args.positionals.length && args.values.on !== undefined)
+  if (!args.positionals.length && values.on !== undefined)
     throw new CommandFailure("refused", "USAGE_INVALID", "--on selects a named agent read, not infrastructure status");
+  if (typeof values.on === "string") onInstance(values.on, onRerun("cotal status", values, [...args.positionals, ...(presentation === "rich" ? [] : [`--${presentation}`])]), managerRosterHint(values));
   if (!args.positionals.length && args.values.creds !== undefined) {
     const space = typeof args.values.space === "string" && args.values.space.trim() ? args.values.space : undefined;
     if (space !== undefined) recordOperationSpace(space);
@@ -186,6 +188,21 @@ export function validateStatusArguments(args: ParsedArgs): void {
       remedy: "remove --creds and its value, then rerun the same command with the remaining arguments unchanged",
     });
   }
+}
+
+/** The connector seed cursor when its last run failed. A cursor that cannot be read is reported as a gap. */
+function readFailedSeed(gaps: Gaps): ReturnType<typeof readCursor> {
+  try {
+    const cursor = readCursor();
+    if (cursor?.failed !== undefined) return cursor;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (!(error instanceof UnreadableConnectorSelection)) {
+      const path = reconcileCursorPath();
+      gaps.add("EXTENSIONS_UNREADABLE", `the connector seed cursor at ${path} could not be read${code ? ` (${code})` : ""}`, { path });
+    }
+  }
+  return undefined;
 }
 
 /** `cotal status` — detailed, read-only diagnostics for the local machine + selected mesh. */
@@ -201,7 +218,7 @@ export async function status(args: ParsedArgs): Promise<void> {
     : [...checks.values()].flatMap(({ entry, check }) => check === "reachable" ? [] : [entry.space]);
   const selected = resolveSelected(cwd, values, offline);
   const gaps = new Gaps();
-  const hints: string[] = [];
+  const hints = [serviceWorkflowUpdate()].filter((hint): hint is string => hint !== undefined);
   // A folder this account cannot read hides everything in it, so that is the one gap reported for it.
   const blocked = folderReadProblem(root);
   if (blocked) {
@@ -211,22 +228,12 @@ export async function status(args: ParsedArgs): Promise<void> {
   // Every command warns about a preferences folder another account could write; status also lists its fix.
   const preferencesFolder = preferencesFolderWarning();
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
-  const machineHints: string[] = [];
+  const machineHints = retainedConnectorNotes();
   const machine = await readMachine(selected, gaps, machineHints);
   hints.push(...machineHints);
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
   const extensions = readExtensions(gaps);
-  let seed: ReturnType<typeof readCursor>;
-  try {
-    const cursor = readCursor();
-    if (cursor?.failed !== undefined) seed = cursor;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (!(error instanceof UnreadableConnectorSelection)) {
-      const path = reconcileCursorPath();
-      gaps.add("EXTENSIONS_UNREADABLE", `the connector seed cursor at ${path} could not be read${code ? ` (${code})` : ""}`, { path });
-    }
-  }
+  const seed = readFailedSeed(gaps);
   const skewedExtensions = extensions.items?.filter((item) => item.package.startsWith("@cotal-ai/") && item.version !== machine.version) ?? [];
   const extensionWarnings: OutputWarning[] = skewedExtensions.length ? [{
     code: "EXTENSION_VERSION_SKEW",
@@ -292,9 +299,10 @@ export async function status(args: ParsedArgs): Promise<void> {
   if (!recovery && !heldRestartBlocked && held && !stackStarting && !folder.stackBlock && !folder.stackUnfinished && unsettledStackOperation(held.root, held.space)) hints.push(`start it with \`cotal up\` in ${held.root}`);
   const services = readOwnedServices(selected, gaps);
   const bootAttempts: StatusResult["bootAttempts"] = blocked ? { root, state: "partial", observedAt: new Date().toISOString(), unsettled: [], additive: [], unreadable: [], elsewhere: [] } : readBootAttempts(root, gaps);
-  const logged = selected.ok ? brokerStoreWrite(selected.target.root, selected.target.space) : undefined;
+  const storeTarget = selected.ok && usesRecordedBroker(selected.target) ? selected.target : undefined;
+  const logged = storeTarget ? brokerStoreWrite(storeTarget.root, storeTarget.space) : undefined;
   // A store write failure holds until the broker restarts, so it is named before a full store.
-  const full = selected.ok && target.resolved && target.storedBytes !== null && logged?.state !== "write-failed" ? storeFull(selected.target.root, selected.target.space, target.storedBytes) : undefined;
+  const full = storeTarget && target.resolved && target.storedBytes !== null && logged?.state !== "write-failed" ? storeFull(storeTarget.root, storeTarget.space, target.storedBytes) : undefined;
   const store = full ?? logged;
   const stackManager = selected.ok ? await readStackManager(selected.target, services) : undefined;
   const outsideStackManager = selected.ok && target.resolved && servedStack(folder, target) && folder.noManager && !folder.managerService && !stackManager
@@ -336,7 +344,7 @@ export async function status(args: ParsedArgs): Promise<void> {
       beyondService: serviceHiddenApplicationNames(),
     }),
   );
-  if (values.components) return printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  if (values.components) return printComponentHealth(selected, preflight, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
   recordPartialStatus(gaps.warnings);
 }
 
@@ -584,8 +592,9 @@ async function readResponderAxis(selected: Selected, preflight: SelectedPrefligh
   if (!selected.ok) return { state: "unknown", leased };
   const target = selected.target;
   if (target.mode === "user") return { state: "unknown", leased };
+  const recordedBroker = usesRecordedBroker(target);
   let holder: string | undefined;
-  try { holder = await expectedDeliveryHolder(target); }
+  try { if (recordedBroker) holder = await expectedDeliveryHolder(target); }
   catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     gaps.add("DELIVERY_CREDENTIAL_UNREADABLE", isCommandFailure(error) && error.remedy ? `${message}; ${error.remedy}` : message, { root: target.root, space: target.space });
@@ -630,6 +639,8 @@ async function readResponderAxis(selected: Selected, preflight: SelectedPrefligh
         async () => { const lease = await ep.readDeliveryLease(0); leased = lease !== undefined; return lease; },
         holder,
       );
+      // Another broker's lease says nothing about the locally recorded Delivery process.
+      if (!recordedBroker) return { state, leased };
       // A daemon killed before it could release shard 0 leaves its ready row, which names this
       // folder's credential, until the bucket TTL removes it. When this folder's delivery pidfile
       // names a process that is gone, that row is the dead daemon's, the same rule `up` waits on.
@@ -735,6 +746,10 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
     return { folder: folder({ state: "none", spaces: [], userAuth: false, error: null }), stackStarting: false };
   }
   const context: LocalProcessContext = { root, space, userAuth: userDisk };
+  // The selected broker's health does not describe this folder's processes unless it serves this scope.
+  const folderTarget = selected.ok && selected.target.space === space && targetAtFolder(root, selected.target) ? selected.target : undefined;
+  const folderResponder = folderTarget ? responder : "unknown";
+  const checkSpace = selected.ok && !folderTarget ? space : undefined;
   const processes: ProcessRow[] = [];
   let nats: PidfileState | undefined;
   for (const component of localProcessSurface().filter((component) => localProcessVisible(component, context)).sort((a, b) => (a.order ?? 50) - (b.order ?? 50))) {
@@ -760,13 +775,13 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
     // endpoint now decides the row; see `managerProcess`.
     if (component.name === "manager") {
       const pinned = verifiedMembers?.find((row) => row.role === "manager");
-      processes.push(pinned ? { name: "manager", state: "running", pid: pinned.pid, detail: "verified from the stack journal; service instance record missing" } : await managerProcess(selected.ok ? selected.target : undefined, state, context.space, gaps));
+      processes.push(pinned ? { name: "manager", state: "running", pid: pinned.pid, detail: "verified from the stack journal; service instance record missing" } : await managerProcess(folderTarget, state, space, gaps));
     }
     // THE #1576 ROW. A live delivery PID is not the fact an operator needs; the responder is.
     // A live pid alone read as `delivery running (pid N)` identically over a bound responder and one
     // that never bound. The detail names which it is, and when unbound it names the CONSEQUENCE
     // rather than a reconcile that has not happened yet.
-    else processes.push(processRow(component.name, state, component.name === "delivery" ? deliveryDetail(state.liveness === "alive", responder) : null));
+    else processes.push(processRow(component.name, state, component.name === "delivery" ? deliveryDetail(state.liveness === "alive", folderResponder, checkSpace) : null));
   }
   // A legacy store can persist after its broker stops. A controller broker has no legacy pidfile.
   // Only its instance record or verified recovery pin can establish that broker's state.
@@ -933,7 +948,7 @@ async function managerProcess(target: MeshTarget | undefined, state: PidfileStat
     gaps.add("MARKER_UNREADABLE", `the manager's delivery-aware marker could not be read: ${(e as Error).message}`, { space, process: "manager" });
   }
   const running = (extra?: string): ProcessRow => ({ name: "manager", state: "running", pid: state.pid ?? null, detail: [...details, ...(extra ? [extra] : [])].join(" · ") });
-  if (!target) return running();
+  if (!target) return running("service unchecked");
   const localId = target.mode === "user" ? localManagerInstanceId(target.root, space) : undefined;
   // A live pid whose instance is not on this root must not take an unpinned answer.
   if (target.mode === "user" && localId === undefined) return running("service unchecked");
@@ -971,8 +986,10 @@ async function managerEndpoint(target: MeshTarget, instanceId?: string): Promise
 async function readStackManager(target: MeshTarget, services: OwnedServiceStatus): Promise<StatusResult["stackManager"]> {
   const row = services.instances?.find((item) => item.definition === STACK_DEFINITION.manager && item.observedProcess === "running");
   if (!row?.pid) return undefined;
+  const unchecked = { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" } as const;
+  if (!usesRecordedBroker(target)) return unchecked;
   const pin = target.mode === "user" ? localManagerInstanceId(target.root, target.space) : row.nativeEndpoint?.instanceId;
-  if (target.mode === "user" && pin === undefined) return { instanceId: row.instanceId, pid: row.pid, endpoint: "unchecked" };
+  if (target.mode === "user" && pin === undefined) return unchecked;
   const suspended = processStopped(row.pid);
   const { endpoint } = await managerEndpoint(target, pin);
   return { instanceId: row.instanceId, pid: row.pid, endpoint, ...(suspended && endpoint === "not-answering" && processStopped(row.pid) ? { suspended: true } : {}) };
@@ -982,6 +999,7 @@ async function readStackManager(target: MeshTarget, services: OwnedServiceStatus
  *  component: while it holds, the mesh cannot spawn, retire or accept a join, and the whole reported
  *  incident is that this read as ordinary. `unknown` names `--components`, because an unchecked axis
  *  must not look like a diagnosis in either direction. */
-function deliveryDetail(live: boolean, responder: DeliveryResponderState): string | null {
-  return deliveryRowSuffix(live, responder, `${displayCmd()} status --components`).replace(/^ · /, "") || null;
+function deliveryDetail(live: boolean, responder: DeliveryResponderState, space?: string): string | null {
+  const scope = space === undefined ? "" : ` --space ${shellWord(space)}`;
+  return deliveryRowSuffix(live, responder, `${displayCmd()} status --components${scope}`).replace(/^ · /, "") || null;
 }

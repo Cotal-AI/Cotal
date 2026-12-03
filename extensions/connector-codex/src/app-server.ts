@@ -111,6 +111,19 @@ const MAX_FINISHED_TURNS = 256;
 /** Sentinel key in the MCP status map meaning "this incarnation is gone". Not a server name. */
 const MCP_DEAD = "\u0000dead";
 
+/** The app-server methods the native controls may send (native.ts): reads only. Each was measured to
+ *  change nothing on codex-cli 0.172.0. `account/read` is sent without a token refresh. */
+export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
+  "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/loaded/list", "thread/items/list", "thread/turns/list",
+  "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list", "model/list",
+]);
+/** How long a native read waits for Codex: the native lane's own bound, so the read is given up
+ *  when the lane gives up on it. */
+export const NATIVE_READ_TIMEOUT_MS = 10_000;
+/** How many native reads one seat has with Codex at once. One owner read sends at most two, and a
+ *  panel opens a few kinds together; a read past the cap is refused before it is sent. */
+export const NATIVE_READS_IN_FLIGHT = 8;
+
 /** Written into the thread at start so a rollout exists on disk for the TUI to resume. It lands
  *  in model-visible history, so it reads as a plain statement of fact rather than an instruction. */
 const PRIMER = "[cotal] This session is a Cotal mesh peer.";
@@ -241,6 +254,8 @@ interface DriverOpts {
   developerInstructions?: string;
   /** Settings `thread/start` applies to the thread, such as an asking launch's approval policy. */
   threadSettings?: Readonly<Record<string, unknown>>;
+  /** A managed thread must be persisted before the host announces recoverable readiness. */
+  requirePrimer?: boolean;
   /** Settings every `turn/start` carries, such as the reasoning summary a reasoningEvents launch
    *  asks for. */
   turnSettings?: Readonly<Record<string, unknown>>;
@@ -278,6 +293,8 @@ export class AppServerDriver extends EventEmitter {
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
   private threadId?: string;
+  private threadBuild?: string;
+  private threadProvider?: string;
   /** Every turn currently running on the thread — OURS and the attached TUI's alike. The
    *  app-server broadcasts turn lifecycle to every client, so with a UI attached this host sees
    *  turns it did not start. A single "the active turn" slot cannot model that: a foreign turn
@@ -371,6 +388,42 @@ export class AppServerDriver extends EventEmitter {
     return this.threadId;
   }
 
+  /** The working directory the thread runs in. */
+  get cwd(): string {
+    return this.opts.cwd;
+  }
+
+  /** One read for the native controls, to this seat's own app-server. Only a method in
+   *  {@link NATIVE_READ_METHODS} is sent, and `account/read` never refreshes a token. An error answer
+   *  throws {@link AppServerRpcError}.
+   *
+   *  A native read is not evidence about the child's health: Codex can be slow to answer one while it
+   *  waits on an MCP startup or the network, in the middle of a turn. So it has its own deadline,
+   *  {@link NATIVE_READ_TIMEOUT_MS}, it never counts toward the consecutive timeouts that kill an
+   *  unresponsive child, and its pending entry goes at the deadline, so a late answer is ignored. At
+   *  most {@link NATIVE_READS_IN_FLIGHT} are with Codex at once. */
+  nativeRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+    if (!NATIVE_READ_METHODS.has(method)) return Promise.reject(new Error(`${method} is not a native read`));
+    if (method === "account/read" && params.refreshToken !== false) return Promise.reject(new Error("account/read is sent without a token refresh"));
+    if (this.nativeInFlight >= NATIVE_READS_IN_FLIGHT) return Promise.reject(new Error(`${NATIVE_READS_IN_FLIGHT} native reads are already in flight`));
+    this.nativeInFlight++;
+    const settle = (): void => { this.nativeInFlight--; };
+    return this.request(method, params, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false }).finally(settle);
+  }
+
+  /** Native reads sent and not yet answered or given up. */
+  private nativeInFlight = 0;
+
+  /** Name the seat's own running thread with `thread/name/set`, the one native write the native
+   *  controls carry out. Any other thread is refused before anything is sent. An error answer throws
+   *  {@link AppServerRpcError} and Codex changed nothing (measured on codex-cli 0.172.0: an empty name
+   *  and an unknown thread are refused with -32600). Like a native read it has the native deadline
+   *  and does not count toward the consecutive timeouts; a rename that timed out may have landed. */
+  async nameThread(threadId: string, name: string): Promise<void> {
+    if (!this.threadId || threadId !== this.threadId) throw new Error("only the seat's own thread is named");
+    await this.request("thread/name/set", { threadId, name }, { timeoutMs: NATIVE_READ_TIMEOUT_MS, counts: false });
+  }
+
   constructor(opts: DriverOpts) {
     super();
     this.opts = opts;
@@ -379,6 +432,29 @@ export class AppServerDriver extends EventEmitter {
 
   get busy(): boolean {
     return this.liveTurns.size > 0;
+  }
+
+  /** A turn start can be waiting for its first notification, or a steer for its final reply. */
+  get turnRequestPending(): boolean {
+    return this.pendingStarts.size > 0 || [...this.pending.values()].some(({ method }) => method === "turn/steer");
+  }
+
+  /** After detaching the TUI, ask Codex about a turn whose start notification may still be in flight. */
+  async confirmIdle(threadId: string): Promise<boolean> {
+    const gen = this.gen;
+    const result = await this.request("thread/read", { threadId, includeTurns: false }, { timeoutMs: 1_000, counts: false }) as
+      { thread?: { id?: string; status?: { type?: string } } } | undefined;
+    return this.isCurrent(gen) && this.thread === threadId && result?.thread?.id === threadId && result.thread.status?.type === "idle";
+  }
+
+  /** Only qualified builds supply the turn summaries used by Checkpoints. */
+  get supportsCheckpoints(): boolean {
+    return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0");
+  }
+
+  /** Only qualified builds supply the loaded direct-worker inventory. */
+  get supportsSubagentTasks(): boolean {
+    return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0");
   }
 
   /** The current turn: prefer ours, otherwise return an externally started turn. The host's
@@ -442,14 +518,17 @@ export class AppServerDriver extends EventEmitter {
     }
   }
 
-  /** Spawn `codex app-server`, initialize, and start the thread. Resolves with the thread id.
+  /** Spawn `codex app-server`, initialize, and start or reopen the thread. Resolves with its id.
    *  Re-callable: the host restarts a crashed app-server in place (same mesh lifecycle). */
-  async start(): Promise<string> {
+  async start(threadId?: string): Promise<string> {
     // Stamp the new incarnation FIRST, synchronously — before any await, and before anything can
     // fail. That is what lets the caller capture its own generation on the very next line and
     // fence every later step against a restart that overtook it.
-    this.generation++;
+    const gen = ++this.generation;
     this.terminal = false;
+    this.threadId = undefined;
+    this.threadBuild = undefined;
+    this.threadProvider = undefined;
     this.mcpStatus.clear();
     // A fresh capability token per incarnation: a restarted app-server invalidates the old one,
     // so a stale TUI (or anything that scraped the previous token) cannot drive the new child.
@@ -520,11 +599,11 @@ export class AppServerDriver extends EventEmitter {
       this.liveTurns.clear();
       this.ownedTurns.clear();
       // Held terminals die with the thread that produced them: the host resets its own delivery
-      // accounting on `closed` and re-drives the un-acked batch into the new thread, so emitting
-      // a boundary for a turn on a dead thread could only close accounting the restart owns.
+      // accounting on `closed` and re-drives the un-acked batch, so emitting a terminal for the
+      // dead incarnation here would race the restart's accounting.
       this.pendingStarts.clear();
       this.buffered = [];
-      this.finishedTurns.clear(); // a new thread cannot reuse this one's turn ids
+      this.finishedTurns.clear();
       // Whoever is awaiting MCP readiness is awaiting THIS child's. Releasing them here (rather
       // than leaving them armed) is what stops the NEXT incarnation's `ready` from resolving a
       // dead generation's continuation, which would run two recovery tails over one host.
@@ -582,38 +661,47 @@ export class AppServerDriver extends EventEmitter {
     })) as { userAgent?: string };
     this.notify("initialized");
     if (init?.userAgent) this.log(`app-server up: ${init.userAgent}`);
-    return this.startThread();
+    return this.openThread(threadId, gen);
   }
 
-  /** Start the thread on the initialized app-server: its settings baseline from the response, the
-   *  owner's model and mode applied again, and the rollout written so the TUI can attach. */
-  private async startThread(): Promise<string> {
-    const started = (await this.request("thread/start", {
+  /** Resume by ID in the seat's CODEX_HOME, without importing a history or supplying a path. */
+  private async openThread(threadId: string | undefined, gen: number): Promise<string> {
+    if (!this.isCurrent(gen)) throw new Error("app-server incarnation ended before opening its thread");
+    const method = threadId === undefined ? "thread/start" : "thread/resume";
+    const started = (await this.request(method, {
+      ...(threadId !== undefined ? { threadId, excludeTurns: true } : {}),
       cwd: this.opts.cwd,
       ...(this.opts.developerInstructions ? { developerInstructions: this.opts.developerInstructions } : {}),
       ...this.opts.threadSettings,
-    })) as { thread?: { id?: string }; model?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; sandbox?: { type?: unknown } };
+    })) as { thread?: { id?: string; cliVersion?: string }; model?: string; modelProvider?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; sandbox?: { type?: unknown } };
     const id = started.thread?.id;
-    if (!id) throw new Error("thread/start returned no thread id");
+    if (typeof id !== "string" || !id.trim()) throw new Error(`${method} returned no thread id`);
+    if (threadId !== undefined && id !== threadId) throw new Error(`thread/resume returned thread ${id}, expected ${threadId}`);
+    if (!this.isCurrent(gen)) throw new Error("app-server incarnation ended while opening its thread");
+    this.threadBuild = started.thread?.cliVersion;
+    this.threadProvider = typeof started.modelProvider === "string" && started.modelProvider ? started.modelProvider : undefined;
     this.threadId = id;
     this.context = undefined;
     this.startedModel = started.model;
     await this.adoptStartedSettings(id, started);
-    // Materialize the thread's rollout file. `thread/start` alone writes NOTHING to disk, and
-    // `thread/resume` (how the TUI attaches) fails with "no rollout found" until something does
-    // — so without this the TUI could not attach until after the agent's first mesh turn.
-    // `thread/inject_items` appends to model-visible history without spending a model call.
+    if (!this.isCurrent(gen)) throw new Error("app-server incarnation ended while configuring its thread");
+    if (threadId === undefined) await this.primeThread(id);
+    this.log(`thread ${id} (model ${started.model ?? "?"})`);
+    return id;
+  }
+
+  /** Materialize a new rollout without a model turn. A managed checkpoint must be resumable even
+   *  before its first turn, and reopening an existing rollout must not add another primer. */
+  private async primeThread(id: string): Promise<void> {
     try {
       await this.request("thread/inject_items", {
         threadId: id,
         items: [{ type: "message", role: "user", content: [{ type: "input_text", text: PRIMER }] }],
       });
     } catch (e) {
-      // Non-fatal: the mesh loop works regardless; only TUI attach before the first turn suffers.
+      if (this.opts.requirePrimer) throw new Error(`could not persist the new Codex thread: ${(e as Error).message}`);
       this.log(`thread priming failed (TUI attach may need one turn first): ${(e as Error).message}`);
     }
-    this.log(`thread ${id} (model ${started.model ?? "?"})`);
-    return id;
   }
 
   /** Dial the child's websocket, presenting the capability token. Rejects (rather than hanging)
@@ -652,16 +740,32 @@ export class AppServerDriver extends EventEmitter {
   /** The owner's last model switch, which outlives the app-server. */
   private selection?: ModelSelection;
 
-  /** Every model this app-server runs, hidden ones included, read page by page from `model/list`. */
-  async listModels(): Promise<CodexModel[]> {
+  /** The provider Codex named when opening this thread, on builds with a qualified native catalog. */
+  get qualifiedModelProvider(): string | undefined {
+    return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0") ? this.threadProvider : undefined;
+  }
+
+  /** A switch validates even hidden models. The owner picker reads only the visible catalog. */
+  async listModels(browse?: { provider: string; signal: AbortSignal }): Promise<CodexModel[]> {
     const models: CodexModel[] = [];
+    const seen = new Set<string>();
+    const gen = this.gen;
+    const modelProvider = browse?.provider ?? this.qualifiedModelProvider;
     let cursor: string | undefined;
     do {
-      const page = (await this.request("model/list", { includeHidden: true, ...(cursor ? { cursor } : {}) })) as { data?: CodexModel[]; nextCursor?: string | null } | undefined;
-      if (!Array.isArray(page?.data)) throw new Error("model/list answered with no data list");
+      browse?.signal.throwIfAborted();
+      if (!this.isCurrent(gen)) throw new Error("the Codex app-server changed");
+      const params = { includeHidden: !browse, ...(modelProvider ? { modelProvider } : {}), ...(cursor ? { cursor } : {}), ...(browse ? { limit: 32 } : {}) };
+      const page = (await (browse ? this.nativeRequest("model/list", params) : this.request("model/list", params))) as
+        { data?: CodexModel[]; nextCursor?: string | null } | undefined;
+      if (!Array.isArray(page?.data) || (browse && page.data.length > 32)) throw new Error("invalid Codex model page");
       models.push(...page.data);
       cursor = page.nextCursor ?? undefined;
+      if (cursor && (typeof cursor !== "string" || seen.has(cursor) || (browse && seen.size >= 31)))
+        throw new Error("invalid Codex model continuation");
+      if (cursor) seen.add(cursor);
     } while (cursor);
+    if (!this.isCurrent(gen)) throw new Error("the Codex app-server changed");
     return models;
   }
 
@@ -956,8 +1060,12 @@ export class AppServerDriver extends EventEmitter {
 
   private consecutiveTimeouts = 0;
 
-  private request(method: string, params?: Record<string, unknown>): Promise<unknown> {
+  /** Send one request. `timeoutMs` is its deadline, {@link REQUEST_TIMEOUT_MS} by default. A request
+   *  that `counts` (the default) and times out adds to the consecutive timeouts that kill a child
+   *  that stopped answering; one that does not count only rejects. */
+  private request(method: string, params?: Record<string, unknown>, o: { timeoutMs?: number; counts?: boolean } = {}): Promise<unknown> {
     const id = this.nextId++;
+    const timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
     return new Promise<unknown>((resolve, reject) => {
       if (!this.writeLine({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) }))
         return reject(new Error("app-server not running"));
@@ -965,14 +1073,15 @@ export class AppServerDriver extends EventEmitter {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         if (this.pendingStarts.delete(id)) this.releaseBuffered(); // a start that never answers can hold nothing
+        if (o.counts === false) return reject(new Error(`${method} timed out after ${timeoutMs}ms`));
         this.consecutiveTimeouts++;
-        this.log(`request ${method} timed out (${REQUEST_TIMEOUT_MS}ms, ${this.consecutiveTimeouts} consecutive)`);
+        this.log(`request ${method} timed out (${timeoutMs}ms, ${this.consecutiveTimeouts} consecutive)`);
         if (this.consecutiveTimeouts >= FATAL_CONSECUTIVE_TIMEOUTS) {
           this.log("app-server unresponsive — killing it so the host can exit and redeliver");
           this.child?.kill("SIGKILL"); // the exit finalizer rejects the rest + emits closed
         }
-        reject(new Error(`${method} timed out after ${REQUEST_TIMEOUT_MS}ms`));
-      }, REQUEST_TIMEOUT_MS);
+        reject(new Error(`${method} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
       timer.unref?.();
       this.pending.set(id, { resolve, reject, method, timer });
     });
@@ -1110,6 +1219,8 @@ export class AppServerDriver extends EventEmitter {
   }
 
   private onNotification(method: string, params: Record<string, unknown>): void {
+    // The native controls hear every notification and pick the ones that change a view (native.ts).
+    this.emit("native", method, params);
     switch (method) {
       case "turn/started": {
         const turn = params.turn as { id?: string } | undefined;
@@ -1153,6 +1264,7 @@ export class AppServerDriver extends EventEmitter {
       case "mcpServer/startupStatus/updated": {
         const name = typeof params.name === "string" ? params.name : undefined;
         if (!name) return;
+        if (typeof params.threadId === "string" && this.threadId && params.threadId !== this.threadId) return;
         const status = String(params.status ?? "");
         const error = params.error == null ? undefined : String(params.error);
         this.mcpStatus.set(name, { status, error });

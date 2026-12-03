@@ -6,7 +6,7 @@ import { type ChildProcess } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { drainAndClose } from "@cotal-ai/core";
-import { isConnectRefusal, spaceFromSegment } from "@cotal-ai/workspace";
+import { isConnectRefusal, spaceFromSegment, workflowUpdateWait } from "@cotal-ai/workspace";
 import { managerCleanupFile } from "./manager-cleanup.js";
 import type { Live, ProbeSession } from "./manager.js";
 
@@ -40,8 +40,13 @@ export interface HostedManagerChildrenDeps {
   notify: () => void;
 }
 
+export class HostedWorkflowsActive extends Error {
+  constructor(readonly space: string, readonly runId?: string) { super(workflowUpdateWait(space, runId)); }
+}
+
+export type HostedGenerationWork = { seats: number; workflowsActive: boolean; runId?: string };
 export interface HostedManagerChildren {
-  generationCall: (child: ChildProcess, attemptId: string, op: "inspect" | "prepare" | "abort") => Promise<number | undefined>;
+  generationCall: (child: ChildProcess, attemptId: string, op: "inspect" | "hold-workflows" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
   stopChild: (l: Live) => Promise<void>;
@@ -51,22 +56,30 @@ export interface HostedManagerChildren {
 /** The child-control helpers over one daemon's hosted Managers. Bodies read their deps by the closure's names. */
 export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedManagerChildren {
   const { home, notify } = deps;
-  const generationCall = (child: ChildProcess, attemptId: string, op: "inspect" | "prepare" | "abort") => new Promise<number | undefined>((resolve, reject) => {
+  const generationCall: HostedManagerChildren["generationCall"] = (child, attemptId, op) => new Promise((resolve, reject) => {
     if (child.exitCode !== null || child.signalCode !== null) { resolve(undefined); return; }
     const finish = (error?: Error) => {
       clearTimeout(timer);
       child.off("message", receive);
-      error ? reject(error) : resolve(seats);
+      error ? reject(error) : resolve(work);
     };
     const receive = (raw: unknown) => {
-      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown } | null;
+      const frame = raw as { kind?: unknown; attemptId?: unknown; op?: unknown; ok?: unknown; seats?: unknown; runId?: unknown } | null;
       if (frame?.kind === "machine-generation-result" && frame.attemptId === attemptId && frame.op === op) {
-        if (op === "inspect" && (!Number.isSafeInteger(frame.seats) || Number(frame.seats) < 0)) { finish(new Error("hosted Manager did not confirm its seat count")); return; }
-        seats = op === "inspect" ? Number(frame.seats) : undefined;
+        // A confirmed seat count with ok:false identifies workflow work, not an unreadable fence.
+        const seats = typeof frame.seats === "number" && Number.isSafeInteger(frame.seats) && frame.seats >= 0 ? frame.seats : undefined;
+        const runId = typeof frame.runId === "string" && /^run-[a-f0-9]{32}$/.test(frame.runId) ? frame.runId : undefined;
+        if (op === "inspect") {
+          if (seats === undefined || typeof frame.ok !== "boolean") { finish(new Error("hosted Manager did not confirm its seat count")); return; }
+          work = { seats, workflowsActive: !frame.ok, runId };
+          finish();
+          return;
+        }
+        if ((op === "prepare" || op === "hold-workflows") && frame.ok === false && seats !== undefined) { work = { seats, workflowsActive: true, runId }; finish(); return; }
         finish(frame.ok === true ? undefined : new Error("hosted Manager still holds seats or cannot confirm an idle preservation fence"));
       }
     };
-    let seats: number | undefined;
+    let work: HostedGenerationWork | undefined;
     const timer = setTimeout(() => finish(new Error("hosted Manager did not confirm the generation request; retrying without stopping it")), 10_000);
     child.on("message", receive);
     child.send({ kind: "machine-generation", attemptId, op }, (error) => { if (error) finish(new Error("hosted Manager parent channel is unavailable")); });
@@ -93,7 +106,7 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     // parent IPC before disconnecting, then allow five seconds per seat, capped at one minute.
     let seats: number | undefined;
     if (child.connected) {
-      try { seats = await generationCall(child, randomUUID(), "inspect"); }
+      try { seats = (await generationCall(child, randomUUID(), "inspect"))?.seats; }
       catch { /* Unknown inventory receives the ceiling, never an assumed empty inventory. */ }
     }
     const graceMs = seats === undefined ? 60_000 : Math.min(60_000, 15_000 + seats * 5000);

@@ -1,5 +1,5 @@
 /**
- * The node-free half of the `agent` endpoint, revision 10 (SPEC 13.22): its command names, bounds,
+ * The node-free half of the `agent` endpoint, revision 11 (SPEC 13.22): its command names, bounds,
  * types, closed schemas as data and command rows, and the Web Crypto prompt digest. A browser loads
  * this module through `@cotal-ai/core/agent-contract`, so it imports nothing that needs Node, and it
  * computes no digest when it loads. `agent-endpoint.ts` re-exports all of it beside the compiled
@@ -12,10 +12,16 @@
 import { DIGEST_PREFIX, canonicalJson } from "./canonical-json.js";
 import { MAX_NAME_LENGTH, assertValidName } from "./resolve.js";
 import type { PrincipalAuthority } from "./endpoint-subjects.js";
+import {
+  AGENT_NATIVE_ACTION_INPUT_SCHEMA, AGENT_NATIVE_ACTION_OUTPUT_SCHEMA, AGENT_NATIVE_ACTION_STATE_INPUT_SCHEMA, AGENT_NATIVE_ACTION_STATE_OUTPUT_SCHEMA,
+  AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA,
+} from "./agent-native-schema.js";
+
+export * from "./agent-native-schema.js";
 
 export const AGENT_ENDPOINT = "agent";
 export const AGENT_CLUSTER_URN = "ai.cotal.agent";
-export const AGENT_CLUSTER_REVISION = 10;
+export const AGENT_CLUSTER_REVISION = 12;
 
 export const AGENT_CMD_PROMPTS = "prompts";
 export const AGENT_CMD_PROMPT = "prompt";
@@ -35,6 +41,10 @@ export const AGENT_CMD_SENT_ITEM = "sent-item";
 export const AGENT_CMD_STEER = "steer";
 export const AGENT_CMD_OPTIONS = "options";
 export const AGENT_CMD_SET_OPTION = "set-option";
+export const AGENT_CMD_NATIVE_CONTROLS = "native-controls";
+export const AGENT_CMD_NATIVE_ACTION = "native-action";
+export const AGENT_CMD_NATIVE_ACTION_STATE = "native-action-state";
+export const AGENT_CMD_MODEL_CHOICES = "model-choices";
 
 /** An `options` reply lists at most this many settings, and a select offers at most this many choices. */
 export const AGENT_OPTIONS_MAX = 16;
@@ -67,6 +77,10 @@ export const AGENT_TURN_IMAGES_MAX = 16;
 export const AGENT_MODEL_ID_MAX = 256;
 /** A `set-model` variant is at most this many characters. */
 export const AGENT_MODEL_VARIANT_MAX = 64;
+/** The model and variant limits of one `model-choices` reply. */
+export const AGENT_MODEL_CHOICES_MAX = 32;
+export const AGENT_MODEL_CHOICE_VARIANTS_MAX = 16;
+export const AGENT_MODEL_CHOICES_REPLY_MAX_BYTES = 192 * 1024;
 /** The image types a `turn` carries. */
 export const AGENT_TURN_IMAGE_TYPES = Object.freeze(["image/png", "image/jpeg", "image/gif", "image/webp"] as const);
 /** The read-back store keeps at most this many items, and `sent` lists all of them (SPEC 13.22). */
@@ -327,6 +341,24 @@ export interface SetModelInput {
 export interface SetModelOutput {
   model: string;
   variant?: string;
+}
+
+/** An optional case-insensitive substring of a model ID; leading and trailing spaces are ignored. */
+export interface ModelChoicesInput {
+  query?: string;
+}
+
+/** A selectable model and its explicit variants. An empty list still permits the model default. */
+export interface ModelChoice {
+  model: string;
+  variants: string[];
+}
+
+/** A bounded answer from the addressed runtime; refine the search when `more` is true. */
+export interface ModelChoicesOutput {
+  runtime: { id: string; startedAt: number };
+  items: ModelChoice[];
+  more: boolean;
 }
 
 /** What `set-name` takes and answers: the display name, which the answer gives as the card now
@@ -677,6 +709,17 @@ export const AGENT_USAGE_OUTPUT_SCHEMA = deepFreeze({
 });
 
 const RUNTIME = closed(["id", "startedAt"], { id: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" }, startedAt: uint });
+export const AGENT_MODEL_CHOICES_INPUT_SCHEMA = deepFreeze(closed([], {
+  query: { type: "string", pattern: `^[^\\p{C}\\u2028\\u2029]{0,${AGENT_MODEL_ID_MAX}}$` },
+}));
+export const AGENT_MODEL_CHOICES_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "items", "more"], {
+  runtime: RUNTIME,
+  items: { type: "array", maxItems: AGENT_MODEL_CHOICES_MAX, items: closed(["model", "variants"], {
+    model: MODEL_ID,
+    variants: { type: "array", maxItems: AGENT_MODEL_CHOICE_VARIANTS_MAX, items: MODEL_VARIANT },
+  }) },
+  more: { type: "boolean" },
+}));
 const RUN_TOKEN = { type: "string", pattern: `^[^\\s\\p{C}]{1,${AGENT_SENT_RUN_ID_MAX}}$` };
 const SENT_RUN = closed(["threadId", "runId"], { threadId: RUN_TOKEN, runId: RUN_TOKEN, messageId: RUN_TOKEN });
 const SENT_PREVIEW = { type: "string", minLength: 1, maxLength: AGENT_SENT_PREVIEW_MAX };
@@ -767,12 +810,8 @@ export const AGENT_SET_OPTION_OUTPUT_SCHEMA = deepFreeze(closed(["runtime", "seq
   runtime: RUNTIME, seq: uint, written: SETTING_ID, options: OPTION_LIST, unlisted: UNLISTED,
 }));
 
-/** The command rows of revision 10. Every command is untargeted. The prompt commands admit both
- *  authority words; `commands`, `command`, `command-cancel`, `command-state`, `interrupt`,
- *  `set-name`, `turn`, `usage`, `set-model`, `set-label`, `sent`, `sent-item`, `steer`, `options` and
- *  `set-option` admit `owner` only, so only the owner's interactive session runs an agent's commands,
- *  gives it a turn, steers its turn, stops its turn, reads its usage, switches its model, reads or
- *  changes its settings, renames it, labels it or reads back what it sent. */
+/** The command rows of revision 12. Every command is untargeted. Only the prompt commands admit
+ *  both authority words. All other commands are for the owner's interactive session. */
 export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_PROMPTS, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPTS_INPUT_SCHEMA, output: AGENT_PROMPTS_OUTPUT_SCHEMA },
   { name: AGENT_CMD_PROMPT, capability: "agent.prompts.read", authorities: ["owner", "grant"], input: AGENT_PROMPT_INPUT_SCHEMA, output: AGENT_PROMPT_OUTPUT_SCHEMA },
@@ -792,4 +831,8 @@ export const AGENT_COMMANDS = deepFreeze([
   { name: AGENT_CMD_STEER, capability: "agent.turn.steer", authorities: ["owner"], input: AGENT_STEER_INPUT_SCHEMA, output: AGENT_STEER_OUTPUT_SCHEMA },
   { name: AGENT_CMD_OPTIONS, capability: "agent.options.read", authorities: ["owner"], input: AGENT_OPTIONS_INPUT_SCHEMA, output: AGENT_OPTIONS_OUTPUT_SCHEMA },
   { name: AGENT_CMD_SET_OPTION, capability: "agent.options.write", authorities: ["owner"], input: AGENT_SET_OPTION_INPUT_SCHEMA, output: AGENT_SET_OPTION_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_NATIVE_CONTROLS, capability: "agent.native.read", authorities: ["owner"], input: AGENT_NATIVE_CONTROLS_INPUT_SCHEMA, output: AGENT_NATIVE_CONTROLS_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_NATIVE_ACTION, capability: "agent.native.write", authorities: ["owner"], input: AGENT_NATIVE_ACTION_INPUT_SCHEMA, output: AGENT_NATIVE_ACTION_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_NATIVE_ACTION_STATE, capability: "agent.native.read", authorities: ["owner"], input: AGENT_NATIVE_ACTION_STATE_INPUT_SCHEMA, output: AGENT_NATIVE_ACTION_STATE_OUTPUT_SCHEMA },
+  { name: AGENT_CMD_MODEL_CHOICES, capability: "agent.model.read", authorities: ["owner"], input: AGENT_MODEL_CHOICES_INPUT_SCHEMA, output: AGENT_MODEL_CHOICES_OUTPUT_SCHEMA },
 ].map((row) => ({ ...row, targeted: false, authorities: row.authorities as PrincipalAuthority[] })));

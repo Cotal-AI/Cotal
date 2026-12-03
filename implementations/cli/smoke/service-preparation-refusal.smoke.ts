@@ -85,7 +85,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createSpaceAuth } from "@cotal-ai/core";
 import { createSuite, freePort } from "@cotal-ai/smoke-kit";
-import { authDir, loopbackListeners, recordMesh, saveSpaceAuth, spaceKey } from "@cotal-ai/workspace";
+import { authDir, loopbackListeners, recordMesh, saveSpaceAuth, spaceKey, userAuthStateDir } from "@cotal-ai/workspace";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 const LINEAR = join(import.meta.dirname, "..", "..", "linear", "dist", "index.js");
@@ -116,6 +116,24 @@ const run = (args: string[], extra: NodeJS.ProcessEnv = {}) => {
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, envelope };
 };
 const shown = (r: ReturnType<typeof run>) => ({ status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 600) });
+
+{
+  const project = mkdtempSync(join(home, "login-project-")), localHome = mkdtempSync(join(home, "login-home-"));
+  const local = { COTAL_HOME: localHome }, space = "login-read";
+  const prep = run(["space", "create", space, "--root", project], local);
+  check("prepare the isolated Manager login fixture", prep.status === 0, shown(prep));
+  const dir = userAuthStateDir(project, space), idp = "http://127.0.0.1:8000/auth";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(dir, "idp.json"), JSON.stringify({ ver: 1, url: idp, issuer: idp, audience: space, jwksUri: `${idp}/jwks` }), { mode: 0o600, flag: "wx" });
+  const words = ["manager", "start", "--space", space, "--dry-run", "--json"];
+  const absent = run(words, local);
+  check("an absent login still names the pinned provider", absent.status === 2 && absent.envelope?.error?.remedy?.includes(`cotal login --idp ${idp}`) === true);
+  const cache = join(localHome, "idp-sessions.json");
+  writeFileSync(cache, "{", { mode: 0o600, flag: "wx" });
+  const broken = run(words, local), error = broken.envelope?.error;
+  check("a damaged login cache still refuses the Manager start and remains unchanged", broken.status === 2 && error?.code === "AUTH_REQUIRED" && error.message.includes("could not be read") && readFileSync(cache, "utf8") === "{");
+  check("unreadable login state calls for a local read repair before the original retry", error?.remedy?.includes("readable") === true && !error.remedy.includes("cotal login") && error.remedy.includes(words.join(" ")));
+}
 
 const created = run(["space", "create", "b1", "--root", root]);
 check("rig: the space is prepared and not started", created.status === 0, shown(created));
@@ -566,7 +584,11 @@ if (process.platform === "linux") {
   writeFileSync(file, definition(join(dir, "nosuch.sh")));
   const missingAdd = run(["service", "add", "moved", "--file", file, "--space", "b1"]);
   check("add of an executable that does not exist refuses DEPENDENCY_UNAVAILABLE, exit 2, naming it and the field to correct",
-    unavailable(missingAdd, `the declared executable ${join(dir, "nosuch.sh")} does not exist`, "correct launch.executable in the definition, then run the command again"), shown(missingAdd));
+    unavailable(missingAdd, `the declared executable ${join(dir, "nosuch.sh")} does not exist`, "correct the program path in --exec or launch.executable in the definition file, then run the command again"), shown(missingAdd));
+  for (const [program, cwd, option] of [[join(dir, "nosuch.sh"), work, "--exec"], [script, join(dir, "nosuch-dir"), "--cwd"]] as const) {
+    const missing = run(["service", "add", "moved", "--exec", JSON.stringify(program), "--cwd", cwd, "--space", "b1"]);
+    check(`a missing path supplied on the command line names ${option} as the correction`, missing.status === 2 && missing.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && missing.envelope.error.remedy?.includes(option) === true, shown(missing));
+  }
   writeFileSync(file, definition(script));
   check("rig: the definition is saved", run(["service", "add", "moved", "--file", file, "--space", "b1"]).status === 0);
   renameSync(script, `${script}.moved`);

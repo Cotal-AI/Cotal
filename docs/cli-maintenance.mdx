@@ -41,8 +41,12 @@ then restart with the original start command. Stopping ends the listed seats.
 For empty Managers hosted by the machine daemon, `cotal update --self` acquires a caller-owned
 admission fence for the restart. If a seat starts after the custody report, the staged updater can
 publish the new software but defers daemon activation and leaves the seat running. Run
-`cotal update` after the seats exit to activate the installed release. An in-place replacement still
-requires an empty Manager. If verification fails after deferred activation, the
+`cotal update` after the seats exit to activate the installed release. A hosted workflow run also
+defers activation, without asking to stop agents. On a recorded service, a workflow-only deferral
+retries automatically when all runs and seats are idle. `cotal daemon status` names the blocking run
+and space, even if a checkpoint can hold activation for days. An in-place update returns successfully
+without installing while a hosted run is active. Retry `cotal update --self` after it finishes.
+If verification fails after deferred activation, the
 updater restores the previous release without restarting the daemon. Existing seats keep running,
 and the same Manager can accept new work after reconciliation.
 
@@ -57,6 +61,23 @@ reports that repair is needed.
 On Linux, when `cotal update --self` finds no newer CLI version and proves the installed package closure
 current, it skips package replacement, full connector reconciliation, and the running Manager continuity
 check. It does not restart a running daemon.
+A prefix that was seeded and still has packages installed is not current when `extensions.json` is
+missing. The same is true when the packages are gone but `package-lock.json` remains.
+`cotal version`, `cotal update --check`, and `cotal ext list` say the inventory is missing
+and name `cotal ext seed --repair`.
+`cotal up` and `cotal backup restore` print that hint and continue when only the inventory is missing.
+An older CLI still refuses a newer seed store.
+Plain `cotal update` and `cotal update --self` rebuild the inventory.
+Self-update registers the built-in packages that are still on disk, or writes an empty
+inventory when none remain, and names a real `@cotal-ai` directory left on disk without a
+registration. Register one again with `cotal ext add` and its original spec.
+`cotal ext remove` says an unregistered extension package is not registered and leaves its
+files only when the extensions prefix lists that package as its own dependency.
+A dependency of one of those packages, such as `zod`, keeps the answer it has when the
+package is absent.
+An ordinary command that still reconciles, such as `cotal space forget`, prints the repair hint,
+returns its own result and does not rebuild the inventory. Reads such as `cotal ext list` do not
+rebuild it either. A prefix that was never seeded, and an empty prefix, are unchanged.
 A manual `cotal update --self` also repairs a complete Codex marketplace moved into the current
 Cotal home when Codex still points to the missing old path. Run `cotal update` to refresh other
 harness integrations. If the package closure needs repair, the usual continuity guards still apply.
@@ -325,6 +346,20 @@ current boot continues to block the replacement.
 
 ## manager [#manager]
 
+### Change the slot limit without a restart [#manager-set]
+
+Run `cotal manager set --max-agents <n>` to save a new limit on a running Manager in an
+authenticated space. The value is a whole number from 1 to 120. Use `--space <space>` to select
+the space and `--instance <id>` to select one full Manager instance ID. Without an instance pin,
+the command selects the Manager recorded in the root or the single Manager selected by your
+user-auth grant. Only the space owner for a local Manager or the hosted Manager's owner with
+administrative authority can change the limit.
+
+The new value applies to the next spawn and persists across a restart. Lowering it leaves all
+running seats in place. New spawns are refused while the Manager's occupied slots meet or exceed
+the limit. A corrupt or unreadable setting is refused without changing the saved or running value.
+This command does not change `--seat-cap` or `--max-sessions`.
+
 ```bash
 cotal manager start [--runtime <name>] [--roster <file>] [--name <name>] [--launch <file> --launch-sha256 <digest>] [--idle-exit <seconds>] [--foreground] [--dry-run] [--space <s>]
 cotal manager stop [--with-agents] [--yes|--dry-run] [--space <s>]
@@ -335,6 +370,7 @@ cotal manager install [--dry-run] [--space <s>]
 cotal manager uninstall [--yes|--dry-run] [--space <s>]
 cotal manager reconcile ...
 cotal manager seats [--drain]
+cotal manager set --max-agents <n> [--space <s>] [--instance <id>] [--json|--plain]
 ```
 
 The manager starts and keeps your agents running. `cotal up` starts one with the rest of the stack;
@@ -342,7 +378,7 @@ The manager starts and keeps your agents running. `cotal up` starts one with the
 selected, with the `pty` runtime and the broker the space is registered at. Nothing has to be added
 first, and no other service is started for it. `mgr` is an alias.
 
-`cotal manager <verb>` is `cotal service <verb> manager`: every [`service`](cli-services.mdx#service) rule applies,
+The lifecycle verbs use `cotal service <verb> manager`: every [`service`](cli-services.mdx#service) rule applies,
 and its flags and the manager preset's options (`--runtime`, `--roster`, `--name`, `--server`,
 `--console-port`, `--console-host`, `--ws-port`, `--max-sessions`, `--launch`, `--launch-sha256`) are
 taken on the line. Pass both launch flags together: `--launch` takes the absolute path to an
@@ -376,7 +412,8 @@ as `cotal up` does for its manager. On a user-auth space registered here from an
 need your sign-in. Before anything is saved, stopped or launched, they confirm the sign-in with its
 IdP. Without one, or when the IdP rejects it because it expired or was revoked, they refuse
 `AUTH_REQUIRED` (exit 2). After signing in with `cotal login --idp <base>`, retry the original
-command. The printed retry keeps an explicit space, dry run and output format. If you supplied
+command. If the local sign-in state could not be read, check that the sign-in cache and the space's
+authentication records are readable and valid before retrying. The printed retry keeps an explicit space, dry run and output format. If you supplied
 an instance or launch settings, the advice asks you to repeat your original options. A
 refused `restart` leaves a running manager as it was and says the running manager was left
 running. Any other failure of that check, such as an IdP that does not answer, is left to the start.

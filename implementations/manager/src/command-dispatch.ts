@@ -13,6 +13,7 @@ import { listHarnessCommands } from "./harness-commands.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 import type { ManagerParts } from "./manager-parts.js";
+import { authorizeManagerLimitChange, setManagerLimits } from "./manager-limits.js";
 
 export function participantKey(owner: string, actor: string, uid: string): string {
   return `${owner}.${actor}.${uid}`;
@@ -22,6 +23,7 @@ export function participantKey(owner: string, actor: string, uid: string): strin
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface CommandDispatchDeps {
   agents: () => Manager["agents"];
+  occupancy: () => ReturnType<Manager["occupancy"]>;
   participants: () => Manager["participants"];
   resumeRequired: () => Manager["resumeRequired"];
   runHosting: () => Manager["runHosting"];
@@ -77,6 +79,7 @@ export interface CommandDispatchDeps {
 export function commandDispatchDeps(m: Manager): CommandDispatchDeps {
   return {
     agents: () => m["agents"],
+    occupancy: () => m["occupancy"](),
     participants: () => m["participants"],
     resumeRequired: () => m["resumeRequired"],
     runHosting: () => m["runHosting"],
@@ -136,7 +139,7 @@ function spawnArgs(ctx: EpServeContext): Record<string, unknown> {
 
 /** The typed manager command table, the control admission both doors share, and the admin reach it reads. */
 export class CommandDispatch {
-  constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
+  constructor(private readonly config: Readonly<ManagerConfig> & Pick<ManagerConfig, "maxAgents" | "maxAgentsWarning">, private readonly deps: CommandDispatchDeps, private readonly parts: Pick<ManagerParts, "connectorInventory" | "goalWriter" | "harnessResolution" | "personaCatalog" | "seatLaunch" | "seatStop">, private readonly state: ManagerStartState) {}
 
   // The Manager members these bodies read, under their Manager names. Each reads through its dep at
   // use, so a field the Manager assigns later is current and a method a test replaces on the Manager
@@ -263,6 +266,23 @@ export class CommandDispatch {
     return true;
   }
 
+  private serveStatus(ctx: EpServeContext) {
+    return this.serveObservation(ctx, async () => {
+      // Only a shared local Manager narrows the count by owner.
+      const ownerFilter = this.remoteAuthority ? undefined : await this.psOwnerFilter(ctx.subject.caller, false);
+      await this.parts.connectorInventory.refreshConnectors(undefined, false, true);
+      // Report current inventory without waiting for an install.
+      return this.managerStatusData(ownerFilter, !this.resumeRequired);
+    });
+  }
+
+  private serveSetLimits(ctx: EpServeContext, maxAgents: unknown) {
+    return this.serveGated(ctx, async () => {
+      await authorizeManagerLimitChange(this.config, this.auth, ctx);
+      return setManagerLimits(this.config, maxAgents, this.deps.occupancy().used);
+    });
+  }
+
   /** The v0.4 typed command table: every ordinary handler runs the SHARED
    *  admission chokepoint ({@link serveGated}) and then delegates to the SAME op core the ctl
    *  door dispatches (one core, two thin doors). The resume/preservation family
@@ -320,14 +340,8 @@ export class CommandDispatch {
     };
     return managerCommandDefs({
       vitals: (ctx) => this.serveGated(ctx, () => measureManagerVitals()),
-      // A remote Manager files every seat under its own owner, so only a user mesh's shared local
-      // Manager narrows the count, and status never waits on a remote admin check.
-      status: (ctx) => this.serveObservation(ctx, async () => {
-        const ownerFilter = this.remoteAuthority ? undefined : await this.psOwnerFilter(ctx.subject.caller, false);
-        // The daemon's status deadline is shorter than an install. Report the current inventory
-        // without waiting for the install, which has its own lifecycle admission below.
-        return this.managerStatusData(ownerFilter, !this.resumeRequired);
-      }),
+      setLimits: (ctx) => this.serveSetLimits(ctx, args(ctx).maxAgents),
+      status: (ctx) => this.serveStatus(ctx),
       ps: (ctx) => this.serveGated(ctx, async () => this.list(await this.psOwnerFilter(ctx.subject.caller, false))),
       inspect: (ctx) => this.serveGated(ctx, async () => {
         const name = String(args(ctx).name ?? "").trim();
@@ -413,6 +427,7 @@ export class CommandDispatch {
       listDir: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.listSpawnDirectory(args(ctx))),
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
+      harnessSessions: (ctx) => this.serveGated(ctx, () => this.serveHarnessSessions(ctx)),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);
@@ -558,6 +573,12 @@ export class CommandDispatch {
         return this.transcripts.receive(args(ctx) as unknown as TranscriptReceiveInput);
       })),
     });
+  }
+
+  /** `harness-sessions`, for the caller the broker authenticated. NONE serves no host. */
+  private serveHarnessSessions(ctx: EpServeContext): ReturnType<ManagerParts["seatLaunch"]["harnessSessions"]["list"]> {
+    if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+    return this.parts.seatLaunch.harnessSessions.list((ctx.request.args ?? {}) as Record<string, unknown>, ctx.subject.caller);
   }
 
   /** Self-despawn (P2b): stop the managed agent whose id == the authenticated caller. The

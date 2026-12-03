@@ -1,12 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { assertRecordIdentity, CommandFailure, protectedLocalDirectory } from "@cotal-ai/workspace";
-import type { ServiceInstance } from "./service-instances.js";
+import { observeServiceProcess, type ServiceInstance } from "./service-instances.js";
 import type { serviceSupervisorProjection } from "./service-supervision.js";
 
 type RecordedSupervisor = ReturnType<typeof serviceSupervisorProjection>;
 const properties = ["Id", "LoadState", "ActiveState", "SubState", "UnitFileState", "MainPID", "InvocationID", "FragmentPath", "NeedDaemonReload", "DropInPaths"] as const;
+const executionProperties = ["ExecMainPID", "ExecMainCode", "ExecMainStatus"] as const;
+type MainExit = { pid?: number; exit?: ServiceInstance["exit"] };
 
 /** The unit names this CLI writes and may therefore act on: a per-space service instance's
  *  digest-named unit, and the machine daemon's own unit (`cotal-daemon.service`, or
@@ -73,13 +76,14 @@ export function systemdUserUnitDirectory(env?: NodeJS.ProcessEnv): string {
 
 /** An exact recorded user-unit read. Never discovers a unit by process name/cwd, reads its
  *  environment, invokes a unit action/reload, or interprets output as an action recipe. */
-export function observeRecordedSupervisor(instance: ServiceInstance, recorded: Pick<RecordedSupervisor, "mechanism" | "fileObservation" | "unit" | "unitPath">) {
+export function observeRecordedSupervisor(instance: ServiceInstance, recorded: Pick<RecordedSupervisor, "mechanism" | "fileObservation" | "unit" | "unitPath">, mainExit?: MainExit) {
   const observedAt = new Date().toISOString();
   const unavailable = (reason: string) => ({ state: "unavailable" as const, observedAt, reason, unit: recorded.unit, activeState: null, subState: null, loadState: null, unitFileState: null, mainPid: null, invocationId: null, mainProcessAttribution: "not-checked" as const, daemonReloadRequired: null, dropInsReported: null, readiness: "not-checked" as const });
   if (recorded.mechanism === "none-recorded") return unavailable("no supervisor is recorded; external OS supervision was not discovered");
   if (recorded.mechanism !== "systemd-user" || process.platform !== "linux") return unavailable("the recorded supervisor has no supported native status reader on this platform");
   if (recorded.fileObservation !== "matches-recorded-bytes" || !recorded.unit || !recorded.unitPath) return unavailable("the recorded unit file is missing, modified, unreadable or belongs to another host");
-  const result = spawnSync("systemctl", ["--user", "show", recorded.unit, ...properties.map((name) => `--property=${name}`), "--all", "--no-pager", "--no-ask-password"], { encoding: "utf8", timeout: 1500, maxBuffer: 32 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  const requested: readonly string[] = mainExit ? [...properties, ...executionProperties] : properties;
+  const result = spawnSync("systemctl", ["--user", "show", recorded.unit, ...requested.map((name) => `--property=${name}`), "--all", "--no-pager", "--no-ask-password"], { encoding: "utf8", timeout: 1500, maxBuffer: 32 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   if (result.error || result.status !== 0 || result.signal) return unavailable("the native user-manager status read did not return a complete result; no native diagnostic body was copied");
   const values = new Map<string, string>();
   for (const line of result.stdout.split("\n")) {
@@ -87,10 +91,10 @@ export function observeRecordedSupervisor(instance: ServiceInstance, recorded: P
     const index = line.indexOf("=");
     if (index < 1) return unavailable("the native user-manager status has an invalid property record");
     const name = line.slice(0, index), value = line.slice(index + 1);
-    if (!(properties as readonly string[]).includes(name) || values.has(name) || /[\u0000-\u001f\u007f]/u.test(value)) return unavailable("the native user-manager status has unexpected or duplicated properties");
+    if (!requested.includes(name) || values.has(name) || /[\u0000-\u001f\u007f]/u.test(value)) return unavailable("the native user-manager status has unexpected or duplicated properties");
     values.set(name, value);
   }
-  if (values.size !== properties.length || values.get("Id") !== recorded.unit) return unavailable("the native user-manager did not identify the complete exact recorded unit");
+  if (values.size !== requested.length || values.get("Id") !== recorded.unit) return unavailable("the native user-manager did not identify the complete exact recorded unit");
   const mainPid = values.get("MainPID")!;
   if (!/^(?:0|[1-9][0-9]*)$/.test(mainPid) || !Number.isSafeInteger(Number(mainPid)) || Number(mainPid) > 2_147_483_647 || !/^(?:[0-9a-f]{32})?$/.test(values.get("InvocationID")!) || !["yes", "no"].includes(values.get("NeedDaemonReload")!)) return unavailable("the native user-manager returned invalid process/invocation coordinates");
   for (const name of ["LoadState", "ActiveState", "SubState", "UnitFileState"] as const) if (!/^[A-Za-z0-9_-]{1,80}$/.test(values.get(name)!)) return unavailable("the native user-manager returned an unsupported state label");
@@ -100,6 +104,16 @@ export function observeRecordedSupervisor(instance: ServiceInstance, recorded: P
   let mainProcessAttribution: "service-process" | "launcher" | "different-or-unattributed" | "not-reported" = Number(mainPid) === 0 ? "not-reported" : "different-or-unattributed";
   if (instance.process?.pid === Number(mainPid) && assertRecordIdentity(instance.process).kind === "match") mainProcessAttribution = "service-process";
   else if (instance.launcher.pid === Number(mainPid) && assertRecordIdentity(instance.launcher).kind === "match") mainProcessAttribution = "launcher";
+  if (mainExit) {
+    const pidText = values.get("ExecMainPID")!, statusText = values.get("ExecMainStatus")!;
+    const pid = Number(pidText), status = Number(statusText);
+    const code = values.get("ExecMainCode");
+    if (/^[1-9][0-9]{0,9}$/.test(pidText) && pid <= 2_147_483_647 && /^(?:0|[1-9][0-9]{0,2})$/.test(statusText) && status <= 255) {
+      const signal = code === "2" || code === "3" ? Object.entries(osConstants.signals).find(([, number]) => number === status)?.[0] : undefined;
+      mainExit.pid = pid;
+      if (code === "1" || signal) mainExit.exit = { code: code === "1" ? status : null, signal: signal ?? null };
+    }
+  }
   return { state: "observed" as const, observedAt, reason: null, unit: recorded.unit, activeState: values.get("ActiveState")!, subState: values.get("SubState")!, loadState: values.get("LoadState")!, unitFileState: values.get("UnitFileState")!, mainPid: Number(mainPid) || null, invocationId: values.get("InvocationID") || null, mainProcessAttribution, daemonReloadRequired: values.get("NeedDaemonReload") === "yes", dropInsReported: Boolean(values.get("DropInPaths")), readiness: "not-checked" as const };
 }
 
@@ -118,6 +132,24 @@ export function submitSystemdUnitControl(operation: "start" | "stop", unit: stri
   if (process.platform !== "linux" || !isOwnedUnitName(unit)) throw new CommandFailure("refused", "USAGE_INVALID", "the native service control needs one exact owned unit");
   const result = spawnSync("systemctl", ["--user", "--no-ask-password", "--no-pager", operation, unit], { env, encoding: "utf8", timeout: 30_000, maxBuffer: 32 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   if (result.error || result.signal || result.status !== 0) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the native ${operation} request did not confirm completion; it was not retried`, { target: { unit, operation } });
+}
+
+export function exactSystemdUnit(native: ReturnType<typeof observeRecordedSupervisor>, autostart: "enabled" | "disabled" = "enabled") {
+  return native.state === "observed" && native.loadState === "loaded" && native.unitFileState === autostart && !native.daemonReloadRequired && !native.dropInsReported;
+}
+
+export function systemdServiceExit(value: ServiceInstance, native: ReturnType<typeof observeRecordedSupervisor>, main: MainExit) {
+  if (!exactSystemdUnit(native) || !value.supervisorInvocationId || native.invocationId !== value.supervisorInvocationId ||
+      !["inactive", "failed"].includes(native.activeState ?? "") || native.mainPid !== null || !main.exit || !value.process ||
+      main.pid !== value.process.pid || !["gone", "foreign-pid"].includes(observeServiceProcess(value))) return;
+  return { state: native.activeState === "failed" ? "failed" as const : "stopped" as const, exit: main.exit, readiness: "not-checked" as const };
+}
+
+export function settledSystemdUnit(value: ServiceInstance, native: ReturnType<typeof observeRecordedSupervisor>, exit: ReturnType<typeof systemdServiceExit>) {
+  if (!exactSystemdUnit(native) || native.mainPid !== null) return false;
+  if (exit) return true;
+  return ["stopped", "failed"].includes(value.state) && ["gone", "previous-boot"].includes(observeServiceProcess(value)) &&
+    (native.activeState === "inactive" || native.activeState === "failed" && value.state === "failed" && Boolean(native.invocationId) && native.invocationId === value.supervisorInvocationId);
 }
 
 export function assertSystemdUnitAbsent(unit: string, unitPath: string): void {
@@ -140,7 +172,7 @@ export function assertSystemdUnitAbsent(unit: string, unitPath: string): void {
   if (values.size !== requested.length || values.get("Id") !== unit || values.get("LoadState") !== "not-found" || values.get("ActiveState") !== "inactive" || !["", "disabled"].includes(values.get("UnitFileState") ?? "invalid") || values.get("MainPID") !== "0" || values.get("FragmentPath") !== "" || values.get("NeedDaemonReload") !== "no" || values.get("DropInPaths") !== "") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the user manager has not established an absent, unloaded, inactive exact unit");
 }
 
-export function assertSystemdInstallState(instance: ServiceInstance, unit: string, unitPath: string, autostart: "disabled" | "enabled"): void {
+export function assertSystemdInstallState(instance: ServiceInstance, unit: string, unitPath: string, autostart: "disabled" | "enabled", failedInvocation?: string): void {
   const native = observeRecordedSupervisor(instance, { mechanism: "systemd-user", fileObservation: "matches-recorded-bytes", unit, unitPath });
-  if (native.state !== "observed" || native.loadState !== "loaded" || native.activeState !== "inactive" || native.mainPid !== null || native.daemonReloadRequired || native.dropInsReported || native.unitFileState !== autostart) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native user manager did not confirm an unchanged, inactive unit with the required autostart state; no further install effect was submitted", { target: { unit, instanceId: instance.instanceId, observed: native.state, loadState: native.loadState, activeState: native.activeState, unitFileState: native.unitFileState } });
+  if (!exactSystemdUnit(native, autostart) || native.mainPid !== null || !(native.activeState === "inactive" || native.activeState === "failed" && failedInvocation && native.invocationId === failedInvocation)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native user manager did not confirm an unchanged, inactive unit with the required autostart state; no further install effect was submitted", { target: { unit, instanceId: instance.instanceId, observed: native.state, loadState: native.loadState, activeState: native.activeState, unitFileState: native.unitFileState } });
 }
