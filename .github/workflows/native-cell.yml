@@ -88,11 +88,17 @@ jobs:
         shell: bash
         run: |
           [[ "$DESKTOP_RUN" =~ ^[0-9]+$ ]]
-          built=$(gh run view "$DESKTOP_RUN" --json headSha --jq .headSha)
+          built=$(gh run view "$DESKTOP_RUN" --json headSha,workflowName --jq 'select(.workflowName == "Desktop apps").headSha')
+          [[ "$built" =~ ^[0-9a-f]{40}$ ]]
           # A proof-only commit can sit on top of the desktop artifact's source.
           git fetch origin "$built" --depth=1
           git diff --exit-code "$built" HEAD -- . ':!.github/workflows/native-cell.yml' ':!bin/smoke/desktop-command-line-order.smoke.ts'
-          gh run download "$DESKTOP_RUN" --name "desktop-validation-$RUNNER_OS-$RUNNER_ARCH" --dir "$RUNNER_TEMP/cotal-desktop-order-package"
+          artifact="desktop-validation-$RUNNER_OS-$RUNNER_ARCH"
+          gh run download "$DESKTOP_RUN" --name "$artifact" --dir "$RUNNER_TEMP/cotal-desktop-order-package"
+      - name: Pack the npm CLI under test
+        if: runner.os == 'Windows' && inputs.suite == 'bin/smoke/desktop-command-line-order.smoke.ts'
+        shell: bash
+        run: pnpm --dir bin pack --pack-destination "$RUNNER_TEMP/cotal-desktop-order-package"
       - name: Run the suite
         if: runner.os != 'Windows' || inputs.suite != 'packages/core/smoke/secret-fs-long-path.smoke.ts'
         shell: bash

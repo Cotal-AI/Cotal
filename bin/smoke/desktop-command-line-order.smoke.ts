@@ -16,7 +16,8 @@ assert.ok(order === "app-first" || order === "terminal-first", "select one insta
 const runnerTemp = process.env.RUNNER_TEMP!;
 const packages = join(runnerTemp, "cotal-desktop-order-package");
 const suffix = windows ? "x64-setup.exe" : ".dmg";
-const assets = readdirSync(packages, { recursive: true, encoding: "utf8" }).filter(file => file.endsWith(suffix));
+const files = readdirSync(packages, { recursive: true, encoding: "utf8" });
+const assets = files.filter(file => file.endsWith(suffix));
 assert.equal(assets.length, 1, `expected one desktop installer ending in ${suffix}: ${assets.join(", ")}`);
 const asset = join(packages, assets[0]!);
 const repo = fileURLToPath(new URL("../..", import.meta.url));
@@ -35,7 +36,6 @@ const cliEntry = windows ? join(prefix, "node_modules", "cotal-ai", "dist", "cot
 const launcher = windows ? join(prefix, "cotal.ps1") : join(home, ".local", "bin", "cotal");
 const shell = userInfo().shell ?? "/bin/zsh";
 const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, SHELL: shell, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
-const npmVersion = "0.192.0";
 const cwd = work;
 const run = (file: string, args: string[], input?: string) => execFileSync(file, args, { env, cwd, input, timeout: 180_000, encoding: "utf8" }).trim();
 const ps = (script: string) => run(join(process.env.SystemRoot!, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
@@ -84,15 +84,17 @@ async function installApp(): Promise<void> {
 
 function installTerminal(): void {
   if (windows) {
+    const tarballs = files.filter(file => /^cotal-ai-.*\.tgz$/.test(file));
+    assert.equal(tarballs.length, 1, "expected the npm tarball packed from the source under test");
     // Invoke the documented npm command from PowerShell without changing the account's policy.
-    try { ps(`& npm.cmd install --global --prefix ${psQuote(prefix)} --no-audit --no-fund cotal-ai@${npmVersion}; exit $LASTEXITCODE`); }
+    try { ps(`& npm.cmd install --global --prefix ${psQuote(prefix)} --no-audit --no-fund ${psQuote(join(packages, tarballs[0]!))}; exit $LASTEXITCODE`); }
     catch (error) {
       if (order !== "app-first" || !String(error).includes("COTAL_DESKTOP_ALREADY_INSTALLED")) throw error;
       console.log("npm refused a second installation because the desktop runtime is installed");
     }
   } else {
     // Go through main(), including desktop detection, package staging, launcher and PATH setup.
-    const result = run("/bin/sh", [join(repo, "install.sh"), "--no-setup", "--version", npmVersion]);
+    const result = run("/bin/sh", [join(repo, "install.sh"), "--no-setup"]);
     console.log(result);
   }
 }
