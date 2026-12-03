@@ -11,7 +11,7 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -58,13 +58,13 @@ function sandbox(projectName = "project") {
   const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY_URL: url, SHELL: "/bin/zsh", TERM_PROGRAM: "smoke-term" };
   const settingsPath = join(home, ".cotal", "telemetry.json");
   // Asynchronous, so the intake in this process keeps answering while the child runs.
-  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN]) => {
+  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN], node = process.execPath) => {
     const before = received.length;
     const started = Date.now();
     const options = { cwd: project, env: { ...env, ...extra } };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
-    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+    const child = spawn(node, [...entry, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
@@ -87,6 +87,20 @@ const COMMON = ["v", "installId", "level", "event", "version", "os", "arch", "no
 const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
+
+{
+  const s = sandbox("private-node-only"), node = join(s.project, process.platform === "win32" ? "node.exe" : "node");
+  // An empty PATH alone still allows the npm bundled with the invoking Node.
+  copyFileSync(process.execPath, node);
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["update", "--self"], { PATH: s.project, COTAL_TELEMETRY: level, COTAL_NO_UPDATE_CHECK: "1" }, [BIN], node);
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    check(`self-update reports missing npm at ${level} without sending the search path`,
+      r.status === 1 && r.stderr.includes("npm is not on PATH") && events.length === 1 && event?.exitCode === 1 && event.outcome === "error" &&
+      !JSON.stringify(r.sent).includes("private-node-only") && (level === "minimal" ? sameKeys(event, MINIMAL) :
+        event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === "npm is not on PATH" && event.errorStack === null), shown(r));
+  }
+}
 
 {
   const s = sandbox(), space = "fixture-policy-space", role = "fixture-reviewer";
