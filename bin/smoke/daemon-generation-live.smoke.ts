@@ -71,7 +71,7 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
        ["--update-repro", "--live-broker-update-repro"], ["--update-repro", "--invalid-manager-update-repro"],
        ["--update-repro", "--service-dns-update-repro"], ["--update-repro", "--proxy-update-repro"],
        ["--update-repro", "--live-wss-update-repro"]]
-    : [args.length ? args : ["--upgrade-active-repro", "--watcher-seat-repro"]];
+     : args.length ? [args] : [["--upgrade-active-repro", "--watcher-seat-repro"], ["--retain-hosted-repro"]];
   const failures: unknown[] = [];
   for (const flags of cases) {
     try {
