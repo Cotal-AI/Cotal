@@ -79,8 +79,10 @@ if (gap) throw new Error(JSON.stringify(gap));
     Set-Location $Repo
     $tsx = Join-Path $Repo 'node_modules\tsx\dist\cli.mjs'
     $retention = Invoke-Cell $Node @($tsx, 'packages/workspace/smoke/connector-retention-win32.smoke.ts')
-    if (-not ($retention -match '^COTAL_SMOKE_SENTINEL cells=18 passed=18 failed=0$') -or
+    if (-not ($retention -match '^COTAL_SMOKE_SENTINEL cells=19 passed=19 failed=0$') -or
         -not ($retention -match '^PASS W7 native fresh-Manager')) { throw 'Missing native retention evidence' }
+    $budget = Invoke-Cell $Node @($tsx, 'bin/smoke/windows-retention-path-budget.smoke.ts')
+    if (-not ($budget -match '^COTAL_SMOKE_SENTINEL cells=1 passed=1 failed=0$')) { throw 'Missing native path-budget evidence' }
     $deferred = Invoke-Cell $Node @($tsx, 'bin/smoke/windows-deferred-manager.smoke.ts')
     if (-not ($deferred -match '^COTAL_SMOKE_SENTINEL cells=5 passed=5 failed=0$')) { throw 'Missing hosted Manager evidence' }
     $fixture = Join-Path $privateRoot 'fixture'
