@@ -266,9 +266,12 @@ async function historyPage(deps: Deps, header: Header, get: Get, query: NativeRe
 
 async function ownedSession(deps: Deps, get: Get, route: string) {
   const id = deps.session() ?? await deps.sessionReady();
-  if (!id || !/^ses[a-zA-Z0-9_-]+$/.test(id)) throw new Error("OpenCode has not confirmed the seat's session");
+  const directory = deps.localDirectory?.();
+  if (!id || !/^ses[a-zA-Z0-9_-]+$/.test(id) || !directory) throw new Error("OpenCode has not confirmed the seat's session and launch directory");
   const row = object(object(await get(route.replace("{id}", encodeURIComponent(id)))).data);
-  if (row.id !== id || deps.session() !== id) throw new Error("OpenCode did not confirm the seat's session");
+  if (row.id !== id || deps.session() !== id || object(row.location).directory !== directory || deps.localDirectory?.() !== directory) {
+    throw new Error("OpenCode did not confirm the seat's session at its launch directory");
+  }
   return row;
 }
 

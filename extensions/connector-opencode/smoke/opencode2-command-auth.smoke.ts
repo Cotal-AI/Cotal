@@ -119,10 +119,11 @@ await checkReloadCustody();
 
 for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
   let title: string | undefined = "Owner\n\u001b" + "🧭".repeat(123);
+  let directory: string | undefined = "/work/fixture";
   const { dispatcher, event } = opencodeNative2({
     api: async <T>(path: string): Promise<T> => {
       if (path !== "/api/session/ses_fixture") throw new Error("unexpected native read");
-      return { data: { id: "ses_fixture", title, time: {} } } as T;
+      return { data: { id: "ses_fixture", title, time: {}, location: { directory } } } as T;
     },
     version, signal: new AbortController().signal, profileOwned: false, localDirectory: () => "/work/fixture",
     session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
@@ -177,6 +178,14 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
   const withoutTitle = await dispatcher.read(query);
   check(`${version}: a missing title keeps the same opaque row with a generic label`, withoutTitle.items[0]?.title === "Current session" &&
     withoutTitle.items[0]?.id === view.items[0]?.id && withoutTitle.snapshot !== view.snapshot);
+  for (const nativeDirectory of ["/work/moved", undefined]) {
+    directory = nativeDirectory;
+    const denied = await Promise.all((["sessions", "rules"] as const).map(kind =>
+      dispatcher.read({ kind, limit: 1 }).then(() => false, () => true)));
+    check(`${version}: ${directory ? "moved" : "missing"} location refuses the same native ID in Sessions and Rules`, denied.every(Boolean));
+  }
+  directory = "/work/fixture";
+  check(`${version}: restoring the launch location restores the opaque row`, (await dispatcher.read(query)).items[0]?.id === view.items[0]?.id);
 }
 
 for (const version of ["2.0.20", "2.4.3"]) {
@@ -327,7 +336,7 @@ async function checkNativeGoal(): Promise<void> {
     api: async <T>(path: string, init?: RequestInit): Promise<T> => {
       calls.push([path, init?.method, init?.body]);
       if (path.startsWith("/api/experimental/job?")) return { data: path.includes("&kind=shell&") ? shells : jobs } as T;
-      if (init?.method === "GET") return { data: { id: sessionId } } as T;
+      if (init?.method === "GET") return { data: { id: sessionId, location: { directory: "/work/fixture" } } } as T;
       if (changeSession) current = "ses_other";
       return { output } as T;
     },
@@ -476,19 +485,21 @@ await checkNativeStop();
 async function checkNativeCheckpoints(version: string): Promise<void> {
   const id = "ses_private_checkpoints";
   let staged = false, change = false, running = false, readCount = 0;
+  let directory = "/work/fixture", moveDuringRead = false;
   const { dispatcher } = opencodeNative2({
     api: async <T>(path: string): Promise<T> => {
       readCount++;
-      if (path === `/api/session/${id}`) return { data: { id, time: { updated: 5000 }, ...(staged && { revert: {} }) } } as T;
+      if (path === `/api/session/${id}`) return { data: { id, time: { updated: 5000 }, location: { directory }, ...(staged && { revert: {} }) } } as T;
       if (!path.startsWith(`/api/session/${id}/message?`)) throw new Error("unexpected checkpoint route");
       if (change) staged = true;
+      if (moveDuringRead) directory = "/work/moved";
       return { data: [
         { id: "msg_private_user", type: "user", text: "private prompt", time: { created: 3000 } },
         { id: "msg_private_assistant", type: "assistant", content: [{ type: "tool", input: "private input" }] },
         { id: "msg_private_compaction", type: "compaction", summary: "private summary" },
       ], cursor: {} } as T;
     },
-    version, signal: new AbortController().signal, profileOwned: false,
+    version, signal: new AbortController().signal, profileOwned: false, localDirectory: () => "/work/fixture",
     session: () => id, sessionReady: async () => id, running: () => running,
   });
   const query = { kind: "checkpoints", limit: 1 } as const;
@@ -507,6 +518,8 @@ async function checkNativeCheckpoints(version: string): Promise<void> {
   check(`${version}: refuses a staged revert rather than advertising hidden points`, await denied());
   staged = false; change = true;
   check(`${version}: refuses a revert staged while paging its checkpoint source`, await denied());
+  staged = false; change = false; moveDuringRead = true;
+  check(`${version}: refuses checkpoints if the current session moves during the read`, await denied());
 }
 for (const version of ["2.0.20", "2.4.3"]) await checkNativeCheckpoints(version);
 const historyPaths: string[] = [];
