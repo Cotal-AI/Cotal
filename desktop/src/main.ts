@@ -611,6 +611,7 @@ const computerRows = new Map<string, ComputerSpace>();
 const connections = new Map<string, string>();
 let choosingSpace = false;
 let addingSpace = false;
+let addedManager: string | undefined;
 let selectionPending = false;
 let listOpened = false;
 const providers = new Map<string, string>();
@@ -1606,6 +1607,7 @@ el("connect").addEventListener("click", () => void action(async () => {
     applicationRefusals.delete(space); upgradeNeeded = false;
     instances.set(space, (result.manager as { instanceId: string }).instanceId);
     progress = progressNames.map(() => "done"); renderProgress();
+    addedManager = addingSpace ? instances.get(space) : undefined;
     completedSetup = true; addingSpace = false; choosingSpace = false; listOpened = true;
     state("launch-ready", space); notice(""); showStage("finished", true);
   } catch (error) {
@@ -1647,8 +1649,11 @@ function openDashboard(fromTray = false): void {
   const space = fromTray && !verified(selected) ? [...connections.keys()].find(name => verified(name) && providers.has(name) && catalogIds.has(name)) ?? selected : selected;
   const provider = providers.get(space) ?? (space === selected ? computerAccount?.idpUrl ?? el<HTMLInputElement>("provider").value.trim() : undefined);
   const spaceId = catalogIds.get(space), instanceId = instances.get(space);
-  if (computerAccount?.hostSupport === "supported" && computerAccount.mode !== "sign-in-required" && provider) void invoke("open_browser", { url: new URL("/machines", approvalUrl(provider)).href }).catch(refusal);
-  else if (verified(space) && spaceId && instanceId && provider) void invoke("open_browser", { url: machinesUrl(provider, spaceId, instanceId) }).catch(refusal);
+  if (computerAccount?.hostSupport === "supported" && computerAccount.mode !== "sign-in-required" && provider) {
+    const url = new URL("/machines", approvalUrl(provider));
+    if (!fromTray && spaceId && addedManager && instanceId === addedManager && verified(space)) url.searchParams.set("space", spaceId);
+    void invoke("open_browser", { url: url.href }).catch(refusal);
+  } else if (verified(space) && spaceId && instanceId && provider) void invoke("open_browser", { url: machinesUrl(provider, spaceId, instanceId) }).catch(refusal);
   else { openSettings(); notice("The dashboard needs a verified connection and the space's saved address. Refresh spaces before trying again."); }
 }
 el("dashboard").addEventListener("click", () => openDashboard());
