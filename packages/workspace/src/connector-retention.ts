@@ -341,6 +341,11 @@ const retentionKey = (entry: string) => createHash("sha256").update(retentionEnt
 function retentionOs(): boolean {
   return process.platform === "linux" || process.platform === "darwin";
 }
+/** The desktop app's bundled runtime on Windows has no retention proof yet, so it keeps one connector root there.
+ *  On Linux and macOS it is keyed by its installed path like any other installation. */
+function desktopRuntimeWithoutRetention(loaded: string, logical: string): boolean {
+  return process.platform === "win32" && (existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json")));
+}
 function identity(verifiedVersion?: string): { entry: string; version: string; path: string } | undefined {
   if (!retentionOs()) return;
   const execution = executionIdentity();
@@ -348,8 +353,8 @@ function identity(verifiedVersion?: string): { entry: string; version: string; p
   const loaded = dirname(dirname(execution.loadedEntry));
   const logical = dirname(dirname(execution.logicalEntry));
   if ([loaded, logical].some(root => basename(root) === "bin" && (existsSync(join(dirname(root), "implementations")) || existsSync(join(dirname(root), "pnpm-workspace.yaml"))))) return;
-  // The desktop app's bundled runtime is keyed by its installed path like any other installation, so a repair or
-  // an add from the app also works on a copy beside the one its running agents use.
+  // On Linux and macOS a repair or an add from the app also works on a copy beside the one its running agents use.
+  if (desktopRuntimeWithoutRetention(loaded, logical)) return;
   const meta = JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")) as { version?: unknown };
   const version = verifiedVersion ?? meta.version;
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
@@ -619,7 +624,7 @@ function inheritedWrite(id: { path: string }): string | undefined {
  * reads and launches must all stay on the copy it imported from. A later write publishes a new copy beside this one
  * and switches the selection, and this process takes it at its next start. While the process lives, a holder naming
  * the copy keeps it on disk. A crashed process leaves a holder its process identity later proves dead.
- * Installs without retention (a checkout, Windows) have one copy, and nothing is pinned.
+ * Installs without retention (a checkout, Windows, and the app's runtime on Windows) have one copy, and nothing is pinned.
  */
 export function pinConnectorConfig(): string {
   const id = identity();
