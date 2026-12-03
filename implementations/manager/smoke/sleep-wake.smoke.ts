@@ -302,6 +302,13 @@ async function wakeCrashHost(): Promise<void> {
   const [workspaceRoot, space, servers] = process.argv.slice(2);
   const manager = new Manager({ workspaceRoot: workspaceRoot!, space: space!, servers, runtime: "pty" });
   await manager.start();
+  const spawn = manager["spawnCustodied"].bind(manager);
+  manager["spawnCustodied"] = (runtime, name, spec, cwd, custody) => spawn(runtime, name, {
+    ...spec,
+    // Keep this real Pi process alive when the crash closes the PTY master.
+    command: "/bin/sh",
+    args: ["-c", 'trap "" HUP; exec "$@"', "wake-crash-smoke", spec.command, ...spec.args],
+  }, cwd, custody);
   const awaitReadiness = manager["awaitReadiness"].bind(manager);
   manager["awaitReadiness"] = async (...args) => {
     const ready = await awaitReadiness(...args);
@@ -947,8 +954,6 @@ try {
       assert.ok(await until(() => crashEvent, 45_000), "wake never reached process readiness");
       assert.equal(typeof crashEvent?.pid, "number", JSON.stringify(crashEvent));
       assert.ok(crashEvent?.start);
-      // Keep the placed process alive across the manager's death, even if its PTY sends SIGHUP.
-      process.kill(crashEvent!.pid!, "SIGSTOP");
       const record = JSON.parse(readFileSync(seatRecordPath(staticWs, staticSpace, "crash-seat"), "utf8"));
       transitionRecorded = record.state === "waking";
     } finally {
@@ -967,12 +972,19 @@ try {
       const originalProcess = Number(wakeProcessLive());
       const liveSlot = mgr["agents"].has("crash-seat");
       const sameLifecycle = rebootRecord?.agent.identity.lifecycleUid === (crashSpawn.data as { lifecycleUid?: string })?.lifecycleUid;
+      const retry = await mgr.wake("crash-seat");
+      const despawn = await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
       check("Blocker P0: crash after placement before proof, reboot preserves single-writer custody",
-        transitionRecorded && sameLifecycle && !liveSlot && keeperCount + originalProcess === 1,
-        { transitionRecorded, sameLifecycle, liveSlot, keeperCount, originalProcess });
+        transitionRecorded && sameLifecycle && !liveSlot && keeperCount === 0 && originalProcess === 1 &&
+          !retry.ok && retry.code === "OPERATION_UNKNOWN" && !despawn.ok && despawn.code === "OPERATION_UNKNOWN",
+        { transitionRecorded, sameLifecycle, liveSlot, keeperCount, originalProcess, retry, despawn });
     } finally {
-      if (wakeProcessLive()) process.kill(crashEvent!.pid!, "SIGKILL");
+      if (wakeProcessLive()) {
+        process.kill(crashEvent!.pid!, "SIGKILL");
+        assert.ok(await until(() => !wakeProcessLive(), 5_000), "the crash fixture Pi did not exit");
+      }
     }
+    await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
   } finally {
     await provEp?.stop().catch(() => {});
     await peerA?.stop().catch(() => {});
