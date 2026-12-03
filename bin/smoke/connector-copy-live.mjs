@@ -224,24 +224,38 @@ async function aliveOn(world, name, before, expected) {
   return false;
 }
 
-const liveChecks = windows ? 10 : 13;
+const liveChecks = 13;
 
-/** Prove the Windows cold-update boundary without counting it as a live update. */
-async function checkWindowsDeferral({ original, update, shown, registry, old, repaired, beforeUpdate, treeBefore }) {
-  // The manual command prints the legacy-custody verdict; only automatic update writes the deferral record.
-  check("Windows admission: update refuses until legacy seats stop",
-    update.code === 1 && /legacy manager custody: PTY continuity is impossible; this update is not a hot update/i.test(update.out) && update.out.includes("first_seat"),
-    update.out.slice(-3000));
+/** Record refusal evidence separately from the live version-switch verdict. */
+async function reportIncompleteUpdate({ original, repairedManager, update, shown, registry, env, old, repaired, beforeUpdate, beforeSecond, treeBefore, repairedBefore }) {
+  console.log(`update --self exit code: ${update.code ?? "no exit status"}\n${update.out.trimEnd()}`);
+  const attemptPath = join(env.COTAL_HOME, "update-attempt.json");
+  const attempt = existsSync(attemptPath) ? readFileSync(attemptPath, "utf8") : undefined;
+  let recorded;
+  try { recorded = attempt && JSON.parse(attempt); } catch { /* Report the raw record below. */ }
+  console.log(`Recorded deferral: ${attempt ?? "none (manual update reports its verdict in CLI output)"}`);
+  const legacy = /legacy manager custody: PTY continuity is impossible; this update is not a hot update/i.test(update.out);
+  const custodyDeferral = update.code === 1 && (legacy || recorded?.version === registry.after && recorded?.deferred === "waiting for agents to stop");
+  console.log(`Update classification: ${custodyDeferral ? "custody deferral (waiting for agents to stop)" : "other incomplete update"}`);
+  check("update: installed CLI switches to the second fixture release", false, custodyDeferral ? "custody deferral" : "version switch not verified");
   const sets = dirname(original.sets);
-  const lineage = JSON.parse(readFileSync(join(sets, "current.json"), "utf8"));
-  check("Windows admission: installed version, selection, and original root stay unchanged",
-    shown.code === 0 && shown.out.split(/\r?\n/, 1)[0] === `cotal-ai ${registry.before}` &&
-    lineage.version === registry.before && realpathSync.native(lineage.root) === repaired && original.selected() === repaired &&
-    !existsSync(join(sets, registry.after, "selection.json")) && existsSync(old) &&
-    changed(treeBefore, tree(join(old, "extensions"))).length === 0);
-  check("Windows admission: the first seat still reads its original root with the same PID",
-    await aliveOn(original, "first_seat", beforeUpdate, old), `PID ${beforeUpdate?.pid} ${old}`);
-  console.log("Windows live version switch: not exercised; legacy PTY custody requires a cold update.");
+  let unchanged = false, details = shown.out.trim();
+  try {
+    const lineage = JSON.parse(readFileSync(join(sets, "current.json"), "utf8"));
+    unchanged = shown.code === 0 && shown.out.split(/\r?\n/, 1)[0] === `cotal-ai ${registry.before}` &&
+      lineage.version === registry.before && realpathSync.native(lineage.root) === repaired && original.selected() === repaired &&
+      !existsSync(join(sets, registry.after, "selection.json")) && existsSync(old) && existsSync(repaired) &&
+      changed(treeBefore, tree(join(old, "extensions"))).length === 0 && changed(repairedBefore, tree(join(repaired, "extensions"))).length === 0;
+  } catch (error) { details = error.message; }
+  check("after refusal: installed version, selection, and both roots stay unchanged", unchanged, details);
+  const seats = await Promise.all([
+    aliveOn(original, "first_seat", beforeUpdate, old),
+    aliveOn(repairedManager, "after_repair_fresh_manager", beforeSecond, repaired),
+  ]);
+  const first = original.report("first_seat"), second = repairedManager.report("after_repair_fresh_manager");
+  console.log(`After refusal: original seat PID ${first?.pid} at ${seatRoot(first)}; repaired seat PID ${second?.pid} at ${seatRoot(second)}`);
+  check("after refusal: the first seat still reads its original root with the same PID", seats[0], `PID ${beforeUpdate?.pid} ${old}`);
+  check("after refusal: the repaired Manager's seat still reads its root with the same PID", seats[1], `PID ${beforeSecond?.pid} ${repaired}`);
 }
 
 async function upgradeCell() {
@@ -284,18 +298,15 @@ async function upgradeCell() {
     check("repair: the first seat still reads its original root", await aliveOn(original, "first_seat", beforeRepair, old), `PID ${beforeRepair?.pid} ${old}`);
 
     const beforeUpdate = original.report("first_seat"), beforeSecond = repairedManager.report("after_repair_fresh_manager");
+    const repairedBefore = tree(join(repaired, "extensions"));
     const update = await call(entry, original.root, env, ["update", "--self", "--space", original.space], true);
     const shown = await call(entry, original.root, env, ["--version"]);
-    if (windows) {
-      await checkWindowsDeferral({ original, update, shown, registry, old, repaired, beforeUpdate, treeBefore });
-      return;
-    }
     const versionChanged = update.code === 0 && shown.code === 0 && shown.out.split(/\r?\n/, 1)[0] === `cotal-ai ${registry.after}`;
-    check("update: installed CLI switches to the second fixture release", versionChanged, (update.out + shown.out).slice(-4000));
     if (!versionChanged) {
-      console.log(`Original seat still reads its root after the failed update: ${await aliveOn(original, "first_seat", beforeUpdate, old)}`);
+      await reportIncompleteUpdate({ original, repairedManager, update, shown, registry, env, old, repaired, beforeUpdate, beforeSecond, treeBefore, repairedBefore });
       return;
     }
+    check("update: installed CLI switches to the second fixture release", true);
     const updated = realpathSync.native(JSON.parse(readFileSync(join(dirname(original.sets), registry.after, "selection.json"), "utf8")).root);
     console.log(`Updated selection ${updated}`);
     check("update: selection moves to a separate version root", updated !== old && updated !== repaired && basename(dirname(updated)) === registry.after, updated);
@@ -320,7 +331,8 @@ async function upgradeCell() {
 if (upgrade) {
   try { await upgradeCell(); }
   catch (error) { check("installed live fixture", false, error.stack ?? String(error)); }
-  console.log(`${passed} of ${liveChecks} ${windows ? "live Repair and update deferral" : "live repair and update"} checks passed; ${failed.length} failed, ${Math.max(0, liveChecks - passed - failed.length)} not reached`);
+  const total = Math.max(liveChecks, passed + failed.length);
+  console.log(`${passed} of ${total} live repair and update checks passed; ${failed.length} failed, ${total - passed - failed.length} not reached`);
   emitSentinel({ passed, failed: failed.length });
   process.exit(failed.length || passed !== liveChecks ? 1 : 0);
 }
