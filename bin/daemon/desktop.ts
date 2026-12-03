@@ -514,16 +514,32 @@ async function desktopLogout(
     throw mapped;
   }
   if (!status.ok) return { ...status, event: "result" };
-  if (status.result.version !== version) {
+  if (!desktopProtocolMatches(status.result, version)) {
     return { v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } };
   }
   const reply = await exchangeDesktopRequest(client, req);
   if (!reply.ok) {
+    if (reply.error.code === "UNKNOWN_OP" && process.platform === "linux") return desktopUnsupported();
     return { v: 1, event: "result", ok: false, error: sanitizeDesktopLogoutError(reply.error) };
   }
   return "result" in reply
     ? { v: 1, event: "result", ok: true, result: sanitizeDesktopLogoutResult(reply.result) }
     : { ...reply, event: "result" };
+}
+
+function desktopProtocolMatches(status: import("./protocol.js").DaemonStatus, version: string): boolean {
+  return status.version === version || (process.platform === "linux" && status.protocol === DAEMON_PROTOCOL_VERSION);
+}
+
+function desktopUnsupported() {
+  return { v: 1, event: "result", ok: false, error: { code: "UNKNOWN_OP", message: "The running background service does not support this action." } };
+}
+
+function desktopActivation(status: import("./protocol.js").DaemonStatus, version: string) {
+  const generation = status.generation;
+  return process.platform === "linux" && generation?.installed === version && status.version !== version && /^waiting for \d+ seat\(s\) on /.test(generation.waiting)
+    ? { generation: { ...generation, waiting: "The background service will switch to the new version after the running agents finish." } }
+    : {};
 }
 
 /** Only fixed text belongs in a window. Native diagnostics can contain commands, paths and task IDs. */
@@ -741,11 +757,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
                 finish(new Error("mismatched daemon status-watch event"));
                 return;
               }
-              if (frame.result.version !== opts.version) {
+              if (!desktopProtocolMatches(frame.result, opts.version)) {
                 finish(undefined, { kind: "version-mismatch", status: frame.result });
                 return;
               }
-              emit({ v: 1, event: "status", ok: true, watchMode: "push", result: { ...frame.result, ...ownershipRecovery(paths, home) } });
+              emit({ v: 1, event: "status", ok: true, watchMode: "push", result: { ...frame.result, ...desktopActivation(frame.result, opts.version), ...ownershipRecovery(paths, home) } });
             }
           });
           sock.once("end", () => finish(seenFirst ? undefined : new Error("daemon closed the connection without a reply"), { kind: "closed" }));
@@ -757,6 +773,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
         sock.destroy();
       }
       if (outcome.kind === "unknown-op") {
+        if (process.platform === "linux") { emit(desktopUnsupported()); return; }
         let currentStatus: Awaited<ReturnType<typeof queryDaemon>> | undefined;
         try { currentStatus = await queryDaemon(client); } catch {}
         const daemonVersion = currentStatus?.ok ? currentStatus.result.version : undefined;
@@ -811,11 +828,11 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     if (req.op === "logout") { emit(await desktopLogout(req, client, home, opts.version)); return; }
     const status = await queryDaemon(client);
     if (!status.ok) { emit({ ...status, event: "result" }); return; }
-    if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...ownershipRecovery(paths, home) } }); return; }
+    if (req.op === "status") { emit({ ...status, event: "result", result: { ...status.result, ...desktopActivation(status.result, opts.version), ...ownershipRecovery(paths, home) } }); return; }
     if (req.op === "spaces" && !req.refresh && status.result.protocol === DAEMON_PROTOCOL_VERSION) {
       emit({ ...await exchangeDesktopRequest(client, req), event: "result" }); return;
     }
-    if (status.result.version !== opts.version) {
+    if (!desktopProtocolMatches(status.result, opts.version)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } });
       return;
     }
@@ -824,12 +841,13 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     }
     if (req.op === "login") {
       const result = await loginViaDaemon({ ...client, idp: req.idp, onPrompt: (prompt) => emit({ v: 1, event: "login-prompt", prompt }) });
-      emit({ v: 1, event: "result", ...result });
+      emit(!result.ok && result.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { v: 1, event: "result", ...result });
       return;
     }
     const reply = await exchangeDesktopRequest(client, req);
-    emit({ ...reply, event: "result" });
+    emit(!reply.ok && reply.error.code === "UNKNOWN_OP" && process.platform === "linux" ? desktopUnsupported() : { ...reply, event: "result" });
   } catch (e) {
+    if (process.platform === "linux" && e instanceof CommandFailure && e.native?.code === "UNKNOWN_OP") { emit(desktopUnsupported()); return; }
     // The app's Disk full screen. A service that is not running yet cannot report it in its status.
     if (isDiskFull(e)) {
       emit({ v: 1, event: "result", ok: false, error: { code: "DISK_FULL", message: "This computer's disk is full, so Cotal could not save what it needs. Free up space, then check again." } });

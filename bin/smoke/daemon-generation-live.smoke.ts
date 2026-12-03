@@ -75,7 +75,7 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
   const failures: unknown[] = [];
   for (const flags of cases) {
     try {
-      await run([join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-service-connect.smoke.ts"), "--hosting-only", ...(flags.includes("--update-repro") ? [] : ["--upgrade-repro"]), ...flags], { ...env, COTAL_DAEMON_UPGRADE_FIXTURE: fixture });
+      await run([join(repo, "node_modules/tsx/dist/cli.mjs"), join(repo, "bin/smoke/daemon-service-connect.smoke.ts"), "--hosting-only", ...(flags.includes("--update-repro") ? [] : ["--upgrade-repro"]), ...(flags.includes("--retain-hosted-repro") ? ["--skip-default-probe"] : []), ...flags], { ...env, COTAL_DAEMON_UPGRADE_FIXTURE: fixture });
     } catch (error) { failures.push(error); }
   }
   if (failures.length) throw new AggregateError(failures, "daemon-generation-live acceptance failed");
