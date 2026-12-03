@@ -453,6 +453,28 @@ async function page<K extends NativeKind>(lane: NativeLane, kind: K, extra: Reco
 }
 
 {
+  const reply = structuredClone(fixtures["hooks/list"]) as { data: { hooks: unknown[]; warnings: string[] }[] };
+  const entry = reply.data[0]!;
+  const lane = laneFor(new FakeHost({ ...base(), "hooks/list": () => reply }));
+  for (const prefix of ["failed to parse hooks config", "failed to parse plugin hooks config"]) {
+    entry.warnings = [`${prefix} /home/someone/private/hooks.json: fixture parser failure`];
+    const incomplete = await read(lane, "hooks");
+    check(`hooks: ${prefix} refuses a partial inventory without a diagnostic`,
+      !incomplete.ok && incomplete.code === "unavailable" && leaks(incomplete).length === 0 && !JSON.stringify(incomplete).includes("fixture parser failure"), incomplete);
+  }
+  const healthy = entry.hooks;
+  entry.hooks = [];
+  const broken = await read(lane, "hooks");
+  check("hooks: a failed load is not an empty inventory", !broken.ok && broken.code === "unavailable");
+  entry.warnings = [];
+  check("hooks: a genuinely empty inventory is served", (await page(lane, "hooks")).items.length === 0);
+  entry.hooks = healthy;
+  entry.warnings = ["loading hooks from both /home/someone/private/hooks.json and /home/someone/private/config.toml; prefer a single representation for this layer"];
+  const both = await page(lane, "hooks");
+  check("hooks: advice about using both formats does not hide a complete inventory", both.items.length === 1 && leaks(both).length === 0);
+}
+
+{
   const codex = { primary: { usedPercent: 20, windowDurationMins: 300 }, secondary: { usedPercent: 5, windowDurationMins: 10080 } };
   const other = { limitName: "Other policy", primary: { usedPercent: 8, windowDurationMins: 60 } };
   const response = { rateLimitsByLimitId: { codex, other }, rateLimitResetCredits: { availableCount: 1 } };
