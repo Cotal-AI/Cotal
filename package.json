@@ -1167,6 +1167,7 @@
     "smoke:down-host-auth:live": "tsx implementations/cli/smoke/down-host-auth-live.smoke.ts",
     "smoke:flag-inventory": "tsx bin/smoke/flag-inventory.smoke.ts",
     "smoke:capability-census": "tsx bin/smoke/capability-census.smoke.ts",
+    "smoke:access-inventory": "tsx bin/smoke/access-inventory.smoke.ts",
     "smoke:connector-bundle-text": "tsx bin/smoke/connector-bundle-text.smoke.ts",
     "smoke:connector-bundle-import": "tsx bin/smoke/connector-bundle-import.smoke.ts",
     "smoke:seat-compile-cache": "tsx bin/smoke/seat-compile-cache.smoke.ts",

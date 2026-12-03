@@ -87,7 +87,8 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 27 → 28 on 2026-11-30: the live conformance suite drives every installed harness CLI.
 // 28 → 24 on 2026-12-01: backup-usermode, backup-perms, backup-conservation and manager-singleton were
 // run alone in a private home, passed, and were gated through `ci-suites.d` fragments.
-const EXPECTED_EXEMPTIONS = 24;
+// 24 → 25 on 2026-12-01: the access inventory checks draft SPEC text outside the gate.
+const EXPECTED_EXEMPTIONS = 25;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -98,6 +99,7 @@ const standing = (reason: string): UngatedExemption => ({ reason, recheckBy: "20
 const rerunOwed = (reason: string): UngatedExemption => ({ reason, recheckBy: "2026-12-08" });
 
 const UNGATED: Record<string, UngatedExemption> = {
+  "smoke:access-inventory": standing("checks a draft SPEC; joins the gate when §15 is approved"),
   // Need external tooling no CI runner has.
   "smoke:orca:live": standing("drives the public orca CLI"),
   "smoke:orca-e2e:live": standing("drives the public orca CLI"), "smoke:pi": standing("needs a pi install"), "smoke:codex-live": standing("needs a logged-in codex CLI"),
