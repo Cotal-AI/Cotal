@@ -105,10 +105,11 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
           (version === "2.4.3" && (ev.type.startsWith("session.revert.") ||
             (ev.data?.sessionID === session && (ev.type === "session.archived" || ev.type === "session.unarchived")))));
       const directory = deps.localDirectory?.();
-      const local = version === "2.4.3" && directory !== undefined &&
+      const local = version !== undefined && directory !== undefined &&
         ev.location?.directory === directory && ev.location.workspaceID === undefined;
-      const viewChanged = local && (ev.type === "mcp.status.changed" || ev.type === "skill.updated" || ev.type === "config.updated" ||
-        (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session));
+      const viewChanged = local && (ev.type === "skill.updated" || (version === "2.4.3" &&
+        (ev.type === "mcp.status.changed" || ev.type === "config.updated" ||
+          (ev.type === "rpc.opencode.goal.changed" && session !== undefined && ev.data?.sessionID === session))));
       const jobChanged = version === "2.4.3" && session !== undefined && (ev.location === undefined || local) &&
         ev.type === JOB_EVENT && isTaskJob(ev.data?.info, session);
       if (sessionChanged || viewChanged || jobChanged) {

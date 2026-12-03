@@ -99,9 +99,7 @@ async function extensions(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {
     first.items[0]?.id !== second.items[0]?.id && all.kind === "extensions" &&
     all.items.some((r) => r.category === "skill" && r.title === "native-live-skill") && all.items.some((r) => r.category === "plugin") &&
     all.items.every((r) => !r.actions.length && r.origin !== "catalog");
-  if (!ok || !ctx.openCode243) {
-    return result(19, "native extensions", ok ? "pass" : "fail", `stable pages, skill separated from plugins, and no catalog or writes: ${ok}`);
-  }
+  if (!ok) return result(19, "native extensions", "fail", "Extensions did not return stable read-only pages with the expected skill and plugin");
   return skillRefresh(p, ctx, first);
 }
 
@@ -114,18 +112,34 @@ async function skillRefresh(p: SeatProbe, ctx: RunCtx, before: Extract<NativeCon
   const dir = join(ctx.cwd, ".opencode", "skills", name);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Disposable skill.\n---\n${marker}\n`);
-  const changed = await until(() => {
-    const counter = p.mesh.nativeCounter?.(p.seat);
-    return counter?.runtime === initial.runtime && counter.seq > initial.seq;
-  }, 5_000);
-  const after = await read(p, "extensions");
-  const added = after.kind === "extensions" && after.items.some(r => r.category === "skill" && r.title === name && !r.actions.length);
+  // 2.0.20 can notify before the row is readable, then notify again after discovery.
+  // Read only after a new counter, rather than polling the inventory to make the cell pass.
+  const deadline = started + 5_000;
+  let seq = initial.seq;
+  let after: NativeControlsOutput | undefined;
+  while (Date.now() < deadline) {
+    const counter = await until(() => {
+      const next = p.mesh.nativeCounter?.(p.seat);
+      return next?.runtime === initial.runtime && next.seq > seq ? next : undefined;
+    }, deadline - Date.now());
+    if (!counter) break;
+    seq = counter.seq;
+    const view = await read(p, "extensions").catch((error: unknown) => {
+      if (!(error instanceof AgentCallFailed) || error.code !== "failed-precondition" || error.outcome !== "not-executed") throw error;
+      return undefined;
+    });
+    if (view?.kind === "extensions" && view.items.some(r => r.category === "skill" && r.title === name && !r.actions.length)) {
+      after = view;
+      break;
+    }
+  }
   const stale = await refused(p, "native-controls", { kind: "extensions", cursor: before.nextCursor });
-  const privateRows = !JSON.stringify(after).includes(marker) && !JSON.stringify(after).includes(dir);
+  const wire = JSON.stringify(after ?? null);
+  const privateRows = !!after && !wire.includes(marker) && !wire.includes(dir);
   const quiet = p.providerSaw?.(started).length === 0;
-  const ok = added && changed && stale === "not-found/not-executed" && after.revision !== before.revision && privateRows && quiet;
+  const ok = after && stale === "not-found/not-executed" && after.revision !== before.revision && privateRows && quiet;
   return result(19, "native extensions", ok ? "pass" : "fail",
-    `new skill present ${added}; owner counter advanced ${Boolean(changed)}; older cursor ${stale}; private rows ${privateRows}; no inference ${quiet}`);
+    `new skill present ${!!after}; owner counter advanced ${seq > initial.seq}; older cursor ${stale}; private rows ${privateRows}; no inference ${quiet}`);
 }
 
 async function session(p: SeatProbe, ctx: RunCtx): Promise<CellResult> {

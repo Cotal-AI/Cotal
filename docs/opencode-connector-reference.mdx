@@ -36,12 +36,13 @@ This dispatcher does not serve limits or hooks. Stop for a running background co
 The existing Build and Plan options, model switching, prompt approvals and session event publication use their own paths.
 OpenCode 1.x, open meshes and other unqualified OpenCode builds answer `unimplemented` for native controls.
 
-On both supported versions, renaming the launch session or changing its rules in OpenCode advances
-the native controls counter. On 2.4.3, changes to MCP connections, skills or configuration in the
-launch directory, and changes to goals, listed jobs or archive state on the launch session also
-advance it.
-The counter tells the client to read again and carries no title or other row data. Cotal does not
-offer archive or restore actions.
+On both supported versions, changes to the launch session's title or rules and changes to skills
+in the launch directory advance the native controls counter. OpenCode 2.0.20 can send more than one
+notice for a skill addition. The first can arrive before the new row is readable.
+On 2.4.3, MCP connection or configuration changes in the launch directory and changes to goals,
+listed jobs or archive state on the launch session also advance the counter.
+The counter tells the client to read again and carries no row data. Cotal does not offer archive
+or restore actions.
 
 OpenCode 2.4.3 can reload a repaired local plugin without restarting its server. The Extensions view
 refreshes. A managed Cotal seat reattaches to its original native session and history without
