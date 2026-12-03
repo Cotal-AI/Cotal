@@ -41,6 +41,7 @@ import { closeSync, constants, mkdirSync, mkdtempSync, openSync, writeFileSync }
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { skipSuite } from "@cotal-ai/smoke-kit";
@@ -59,6 +60,9 @@ process.env.HOME = home;
 process.env.XDG_CONFIG_HOME = join(root, "config");
 process.env.COTAL_HOME = join(root, "cotal");
 const machineHome = process.env.COTAL_HOME;
+// The service runs from the CLI's own entry, and Repair's plan reads where that entry is
+// (`thisCopyTemporary`), so the in-process service is started as that entry, not as this suite.
+process.argv[1] = fileURLToPath(new URL("../cotal.ts", import.meta.url));
 const runtime = join(root, "rt"); mkdirSync(runtime, { mode: 0o700 });
 const SUB = "subject-of-person";
 
