@@ -81,7 +81,7 @@ if (gap) throw new Error(JSON.stringify(gap));
     $longAcl = Invoke-Cell $Node @($tsx, 'bin/smoke/windows-retention-long-acl.smoke.ts')
     if (-not ($longAcl -match '^COTAL_SMOKE_SENTINEL cells=4 passed=4 failed=0$')) { throw 'Missing long connector ACL evidence' }
     $retention = Invoke-Cell $Node @($tsx, 'packages/workspace/smoke/connector-retention-win32.smoke.ts')
-    if (-not ($retention -match '^COTAL_SMOKE_SENTINEL cells=19 passed=19 failed=0$') -or
+    if (-not ($retention -match '^COTAL_SMOKE_SENTINEL cells=20 passed=20 failed=0$') -or
         -not ($retention -match '^PASS W7 native fresh-Manager')) { throw 'Missing native retention evidence' }
     $budget = Invoke-Cell $Node @($tsx, 'bin/smoke/windows-retention-path-budget.smoke.ts')
     if (-not ($budget -match '^COTAL_SMOKE_SENTINEL cells=1 passed=1 failed=0$')) { throw 'Missing native path-budget evidence' }
