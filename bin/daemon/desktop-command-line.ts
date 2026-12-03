@@ -80,19 +80,19 @@ function inside(path: string, root: string): boolean {
   return physical(path).startsWith(`${physical(root).replace(/\/+$/, "")}/`);
 }
 
-/** Folders where a launcher could run ahead of the app: the installer's default, then each absolute PATH folder. */
+/**
+ * Folders where a launcher could run ahead of the app: the installer's default, then each absolute PATH
+ * folder, as the physical folders the kernel would search (so `link/../bin` is where the link leads, not
+ * a textual tidy-up). A folder this user cannot search cannot run a launcher either, so it is skipped.
+ */
 export function launcherFolders(home: string, pathEnv: string): string[] {
-  const seen = new Set<string>();
-  return [join(home, ".local", "bin"), ...pathEnv.split(":").filter(dir => dir.startsWith("/"))].filter(dir => {
-    let key: string;
-    try { key = realpathSync(dir); } catch (error) {
-      if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
-      throw error;
+  const folders = new Set<string>();
+  for (const dir of [join(home, ".local", "bin"), ...pathEnv.split(":").filter(entry => entry.startsWith("/"))]) {
+    try { folders.add(realpathSync.native(dir)); } catch (error) {
+      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  }
+  return [...folders];
 }
 
 /**

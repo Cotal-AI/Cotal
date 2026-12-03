@@ -155,8 +155,29 @@ try {
     assert.deepEqual(adoptInstallerCommands(dir, app, undefined, custom), { launchers: [] }, "nothing left to move");
     cases++;
   }
+  {
+    // PATH names folders the way the kernel resolves them: `link/../bin` is the parent of where the
+    // link leads. A folder this user cannot search is skipped rather than stopping the move.
+    const dir = home("kernel");
+    mkdirSync(join(root, "deep", "target"), { recursive: true });
+    mkdirSync(join(root, "deep", "bin"));
+    mkdirSync(join(root, "bin"));
+    symlinkSync(join(root, "deep", "target"), join(root, "link"));
+    execFileSync("/bin/sh", ["-c", writeLauncherScript], { env: { PATH: process.env.PATH, INSTALL_DIR: join(root, "kernel-share", "cotal"), BIN_DIR: join(root, "deep", "bin") } });
+    writeFileSync(join(root, "bin", "cotal"), "#!/bin/sh\n# Cotal launcher, written by https://get.cotal.ai\nCOTAL_ROOT='/decoy'\n");
+    const locked = join(root, "locked");
+    mkdirSync(join(locked, "bin"), { recursive: true });
+    execFileSync("chmod", ["000", locked]);
+    try {
+      const result = adoptInstallerCommands(dir, app, undefined, `${join(locked, "bin")}:${root}/link/../bin`);
+      assert.deepEqual(result.launchers.map(item => item.state === "app" ? "" : item.launcher), [join(root, "deep", "bin", "cotal")]);
+      assert.equal(readlinkSync(join(root, "deep", "bin", "cotal")), app);
+      assert.ok(lstatSync(join(root, "bin", "cotal")).isFile(), "the lexically tidied folder is not touched");
+    } finally { execFileSync("chmod", ["700", locked]); }
+    cases++;
+  }
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
-assert.equal(cases, 10);
+assert.equal(cases, 11);
 console.log(`desktop-command-line smoke: ${cases} cases passed`);
