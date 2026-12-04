@@ -281,12 +281,20 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
   try {
     const holders = join(dirname(retainConnectorConfig()), "holders");
     const invalidArtifact = join(workspace, "not-an-artifact");
+    writeFileSync(invalidArtifact, "outside the launch directories");
     const cases = [
       { cell: "23", name: "holder-refusal", cause: "an interrupted update needs restoration; run `cotal update --self`" },
       { cell: "24", name: "pty-refusal", cause: "startup confirmation prompt is empty after ANSI and whitespace normalization", confirm: " \t" },
       { cell: "25", name: "artifact-refusal", cause: `refusing to remove launch artifact ${invalidArtifact}: not a cotal-* directory directly under ${resolve(tmpdir())}`, invalidArtifact },
     ];
-    for (const test of cases) await checkWakeRefusal(manager, peer, workspace, space, holders, test);
+    for (const test of cases) {
+      const artifacts: string[] = [];
+      try {
+        await checkWakeRefusal(manager, peer, workspace, space, holders, test, artifacts);
+      } finally {
+        discardLaunchArtifacts(artifacts);
+      }
+    }
   } finally {
     if (original) Object.defineProperty(globalThis, identity, original);
     else Reflect.deleteProperty(globalThis, identity);
@@ -299,7 +307,7 @@ function seatHolders(holders: string, name: string): number {
   return readdirSync(holders).filter((file) => JSON.parse(readFileSync(join(holders, file), "utf8")).agent === name).length;
 }
 
-async function checkWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string, test: WakeRefusalCase): Promise<void> {
+async function checkWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string, test: WakeRefusalCase, artifacts: string[]): Promise<void> {
   const { cell, name, cause } = test;
   writePersona(workspace, name);
   const spawned = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
@@ -316,7 +324,7 @@ async function checkWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace
     return row?.status === "asleep" && row;
   }, 10_000);
   assert.ok(before, `${name} never appeared asleep`);
-  const failWake = () => refuseWake(manager, workspace, holders, test);
+  const failWake = () => refuseWake(manager, workspace, holders, test, artifacts);
   const first = await failWake();
   const record = readRecord();
   const peerAsleep = await until(() => {
@@ -332,7 +340,7 @@ async function checkWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace
   const exactReply = !first.reply.ok && first.reply.code === "DEPENDENCY_UNAVAILABLE" &&
     first.reply.outcome === "not-executed" && first.reply.error === `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`;
   check(`Cell ${cell}a: ${name} replies with a proved refusal, restores asleep presence and gives back the launch reservation`,
-    exactReply && record?.state === "asleep" && peerAsleep && released && noProcess && first.reachedSource && first.artifactsClean !== false,
+    exactReply && record?.state === "asleep" && peerAsleep && released && noProcess && first.reachedSource && first.artifactsClean,
     { ...first, state: record?.state, renewedPeerAsleep: Boolean(peerAsleep), holdersAfter, reservedLaunches, slotPhase: slot?.phase, slotRuntime: slot?.runtime, noProcess });
 
   const retryWake = await manager.wake(name);
@@ -348,11 +356,11 @@ async function checkWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace
   const stopped = await manager["opStop"]({ name }, "operator", true);
   check(`Cell ${cell}c: ${name} can stop directly after a refused start`,
     sleptAgain?.ok && beforeStop.reachedSource && beforeStop.reply.outcome === "not-executed" &&
-    stopped.ok && !manager["agents"].has(name) && readRecord() === undefined,
+    stopped.ok && !manager["agents"].has(name) && readRecord() === undefined && beforeStop.artifactsClean,
     { sleptAgain, beforeStop, stopped, state: readRecord()?.state });
 }
 
-async function refuseWake(manager: Manager, workspace: string, holders: string, test: WakeRefusalCase) {
+async function refuseWake(manager: Manager, workspace: string, holders: string, test: WakeRefusalCase, staged: string[]) {
   const connector = registry.resolve<Connector>("connector", "pi");
   const buildLaunch = connector.buildLaunch;
   const runtime = manager["runtimeFor"]("pty");
@@ -367,6 +375,7 @@ async function refuseWake(manager: Manager, workspace: string, holders: string, 
       const spec = buildLaunch.call(this, opts);
       if (opts.name !== test.name || opts.validateOnly) return spec;
       artifacts = spec.artifacts;
+      staged.push(...artifacts ?? []);
       if (holderRefusal) {
         // Stage a real unfinished update after launch planning. The next closure claim is the seat holder's.
         writeUpdateRecovery({ previous: "0.1.0", target: "0.1.1", installed: "0.1.0", phase: "paused", reason: "smoke" });
@@ -386,14 +395,14 @@ async function refuseWake(manager: Manager, workspace: string, holders: string, 
     return {
       reply, holdersAtSpawn, launched: existsSync(marker),
       reachedSource: Boolean(artifacts?.length) && (holderRefusal ? holdersAtSpawn === undefined : holdersAtSpawn === 1),
-      // Reclaim rejects the entire malformed list before it can touch any directory.
-      artifactsClean: test.invalidArtifact === undefined ? !artifacts?.some(existsSync) : undefined,
+      artifactsClean: !staged.some(existsSync) &&
+        (test.invalidArtifact === undefined || (existsSync(test.invalidArtifact) &&
+          readFileSync(test.invalidArtifact, "utf8") === "outside the launch directories")),
     };
   } finally {
     runtime.spawn = spawn;
     connector.buildLaunch = buildLaunch;
     if (holderRefusal) clearUpdateRecovery();
-    discardLaunchArtifacts(artifacts);
   }
 }
 
