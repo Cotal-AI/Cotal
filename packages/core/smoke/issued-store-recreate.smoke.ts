@@ -83,9 +83,10 @@ try {
   const createPreUpgrade = async (bucket: string, rows: number, rowBytes = 16): Promise<void> => {
     const accepted = bucket === acceptedBucket(space);
     const perKey = accepted ? { max_msgs_per_subject: 1, discard: DiscardPolicy.New, discard_new_per_subject: true } : { max_msgs_per_subject: -1 };
-    await kvm.create(bucket, { allow_direct: accepted });
-    const created = (await provisioner.jsm.streams.info(`KV_${bucket}`)).config;
-    await provisioner.jsm.streams.update(`KV_${bucket}`, { ...created, allow_rollup_hdrs: false, deny_delete: true, deny_purge: true, ...perKey });
+    await provisioner.jsm.streams.add({
+      name: `KV_${bucket}`, subjects: [`$KV.${bucket}.>`], allow_direct: accepted,
+      allow_rollup_hdrs: false, deny_delete: true, deny_purge: true, ...perKey,
+    });
     const js = jetstream(issuer.nc);
     for (let i = 0; i < rows; i++) await js.publish(`$KV.${bucket}.row${i}`, randomBytes(rowBytes));
   };

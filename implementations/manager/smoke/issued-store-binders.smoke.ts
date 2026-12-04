@@ -66,9 +66,10 @@ try {
   // per-key shape, and no per-message TTL.
   const createPreUpgrade = async (bucket: string): Promise<void> => {
     const perKey = bucket === acceptedBucket(space) ? { max_msgs_per_subject: 1, discard: DiscardPolicy.New, discard_new_per_subject: true } : { max_msgs_per_subject: -1 };
-    await provisioner.kvm.create(bucket, { allow_direct: bucket === acceptedBucket(space) });
-    const created = (await provisioner.jsm.streams.info(`KV_${bucket}`)).config;
-    await provisioner.jsm.streams.update(`KV_${bucket}`, { ...created, allow_rollup_hdrs: false, deny_delete: true, deny_purge: true, ...perKey });
+    await provisioner.jsm.streams.add({
+      name: `KV_${bucket}`, subjects: [`$KV.${bucket}.>`], allow_direct: bucket === acceptedBucket(space),
+      allow_rollup_hdrs: false, deny_delete: true, deny_purge: true, ...perKey,
+    });
   };
   const ttlOn = async (stream: string): Promise<boolean | undefined> => (await provisioner.jsm.streams.info(stream)).config.allow_msg_ttl;
 
