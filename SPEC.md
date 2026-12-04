@@ -720,6 +720,16 @@ managed-post portion. If both portions are required but only one is confirmed, r
 `joined partial live` with the confirmed portion (`chat` or `managed-event`) and no claim to
 full live or durable coverage. The set of required portions comes from the caller's admitted
 coverage, not a census of hidden publishers. If neither portion succeeds, report not joined.
+Report the confirmed portion to the member on join, status and reconnect. With only `chat`,
+receive ordinary live CHAT posts, never managed event offers or bodies. With only
+`managed-event`, receive eligible offers and redeem them under §15.22, never ordinary live
+CHAT through this join. Do not infer missed live posts or report durable coverage from either.
+On loss of a portion, stop using it and recompute this state from the surviving confirmations.
+An established durable interval survives loss of a live binding; report its state separately.
+Retry only the missing portion: on the same live binding reuse the join's interest ID, while a
+new binding needs a fresh subscription and confirmed interest. Upgrade to full live only when
+all required portions are confirmed on the current binding. Leave closes each established
+portion and fences uncertain retries so a late confirmation cannot reopen it.
 
 A join target MUST be within
 the instance's read ACL (`allowSubscribe`, §9); a join outside it MUST be refused by the broker on
@@ -781,7 +791,8 @@ plane under a key the agent's profile cannot write (NOT the agent's presence key
 join/leave cursors so a publish concurrent with a join or leave orders deterministically; it is NOT
 derived from consumer topology, and an agent MUST NOT self-assert its own membership. It is written by
 the server-side delivery daemon in response to a durable-join command on the `delivery` endpoint
-(§8, §13, Appendix B), distinct from and not required by the self-serve live subscribe. The implementation MUST re-authorize every
+(§8, §13, Appendix B). Ordinary live CHAT requires no membership write. Scoped managed posts
+require a separate confirmed interest even for a live-only join. The implementation MUST re-authorize every
 **durable-backstop** read of `(instance, channel, message)` against the instance's current read ACL
 and, for durable fan-out, the original post's membership interval before surfacing content.
 Removing read access bars even an already queued copy. An ordinary leave closes the interval
@@ -4393,11 +4404,15 @@ The proposed scoped `delivery` binding registers these untargeted instance-only 
 on the `ep.v1` `ephemeral` transport. Their complete closed input, output and refusal rules
 are in §15.22; this table creates no stock grant and does not enable scoped discovery.
 
-| Scoped command | Input | Success |
-| --- | --- | --- |
-| `append-event-post` | v1 frozen envelope and expected last subject sequence | v1 ID and confirmed original sequence |
-| `event-post-interest` | v1 join/leave operation, channel and interest ID | v1 confirmed interest ID |
-| `receive-event-post` | v1 offer token | v1 original envelope on the bound reply |
+| Scoped command | Capability | Input | Success |
+| --- | --- | --- | --- |
+| `append-event-post` | `delivery.event.append` | v1 frozen envelope and expected last subject sequence | v1 ID and confirmed original sequence |
+| `event-post-interest` | `delivery.event.interest` | v1 join/leave operation, channel and interest ID | v1 confirmed interest ID |
+| `receive-event-post` | `delivery.event.receive` | v1 offer token | v1 original envelope on the bound reply |
+
+All three declare `effect: write` in a `protocol.v: 2` descriptor. Receiving spends a one-use
+claim even when the caller receives no body. A capability maps only to the scoped rows in
+Appendix B and never substitutes for the per-request checks.
 
 **Clusters.** An endpoint's surface is a set of composable **capability clusters**, each
 `{ urn, revision, attributes[], commands[], events[] }`:
@@ -10658,17 +10673,57 @@ use their budgets. A stream `max_bytes` alone does not reserve account storage. 
 cannot be isolated or the mandatory existing obligations cannot be bounded, refuse the cut.
 No steady-state admission may consume another member's reservation or the operating reserve.
 
-Allocate each member's finite quota ledger during admission, from the reserved control budget,
-not on first contact with a supplied name. Reserve the complete worst-case charge under a
-durable quota CAS before any request can allocate rows. Include an original's content, recipients, receipts and possible later work in
-the initiating publisher's charge, not an unsuspecting recipient's free budget. Bootstrap and
-interest allocation charge the authenticated member, including abandoned requests and retries.
-A retry finds its reservation rather than paying or allocating twice. Cap operations per member
-per window as well as concurrent records. Refuse an over-budget new operation only for that
-member with the fixed `unavailable` response (no pair for bootstrap); it creates no work.
-Already admitted work uses reserved settlement space. Do not promise unbounded retention or
-turn a storage outage into a successful withdrawal. A budget increase needs the same capacity
-proof. Expose usage only to an authorized operator, never in another caller's refusal.
+At the cut the authorized space operator supplies a capacity schedule for that placement. It
+records positive integer limits for bytes, entries, concurrent lifecycles, bindings and interests
+per admitted member, and new append, bootstrap and interest operations per member per 60-second
+UTC window (Unix seconds divided by 60, rounded down). Pin the schedule revision through each
+admission. Charge before allocating under the same durable decision as the reservation. Recovery
+reuses its operation ID and original window; rollover or a clock rollback never pays a retry twice
+or reopens a spent window. No implicit default or unlimited class. Unknown limits refuse the cut.
+An increase, new publisher, recipient lifecycle, membership, mention eligibility or subscription
+that expands possible work needs the same proof before admission. Do not displace held coverage.
+
+Reserve publisher and receiver work separately. The publisher pays for its input, ID, append
+attempt and bounded admission work. For every publisher and possible receiving member, preassign
+a separate incoming-delivery allowance. It covers that pair's maximum number of concurrent
+recipient lifecycles and live bindings, not the number currently connected. Deduplicate overlapping
+memberships for one lifecycle. Reserve shared body, original binding and entitlement evidence at
+full cost in each allowance that may need to retain it. Charging only a pointer while leaving the
+publisher liable for the last unread copy is insufficient. Neither a new post nor a late ack can
+draw on the recipient's publishing, bootstrap or interest allowance or another pair's allowance.
+
+Size each incoming allowance for unread recipients. For each admitted lifecycle and each
+participating §8 store, use its finite count limit plus room for an incoming copy before the
+oldest expires. With only an age limit, bound arrivals over every window touching that age using
+the admitted publishers' rates, including both boundary windows. Include maximum allowed body
+size, copies, indexes, receipts, pending native writes and settlement evidence in bytes and
+entries. Size live work from the maximum bindings, append rate and release window. Include
+handoff and cleanup overlap under an enforced bound on concurrent work. If neither contractual
+retention nor a proved equivalent transfer supplies a finite bound, or a required family has
+unbounded audience, do not enable that coverage. Do not shorten §8 retention, skip a recipient
+or invent an acknowledgment to make a post fit. An unread copy within the admitted limits must
+not prevent another authorized recipient receiving the next admitted post.
+
+Allocate the quota ledgers before admitting the participants. A copy can outlive a publisher
+reservation only after a confirmed transfer of its bytes, authority and remaining obligations to
+its preassigned allowance. For each fresh append, bootstrap X or interest ID, record a durable hold in already allocated
+ledgers before creating any request-specific key. Charge abandoned attempts and count aliases
+against the same member's caps. Reserve all parts of an append under one recoverable decision
+in an order shared with audience changes. Partial reservations never authorize append. Settle or undo them idempotently from that decision after fencing pending
+writes. Do not wait for a recipient acknowledgment to release the publisher's transferred work.
+An over-limit new operation receives the fixed `unavailable` response (no pair for bootstrap);
+it creates no delivery work. Within the admitted audience/rates, an unread recipient is not an
+over-limit publisher. An actual storage or continuity failure is an operating fault: withhold
+unproved effects, retain reservations and report the fault rather than charging another member.
+
+The operating reserve covers the maximum simultaneous retirement, settlement, cleanup and restore
+transactions permitted by the schedule, including one complete verified batch and its retry
+journal per active worker. Include their worst-case bytes and entries in addition to the member
+allowances. Serialize maintenance where necessary to meet that bound, with independent capacity
+for immediate withdrawal fences. If a cost, audience limit or isolation proof is missing, refuse
+the switch. If protected capacity is lost later, close affected admissions, keep outstanding
+work fenced and report the fault; never report a withdrawal complete from a quota result. Only
+authorized operators see the schedule and usage.
 
 Before reclaiming a key, the custodian records a revision-checked cleanup intent, fences all
 writers and pending native operations on it, and proves no current or recoverable obligation
@@ -10681,10 +10736,36 @@ stays closed against join retries until its binding is fenced; a `bind` reservat
 also waits for X's bootstrap horizon. The `id` rule above preserves uniqueness without an
 unbounded lifetime list of IDs. A pending or unknown effect is never freed merely by age.
 
-A dedicated reclaimer purges one verified concrete KV key subject under the intent; no
-keyspace wildcard or purge of the whole stream. Verify physical removal before releasing
-its quota. Resume an interrupted cleanup by its intent, without double credit. Remove the
-intent only once the reconciled quota and a forward-only checkpoint exclude repetition.
+`authority`, `audience`, `manifest`, `page`, `body`, `original` and `disposition` end only after
+all writes, live offers, member copies, notices, reader checks, caller reconciliation and backup
+cuts that can use them have settled, expired under their own contracts, or taken verified
+independent custody. A terminal unknown is not a negative receipt: close its WAL lineage to
+retry and keep the outstanding obligations in their receiving allowances. A `copy` or `receipt`
+ends only when no live original, native redelivery, private work set or restore can recreate or
+spend that obligation. A `quota` row ends when the admitted allocation is retired, no operation
+can start against it and every outstanding hold has been reconciled. Record the retirement in
+the non-rollback space authority before releasing capacity or reassigning the allocation.
+Preserve non-reuse of the old allocation identity. An unresolved dependency keeps its charge;
+ordinary collection cannot change a contractual retention horizon.
+
+Use a fixed set of cleanup slots in the non-rollback space authority, sized in the operating
+reserve. Each has a monotonically increasing operation number and at most one current intent.
+Before purge, bind slot and number to Q's incarnation, concrete key, observed revision, charged
+allocation and exact credit. Fence writers and verify the revision before deleting. Never allow a
+new value at that key while a native purge might still execute. A dedicated reclaimer purges only
+that one verified key subject. No wildcard or whole-stream purge. Verify physical removal, then
+commit the credit and slot completion together (or recover both from the same irrevocable
+decision). This completion is the forward-only checkpoint: an equal or older operation cannot
+credit again. The reclaimer obtains a separate one-operation grant for the completed `reclaim`
+row's literal subject. The verified slot completion authorizes this removal without another intent. Keep the slot occupied until both that removal and
+the absence of pending native purges are confirmed. Recovery compares the recorded number,
+resumes only the incomplete phase, and never resets the number on restore. Refuse number reuse
+or overflow. Orphan or mismatched evidence stays fenced, not credited.
+
+Q holds private §15.22 work, not the never-deleted heads, gates or §13.4, §13.6 and §13.10 facts
+protected by §13.12. Where a decision also requires one of those facts, retain it on its own
+protected stream for its governing horizon. A Q reference neither replaces it nor grants the
+reclaimer permission on that stream.
 Repeated production, expiry and cleanup within one member's budget must work beyond the
 lifetime of a single bank of ID rows. A member whose unresolved obligations fill its reserved
 share remains limited until they settle; independent members and protected control work continue.
@@ -10701,8 +10782,9 @@ horizon and complete the same fences before returning capacity.
 binding use `B = G`, the fresh per-connection §13.15 generation in its existing 32-lowercase-hex
 encoding; its horizon is the holder's own, and neither value is a secret. The issuer enforces
 single-connection use. Use the following §15.16 bootstrap even for append-only publishers.
-The client chooses a fresh 32-lowercase-hex `X`: the first eight digits are its bootstrap
-expiry (Unix seconds), the last 24 encode 96 fresh random bits. The issuer accepts it
+The client chooses a fresh 32-lowercase-hex `X`: the first eight hex digits encode its
+bootstrap expiry in Unix seconds, most significant digit first; the last 24 encode 96 fresh
+random bits. The issuer accepts it
 only before expiry and no more than 600 seconds in advance. Use X as the §13.15 connection
 name. After authenticating the member and reserving capacity, reserve `X` create-only and
 choose fresh G. Pin the broker-signed auth request's issuer/server ID, its live process
@@ -10721,8 +10803,11 @@ binding:B}` only before X expires and after both checks below. A retry in that i
 the same live connection yields the same pair. After expiry no issuer accepts X, including
 on restart; the established G can continue until its own fence or horizon.
 
-1. Through the trusted account census credential, request account-scoped CONNZ on the pinned
-   broker. Check the replying server ID, account, live CID and broker-authenticated principal
+1. The host's census observer obtains the existing short-lived account census credential from
+   the authorized SYS issuer for each observation or group of observations within its lifetime.
+   Never lend it or its signer to a viewer or delivery worker. Without a fresh authenticated
+   observation before release, return no pair. Through that credential, request account-scoped
+   CONNZ on the pinned broker. Check the replying server ID, account, live CID and broker-authenticated principal
    against the recorded exchange. Bind the server ID to one process boot: the operator must
    fence old listeners and pending requests before a server identity can be reused. A CID or
    timestamp without that boot fence does not suffice. If the broker supplies an effective user
@@ -10860,7 +10945,12 @@ this fan-out nor its live destination.
 **Write-ahead recovery.** Before first send, freeze the source incarnation, concrete subject,
 publisher lifecycle, exact serialized public envelope bytes, message ID and expected last
 subject sequence with the §13.19 transaction. Freeze the envelope timestamp and sender display
-fields too. In the reference format this is WAL v5. Readers that do not support v5 refuse it
+fields too. Record `prepared` durably before any send. The exclusive sender moves it to
+`send-possible` and confirms that write before any code may release the request. This marker
+records possibility, not broker receipt, and cannot be reset. A continuous journal still at
+`prepared` after every sender has been permanently fenced is evidence that no send began. A
+missing row, a restored older journal or a lost transition response is not that evidence.
+In the reference format this is WAL v5. Readers that do not support v5 refuse it
 without rewriting it. The stock v4 log freezes parts; rebuilding an envelope around those
 parts is not a byte-identical scoped retry. An old pending record stays on its original path. Share
 the append frontier only among threads writing that subject in that
@@ -10874,6 +10964,7 @@ duplicate acknowledgment or the latest visible history item cannot substitute.
 | Observation | Outcome for this frozen write |
 | --- | --- |
 | The original append and its authorization are proved | Recover its sequence. Advance the source cursor only after every required sibling settles. Do not send live or write another copy as part of this recovery. |
+| G has closed and the frozen append was never sent | Report `failed-precondition`, `not-executed` for this append only after the durable send journal proves no sender attempted it and the fence proves none can still send. Preserve its bytes and any sibling outcome; do not mark the input delivered, change its ID or resubmit it on a successor. Without that proof use the unknown branch. |
 | A stream-wide duplicate ID belongs to another original | Record an ID conflict for this attempt. Do not use the other sequence, advance the cursor, or retry with a different ID. |
 | The broker rejected this attempt's expectation | This attempt did not append. If no earlier attempt can have landed or can still land, report the frozen write as rejected and halt it. Do not change the expectation to the current tip. An earlier lost reply still requires reconciliation. |
 | Original missing, expired or unproved; source continuity lost; reply uncertain | Keep a bounded, charged `unknown` disposition while reconciliation remains possible. Stop admitting later work on that unresolved source transaction. Do not infer either delivery or non-delivery. |
@@ -11412,7 +11503,7 @@ Replies go only to the operation holder's confined inbox, never a caller-selecte
 | `evpost-bootstrap` | Subscribe `P.evbind.get.*`, publish `P.evbind.reply.*` only as the verified literal for the requesting connection. No general inbox responder, event body, KV or listing read. |
 | Existing account census observer | Request `$SYS.REQ.ACCOUNT.<account>.CONNZ` for this account, with a confined observation reply. Give bootstrap only the verified match to its pending exchange. No viewer grant, general monitoring access, KICK or new callout signing right. |
 | `evpost-custodian` | Publish `$KV.Q.<family>.>` for the named §15.22 families only. `STREAM.INFO.T`, `STREAM.MSG.GET.T` for trusted leader reads via its confined inbox. No viewer-facing storage API or native consumer. The callout and delivery hosts use this custodian rather than obtaining a second native KV read. Its publish right can encode KV delete/rollup headers: correct revision checks and refusing those operations are a trusted-code boundary, not a subject ACL. |
-| `evpost-reclaimer` | Isolated one-operation `STREAM.PURGE.T` on a custodian-verified cleanup intent. Trusted code permits only its one literal subject, holds the writer fence and verifies removal through the custodian. The broker grants the stream operation, not a filter-specific purge. Never combine this credential with a viewer, routine writer or history clear. |
+| `evpost-reclaimer` | Isolated one-operation `STREAM.PURGE.T` on a verified intent, or on its completed intent row under the §15.22 slot checkpoint. Each grant admits one operation; trusted code pins its one literal subject, holds the writer fence and verifies removal through the custodian. The broker grants the stream operation, not a filter-specific purge. Never combine this credential with a viewer, routine writer or history clear. |
 | `evpost-command` | For each of the three named commands, subscribe only on `P.ep.v1.inst.delivery.I.K.>` and publish on `P.ep.v1.reply.delivery.I.E.*.*.*.*.*`. Verify the accepted caller and use the exact derived reply, not the wildcard as a destination. Its private admission worker alone may append to `P.evpost.*.*`, always as a verified concrete publisher. |
 | `evpost-fanout` | Publish on `P.evlive.*.*.*` only for checked per-binding offers. `CONSUMER.INFO.S.D`, `CONSUMER.MSG.NEXT.S.D`, `$JS.ACK.S.D.>` and the existing private INBOX handoff. No create, delete, purge or arbitrary source read. |
 | `evpost-reader` | `STREAM.INFO.S` and `STREAM.MSG.GET.S` for record verification. No unchecked client proxy, Direct Get, or live publication. |
@@ -11890,9 +11981,9 @@ The account id is the DATA account public key. A registered SYS signer mints the
 client never receives that signer or this credential. A pinned single-page observation is not a
 terminal retirement verdict. Incomplete or malformed observations remain unknown.
 
-The live channel subscribe depends on none of these; it is broker-enforced via `sub.allow`, so
-self-serve live join works with no host present; only the durable backstop and its membership writes
-require a privileged host. None of these profiles is ever issued to ordinary agents. On the v0.4
+An ordinary live CHAT join needs no host: the broker enforces `sub.allow`. A scoped managed-event
+live join also needs the host to confirm the binding's interest. Durable membership and its
+backstop require the privileged delivery service (§7). None of these profiles is ever issued to ordinary agents. On the v0.4
 endpoint surface, every host profile's grant rows are **generated from the §13.9 ownership matrix**
 (matrix → grants, never the reverse): a profile with no matrix row holds no `ep*`, `$O.`, or
 control-surface `$JS.API` authority, and `provision.ts` (`permissionsFor`) is the generated artifact
