@@ -1351,10 +1351,11 @@ spaces still answer status. Run `cotal daemon setup --space <space>` to repair t
 successful Manager readiness probe.
 Manager state stays under the daemon's own per-space directory. Its `manager.log` captures stdout
 and stderr with mode `0600`, rotates at 1 MiB, and retains one previous file as `manager.log.1`.
-Status includes `lastExit` after a crash and `lastStop` for graceful, terminated or killed shutdowns.
+Status includes `lastExit` when a Manager goes away and `lastStop` for graceful, terminated or killed shutdowns.
 A successful pinned Manager status probe clears a superseded `lastRefusal` from current status.
-A Manager that exits before readiness reports its exit code or signal as its `reason`, and
-`lastExit` adds its last stderr line. A Manager's `reason` never holds a command or a web address:
+`lastExit` distinguishes a stop by the background service at the startup deadline, a clean exit,
+a failure with an observed code or signal and recent stderr, and disappearance without an exit status.
+A Manager's `reason` never holds a command or a web address:
 the step to take is in `next`, which the app does not show.
 A stopped row keeps its instance and last observation, clears the PID, and names setup as its next
 step. Status emits a PID only for a retained child, never from a saved refusal record.

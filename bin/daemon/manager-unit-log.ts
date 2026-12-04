@@ -1,9 +1,51 @@
 import { appendFileSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { managerLogLines } from "./manager-children.js";
+export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
 
-export function logManagerUnit(root: string): void {
+// Each pipe has its own line boundary. Discard oversized lines in full so a split credential cannot be reconstructed.
+export function managerLogLines(accept: (line: string) => void) {
+  let pending = "", dropping = false;
+  return (text: string, end = false) => {
+    for (const part of text.split(/(?<=\n)/)) {
+      if (!dropping) {
+        if (pending.length + part.length > 16_384) { pending = ""; dropping = true; }
+        else pending += part;
+      }
+      if (part.endsWith("\n")) {
+        accept(dropping ? "<oversized Manager log line omitted>\n" : safeDiagnostic(pending));
+        pending = ""; dropping = false;
+      }
+    }
+    if (end && (pending || dropping)) {
+      accept(dropping ? "<oversized Manager log line omitted>\n" : safeDiagnostic(pending));
+      pending = ""; dropping = false;
+    }
+  };
+}
+
+export function managerStderrTail() {
+  const lines: string[] = [];
+  return {
+    add(line: string) {
+      const text = safeDiagnostic(line).replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>")
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim();
+      if (!text) return;
+      lines.push(text.slice(0, 300));
+      if (lines.length > 3) lines.shift();
+    },
+    read: () => lines.join("\n"),
+  };
+}
+
+export function managerExitReason(code: number | null, signal: NodeJS.Signals | null): string {
+  if (code === 0) return "Manager exited cleanly";
+  if (signal) return `Manager exited (${signal})`;
+  return code === null ? "Manager disappeared (no exit status available)" : `Manager exited (code ${code})`;
+}
+
+export function logManagerUnit(root: string): () => string {
   const file = join(root, "manager.log");
+  const stderr = managerStderrTail();
   const append = (line: string) => {
     const text = line.replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>");
     try {
@@ -12,12 +54,14 @@ export function logManagerUnit(root: string): void {
       appendFileSync(file, text, { mode: 0o600 });
     } catch { /* Diagnostics cannot stop the independent Manager. */ }
   };
-  for (const stream of [process.stdout, process.stderr]) {
-    const receive = managerLogLines(append);
+  const stdoutLine = managerLogLines(append);
+  const stderrLine = managerLogLines(line => { stderr.add(line); append(line); });
+  for (const [stream, receive] of [[process.stdout, stdoutLine], [process.stderr, stderrLine]] as const) {
     stream.write = ((chunk: string | Uint8Array, encoding?: BufferEncoding | (() => void), callback?: () => void) => {
       receive(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
       queueMicrotask(() => (typeof encoding === "function" ? encoding : callback)?.());
       return true;
     }) as typeof stream.write;
   }
+  return () => { stdoutLine("", true); stderrLine("", true); return stderr.read(); };
 }

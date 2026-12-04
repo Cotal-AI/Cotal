@@ -34,7 +34,8 @@ import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthorit
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
-import { hostedManagerChildren, HostedWorkflowsActive, managerLogLines, safeDiagnostic } from "./manager-children.js";
+import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
+import { managerExitReason, managerLogLines, managerStderrTail, safeDiagnostic } from "./manager-unit-log.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
@@ -142,7 +143,7 @@ export interface Live {
   healthTimer?: ReturnType<typeof setTimeout>;
   healthTask?: Promise<void>;
   stopping: boolean;
-  stopTask?: Promise<void>;
+  stopTask?: Promise<string | undefined>;
   failures: number;
   healthFailures?: number;
   /** Consecutive health checks in which the Manager graded its serve connection unbound. */
@@ -893,7 +894,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
-    let stderr = "";
+    const stderr = managerStderrTail();
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
     // The native service does not inherit the updater's environment. Delegate only from the
     // verified journal for this generation, so boot can materialize connectors under its closure.
@@ -949,7 +950,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let ended = false;
     l.exited = new Promise<void>((resolve) => {
       child.once("error", (error) => { closeProbeSession(l); nativeReason = safeDiagnostic(error.message).slice(0, 1500); nativeCode = managerStartupCode(error); ended = true; resolve(); });
-      child.once("exit", (code, signal) => {
+      child.once(child instanceof ManagerUnit ? "exit" : "close", (code: number | null, signal: NodeJS.Signals | null, unitStderr?: string) => {
         closeProbeSession(l);
         stdoutLine("", true);
         stderrLine("", true);
@@ -959,10 +960,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         generationAttempts.delete(child);
         if (l.child === child) l.child = undefined;
         resolve();
-        const lastLine = stderr.trim().split("\n").pop()?.slice(-500);
-        const exitReason = `Manager exited (${signal ?? `code ${code}`})`;
+        const tail = code !== 0 ? unitStderr ?? stderr.read() : "";
+        const exitReason = managerExitReason(code, signal);
         l.unboundSamples = 0;
-        l.view = { ...l.view, pid: undefined, connection: undefined, lastExit: l.stopping && code === 0 && signal === null ? undefined : `${exitReason}${lastLine ? `: ${lastLine}` : ""}` };
+        l.view = { ...l.view, pid: undefined, connection: undefined, lastExit: tail ? `${exitReason}: ${tail}` : exitReason };
         if (!nativeReason) nativeReason = exitReason;
         if (!l.stopping && !closed && (l.view.state === "answering" || (l.view.state === "starting" && !l.starting))) {
           l.view = { ...l.view, reason: exitReason };
@@ -975,7 +976,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const stdoutLine = managerLogLines(logged);
     const stderrLine = managerLogLines((line) => {
       logged(line);
-      stderr = (stderr + line).slice(-8192);
+      stderr.add(line);
       if (!authorityTerminal && /✗|remote supervision.*refused|the manager did not start/.test(line)) nativeReason = line.slice(0, 1500);
     });
     child.stdout?.setEncoding("utf8");
@@ -1018,7 +1019,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       await pause(250);
     }
     if (closed && child instanceof ManagerUnit) return l.view;
-    await stopChild(l);
+    const expired = !ended && !closed && !l.stopping && Date.now() >= deadline;
+    const deadlineReason = await stopChild(l, expired ? managerStartBudgetMs : undefined);
+    if (deadlineReason && !authorityTerminal) nativeReason = deadlineReason;
     if (closed || l.stopping) return l.view;
     const reason = plainManagerReason(safeDiagnostic(nativeReason ?? (last instanceof Error ? last.message : typeof last === "string" ? last : "the Manager exited before answering status")), "the Manager exited before answering status").slice(0, 1500);
     l.startupFailure = nativeCode ?? managerStartupCode(last);
@@ -1167,7 +1170,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       handoffPending = false; resumeGenerationActivity(); return false;
     },
     abortHandoff() { handoffPending = false; resumeGenerationActivity(); },
-    start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
+    start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && (child instanceof ManagerUnit ? child.connected : child.exitCode === null && child.signalCode === null); },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     async refreshConnectors(): Promise<void> {
       if (closed || generationPending) return;

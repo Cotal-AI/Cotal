@@ -8,6 +8,7 @@ import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js";
 import type { ManagerHost, ManagerIdentity as Identity, ManagerLocation, ManagerTicket as Ticket } from "./manager-host.js";
 import { platformManagerHost } from "./manager-host-platform.js";
+import { logManagerUnit } from "./manager-unit-log.js";
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 export const managerStartBudgetMs = 90_000;
@@ -31,6 +32,18 @@ function readIdentity(host: ManagerHost, file: string, ticket: Ticket): Identity
 }
 
 const launchId = (ticket: Ticket) => createHash("sha256").update(ticket.nonce).digest("hex");
+const exitFile = (where: ManagerLocation) => `${where.identity}.exit`;
+
+function readExit(host: ManagerHost, where: ManagerLocation, id: Identity) {
+  try {
+    const row = host.readRecord(exitFile(where)) as { pid?: unknown; launch?: unknown; birth?: unknown; code?: unknown; stderr?: unknown };
+    if (row?.launch === id.launch && row.pid === id.pid && row.birth === id.birth &&
+        typeof row.code === "number" && Number.isSafeInteger(row.code) && typeof row.stderr === "string" && row.stderr.length <= 902) {
+      return { code: row.code, stderr: row.stderr };
+    }
+  } catch { /* Missing or unreadable evidence cannot establish an exit code. */ }
+  return undefined;
+}
 
 export async function assertManagerUserService(): Promise<void> {
   await platformManagerHost.assertAvailable();
@@ -69,8 +82,9 @@ export class ManagerUnit extends EventEmitter {
     this.watch = setInterval(() => {
       try { if (host.alive(id)) return; } catch { return; }
       this.release();
-      this.exitCode = 1;
-      this.emit("exit", this.exitCode, null);
+      const observed = readExit(host, where, id);
+      this.exitCode = observed?.code ?? null;
+      this.emit("exit", this.exitCode, null, observed?.stderr ?? "");
     }, 250).unref();
   }
 
@@ -95,15 +109,16 @@ export class ManagerUnit extends EventEmitter {
     return true;
   }
 
-  async stop(): Promise<void> {
-    if (!this.host.alive(this.id)) return;
-    await this.request({ kind: "stop" });
+  async stop(): Promise<boolean> {
+    if (!this.host.alive(this.id)) return false;
+    return (await this.request({ kind: "stop" })).ok === true;
   }
 
-  async signal(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
-    if (!this.host.alive(this.id)) return;
+  async signal(signal: "SIGTERM" | "SIGKILL"): Promise<boolean> {
+    if (!this.host.alive(this.id)) return false;
     const invocation = await this.verifyNative();
     await this.host.signal(this.where, signal, this.id, invocation, this.ticket);
+    return true;
   }
 
   async stopUnit(expectedInvocation?: string): Promise<void> {
@@ -173,6 +188,7 @@ export async function findManagerUnit(home: string, space: string, paths: Daemon
       if (!reap) return;
       const cleanup = host.reap(where, ticket);
       if (cleanup) await cleanup;
+      rmSync(exitFile(where), { force: true });
       rmSync(where.identity, { force: true });
       rmSync(where.file);
       return;
@@ -194,9 +210,9 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
   do {
     if (existsSync(where.identity)) {
       const id = readIdentity(host, where.identity, ticket);
-      const child = new ManagerUnit(host, where, ticket, id, control && (frame => control(space, id.launch, frame)));
-      try { await child.verifyNative(); return child; }
-      catch (error) { child.release(); throw error; }
+      try { await host.verify(where, id, ticket); }
+      catch (error) { if (host.alive(id)) throw error; }
+      return new ManagerUnit(host, where, ticket, id, control && (frame => control(space, id.launch, frame)));
     }
     if (process.platform === "win32") {
       const failure = `${where.file}.failure`;
@@ -261,7 +277,13 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
       receive(frame);
     })().catch(() => socket.destroy());
   });
-  writeSecretFileCreateOnly(where.identity, JSON.stringify({ ...native, pid: process.pid, birth, launch: launchId(ticket) }));
+  const identity = { ...native, pid: process.pid, birth, launch: launchId(ticket) };
+  writeSecretFileCreateOnly(where.identity, JSON.stringify(identity));
+  const flushLog = logManagerUnit(process.cwd());
+  process.once("exit", (code) => {
+    try { writeSecretFileCreateOnly(exitFile(where), JSON.stringify({ pid: identity.pid, birth, launch: identity.launch, code, stderr: flushLog() })); }
+    catch { /* Exit diagnostics cannot affect the Manager's exit. */ }
+  });
   return {
     withdrawalTarget: (): ManagerInvocation | undefined => ticket.binding && native.invocation ? { unit, invocation: native.invocation, launch: launchId(ticket), binding: ticket.binding } : undefined,
     send(frame: object) {

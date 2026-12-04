@@ -3,6 +3,7 @@ import type { DaemonPaths } from "./endpoint.js";
 import { readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
 import { assertManagerUserService, findManagerUnit, ManagerUnit, type ManagerControl } from "./manager-unit.js";
+import { managerExitReason } from "./manager-unit-log.js";
 
 type Adoption = {
   home: string;
@@ -32,7 +33,13 @@ export async function attachHostedManagerUnit(deps: Adoption, space: string, exi
   l.child = unit;
   l.view = { ...l.view, state: "starting", pid: unit.pid, managerVersion: unit.version, retained: unit.version !== version };
   live.set(space, l);
-  l.exited = new Promise(resolve => unit.once("exit", () => { resolve(); if (l.child === unit) exited(l); }));
+  l.exited = new Promise(resolve => unit.once("exit", (code: number | null, signal: NodeJS.Signals | null, stderr: string) => {
+    resolve();
+    if (l.child !== unit) return;
+    const reason = managerExitReason(code, signal);
+    l.view = { ...l.view, pid: undefined, connection: undefined, reason, lastExit: code !== 0 && stderr ? `${reason}: ${stderr}` : reason };
+    exited(l);
+  }));
   l.view = { ...l.view, instanceId };
   await ready(l, instanceId);
   return true;

@@ -29,6 +29,7 @@ on:
       - 'bin/cotal.ts'
       - 'bin/daemon/**'
       - 'bin/smoke/daemon-install-*.smoke.*'
+      - 'bin/smoke/daemon-manager-exit.smoke.ts'
       - 'packages/seat/**'
       - 'packages/workspace/native/**'
       - '.github/workflows/desktop.yml'
@@ -153,7 +154,7 @@ jobs:
           pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-copy-only
           pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-owner-only
       - name: Prepare the disposable Linux user manager
-        if: inputs.real_service && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(id -u)" -ne 0
@@ -165,6 +166,9 @@ jobs:
           systemctl --user show-environment > /dev/null
           test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
           printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Verify native hosted Manager exit evidence
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-manager-exit.smoke.ts
       - name: Verify the real per-user daemon service
         if: inputs.real_service
         env:
