@@ -568,7 +568,7 @@ function hostedRecordError(home: string, space: string, refusal: string): string
   }
 }
 
-export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, linuxUnits?: DaemonPaths) {
+export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, independentUnits?: DaemonPaths) {
   const notify = () => { try { onChange?.(); } catch {} };
   const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
   const homeArg = daemonHome === undefined ? undefined : /^[A-Za-z0-9_./-]+$/.test(daemonHome) ? daemonHome : JSON.stringify(daemonHome);
@@ -891,7 +891,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   async function launch(l: Live): Promise<HostedManager> {
     const space = l.view.space;
     if (closed || generationPending || l.stopping) return l.view;
-    if (linuxUnits && await attachUnit(space, l)) return l.view;
+    if (independentUnits && await attachUnit(space, l)) return l.view;
     const entry = findMesh(space);
     if (!entry) return refuse(l, "this space is no longer registered on this machine", `run \`cotal daemon setup --space ${space} --idp <url>\` to discover it again`, "space-unavailable");
     if (entry.mode !== "user" || entry.userAuth?.remote !== true) return refuse(l, "hosted Managers require a registered user-auth participant space", "use `cotal manager start` from the folder that hosts the space", "space-unavailable");
@@ -958,7 +958,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
     const appRuntime = existsSync(join(source, "desktop-runtime.json"));
-    if (linuxUnits && identity && !appRuntime) {
+    if (independentUnits && identity && !appRuntime) {
       const launcher = await retainAppRuntime(source, identity.logicalEntry);
       if (closed || generationPending || l.stopping) return l.view;
       node = join(dirname(launcher), "cotal-node");
@@ -988,7 +988,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
     }
     const args = [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version];
-    const session = linuxUnits ? loadIdpSession(home, entry.userAuth.idp.url) : undefined;
+    const session = independentUnits ? loadIdpSession(home, entry.userAuth.idp.url) : undefined;
     const login = session?.sub ? managerLogin(entry.userAuth.idp.url, session.sub, session.token) : undefined;
     const savedBinding = login ? readSavedSpaces(join(home, "daemon", "account-spaces.json")).spaces[space] : undefined;
     const binding = login && { ...login, id: entry.catalogId ?? space, revision: savedBinding?.owner === login.owner ? savedBinding.revision : 0 };
@@ -997,8 +997,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (!releaseAdmission) { schedule(l); return l.view; }
     let child: ManagerChild;
     try {
-      if (linuxUnits) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
-      child = linuxUnits ? await launchManagerUnit(home, space, linuxUnits, version, node!, [...args, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : [])], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, binding) : spawn(node!, args, {
+      if (independentUnits) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
+      child = independentUnits ? await launchManagerUnit(home, space, independentUnits, version, node!, [...args, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : [])], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, binding) : spawn(node!, args, {
         cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
       });
     } finally { releaseAdmission(); }
@@ -1193,7 +1193,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return l.starting;
   };
   async function attachUnit(space: string, existing?: Live): Promise<boolean> {
-    return attachHostedManagerUnit({ home, version, paths: linuxUnits!, live, intent: space => daemonManagerIntentFile(space, home),
+    return attachHostedManagerUnit({ home, version, paths: independentUnits!, live, intent: space => daemonManagerIntentFile(space, home),
       exited(l) { blockedUnits.delete(space); closeProbeSession(l); l.child = undefined; if (!closed && !l.stopping) schedule(l); },
       async ready(l, instanceId) {
         const selected = l.child;
@@ -1213,7 +1213,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     adoptionRetry = setTimeout(() => { adoptionRetry = undefined; void retryAdoption(); }, 5000).unref();
   }
   function retryAdoption(initial = false): Promise<void> {
-    if (!linuxUnits || closed) return Promise.resolve();
+    if (!independentUnits || closed) return Promise.resolve();
     return attachingUnits ??= attachHostedManagerUnits(initial ? spaces(true) : [...blockedUnits.keys()], async space => {
       const attached = await attachUnit(space);
       blockedUnits.delete(space);
@@ -1241,7 +1241,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       return retryAdoption(true);
     },
     async prepareHandoff(): Promise<boolean> {
-      if (!linuxUnits) return false;
+      if (!independentUnits) return false;
       if (generationPending) throw new Error("another generation transition is in progress");
       handoffPending = generationPending = true;
       try {

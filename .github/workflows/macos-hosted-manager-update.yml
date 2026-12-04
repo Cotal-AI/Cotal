@@ -56,7 +56,7 @@ jobs:
       - name: Pack two real installations
         shell: bash
         env:
-          COORDINATE: ${{ inputs.coordinate || 'baseline' }}
+          COORDINATE: ${{ inputs.coordinate || 'retained' }}
         run: |
           versions=0.151.2,0.151.3
           if [[ "$COORDINATE" == 0.19* ]]; then versions=0.151.2,0.193.2; fi
@@ -64,8 +64,8 @@ jobs:
       - name: Update an occupied installed LaunchAgent
         shell: bash
         env:
-          COORDINATE: ${{ inputs.coordinate || 'baseline' }}
-          OFFLINE_OPERATION: ${{ inputs.offline_operation || 'none' }}
+          COORDINATE: ${{ inputs.coordinate || 'retained' }}
+          OFFLINE_OPERATION: ${{ inputs.offline_operation || 'stop' }}
         run: |
           if [[ "$OFFLINE_OPERATION" == none ]]; then OFFLINE_OPERATION=; fi
           node --import tsx bin/smoke/macos-hosted-manager-update.smoke.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence" "$COORDINATE" "$OFFLINE_OPERATION"

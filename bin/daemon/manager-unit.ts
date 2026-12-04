@@ -2,12 +2,15 @@ import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { existsSync, lstatSync, rmSync } from "node:fs";
-import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { MAX_LINE_BYTES, type DaemonPaths } from "./endpoint.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js";
 import type { ManagerHost, ManagerIdentity as Identity, ManagerLocation, ManagerTicket as Ticket } from "./manager-host.js";
 import { linuxManagerHost } from "./manager-host-linux.js";
+import { darwinManagerHost } from "./manager-host-darwin.js";
+
+const platformManagerHost = process.platform === "darwin" ? darwinManagerHost : linuxManagerHost;
 
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 export const managerStartBudgetMs = 90_000;
@@ -32,7 +35,7 @@ function readIdentity(host: ManagerHost, file: string, ticket: Ticket): Identity
 const launchId = (ticket: Ticket) => createHash("sha256").update(ticket.nonce).digest("hex");
 
 export async function assertManagerUserService(): Promise<void> {
-  await linuxManagerHost.assertAvailable();
+  await platformManagerHost.assertAvailable();
 }
 
 function readFrame(socket: import("node:net").Socket, ms: number): Promise<Frame> {
@@ -141,7 +144,7 @@ export class ManagerUnit extends EventEmitter {
   release(): void { this.connected = false; clearInterval(this.watch); }
 }
 
-export function recordedManagerInvocation(home: string, space: string, paths: DaemonPaths, host = linuxManagerHost): ManagerInvocation | undefined {
+export function recordedManagerInvocation(home: string, space: string, paths: DaemonPaths, host = platformManagerHost): ManagerInvocation | undefined {
   const where = host.location(home, space, paths);
   if (!existsSync(where.file) || !existsSync(where.identity)) return;
   const ticket = readTicket(host, where.file);
@@ -150,7 +153,7 @@ export function recordedManagerInvocation(home: string, space: string, paths: Da
   return { unit: host.location(home, space, paths, ticket).unit, launch: id.launch, invocation: id.invocation, binding: ticket.binding };
 }
 
-export async function findManagerUnit(home: string, space: string, paths: DaemonPaths, reap = true, host = linuxManagerHost): Promise<ManagerUnit | undefined> {
+export async function findManagerUnit(home: string, space: string, paths: DaemonPaths, reap = true, host = platformManagerHost): Promise<ManagerUnit | undefined> {
   let where = host.location(home, space, paths);
   if (!lstatSync(where.file, { throwIfNoEntry: false })) return;
   const ticket = readTicket(host, where.file);
@@ -176,13 +179,13 @@ export async function findManagerUnit(home: string, space: string, paths: Daemon
   throw new Error("The hosted Manager unit could not be verified; its registration was kept");
 }
 
-export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv, binding?: ManagerBinding, host = linuxManagerHost): Promise<ManagerUnit> {
+export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv, binding?: ManagerBinding, host = platformManagerHost): Promise<ManagerUnit> {
   const ticket: Ticket = { v: 1, nonce: randomBytes(32).toString("hex"), version, binding };
   const where = host.location(home, space, paths, ticket);
   const launch = { node, args, root, env };
   ticket.native = await host.prepareLaunch(where, launch);
   if (lstatSync(where.file, { throwIfNoEntry: false })) throw new Error("A hosted Manager unit record is already present");
-  writeSecretFileAtomic(where.file, JSON.stringify(ticket));
+  writeSecretFileCreateOnly(where.file, JSON.stringify(ticket));
   await host.launch(where, launch, ticket);
   const deadline = Date.now() + managerStartBudgetMs;
   do {
@@ -196,13 +199,13 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
   throw new ManagerUnitIdentityTimeout();
 }
 
-export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, unit: string, host = linuxManagerHost) {
+export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, unit: string, host = platformManagerHost) {
   const ticket = readTicket(host, host.location(home, space, paths).file);
   const where = host.location(home, space, paths, ticket);
   const birth = processBirth(process.pid);
   if (ticket.version !== version || where.unit !== unit || !birth) throw new Error("Cannot verify the hosted Manager unit's generation");
   if (existsSync(where.identity)) throw new Error("A hosted Manager already owns this control socket");
-  const native = host.ownIdentity(where, ticket);
+  const native = await host.ownIdentity(where, ticket);
   const observations = new Map<string, object>();
   const pending = new Map<unknown, import("node:net").Socket>();
   const sockets = new Set<import("node:net").Socket>();
@@ -235,7 +238,7 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
       receive(frame);
     })().catch(() => socket.destroy());
   });
-  writeSecretFileAtomic(where.identity, JSON.stringify({ ...native, pid: process.pid, birth, launch: launchId(ticket) }));
+  writeSecretFileCreateOnly(where.identity, JSON.stringify({ ...native, pid: process.pid, birth, launch: launchId(ticket) }));
   return {
     withdrawalTarget: (): ManagerInvocation | undefined => ticket.binding && native.invocation ? { unit, invocation: native.invocation, launch: launchId(ticket), binding: ticket.binding } : undefined,
     send(frame: object) {

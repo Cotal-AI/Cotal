@@ -23,5 +23,5 @@ export interface ManagerHost {
   stop(where: ManagerLocation, id: ManagerIdentity, invocation: string, ticket: ManagerTicket): Promise<void>;
   connect(where: ManagerLocation, id: ManagerIdentity): Promise<Socket>;
   listen(where: ManagerLocation, receive: (socket: Socket, peer: () => ManagerPeer | undefined) => void): Promise<() => void>;
-  ownIdentity(where: ManagerLocation, ticket: ManagerTicket): Pick<ManagerIdentity, "invocation" | "native">;
+  ownIdentity(where: ManagerLocation, ticket: ManagerTicket): Pick<ManagerIdentity, "invocation" | "native"> | Promise<Pick<ManagerIdentity, "invocation" | "native">>;
 }
