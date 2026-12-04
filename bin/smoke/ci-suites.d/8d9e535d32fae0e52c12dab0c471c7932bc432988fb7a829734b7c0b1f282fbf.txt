@@ -1,0 +1,2 @@
+# The Browser Use endpoint on a local broker: ownership, watch grant, session limit, lease and shutdown stops.
+smoke:browser-use-mesh
