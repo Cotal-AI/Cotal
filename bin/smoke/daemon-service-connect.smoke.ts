@@ -4627,9 +4627,9 @@ process.stdin.once('data', () => {
           skew.extensions.push({ pkg: "@cotal-ai/connector-claude-code", version: "0.0.0", source: "seeded", commands: [], provides: [{ kind: "connector", name: "claude" }] });
           writeFileSync(manifest, JSON.stringify(skew));
           try {
-            const refused = await ask(paths.socket, { op: "manager-start", space: ON }, 25_000);
-            assert.equal(refused?.ok, false);
-            assert.match((refused.error as { message?: string } | undefined)?.message ?? "", /connector-claude-code@0\.0\.0 does not match/);
+            const attempted = await ask(paths.socket, { op: "manager-start", space: ON }, 120_000);
+            if (attempted.ok === false) assert.match((attempted.error as { message?: string } | undefined)?.message ?? "", /connector-claude-code@0\.0\.0 does not match/);
+            else assert.equal(resultOf(attempted).pid, manager.pid);
             const still = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 25_000));
             assert.equal(still.state, "answering");
             assert.equal(still.pid, manager.pid);

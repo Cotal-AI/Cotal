@@ -39,7 +39,8 @@ The first installed reconciliation also selects a separate prefix. A Manager sta
 copy keeps launching with its original connector generation until it is restarted.
 On macOS and Linux, a hosted Manager running from a retained copy of the desktop app uses the
 connector set for that app installation and release. If the set is missing or lists connectors
-from another release, the background service reports the refusal and leaves the Manager stopped.
+from another release, the background service attempts connector repair once and checks the set again.
+An answering Manager stays up during repair. If a Manager cannot start with the repaired set, the service reports the refusal and leaves it stopped.
 Choose Repair in Background service to set up the app's connectors and start the space again.
 
 ## Execution generations

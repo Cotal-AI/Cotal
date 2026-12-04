@@ -506,6 +506,22 @@ function hostedRecordError(home: string, space: string, refusal: string): string
   }
 }
 
+function connectorMismatchRepair(version: string, writer: ConnectorWriter) {
+  let task: Promise<string | undefined> | undefined;
+  return () => {
+    if (task) return task;
+    const mismatch = hostedAppConnectorMismatch(version);
+    if (!mismatch) return;
+    task = writer.repair(() => hostedAppConnectorMismatch(version) !== undefined)
+      .then(() => hostedAppConnectorMismatch(version), error => {
+        const remaining = hostedAppConnectorMismatch(version);
+        if (remaining) return `${remaining} Automatic connector repair failed: ${error instanceof Error ? error.message : String(error)}`;
+      })
+      .finally(() => { task = undefined; });
+    return task;
+  };
+}
+
 export function createHostedManagers(home = homeCotalDir(), version = installedGenerationVersion(), daemonHome?: string, onChange?: () => void, writes?: ManagerWriteObserver, independentUnits?: DaemonPaths, control?: ManagerControl) {
   const notify = () => { try { onChange?.(); } catch {} };
   const { generationCall, isRateLimited, closeProbeSession, stopChild, spaces } = hostedManagerChildren({ home, notify });
@@ -514,6 +530,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   // One connector writer at a time: a repair waits for a running reconcile, and a start waits for the repair.
   // An account's repair holds back only its own spaces' starts (`connector-writer.ts`).
   const writer = connectorWriter({ reconcile: () => reconcileHostedConnectors(version), repair: () => repairInstalledConnectors(version) });
+  const repairMismatch = connectorMismatchRepair(version, writer);
   const repairConnectors = (): Promise<void> => writer.repair();
   const repairConnectorsFor = (spaces: readonly string[]): Promise<void> => accountConnectorRepair(writer, spaces);
   let runtimeTask: Promise<string> | undefined;
@@ -891,7 +908,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
     const appRuntime = existsSync(join(source, "desktop-runtime.json"));
-    const mismatch = hostedAppConnectorMismatch(version);
+    const mismatch = await repairMismatch();
+    if (closed || generationPending || l.stopping) return l.view;
     if (mismatch) return refuse(l, mismatch, repairConnectorGeneration, "connector-generation-mismatch");
     const retaining = retainedManagerRuntime(source, argv.at(-1)!, identity?.logicalEntry, !!independentUnits, appRuntime, retainAppRuntime);
     if (retaining) {
@@ -1079,8 +1097,14 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         rmSync(refusalFile(space), { force: true });
         l.view = { ...l.view, state: "answering", connectors: connectors(reply.data), reason: undefined, lastRefusal: undefined, next: undefined, observedAt: new Date().toISOString() };
         l.startupFailure = undefined;
-        const mismatch = hostedAppConnectorMismatch(version);
-        if (mismatch) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", mismatch, repairConnectorGeneration);
+        const repair = repairMismatch();
+        if (repair) {
+          const child = l.child;
+          const mismatch = await repair;
+          if (mismatch) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", safeDiagnostic(mismatch), repairConnectorGeneration);
+          if (closed || l.stopping || l.child !== child) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The hosted Manager changed during connector repair.", repairConnectorGeneration);
+          return { ...l.view };
+        }
         const retryClaudeSetup = l.view.connectors?.some(connector => connector.agent === "claude" && connector.state === "unavailable" && connector.reason?.startsWith("Claude wake channel setup failed:"));
         if (retryClaudeSetup || !l.view.connectors?.some(connector => connector.state === "available")) {
           const child = l.child;
