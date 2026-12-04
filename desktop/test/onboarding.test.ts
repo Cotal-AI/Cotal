@@ -17,7 +17,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
+async function app(options: { serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -85,6 +85,7 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "about") {
         if (options.interruptedAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
+        if (options.runningAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." } };
         if (options.loading) await new Promise(() => {});
         return ok({ version: options.appVersion ?? "test", machine: "My computer", platform: options.platform ?? "darwin", arch: "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
@@ -653,6 +654,18 @@ test("interrupted about shows truthful unavailable computer details", async () =
     assert.equal(a.node("connection-title").textContent, "Setup was interrupted");
     assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.ok(!/undefined|NaN/.test(a.doc.body.textContent ?? ""));
+    assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
+  } finally { a.dom.window.close(); }
+});
+
+// A window opened while setup still runs: the same refusal of every request, but an update in progress.
+test("a window opened during a running setup says the update is in progress, not interrupted", async () => {
+  const a = await app({ runningAbout: true });
+  try {
+    assert.equal(a.node("connection-title").textContent, "Cotal is being updated");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Setup was interrupted/);
+    assert.equal(a.node("recover").textContent, "Check again");
+    assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
   } finally { a.dom.window.close(); }
 });

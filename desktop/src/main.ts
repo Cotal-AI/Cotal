@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appliedUpdateSummary, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -89,6 +89,11 @@ let appCheckRunning = false;
 let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
+// Install again after setup stopped partway: it may check first, so the card stays on its progress.
+let reinstallRunning = false;
+// The code-25 receipt this session started with. Applying clears appliedUpdate, and the card must keep
+// its Install again until the update replaces this app, so the card reads this copy.
+let stoppedUpdate: AppUpdateReceipt | undefined;
 let appMoveRunning = false;
 /** After a move for an update fails, the one step Settings and the banner offer: Move again, Open the
  *  copy in Applications, Check again, Download installer, or nothing when only the person or an
@@ -171,6 +176,32 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   }
   catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
   finally { if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; renderSettings(); }
+}
+/** Install again after setup stopped partway. Checks for an update when the updater holds none (right
+ *  after launch, or before the first check), then applies whatever verified version it offers: the
+ *  stopped one or a newer one. The card shows the progress until the app is replaced. */
+async function reinstallAfterStop(): Promise<void> {
+  if (reinstallRunning) return;
+  reinstallRunning = true;
+  showStage(stage);
+  try {
+    // A check or another app operation already running answers first; starting now would be refused.
+    for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || !appPlatform) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
+    if (!appUpdate?.version || !["available", "ready", "failed"].includes(appUpdate.phase)) {
+      appUpdate = await invoke<AppUpdate>("app_update_check", { manual: true });
+      showStage(stage);
+    }
+    if (appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase)) {
+      // The check may have overlapped a status read that holds `busy`; wait it out again before applying.
+      for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || loginActive || setupActive) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
+      await applyAppUpdate(true);
+      // Still here with nothing installing: the apply did not start or was refused. Say so; never a silent press.
+      if (!["installing"].includes(appUpdate?.phase ?? "")) notice(appUpdate?.reason ?? "The update could not start. Choose Install again.", true);
+    }
+    // Nothing offered: the card turns into the installer download by itself. A failed check keeps Install again.
+    else if (appUpdate?.phase !== "current") notice("The update could not be checked. Try again.", true);
+  } catch (error) { notice(error instanceof Error ? error.message : String(error), true); }
+  finally { reinstallRunning = false; showStage(stage); }
 }
 async function readAutoUpdates(): Promise<void> {
   try {
@@ -318,12 +349,20 @@ function renderSettings(): void {
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
   const applied = appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
-  el("applied-update").hidden = !applied;
+  // While setup is interrupted after it stopped partway, the recovery card says this with its button.
+  const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
+  el("applied-update").hidden = !applied || onCard;
   text("applied-update", applied ?? "");
+  // The code-24 row carries its one action with it, on the screen that shows it (rule 0).
+  el("applied-update-retry").hidden = !applied || onCard || !updateStillClosing(appliedUpdate) || !(appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase));
   const checking = manualCheckRunning || (appCheckRunning && acknowledgedCheck);
   const moveRequired = appPlatform === "darwin" && appUpdaterConfigured() && appUpdate?.moveRequired === true;
   const canRestart = !moveRequired && ["darwin", "win32"].includes(appPlatform) && appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase);
   el("restart-update").hidden = !canRestart;
+  // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
+  const restartLabel = updateStillClosing(appliedUpdate) ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : "Restart to update";
+  text("restart-update", restartLabel);
+  text("update-restart", restartLabel);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
   // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
   // has no step this window can take. Its reason stays on the banner in every case.
@@ -346,7 +385,7 @@ function renderSettings(): void {
   text("update-move", moveLabel);
   el("update-download").hidden = bannerAction !== "download";
   const updateActionBusy = busy || loginActive || setupActive || appApplyRunning || appMoveRunning || appCheckRunning || manualCheckRunning;
-  for (const id of ["restart-update", "move-update", "update-restart", "update-move"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
+  for (const id of ["restart-update", "move-update", "update-restart", "update-move", "applied-update-retry"]) el<HTMLButtonElement>(id).disabled = updateActionBusy;
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
@@ -751,7 +790,7 @@ function showStage(next: Stage, focus = false): void {
   else { title = "Ready to connect"; description = "You are signed in. Choose Connect when you are ready."; }
   const issue = problem === "NOT_ANSWERING" ? problem : surface.word === "Disk full" ? "DISK_FULL" : serviceAvailability === "stopped" && !problem ? "SERVICE_STOPPED" : problem ?? (!setupActive && applicationRefusals.get(selectedSpace()) === "missing" ? "NO_AVAILABLE_CONNECTOR" : !setupActive && upgradeNeeded && !(finished && runningAgents() !== undefined) && (selectedSpace() || computerAccount?.hostSupport === "supported" || watchMode === "refused-unknown-op" || watchMode === "version-mismatch") ? "VERSION_MISMATCH" : undefined);
   const networkLoss = surface.title === CONNECTION_COPY.offline.title || surface.title === CONNECTION_COPY.unreachable.title;
-  const recovery = issue && !networkLoss && !needsSignIn ? refusalView(issue, applications) : undefined;
+  const recovery = issue && !networkLoss && !needsSignIn ? (issue === "SETUP_INTERRUPTED" ? stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) : undefined) ?? refusalView(issue, applications) : undefined;
   if (recovery) {
     title = recovery.title;
     description = recovery.description;
@@ -764,7 +803,7 @@ function showStage(next: Stage, focus = false): void {
     for (const id of ["sign-in-panel", "space-panel", "connect-panel", "setup-progress", "connected-panel", "refresh"]) el(id).hidden = true;
     text("recover", recovery.label); el("recover").dataset.action = recovery.action;
     el("recover").hidden = recovery.action === "none";
-    el<HTMLButtonElement>("recover").disabled = busy && issue !== "EXPIRED" || retrySignIn;
+    el<HTMLButtonElement>("recover").disabled = busy && issue !== "EXPIRED" || retrySignIn || ("busy" in recovery && recovery.busy === true);
     if (retrySignIn) text("recover", "Getting a new code…");
     if (!retrySignIn && ["EXPIRED", "VERSION_MISMATCH"].includes(issue!) && !el("recover").querySelector(".icon-refresh")) el("recover").prepend(icon("refresh"));
     if (issue === "VERSION_MISMATCH") {
@@ -1502,11 +1541,15 @@ el("recover").addEventListener("click", () => {
   const recovery = el("recover").dataset.action;
   if (recovery === "apps") { openApps(); return; }
   const keepNotAnswering = problem === "NOT_ANSWERING" && recovery === "refresh";
-  if (!keepNotAnswering) problem = undefined;
+  // Setup stays interrupted until the reinstall replaces this app, so its card stays and shows the progress.
+  const keepInterrupted = problem === "SETUP_INTERRUPTED" && recovery === "reinstall";
+  if (!keepNotAnswering && !keepInterrupted) problem = undefined;
   notice("");
   if (recovery === "login") { beginSignIn(); el<HTMLFormElement>("login-form").requestSubmit(); }
   else if (recovery === "repair") void action(openRepair);
   else if (recovery === "installer") void invoke("open_browser", { url: el<HTMLAnchorElement>("setup-installer").href }).catch(refusal);
+  // Setup stopped partway: check for an update if none is held, then apply the verified version offered.
+  else if (recovery === "reinstall") void reinstallAfterStop();
   else if (recovery === "connect") el<HTMLButtonElement>("connect").click();
   else if (recovery === "spaces") void action(async () => { await spaces(true); nextAfterSignIn(); });
   else if (recovery === "disk") void action(async () => { clearDetails(); await refresh(); });
@@ -1878,6 +1921,7 @@ async function moveForUpdate(button: string): Promise<void> {
 }
 el("restart-update").addEventListener("click", () => void applyAppUpdate(true));
 el("update-restart").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-restart").disabled) void applyAppUpdate(true); });
+el("applied-update-retry").addEventListener("click", () => { if (!el<HTMLButtonElement>("applied-update-retry").disabled) void applyAppUpdate(true); });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
@@ -1976,7 +2020,19 @@ async function start(): Promise<void> {
     // launch offer's move, or `--relocated` typed by hand, carries no record and continues nothing.
     const relocated = await invoke<string | null>("take_relocated_setup").catch(() => null) ?? undefined;
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
-    const info = await request({ op: "about" }); appVersion = String(info.version);
+    // While setup is incomplete every bridge request is refused, about included. The updater does not
+    // use a bridge and is the fix there, so a refused about must not stop the update path below.
+    let interrupted: DaemonRefusal | undefined;
+    let info: Record<string, unknown> | undefined;
+    try { info = await request({ op: "about" }); }
+    catch (error) {
+      if (!(error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING"))) throw error;
+      interrupted = error;
+      text("machine-details", "Computer information is unavailable while setup is incomplete.");
+      appPlatform = await invoke<string>("app_platform").catch(() => "");
+    }
+    if (info) {
+    appVersion = String(info.version);
     appPlatform = String(info.platform); appArch = String(info.arch);
     // The download button names this copy's own package from the first render, not only after Check now.
     if (appPlatform === "linux") await readLinuxPackage();
@@ -1986,10 +2042,13 @@ async function start(): Promise<void> {
     const os = ({ darwin: "macOS", win32: "Windows", linux: "Linux" } as Record<string, string>)[String(info.platform)] ?? String(info.platform);
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);
     text("machine-details", `${os} · ${arch} · ${Math.round(Number(info.memoryBytes) / 1024 ** 3)} GB`);
+    }
     await listen<AppUpdate>("desktop-update", event => {
       appUpdate = event.payload;
       if (appUpdate.phase === "downloading" || appUpdate.phase === "installing") appliedUpdate = undefined;
       renderSettings();
+      // Install again shows the updater's progress on its card.
+      if (reinstallRunning) showStage(stage);
     });
     await listen("desktop-hidden", () => {
       windowHidden = true;
@@ -2005,10 +2064,18 @@ async function start(): Promise<void> {
     });
     try {
       appliedUpdate = await invoke<AppUpdateReceipt | undefined>("app_update_receipt") ?? undefined;
+      if (updateStoppedPartway(appliedUpdate)) stoppedUpdate = appliedUpdate;
       if (appliedUpdate?.phase === "failed") nextAppApplyTick = Date.now() + 600_000;
+      // Setup stopped partway, so the background service is off: finish the update once by itself, with
+      // the card showing its progress. Once per stopped version, so a second stop waits for the button.
+      if (stoppedUpdate && localStorage.getItem("finished-stopped-update") !== stoppedUpdate.target) {
+        localStorage.setItem("finished-stopped-update", stoppedUpdate.target);
+        void reinstallAfterStop();
+      }
     }
     catch (error) { text("settings-message", error instanceof Error ? error.message : String(error)); }
     void checkAppUpdates();
+    if (interrupted) throw interrupted;
     await refresh();
     // The move reopens this app from Applications before the service exists.
     if (relocated && !ready) {
@@ -2022,7 +2089,7 @@ async function start(): Promise<void> {
       if (relocated && !linked && !isSignedOutComputerAccount(computerAccount) && selectedSpace() === relocated && !connected()) el<HTMLButtonElement>("connect").click();
     }
   } catch (error) {
-    if (error instanceof DaemonRefusal && error.code === "SETUP_INTERRUPTED") text("machine-details", "Computer information is unavailable while setup is incomplete.");
+    if (error instanceof DaemonRefusal && (error.code === "SETUP_INTERRUPTED" || error.code === "SETUP_RUNNING")) text("machine-details", "Computer information is unavailable while setup is incomplete.");
     refusal(error);
   }
   initialized = true;
