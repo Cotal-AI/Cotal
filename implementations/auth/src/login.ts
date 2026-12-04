@@ -813,7 +813,7 @@ function registrationWithTrimmedRepair(metadata: AccountMachineMetadata, repair:
     if (bytes > ACCOUNT_REGISTRATION_MAX_BYTES) break;
     kept.push(row);
   }
-  return JSON.stringify(trimmed);
+  return kept.length === 0 ? undefined : JSON.stringify(trimmed);
 }
 
 function accountRegistrationBody(metadata: AccountMachineMetadata | undefined): string | undefined {

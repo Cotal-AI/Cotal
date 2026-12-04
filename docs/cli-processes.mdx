@@ -1077,8 +1077,8 @@ never runs a revision again. A digest stays valid whenever the computer is back 
 so an apply at a new revision with an earlier digest runs if nothing changed. Once an account has
 handled a revision, its heartbeats include the latest ack when it fits. If the heartbeat is still
 over 16 KiB after dropping the Manager start-failure report, the daemon removes the ack's `change`
-sentences, then trailing steps as needed, and marks the sent ack with `trimmed: true`. If even that
-ack cannot fit alongside the rest of the metadata, the daemon leaves it out. The saved ack is
+sentences, then trailing steps as needed, and marks the sent ack with `trimmed: true`. If the ack
+cannot fit with at least its first step, the daemon leaves it out. The saved ack is
 unchanged. A newer revision replaces an older one that has not started, so a new `plan` withdraws an
 `apply` that is waiting. When several
 accounts ask in the same poll, one read of the computer answers every plan request, identical

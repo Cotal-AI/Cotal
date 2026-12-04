@@ -167,6 +167,10 @@ async function checkRepairTrim(identity: string, metadata: NonNullable<Parameter
   assert.deepEqual(registration?.repair, { ...compact, steps: trimmedSteps.slice(0, 1) }, "only a prefix fits the UTF-8 byte budget");
   assert.equal(lastPutBytes, 16380);
 
+  const fitsOnlyHeader = atBytes({ ...metadata, repair: { ...compact, steps: [] } }, 16384);
+  await send({ ...fitsOnlyHeader, repair });
+  assert.deepEqual(registration, fitsOnlyHeader, "the ack is omitted when its header fits but its first step does not");
+
   const bare = atBytes(metadata, 16384);
   await send({ ...bare, repair });
   assert.deepEqual(registration, bare, "an ack whose header cannot fit is omitted");
