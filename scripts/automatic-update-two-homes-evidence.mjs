@@ -11,7 +11,16 @@ export function isInstalledSelectionRoot(path, root) {
   return /^cotal(?:-[a-f0-9]{16})?$/.test(name) && root === join(dirname(path), name);
 }
 
-export function verifySelectedGraphs(graph, version) {
+export function oldConnectorGraphUnchanged(row, { canonical, oldRoot, logicalEntry }, route, platform, oldVersion) {
+  if (row.setRemoved === true) {
+    const oldSelection = join(canonical, 'installs', createHash('sha256').update(logicalEntry).digest('hex'), 'sets', oldVersion, 'selection.json');
+    return platform === 'linux' && (route === 'up' || route === 'launch') &&
+      row.path === oldRoot && isInstalledSelectionRoot(oldSelection, oldRoot) && row.after.length === 0;
+  }
+  return JSON.stringify(row.before) === JSON.stringify(row.after);
+}
+
+export function verifySelectedGraphs(graph, version, route, platform, oldVersion) {
   assert(graph && typeof graph.logicalEntry === 'string' && graph.logicalEntry.startsWith('/'), 'selected root identity missing');
   assert.equal(graph.version, version, 'selected root version differs');
   const canonical = graph.canonical;
@@ -28,7 +37,7 @@ export function verifySelectedGraphs(graph, version) {
   for (const row of graph.old) {
     assert(row.path !== graph.selectedRoot && validRows(row.before) && validRows(row.after), 'old graph receipt missing or aliases selected root');
     if (row.path === graph.oldRoot) assert(hasManifest(row.before), 'old selected graph manifest missing');
-    assert.deepEqual(row.after, row.before, 'old graph bytes or links changed');
+    assert(oldConnectorGraphUnchanged(row, graph, route, platform, oldVersion), 'old graph bytes or links changed');
   }
 }
 
@@ -64,9 +73,9 @@ export function verifyTwoHomeUpgrade(report, { platform, hosted = false } = {}) 
     assert.equal(readOnly.oldManifestSha256, report.graphs[route].old.find(row => row.path === readOnly.oldRoot)?.before.find(row => row[0] === 'extensions/extensions.json')?.[2], `${route}: old manifest raw inventory differs`);
     const updatedHome = calls.find(call => call.home === 'A' && call.label === 'updated home version');
     assert(inventory(updatedHome.stdout, report.target.version) && !updatedHome.stdout.includes('Reconciliation pending'), `${route}: updated A home is not reconciled`);
-    verifySelectedGraphs(report.graphs?.[route], report.target.version);
+    verifySelectedGraphs(report.graphs?.[route], report.target.version, route, report.platform, report.old.version);
     assert.equal(report[`${route}ManifestSha256`], report.graphs[route].selected.find(row => row[0] === 'extensions/extensions.json')[2], 'selected manifest hash differs');
-    for (const name of [`${route} target selected root is isolated`, `${route} old graphs byte and link unchanged`]) assert(report.checks.some(check => check.name === name && check.passed === true), `missing ${name}`);
+    for (const name of [`${route} target selected root is isolated`, `${route} retained old graphs byte and link unchanged`]) assert(report.checks.some(check => check.name === name && check.passed === true), `missing ${name}`);
     {
       const launch = calls.find(call => call.home === 'B' && call.label === (route === 'up' ? 'ordinary next up' : route === 'launch' ? 'ordinary next agent launch' : 'ordinary old Manager agent launch'));
       assert(launch?.home === 'B' && launch.code === 0 && launch.signal === null, `${route}: ordinary B command did not complete`);

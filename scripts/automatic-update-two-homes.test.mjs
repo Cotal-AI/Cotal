@@ -128,7 +128,7 @@ function fullTwoHomeReport() {
     call('B', 'home version after ordinary command', ['--version'], inventory(target));
     call('B', 'home status after command', ['status', '--json'], JSON.stringify({ outcome: 'ok', completeness: 'complete' }));
     call('B', 'final owned stack down', ['down', '--yes']);
-    for (const name of ['home has no recovery obligation', 'target selected root is isolated', 'old graphs byte and link unchanged', 'owned stack cleanup confirmed']) check(`${route} ${name}`);
+    for (const name of ['home has no recovery obligation', 'target selected root is isolated', 'retained old graphs byte and link unchanged', 'owned stack cleanup confirmed']) check(`${route} ${name}`);
     if (route === 'old-manager') {
       const identity = { version: old, instanceId: 'old-manager-instance', pid: 4100, birth: '847213', native: { pid: 4100, token: '847213' } };
       report.managers[route] = { before: structuredClone(identity), after: structuredClone(identity) };
@@ -143,6 +143,30 @@ function fullTwoHomeReport() {
 test('full modern selected-root evidence accepts all three routes with read-only CLI-only output', () => {
   const report = fullTwoHomeReport();
   assert.deepEqual(verifyTwoHomeUpgrade(report, { platform: 'linux', hosted: true }), { acceptance: true, routes: 3, checks: report.checks.length });
+});
+
+test('only Linux routes without an old Manager may lose the whole old version set', () => {
+  for (const route of ['up', 'launch', 'old-manager']) {
+    const report = fullTwoHomeReport();
+    const [canonical, selected] = report.graphs[route].old;
+    selected.after = [];
+    assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+    selected.setRemoved = true;
+    if (route === 'old-manager') {
+      assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+      continue;
+    }
+    assert(verifyTwoHomeUpgrade(report).acceptance);
+    report.platform = 'darwin';
+    assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+    report.platform = 'linux';
+    selected.after = selected.before.slice(1);
+    assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+    selected.after = [];
+    canonical.after = [];
+    canonical.setRemoved = true;
+    assert.throws(() => verifyTwoHomeUpgrade(report), /bytes or links changed/);
+  }
 });
 
 test('full report rejects missing or forged read-only inventory and changed old graph links on every route', () => {
