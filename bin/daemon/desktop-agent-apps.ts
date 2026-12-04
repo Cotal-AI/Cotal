@@ -244,13 +244,15 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
     const root = systemRoot();
     if (!root) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no installer was run");
     const powershell = win32.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    // The desktop sidecar starts with a reduced environment; OpenAI's script checks $env:OS.
+    const windowsEnv = { ...installerEnv, OS: "Windows_NT" };
     // A script that stops by throwing leaves its own sentence as the last line, not a PowerShell error record.
     const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { irm '${installer.script}' | iex } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
     if (replacement) {
-      const replaceEnv = { ...installerEnv, CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" };
+      const replaceEnv = { ...windowsEnv, CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" };
       return await replaceStandaloneCodex(powershell, command, dir, replaceEnv, timeoutMs, replacement, shownLine);
     }
-    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: installerEnv, timeoutMs, ...(emit ? { emit } : {}) });
+    return await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command], { env: windowsEnv, timeoutMs, ...(emit ? { emit } : {}) });
   }
   const curl = resolveOnPath("curl", env);
   const shell = resolveOnPath(installer.shell ?? "sh", env);

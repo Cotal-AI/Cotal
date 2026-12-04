@@ -10,7 +10,7 @@ assert.equal(process.platform, "win32");
 assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
 const root = mkdtempSync(join(tmpdir(), "cotal-codex-replace-"));
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
-const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:COTAL|CODEX)_/i.test(key)));
+const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:(?:COTAL|CODEX)_|OS$)/i.test(key)));
 Object.assign(env, {
   HOME: join(root, "profile"), USERPROFILE: join(root, "profile"), COTAL_HOME: join(root, "cotal"),
   XDG_CONFIG_HOME: join(root, "xdg"), APPDATA: join(root, "appdata"), LOCALAPPDATA: join(root, "localappdata"),
