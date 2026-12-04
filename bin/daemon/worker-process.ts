@@ -158,7 +158,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
           send({ kind: "hello", ...ticket, invocation: process.env.INVOCATION_ID!, protocols: DAEMON_WORKER_PROTOCOLS });
         } catch (error) {
           send({ kind: "reject", ...ticket, invocation: process.env.INVOCATION_ID!, error: (error as Error).message });
-          socket.end();
+          // Keep the process alive until the owner authenticates the refusal against systemd.
         }
       } else if (message.kind === "welcome") void setup(message).catch(error => socket.destroy(error));
       else if (message.kind === "reject") socket.destroy(new Error(message.error));
