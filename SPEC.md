@@ -9105,6 +9105,81 @@ or claim wake succeeded without a usable credential. Under the recommendation fo
 scoped-discovery exception (pending owner decision 7). This does not authorize a revoked
 principal to wake or reconnect.
 
+#### 15.5.1 Transition and release
+
+Use this model wherever a policy or lifecycle change can affect who may receive a credential,
+start an operation, read stored content, or send content or a wake. It applies to a native
+broker grant and to a trusted process acting for another principal. It adds no broker grant.
+
+**Identify the change.** The authority assigns one durable operation ID to the cause. Bind it
+to the space, the expected committed revision, the proposed effect and the authenticated
+initiator, or to the authoritative loss when there is no writer. Bind each affected obligation
+to its object, action, original source, intended holder and lifecycle. Where independent
+connections have different rights, also bind it to the admitted connection generation. An
+alias, role, tag, inbox, digest or public cursor alone does not establish entitlement.
+Keep the decision and unfinished obligations in authority custody. A reference to a private
+record may select its exact contents; it cannot substitute for the policy commit.
+
+**Close admission.** The authority responsible for a path orders new admissions and closing on
+the same durable state. An admission that wins first must appear in the closing inventory,
+including work still being issued or handed off. A losing admission releases nothing under
+the old revision. Include offline holders, obtainable profiles, every serving placement, and
+work already accepted but not yet handed off. The census of connected clients is not this
+inventory. On restart a new issuer, reader or serving replica starts closed until it proves
+its registration and the current decision. A holder that loses one right acquires no right
+from a sibling. Do not interrupt a binding whose access is unchanged merely to construct the
+inventory. The supported withdrawal exception and the limits on collateral isolation above
+still apply when that inventory is incomplete.
+
+**Decide once.** Order the policy mutation and its audit at one commit position. For a change
+of a lifecycle or serving binding, name the equivalent authoritative commit position for that
+operation, even when policy did not change. An operation that only changes enforcement refers
+to the already committed cause; it creates no second policy decision. Before a gain or mode
+switch commits, prove every required placement, fence and reservation. A refused switch stores
+no policy change. A supported, proved withdrawal-only write in an enabled mode commits even if
+native enforcement or a replacement cannot yet be confirmed. Missing evidence of what the
+write would authorize is not proof that it is withdrawal-only. Record a pre-existing obligation's
+reservation and deadline separately from the order for dispatching work not yet reserved.
+
+**Locate the last controlled handoff.** Each form must name the operation that irreversibly
+releases its effect, the principal entitled to receive it, and which component can still stop
+it. Admission to a queue, source acknowledgement, durable start, transport publication and
+presentation by a trusted proxy can be different handoffs. Check each separately against its
+current authority, accepted credential ceiling and original binding. For example, committing
+a retirement start settles the start, not its later reply; a broker delivery to a shared web
+process does not settle release to a browser. Once bytes have reached the authorized recipient
+outside system custody they cannot be recalled. No later delivery under that earlier decision
+is implied. Preserve authorized queued work. Do not acknowledge a withheld copy on the
+recipient's behalf or repeat a notice whose release is uncertain.
+
+**Recover against the same cause.** A successor first fences prior committers and releasers,
+including delayed operations, then reads the decision and obligations from history proved not
+to have rolled back. Resume enforcement of a proved commit against current authority. A
+committed start is not a license to start again. On a proved uncommitted interrupted mode
+switch, record its abort under §15.16; an abort restores no independently withdrawn right.
+Where a decision or handoff remains uncertain, keep the affected path closed. Do not replace
+a missing fact with a timeout, a socket close, regenerated state or a fresh operation ID.
+Reopen a current binding only after fencing use and readmission of superseded access and
+settling or containing every affected handoff. Withhold an unproved replacement.
+
+**Report only what the recipient may observe.** Commitment, verified withdrawal, outstanding
+handoffs and replacement acceptance are distinct facts. Record them for the enforcing
+authority. The writer and holder reports above are subject to §15.18. Choose the visible
+report from the caller's authority over the possible affected scope, not from which hidden
+principals actually exist. If the caller may know the policy write committed but cannot inspect
+enforcement across that scope, return the same stored receipt whether hidden work exists,
+finishes or remains uncertain. Do not delay the receipt or vary a later progress or retry
+signal based on hidden work. That receipt confirms only the caller's mutation. An operator
+with independent authority for enforcement details can see what remains unconfirmed.
+
+**Declare supported placements.** A binding specifies its admission owner, commit position,
+last controlled handoff, restart evidence and refusal when a prerequisite is missing. This
+model does not enable a form for which those details are absent. Refuse new entry to an
+unsupported placement before installing grants. An already-governed space keeps its committed
+forbids and hides. If its evidence or serving capability is lost, contain the affected paths;
+never revert to broader native access, drop a hide or describe containment as a successful
+migration. Ordinary channel reads and posts do not enable scoped discovery or directed delivery.
+
 ### 15.6 Audit trail
 
 The authority MUST append an audit record in the same store for every committed tag or rule
