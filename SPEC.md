@@ -4321,8 +4321,9 @@ URL and never logged**; the holder **redeems** it by opening the session, which 
 CAS on the durable `session.<sessionId>` ledger row, §13.12; a second redeem is `conflict`). The grant
 is non-bearer: redemption is **presenter-equality** bound to `holder` (§13.10), so a leaked grant confers
 nothing. Authorization is the target command's own (`owner`/`any` + name authority, §13.9); a session is
-never a path around the despawn/attach authorization. Where §15.13 governs a target, a redeemed
-grant does not authorize later frames by itself. The Manager's terminal bridge enforces §15.13
+never a path around the despawn/attach authorization. Where §15.13 governs a target, its
+`attachoffer.<sessionId>` receipt and uninterrupted permission interval are required before
+redemption, and a redeemed grant does not authorize later frames by itself. The Manager's terminal bridge enforces §15.13
 on the live session, including queued input and screen replay; frames do not pass through command
 dispatch a second time.
 
@@ -5490,6 +5491,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Session `.out` publish | the serving instance (per-session credential) | `eps.<endpoint>.<sessionId>.<epoch>.out` exact | direct |
 | Session `.out` subscribe | the session's caller (per-session credential) | `eps.<endpoint>.<sessionId>.<epoch>.out` exact | direct read |
 | Chat-session admission index, owner quota and sweep cursor (§10) | the trusted auth path (§9/§10), admission and its sweep only | `$KV.cotal_auth_<space>.chatholder.<owner>.<holderHash>` (create-only, then revision-pinned CAS, never deleted), `….chatowner.<owner>` (create-only when absent, then revision-pinned CAS), `….chatsweep.cursor` (revision-pinned CAS); exact arity on each, never a `chat…>` wildcard. The chat principal's own leaf holds none of them | mediated |
+| Governed attachment offer receipt (§15.13 only) | the trusted auth path (§9/§10) | `$KV.cotal_auth_<space>.attachoffer.<sessionId>`; create-only by the offer recorder and leader-served read by the trusted auth path. No new consumer, client, Manager or bridge grant. | mediated; separate from one-use session redemption |
 | Session ledger (one-use redemption, credential ids, revocation state, authenticated close) | the trusted auth path (§9/§10) | `$KV.cotal_auth_<space>.session.<sessionId>`, create-only CAS per `sessionId`, monotonic state (§13.6) | mediated |
 | Credential ledger (issuance gate, descendant enumeration, lineage index, revocation) | the trusted auth path (§9/§10) | writes: `$KV.cotal_auth_<space>.cred.<lifecycleUid>.<credentialId>` + `….gate.<lifecycleUid>` (the issuance gate, revision-pinned CAS is the mint fence, §13.1) + `….epgate.<endpoint>.<instanceId>` + `….epcred.<endpoint>.<instanceId>.<credentialId>` + the exact `….eprepair.<endpoint>.<instanceId>` interrupted-repair cursor (the disjoint endpoint families, §13.1: same protocol, explicit prefixes, never arity; the repair executor is pinned to one exact cursor key) + `….stage.>` (implementation staging/tombstone fences; NEVER under `cred.`/`epcred.`, §13.1) + `….natkey.<userNkey>` (create-only native-key issuance evidence, §13.1) + `….srcgate.<issuerKeyId>.<id>` (per-handle source gate, §13.1) + `….bysrc.<issuerKeyId>.<id>.<lifecycleUid>.<credentialId>` (the per-ancestor lineage index) + `….session.<sessionId>` (create-CAS `issuing`, finalize-CAS `active`, §13.6) + `….plane` (the ONE plane-ownership claim row, §13.13: create/revision-CAS by the barrier profile only, exact arity, never `plane.>`); reads: **leader-served `$JS.API.STREAM.MSG.GET.KV_cotal_auth_<space>`** (with `allow_direct=false` a KV get is exactly this body-selected `last_by_subj` call against the stream LEADER; read-your-writes, not a follower-served `DIRECT.GET`; the body-selection trades broker confinement for trusted profile custody; the separate tool-result snapshot reader below holds the same leader-read verb without ledger write authority) for gate/session/row state, which is why the mint and session fences are revision-pinned CAS *writes* rather than reads (a read is never a fence, §13.1); and **fence-free prefix enumeration through the SEALED auth-ledger scanner, never a runtime consumer create**: no standing or runtime-reachable auth credential (the takeover/retirement/handle-revocation barrier, the session sweep, any replayable executor) holds `$JS.API.CONSUMER.CREATE` on `cotal_auth_<space>`, because a consumer-create request BODY is not subject-ACL confinable: an extended `CONSUMER.CREATE.<stream>.<name>.<filter>` grant still admits a body with `durable_name` (equal to the subject name token) and a push `deliver_subject`, a DURABLE exporter of every current and future row that SURVIVES the credential's connection close and revocation; a subject ACL cannot constrain that body, so the only safe runtime grant is none. The dynamic-enumeration `CONSUMER.CREATE` lives in exactly ONE profile, a SEALED scanner the trusted auth process opens for itself and NEVER hands out: its credential, connection, and identity seed reach no caller, child, log, or persistence (a process-memory compromise reaches it, the SAME residual class as the account signing seed the process already holds; never broker confinement, never a network-reachable JWT). The scanner is pinned to ONE literal consumer name under a FORCED config: pull (no `deliver_subject`), ephemeral (no `durable_name`), `AckPolicy.None`, `DeliverPolicy.LastPerSubject`, memory storage, bounded inactivity; re-read and bind-verified before use and unconditionally deleted after, with every scan over the stream serialized on that one name, and the injected scanner bonded to its exact space so a hand-assembled or foreign-space scanner never enumerates. The scan is FENCE-FREE by construction: under the history=1 store a same-subject `active→revoked` overwrite EVICTS the pre-scan revision, so a sequence/`STREAM.INFO` cutoff would DROP that subject and leave its holder un-revoked; a LastPerSubject read carries no upper cutoff and, draining to a freshly re-observed zero pending (never a stale local count), returns each subject's CURRENT last, so a concurrent overwrite is SEEN, never dropped. It enumerates exactly `cred.<lifecycleUid>.>`, `bysrc.<issuerKeyId>.<id>.>`, `stage.>` (operation-intent discovery), or `session.>`. The barrier's family enumeration and the expiry sweep are executable reads, not prose. The tool-result profiles below add only their listed auth-store verbs and families; no untrusted profile gains an auth-store grant | mediated |
 | Tool-result consent record (§13.19) | the trusted auth mint writer, never its derived host writers | `$KV.cotal_auth_<space>.consent.*` publish; retained auth leader-read authority checks the recorded consent. The revocation writer has no consent write grant | mediated; consent schema, authenticated holder/target and expiry checks |
@@ -10052,16 +10054,37 @@ redeem it. If the §13.6 one-use create already won, close the `issuing` row and
 no finalize may release it. Do not claim a session row was consumed before its create. Neither
 response carries replay, terminal output, target or rule detail.
 
-Before releasing a signed governed offer, the issuer records its digest, one-use session ID,
-expiry, authenticated holder and target lifecycles, holder and serving epochs, and the current
-attachment authorization interval in private durable state. This preparation is distinct from
-the §13.6 session row created on redemption. Order offer creation and redemption with the same
-interval fence. Close the interval durably when either required permission is lost; a later
-gain opens a new interval and never validates a signature tied to the old one. Redemption
-must find the unique original offer, verify the live epochs, current interval and permissions,
-and order the one-use §13.6 create and credential release with that check. A lost commit reply
-requires reconciling the recorded offer or session; never issue a second pair. A signature
-or a row restored without interval continuity suffices for neither creation nor redemption.
+Before the serving endpoint releases a signed governed offer, the trusted auth path records
+it create-only at `attachoffer.<sessionId>` in the space's §13.12 auth store. Record the
+signed-offer digest, expiry, holder principal and lifecycle, target principal and lifecycle,
+serving endpoint and instance, holder and serving epochs, and the verified authorization
+position at issuance. The endpoint must obtain confirmation for its own offer under the
+issuance fence. Neither endpoint nor holder gets native access to the receipt. An uncertain
+create is reconciled against the same key and digest. This is not the §13.6 redemption row.
+
+The authorization interval is per `(space, holder principal and lifecycle, target principal
+and lifecycle, serving endpoint and instance)`. It covers a continuous run of positions at
+which both required permissions held for that pair. A withdrawal **ends the interval at its
+own committed position**. There is no later offer-row update to wait for or lose in a crash.
+A gain starts a different interval. Creation, redemption and restart must be able to prove
+continuity from the offer's position through the release fence, using the complete ordered
+policy/audit history (§15.3, §15.6) and applicable authority and lifecycle changes (§15.5,
+§15.10). Allowed decisions at issuance and redemption do not prove permission held between them.
+Retain this evidence while the offer can be used or an admitted redemption is unsettled. If
+a placement cannot order and retain all required changes, do not enable governed attachments
+there. A recovered receipt is evidence of preparation only; losing the interval proof leaves
+redemption closed even if permission was restored.
+
+Require the authenticated redeemer to be the recorded holder. Order offer release, one-use
+§13.6 create, finalize and credential release against withdrawal. For an otherwise valid,
+unconsumed offer, a proved loss since issuance or an offer creation that loses to withdrawal
+returns `permission-denied`, `not-executed`, `attachment unavailable`, with no grant. A proved
+stale holder or serving epoch alone returns `expired`, `not-executed`, with the same message;
+a verified permission loss takes precedence. Unverifiable authority, epochs or continuity
+return `unavailable` without disclosing the target. Report `not-executed` only if no effect
+could have begun. If a create or finalize may already have won, reconcile the original
+session instead of issuing again; apply the close rule above. Keep §13.6's one-use conflict
+for an already redeemed grant.
 
 The authority MUST NOT issue or retain a covering command or session grant unless it verifies
 that every Manager and bridge reachable through that grant enforces these checks. At enablement,
@@ -10162,8 +10185,9 @@ receiving sessions, including offline clients and queued posts. Require a verifi
 path that implements the checked notice as the only protocol-directed wake. An older client
 that automatically wakes on the raw `mentions` field cannot retain that route in the resulting
 mode. Preserve its independently entitled ambient channel read through a supported replacement,
-or refuse the enabling write in full and leave its current session and policy unchanged. Do
-not interrupt the session merely to pass this check. No declaration by another session, and
+or refuse the enabling write in full and leave its current session and policy unchanged. Tell
+the writer the feature is unavailable without identifying another member's clients, versions or
+counts. Do not interrupt the session merely to pass this check. No declaration by another session, and
 no pending label, establishes enforcement. After enablement refuse incompatible admissions and
 renewals. If the check later fails, contain the affected path under §15.5 and report what is
 unconfirmed. Do not suppress an authorized ambient post or loosen the channel's read decision.
@@ -10478,10 +10502,21 @@ hold the old path safely during final verification without such an interruption,
 switch without attempting it. An independently authorized lifecycle stop is a separate operation.
 
 Commit the switch, mapping and authorized interruption set together while all affected paths
-remain fenced. If a staged cut is refused, fence any late commit and recover the prior mode and
-still-current admissions; never undo an independent withdrawal. If commit is uncertain, open
-neither path until the cut ID's decision is proved. Once committed, finish the authorized stops
-and recover forward; do not report a refusal that claims the prior admissions remained in place.
+remain fenced. Give each staged cut one durable terminal decision, either `aborted` or
+`committed`, never both. On refusal or restart, the space policy authority first fences every
+prior committer for this cut. Read its decision from the authoritative, non-rollback history.
+If no commit has won, conditionally record `aborted` against this cut's still-staged state in
+the same decision order as commit. A late commit cannot win after abort. If the conditional
+write loses or its reply is lost, read its terminal winner. Never resume the uncommitted
+switch after a crash. A new attempt needs a new request and cut ID.
+
+On verified abort, release the switch-only barriers and recover the prior mode and still-current
+admissions; never undo an independent withdrawal. On verified commit, finish the authorized
+stops and recover forward. If prior writers cannot be fenced, the staging record is missing
+without continuity proof, or the terminal decision cannot be established, open neither path.
+Keep both fenced until the authority proves the outcome, report the unresolved cut to the
+operator immediately, and allow authenticated repair and withdrawals as above. No timeout or
+operator retry picks the winner. Do not report a refused switch after its commit.
 At commit, revoke every credential still carrying a withdrawn read and verify eviction without
 waiting for a batch (§15.5). Include the raw account-info grant and any listing-generation
 bootstrap read that fails §15.10 destination confinement. A read of one's own accepted row
@@ -10823,8 +10858,10 @@ any winning fact for that key and acknowledge only after fulfilling §13.4 for t
 Never enqueue or effect work on a rejection. Recovery of the missing evidence does not reopen
 that decision. A distinct authorized request follows normal admission and idempotency rules.
 
-If the original or its decision key cannot be authenticated, write no caller-addressed fact
-and do not acknowledge the submission. A missing proof is not malformed input for quarantine.
+Malformed or over-ceiling originals that §13.4 can authenticate and identifies for quarantine
+still take its durable quarantine path. For a valid submission whose original or decision key
+cannot be authenticated, write no caller-addressed fact and do not acknowledge the submission.
+An evidence failure is not a syntax defect.
 Withhold that original and report the unavailable journal to its operator; resume against the
 original after evidence recovers. Process independent submissions where the existing consumer
 can make progress; if its pending bound is reached, report the resulting admission outage.
