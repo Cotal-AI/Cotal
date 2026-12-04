@@ -25,9 +25,11 @@ foreach ($view in 'Registry64', 'Registry32') {
 }
 ConvertTo-Json -Compress -InputObject $paths
 `;
+// npm has just unpacked the package when this runs, so the machine is busy and PowerShell starts slowly.
+// A 5 s limit failed the install there; the read itself takes a fraction of a second on an idle machine.
 const checked = spawnSync(join(system, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
   ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-  { encoding: "utf8", timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true });
+  { encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024, windowsHide: true });
 if (checked.error || checked.status !== 0) throw new Error("Cotal could not check for the installed Cotal app.");
 const isFile = path => lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
 const installed = JSON.parse(checked.stdout).some(dir => isAbsolute(dir) &&
