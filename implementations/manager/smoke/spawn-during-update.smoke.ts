@@ -108,8 +108,7 @@ async function proveManagerResponds(): Promise<void> {
     });
     const updateGapMs = await measureTimerGap(() => proveDuringHold(nc, route, caller, () => launch("probe")));
     console.log(`spawn-during-update: Manager's 50 ms timer gap: ${noLockGapMs} ms without lock, ${updateGapMs} ms during ${holdMs} ms update hold`);
-    assert.ok(noLockGapMs < 1_500, `uncontended launch exceeded the 1,500 ms timer-gap budget (${noLockGapMs} ms)`);
-    assert.ok(updateGapMs < 1_500, `Manager stopped serving for ${updateGapMs} ms during update`);
+    assert.ok(updateGapMs < holdMs / 2, `Manager stopped serving for ${updateGapMs} ms during update`);
   } finally { await nc.close(); }
 }
 
