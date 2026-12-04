@@ -11,7 +11,7 @@ export function opencodeLine(raw: string, bin: string): 1 | 2 {
   );
 }
 
-const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.0\.20|2\.4\.3)$/i;
+const QUALIFIED_VERSION = /^(?:opencode\s+)?v?(2\.4\.3)$/i;
 
 export const qualifiedOpenCode2Version = (version: string | undefined): string | undefined =>
   QUALIFIED_VERSION.exec(version?.trim() ?? "")?.[1];
