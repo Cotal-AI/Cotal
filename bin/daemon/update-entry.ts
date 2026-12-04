@@ -375,6 +375,32 @@ const spawnWithWindowsDeferral: typeof updateRuntime.spawnGlobal = (...args) => 
   return updateRuntime.spawnGlobal(...args);
 };
 
+/** Target admission covers the daemon and the Managers it hosts. Every other local Manager keeps
+ *  the generation it loaded, so it is named here and a failed read never refuses the update. */
+async function nameRetainedManagers(flags: Record<string, unknown>, targetReceipt: ExecutionPreinstallReceipt, retainedReads: typeof readManagerContinuity, recordLegacyOwner: (pid: number) => void): Promise<void> {
+  if (typeof flags.creds === "string") return;
+  try {
+    const hosted = new Set<string | undefined>();
+    if (targetReceipt.daemon) {
+      const daemon = await queryDaemon({ paths: daemonPaths() });
+      if (!daemon.ok) throw new Error(`machine daemon custody is unreadable: ${daemon.error.message}`);
+      if (legacyMachineConnectionVersion(daemon.result.version)) recordLegacyOwner(daemon.result.pid);
+      for (const manager of daemon.result.managers ?? []) hosted.add(manager.instanceId);
+    }
+    for (const manager of localUpdateManagers(flags, logicalExecutionEntry())) {
+      if (manager.ownership !== "foreign" && hosted.has(manager.instanceId)) continue;
+      await readUpdateManagerContinuity(manager, flags, retainedReads, { retainGraph: true });
+    }
+  } catch (error) {
+    console.log(`Managers outside the machine daemon were not all read (${error instanceof Error ? error.message : String(error)}); each keeps running the version it loaded`);
+  }
+}
+
+async function reportLegacyConnectionNotice(legacyOwner: number, replacementVersion: string | undefined): Promise<void> {
+  const active = await queryDaemon({ paths: daemonPaths() }).catch(() => undefined);
+  if (active?.ok && active.result.pid !== legacyOwner && active.result.version === replacementVersion) console.log(legacyMachineConnectionNotice);
+}
+
 const command = registry.resolve<Command>("command", "update");
 registry.unregister("command", "update");
 const composed: Command = { ...command, async run(args) {
@@ -446,26 +472,6 @@ const composed: Command = { ...command, async run(args) {
   const retainedReads = (flags: Record<string, unknown>) => readManagerContinuity(flags, { readOnly: true, retainGraph: true, installedEntry: logicalExecutionEntry() });
   const reconcileCustody = { retainGraph: true };
   const retainedReport = (flags: Record<string, unknown>) => reportRunningManagers(flags, retainedReads, selected => localUpdateManagers(selected, logicalExecutionEntry()), reconcileCustody);
-  /** Target admission covers the daemon and the Managers it hosts. Every other local Manager keeps
-   *  the generation it loaded, so it is named here and a failed read never refuses the update. */
-  const nameRetainedManagers = async (flags: Record<string, unknown>): Promise<void> => {
-    if (typeof flags.creds === "string") return;
-    try {
-      const hosted = new Set<string | undefined>();
-      if (targetReceipt?.daemon) {
-        const daemon = await queryDaemon({ paths: daemonPaths() });
-        if (!daemon.ok) throw new Error(`machine daemon custody is unreadable: ${daemon.error.message}`);
-        if (legacyMachineConnectionVersion(daemon.result.version)) legacyOwner = daemon.result.pid;
-        for (const manager of daemon.result.managers ?? []) hosted.add(manager.instanceId);
-      }
-      for (const manager of localUpdateManagers(flags, logicalExecutionEntry())) {
-        if (manager.ownership !== "foreign" && hosted.has(manager.instanceId)) continue;
-        await readUpdateManagerContinuity(manager, flags, retainedReads, { retainGraph: true });
-      }
-    } catch (error) {
-      console.log(`Managers outside the machine daemon were not all read (${error instanceof Error ? error.message : String(error)}); each keeps running the version it loaded`);
-    }
-  };
   try {
   if (args.values.self === true && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_AUTO_UPDATE && !process.env.COTAL_UPDATE_PARENT && (process.platform === "darwin" || process.platform === "linux")) {
     await repairUpdateDaemonProgram();
@@ -724,7 +730,7 @@ const composed: Command = { ...command, async run(args) {
   }, reportRunningManager: (flags: Record<string, unknown>) => withRemoteExchangeRetry(async () => {
     if (admission) {
       await consumeAdmission(flags);
-      if (targetReceipt) await nameRetainedManagers(flags);
+      if (targetReceipt) await nameRetainedManagers(flags, targetReceipt, retainedReads, pid => { legacyOwner = pid; });
       if (admission.disposition === "deferred" || admission.disposition === "retain-hosted" || targetReceipt) return "none";
       // No daemon runs: nothing is hosted, so there is no fence to confirm.
       if (!await observeUpdateDaemon()) return "none";
@@ -874,10 +880,7 @@ const composed: Command = { ...command, async run(args) {
   }
   if (!(staged && args.values.self === true) && logicalExecutionEntry() && !updateRuntime.checkout() && args.values.check !== true && !args.values.auto && !args.values.notify && !process.env.COTAL_UPDATE_PARENT) cleanupExecutionStore(executionInstallRoot());
   await update(args, runtime);
-  if (!process.exitCode && legacyOwner !== undefined) {
-    const active = await queryDaemon({ paths: daemonPaths() }).catch(() => undefined);
-    if (active?.ok && active.result.pid !== legacyOwner && active.result.version === replacementVersion) console.log(legacyMachineConnectionNotice);
-  }
+  if (!process.exitCode && legacyOwner !== undefined) await reportLegacyConnectionNotice(legacyOwner, replacementVersion);
   if (finishRollback && finishNativeStartupRollback()) return;
   if (args.values.check === true || args.values.auto || args.values.notify || process.exitCode || packageCheck === "offline") return;
   reconcileInstalledLinuxPolicy();
