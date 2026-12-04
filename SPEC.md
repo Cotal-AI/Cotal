@@ -6928,10 +6928,11 @@ is still the one the alias maps to: a command on this route is about the address
 the authoritative head under that section's command-specific rules. This route does not. A distinct word gives a distinct subject and a distinct row, so no
 wildcard on `owner` reaches `grant`.
 
-- `owner`: the caller's row pins the head's owner to the caller's own owner and spans the actor,
-  lifecycle and runtime unless §15.19 pins the actor and lifecycle for an acting command.
-  The broad row covers the caller's own actor as a target, so a command that must not
-  be called by the principal it is about refuses that itself (§13.22).
+- `owner`: the caller's row pins the head's owner to the caller's own owner. In the stock
+  ungoverned profile it spans the actor, lifecycle and runtime. In the governed form (§15.19),
+  `describe`, reads and acting commands all pin the actor and lifecycle; only the runtime spans
+  processes in that lifecycle. The stock row covers the caller's own actor. A command that
+  prohibits calls by the principal it is about enforces that restriction itself (§13.22).
 - `grant`: the caller's row pins the target's owner, actor and lifecycle literally and spans the
   runtime. A grant names one grantee lifecycle and one target lifecycle; a later lifecycle of either
   matches nothing. How a grant is issued and revoked is not defined in this revision.
@@ -9663,11 +9664,13 @@ Step 3 alone admits new acting pins. Continue with the room still available:
    target because its viewer's group does not fit (§15.19). An issuance without such a write may omit the group. If an unwritten loss leaves no room even for kept
    pins, omit the whole acting list. A write MUST NOT drop kept pins to make room for itself.
 4. Take as one group the other still-allowed rows omitted earlier for size or share that the
-   subject's owner or the space owner supports. Omit the whole group if it does not fit.
+   subject's owner or the space owner supports, and newly eligible optional `describe` and read
+   pins with that support (§15.19). Omit the whole group if it does not fit.
 5. At activation take the alias's event-post and payload rows that activation adds or newly
    charges to others, as one group. They must fit the size bound and, for rows caused by
    others, their share (§15.12).
-6. Take as one group the remaining still-allowed rows left out earlier that others alone cause.
+6. Take as one group the remaining still-allowed rows left out earlier that others alone cause,
+   including newly eligible optional `describe` and read pins supported only by others (§15.19).
    Omit the whole group if it exceeds their share or does not fit.
 
 A row waiting under the rate is in no group before the viewer's own scheduled renewal. When
@@ -9845,21 +9848,31 @@ and before handing over its brief. Recheck anything not yet released against cur
 release, even if the target pulls for it. Admission or storage of a first copy is not handoff
 or a correlated reply. If a forbid commits before handoff, withhold that copy; do not report
 it delivered. Use the original §13.6 goal ID, fingerprint, target lifecycle and accepted
-absolute turn deadline. At acceptance the relay records a durable `unclaimed` handoff marker.
-Every notice, pull, retry and release worker consults the same goal fence. Before any brief
-can leave trusted custody a worker must conditionally claim that marker. On withdrawal close
-notice and pull admission and attempt the mutually exclusive change `unclaimed` to `closed`.
+absolute turn deadline. Refuse governed run-turn admission before any notice if it has no
+finite accepted deadline. At acceptance the goal owner records an `unclaimed` handoff marker
+in durable private relay state keyed by the original goal reference and fingerprint. Every notice, pull,
+retry and release worker consults the same goal fence. Check current policy before the
+conditional claim. Order the claim and the final handoff against the committed policy head:
+recheck before the brief leaves trusted custody, and settle or fence in-flight releases before
+confirming enforcement (§15.5). Winning the claim alone never authorizes a later release.
+On withdrawal close notice and pull admission and attempt the mutually exclusive change
+`unclaimed` to `closed`.
 A confirmed close, with every release path requiring the claim, proves there was and can be no
 handoff. A missing marker, a missing `pulledAt`, a socket close or a timeout proves none of this.
 
-- If the close wins, the goal owner commits the §13.6 owner-denial terminal: `state: failed`,
+- If the close wins, the current goal owner commits this §13.6 terminal result fact: `state: failed`,
   `data: {code:"permission-denied", handoff:"not-executed", reason:"turn unavailable"}`.
 - If a claim won or its result is unknown, withhold further release. A status read before the
   original deadline reports the goal's recorded nonterminal §13.6 state with `handoff: "unconfirmed"`,
   or the winning terminal if one is present. Do not invent a `pending` terminal or state. Do not reoffer the brief. Reconcile only the original
   goal: a valid yield or previously committed terminal keeps its ordinary result. At the
-  original deadline, if still unresolved, settle its goal-bound deadline hold and use the
-  existing `hold-expired` denial: terminal `state: failed`, `data: {code:"deadline-exceeded",
+  original deadline the current goal owner first checks for a winning terminal, then reads the
+  handoff marker under the same goal fence. If `closed`, finish the `not-executed` branch above
+  even if the closer crashed before committing the terminal. If still `unclaimed`, close it
+  conditionally and use the winner. If the read confirms no marker or the claim won without
+  a confirmed outcome, do not infer non-execution. Fence further handoffs, expire
+  the §13.6 checkpoint bound to this goal, verify its recorded `expired` settlement and commit
+  the terminal result fact: `state: failed`, `data: {code:"deadline-exceeded",
   handoff:"unconfirmed", reason:"turn-deadline"}`. This says the wait failed; it does not say
   the harness never ran. A lost store reply requires rereading the winning fact. If the store
   cannot be read, return `unavailable` with the original goal reference, never a fabricated terminal.
@@ -10386,23 +10399,35 @@ For a governed §13.21 `owner` caller form, issue only literal target pins, incl
 the stock baseline. This applies to `describe`, reads and acting commands. Do not keep an
 actor or lifecycle wildcard, even with no forbids today: this binding supplies no proof that
 every future session serves that command. The ungoverned stock profile is unchanged. Before
-enabling this mode, apply §15.11 to the previously held coverage, including future coverage.
-If the required floor cannot be represented, refuse the switch; a list of present targets is
-not equivalent to an admitted wildcard over future targets.
+the first enabling write that would govern these principal-route rows, independently of
+scoped discovery, apply §15.11 to held coverage including future coverage. If its mandatory
+floor cannot be represented, refuse that write. In particular a still-authorized held stock
+owner wildcard over future actors or lifecycles prevents enablement: literal pins to all
+present targets cannot replace it. Leave the prior mode and admissions unchanged (§15.11).
 
 Use the §15.1 person key `[issuer, sub]` from the upstream identity provider's verified `iss`
 and `sub`. A Cotal owner string, the bearer's claims, and `sub` without its issuer are not this
 key. Verify the person's relation to each target from its authoritative lifecycle or interactive
-session record, and verify that the current lifecycle serves this command on this form. Visibility
-alone supplies no serve surface. Include an interactive session only when its verified person key
+session record. Verify the served command and form against its §13.21 cluster declaration and
+the authenticated target lifecycle's admitted serve rows. Visibility or presence alone supplies
+no serve authority. Include an interactive session only when its verified person key
 matches and it serves the command; an acting call to that session requires `message` to that person.
 
 For each eligible target pin owner, actor and lifecycle in the head of the caller's `owner`
 row; leave only its runtime position open there under §13.21. Keep the `owner` word, literal
-command and caller's own triple. The caller and target owner MUST match. Do not issue the row
-for an absent, unverified or non-serving target. A later launch can receive a new pin only after
-proof and accepted reissue. The pin does not authorize an owner-only command on a `grant` row.
-A supervised restart preserving the lifecycle and its verified serve eligibility retains the pin.
+command and caller's own triple. The caller and target owner MUST match. Issue no new pin
+without positive target and serve evidence. A failed lookup of a held target proves neither
+retirement nor continuing authority: keep its §15.11 reservation, report verification unavailable,
+and contain any release whose authority cannot be confirmed (§15.5). Do not issue an unverified
+replacement or erase the pin as a proved loss. A supervised restart preserving the lifecycle
+and its verified serve eligibility retains the pin. An `owner` pin cannot be used on a `grant` row.
+
+A verified launch, session admission or change to a lifecycle's serve eligibility triggers
+recompilation for affected callers. Reissue only for changed rows, subject to §15.12's rate
+deferral. For new acting pins use §15.11 step 3. For new `describe` and read pins required by
+a policy write, reserve them after step 2. When eligibility changes without a policy write,
+treat new read and `describe` pins as optional additions in step 4 or 6 according to support; neither can displace
+a held row. A deferred gain starts no earlier than broker acceptance at the permitted renewal.
 
 Apply §15.11 at every issuance. A target that lapsed and returned with the same pin since the
 last accepted issuance remains a kept pin. Without a loss at an issuance or a withdrawal there
@@ -10430,41 +10455,58 @@ admits another member's agent. That is the recommendation for pending owner deci
 Apply the grant cap for the recorded side and the proved service owner's authority, then
 intersect with the existing request-form ceiling for rail, route, target mode and instance. A
 command list does not create a request form. A class-wide command covers a later registration
-only within the service owner's authority. Otherwise fence that registration until the rule is
-evaluated for it.
+only within the proved service owner's authority. Do not admit a registration outside that
+boundary while the existing class row can still reach it.
 
 For an object-side admission, service authority means the §15.8 controller's allowed `access`
 on the service object, established by §13.1 and §13.15's authenticated service registration
 and lifecycle records. Check the instance's actual service owner, not the namespace string,
-host, or caller. For a single-label class row also require operator namespace authority.
-These are separate requirements. An operator who is not the controller cannot originate an
-admission on another service owner's instance. In particular **no operator may originate a
-cross-owner `manager` class grant**. Remote registration does not transfer a manager owner's
-authority to the operator. Existing independently authorized operator profile rights are not
-new object-side admissions.
+host, or caller. The §13.2 space operator holds the provisioning authority for reference
+single-label names. An ordinary operator view, registry writer or remote Manager credential
+does not confer it. Provisioning a name does not make the operator the controller of someone
+else's service. No combined-signature delegation of object-side class authority is defined.
+A non-operator controller on a single-label name can originate an authorized `inst` admission,
+not a `one` or `all` admission. In particular **no operator may originate a cross-owner
+`manager` class grant**. Installing this revision does not revoke independent stock profile
+rights. At governed enablement do not carry a previously operator-originated cross-owner
+`manager` class grant as a valid object-side admission. If it is held coverage the enabling
+write must preserve, refuse the switch under §15.11. Do not silently drop it or relabel its origin.
 
-Use a class row only for an authorized class request whose registration policy confines every
-present and future instance to the proved controller and whose ceiling covers that form. A
-reverse-DNS name claim bounds the namespace; verify service ownership there too. If the rule
-selects instances within one controller's scope and its ceiling permits instance routing, issue
-literal instance rows for the complete eligible set under §15.11. If the requested authority
-requires class routing, includes another owner's instances, has no equivalent instance form,
-or cannot fit the required set, refuse the proposed new grant in full. Do not silently turn
-class or scatter into an instance call, grant part of a cross-owner request, or widen a pin.
-A service owner's admission on one owned manager therefore uses that literal instance or is
-refused if the form is unavailable. Compile the authorized command, target mode and target;
-an untargeted row does not cover a targeted command.
+Classify the requested §13.2 route before selecting rows. `one`, `all` and `inst` are different
+forms even when the class has only one instance. Apply these disjoint cases to a new grant:
+
+| Requested route | Required proof and result |
+| --- | --- |
+| `one` or `all` | Require the subject's ceiling for that very form and the single-controller confinement below. For a single-label name, also require the space operator to act as the actual service controller. If any condition fails, refuse the entire request; **do not try `inst` instead**. On success issue only the authorized class form. |
+| `inst` | Verify each selected instance's authenticated service owner, registration and command form against the granting controller and the subject's instance-route ceiling. Issue literal rows for the complete eligible instance set under §15.11. If any requested instance is outside scope or the required set cannot fit, refuse the request in full. Never issue `one` or `all` in its place. |
+
+Single-controller confinement means every credential that can serve the named class belongs
+to the same proved service controller, and every issuer and registration path for that class
+enforces this restriction before any later server can receive a class request. Census issued,
+renewable and otherwise obtainable serve credentials and fence changes to that boundary with
+the grant. A roster of today's responders, a name declaration or an unenforced registration
+setting does not suffice. If this invariant cannot be proved, class requests are refused.
+For reverse-DNS class forms the §13.2 name-bound owner must also be the proved service controller.
+An unconfined class grant is refused even when the controller could separately request `inst`.
+For an instance selector, a verified registration or change of service controller triggers a
+new decision on the affected instance set. No existing literal covers a new instance. Preserve
+still-authorized held pins, fence losses under §15.5, and require the complete proposed gain
+to fit before issuing it. Only an accepted replacement admits the new rows. An explicitly
+named instance never becomes a selector for its siblings. Compile the authorized command,
+target mode and target; an untargeted row does not cover a targeted command.
 
 Apply a `call` rule to every form the caller holds on both request rails (§13.2) and the
 journal submission rail (§13.2, §13.4). A journal submission has no instance position. Refuse an
 instance pin for a journaled command. Do not widen it to the class. The append stores a submission;
 it is not the first canonical acceptance. Order that decision against policy commit. For a
 previously undecided original, prove the original stream incarnation and position, the
-submitter's authenticated lifecycle and accepted request ceiling at append, and the particular executor instance or constrained set of instances permitted to act on that
-original. Check current permission and order the first canonical decision against the current
-committed policy revision. A generation or claimed instance in a submission is not this
-proof. Do not admit owner-specific execution on a shared class journal unless every eligible
-executor can enforce the same authority or placement confines it to an authorized executor.
+submitter's authenticated lifecycle and accepted request ceiling at append, and the executor
+instances authorized to act on that original. Check current permission and order the first
+canonical decision against the committed policy revision. A generation or claimed instance in
+a submission is not this proof. For owner-specific execution on a shared class journal, prove
+that every instance able to make the decision enforces the required service authority. A
+placement restriction can narrow that set only if it fences all other executors from deciding
+or effecting the original; naming an intended instance does not confine execution to it.
 A switch that depends on a journal form requires a specified, implemented source and placement
 binding and a fence for undecided submissions; refuse the whole switch without them. After
 enablement refuse a new unsupported form without displacing a holder. A proven withdrawal
