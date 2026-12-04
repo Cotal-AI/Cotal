@@ -1200,6 +1200,9 @@ JSON puts the cause in `error.cause` and the next step in `error.remedy`. The ou
 (`OPERATION_UNKNOWN`, exit 3). Malformed, mismatched and event replies do not supply a cause or next step.
 If the CLI cannot inspect the recorded unit file, keep its install receipt. Restore access to the
 file’s directory or correct its path, then retry the preview.
+
+On Linux, if the daemon home is lost while the service is still running, install can restore the service record and ask the verified daemon to restore its lifetime lock. The running service and its agents stay up. The app's Repair offers the same recovery when it can identify the installation. If it cannot verify the running service, Repair leaves it and its agents running.
+
 `spaces` lists the registry through the daemon; `--refresh` uses the daemon-held sign-in to refresh
 its catalogs. Catalog rows in the `spaces` reply include optional `kind` and `role` fields from the saved catalog entry. Local entries omit these fields. With no cached sign-in, a refresh reports `not-signed-in`; the CLI refuses with
 `AUTH_REQUIRED` (exit 2) and directs you to `cotal daemon login --idp <url>`. Saved spaces remain

@@ -237,6 +237,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   let watchNotifying = false;
   let watchNotifyQueued = false;
   let notifyStatusWatchers = (): void => {};
+  let restoreLifetime: (() => boolean) | undefined;
   const services = createServiceConnections(machineHome, observeDiskFull);
   const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote });
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull);
@@ -379,6 +380,12 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       }
       const req = parsed.request;
       if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
+      if (req.op === "restore-lifetime") {
+        replyTask(Promise.resolve().then(() => !closed && restoreLifetime?.() === true).catch(() => false).then(restored => write(restored
+          ? { v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: status() }
+          : { v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: { code: "CONFLICT", message: "The running background service could not restore its lifetime lock." } })));
+        return;
+      }
       if (req.op === "daemon-stop") {
         // The reply acknowledges the request, not completed shutdown. The uninstaller
         // independently waits for this process and endpoint to disappear.
@@ -654,6 +661,15 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         return JSON.stringify(["peer", uid, lifetime.pid, lifetime.birth, ...(connection ? [connection] : [])]);
       }, lifetime);
     });
+    if (process.platform === "linux") {
+      const published = generationOf(paths.socket);
+      restoreLifetime = () => {
+        checkDir(paths.state, uid);
+        checkSocket(paths.socket, uid);
+        const current = generationOf(paths.socket);
+        return current.dev === published.dev && current.ino === published.ino && lock.restoreUnlinked(published);
+      };
+    }
   }
 
   let closed: Promise<void> | undefined;

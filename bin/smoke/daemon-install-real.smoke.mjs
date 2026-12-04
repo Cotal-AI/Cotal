@@ -318,11 +318,12 @@ try {
     clean = false;
     uninstallAttempted = false;
     ok("install");
-    await statusUntil(true);
+    const incumbent = (await statusUntil(true)).body.result;
     rmSync(home, { recursive: true });
     check("lost-home install preview verifies ownership without recreating state", ok("install", "--dry-run").recovered === true && !existsSync(home));
     check("install restores the receipt of an unchanged surviving Linux service", ok("install").recovered === true && existsSync(receipt));
-    await statusUntil(true);
+    const restored = (await statusUntil(true)).body.result;
+    check("lost-home recovery preserves the running daemon", restored.pid === incumbent.pid && restored.startedAt === incumbent.startedAt);
   }
   await checkDesktopControls();
   uninstallAttempted = true;

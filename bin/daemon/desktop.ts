@@ -640,7 +640,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       startedAt = Date.now();
       let started;
       if (existing) started = await startInstalled(paths, home, opts.version, detail => emit({ v: 1, event: "setup-progress", line: `service: ${detail}`, progress: { step: "install", outcome: "running", detail } }), true);
-      else applyInstall(paths, home, omittedRelativePathEntries);
+      else await applyInstall(paths, home, omittedRelativePathEntries);
       const expectedVersion = started?.recoveredVersion ?? opts.version;
       const deadline = Date.now() + 15_000;
       for (;;) {
