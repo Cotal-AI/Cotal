@@ -2,8 +2,8 @@ import { createInbox, type NatsConnection } from "@nats-io/transport-node";
 import type { Delivery } from "./types.js";
 
 /** Pull the broker's ready backlog, including NAKed copies that CONSUMER.INFO still counts as
- *  ack-pending. The terminal 404 marks the end of ready copies; the time bound is for a broker
- *  that fails to answer, not for waiting for more messages or an ack timeout. */
+ *  ack-pending. The broker ends a short no-wait pull with 404, or a terminal 408 with a remaining
+ *  count after replicated deliveries. The deadline bounds the reply, not the ack wait. */
 export async function* pullReadyDmBatch(nc: NatsConnection, inboxPrefix: string, stream: string, durable: string, batch: number, ackWaitMs: number) {
   const inbox = createInbox(inboxPrefix);
   const replies = nc.subscribe(inbox, { max: batch });
@@ -14,7 +14,8 @@ export async function* pullReadyDmBatch(nc: NatsConnection, inboxPrefix: string,
     for await (const message of replies) {
       if (message.subject === inbox && !message.reply) {
         const status = message.headers?.code;
-        if (status === 404) return;
+        const pending = message.headers?.get("Nats-Pending-Messages");
+        if (status === 404 || (status === 408 && pending === String(remaining))) return;
         throw new Error(`initial DM pull for ${durable} refused: ${status ?? "missing reply subject"} ${message.headers?.description ?? ""}`.trimEnd());
       }
       // Domain-aware JetStream ack subjects insert the domain and account before the stream name.
