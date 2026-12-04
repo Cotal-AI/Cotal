@@ -101,9 +101,9 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   per-project installs as they are. A session Cotal launches loads the package's own copy with `--plugin-dir`,
   which replaces the installed one for that session, so it still runs one cotal server.
   The repo's `.claude-plugin/marketplace.json` lists the committed plugin tree under
-  `claude-plugin/`, which each release regenerates with the built bundles, the skills and the
-  release version, so an install from the repo or from a pinned commit runs without a build
-  ([Release](release.md)). `cotal setup` (npx, no clone) materializes the same marketplace under
+  `claude-plugin/`, which each release regenerates with the built bundles, both Windows process
+  identity bindings, the skills and the release version. You can install from the repo or from a
+  pinned commit without a build ([Release](release.md)). `cotal setup` (npx, no clone) materializes the same marketplace under
   `~/.cotal/claude-plugin/` from the installed CLI (each plugin dir is rebuilt from scratch and
   atomically replaced, never merged, so no stale file rides in). The
   `cotal-skills` plugin installs from that same marketplace at user scope (`claude plugin install
@@ -1456,11 +1456,13 @@ payload's manifest version and file contents. If Claude Code cannot run, status 
 on-disk records without claiming to have checked the payload Claude loads. A folder-backed plugin
 can retain older version metadata in Claude's installation records; that metadata does not override
 the files Claude loads. Running sessions keep the code they loaded. When a newer release is installed
-in the plugin folder, the command hook shows a restart reminder on your next prompt and adds it to
-the conversation so the agent sees it too. The reminder appears once per Claude Code process. Resuming
-in a new process loads the update without a reminder. If the hook cannot identify the Claude Code
-process, it skips the reminder. Existing tools stay available. A plugin reload can show the new
-plugin version while its MCP server still runs the previous release.
+in the folder the running session uses, the command hook shows a restart reminder on your next prompt and adds it to
+the conversation so the agent sees it too. The reminder appears once per Claude Code process. On
+Windows, the hook uses the process creation time to distinguish reused process IDs. Resuming in a
+new process loads the update without a reminder. If the hook cannot identify the Claude Code
+process, it skips the reminder. A Git marketplace update that installs a separate versioned cache
+does not change the folder the running hook reads. Existing tools stay available. A plugin reload
+can show the new plugin version while its MCP server still runs the previous release.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that

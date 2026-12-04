@@ -57,10 +57,24 @@ check("version preparation cannot publish", () => {
   assert.equal(steps[0].with.script, "pnpm ci:version");
   assert.equal(job.permissions["id-token"], undefined);
   assert.equal(job.environment, undefined);
-  assert.equal(job.needs, "select");
-  assert.equal(job.if, "github.event_name == 'push' && needs.select.outputs.mode == 'version'");
+  assert.deepEqual(job.needs, ["select", "workspace-native"]);
+  assert(job.if.includes("needs.select.result == 'success'"));
+  assert(job.if.includes("needs.select.outputs.run != '' || needs.workspace-native.result == 'success'"));
   assert.equal(job.outputs.sha, "${{ steps.head.outputs.sha }}");
   assert(!job.steps.some((step) => step.uses?.startsWith("changesets/action/publish@")));
+});
+check("the Git marketplace is materialized with both Windows bindings before opening the version PR", () => {
+  const { steps } = release.jobs["version-pr"];
+  const version = steps.findIndex((step) => step.uses?.startsWith("changesets/action/version@"));
+  const verify = steps.findIndex((step) => step.run?.startsWith("node scripts/native-artifact-source.mjs verify"));
+  assert(verify >= 0);
+  for (const arch of ["x64", "arm64"]) {
+    const index = steps.findIndex((step) => step.with?.name === `workspace-native-${arch}`);
+    assert(index > verify && index < version);
+    assert.equal(steps[index].with.path, `packages/workspace/build/Release/win32-${arch}`);
+    assert.equal(steps[index].with["run-id"], "${{ needs.select.outputs.run || github.run_id }}");
+  }
+  assert.equal(steps[version].env.NATIVE_SOURCE, "${{ needs.select.outputs.source }}");
 });
 check("preparation and publication have separate queues", () => {
   assert.equal(release.concurrency, undefined);
