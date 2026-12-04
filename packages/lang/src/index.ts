@@ -139,6 +139,8 @@ export {
   type PlannedWait,
 } from "./dryrun.js";
 
+export { outline, type OutlineBranch, type OutlineStep } from "./outline.js";
+
 export {
   SimHandler,
   SimUnscriptedError,

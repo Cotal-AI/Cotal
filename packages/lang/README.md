@@ -40,6 +40,7 @@ validate(source);                       // throws LangErrors, every refusal with
 
 const script = { turns: { build: { status: "done" } } };
 const plan = await dryRun(source, script);   // what it would do, with no agent touched
+const steps = outline(source);          // every step the source writes, nested as step keys nest
 
 const first = await run(source, { runId: "r-1", handler: new SimHandler(script) });
 // first.journal.entries() is the step journal; first.pins is what a resume must be handed back.
@@ -68,13 +69,13 @@ schema shorthand: an unreadable schema is refused (L4022), and non-conforming re
 ## Suites
 
 `pnpm test` in this directory runs every smoke: grammar, keys, journal, fuzz-journal, pins,
-scopes, sim, interpret, fuel, dryrun, examples, options, notify-fact, migrate, semantics (the pure
+scopes, sim, interpret, fuel, dryrun, outline, examples, options, notify-fact, migrate, semantics (the pure
 fragment against node), surface (the syntax table, the library tables, and that every example in
 the reference and the guide validates), conformance, transform, differential, engine and
 root-cancellation.
 `smoke/mutations/*.json` are the `pnpm mutation-proof` targets.
 
-`pnpm test` emits the build without a type check (`build:emit`), then `smoke/_run.ts` runs the 21
+`pnpm test` emits the build without a type check (`build:emit`), then `smoke/_run.ts` runs the 27
 declared `smoke/*.smoke.ts` files, each in its own process, in parallel. Each file's full output is
 printed in declared order, and a file
 passes only if it exits 0 and its output carries a non-zero tally with no failures. Every file
