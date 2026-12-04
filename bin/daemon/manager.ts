@@ -23,7 +23,7 @@ import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerA
 import { remoteManagerClient } from "@cotal-ai/manager";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, executionIdentity, findMesh, homeCotalDir, isCommandFailure, isDiskFull, isWorkflowUpdateWait, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, updateActivationBlocked, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
-import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
+import { assertHostedAppConnectors, deferredWindowsManagerStart, hasDeferredWindowsManagerStart, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
 import { connectorWriter, ConnectorRepairRefusal, type ConnectorWriter } from "./connector-writer.js";
 import { daemonPaths, daemonPathsFor } from "./endpoint.js";
 import { daemonStartedByOwnedService, installedDaemonIdentity, unitReceiptFile } from "./install.js";
@@ -37,7 +37,7 @@ import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observa
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
 import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, observeChildExit, safeDiagnostic } from "./manager-unit-log.js";
-import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
+import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, repairConnectorGeneration, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
   holdGenerationWorkflows,
@@ -891,6 +891,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
     const appRuntime = existsSync(join(source, "desktop-runtime.json"));
+    if (appRuntime) {
+      try { assertHostedAppConnectors(version); }
+      catch (error) {
+        if (!(error instanceof ManagerStartupError) || error.code !== "connector-generation-mismatch") throw error;
+        return refuse(l, error.message, repairConnectorGeneration, error.code);
+      }
+    }
     const retaining = retainedManagerRuntime(source, argv.at(-1)!, identity?.logicalEntry, !!independentUnits, appRuntime, retainAppRuntime);
     if (retaining) {
       const retained = await retaining;
@@ -1149,7 +1156,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return attachingUnits ??= attachHostedManagerUnits(initial ? spaces(true) : [...blockedUnits.keys()], async space => {
       const attached = await attachUnit(space);
       blockedUnits.delete(space);
-      if (!attached && !initial && existsSync(daemonManagerIntentFile(space, home))) setImmediate(() => void start(space).catch(() => {}));
+      if (!attached && !initial && startupFailure(space) !== "connector-generation-mismatch" && existsSync(daemonManagerIntentFile(space, home)))
+        setImmediate(() => void start(space).catch(() => {}));
       return attached;
     }, blockedUnits).finally(() => {
       attachingUnits = undefined;
@@ -1407,6 +1415,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         if (live.get(space)?.child instanceof ManagerUnit) return;
         const invalid = recordError(space);
         if (invalid) { recordRefusal(space, new Error(invalid), "local-state-error"); return; }
+        if (startupFailure(space) === "connector-generation-mismatch") return;
         try { await start(space); } catch (error) { recordRefusal(space, error); }
       }));
       for (const space of spaces(true).filter(space => !intended.includes(space))) {

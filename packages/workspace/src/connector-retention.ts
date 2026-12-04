@@ -708,6 +708,12 @@ export function connectorConfigDir(): string {
   return (id && (pinnedRoot(id) ?? inheritedWrite(id))) ?? selectedConnectorConfig();
 }
 
+/** Prove that this installation selected a connector copy for the release it is running. */
+export function hasCurrentConnectorSelection(): boolean {
+  const id = identity();
+  return id !== undefined && currentConfig(id) !== undefined;
+}
+
 /** The copy this process loaded connector code from, keyed by its set so a process that points
  *  XDG_CONFIG_HOME at a stage reads the stage, never the live pin. */
 let processPin: { readonly set: string; readonly root: string; readonly config?: string; holder?: string } | undefined;

@@ -309,6 +309,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
         if (legacy) { failures.delete(row.id); continue; }
         // Persist custody before the first operation, so restart knows which spaces it may remove.
         saved.spaces[row.slug] = { owner: account.ownerKey, id: row.id, revision: bindingRevisions[row.id]! }; persist();
+        if (managers.startupFailure(row.slug) === "connector-generation-mismatch") continue;
         const check = await checkHostingPrerequisite(row.slug, home, observe);
         failures.delete(row.id);
         const manager = await ensureHostedManager(row.slug, managers);
