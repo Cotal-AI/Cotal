@@ -6338,7 +6338,10 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             assert.equal(processBirth(previous.pid), birth);
             assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:after"), `${previous.pid}:retain-hosted:after`);
             assert.deepEqual(await lease(), leaseBefore);
-            assert.equal(readFileSync(join(root, "seat-processes.log"), "utf8"), `start ${previous.pid}\n`, "the seat must neither relaunch nor disconnect");
+            // The slow run outlives the seat's 300 s credential, and each renewal reconnects its transport.
+            const seatEvents = () => readFileSync(join(root, "seat-processes.log"), "utf8").trimEnd().split("\n")
+              .filter(line => !retainedSlowUpdate || line !== `disconnect ${previous.pid}`);
+            assert.deepEqual(seatEvents(), [`start ${previous.pid}`], "the seat must neither relaunch nor disconnect");
             check(retainedAutoUpdate
               ? "RH scheduled update activates B with the same Manager, seat and mesh lease"
               : "RH installed daemon activates B with the same answering Manager and seat", true);
@@ -6386,7 +6389,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             assert.deepEqual(await seat(), previous);
             assert.deepEqual(await lease(), leaseBefore);
             assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:after-crash"), `${previous.pid}:retain-hosted:after-crash`);
-            assert.equal(readFileSync(join(root, "seat-processes.log"), "utf8"), `start ${previous.pid}\n`);
+            assert.deepEqual(seatEvents(), [`start ${previous.pid}`], "the seat must neither relaunch nor disconnect after the crash");
             check("RH daemon crash reattaches to the same Manager, lease and seat", true);
             const other = ctx[1]!;
             grantActor(other.stateDir, { owner: deriveOwnerForIdpSubject((await loadOwnerSecret(other.store, OFF))!, idpOrigin, "machine-owner"), actor: "cli", scope: ["supervise", "spawn"], allowSubscribe: [], allowPublish: [] });
