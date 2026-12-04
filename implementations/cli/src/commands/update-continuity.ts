@@ -63,7 +63,7 @@ export async function isStoppedLocalMesh(target: MeshTarget): Promise<boolean> {
   const registered = localMeshesForRoot(target.root).some((m) => m.space === target.space && m.server === target.server);
   if (!registered && target.source !== "local-space") return false;
   if (process.platform === "win32") {
-    // A reachable broker already disproves the stopped shortcut. Read Manager custody normally;
+    // A broker not proven stopped cannot use this shortcut. Read Manager custody normally;
     // ordinary Windows users cannot inspect every other account's process command lines.
     const brokerStopped = await assertEndpointUnreachable(target.server).then(() => true, () => false);
     return brokerStopped && !supervisorMayServe(target.space);
