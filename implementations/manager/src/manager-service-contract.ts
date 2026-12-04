@@ -887,12 +887,14 @@ const RUN_ID_INPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["runId"],
   properties: { runId: { type: "string", minLength: 1 }, endpoint: { type: "string", minLength: 1 } },
 } as const;
-/** With `journal`, the reply holds the journal rows from `offset` that fit in one reply. */
+/** With `journal`, the reply holds the journal rows from `offset` that fit in one reply. With
+ *  `outline`, it also holds the recorded program's outline. */
 const RUN_STATUS_INPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["runId"],
   properties: {
     ...RUN_ID_INPUT_SCHEMA.properties,
     journal: { type: "object", additionalProperties: false, required: ["offset"], properties: { offset: { type: "integer", minimum: 0 } } },
+    outline: { type: "boolean" },
   },
 } as const;
 const RUN_ID_OUTPUT_SCHEMA = {
@@ -989,6 +991,9 @@ const RUN_STATUS_OUTPUT_SCHEMA = {
     revocationUnreadable: RUN_ROW_SCHEMA.properties.revocationUnreadable,
     programHash: RUN_ROW_SCHEMA.properties.programHash,
     programUnreadable: { type: "string" },
+    // The language's own outline rows, opaque here as the record halves below are.
+    outline: { type: "array", items: { type: "object" } },
+    outlineUnreadable: { type: "string" },
     // The record halves are core's own closed shapes; they ride here as the values the store holds.
     spec: { type: "object" },
     status: { type: "object" },
@@ -1385,9 +1390,13 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
  *
- *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat. */
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
+ *
+ *  63 = `run-status` accepts `outline` and answers with the recorded program's `outline`, or
+ *  `outlineUnreadable` when this host refuses to parse it. Both schemas are closed, so a
+ *  revision-62 contract rejects the request and the reply. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 62, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 63, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
