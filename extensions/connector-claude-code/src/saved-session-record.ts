@@ -105,6 +105,12 @@ async function withClaudeRecord<T>(store: ClaudeLocalStore, cwd: string, session
   }
 }
 
+/** A complete transcript of exactly this session and folder: at least one main-chain message, and
+ *  no message that names another session or folder. */
+export function exactClaudeTranscript(text: string, cwd: string, sessionId: string): boolean {
+  try { return exactClaudeRows(text, cwd, sessionId, true); } catch { return false; }
+}
+
 /** The full history snapshot also rejects every message carrying a mismatched session or folder. */
 function exactClaudeRows(text: string, cwd: string, sessionId: string, full: boolean): boolean {
   let exact = false;

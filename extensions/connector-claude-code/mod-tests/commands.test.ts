@@ -495,6 +495,31 @@ describe('usage', () => {
   })
 })
 
+describe('state', () => {
+  test('a session with no main turn reads idle, with its id', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    const answer = await ask({ op: 'state' })
+    expect({ ...answer, turns: undefined }).toEqual({ id: 'r1', op: 'state', running: false, turns: undefined, session: 'sdk-session' })
+  })
+  test('a main turn reads running until it completes, and counts once', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    const before = Number((await ask({ op: 'state' })).turns)
+    await $.turn.start({ text: 'hi', turnId: 't1' })
+    expect(await ask({ op: 'state' })).toEqual({ id: 'r2', op: 'state', running: true, turns: before + 1, session: 'sdk-session' })
+    await $.turn.complete({ turnId: 't1', answer: '', durationMs: 5, isAborted: false, reason: 'answer' })
+    expect(await ask({ op: 'state' })).toEqual({ id: 'r3', op: 'state', running: false, turns: before + 1, session: 'sdk-session' })
+  })
+  test('a subagent turn neither reads running nor counts', async ($, on) => {
+    const { ask } = seat(on)
+    await start($)
+    const before = Number((await ask({ op: 'state' })).turns)
+    await $.turn.start({ text: 'sub', turnId: 's1', agentId: 'agent-1' })
+    expect(await ask({ op: 'state' })).toEqual({ id: 'r2', op: 'state', running: false, turns: before, session: 'sdk-session' })
+  })
+})
+
 describe('model', () => {
   test('a switch applies from the next main turn, at every step, and the running turn keeps its model', async ($, on) => {
     const { ask, record } = seat(on)

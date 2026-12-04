@@ -8,6 +8,7 @@
  *
  * stdio transport owns stdout for JSON-RPC — ALL diagnostics go to stderr.
  */
+import { realpathSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -47,6 +48,9 @@ import { claudeCommands, commandTurns } from "./commands.js";
 import { TURN_IMAGES_ENV } from "./turn-images.js";
 import { endHost, recordHost } from "./once-exit.js";
 import { holdAdvice, holdCommand, markNeeded, sdkHosted } from "./sdk-hold.js";
+import { claudeForkSource, type ClaudeTurnState } from "./fork-source.js";
+import { claudeLocalStore } from "./saved-session-record.js";
+import { processRuntime } from "@cotal-ai/core";
 
 /** Mesh selection and approval details for a plain Claude Code session. */
 const LOCAL =
@@ -360,7 +364,11 @@ async function startSession(
     agent,
     control,
     hooks.handle,
-    { fatalBind: opts.fatalBind ?? false, onShutdown: () => void shutdown(), onReply: hooks.onReply },
+    {
+      fatalBind: opts.fatalBind ?? false, onShutdown: () => void shutdown(), onReply: hooks.onReply,
+      // A live seat can be forked into a new one through the Manager (fork-source.ts).
+      ...(process.platform === "linux" && opts.claudePid !== undefined && { onForkSource: forkSource(env, commands, config.lifecycleUid) }),
+    },
   );
   await new Promise<void>((resolve, reject) => {
     controlServer!.once("listening", resolve);
@@ -441,7 +449,32 @@ function sessionCommands(env: NodeJS.ProcessEnv, claude: Pick<ClaudeHooks, "inte
       if (deltas) feed.stream(deltas);
     },
     close: (): void => feed?.close(),
+    /** The command mod's report of the session, or undefined when no mod answers within 5 s. */
+    async state(): Promise<ClaudeTurnState | undefined> {
+      if (!feed || feed.unsupported() !== undefined) return undefined;
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<undefined>((resolve) => { timer = setTimeout(resolve, 5_000, undefined); });
+      try {
+        const answer = await Promise.race([feed.request({ op: "state" }), late]);
+        return answer?.op === "state" ? { running: answer.running, turns: answer.turns, session: answer.session } : undefined;
+      } catch {
+        return undefined;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
   };
+}
+
+/** The live fork source of a seat the Manager launched: its directory is the one Claude Code runs in. */
+function forkSource(env: NodeJS.ProcessEnv, commands: { state(): Promise<ClaudeTurnState | undefined> }, lifecycleUid: string | undefined) {
+  const directory = realpathSync(process.cwd());
+  return claudeForkSource({
+    directory,
+    store: () => claudeLocalStore(directory, env),
+    state: () => commands.state(),
+    runtimeId: () => processRuntime(lifecycleUid).id,
+  });
 }
 
 /**
