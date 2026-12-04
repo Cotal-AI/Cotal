@@ -10,7 +10,7 @@ export interface AgentQuiesceDeps {
   connected: () => boolean;
   transportConnected: () => boolean;
   stopping: () => boolean;
-  ackHandledDm: (key: string | undefined, delivery: Delivery) => boolean;
+  ackHandled: (key: string | undefined, delivery: Delivery) => boolean;
   cancelTurnRetry: () => void;
   inOrder: (write: () => Promise<void>) => Promise<void>;
   ingestMessage: (message: CotalMessage, delivery: Delivery, meta?: MessageMeta) => Promise<void>;
@@ -53,7 +53,7 @@ export class AgentQuiesce {
   onMessage(message: CotalMessage, delivery: Delivery, meta?: MessageMeta): boolean {
     if (!this._quiesced) return false;
     if (this.released) {
-      this.handBackDm(message, delivery, meta);
+      this.handBack(message, delivery);
       return true;
     }
     const key = ingestDedupKey(message.id);
@@ -68,7 +68,12 @@ export class AgentQuiesce {
       }
     }
     this.heldDeliveries.push({ message, delivery, meta });
-    if (this.heldDeliveries.length > MAX_INBOX) this.heldDeliveries.shift();
+    // Leave durable copies with this process until the pulls stop. NAKing them here would let
+    // the same live pull take them back. Live-only copies have no broker handle to return.
+    if (this.heldDeliveries.length > MAX_INBOX) {
+      const oldestLive = this.heldDeliveries.findIndex((entry) => !entry.delivery.durable);
+      if (oldestLive !== -1) this.heldDeliveries.splice(oldestLive, 1);
+    }
     return true;
   }
 
@@ -99,15 +104,15 @@ export class AgentQuiesce {
     this.deps.onResume();
   }
 
-  releaseHeldDms(): void {
+  releaseHeldDeliveries(): void {
     this.released = true;
-    for (const { message, delivery, meta } of this.heldDeliveries.splice(0)) this.handBackDm(message, delivery, meta);
+    for (const { message, delivery } of this.heldDeliveries.splice(0)) this.handBack(message, delivery);
   }
 
-  private handBackDm(message: CotalMessage, delivery: Delivery, meta?: MessageMeta): void {
-    if (!delivery.durable || meta?.kind !== "dm") return;
+  private handBack(message: CotalMessage, delivery: Delivery): void {
+    if (!delivery.durable) return;
     try {
-      if (!this.deps.ackHandledDm(ingestDedupKey(message.id), delivery)) delivery.nak();
+      if (!this.deps.ackHandled(ingestDedupKey(message.id), delivery)) delivery.nak();
     } catch { /* a closed transport leaves the copy for ack-wait redelivery */ }
   }
 }

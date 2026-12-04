@@ -245,7 +245,7 @@ export class MeshAgent extends EventEmitter {
       connected: () => this._connected,
       transportConnected: () => this._transportConnected,
       stopping: () => this._stopping,
-      ackHandledDm: (key, delivery) => this.inboxState.ackHandled(key, delivery),
+      ackHandled: (key, delivery) => this.inboxState.ackHandled(key, delivery),
       cancelTurnRetry: () => {
         if (this.turnRetryTimer !== undefined) {
           clearTimeout(this.turnRetryTimer);
@@ -662,7 +662,7 @@ export class MeshAgent extends EventEmitter {
     this._stopping = true;
     this.emit("stopping");
     this.inboxState.stop();
-    const stopOptions = this.quiesced ? { beforeClose: () => this.quiesceGate.releaseHeldDms() } : undefined;
+    const stopOptions = this.quiesced ? { beforeClose: () => this.quiesceGate.releaseHeldDeliveries() } : undefined;
     this.managerCalls.clear();
     if (this.turnRetryTimer !== undefined) {
       clearTimeout(this.turnRetryTimer);

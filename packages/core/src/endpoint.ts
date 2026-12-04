@@ -388,7 +388,8 @@ export class CotalEndpoint extends EventEmitter {
     return this.reconnection.reconnect();
   }
 
-  /** Stop the endpoint and close its connection. `beforeClose` runs after consumers stop; writes it makes get a bounded flush.
+  /** Stop the endpoint and close its connection. With `beforeClose`, stop briefly waits for consumer
+   *  pumps to yield locally buffered copies before the callback runs; its writes get a bounded flush.
    *
    *  Every principal serve ends first: its handlers' `signal` aborts, and stop waits for each
    *  handler in flight until its request's deadline at most, so a handler that never settles does

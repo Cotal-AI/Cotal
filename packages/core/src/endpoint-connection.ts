@@ -954,11 +954,14 @@ export class EndpointConnection {
       watch.rejectStop = undefined;
     }
     this.conn.membershipFeedWatches.clear();
-    for (const msgs of this.delivery.streamMsgs) {
-      try {
-        msgs.stop();
-      } catch {
-        /* already closed */
+    if (beforeClose) {
+      // The library queues its close marker behind locally buffered deliveries. Let the pumps
+      // pass those copies to the quiesce gate before it returns them and we flush their NAKs.
+      await withDeadline(Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close())), 1_000,
+        () => new Error("endpoint consumer close timed out")).catch(() => {});
+    } else {
+      for (const msgs of this.delivery.streamMsgs) {
+        try { msgs.stop(); } catch { /* already closed */ }
       }
     }
     this.parts.presence.retireWatch();
