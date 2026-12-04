@@ -662,7 +662,7 @@ export class MeshAgent extends EventEmitter {
     this._stopping = true;
     this.emit("stopping");
     this.inboxState.stop();
-    const quiesced = this.quiesceGate.stop();
+    const stopOptions = this.quiesced ? { beforeClose: () => this.quiesceGate.releaseHeldDms() } : undefined;
     this.managerCalls.clear();
     if (this.turnRetryTimer !== undefined) {
       clearTimeout(this.turnRetryTimer);
@@ -694,7 +694,6 @@ export class MeshAgent extends EventEmitter {
     // endpoint must still stop, so ep.stop() runs directly once there. Every write admitted AFTER
     // this point is refused at once by inOrder() (see there) rather than queued behind departure,
     // so a straggler cannot land after offline and does not sit out setStatus's connect grace.
-    const stopOptions = quiesced ? { flush: true } : undefined;
     const departure = this.inOrder(() => this.ep.stop(stopOptions), true);
     await waitForStop(departure);
     await this.ep.stop(stopOptions);

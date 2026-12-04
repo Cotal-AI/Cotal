@@ -910,7 +910,7 @@ export class EndpointConnection {
     return true;
   }
 
-  async stopOnce(flush?: boolean): Promise<void> {
+  async stopOnce(beforeClose?: () => void): Promise<void> {
     if (this.conn.nc) this.parts.credentials.disableLibraryReconnect(this.conn.nc);
     this.lifecycle.stopped = true;
     this.conn.retiringConnection?.stop.abort();
@@ -980,9 +980,17 @@ export class EndpointConnection {
         .catch(() => true);
     }
     const nc = this.conn.nc;
-    if (flush && nc && !nc.isClosed()) {
-      // Give a quiesced caller's negative acknowledgements a chance to leave before closing the wire.
-      await withDeadline(nc.flush(), 1_000, () => new Error("endpoint stop flush timed out")).catch(() => {});
+    let beforeCloseFailed = false;
+    let beforeCloseError: unknown;
+    if (beforeClose) {
+      try {
+        beforeClose();
+      } catch (error) {
+        beforeCloseFailed = true;
+        beforeCloseError = error;
+      }
+      // The old connection may already be gone. A failed flush leaves copies for broker redelivery.
+      if (nc && !nc.isClosed()) await withDeadline(nc.flush(), 1_000, () => new Error("endpoint stop flush timed out")).catch(() => {});
     }
     await this.parts.credentials.closeWithoutLibraryReconnect(nc);
     // #1356: stop() does its own teardown and never runs clearConnectionScoped, so clear here too —
@@ -1000,6 +1008,7 @@ export class EndpointConnection {
       throw new Error("endpoint stop could not prove its connection closed; local consumer custody must be retained");
     if (dmOnlyUnsettled)
       throw new Error(`endpoint stop closed the connection but the DM-only handler did not settle within ${this.identity.dmOnly?.settleTimeoutMs ?? 30_000}ms; its copy stays unacked and handler custody must be retained`);
+    if (beforeCloseFailed) throw beforeCloseError;
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a

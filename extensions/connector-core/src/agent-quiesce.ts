@@ -26,6 +26,8 @@ interface HeldDelivery {
 /** Holds the quiesce gate across heartbeats, status updates and endpoint reconnects. */
 export class AgentQuiesce {
   private _quiesced = false;
+  private released = false;
+  private replaying = false;
   private readonly heldDeliveries: HeldDelivery[] = [];
   private readonly rawPublishPresence: () => Promise<void>;
 
@@ -50,7 +52,7 @@ export class AgentQuiesce {
   /** Intercept an endpoint message while quiesced, leaving its JetStream handle unacked. */
   onMessage(message: CotalMessage, delivery: Delivery, meta?: MessageMeta): boolean {
     if (!this._quiesced) return false;
-    if (this.deps.stopping()) {
+    if (this.released) {
       this.handBackDm(message, delivery, meta);
       return true;
     }
@@ -79,13 +81,15 @@ export class AgentQuiesce {
 
   /** Lift the quiesce gate, replay held deliveries, and republish presence when connected. */
   async unquiesce(): Promise<void> {
-    if (!this._quiesced) return;
-    while (!this.deps.stopping() && this.heldDeliveries.length > 0) {
-      const held = this.heldDeliveries.splice(0);
-      for (const entry of held) {
-        if (this.deps.stopping()) this.handBackDm(entry.message, entry.delivery, entry.meta);
-        else await this.deps.ingestMessage(entry.message, entry.delivery, entry.meta);
+    if (!this._quiesced || this.replaying) return;
+    this.replaying = true;
+    try {
+      while (!this.deps.stopping() && this.heldDeliveries.length > 0) {
+        const entry = this.heldDeliveries.shift()!;
+        await this.deps.ingestMessage(entry.message, entry.delivery, entry.meta);
       }
+    } finally {
+      this.replaying = false;
     }
     if (this.deps.stopping()) return;
     this._quiesced = false;
@@ -95,9 +99,9 @@ export class AgentQuiesce {
     this.deps.onResume();
   }
 
-  stop(): boolean {
+  releaseHeldDms(): void {
+    this.released = true;
     for (const { message, delivery, meta } of this.heldDeliveries.splice(0)) this.handBackDm(message, delivery, meta);
-    return this._quiesced;
   }
 
   private handBackDm(message: CotalMessage, delivery: Delivery, meta?: MessageMeta): void {

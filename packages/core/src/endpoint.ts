@@ -388,7 +388,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.reconnection.reconnect();
   }
 
-  /** Stop the endpoint and close its connection. `flush` gives pending writes a bounded chance to leave.
+  /** Stop the endpoint and close its connection. `beforeClose` runs after consumers stop; writes it makes get a bounded flush.
    *
    *  Every principal serve ends first: its handlers' `signal` aborts, and stop waits for each
    *  handler in flight until its request's deadline at most, so a handler that never settles does
@@ -398,8 +398,8 @@ export class CotalEndpoint extends EventEmitter {
    *  The presence epoch moves first: a bind still awaiting the broker must find it moved
    *  before any await below gives it a window to install a watch on a stopped endpoint
    *  (see {@link EndpointPresence.startPresenceWatch}). */
-  stop(options?: { flush?: boolean }): Promise<void> {
-    return this.stopPromise ??= this.connection.stopOnce(options?.flush);
+  stop(options?: { beforeClose?: () => void }): Promise<void> {
+    return this.stopPromise ??= this.connection.stopOnce(options?.beforeClose);
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a
