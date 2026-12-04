@@ -753,15 +753,17 @@ used as a send authorization gate.
 On a `durable` channel, membership carries the member's **join cursor** (the CHAT frontier at
 join) and, on leave, a **leave cursor/tombstone**. Without scoped discovery the join frontier
 also serves as the backfill watermark. With scoped discovery these membership frontiers stay
-private to the delivery authority, including on list and leave replies; the caller uses its
-separate visible cursor for backfill (§15.23). An explicit channel leave MUST retire all open memberships for that
+private to the delivery authority, including on list and leave replies. Keep one position per
+source of durable posts at each transition (§15.23); the caller uses its separate visible cursor
+for backfill. An explicit channel leave MUST retire all open memberships for that
 channel owned by the authenticated principal, including earlier lifecycle rows, before closing the
 live subscription. The delivery service's `listMemberships` request MAY include a concrete channel
 or channel family in `channel` to discover those rows with their `lifecycleUid` and `generation`.
 Without `channel`, discovery remains lifecycle-exact. Each tombstone retains its generation guard.
 The durable backstop is at-least-once (within retention)
 for messages whose stream sequence is **> the member's join cursor and ≤ its leave cursor**, where each
-cursor is the CHAT frontier (the last sequence) captured at that transition; messages published before a
+cursor is the CHAT frontier captured at that transition for CHAT posts, or the corresponding
+private source frontier for scoped event posts (§15.23); messages published before a
 join or after a leave are not redelivered as durable and are reachable only via an ACL-bounded history
 read (within `allowSubscribe`). A rejoin takes a new join cursor, so messages published during the gap are not durably
 redelivered. A `durable` join is atomic across its two effects: the instance is durable-joined only
@@ -1514,7 +1516,9 @@ MUST answer 429 with the body `{code: "RATE_LIMITED", retryAfterSeconds, limit, 
 `retryAfterSeconds` is a positive integer and `limit` is `"actor"` or `"owner"` for the bucket that
 ran out, and a `Retry-After` header carrying the same number. It MUST NOT count that answer against
 a refused-exchange budget. A client that receives it SHOULD NOT exchange or connect as that actor
-again until those seconds have passed.
+again until those seconds have passed. In a space accepting §15 writes, only the authenticated
+one-use replacement after a recorded policy eviction has the §15.10 exception. A claimed
+principal name or ordinary client retry has none.
 
 **User-mode chat sessions.** The auth service is a minting authority for chat sessions only
 (§13.1). A signed-in human opens one with a fresh IdP proof and the SHA-256 of a holder secret the
@@ -6027,7 +6031,9 @@ and before its horizon, and the ceiling being minted is byte-identical to the re
 Otherwise it mints the credential without the listing rows.
 It never replaces a row, and it never refuses a credential for this reason. A client finds its
 listing generation by deriving the token from the credential its connection presented and reading
-the row; a credential that holds no grant for that read has no listing generation. An issued
+the row. In scoped discovery §15.16 permits a confined replacement for this read, bound to the
+same credential and generation. Without either authorized path a client cannot use a listing
+generation. Neither path is proof to a server that a future request used that connection. An issued
 credential MAY instead carry the `endpoints` request row on its own generation. Whether it does is
 fixed at its first issuance, so a renewal of a credential issued without it stays byte-identical.
 An issued credential without that row has no listing generation either. A client reports any
@@ -6472,8 +6478,9 @@ path and provider credentials in a client or sandbox are outside this consent co
 `EVP_<space>` stream. Their envelope retains the corresponding event channel name, and their
 AG-UI frame retains its thread, epoch and sequence. The rail carries only `TOOL_CALL_ARGS` and
 `TOOL_CALL_RESULT`. On authenticated spaces, an owner may read its own actors' payloads and an
-admin may read all payloads. Foreign access requires a concrete `events.<owner>.<actor>` read
-grant. Ordinary chat wildcards, including event-channel patterns, MUST NOT confer payload reads.
+admin may read all payloads while discovery is unscoped. In a scoped space the admin profile
+adds no payload access. Apply §15.22 to each live payload and §15.23 to each retained read.
+Foreign access requires a concrete `events.<owner>.<actor>` read grant. Ordinary chat wildcards, including event-channel patterns, MUST NOT confer payload reads.
 An open broker provides no such isolation. A writer may publish only its own principal's payloads.
 
 Publication is on by default where the connector maps payloads. Withholding MUST preserve the
@@ -6856,7 +6863,10 @@ A `manager-caller` view minted from an interactive row carries the Manager's `in
 `despawn`, `attach`, `input` and `interrupt` (§9), on its instance, the target owner pinned to the
 caller's own. An `agent` credential minted from one subscribes `chat.<owner>.*.events.<owner>.*`:
 every post a principal under its owner makes on the event channels (§13.19) of the agents under that
-owner. It also holds one create of its own `chathist_` reader with that filter. A view or credential
+owner in the stock binding. It also holds one create of its own `chathist_` reader with that filter. These are the
+stock rows: with scoped discovery on, §§15.22–15.24 separate ordinary posts, live event posts
+and trusted retained reads. An interactive credential has no visibility or `read` exception
+for event posts merely because it holds the old subscription. A view or credential
 minted from a `managed-agent` row, or with no kind, carries none of these rows from its kind, though
 its scope may grant some of the same commands (§9). A Manager still decides each call against its
 own records (§9), and bounds `inspect` and `ps` to the caller's owner unless the caller holds `admin`.
@@ -8778,7 +8788,10 @@ admitting a template launch.
 A deny on a live channel subject does not govern JetStream requests or deliveries on other subjects.
 The authority MUST compute the read decision for retained history, replay, mentions carrying
 content, and the durable backstop. Under §8 and Appendix B, a direct history read can keep a pinned
-single-filter create grant only if every channel in the filter is allowed. An exact forbid on a
+single-filter create grant only if every channel in the filter is allowed and the complete read,
+including already admitted fetches, is proved to confine its delivery destination (§15.10).
+Otherwise withdraw and fence the native path; serve it through a confined trusted reader or
+refuse the read. An exact forbid on a
 history create subject does not make a broader filter safe. Omit any overlapping create grant,
 issue provably disjoint grants if they suffice, or serve the read through a trusted history reader.
 That reader MUST choose concrete allowed channel filters, not read a broader filter and rely on a
@@ -8830,9 +8843,11 @@ releasing any credential for an affected principal under the new policy, the aut
 revoke superseded credentials at commit, verify eviction of their live connections (§13.1, §13.9),
 and complete both of these steps for affected reads:
 
-1. On a narrowing of channel read access, delete existing lifecycle-scoped `chathist_` consumers
-   on each channel stream the credential could use, and verify their absence. Reusing the consumer
-   name does not prove its filter changed.
+1. On a narrowing of channel read access, fence every affected reader on every issued profile,
+   including `chathist_`, observer and admin `hist_`, and plugin history readers. Delete affected
+   `chathist_` consumers and verify absence. For every reader verify that its old fetches,
+   admitted deliveries and reply destinations can no longer release forbidden records. Reusing a
+   name or changing a filter does not settle a pending delivery.
 2. Fence the existing lifecycle-scoped `dlv_` handoff and prevent new forbidden copies from entering
    it. Either remove forbidden copies by stream sequence through a trusted server-side operation
    and verify completion, or remove direct fetch authority for that handoff from every credential
@@ -9058,15 +9073,23 @@ of the subject's owner's and the space owner's writes first, then the rest in co
 principal has at most one queued reissue. It is computed against policy when it goes out, and a
 later change or the principal's own renewal replaces it. A write that only withdraws access, an
 unwritten loss and a change with no compiled effect MUST proceed whatever either count.
-Revocation and verified eviction (§15.5) never wait for a batch. A reissue that waits for a
-later batch takes effect no later than the subject's next scheduled renewal or wake, which
-issues against current policy under the client exchange rate limit. That renewal is the bound on
-every wait. The answer to a write whose reissue may wait MUST say that the change is committed
-and the latest time it takes effect. That time is the renewal time of the subject's current
-credential, which the authority recorded when it issued it. For an asleep or offline principal
-the answer says the change takes effect when it next connects. A reconnect that follows an
-eviction for a policy change spends the reissue budget and no connect bucket of §10. The
-authority recognizes it by the eviction it recorded for that principal. An unwritten loss that
+Revocation and verified eviction (§15.5) never wait for a batch. Record the live binding's
+scheduled renewal deadline at issuance and retain it across eviction. Report that time to the
+writer as the end of any authority-imposed wait; for an asleep or offline principal report its
+next connection. Schedule replacement early enough to meet the deadline. If relying on ordinary
+renewal, reserve capacity within both §10 limits; an ordinary 429 does not complete reissue or
+extend the deadline. For a live, available client confirm broker acceptance of current authority
+by that time. If the client, broker or enforcement is unavailable, report the unmet deadline and
+which enforcement remains unconfirmed. Never report a gain as usable before acceptance or let
+superseded access continue because the replacement failed.
+
+One authority-requested reconnect after policy eviction uses the charge already recorded at
+commit, not another member charge or an ordinary connect allowance. Bind it to the evicted
+credential, lifecycle, profile and designated replacement attempt. Atomically claim it before
+admitting its exchange or reconnect and carry that claim through the matching callout; it must
+not admit two connections. Concurrent ordinary connects and unrelated retries use §10. A lost
+response does not renew the exception. Reconcile the same attempt against accepted state or
+keep it unconfirmed. An unwritten loss that
 no member requested is charged to nobody, and an activation is charged under §15.12. Each
 follows a write or a lifecycle that the budget or the connect limits of §10 already bounded. In
 a space that accepts policy writes those connect limits MUST be enforced. The numbers are
@@ -9111,8 +9134,14 @@ An absent channel name that a rule already covers belongs in the decision now. A
 that can be listed MUST be compiled by omission even where a deny is smaller (§15.18).
 
 The precommit check MUST size the same credential the issuer would release. Held rows and pins
-are those of the last issuance under which a connection of that subject was accepted. An issuance
-record or an unaccepted release supplies neither. Use the following order. A group must fit in
+come from the broker-confirmed predecessor of the credential being replaced, within the same
+space, principal, lifecycle and profile. Order replacements within that lineage. Once a newer
+binding is accepted, an earlier release cannot become its successor. Fence late acceptance or
+keep issuance closed. Simultaneous independent connections keep their own accepted ceilings:
+do not union them or borrow held rows from a different predecessor. A first issuance with
+proved absence of a predecessor starts with no held rows. Unknown predecessor state is not a
+first issuance. Check all affected bindings
+before committing a write. An issuance record or an unaccepted release supplies no held rows. Use the following order. A group must fit in
 the room the preceding groups leave, in full. Do not select a subset by record or arrival order.
 
 1. Keep held rows that remain allowed, including still-eligible acting pins. Exclude rows a loss
@@ -9176,6 +9205,12 @@ charge. A mediated-only change costs nothing. Apply both of the following bounds
   MUST NOT cause refusal of a protective write. There is no aggregate rate bound on the reissues
   several members cause together.
 
+For a write newly allowing access, apply the outside-reach share and rate checks before commit
+as well as the §15.10 member-budget check. Failure of any applicable check stores nothing and
+incurs no charge. The §15.10 carry into a later window applies only to a write that passed these
+checks. Charge the accepted change once under each applicable bound; fulfilling its queued
+replacement does not charge it again.
+
 The numeric share, rate and window are not specified in this revision. Until they are,
 conformance checks only that each is finite and enforced. A refusal under either
 bound stores nothing and gives a generic reason, with no principal, rule or count the writer
@@ -9219,13 +9254,21 @@ What a person does by hand in their own terminal is outside this decision.
 
 A Manager attachment (§13.6) requires `message` for input and visibility of the agent for
 output. On loss of either, close the whole attachment and refuse pending redemptions before
-reporting the change applied. The Manager's `input` command also requires `message`.
+reporting the change applied. Manager `input` and `interrupt` require `message` to the actual
+target, including through `manager-caller`. The §13.2 `owner` and `any` request subjects carry
+only the target owner, not the actor or lifecycle. A trusted Manager checks the authenticated
+initiator and the verified target at dispatch, before it writes input or interrupts the process.
+If the deployment cannot enforce that check, withdraw and fence every covering request or
+attachment path before applying the restriction. Do not issue an actor pin on a request mode that carries no actor token. A separate caller-side `call` forbid still requires §15.20 enforcement.
 
 A relay MUST use the initiator recorded when work was admitted. A run's actor inherits the
 starter's forbids but gains none of the starter's access (pending owner decision 6, §15.9).
 Check a turn to an existing agent for the run's actor and that target before sending its notice
 and before handing over its brief. Recheck anything not yet released against current policy at
-release, even if the target pulls for it. A refused release MUST settle promptly through the
+release, even if the target pulls for it. Admission or storage of a first copy is not handoff
+or a correlated reply. If a forbid commits before handoff, withhold that copy; do not report
+it delivered. If a previous handoff is uncertain, apply §15.14 before reporting an outcome.
+A refused release MUST settle promptly through the
 existing outcome for the initiator (§15.14, pending owner decision 3), with a generic reason, no
 target or rule detail and no wake. Do not recall content already handed over.
 
@@ -9237,8 +9280,11 @@ path. A valid reply remains authorized under the original request's deadline and
 guarantees after a policy change. It does not require reverse `message` access. Reissue may
 still lose a reply in flight. A new direct message with `replyTo` requires a new decision.
 
-In a mediated space, the daemon MUST check each mention's sender, target and channel read
-before sending a directed copy or wake. A conforming client MUST wake on the daemon's notice
+In a mediated space, bind a mention's unique visible target and lifecycle at the original
+post's publish position (§4). Before a directed copy or wake, verify the sender's current reach
+to that same lifecycle and the target's current channel read. If publish-time resolution or
+the handoff binding cannot be proved, do not send a directed copy or wake. Never resolve a
+successor from the display name during delayed processing. The ambient post remains. A conforming client MUST wake on the daemon's notice
 only. The raw live post remains ambient, including for a target allowed to read it. Refusal
 produces the ordinary outcome for the directed part and leaves the post in place. The number
 of directed mentions per post MUST be bounded. A later revision specifies the common limit.
@@ -9454,12 +9500,19 @@ agents' events, the admin profile loses its read of every payload, and retained 
 pattern or of event channels go through the trusted reader. Explain that pre-switch posts a
 managed agent made under its own event name count as events, even if intended as ordinary posts.
 
-At commit, revoke every credential still carrying a withdrawn bulk read and verify eviction,
-without waiting for a batch (§15.5). Reconnect every principal in batches under the reissue
+At commit, revoke every credential still carrying a withdrawn read and verify eviction without
+waiting for a batch (§15.5). Include the raw account-info grant and any listing-generation
+bootstrap read that fails §15.10 destination confinement. A read of one's own accepted row
+is not an account-wide browse. Its key restriction does not by itself confine its reply.
+Before switching, provide a confined way for a supported client to obtain its own generation
+under §13.15, or refuse the switch. Fence outstanding reads and their old destinations. Reconnect every principal in batches under the reissue
 budget (§15.10). Remove every consumer those reads created,
 including presence and registry watches, or verify it cannot deliver to any destination a client
 still holds. Fence the old event publishers and history consumers (§15.22, §15.23). Report the
-switch applied only after the whole boundary is confirmed. Later hides reissue only viewers whose
+withdrawal applied only after the whole boundary is confirmed. Report a replacement separately
+as pending until its connection is accepted, or report verified disconnection rather than a
+successful reconnect. Retain the prior credential's recorded renewal deadline for that report
+(§15.10). Later hides reissue only viewers whose
 compiled rows change. Removing a hidden agent's event rows or a pin to a hidden person's session
 does not withdraw ordinary posts under their channel names.
 
@@ -9618,11 +9671,12 @@ Withdrawing a pin frees room for the entire waiting group if it now fits. Reach 
 starts only after accepted reissue.
 
 For example, a person's acting `owner` row for `turn` covers agents Blue and Green and the person's
-other session. The person forbids themselves to `message` agents under their owner except Blue.
+other session. The authenticated space owner writes a subject-side forbid on that person sending
+`message` to agents under the person's owner except Blue (§15.2).
 The forbid covers future agents. With the stock baseline and no other restrictions, replace the
 acting wildcard with a pinned `owner` row for Blue and one for each allowed session, including
 the other session. Issue no `turn` row to Green. The read-only `describe` wildcard stays. If the
-person later excepts Green too, the new acting pins for Green must pass the group check. Under a
+space owner later excepts Green too, the new acting pins for Green must pass the group check. Under a
 baseline that withheld `message`, the exception alone would not let the person act on Green.
 
 ### 15.20 Endpoint calls
@@ -9642,10 +9696,19 @@ registered instance. No instance row has an open instance position. Compile a ta
 with each authorized mode and target. An untargeted row does not cover it.
 
 Apply a `call` rule to every form the caller holds on both request rails (§13.2) and the
-journal submission rail (§13.20). A journal submission has no instance position. Refuse an
-instance pin for a journaled command. Do not widen it to the class. A rule change that alters
-the ceiling MUST produce a new listing generation, including where a caller can still use the
-legacy request rail. A new instance already reached through class rows changes no caller row.
+journal submission rail (§13.2, §13.4). A journal submission has no instance position. Refuse an
+instance pin for a journaled command. Do not widen it to the class. The append stores a submission;
+it is not the first canonical acceptance. Order that decision against policy commit. For an
+undecided original require both authorized submission and current permission at acceptance. A
+forbid committed first precludes acceptance. An existing durable decision stands: replay it under
+§13.4, without admitting a second effect. A separately governed later handoff still needs its own
+check. If the deployment cannot fence undecided submissions, do not enable the affected path.
+
+A changed ceiling requires a fresh listing generation and binding. Fence the superseded binding;
+do not overwrite §13.15's immutable accepted row or reuse its token for different rights. Use a
+new connection identity or credential as required for a fresh token, even where an application
+request still uses the legacy rail. A new instance already reached through class rows changes no
+caller row.
 
 A member may forbid their own agents from making calls on the subject side without service or
 operator authority, even for class-wide calls to a single-label endpoint. Enforce that forbid on
@@ -9681,7 +9744,7 @@ Only the publishing principal may publish as X, even among sessions of the same 
 | --- | --- | --- | --- |
 | Forbid or exception | Applies | Applies | Applies |
 | `discover` for lookup, listing or join | Discover the name | Discover the name and X | Discover the name and X |
-| Source of `read` | Any grant covering the name | A grant by name, or a covering pattern for a viewer under X's owner, or a person's session read of its own owner's agents (§13.21). Without scoped discovery, any covering pattern. | A grant by name, or a viewer under X's owner. Without scoped discovery, also the admin profile's payload read (§13.19). |
+| Source of `read` | Any grant covering the name | A grant by name, or a covering pattern for a viewer under X's owner, or a person's session read of its own owner's agents (§13.21). In scoped discovery each requires visibility of X and obeys the channel's read decision. Without scoped discovery, any covering pattern. | A grant by name, or a viewer under X's owner. Without scoped discovery, also the admin profile's payload read (§13.19). |
 | Source of `post` | Any grant covering the name | X, provided its `allowPublish` covers the name | X, provided its payload publication is not withheld |
 
 A grant by name resolves to the channel by ID or by tag after exceptions. An `all` selector on
@@ -9697,7 +9760,9 @@ covers. Transfer only the own-owner event cover and grants by name that the prin
 On the chat rail keep channel patterns over ordinary posts, including names of event shape. A
 person's session keeps its sender-bounded read of its own owner's ordinary posts under such
 names (§13.21). Its retained side is served under §15.23. This revision does not name the new
-event-post subject.
+event-post subject. Moving an event post to that rail preserves the channel's §4 delivery class,
+including its durable backstop for eligible members within retention. This does not turn a
+separate tool payload into a channel post.
 
 A payload-stream record is an event payload. On the scoped event-post rail only its publisher
 can write its events. For chat records under an event-shaped name, record the cutover position
@@ -9707,7 +9772,11 @@ sender to the principal in the name and resolve that sender by the committed lin
 stream incarnation and sequence. A match to a managed agent makes the record its event even if
 the agent intended an ordinary post. A person's session posting under its own name, or a different
 identified sender posting there, produces an ordinary record. Do not serve an unattributable
-record. A later holder inherits neither a predecessor's events nor its permanent-ID rules.
+record. Before cutover establish durable, verified publisher intervals for each affected source
+stream and incarnation, including historical CHAT events and EVP payloads. Retain them while any
+record or queued copy depends on them. A present alias link or a frontier from another stream
+cannot attribute an old record. Refuse an unprovable historical read. A later holder inherits
+neither a predecessor's events nor its permanent-ID rules.
 
 ### 15.23 Retained reads
 
@@ -9722,7 +9791,10 @@ Apply the name's `discover` decision first (§15.7). Never list a forbidden name
 the name if an ordinary channel is visible there or the present holder is visible, from that
 holder's activation, even before its first publication. A listed name need not have any readable
 records. A former holder's records alone do not list a name. A free alias and a hidden holder
-give the same answer for those records. They remain readable by name where allowed.
+give the same answer for those records. They remain readable by name where allowed. A requester
+need not find a name in a listing before asking for its history. Hold readable predecessor records
+fixed: returning them for a known name must not distinguish vacancy from a hidden successor.
+Do not enumerate that name, or report its present occupancy, because its history was readable.
 
 For a listed name compute counts, watermark, join position and backfill from just the ordinary
 records and present holder's records the viewer may read. Return one reader-issued cursor with
@@ -9734,9 +9806,11 @@ positions held fixed. The permitted observation of shared positions covers a cha
 record's own sequence; it does not permit a hidden-only source, count or watermark in the reply.
 
 At a scoped durable join the authority takes the private §7 membership frontier and the
-reader's visible backfill positions at the same join cut. The private CHAT frontier bounds
-which later posts enter the durable backstop. Never substitute a public position for it or
-return its raw value to the viewer. For example, if the last visible CHAT record is 10 and
+reader's visible backfill positions at the same join cut. Capture a private frontier for each
+source of durable posts, including CHAT and the scoped event-post rail. Capture corresponding
+frontiers at leave. Apply the §7 membership interval to each post only within its source and
+incarnation. Never use a CHAT sequence to order a post from another stream, substitute a public
+position for a private frontier, or return the raw private frontier to the viewer. For example, if the last visible CHAT record is 10 and
 hidden record 11 is the frontier at join, backfill reports 10 and durable inclusion starts
 after 11. If the common cut cannot be established, do not report the durable join as established.
 
@@ -9746,9 +9820,12 @@ To serve a retained record, including a queued copy, the trusted reader MUST ver
    record's stream incarnation and sequence, including while the alias is free.
 2. The entitlement of the credential under which this viewer's connection was last accepted
    allows the record. The authority retains that credential's policy revision and issuance
-   ceiling. The revision preserves every decision input, including tag assignments and their
-   writers, lineage and publisher bindings. Evaluate with those inputs, not today's holder or
-   tags. A recorded mint, an unaccepted credential and the launch ceiling alone do not suffice.
+   ceiling. The revision preserves the authority inputs at acceptance, including tag assignments and their
+   writers, lineage and the scope of any future cover. Supply the record's independently verified
+   original publisher (step 1) as the target of that fixed entitlement, even for a record created
+   later. An accepted cover proved to include that later publisher suffices if current policy
+   also permits the read. Do not import a later grant, tag, or alias occupant to turn an old
+   denial or missing proof into permission. A recorded mint, an unaccepted credential and the launch ceiling alone do not suffice.
 
 A loss binds from commit. A gain that changes a live row arrives with the accepted reissue.
 A retained-only gain reissues nobody. If the accepted entitlement already allowed the record,
@@ -9764,7 +9841,7 @@ predecessor's events by acquiring a live grant on the current holder.
 On direct-message intake use alias patterns over an owner or kind, never a compiled grant naming
 one recipient (pending owner decision 3, §15.14). Resolve messages by original position
 (§15.14). On a scoped live event or payload rail, a grant by name follows the alias. For an
-own-owner pattern, deny a hidden publisher inside the pattern only if every later publisher
+own-owner pattern, including the interactive session's cover of event posts, deny a hidden publisher inside the pattern only if every later publisher
 would be allowed. Otherwise replace the pattern with rows naming the eligible publishers, as
 when a tag or owner forbid can reach future publishers or a closed baseline does not grant them
 access. Lower a `read` forbid inside an event pattern on the same terms. These exact event rows
@@ -9935,7 +10012,7 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   `P.epe.*.*.*.goal.<owner>.<actor>.<uid>.>`; the live tail of watch, granted per
   capability, none by default
 - `P.chat.*.*.<ch>` for every `allowSubscribe` channel, the **live read boundary**: native core-sub join/leave is a `sub.allow`-bounded subscribe to this subject (wildcard sender owner+actor), so an agent whose ACL permits a channel joins it alone with no manager. Wildcards preserved (e.g. `P.chat.*.*.team.>` for `allowSubscribe: team.>`); a `team.>` grant matches strictly deeper channels, not the bare `team`; a `>` grant is read-all chat in the space on credential compromise
-- from an `interactive` row (§13.21): `P.chat.<owner>.*.events.<owner>.*`, the live event channels of the agents under its owner
+- from an `interactive` row (§13.21): `P.chat.<owner>.*.events.<owner>.*`, its stock live read of the event channels of agents under its owner. At the scoped switch this chat filter carries only eligible ordinary posts; live event rows require §§15.22 and 15.24.
 
 `pub.allow`:
 
@@ -9952,7 +10029,9 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   profile hold no principal-route row; the static `agent-caller` profile (below) holds the caller rows
 - with a listing generation `<g>` (§13.15): `P.ep.v1.one.registry.endpoints.<owner>.<actor>.<uid>.<g>.*`
   and `$JS.API.DIRECT.GET.KV_cotal_accepted_<space>.$KV.cotal_accepted_<space>.accepted.v1.<token>`,
-  the listing's own accepted row and no other
+  the listing's own accepted row and no other. In scoped discovery use the direct read only if
+  its destination is confined under §15.10; otherwise withdraw it and use the confined bootstrap
+  required by §15.16.
 - endpoint request forms per minted capability (§13.9): every agent gets the baseline set
   (`describe` on all endpoints; the delivery endpoint's durable join/leave/list commands;
   self-targeted manager commands with authz-mode `self`, including `run-answer`, which the manager
@@ -9974,8 +10053,8 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   own subscription, never a caller-chosen subject)
 - `$JS.API.INFO` without scoped discovery. With scoped discovery on, remove this grant from the profile (§15.17).
 - `$JS.API.STREAM.INFO.<CHAT|KV|CHKV|DLVKV>`: CHAT plus the world-readable presence/registry/lease KVs only; **not** DM/DLV/EPC (an agent reaches those by name — its own pre-created `dmD`/`dlvD`, or a subject-scoped `DIRECT.GET` on EPC — and `subjects_filter` is a request-body field, so INFO there would only leak inbox/delivery subject metadata). `TASK` rides the `role` gate below, not this row. With scoped discovery on, withdraw `STREAM.INFO.<CHAT>` as well as the raw presence and registry info rows. The caller obtains visible counts and join positions through `channels` (§15.17).
-- `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.*.*.<ch>>` for every `allowSubscribe` channel (history reads; the single filter the server pins to the body, the agent's only CHAT consumer create. The live tail is the core `sub.allow` subscription above, not a JetStream consumer)
-- from an `interactive` row (§13.21): `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.<owner>.*.events.<owner>.*>`, its one history read of the event channels of the agents under its owner
+- `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.*.*.<ch>>` for every `allowSubscribe` channel (stock history reads; the server pins the single filter). Where §15.4 applies, keep this grant only with proved filter and destination confinement (§15.10). The live tail is a core subscription.
+- from an `interactive` row (§13.21): `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.<owner>.*.events.<owner>.*>`, its stock history read of the event channels of the agents under its owner. Withdraw this native create at the scoped switch and fence its consumer; use §15.23 instead.
 - `$JS.API.CONSUMER.INFO.<CHAT>.<chatHistD>`
 - `$JS.API.CONSUMER.MSG.NEXT.<CHAT>.<chatHistD>`
 - `$JS.API.CONSUMER.DELETE.<CHAT>.<chatHistD>`
