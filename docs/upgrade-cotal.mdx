@@ -38,7 +38,9 @@ The original shared seed and extension folders remain for legacy processes.
 The first installed reconciliation also selects a separate prefix. A Manager started from another
 copy keeps launching with its original connector generation until it is restarted.
 On macOS and Linux, a hosted Manager running from a retained copy of the desktop app uses the
-connector set for that app installation and release.
+connector set for that app installation and release. If the set is missing or lists connectors
+from another release, the background service reports the refusal and leaves the Manager stopped.
+Choose Repair in Background service to set up the app's connectors and start the space again.
 
 ## Execution generations
 
