@@ -25,6 +25,11 @@ becomes usable without a manual reconnect. Recovery spends the original invocati
 waits for other invocations to finish setup and receive their command answers before replacing the
 connection. Accepted goals keep following outside this barrier. Calls arriving during a rebuild
 wait within their own deadline and can be cancelled before publication. A second refusal stands.
+An `invokeService` call that names no instance and ends `unavailable` marked `not-executed` drops its
+cached handle, resolves again and calls once more within the same deadline, so a client keeps working
+after its instance is replaced. A second `unavailable` stands. If the second call is refused by the broker
+with `permission-denied` marked `not-executed`, the rebuild above runs once on what is left of the deadline.
+Calls that name an instance do not retry on `unavailable`.
 Responder refusals and calls whose outcome is `executed` or `unknown` do not trigger recovery.
 Low-level `invokeCommand` callers own their connection and must reconnect themselves after a late grant.
 The callout rechecks grantee lifecycle, named ancestor grants, current name, assignment, root, activation,

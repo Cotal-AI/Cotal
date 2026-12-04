@@ -16,16 +16,16 @@
  * Run: pnpm smoke:ep-serve   (needs nats-server on PATH; part of smoke:ci)
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
-  isReachable, EpEnvelopeError, registryReadFailed, unansweredRequest,
+  CotalEndpoint, isReachable, EpEnvelopeError, registryReadFailed, unansweredRequest,
   openRecordsBucket,
   parseServiceSpec, parseServiceStatus, assertServiceNameAuthority,
-  registerServiceInstance, writeServiceStatus, freezeExpectedSet,
+  registerServiceInstance, deregisterServiceInstance, writeServiceStatus, freezeExpectedSet,
   registrationReconciler, serviceEpochReader,
   epCallService, epScatterService, epScatter,
   authorizeServeGrant, assertServeGrantAuthorized,
@@ -34,6 +34,8 @@ import {
   compileContract, contractDigest, VOID_SCHEMA,
   parseClusterDocument, verifyClusterManifest, verifyClusterRoot,
   epRequestSubject, epCallerReplyFilter, parseEpSubject, recordSpecKey, recordStatusKey, RECORD_KINDS,
+  epCallerGrantRows, ensureContractStore, epcStreamName, contractStoreContext, publishContractArtifact,
+  contractArtifactCanonicalBytes, singleDocumentClosure,
   type ServiceSpec, type ServiceNameAuthority, type EpCaller, type EndpointReply,
   type EpCommandDef, type DescribeAnswer, type EpServeGrant, type CompiledContract,
   type EpIssuanceBarrier, type EpVerbOp,
@@ -72,14 +74,23 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const SPACE = "epserve";
 const IID_A = "a".repeat(26);
 const IID_B = "b".repeat(26);
+const IID_C = "g".repeat(26);
+const IID_D = "h".repeat(26);
+const IID_E = "i".repeat(26);
+const IID_F = "j".repeat(26);
+const IID_G = "k".repeat(26);
+const IID_H = "m".repeat(26);
+const IID_I = "n".repeat(26);
 const UID = "c".repeat(26);
 const T_UID = "d".repeat(26);
 const OTHER_UID = "e".repeat(26);
 const caller: EpCaller = { owner: "u_abc", actor: "worker", uid: UID };
 
 // Real §13.7 contracts: the closure digests ARE the pinned op digests.
-const argsContract = compileContract({ root: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false } });
-const outContract = compileContract({ root: { type: "object", properties: { which: { type: "string" } }, required: ["which"], additionalProperties: false } });
+const argsRoot = { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false };
+const outRoot = { type: "object", properties: { which: { type: "string" } }, required: ["which"], additionalProperties: false };
+const argsContract = compileContract({ root: argsRoot });
+const outContract = compileContract({ root: outRoot });
 const voidContract = compileContract({ root: VOID_SCHEMA });
 // A REAL compiled output contract that is legitimately slow on a large payload: 8 pattern
 // properties x 400k items decisively exceeds the fixed 10ms §13.8 budget (measured 112-150ms),
@@ -267,15 +278,39 @@ const freezeErr = async (jsmStub: unknown): Promise<{ code?: string; message: st
 
 // ── live broker ──
 const PORT = await pickFreePort();
+const servers = `nats://127.0.0.1:${PORT}`;
 const sd = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-const broker = spawn("nats-server", ["-js", "-sd", sd, "-p", String(PORT), "-a", "127.0.0.1"], { stdio: "ignore" });
+const confPath = join(sd, "server.conf");
+const replacementCaller = { ...caller, actor: "replacement_caller" };
+const replacementEndpoint = "replacement";
+function writeBrokerConfig(instances: string[]): void {
+  const rows = epCallerGrantRows(SPACE, [
+    { endpoint: replacementEndpoint, command: "describe" },
+    ...instances.flatMap(instanceId => ["describe", "poke"].map(command => ({ endpoint: replacementEndpoint, command, instanceId, instanceOnly: true }))),
+  ], replacementCaller);
+  writeFileSync(confPath, `listen: 127.0.0.1:${PORT}
+jetstream { store_dir: ${JSON.stringify(sd)} }
+authorization { users: [
+  { user: fixture, password: fixture },
+  { user: caller, password: caller, permissions: {
+    publish: ${JSON.stringify([...rows.pub, `$JS.API.DIRECT.GET.${epcStreamName(SPACE)}.>`])},
+    subscribe: ${JSON.stringify([...rows.sub, "_INBOX_replacement_caller.>"])}
+  } }
+] }
+`);
+}
+const heldInstances = [IID_A, IID_C, IID_D, IID_E, IID_F, IID_G, IID_H, IID_I];
+writeBrokerConfig(heldInstances);
+const broker = spawn("nats-server", ["-c", confPath], { stdio: ["ignore", "ignore", "pipe"] });
+broker.stderr.resume();
 const releaseBroker = teardownOnSignal(broker, sd);
+const connectFixture = () => connect({ servers, user: "fixture", pass: "fixture" });
 
 try {
   let up = false;
   for (let i = 0; i < 50 && !up; i++) { up = await isReachable(`nats://127.0.0.1:${PORT}`); if (!up) await wait(100); }
   if (!up) throw new Error("broker did not come up");
-  const nc = await connect({ servers: `nats://127.0.0.1:${PORT}` });
+  const nc = await connectFixture();
 
   // ---- registry over the records KV ----
   const kv = await openRecordsBucket(nc, SPACE, { create: true });
@@ -1038,7 +1073,7 @@ try {
   // and a connection that closes mid-drain strands that PONG (close() rejects no pending flush), so a
   // stop() racing the connection's close must settle on the close, with its in-flight handlers.
   {
-    const nc2 = await connect({ servers: `nats://127.0.0.1:${PORT}` });
+    const nc2 = await connectFixture();
     const srvMid = serveEndpoint(nc2, SPACE, grantD, fullDefs(), { public: true });
     await nc2.flush();
     const t0 = Date.now();
@@ -1047,12 +1082,144 @@ try {
     const outcome = await Promise.race([stopping, wait(3000).then(() => "hung" as const)]);
     c("stop() settles when the connection closes mid-drain, without waiting for a PONG that never comes",
       outcome === "stopped" && Date.now() - t0 < 3000, JSON.stringify({ outcome, ms: Date.now() - t0 }));
-    const nc3 = await connect({ servers: `nats://127.0.0.1:${PORT}` });
+    const nc3 = await connectFixture();
     const srvGone = serveEndpoint(nc3, SPACE, grantD, fullDefs(), { public: true });
     await nc3.flush();
     await nc3.close();
     const afterClose = await Promise.race([srvGone.stop().then(() => "stopped" as const, (e: Error) => `rejected: ${e.message}`), wait(3000).then(() => "hung" as const)]);
     c("stop() on an already-closed connection settles at once", afterClose === "stopped", afterClose);
+  }
+
+  const input = singleDocumentClosure(argsRoot);
+  const output = singleDocumentClosure(outRoot);
+  const replacementDoc = { urn: "ai.cotal.replacement", revision: 1, attributes: [], events: [], commands: [cmd("poke")] };
+  await ensureContractStore(jsm, SPACE);
+  const contractStore = await contractStoreContext(nc, SPACE);
+  for (const artifact of [input.manifest, argsRoot, output.manifest, outRoot, replacementDoc])
+    await publishContractArtifact(contractStore, contractArtifactCanonicalBytes(artifact));
+  const replacementDigest = register(replacementDoc);
+  await publishContractArtifact(contractStore, contractArtifactCanonicalBytes(store.get(replacementDigest)));
+  const replacementSpec: ServiceSpec = { ...spec, endpoint: replacementEndpoint, clusterDigests: [replacementDigest] };
+  const executions: string[] = [];
+  const startInstance = async (instanceId: string) => {
+    const registration = await reg(kv, { spec: replacementSpec, instanceId, registrant: asOp, authority });
+    const readProcessEpoch = () => gateStates.get(`${replacementEndpoint}/${instanceId}`)!.coord().processEpoch;
+    const epoch = readProcessEpoch();
+    const grant = await authorizeServeGrant(kv, { space: SPACE, endpoint: replacementEndpoint, instanceId, epoch,
+      holder: asOp, authority, readProcessEpoch, readClusterArtifact });
+    const serving = serveEndpoint(nc, SPACE, grant, [def("poke", { handler: () => {
+      executions.push(instanceId);
+      return { which: instanceId };
+    } })], { public: true });
+    await nc.flush();
+    await writeServiceStatus(kv, { endpoint: replacementEndpoint, instanceId, epoch, readProcessEpoch,
+      status: { epoch, state: SERVICE_READY, observedSpecRevision: registration.registrationRevision } });
+    return { serving, registration };
+  };
+  const reloadBroker = () => {
+    const reloaded = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("broker did not reload its configuration")), 3000);
+      let log = "";
+      broker.stderr.on("data", (chunk: Buffer) => {
+        log += chunk.toString();
+        if (log.includes("Reloaded server configuration")) { clearTimeout(timer); resolve(); }
+      });
+    });
+    broker.kill("SIGHUP");
+    return reloaded;
+  };
+  const verdict = (r: unknown) => r instanceof EpEnvelopeError ? `${r.code} (${r.outcome}): ${r.message}` : r instanceof Error ? r.message : "ok";
+  // A caller that may reach only instance commands calls without naming one, its instance is retired
+  // and another takes its place. `to` is already permitted unless `reload` adds it on the live
+  // connection; `gapMs` starts `to` that long after the call that follows the retirement.
+  const swap = async (label: string, o: { from: string; to: string; reload?: boolean; gapMs?: number }) => {
+    executions.length = 0;
+    const old = await startInstance(o.from);
+    let dials = 0;
+    const ep = new CotalEndpoint({ servers, space: SPACE, user: "caller", pass: "caller",
+      card: { name: replacementCaller.actor, id: replacementCaller.actor, owner: replacementCaller.owner, kind: "endpoint" },
+      lifecycleUid: replacementCaller.uid, consume: false, registerPresence: false, watchPresence: false,
+      onConnection: () => { dials++; } });
+    ep.on("error", () => {});
+    let successor: Awaited<ReturnType<typeof startInstance>> | undefined;
+    try {
+      await ep.start();
+      const invoke = () => ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs: 3000 }).catch((e: unknown) => e);
+      const ranOn = (r: unknown) => !(r instanceof Error) && (r as { reply: { ok: boolean } }).reply.ok;
+      c(`${label}: an unaddressed call executes on ${o.from}`, ranOn(await invoke()) && executions.join() === o.from);
+      await old.serving.stop();
+      const retired = await deregisterServiceInstance(kv, { endpoint: replacementEndpoint, instanceId: o.from,
+        registrationRevision: old.registration.registrationRevision,
+        observeGeneration: () => gateStates.get(`${replacementEndpoint}/${o.from}`)!.coord().generation });
+      c(`${label}: ${o.from} is removed from the registry`, retired.removed, retired);
+      const starting = o.gapMs === undefined
+        ? startInstance(o.to).then((s) => { successor = s; })
+        : wait(o.gapMs).then(() => startInstance(o.to)).then((s) => { successor = s; });
+      if (o.gapMs === undefined) await starting;
+      if (o.reload) { writeBrokerConfig([...heldInstances, o.to]); await reloadBroker(); }
+      const gap = await invoke();
+      await starting;
+      console.log(`  · ${label}: the call after the retirement: ${verdict(gap)}`);
+      const next = await invoke();
+      c(`${label}: with ${o.to} serving, the next unaddressed call reaches it on the same connection`,
+        ranOn(next) && executions[executions.length - 1] === o.to && dials === 1, verdict(next));
+      if (o.gapMs === undefined) {
+        c(`${label}: the call after the retirement reached ${o.to}`, ranOn(gap), verdict(gap));
+        const again = await invoke();
+        c(`${label}: and so does the one after it`, ranOn(again) && executions[executions.length - 1] === o.to, verdict(again));
+      }
+      const named = await ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs: 2000, instanceId: o.to })
+        .then((answer) => answer.reply, (e: unknown) => e);
+      c(`${label}: control: a call naming ${o.to} is permitted and reaches it`,
+        !(named instanceof Error) && (named as { ok: boolean }).ok, verdict(named));
+    } finally {
+      await successor?.serving.stop();
+      await ep.stop();
+    }
+  };
+  await swap("reload", { from: IID_A, to: IID_B, reload: true });
+  await swap("granted", { from: IID_C, to: IID_D });
+  await swap("gap", { from: IID_E, to: IID_F, gapMs: 400 });
+
+  // Every instance is retired. The call must end inside its deadline without running anything, and the
+  // handle it leaves must not stay cached: a successor that starts later is reached on the same connection.
+  {
+    executions.length = 0;
+    const ep = new CotalEndpoint({ servers, space: SPACE, user: "caller", pass: "caller",
+      card: { name: replacementCaller.actor, id: replacementCaller.actor, owner: replacementCaller.owner, kind: "endpoint" },
+      lifecycleUid: replacementCaller.uid, consume: false, registerPresence: false, watchPresence: false });
+    ep.on("error", () => {});
+    const retire = async (instance: Awaited<ReturnType<typeof startInstance>>, instanceId: string) => {
+      await instance.serving.stop();
+      await deregisterServiceInstance(kv, { endpoint: replacementEndpoint, instanceId,
+        registrationRevision: instance.registration.registrationRevision,
+        observeGeneration: () => gateStates.get(`${replacementEndpoint}/${instanceId}`)!.coord().generation });
+    };
+    let successor: Awaited<ReturnType<typeof startInstance>> | undefined;
+    try {
+      await ep.start();
+      const deadlineMs = 1500;
+      const call = () => ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs }).catch((e: unknown) => e);
+      const first = await startInstance(IID_G);
+      const second = await startInstance(IID_H);
+      c("none: an unaddressed call runs on a live instance", !((await call()) instanceof Error) && executions.length === 1);
+      await retire(first, IID_G);
+      await retire(second, IID_H);
+      const ran = executions.length;
+      const started = Date.now();
+      const none = await call();
+      const took = Date.now() - started;
+      console.log(`  · none: with every instance retired: ${verdict(none)} after ${took}ms`);
+      c("none: with every instance retired the call fails inside its deadline, says nobody answered, and runs nothing",
+        none instanceof EpEnvelopeError && unansweredRequest(none) && took < deadlineMs + 500 && executions.length === ran, verdict(none));
+      successor = await startInstance(IID_I);
+      const later = await call();
+      c("none: a later call, once a new instance serves, reaches it (no dead handle was left cached)",
+        !(later instanceof Error) && executions[executions.length - 1] === IID_I, verdict(later));
+    } finally {
+      await successor?.serving.stop();
+      await ep.stop();
+    }
   }
 
   await replySub.drain();
