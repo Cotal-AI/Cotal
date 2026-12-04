@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, withDeadline } from "@cotal-ai/smoke-kit";
-import { CotalEndpoint, DEV_OWNER, dmDurable, dmStream, mintLifecycleUid, type Delivery } from "../src/index.js";
+import { CotalEndpoint, DEV_OWNER, dmDurable, dmStream, mintLifecycleUid, type CotalMessage, type Delivery } from "../src/index.js";
 import { dmDurableConfig, spaceMessageStreamConfigs } from "../src/streams.js";
 
 const { check, finish } = createSuite();
@@ -86,7 +86,7 @@ try {
   const waking = new CotalEndpoint({ ...opts, initialDmBatch: 32 });
   endpoints.push(waking);
   const received = new Map<string, number[]>();
-  waking.on("message", (message, delivery) => {
+  waking.on("message", (message: CotalMessage, delivery: Delivery) => {
     const text = message.parts.find((part) => part.kind === "text")?.text ?? "";
     const attempts = received.get(text) ?? [];
     attempts.push(delivery.redelivery!.deliveryCount);
@@ -114,7 +114,7 @@ try {
     const short = new CotalEndpoint({ ...opts, initialDmBatch: 32 });
     endpoints.push(short);
     const texts: string[] = [];
-    short.on("message", (message, delivery) => {
+    short.on("message", (message: CotalMessage, delivery: Delivery) => {
       texts.push(message.parts.find((part) => part.kind === "text")?.text ?? "");
       delivery.ack();
     });

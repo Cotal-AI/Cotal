@@ -29,6 +29,7 @@ import {
   isReachable,
   mintLifecycleUid,
   presenceBucket,
+  type CotalMessage,
   type ControlEndpoint,
 } from "@cotal-ai/core";
 import {
@@ -465,7 +466,7 @@ try {
   // Hold one more real delivery than the inbox cap, then simulate the successor's pull.
   const texts = Array.from({ length: MAX_INBOX + 1 }, (_, index) => `dm-while-quiesced-${index}`);
   const held = new Set<string>();
-  receiver.ep.on("message", (message) => {
+  receiver.ep.on("message", (message: CotalMessage) => {
     const text = message.parts.find((part) => part.kind === "text")?.text;
     if (text?.startsWith("dm-while-quiesced-")) held.add(text);
   });
