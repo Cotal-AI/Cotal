@@ -1139,7 +1139,7 @@ try {
       const sameLifecycle = rebootRecord?.agent.identity.lifecycleUid === (crashSpawn.data as { lifecycleUid?: string })?.lifecycleUid;
       const retry = await mgr.wake("crash-seat");
       const despawn = await mgr["opStop"]({ name: "crash-seat" }, "operator", true);
-    check("Blocker P0: crash after placement before proof, reboot preserves single-writer custody",
+      check("Blocker P0: crash after placement before proof, reboot preserves single-writer custody",
         transitionRecorded && sameLifecycle && !liveSlot && keeperCount === 0 && originalProcess === 1 &&
           !retry.ok && retry.code === "OPERATION_UNKNOWN" && !despawn.ok && despawn.code === "OPERATION_UNKNOWN",
         { transitionRecorded, sameLifecycle, liveSlot, keeperCount, originalProcess, retry, despawn });
