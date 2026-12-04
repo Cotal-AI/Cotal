@@ -916,13 +916,15 @@ export async function writeServiceStatus(
     throw new EpEnvelopeError("failed-precondition", `status write for "${args.endpoint}/${args.instanceId}" has no registered spec; writing it would create the torn record state readers reject (SPEC 13.4)`);
   if (status.observedSpecRevision > specEntry.revision)
     throw new EpEnvelopeError("failed-precondition", `observedSpecRevision ${status.observedSpecRevision} runs AHEAD of the spec revision ${specEntry.revision}; a status can only observe a registration that exists (SPEC 13.4)`);
+  const key = recordStatusKey(RECORD_KINDS.svc, [args.endpoint, iId]);
+  const stored = await kv.get(key);
+  // Pin the status CAS before the gate check. A deregistration tombstone that lands after
+  // the gate check must win over the old ready writer, not become that writer's CAS base.
   const current = await args.readProcessEpoch();
   if (!Number.isSafeInteger(current) || current < 0)
     throw new EpEnvelopeError("internal", `the authoritative mapping read returned ${JSON.stringify(current)}, not an unsigned processEpoch`);
   if (args.epoch !== current)
     throw new EpEnvelopeError("expired", `status write from epoch ${args.epoch} is not the authoritative mapping's current processEpoch ${current}; stored-status monotonicity alone is insufficient during takeover (SPEC 13.9)`);
-  const key = recordStatusKey(RECORD_KINDS.svc, [args.endpoint, iId]);
-  const stored = await kv.get(key);
   if (args.expectedStatusRevision !== undefined) {
     if (!Number.isSafeInteger(args.expectedStatusRevision) || args.expectedStatusRevision < 0)
       throw new EpEnvelopeError("internal", `expectedStatusRevision ${String(args.expectedStatusRevision)} is not an unsigned integer`);
@@ -1241,4 +1243,3 @@ export function serviceEpochReader(jsm: JetStreamManager, space: string, endpoin
     return parseServiceStatus(rec.value).epoch;
   };
 }
-

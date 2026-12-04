@@ -84,7 +84,7 @@ async function runAccountSpaceIntent(
   if (context.state.mode === "sign-in-required") throw new Error("Sign in again before changing this computer's spaces.");
   if (context.state.hostSupport !== "supported") throw new Error("The account host is unavailable. Check your connection and try again.");
   const machineId = observedComputerId(home, account, observe);
-  await writeAccountSpaceIntent(home, account, machineId, entry.catalogId, enabled, context, abortSignal, { requireSignIn });
+  await writeAccountSpaceIntent(home, account, machineId, entry.catalogId, enabled, AbortSignal.any([abortSignal, context.abort.signal]), reason => requireSignIn(context, reason));
   if (enabled) reconciler.localAddition(space);
   delete context.etag;
   await settlePoll(account.ownerKey);

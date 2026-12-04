@@ -139,10 +139,10 @@ if (process.argv[2] === "--old-endpoint") {
     const record = join(dirname(intent), "service-connect.json");
     mkdirSync(record, { mode: 0o700 });
     const incomplete = await uninstall();
-    assert.equal(incomplete.code, 3, incomplete.output);
+    assert.equal(incomplete.code, 4, incomplete.output);
     const incompleteError = JSON.parse(incomplete.output).error;
-    assert.equal(incompleteError?.code, "OPERATION_UNKNOWN");
-    assert.match(incompleteError?.message, /removing local service credentials and identity records failed/);
+    assert.equal(incompleteError?.code, "OPERATION_PARTIAL");
+    assert.match(incompleteError?.message, /Could not finish removing local service records for: "compat"/);
     for (const file of [record, intent, receipt, unitPath]) assert.ok(existsSync(file), `${file} retained`);
     assert.ok(child.exitCode !== null || child.signalCode !== null, "acknowledged shutdown reaped owned endpoint before record cleanup failed");
     assert.ok(readFileSync(nativeLog, "utf8") === nativeStop, "only the owned native service was stopped and disabled before record cleanup failed");
@@ -165,10 +165,8 @@ if (process.argv[2] === "--old-endpoint") {
     const scoped = (remedy: string | undefined) => remedy?.includes(status) === true;
     const safeRetry = (remedy: string | undefined) => remedy?.includes("the native service for that daemon") === true &&
       remedy.includes("retry the original uninstall command only if removal is still needed") && !remedy.includes("`cotal daemon uninstall");
-    assert.deepEqual({
-      shutdownScope: scoped(refusedError.remedy), recordScope: scoped(incompleteError.remedy),
-      shutdownRetry: safeRetry(refusedError.remedy), recordRetry: safeRetry(incompleteError.remedy),
-    }, { shutdownScope: true, recordScope: true, shutdownRetry: true, recordRetry: true }, "both uninstall refusals inspect the selected daemon before retrying the original command");
+    assert.ok(scoped(refusedError.remedy) && safeRetry(refusedError.remedy), "shutdown uncertainty inspects the selected daemon before retrying the original command");
+    assert.match(incompleteError.message, /Retry removal after resolving these spaces/);
     console.log("  ✓ uninstall uncertainty advice preserves the selected daemon and original invocation");
     console.log("daemon-compat: passed (protocol fixture, not historical baseline proof)");
   } finally {

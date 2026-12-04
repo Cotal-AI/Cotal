@@ -255,6 +255,7 @@ export { createToolResultConsentSigner, makeToolResultConsentRecorder, parseTool
 export { createToolResultRevocationCustody, recordToolResultRevocation, snapshotToolResultRevocations, consumeToolResultSnapshot, requireToolResultClockPrerequisite, type ToolResultRevocationCustody, type ToolResultSnapshotWitness, type ToolResultSnapshotRequest } from "./tool-result-prerequisites.js";
 
 export * from "./service-host-contract.js";
+export { disconnectOwnedServiceEndpoint } from "./service-host-client.js";
 
 export { SERVICE_RENEWAL_TYP, validateServiceRenewalProof, type ServiceRenewalClaims, type ValidatedServiceRenewal } from "./service-renewal.js";
 export { withIdpSessionDir, withRemoteExchangeRetry } from "./session-context.js";

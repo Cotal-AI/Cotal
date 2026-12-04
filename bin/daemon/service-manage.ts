@@ -491,6 +491,7 @@ async function removeChecked(paths: DaemonPaths, home: string | undefined, opts:
     const removed = await applyUninstall(paths, home, true);
     return { state: removed.state, unit: removed.unit };
   } catch (error) {
+    if (isCommandFailure(error) && error.native?.code === "UNINSTALL_CLEANUP_INCOMPLETE") throw error;
     const after = await servicePortrait(paths, home, opts);
     if (after.availability === "absent") return { state: "removed" as const };
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service could not be removed.", { native: { code: "REMOVE_FAILED" }, cause: error });

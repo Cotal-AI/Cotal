@@ -82,19 +82,27 @@ export function servicePortraitCopy(portrait: ServicePortrait): { line: string; 
 }
 
 export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix } {
-  if (native === "AGENTS_UNREADABLE" || native === "LIFECYCLE_BLOCKED") return { label: "Check again", fix: "check" };
+  if (native === "AGENTS_UNREADABLE" || native === "LIFECYCLE_BLOCKED" || native === "UNINSTALL_CLEANUP_INCOMPLETE") return { label: "Check again", fix: "check" };
   if (native === "RESTART_STOPPED") return { label: "Start service", fix: "start" };
   if (native === "SERVICE_ABSENT") return { label: "Set up again", fix: "setup" };
   return { label: "Repair", fix: "repair" };
 }
 
 export function serviceSentence(error: unknown, fallback: string): string {
+  if (error instanceof DaemonRefusal && error.native === "UNINSTALL_CLEANUP_INCOMPLETE" && error.detail) {
+    const names = (value: unknown) => Array.isArray(value) ? value.filter(shownLabel).join(", ") : "";
+    const pending = names(error.detail.pending), local = names(error.detail.localFailures);
+    if (pending || local) return ["The background service stopped.",
+      pending && `Could not confirm disconnection from ${pending}. Check Computers in the dashboard for those spaces and remove this computer if it is still listed.`,
+      local && `Could not finish removing local service records for ${local}.`,
+      "Retry removal after resolving these spaces."].filter(Boolean).join(" ");
+  }
   return error instanceof DaemonRefusal && !forTerminal(error.message) ? error.message : fallback;
 }
 
 const ASK = {
   restart: { title: "Restart the background service?", copy: "These agents stop, and you'll need to start them again:", confirm: "Restart" },
-  "remove-service": { title: "Remove the background service?", copy: "The background service and the agents it runs on this computer stop. The app and Cotal in the terminal stay available. Agents on other computers keep running. Your sign-in and spaces stay in Cotal. After Set up again, you can reconnect this computer to your spaces.", confirm: "Remove" },
+  "remove-service": { title: "Remove the background service?", copy: "The background service and the agents it runs on this computer stop. Cotal disconnects this computer from its spaces. The app and Cotal in the terminal stay available. Your sign-in stays active, and agents on other computers keep running.", confirm: "Remove" },
 } as const;
 
 function readPortrait(result: Record<string, unknown>): ServicePortrait {

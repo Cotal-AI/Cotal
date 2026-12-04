@@ -1,16 +1,17 @@
 /** The service host's decisions: the shared proposal closes, decide (approve and refuse, A1-A5) and
- *  revoke (V0-V5). openServiceHostOperations builds them once over its closure. */
-import { EpEnvelopeError, SERVICE_ACCESS_TTL_SECONDS, mintLifecycleUid, parseEndpointCapabilities, principalKey, serviceEndpointActor, type EvictionResult, type ServiceUidCustodyV1 } from "@cotal-ai/core";
+ *  revoke (V0-V6). openServiceHostOperations builds them once over its closure. */
+import { EpEnvelopeError, RECORD_KINDS, SERVICE_ACCESS_TTL_SECONDS, SERVICE_EXITED, deregisterServiceInstance, mintLifecycleUid, parseEndpointCapabilities, principalKey, recordSpecKey, recordStatusKey, serviceEndpointActor, type EvictionResult, type ServiceUidCustodyV1 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_REQUEST_TIMEOUT_MS } from "./delivery-admin.js";
 import { approvedServiceGateRow, assertApprovableServiceGate } from "./native-service-gate.js";
 import { cancelServiceCustody, runServiceBootstrap, sealServiceBootstrapIntent, sealServiceCancelIntent, serviceAssignmentGate, type ServiceCancelResult } from "./service-custody.js";
 import type { ServiceApprovalResult, ServiceDenyNew, ServiceHostDebt, ServiceHostOutcome, ServiceHostRequest, ServiceOperationRefusal, ServiceProposalCloseReason, ServiceProposalTombstoneView } from "./service-host-contract.js";
 import { readRegistryServiceRoot } from "./service-root-reader.js";
-import { Held, S1_REQUEST_TIMEOUT_MS, bounded, endpoint, held, message, readyAfter, readyBefore, write, type Ctx, type EndpointClass } from "./service-write.js";
+import { Held, S1_REQUEST_TIMEOUT_MS, bounded, endpoint, held, leader, message, readyAfter, readyBefore, scopeCovers, write, type Ctx, type EndpointClass } from "./service-write.js";
 import { ceilingEntryAdmitted, parseServiceHostOperationRecord, parseServiceProposalRecord, parseServiceAssignmentRecord, enc, requestDigestOf, serviceMarkerCeilSeconds, type ApprovePlan, type RefusePlan, type RefuseResult, type Final, type OpLive, type Op, type ProposalLive, type ProposalTerminal, type Proposal, type Cancel, type Assignment } from "./service-host-records.js";
 import { S2A_OPERATION_TTL_MS, S2A_MAX_REDECIDE, opKey, proposalKey, assignmentKey, seconds, serviceHostOperationId, expiryOperationId, expiryRequestDigest, approvalDigestOf, type Read, readOp, readProposal, readCapacity, readAssignment, readAdmission, put, isEntry, eligible, nameOf, release, isFinal, sameDebt, updateOp, settle, outcomeOf, debtOf, retryDebt, type Arms, type Inv, denied, finalArm, type Live } from "./service-host-kernel.js";
 import type { ServiceHostScopeTarget } from "./service-host-ops.js";
 import { CLOCK_TOLERANCE_SEC } from "./token.js";
+import { registryStores } from "./lifecycle-registry.js";
 
 /** Whole-second rounding margin beyond `ceil(T)`: `admittedAt`, NATS JWT `exp` and
  *  `seconds(Date.now())` are floored whole seconds, so 1 s ensures the entire `exp` second has
@@ -76,6 +77,36 @@ async function verifyAssignmentEvicted(
     const reason = err.reason === "deadline" ? "reconcile-pending" : err.reason;
     return { state: "held", operationId, reason, phase: err.step, assignmentDigest, denyNew: "landed", ...(owed.length ? { debt: owed } : {}) };
   }
+}
+
+/** Cancellation keeps custody but removes the published registration at the revoked gate's revision. */
+async function removeCancelledRegistration(ctx: Ctx, assignment: Extract<Assignment, { state: "bound" }>, gate: EndpointClass | undefined): Promise<void> {
+  if (gate?.kind !== "revoked") return held("deny-new-unconfirmed", ctx.step);
+  const { registrationRevision, generation, serviceAuthority } = gate.row;
+  if (serviceAuthority.pendingRegistration !== undefined) return held("registration-in-flight", ctx.step);
+  const selector = [assignment.endpoint, assignment.instanceId];
+  const keys = [recordSpecKey(RECORD_KINDS.svc, selector), recordStatusKey(RECORD_KINDS.svc, selector)] as const;
+  const writes = ctx.h.writes;
+  if (writes && keys.some(key => !scopeCovers(writes, "records", key))) return held("scope-mismatch", ctx.step);
+  const { recordsKv } = registryStores(ctx.h.registry);
+  await readyBefore(ctx);
+  const [spec, status] = await Promise.all([leader(ctx, "records", keys[0]), leader(ctx, "records", keys[1])]);
+  if ([spec, status].every(row => row.state === "absent" || row.state === "marker")) { await readyAfter(ctx); return; }
+  if (spec.state !== "value" || spec.revision !== registrationRevision) return held("registration-unconfirmed", ctx.step);
+  // An admitted ready may still be about to create the first status. Close its CAS base before
+  // removing the spec; the gate prevents any new ready from taking this replacement as its base.
+  if (serviceAuthority.activationIssued && status.state === "absent") {
+    const bytes = enc.encode(JSON.stringify({ state: SERVICE_EXITED, epoch: gate.row.processEpoch, observedSpecRevision: registrationRevision }));
+    if (await write(ctx, "records", keys[1], bytes, { create: true }) === "moved") return held("registration-unconfirmed", ctx.step);
+  }
+  const result = await bounded(ctx, () => deregisterServiceInstance(recordsKv, {
+    endpoint: assignment.endpoint, instanceId: assignment.instanceId, registrationRevision, observeGeneration: () => generation,
+  }));
+  if (!result.ok) return held("registration-unconfirmed", ctx.step);
+  if (!result.value.removed && result.value.reason !== "absent") return held(result.value.reason, ctx.step);
+  const observations = await Promise.all(keys.map(key => leader(ctx, "records", key)));
+  if (observations.some(row => row.state !== "absent" && row.state !== "marker")) return held("registration-unconfirmed", ctx.step);
+  await readyAfter(ctx);
 }
 
 /** The decisions over one service host's closure. Bodies read their deps by the closure's names. */
@@ -454,7 +485,7 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
     }
   }
 
-  // ---- revoke (V0-V5) -----------------------------------------------------------------------------
+  // ---- revoke (V0-V6) -----------------------------------------------------------------------------
 
   async function revoke(req: Extract<ServiceHostRequest, { operation: "revoke" }>, authorized: boolean): Promise<Arms> {
     const operationId = serviceHostOperationId(space, req.requestId), requestDigest = requestDigestOf(req);
@@ -583,6 +614,12 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
         if (s1.kind === "pending" && run.denyNew === "landed") {
           const evictHeld = await verifyAssignmentEvicted(ctx, operationId, a, owed, row, run.gate, evictPrincipal);
           if (evictHeld !== undefined) return evictHeld;
+          ctx.step = "V6-deregister";
+          try { await removeCancelledRegistration(ctx, row, run.gate); }
+          catch (error) {
+            if (!(error instanceof Held)) throw error;
+            return { state: "held", operationId, reason: error.reason, phase: error.step, assignmentDigest: a, denyNew: "landed", ...owing() };
+          }
           await progress("cancelled-nonterminal");
           return { state: "pending", operationId, phase: "cancelled-nonterminal", assignmentDigest: a, denyNew: "landed", root: s1.root, ...owing() };
         }

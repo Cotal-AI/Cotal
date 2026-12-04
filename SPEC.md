@@ -2134,7 +2134,8 @@ becomes terminal only by a CAS on the same key, after every write it depends on 
 Each write is one create or one exact-revision CAS on one key; there are no multi-key batches.
 An invocation writes only its scope: the exact keys its discovery read located before the
 invocation's effect connection opened, which are its own records and, for a located reservation, the
-native custody keys of that one reservation. Only an approval's scope holds the reservation's UID
+native custody keys of that one reservation. A revoke of a bound assignment also scopes its service
+spec and status keys for deregistration. Only an approval's scope holds the reservation's UID
 key; a revoke's never does. A step that needs a key outside the scope holds as `scope-mismatch`
 before anything is issued, including before native custody of a reservation the scope does not name.
 A replay of the same request discovers the stored binding and assignment and scopes them.
@@ -2143,8 +2144,8 @@ Each invocation's effect connection is a fresh self-minted data-account identity
 subjects, and one more token under each auth family, beside the leader reads both stores need;
 discovery's credential publishes no `$KV` subject at all. That grant confines publish subjects only;
 it does not restrict what a publish on a granted subject does, and the engine's own writes are only
-creates and exact-revision CASes on those keys. Reads are not confined: the leader reads
-are stream-wide on both stores. The effect credential never renews or reconnects. Its one expiry is
+creates and exact-revision CASes on those keys, including revision-pinned deregistration deletes.
+Leader reads are stream-wide on both stores. The effect credential never renews or reconnects. Its one expiry is
 the invocation's original deadline, at most 60 s ahead, rounded up to the whole second. The broker
 checks expiry in whole seconds against its own clock: it admits no connect once its current second
 is past that expiry, and it closes a live connection with one whole-second timer armed at connect.
@@ -2181,9 +2182,14 @@ and as refused otherwise. A gate row at the key that belongs to another assignme
 either way: every revoke path that reads the gate reports deny-new `unknown` for it, as for a failed
 read; an already fenced assignment is its own evidence and reports `landed`. Once deny-new has
 landed on a bound assignment and native cancellation returns pending, the host evicts the
-assignment's serving principal over the delivery-admin rail (`evictPrincipal`) before recording
-`cancelled-nonterminal`. Immediate close requires the space's delivery daemon to answer with observer
-and evictor credentials, and an already-open serving connection can still answer in the short window
+assignment's serving principal over the delivery-admin rail (`evictPrincipal`). Before recording
+`cancelled-nonterminal`, the host deletes the service status and spec at the revoked assignment's
+registration revision using §13.5. If activation was issued with no status, the host first closes the
+status's create-only slot with an exited status. A ready write pins its status revision before it
+checks the gate, so a ready admitted before deny-new cannot recreate a deleted status. If a
+registration is in flight or deregistration cannot be confirmed, the revoke stays held. Immediate
+close requires the space's delivery daemon to answer with observer and evictor credentials. An
+already-open serving connection can still answer in the short window
 between deny-new landing and the broker KICK. When eviction fails, times out or cannot be verified
 gone before the cutoff bound, the revoke answers `held` at `phase: "V5-evict"` with
 `reason: "eviction-unverified"` (or `"reconcile-pending"` at the invocation deadline, or `"readiness"` / `"post-write-readiness"` if the plane claim fails around the step) and

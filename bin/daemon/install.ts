@@ -41,7 +41,7 @@ import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, executionIdentity, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
+import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
 import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
 import { checkDir, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
 import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
@@ -57,7 +57,6 @@ import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
 export { pinnedPath } from "./desktop-path.js";
-import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
 import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked } from "./install-source-edit.js";
@@ -1253,8 +1252,7 @@ export interface MoveResult {
   readonly spaces: readonly string[];
 }
 
-/** Stop it, disable autostart, erase its service records under lifetime exclusion, remove the unit
- *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration). */
+/** Stop the owned service, disconnect its spaces under lifetime exclusion, then erase its records and receipt. */
 export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
   if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
@@ -1268,10 +1266,13 @@ function uninstallUnconfirmedRemedy(daemonHome: string | undefined): string {
 }
 
 async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallResult> {
-  return stopAndDeregister(paths, daemonHome, true, "uninstall", (plan, service) => {
+  return stopAndDeregister(paths, daemonHome, true, "uninstall", async (plan, service) => {
     let removedServiceRecords: string[];
-    try { removedServiceRecords = removeAllServiceRecords(daemonHome ?? dirname(paths.state)); }
-    catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "removing local service credentials and identity records failed; some records may remain. Repair their permissions and retry uninstall; the remote records may remain until you remove the computer in the dashboard; the daemon source and receipt were retained", { remedy: uninstallUnconfirmedRemedy(daemonHome) }); }
+    try { removedServiceRecords = await (await import("./uninstall-spaces.js")).disconnectUninstalledSpaces(daemonHome ?? homeCotalDir(), daemonHome); }
+    catch (error) {
+      if (error instanceof CommandFailure) throw error;
+      throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the background service stopped, but its saved space records could not be checked; the daemon source and receipt were retained", { remedy: uninstallUnconfirmedRemedy(daemonHome), cause: error });
+    }
     rmSync(plan.unitPath, { force: true });
     if (!service) submitSystemdUnitRegistration("reload", plan.unit);
     rmSync(unitReceiptFile(paths), { force: true });

@@ -44,7 +44,7 @@ cotal daemon status
 
 - **One space:** In Cloud, select the computer in **Computers** and turn off the space under **Spaces**. Keep the service running until it applies the change, which stops that space's agents on this computer.
 - **Every space and the account:** Choose **Forget** under **Danger > Forget this computer** and confirm. This ends the sign-in and removes the computer from your account and every space.
-- **The local background service:** After disconnecting, run `cotal daemon uninstall` on the computer if you no longer need the service. This removes its automatic start and service registration. It isn't a substitute for forgetting the computer in Cloud.
+- **The local background service:** Run `cotal daemon uninstall` on the computer if you no longer need the service. It turns off automatic start and disconnects the computer from its spaces. The computer stays on your account until you forget it in Cloud.
 
 ## Good to know
 

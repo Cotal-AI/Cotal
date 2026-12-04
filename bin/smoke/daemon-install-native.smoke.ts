@@ -1221,6 +1221,10 @@ try {
         const unrelated = join(recordDir, "manager.log");
         writeFileSync(unrelated, "preserve Manager log", { mode: 0o600 });
         check(`N6 ${kind} uninstall preview retains service records`, call("uninstall", home, ["--dry-run"]).status === 0 && existsSync(store));
+        const unconfirmed = call("uninstall", home, ["--yes"]);
+        check(`N6 ${kind} uninstall names the unresolved space and keeps its records`, unconfirmed.status !== 0
+          && unconfirmed.out.includes("retirement") && existsSync(receiptFile) && existsSync(store), unconfirmed);
+        for (const name of ["service-connect.json", "register-request.json", "service-store"]) rmSync(join(recordDir, name), { recursive: true });
         const removed = call("uninstall", home, ["--yes"]);
         check(`N6 valid ${kind} receipt removes its source and receipt`, removed.status === 0 && !existsSync(receipt.unitPath) && !existsSync(receiptFile));
         check(`N6 ${kind} uninstall removes service records in the selected machine home`, !existsSync(store)

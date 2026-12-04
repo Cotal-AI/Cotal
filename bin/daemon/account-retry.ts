@@ -208,22 +208,32 @@ async function withSession<T>(home: string, run: () => Promise<T>): Promise<T> {
 }
 
 /** Write one space on or off. A conflict reads again once. A removed computer stops and asks for a sign-in. */
-export async function writeAccountSpaceIntent(home: string, account: AuthSpaceCatalogAccount, machineId: string, spaceId: string, enabled: boolean, context: AccountPollContext, signal: AbortSignal, hooks: Pick<AccountPollHooks, "requireSignIn">): Promise<void> {
-  const stop = AbortSignal.any([signal, context.abort.signal]);
+export async function writeAccountSpaceIntent(home: string, account: AuthSpaceCatalogAccount, machineId: string, spaceId: string, enabled: boolean, stop: AbortSignal, requireSignIn?: (reason?: "computer-removed") => void): Promise<void> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const fresh = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method: "GET", signal: stop });
     const freshOutcome = classifyAccountRead(fresh.status, fresh.body, false);
-    if (freshOutcome.kind === "sign-in") { hooks.requireSignIn(context, freshOutcome.reason); throw new Error("Sign in again before changing this computer's spaces."); }
+    if (freshOutcome.kind === "sign-in") {
+      requireSignIn?.(freshOutcome.reason);
+      if (!enabled && freshOutcome.reason === "computer-removed") return;
+      throw new Error("Sign in again before changing this computer's spaces.");
+    }
+    if (!enabled && fresh.status === 404 && bodyOf(fresh.body)?.error === "machine-not-found") return;
     if (fresh.status === 401 || fresh.status === 403) throw new Error("The account host could not read this computer's spaces. Try again.");
     const body = bodyOf(fresh.body);
     if (fresh.status !== 200 || !body || body.machineId !== machineId || !Number.isSafeInteger(body.revision) || Number(body.revision) < 0) throw new Error("The account host could not read this computer's spaces. Try again.");
     validateCatalogSnapshot(body, account);
     try { acceptDesiredSpaces(body, machineId); }
     catch (error) { if (error instanceof Error && error.message === "invalid computer binding revisions") throw new Error("The account host returned invalid space revisions. Refresh your spaces and try again."); throw error; }
+    if (!enabled && !Object.hasOwn(body.bindingRevisions, spaceId)) return;
     const written = await requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method: "PUT", signal: stop, intent: { spaceId, enabled, expectedRevision: Number(body.revision) } });
     if (written.status === 409 && attempt === 0) continue;
     const writtenOutcome = classifyAccountRead(written.status, written.body, false);
-    if (writtenOutcome.kind === "sign-in") { hooks.requireSignIn(context, writtenOutcome.reason); throw new Error("Sign in again or ask the space owner to allow this computer, then try again."); }
+    if (writtenOutcome.kind === "sign-in") {
+      requireSignIn?.(writtenOutcome.reason);
+      if (!enabled && writtenOutcome.reason === "computer-removed") return;
+      throw new Error("Sign in again or ask the space owner to allow this computer, then try again.");
+    }
+    if (!enabled && written.status === 404 && bodyOf(written.body)?.error === "machine-not-found") return;
     if (written.status === 401 || written.status === 403) throw new Error("The account host refused this space change. Refresh your spaces and try again.");
     const result = bodyOf(written.body);
     if (written.status !== 200 || result?.v !== 1 || result.machineId !== machineId || !Number.isSafeInteger(result.revision)) throw new Error("The account host refused this space change. Refresh your spaces and try again.");

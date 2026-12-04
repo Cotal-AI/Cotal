@@ -703,7 +703,7 @@ The app's Background service row in Settings shows the state, version, verified 
 
 **Stop** and **Restart** ask for confirmation even when no agents are running. A bare `stop` or `restart` request reports `needs-confirm` and includes `lines` with stable ids and display names. A confirmation sends `confirm: true` and `agents` with the same ids in the same order, or an empty array. If the list changes, the app asks again. The daemon holds admission for new hosted agents through the native operation. **Start** and a confirmed **Restart** of a stopped service turn automatic start back on. **Stop** leaves the service installed.
 
-**Remove** shows which agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no agents are running. The operation removes the native service registration, its receipt and the local service records. The sign-in, spaces and Cotal Cloud computer registration stay in place.
+**Remove** shows which agents stop and explains that the app and command-line installation stay available. The window sends `{"op":"remove-service","confirm":true,"agents":[]}` when no agents are running. Removal disconnects this computer from its spaces and keeps the sign-in and the account's computer entry.
 
 On Linux, daemon installation and setup require a systemd host and `systemctl` on PATH.
 A default install, with no `--daemon-home`, refuses before it writes a unit, task or receipt when
@@ -1144,7 +1144,7 @@ without copying credentials. Removing the local space does not remove these clea
 Status reports registration cleanup as `pending` after local stop, or `unknown` when removal may
 have run. Missing sign-in or authority failures before the removal request leave cleanup pending.
 Pending cleanup resumes after restart using the original authority, without restoring
-the space or starting a Manager. Service uninstall preserves these records.
+the space or starting a Manager. Service uninstall keeps the cleanup records until it confirms deregistration.
 An unconfirmed removal stays visible across restarts and is not automatically repeated. Inspect
 that registration before another request. Cleanup never starts a Manager for the removed space.
 A failed attempt to re-enable hosting keeps that unconfirmed-removal state. It is cleared only
@@ -1372,12 +1372,12 @@ They never reuse an earlier answering result as fresh success. Update checks a r
 pinned endpoint even when an earlier observation marked it starting.
 `observedAt` names the latest completed observation. No project folder or selected space is
 changed. `service-disconnect` stops that space's hosted Manager and removes its hosting intent.
-`uninstall` stops all hosted Managers and removes their intents from per-space directories. It also
-removes every machine-service connection's resume intent, renewal credentials, ready records,
-registration request and identity. Removal failures exit non-zero and keep the installation receipt
-for retry. The lifetime lock file and unrelated records remain. Remote records may remain until you
-remove the computer in the dashboard. A later install has no Manager or machine-service connection
-to resume from those removed intents. Pause and rename are not implemented.
+`uninstall` stops hosted Managers and disconnects the computer from its spaces before erasing their
+local service records. A successful removal clears the space's resume intent, service credentials,
+registration request and identity. If it cannot confirm a disconnection, the command exits nonzero,
+names the affected spaces, and keeps their connection records and the installation receipt. Check
+**Computers** in the dashboard for those spaces, then retry removal. The lifetime lock file and unrelated records remain.
+Pause and rename are not implemented.
 
 Before restoring the previous CLI after an interrupted update, the default Linux service saves
 the two versions and the rollback reason in `<COTAL_HOME>/daemon/service-startup-rollback.json`.

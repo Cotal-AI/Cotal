@@ -13,8 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
-  SERVICE_ACCESS_TTL_SECONDS, VOID_SCHEMA_DIGEST, canonicalJson, contractDigest, contractRefToHex, contractStoreContext, endpointToken, epAuthBucket, epgateKey, fetchContractArtifact,
-  lifecycleHeadKey, principalKey, recordsBucket, serviceEndpointActor, serviceWitnessDigest, singleDocumentClosure, uidReservationKey,
+  RECORD_KINDS, SERVICE_ACCESS_TTL_SECONDS, VOID_SCHEMA_DIGEST, canonicalJson, contractDigest, contractRefToHex, contractStoreContext, endpointToken, epAuthBucket, epgateKey, fetchContractArtifact,
+  lifecycleHeadKey, principalKey, recordSpecKey, recordStatusKey, recordsBucket, serviceEndpointActor, serviceWitnessDigest, singleDocumentClosure, uidReservationKey,
   type ServiceRegistrationWitness, type ServiceUidCustodyV1,
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_REQUEST_TIMEOUT_MS } from "../src/delivery-admin.js";
@@ -1805,9 +1805,10 @@ async function cell(f: Fixture, label: string, run: () => Promise<void>) {
       c.check("S5 an approve's scope adds its selector and the bootstrap keys of its reservation", a.state === "approved" && dec !== undefined
         && same(dec.auth, [`svcop.${opIdOf(f, rq)}`, `svcprop.${p.proposalId}`, "svccap.space", ...sel(p.instanceId), `gate.${u}`])
         && same(dec.records, [uidReservationKey(u), head]) && same(dec.authFamilies, [`cred.${u}.`]), dec);
-      c.check("S5 a revoke's scope has the cancel keys only: never the UID reservation", v.state === "pending" && rev !== undefined
+      c.check("S5 a revoke scopes cancellation and its own service registration, never the UID reservation", v.state === "pending" && rev !== undefined
         && same(rev.auth, [`svcop.${opIdOf(f, rv)}`, ...sel(p.instanceId), "svccap.space", `svcprop.${p.proposalId}`, `gate.${u}`])
-        && same(rev.records, [head]) && same(rev.authFamilies, [`cred.${u}.`]), rev);
+        && same(rev.records, [head, recordSpecKey(RECORD_KINDS.svc, [f.endpoint, p.instanceId]), recordStatusKey(RECORD_KINDS.svc, [f.endpoint, p.instanceId])])
+        && same(rev.authFamilies, [`cred.${u}.`]), rev);
       c.check("S5 a refuse's scope is its operation, its proposal and the capacity row", fr.state === "refused" && refuse !== undefined
         && same(refuse.auth, [`svcop.${opIdOf(f, rf)}`, `svcprop.${q.proposalId}`, "svccap.space"]) && !refuse.records.length && !refuse.authFamilies.length, refuse);
     });

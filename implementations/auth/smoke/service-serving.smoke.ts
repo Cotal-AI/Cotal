@@ -370,7 +370,7 @@ try {
   /** Run one stop point: `stop` leaves the durable state for a fresh approved instance; the replay
    *  then resumes it, and on a second instance a host revoke cancels it. */
   const point = async (label: string, ep: string, prepare: (s: Approved) => Promise<{ r: ServiceAuthorityRequest; who: Who; proof?: ServiceAuthorityProof }>,
-    expect: { at: string; resumed: string; cancelled: string }) => {
+     expect: { at: string; resumed: string; cancelled: string; registrationInFlight?: true }) => {
     const sr = await approved("a", ep, ep === ordersEp ? orders : cluster(ep, [cmd("lookup")]));
     const run = await prepare(sr);
     const at = await regStatus("a", run.r);
@@ -382,8 +382,11 @@ try {
     const cancelRun = await prepare(sc);
     const rv = await revoke(sc);
     const cs = await regStatus("a", cancelRun.r), refused = await viaProvider(cancelRun.who, cancelRun.r, cancelRun.proof);
+    const confirmed = expect.registrationInFlight
+      ? rv.state === "held" && rv.phase === "V6-deregister" && rv.reason === "registration-in-flight" && rv.denyNew === "landed"
+      : rv.state === "pending" && rv.phase === "cancelled-nonterminal";
     c.check(`E${label} (sim stop) cancel: the host revoke reads ${expect.cancelled} and the replay is refused with no effect`,
-      rv.state === "pending" && cs === expect.cancelled && refused.state === "denied", { rv: rv.state, cs, refused });
+      confirmed && cs === expect.cancelled && refused.state === "denied", { rv, cs, refused });
     return { sr, run, res };
   };
   await point("(a) index only", ordersEp, async (s) => { await simIndex(ownerA, s.proposal); return { r: s.proposal, who: "a" }; },
@@ -396,13 +399,13 @@ try {
   }, { at: "registering:admitted", resumed: "registered", cancelled: "revoking:deny-new-landed" });
   const d = await point("(d) frozen, no spec", ordersEp, async (s) => {
     const id = await simIntent(ownerA, s.proposal); await simFreeze(s.proposal, id); return { r: s.proposal, who: "a" };
-  }, { at: "registering:barrier", resumed: "registered", cancelled: "revoking:deny-new-landed" });
+  }, { at: "registering:barrier", resumed: "registered", cancelled: "revoking:deny-new-landed", registrationInFlight: true });
   const gd = await gate(ordersEp, d.sr.instanceId);
   c.check("E(d) the resumed registration completes the same operation", gd.row.serviceAuthority.registration?.operationId === engineId(ownerA, d.run.r), gd.row);
   let eStop = "";
   await point("(e) spec written, no reopen", "org.example.stop-e", async (s) => {
     const id = await simIntent(ownerA, s.proposal); eStop = await simSpec(s, s.proposal, id); return { r: s.proposal, who: "a" };
-  }, { at: "registering:barrier", resumed: "registered", cancelled: "revoking:deny-new-landed" });
+  }, { at: "registering:barrier", resumed: "registered", cancelled: "revoking:deny-new-landed", registrationInFlight: true });
   c.check("E(e) the stop came from the stopped reopen, which left the gate frozen", /sim stop before reopen/.test(eStop) && /reopen's outcome is unknown.*gate is still frozen/.test(eStop), eStop);
   const f = await point("(f) registered, reply lost", ordersEp, async (s) => { await registered(s); return { r: s.proposal, who: "a" }; },
     { at: "registered", resumed: "registered", cancelled: "revoking:deny-new-landed" });
@@ -436,7 +439,7 @@ try {
     const id = await simIntent(ownerA, s.proposal); await simFreeze(s.proposal, id);
     if (kWait === undefined) { kWait = waiting; kWaitAt = await regStatus("a", waiting); }
     return { r: s.proposal, who: "a" };
-  }, { at: "registering:barrier", resumed: "registered", cancelled: "revoking:deny-new-landed" });
+  }, { at: "registering:barrier", resumed: "registered", cancelled: "revoking:deny-new-landed", registrationInFlight: true });
   const kAfter = await viaProvider("a", opStatus(kWait!)), kAfterS = st(kAfter), kReplay = await viaProvider("a", kWait!);
   c.check("E(k) the waiting request reads registering admitted during the competitor's freeze", kWaitAt === "registering:admitted", kWaitAt);
   c.check("E(k) after the competitor stamps, the waiting request is superseded with both real ids and its replay is a conflict",

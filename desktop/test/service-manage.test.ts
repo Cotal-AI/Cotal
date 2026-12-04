@@ -86,6 +86,7 @@ test("one failure code maps to one fixing button", () => {
   assert.deepEqual(serviceFix("TARGET_NOT_FOUND"), { label: "Repair", fix: "repair" });
   assert.deepEqual(serviceFix("RESTART_FAILED"), { label: "Repair", fix: "repair" });
   assert.deepEqual(serviceFix("REMOVE_FAILED"), { label: "Repair", fix: "repair" });
+  assert.deepEqual(serviceFix("UNINSTALL_CLEANUP_INCOMPLETE"), { label: "Check again", fix: "check" });
   assert.deepEqual(serviceFix(undefined), { label: "Repair", fix: "repair" });
 });
 
@@ -100,5 +101,7 @@ test("a plain refusal is shown and a command or path is not", () => {
   assert.equal(serviceSentence(plain, "The background service could not be restarted."), plain.message);
   const command = new DaemonRefusal("CONFLICT", "run `cotal daemon uninstall` from /tmp/service");
   assert.equal(serviceSentence(command, "The background service could not be removed."), "The background service could not be removed.");
+  const incomplete = new DaemonRefusal("OPERATION_PARTIAL", "", "UNINSTALL_CLEANUP_INCOMPLETE", undefined, { pending: ["team-east"], localFailures: [] });
+  assert.match(serviceSentence(incomplete, "fallback"), /team-east.*Computers in the dashboard/);
   assert.equal(serviceSentence(new Error("socket"), "The background service could not be read."), "The background service could not be read.");
 });

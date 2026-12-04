@@ -86,6 +86,7 @@ export function serviceHostScopeKeys(account: { accountPublicKey: string; space:
       if (t.endpoint === null || t.instanceId === null) bad("a revoke scope names its selector");
       auth.push(opKeyOf(), assignmentKey(t.endpoint, t.instanceId), CAPACITY_KEY, ...(t.proposalId === null ? [] : [proposalKey(hexN(t.proposalId, 64))]));
       custody("cancel");
+      records.push(...registrationRecordKeys(t).writes);
       break;
     case "name-bind":
       if (t.endpoint === null) bad("a name binding scope names its endpoint");
@@ -106,27 +107,26 @@ export function serviceHostScopeKeys(account: { accountPublicKey: string; space:
       if (t.endpoint === null || t.instanceId === null || t.serve === undefined) bad("a serving scope names its selector and operation");
       auth.push(intentKey(hexN(t.operationId, 32)), intentIndexKey(t.endpoint, t.instanceId));
       if (t.serve === "register" || t.serve === "activate") auth.push(epgateKey(t.endpoint, t.instanceId));
-      records.push(...serveRecordKeys(t).writes);
+      records.push(...registrationRecordKeys(t).writes);
       break;
     }
   }
   const uniq = (a: string[]) => Object.freeze([...new Set(a)]);
   return Object.freeze({ records: uniq(records), auth: uniq(auth), authFamilies: uniq(authFamilies) });
 }
-/** A native registration writes and reads the spec and the endpoint's governance head; readiness
- *  writes the status and reads it with the spec. */
-function serveRecordKeys(t: ServiceHostScopeTarget): { writes: string[]; reads: string[] } {
-  if (t.operation !== "serve" || t.endpoint === null || t.instanceId === null) return { writes: [], reads: [] };
+function registrationRecordKeys(t: ServiceHostScopeTarget): { writes: string[]; reads: string[] } {
+  if (t.endpoint === null || t.instanceId === null) return { writes: [], reads: [] };
   const sel = [t.endpoint, assertLifecycleToken(t.instanceId, "instanceId")];
   const spec = recordSpecKey(RECORD_KINDS.svc, sel), status = recordStatusKey(RECORD_KINDS.svc, sel), govern = recordAtomicKey(GOVERN_HEAD, [t.endpoint]);
-  if (t.serve === "register") return { writes: [spec, govern], reads: [spec, govern] };
-  if (t.serve === "ready") return { writes: [status], reads: [spec, status] };
+  if (t.operation === "revoke" && t.lifecycleUid !== null) return { writes: [spec, status], reads: [spec, status, govern] };
+  if (t.operation === "serve" && t.serve === "register") return { writes: [spec, govern], reads: [spec, govern] };
+  if (t.operation === "serve" && t.serve === "ready") return { writes: [status], reads: [spec, status] };
   return { writes: [], reads: [] };
 }
 /** What one invocation's effect credential may read by Direct Get and publish to the contract store. */
 function serviceHostScopeReads(t: ServiceHostScopeTarget): ServiceHostEffectReads {
   const contract = t.operation === "serve" && t.serve === "register" ? [...(t.contract ?? [])] : [];
-  return Object.freeze({ records: Object.freeze([...new Set(serveRecordKeys(t).reads)]), contract: Object.freeze([...new Set(contract)]) });
+  return Object.freeze({ records: Object.freeze([...new Set(registrationRecordKeys(t).reads)]), contract: Object.freeze([...new Set(contract)]) });
 }
 const NO_WRITES: ServiceWriteScope = Object.freeze({ records: Object.freeze([]), auth: Object.freeze([]), authFamilies: Object.freeze([]) });
 
@@ -327,10 +327,9 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     try {
       const opened = openServiceCustodyHost({ registry: effect.registry, hold: opts.hold, accountPublicKey, writes: keys }), host = opened.host;
       if (host.space !== space) throw new EpEnvelopeError("permission-denied", "the effect registry belongs to another space");
-      // A native registration and a ready status write through their own client, not the custody
-      // writer: a trip also closes their connection, so none of their requests is issued after the
-      // fence. A request already issued stays unknown.
-      const native = target.operation === "serve" && (target.serve === "register" || target.serve === "ready");
+      // These native record writes use their own client. A trip closes it before another request
+      // can start. A request already issued stays unknown.
+      const native = target.operation === "revoke" || target.operation === "serve" && (target.serve === "register" || target.serve === "ready");
       const trip = (reason: string) => { opened.trip(reason); if (native) void effect.close().catch(() => {}); };
       live.add(trip);
       if (tripped !== undefined) trip(tripped);

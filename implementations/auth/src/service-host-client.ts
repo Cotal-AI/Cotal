@@ -10,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson, mkSecretDir, writeSecretFileCreateOnly, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
-import { CommandFailure, findMesh, homeCotalDir, probeLiveness } from "@cotal-ai/workspace";
+import { assertPinnedFetchUrl, CommandFailure, findMesh, homeCotalDir, probeLiveness } from "@cotal-ai/workspace";
 import { parseServiceHostResult, type ServiceCallerGrant, type ServiceHostInputs, type ServiceHostOperation, type ServiceHostResult } from "./service-host-contract.js";
 import { SERVICE_ENDPOINT_HOST_PATH } from "./service-endpoint-authority.js";
 import { fetchIdpJwt, requireIdpSession } from "./login.js";
@@ -228,6 +228,40 @@ export async function serviceEndpointHostCall(dir: string, space: string, positi
 
 type ServiceHostTarget = { endpoint: string; idpUrl: string; authorization?: string };
 
+/** Withdraw one recorded service selector as its signed-in owner. */
+export async function disconnectOwnedServiceEndpoint(opts: {
+  dir: string; sessionDir: string; space: string; endpoint: string; instanceId: string; accountPublicKey: string; hasConnectionRecords: boolean;
+}): Promise<void> {
+  const { dir, sessionDir, space, endpoint, instanceId, accountPublicKey } = opts;
+  const target = serviceHostEndpoint(dir, space, "disconnecting the machine service");
+  const url = new URL(target.endpoint);
+  if (url.username || url.password) throw new Error("the service endpoint host URL carries user credentials");
+  const refusal = assertPinnedFetchUrl(url, "service endpoint host");
+  if (refusal) throw new Error(refusal);
+  const selector = { endpoint, instanceId };
+  const send = async (request: ServiceHostRouteRequest) => {
+    const reply = await postServiceEndpointHost(target, request, sessionDir);
+    if (reply.operation !== request.operation || reply.requestId !== request.requestId || reply.space !== space || reply.accountPublicKey !== accountPublicKey)
+      throw new Error("the service endpoint host answered for a different request or space authority");
+    return reply;
+  };
+  const read = await send({ v: 1, kind: "service-endpoint-host", operation: "instance-read", requestId: randomBytes(16).toString("hex"), input: selector });
+  // An owner-scoped absence can also mean a different owner. A connected record requires proof.
+  if (read.operation === "instance-read" && read.state === "absent" && !opts.hasConnectionRecords) return;
+  if (read.operation !== "instance-read" || read.state !== "present" || read.record.value.endpoint !== endpoint || read.record.value.instanceId !== instanceId)
+    throw new Error("the recorded machine service could not be verified under this sign-in");
+  if (read.record.value.state === "retired") return;
+  const { assignmentDigest } = read.record.value;
+  const input = { ...selector, expectedAssignmentDigest: assignmentDigest, cause: "owner-request" as const };
+  // The host adopts the assignment's bound cancellation even if an earlier revoke's deadline expired.
+  const requestId = randomBytes(16).toString("hex");
+  const result = await send({ v: 1, kind: "service-endpoint-host", operation: "revoke", requestId, input });
+  if (result.operation !== "revoke" ||
+    !(result.state === "pending" && result.phase === "cancelled-nonterminal" && result.denyNew === "landed" || result.state === "retired") ||
+    result.assignmentDigest !== assignmentDigest)
+    throw new Error("the space did not confirm disconnection of the machine service");
+}
+
 function serviceInstanceDiagnosis(view: import("./service-host-contract.js").ServiceInstanceView): string[] {
   if (view.state === "revoking" || view.state === "retired") return ["The service approval is revoked or being revoked."];
   const lines: string[] = [];
@@ -269,13 +303,14 @@ function serviceHostEndpoint(dir: string, space: string, what: string): ServiceH
 }
 
 /** POST one host request to the resolved host with a fresh IdP proof and return the engine's parsed answer. */
-async function postServiceEndpointHost(target: ServiceHostTarget, request: ServiceHostRouteRequest): Promise<ServiceHostResult> {
-  const idpToken = await fetchIdpJwt(target.idpUrl, requireIdpSession(homeCotalDir(), target.idpUrl).token);
+async function postServiceEndpointHost(target: ServiceHostTarget, request: ServiceHostRouteRequest, sessionDir = homeCotalDir()): Promise<ServiceHostResult> {
+  const signal = AbortSignal.timeout(request.operation === "revoke" ? 70_000 : 30_000);
+  const idpToken = await fetchIdpJwt(target.idpUrl, requireIdpSession(sessionDir, target.idpUrl).token, signal);
   const res = await fetch(target.endpoint, {
     method: "POST", redirect: "manual",
     headers: { "content-type": "application/json", ...(target.authorization !== undefined ? { authorization: target.authorization } : {}) },
     body: JSON.stringify({ idpToken, request }),
-    signal: AbortSignal.timeout(30_000),
+    signal,
   });
   if (res.status >= 300 && res.status < 400) throw new Error(`the service endpoint host answered ${res.status} with a redirect - redirects are refused`);
   const body = (await res.json().catch(() => ({}))) as { error?: unknown };

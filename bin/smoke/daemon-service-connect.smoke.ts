@@ -112,13 +112,13 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { readSvcRecordLeader } from "../../packages/core/src/endpoint-service.js";
 import { describeEndpoint } from "../../packages/core/src/endpoint-caller.js";
 import {
-  CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
+  CotalEndpoint, EpEnvelopeError, RECORD_KINDS, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, recordSpecKey, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, partsToText, provisionAgentDurables, type CotalMessage,
   writeSecretFileAtomic, mintMembershipObserverCreds, mintConnectionEvictorCreds, type RunStatusView, type SecretStore,
 } from "@cotal-ai/core";
 import {
   deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
-  saveServiceKeys, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, openSessionAuthStore, type AuthServiceHandle,
+  saveServiceKeys, signedInMachineAccounts, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, openSessionAuthStore, type AuthServiceHandle,
 } from "@cotal-ai/auth";
 import { canonicalLocalProcessPath, claimGlobalNpmUpdateLock, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
@@ -140,6 +140,7 @@ import { daemonConnectIntentFile } from "../daemon/service.js";
 import { runSetup } from "../daemon/setup.js";
 import { serveDaemon } from "../daemon/server.js";
 import { personStopped, unitReceiptFile } from "../daemon/install.js";
+import { accountComputerId } from "../daemon/account-identity.js";
 
 if (process.platform !== "linux") skipSuite(`daemon-service-connect smoke: Linux only; skipped on ${process.platform}`);
 const scratchParent = process.env.COTAL_DAEMON_SMOKE_TMP ?? tmpdir();
@@ -458,6 +459,7 @@ if (process.argv.includes("--account-custody-repro")) {
   assert.ok(accountOnly && !process.argv.includes("--no-manager-only"), "custody cases require the hosted account-computer fixture");
 }
 let accountDesired = false;
+let retirementBinding: { machineId: string; space: string } | undefined;
 let accountRevision = 1;
 let accountRepairPlan = false;
 let accountRegistration: { managers?: { spaceId: string; instanceId: string }[]; managerStartFailures?: unknown; repair?: import("../daemon/cloud-repair.js").RepairAck } | undefined;
@@ -540,15 +542,16 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     return void res.end(JSON.stringify({ access_token: SESSION, expires_in: 3600 }));
   }
   // Per-space fixtures do not implement account-computer routes.
-  if (!accountOnly && !((retainedDesiredLogout || damagedLogoutCase === "restored") && accountDesired) && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
+  if (!accountOnly && !retirementBinding && !((retainedDesiredLogout || damagedLogoutCase === "restored") && accountDesired) && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
     if (process.argv.includes("--exchange-retry-repro")) {
       if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
       unsupportedComputerReads++;
     }
     res.writeHead(404); res.end("{}"); return;
   }
-  if (accountOnly && req.url?.startsWith("/api/machines/")) {
+  if ((accountOnly || retirementBinding) && req.url?.startsWith("/api/machines/")) {
     if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
+    if (retirementBinding && req.url !== `/api/machines/${retirementBinding.machineId}/spaces/${retirementBinding.space}`) { res.writeHead(404); res.end("{}"); return; }
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const intent = JSON.parse(Buffer.concat(chunks).toString()) as { enabled: boolean; expectedRevision: number };
@@ -559,12 +562,13 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (accountDesired !== intent.enabled) { accountDesired = intent.enabled; accountBindingRevision = ++accountRevision; }
     res.end(JSON.stringify({ v: 1, machineId: req.url.split("/")[3], revision: accountRevision })); return;
   }
-  if ((accountOnly || retainedDesiredLogout || damagedLogoutCase === "restored") && req.url?.startsWith("/api/cli/machines/")) {
+  if ((accountOnly || retirementBinding || retainedDesiredLogout || damagedLogoutCase === "restored") && req.url?.startsWith("/api/cli/machines/")) {
     if (process.argv.includes("--account-custody-repro") && req.headers.host === new URL(idpOrigin).host && custodyOldFails) {
       if (custodyStatus === 429) res.setHeader("retry-after", "1");
       res.writeHead(custodyStatus); res.end("{}"); return;
     }
     const machineId = req.url.split("/")[4];
+    if (retirementBinding && machineId !== retirementBinding.machineId) { res.writeHead(404); res.end("{}"); return; }
     if (req.method === "PUT" && process.argv.includes("--account-unsupported")) { res.writeHead(404); res.end("{}"); return; }
     if (req.method === "PUT") {
       const chunks: Buffer[] = [];
@@ -852,6 +856,15 @@ try {
 
   const [ON, OFF, DENY, BRK] = spaces as [string, string, string, string];
   const host = svc[0]!.serviceEndpointHost!, denyHost = svc[2]!.serviceEndpointHost!, brkHost = svc[3]!.serviceEndpointHost!;
+  async function startFixtureDelivery(space: string, auth: (typeof ctx)[number]["auth"], stateDir: string) {
+    const store = new MemoryStore({ kind: "injected", coordinate: `memory:delivery:${space}` });
+    const composition = { injected: true } as const;
+    await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, newIdentity(), "delivery"));
+    await store.put(membershipRwCredsKey(space, composition), await mintCreds(auth, newIdentity(), "membership-rw"));
+    await store.put(membershipObserverCredsKey(space, composition), await mintMembershipObserverCreds(auth, newIdentity()));
+    await store.put(connectionEvictorCredsKey(space, composition), await mintConnectionEvictorCreds(auth, newIdentity()));
+    return startDeliveryService({ context: { accountPublicKey: auth.account.pub, lifecycleUid: mintLifecycleUid() }, space, servers, store, storeIdentity: store.identity, stateDir });
+  }
   const operator = { kind: "operator", auditId: "a2b2-fixture-operator" } as const;
   const rid = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
   const regFile = (space: string) => readdirSync(join(home, "daemon"), { recursive: true }).map(String).find((p) => p.includes(".".concat(Buffer.from(space).toString("hex"))) && p.endsWith("register-request.json"));
@@ -1428,22 +1441,71 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nconst args=process.argv.slice(2).join(' ');if(args==='--user show-environment')console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});else if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager disable cotal-daemon.service','--user --no-ask-password --no-pager daemon-reload'].includes(args))process.exit(99);\n`, { mode: 0o700 });
         const preview = await cli(["uninstall", "--dry-run"]);
         assert.equal(preview.status, 0); assert.ok(existsSync(peerStore), "preview preserves credentials");
-        chmodSync(peerStore, 0o500);
+        // The two service selectors must both have been registered by shipped code.
+        const stoppedDaemon = foreground = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "daemon", "serve"], {
+          cwd: root, env: { ...process.env, XDG_RUNTIME_DIR: rtDir, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: "ignore",
+        });
         try {
-          const refused = await cli(["uninstall", "--yes"]);
-          assert.notEqual(refused.status, 0);
-          assert.match(refused.doc?.error?.message, /removing local service credentials/);
-          assert.ok(existsSync(unitReceiptFile(paths)), "failed removal retains the receipt for retry");
-        } finally { chmodSync(peerStore, 0o700); }
-        const removed = await cli(["uninstall", "--yes"]);
-        assert.equal(removed.status, 0, removed.err);
-        assert.ok(removed.doc?.result?.removedServiceRecords.includes(`${spaceSegment(DENY)}/service-store`));
+          for (let i = 0; ; i++) {
+            try { await ask(paths.socket, { op: "status" }); break; }
+            catch { assert.ok(i < 100 && stoppedDaemon.exitCode === null, "foreground daemon must publish its endpoint"); await sleep(100); }
+          }
+          assert.equal(await waitState(DENY, s => s === "connected"), "connected");
+          assert.equal((await approve(host, ON, fixture.owner)).decided.state, "approved");
+          assert.equal(stateOf(await connectS(ON)), "connected");
+        } finally { await killAndAwaitExit(stoppedDaemon, "SIGTERM"); foreground = undefined; }
+        const onIdentity = identityOf(ON)!, denyIdentity = identityOf(DENY)!;
+        const account = signedInMachineAccounts(home)[0]!;
+        retirementBinding = { machineId: accountComputerId(home, account), space: DENY };
+        catalog = { account: { idpUrl, issuer: account.issuer, sub: account.sub }, spaces: [
+          { id: DENY, slug: DENY, name: DENY, kind: "team", role: "owner", unavailable: "fixture has no account discovery URL" },
+        ] };
+        accountDesired = true;
+        writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [DENY]: { owner: account.ownerKey, id: DENY, revision: accountBindingRevision } } }), { mode: 0o600 });
+        const readSpec = async (space: string, auth: (typeof ctx)[number]["auth"], identity: typeof onIdentity) => {
+          const creds = await mintCreds(auth, newIdentity(), "provisioner");
+          const nc = await connectNats({ servers, ...standaloneConnectOpts({ creds, tls: false }) });
+          try { return await readSvcRecordLeader(await jetstreamManager(nc), space, recordSpecKey(RECORD_KINDS.svc, [identity.endpoint, identity.instanceId])); }
+          finally { await nc.close(); }
+        };
+        const offDelivery = await startFixtureDelivery(DENY, ctx[2]!.auth, join(root, "retirement-delivery-deny"));
+        try {
+          const before = await readSpec(DENY, ctx[2]!.auth, denyIdentity);
+          assert.ok(before && !("deleted" in before));
+          relayDown.add(ON);
+          try {
+            intentConflicts = 1;
+            const writesBefore = intentWrites;
+            const refused = await desktop({ op: "remove-service", confirm: true, agents: [] });
+            assert.equal(refused.ok, false);
+            assert.equal(refused.error?.native?.code, "UNINSTALL_CLEANUP_INCOMPLETE");
+            assert.ok(refused.error?.message.includes(ON) && refused.error.message.includes("Computers in the dashboard"));
+            assert.ok(existsSync(unitReceiptFile(paths)) && identityOf(ON), "unconfirmed removal keeps retry records");
+            assert.equal(identityOf(DENY), undefined, "reachable space's local identity is cleared after deregistration");
+            assert.equal(accountDesired, false, "reachable space is no longer enabled for this computer in the account");
+            assert.equal(intentWrites - writesBefore, 2, "uninstall observes the changed computer revision before retrying withdrawal");
+            const denyAfter = await readSpec(DENY, ctx[2]!.auth, denyIdentity);
+            assert.ok(!denyAfter || "deleted" in denyAfter, "reachable space's service registration is absent");
+            const onAfter = await readSpec(ON, ctx[0]!.auth, onIdentity);
+            assert.ok(onAfter && !("deleted" in onAfter), "the unreachable registration was not reported removed");
+          } finally { relayDown.delete(ON); }
+        } finally { await offDelivery.close(); }
+        const onDelivery = await startFixtureDelivery(ON, ctx[0]!.auth, join(root, "retirement-delivery-on"));
+        try {
+          const removed = await cli(["uninstall", "--yes"]);
+          assert.equal(removed.status, 0, removed.out + removed.err);
+          assert.ok(removed.doc?.result?.removedServiceRecords.includes(`${spaceSegment(ON)}/service-store`));
+          const after = await readSpec(ON, ctx[0]!.auth, onIdentity);
+          assert.ok(!after || "deleted" in after);
+          assert.ok(loadIdpSession(home, idpUrl), "uninstall preserves sign-in");
+        } finally { await onDelivery.close(); }
         assert.equal(existsSync(peerStore), false);
         assert.equal(existsSync(unitReceiptFile(paths)), false);
         assert.ok(existsSync(paths.lock), "the lifetime lock inode remains");
         assert.equal(readFileSync(managerFile, "utf8"), "retained");
         check("C5r live retirement, failure recovery, isolation and sign-out passed", true);
       } finally {
+        retirementBinding = undefined;
         if (foreground) { await killAndAwaitExit(foreground, "SIGTERM"); foreground = undefined; }
       }
     });
@@ -2432,13 +2494,8 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       const original = findMesh(ON)!;
       const published = await (await fetch(`${svc[0]!.publicUrl!.replace(/\/$/, "")}/.well-known/cotal-mesh`)).json() as { server: string; tlsRequired?: boolean; userAuth: NonNullable<MeshEntry["userAuth"]> };
       if (managerUpdateRepro || liveProbeRepro || process.argv.includes("--cold-restart-repro") || process.argv.includes("--slow-status-repro") || process.argv.includes("--hosted-latency")) published.server = brokerPathUrl;
-      const deliveryStore = new MemoryStore({ kind: "injected", coordinate: `memory:delivery:${ON}` });
       const composition = { injected: true } as const;
-      await deliveryStore.put(deliveryCredsKey(ON, composition), await mintCreds(ctx[0]!.auth, newIdentity(), "delivery"));
-      await deliveryStore.put(membershipRwCredsKey(ON, composition), await mintCreds(ctx[0]!.auth, newIdentity(), "membership-rw"));
-      await deliveryStore.put(membershipObserverCredsKey(ON, composition), await mintMembershipObserverCreds(ctx[0]!.auth, newIdentity()));
-      await deliveryStore.put(connectionEvictorCredsKey(ON, composition), await mintConnectionEvictorCreds(ctx[0]!.auth, newIdentity()));
-      const delivery = await startDeliveryService({ context: { accountPublicKey: ctx[0]!.auth.account.pub, lifecycleUid: mintLifecycleUid() }, space: ON, servers, store: deliveryStore, storeIdentity: deliveryStore.identity, stateDir: join(root, "delivery") });
+      const delivery = await startFixtureDelivery(ON, ctx[0]!.auth, join(root, "delivery"));
       let secondDelivery: Awaited<ReturnType<typeof startDeliveryService>> | undefined;
       // Like remote-manager-goal-reader: this owned loopback stack is plaintext, while the public
       // face advertises production TLS. Pin the fixture transport explicitly, with a warm policy.

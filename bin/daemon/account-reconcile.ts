@@ -132,6 +132,17 @@ function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): 
   observeWrite(observe, directory, () => { mkSecretDir(directory); writeSecretFileAtomic(file, JSON.stringify(saved)); });
 }
 
+/** Forget a binding only after remote withdrawal and local cleanup under daemon lifetime exclusion. */
+export function clearUninstalledAccountSpace(file: string, space: string, expected: ManagedSpace): void {
+  const saved = readSavedSpaces(file);
+  const row = Object.hasOwn(saved.spaces, space) ? saved.spaces[space] : undefined;
+  if (!row) return;
+  if (row.owner !== expected.owner || row.id !== expected.id || row.revision !== expected.revision)
+    throw new Error("the saved space binding changed during uninstall");
+  delete saved.spaces[space];
+  saveAccountSpaces(file, saved);
+}
+
 /** Record local removal while the caller excludes daemon startup. Polling already honors
  * removedAt for the same binding and permits explicit re-enable or a newer revision. */
 export function holdOfflineAccountWithdrawal(home: string, space: string): void {

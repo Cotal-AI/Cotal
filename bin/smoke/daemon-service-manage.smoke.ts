@@ -369,6 +369,12 @@ if (process.platform !== "linux") {
     writeFileSync(join(store, "store.id"), "private fixture store", { mode: 0o600 });
     const keptLog = join(recordDir, "manager.log");
     writeFileSync(keptLog, "preserve Manager log", { mode: 0o600 });
+    const unconfirmed = desktop({ op: "remove-service", confirm: true, agents: [] });
+    check("a space with unconfirmed disconnection prevents a clean remove", unconfirmed.frame?.ok === false
+      && unconfirmed.frame.error?.native?.code === "UNINSTALL_CLEANUP_INCOMPLETE"
+      && unconfirmed.frame.error.message?.includes("team") === true && existsSync(receiptPath) && existsSync(store), unconfirmed.frame ?? unconfirmed.stderr);
+    // Simulate resolving the remote registration before retry; an identity alone never registered.
+    for (const name of ["service-connect.json", "register-request.json", "service-store"]) rmSync(join(recordDir, name), { recursive: true });
     const removed = desktop({ op: "remove-service", confirm: true, agents: [] });
     const after = desktop({ op: "service" });
     check("remove deletes the unit, the receipt, and the local service records", removed.frame?.ok === true && removed.frame.result?.state === "removed"
