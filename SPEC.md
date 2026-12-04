@@ -9388,14 +9388,23 @@ and its unchanged expected predecessor together. Concurrent retries find the one
 a changed head requires reconciliation against the winner. A disconnect or expiry proves
 neither nonacceptance nor failure. Do not retry an uncertain release as a new attempt.
 
-A successful replacement retires the whole predecessor binding, including at ordinary renewal.
-Close its physical connection and verify eviction. Prevent reuse of its credential and settle
-or fence its pending operations through their final handoffs before releasing native authority
-for the successor. The old socket does not stay open for unrelated rights. Do not retire a
-different lineage. An ordinary holder renewal with no policy eviction is a §10 exchange, not
-an interruption charged to a member or an entitlement to a free reconnect. If a separate
-policy withdrawal or collateral isolation interrupts a binding, account for that cause under
-§15.5 and this section, even if a renewal was in progress.
+At ordinary renewal as at any replacement, reserve the successor attempt first. Then bar reuse
+of the predecessor credential, close its whole physical connection, verify eviction, and settle
+or fence pending operations through final handoff. **All of this precedes release** of the
+successor credential to any holder or broker. Acceptance comes later. No predecessor right,
+including unrelated access on that socket, is usable between release and acceptance. A failed
+successor does not revive the old credential. Do not retire a different lineage.
+
+If eviction or final handoff cannot be verified before release, withhold the successor. If the
+broker has already accepted it without that proof, this is a containment fault: close mediated
+paths for both bindings, revoke both issuances, and verify eviction or apply the narrowest
+preauthorized isolation under §15.5. Record the observed acceptance, not a successful ordered
+replacement. Report enforcement unconfirmed until containment is proved. Do not select either
+binding for use on the strength of the head record. Recover only under the verified admission
+and predecessor rules below. Closing the predecessor as part of ordinary holder renewal is a
+§10 exchange, not a policy-induced or collateral interruption. It costs no member reissue unit
+and gives no §15.10 policy-eviction reconnect allowance. A separate policy withdrawal or
+collateral isolation retains its own cause and accounting even during renewal.
 
 Reserve one exclusive current attempt against the expected predecessor. A competing attempt
 on that lineage finds the reservation: it gets no credential, new start or independent slot.
@@ -9613,24 +9622,35 @@ unrelated held rights. A placement or capacity fault after admission is a fault,
 normal result of a member's withdrawal. No holder has to enable the higher size limit to use
 its existing reservation.
 
-An inherited forbid-write flag without a verified reservation puts the space in recovery.
-Keep every stored forbid in force. Do not clear the flag, roll back policy or treat the space
-as newly ungoverned. Refuse new forbid writes, new governed admissions, expansions of coverage
-and compiled gains until the authority completes the enabling census under the active limits.
-A failed census stores no enabling write. Recovery alone does not interrupt an existing,
-verifiably safe binding or its unchanged authorized renewal. Independent mediated-only changes
-that neither change forbids nor need the missing proof can proceed. Unwritten losses and
-separately authorized removals of existing grants still take effect; apply §15.5 to their
-entire effect. Do not implement such a removal by inserting a new forbid. Resume ordinary
-writes only after the census and its reservation commit against the same revision, admissions
-and placements. A flag, one fitting mint and the passage of time cannot exit recovery.
+An inherited flag is a forbid-write marker already on when the authority adopts or recovers
+the space. If even one issued or obtainable profile lacks a verified withdrawal reservation at
+the active limits, the whole space is in recovery. Keep every stored forbid in force. Do not
+clear the flag, roll back policy or treat the space as newly ungoverned. Refuse new forbid
+writes, new governed admissions (including launches needing one), expansions of coverage and
+compiled gains. Entering recovery alone interrupts **no** existing binding and does not change
+the conditions for an unchanged renewal. It neither excuses an unreadable policy record under
+§15.3 nor grants safe use after a separate withdrawal or loss under §15.5. Enforce those causes
+on their own evidence. Independent mediated-only changes that neither change forbids nor need
+the missing proof can proceed. Apply unwritten losses and otherwise supported, separately
+authorized withdrawal-only writes to their entire effect. Do not implement a grant removal
+by inserting a new forbid, or combine a deletion with a newly allowing re-grant during recovery.
+
+Only the space owner acting as a person may request revalidation of the already-enabled mode.
+On that request the space authority runs the feature-support and withdrawal-capacity censuses
+at one fence under the **current** limits. The write being considered records the verified
+reservation and ends recovery; it does not set the flag again or change any rule. Commit only
+if policy, admissions and placements still match the proof. A failed request stores no change,
+keeps every forbid in force and leaves the space in recovery. A restart can finish the same
+authorized decision, but does not request a new one. An installation or ordinary first switch
+never sets the flag first and defers the census.
 
 Before the size switch, an independently removable legacy grant uses its existing grant
 authority and spelling. For a channel ACL that spells out each declared subscription and its
 history-create row, keep narrower declared rows even when a wildcard covers them. On deletion,
 remove only rows no longer supported. Do not compact the old list retroactively by the rule
 below. With other inputs fixed, removing only these rows cannot increase the signed length.
-Check the actual new credential and transport envelope: connection-specific inputs can differ.
+Check the actual new credential and transport envelope before replacement release, not as a
+precondition for committing the withdrawal: connection-specific inputs can differ.
 Conformance checks each stock issuer and applicable profile with fixed signing inputs: delete
 one grant, compare both permission sets and signed sizes, and verify that separately supported
 rights survive. Include a wildcard with independently supported contained rows. If deleting
@@ -9653,8 +9673,9 @@ remaining coverage and fit on an authorized placement. Only the space owner acti
 may first request the higher size limit; that switch can refuse its census and need not make
 the replacement fit. Alternatively, an operator with existing lifecycle authority can separately
 stop the affected admission and confirm it can no longer renew or wake. Its owner may then
-request a new admission with fewer grants, which current policy and capacity can refuse. Do
-not select that loss on the holder's behalf. Until a replacement or new admission is actually
+request a new admission with fewer grants, which current policy and capacity can refuse. A
+new governed admission remains unavailable until the space exits recovery. Do not select
+that loss on the holder's behalf. Until a replacement or new admission is actually
 accepted, report the binding unavailable. This is a compatibility limit for unreserved
 inherited encodings, not a continuity guarantee or permission to admit this state after a
 successful enabling census.
