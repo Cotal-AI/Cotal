@@ -729,10 +729,7 @@ export class EndpointDeliveryPlane {
     this.armDeliveryControl();
     await this.parts.anycastRail.armAnycastRequests();
     await this.bindChannelFanout(chatStream(this.identity.space), FANOUT_DURABLE, "chat", fanoutDurableConfig(this.identity.space, { ackWaitMs: this.identity.ackWaitMs }));
-    if (this.conn.pluginChannelsEnabled) {
-      if (wire) await (wire.pluginFanout ??= this.bindPluginFanout());
-      else await this.bindPluginFanout();
-    }
+    if (!wire && this.conn.pluginChannelsEnabled) await this.bindPluginFanout();
     await this.runReader();
     if (this.conn.nc !== nc || !this.plane3MayAct()) throw new Error("delivery transport or lease changed while Plane-3 was binding");
     if (wire) {
