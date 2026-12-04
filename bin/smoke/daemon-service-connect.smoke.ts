@@ -144,6 +144,7 @@ const retainedServiceConnection = process.argv.includes("--retained-service-conn
 const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
 const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
 const retainedOfflineLogout = process.argv.includes("--retained-offline-logout");
+const retainedDamagedLocalLogout = process.argv.includes("--retained-damaged-local-logout");
 const retainedInterruptedLogout = process.argv.includes("--retained-interrupted-logout");
 const retainedLocalLogoutRetry = process.argv.includes("--retained-local-logout-retry");
 const retainedDesiredLogout = process.argv.includes("--retained-desired-logout");
@@ -5953,6 +5954,25 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               const refused = (await desktop({ op: "logout", idp: idpUrl })).at(-1);
               assert.equal(errorOf(refused!).code, "AGENTS_RUNNING", JSON.stringify(refused));
               assert.equal(processBirth(previous.pid), birth);
+              if (retainedDamagedLocalLogout) {
+                const accountFile = join(daemonDir, "account-spaces.json");
+                const originalAccountState = existsSync(accountFile) ? readFileSync(accountFile) : undefined;
+                writeFileSync(accountFile, "{", { mode: 0o600 });
+                const signedOut = await desktop({ op: "logout", idp: idpUrl, localOnly: true }).then(frames => frames.at(-1)).finally(() => {
+                  // The suite brings its own daemon back after this cell.
+                  if (originalAccountState) writeFileSync(accountFile, originalAccountState, { mode: 0o600 });
+                  else rmSync(accountFile, { force: true });
+                });
+                assert.equal(signedOut?.ok, true, JSON.stringify(signedOut));
+                assert.equal(resultOf(signedOut!).localLoginCleared, true, JSON.stringify(signedOut));
+                assert.equal(resultOf(signedOut!).serverRevoked, false);
+                assert.ok(resultOf(signedOut!).disconnectedSpaces?.includes(ON));
+                assert.equal(loadIdpSession(home, idpUrl), undefined);
+                assert.ok(processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8")));
+                assert.ok(processBirth(previous.pid) !== birth || /\) [ZX] /.test(readFileSync(`/proc/${previous.pid}/stat`, "utf8")), "offline local-only sign-out must stop the live seat");
+                check("RH offline local-only sign-out retires the retained Manager despite damaged account state", true);
+                return;
+              }
               if (retainedInterruptedLogout) {
                 if (retainedDesiredLogout) {
                   const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");

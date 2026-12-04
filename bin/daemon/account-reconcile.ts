@@ -127,9 +127,14 @@ function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): 
 
 /** Record local removal while the caller excludes daemon startup. Polling already honors
  * removedAt for the same binding and permits explicit re-enable or a newer revision. */
-export function holdOfflineAccountWithdrawal(home: string, space: string): void {
+export function holdOfflineAccountWithdrawal(home: string, space: string, allowMalformedAccountState = false): void {
   const file = join(home, "daemon", "account-spaces.json");
-  const saved = readSavedSpaces(file);
+  let saved: Saved;
+  try { saved = readSavedSpaces(file); }
+  catch (error) {
+    if (allowMalformedAccountState && error instanceof SyntaxError) return;
+    throw error;
+  }
   const row = saved.spaces[space];
   if (!row || row.removedAt === row.revision) return;
   row.removedAt = row.revision;

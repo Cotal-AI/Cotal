@@ -1356,7 +1356,7 @@ async function verifyStoppedDaemonQuiescence(paths: DaemonPaths, daemonHome: str
   return undefined;
 }
 
-async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: string, daemonHome: string | undefined) {
+async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: string, daemonHome: string | undefined, allowMalformedAccountState = false) {
   const { offlineHostedAgents, stopIndependentManager } = await import("./manager-unit-offline.js");
   const inventory = await offlineHostedAgents(paths, home);
   const managers = createHostedManagers(home, version, daemonHome);
@@ -1366,7 +1366,7 @@ async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: 
     async disconnect(space: string, options?: { account?: boolean; local?: boolean }) {
       const intent = daemonManagerIntentFile(space, home);
       if (inventory.some(row => row.space === space) || withdrawalOptions(intent, space)) {
-        holdOfflineAccountWithdrawal(home, space);
+        holdOfflineAccountWithdrawal(home, space, allowMalformedAccountState);
         recordManagerWithdrawal(intent, space, options?.local === true);
       }
       await stopIndependentManager(paths, home, space);
@@ -1377,7 +1377,7 @@ async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: 
 
 async function executeStoppedLocalOnlyLogout(paths: DaemonPaths, home: string, normalized: string, version: string, daemonHome: string | undefined): Promise<DaemonLogoutOutcome> {
   const services = createServiceConnections(home);
-  const managers = await offlineLogoutManagers(paths, home, version, daemonHome).catch(() => undefined);
+  const managers = await offlineLogoutManagers(paths, home, version, daemonHome, true).catch(() => undefined);
   if (!managers) return localOnlyFailure("Cotal couldn't verify the retained Managers, so it kept your saved sign-in.", []);
   let reconciler: ReturnType<typeof createAccountReconciler> | undefined;
   try {

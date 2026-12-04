@@ -1,7 +1,7 @@
 /** CI acceptance for copied-install generation changes and guarded manual update admission. */
 import { spawn } from "node:child_process";
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -38,7 +38,25 @@ if (args.includes("--published-watcher")) {
   const { deferredUpdateActivation, recordUpdateActivation } = await import("@cotal-ai/workspace");
   const { watchDaemonGeneration } = await import(pathToFileURL(join(published, "dist/daemon/generation.js")).href) as typeof import("../daemon/generation.js");
   let reason = waitForLegacySeats as string;
-  if (args.includes("--published-seat-race")) {
+  const lateSeat = args.includes("--published-prepare-race");
+  if (lateSeat) {
+    // Exercise the released IPC decoder with a Manager that becomes busy after inspect.
+    const { hostedManagerChildren } = await import(pathToFileURL(join(published, "dist/daemon/manager-children.js")).href);
+    class ManagerChannel extends EventEmitter {
+      exitCode = null;
+      signalCode = null;
+      send(frame: { attemptId: string; op: string }) {
+        queueMicrotask(() => this.emit("message", { ...frame, kind: "machine-generation-result", seats: 0, ok: frame.op === "inspect" }));
+      }
+    }
+    const { generationCall } = hostedManagerChildren({ home: process.env.COTAL_HOME, notify() {} });
+    const channel = new ManagerChannel();
+    assert.equal(await generationCall(channel, "first", "inspect"), 0);
+    await assert.rejects(generationCall(channel, "second", "prepare"), (error: Error) => {
+      reason = `restart preparation was not confirmed: the daemon refused managers-prepare-restart: MANAGER_UNAVAILABLE the daemon could not complete managers-prepare-restart: ${error.message}`;
+      return true;
+    });
+  } else if (args.includes("--published-seat-race")) {
     const { assertHostedGenerationEmpty } = await import(pathToFileURL(join(published, "dist/daemon/manager.js")).href) as typeof import("../daemon/manager.js");
     await assertHostedGenerationEmpty(0, "alpha", "", async () => []);
     // A seat arrives after the census. The released client wraps the actual fence refusal.
@@ -48,10 +66,10 @@ if (args.includes("--published-watcher")) {
     });
   }
   recordUpdateActivation(entry, "0.192.1", reason);
-  if (args.includes("--published-seat-race")) {
+  if (lateSeat || args.includes("--published-seat-race")) {
     releaseWatcherActivation(entry, "0.192.2");
     assert.equal(deferredUpdateActivation(entry, "0.192.1"), reason, "a different target cannot release the deferral");
-    const unrelated = "restart preparation was not confirmed: the daemon could not answer";
+    const unrelated = lateSeat ? `${reason}: extra failure detail` : "restart preparation was not confirmed: the daemon could not answer";
     recordUpdateActivation(entry, "0.192.1", unrelated);
     releaseWatcherActivation(entry, "0.192.1");
     assert.equal(deferredUpdateActivation(entry, "0.192.1"), unrelated, "an unrelated refusal remains deferred");

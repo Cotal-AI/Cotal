@@ -9,5 +9,8 @@ export function releaseWatcherActivation(entry: string, version: string): void {
   const reason = deferredUpdateActivation(entry, version);
   // The released parent can see an empty census and then lose the race to a new seat at its fence.
   const releasedSeatRace = /^restart preparation was not confirmed: the daemon refused managers-prepare-restart: SEATS_ACTIVE hosted Manager for \S+ holds [1-9]\d* active seat\(s\)(?:$|: |\. Its detailed inventory could not be read\.$)/;
-  if (reason === waitForLegacySeats || reason === waitForHostedHandoff || (reason && releasedSeatRace.test(reason))) recordUpdateActivation(entry, version);
+  // npm 0.192.0: manager-children.js:59 and server.js:64–72 emit this refusal.
+  // Its activation callback (command.js:907–911) checks occupancy and then takes a new idle fence before exit.
+  const releasedUnconfirmedFence = "restart preparation was not confirmed: the daemon refused managers-prepare-restart: MANAGER_UNAVAILABLE the daemon could not complete managers-prepare-restart: hosted Manager still holds seats or cannot confirm an idle preservation fence";
+  if (reason === waitForLegacySeats || reason === waitForHostedHandoff || reason === releasedUnconfirmedFence || (reason && releasedSeatRace.test(reason))) recordUpdateActivation(entry, version);
 }
