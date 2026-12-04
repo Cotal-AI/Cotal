@@ -115,6 +115,7 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
       assert.equal(job.job.program, argv[0]);
       assert.deepEqual(job.job.programArguments, argv);
       ok(await run('/bin/launchctl', ['bootout', `${domain}/${label}`]));
+      await until(() => darwinLaunchdJob(label), row => row.state === 'absent', 10_000);
     }
   }
   assert.equal(darwinLaunchdJob(label).state, 'absent');
