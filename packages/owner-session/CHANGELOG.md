@@ -1,5 +1,11 @@
 # @cotal-ai/owner-session
 
+## 0.195.0
+
+### Patch Changes
+
+- @cotal-ai/core@0.195.0
+
 ## 0.194.0
 
 ### Patch Changes
