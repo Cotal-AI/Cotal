@@ -11,6 +11,10 @@ export interface AgentApp {
 /** What the person started on one row, and how it went. */
 export type Activity =
   | { kind: "installing" | "signing-in"; line?: string; url?: string }
+  | { kind: "updating"; line?: string }
+  | { kind: "replace-required"; detail?: string }
+  | { kind: "updated" }
+  | { kind: "update-failed"; message: string; detail?: string }
   | { kind: "failed"; action: "install" | "sign-in"; message: string; detail?: string };
 
 const ORDER = ["claude", "codex", "opencode", "pi", "jcode", "hermes"];
@@ -37,15 +41,19 @@ export interface RowView {
   tone: "ready" | "warn" | "missing" | "busy" | "failed" | "off";
   status: string;
   line?: string;
-  action?: { kind: "install" | "sign-in" | "open-page"; label: string; primary?: boolean };
+  action?: { kind: "install" | "update" | "sign-in" | "open-page"; label: string; primary?: boolean };
   detail?: string;
 }
 
 /** What one row says and offers. Pure, so every state is tested without a window. */
 export function rowView(app: AgentApp, activity: Activity | undefined, platform: string): RowView {
   if (activity?.kind === "installing") return { tone: "busy", status: `Installing from ${app.install?.source ?? "its maker"}…`, ...(activity.line ? { line: activity.line } : {}) };
+  if (activity?.kind === "updating") return { tone: "busy", status: "Updating Codex…", line: activity.line ?? "Starting OpenAI’s installer…" };
   if (activity?.kind === "signing-in") return { tone: "busy", status: "Finish signing in in your browser", ...(activity.line ? { line: activity.line } : {}), ...(activity.url ? { action: { kind: "open-page", label: "Open sign-in page" } } : {}) };
+  if (activity?.kind === "replace-required") return { tone: "warn", status: "Update Codex lets OpenAI’s installer replace your older standalone Codex installation.", action: { kind: "update", label: "Update Codex" }, detail: activity.detail };
+  if (activity?.kind === "update-failed") return { tone: "failed", status: activity.message, detail: activity.detail };
   const version = app.version ? ` · version ${app.version}` : "";
+  if (activity?.kind === "updated") return { tone: isReady(app) ? "ready" : "warn", status: "Codex is installed", ...(app.state === "signed-out" ? { action: { kind: "sign-in", label: "Sign in" } } : {}) };
   if (activity?.kind === "failed") return { tone: "failed", status: `${activity.action === "install" ? "Couldn’t install" : "Couldn’t sign in"}: ${activity.message}`, action: { kind: activity.action, label: "Try again" }, ...(activity.detail ? { detail: activity.detail } : {}) };
   if (app.state === "signed-in") return { tone: "ready", status: `Signed in${version}` };
   if (app.state === "installed") return { tone: "ready", status: `Installed${version}` };

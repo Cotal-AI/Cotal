@@ -31,7 +31,7 @@ function logo(name: string): HTMLElement {
 export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
 
 /** One bridge request; progress lines arrive through `onLine`. */
-export async function appRequest(request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install" | "agent-app-sign-in"; name: string }, onLine?: (line: string) => void): Promise<AppResult> {
+export async function appRequest(request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install"; name: string; replace?: true } | { op: "agent-app-sign-in"; name: string }, onLine?: (line: string) => void): Promise<AppResult> {
   const events = new Channel<Frame & { name?: string }>();
   events.onmessage = frame => { if ((frame.event as string) === "agent-app-progress" && typeof frame.line === "string") onLine?.(frame.line); };
   const result = requireResult(await invoke<Frame>("daemon_request", { request, onEvent: events }));
@@ -133,7 +133,7 @@ export class AgentApps {
   private servicePending = false;
   constructor(private readonly host: AgentAppsHost) {}
 
-  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "signing-in"); }
+  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in"); }
 
   observeRunningAgents(count: number | undefined, now = Date.now()): void {
     if (typeof count !== "number") return;
@@ -153,6 +153,10 @@ export class AgentApps {
       try {
         const result = await appRequest({ op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) });
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
+        if (refresh) {
+          const codex = this.activity.get("codex");
+          if (codex?.kind === "updated" || codex?.kind === "update-failed") this.activity.delete("codex");
+        }
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
         if (this.management !== "other-copy") this.installedBeforeOwnerChanged = undefined;
@@ -179,7 +183,7 @@ export class AgentApps {
     this.apps = orderedApps([...(this.apps ?? []).filter(item => item.name !== app.name), app]);
   }
 
-  private progress(name: string, kind: "installing" | "signing-in"): (line: string) => void {
+  private progress(name: string, kind: "installing" | "updating" | "signing-in"): (line: string) => void {
     return line => {
       const current = this.activity.get(name);
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
@@ -203,16 +207,20 @@ export class AgentApps {
     return true;
   }
 
-  async install(name: string): Promise<void> {
+  async install(name: string, replace?: true): Promise<void> {
     if (this.busy || this.readOnly) return;
+    if (replace && (name !== "codex" || this.activity.get(name)?.kind !== "replace-required")) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "installing" }); this.message = ""; this.host.changed();
+    const kind = replace ? "updating" : "installing";
+    this.activity.set(name, { kind }); this.message = ""; this.host.changed();
     this.lastIdlePickup = -Infinity;
-    this.host.announce(`Installing ${title}.`);
+    this.host.announce(replace ? "Updating Codex." : `Installing ${title}.`);
     try {
-      const result = await appRequest({ op: "agent-app-install", name }, this.progress(name, "installing"));
+      const result = await appRequest({ op: "agent-app-install", name, ...(replace ? { replace } : {}) }, this.progress(name, kind));
+      if (replace && (!result.app || result.app.state === "missing")) throw new Error("Cotal could not verify the installed Codex.");
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
+      if (replace) this.activity.set(name, { kind: "updated" });
       if (result.serviceOwner) {
         this.management = "other-copy";
         this.serviceOwner = result.serviceOwner;
@@ -225,11 +233,22 @@ export class AgentApps {
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
       this.message = installedMessage(title, result);
       this.host.announce(this.message);
-      if (result.app?.state === "signed-out") await this.signIn(name, result);
+      if (!replace && result.app?.state === "signed-out") await this.signIn(name, result);
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
-      this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
-      this.host.announce(`${title} could not be installed.`);
+      const detail = refusalDetail(error);
+      if (replace) {
+        const message = error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED"
+          ? refusalMessage(error) : "Choose Check again to see whether the Codex update finished.";
+        this.activity.set(name, { kind: "update-failed", message, detail });
+        this.host.announce(message);
+      } else if (name === "codex" && this.host.platform() === "win32" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_REQUIRED") {
+        this.activity.set(name, { kind: "replace-required", detail });
+        this.host.announce("Choose Update Codex to replace your older standalone Codex installation.");
+      } else {
+        this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), detail });
+        this.host.announce(`${title} could not be installed.`);
+      }
     } finally { this.host.changed(); }
   }
 
@@ -254,7 +273,8 @@ export class AgentApps {
 
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
-    void (kind === "install" ? this.install(app.name) : this.signIn(app.name));
+    if (kind === "update") void this.install(app.name, true);
+    else void (kind === "install" ? this.install(app.name) : this.signIn(app.name));
   }
 
   renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement): void {

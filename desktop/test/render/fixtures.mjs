@@ -109,6 +109,18 @@ export function nativeStub(scenario) {
       if (request.op === "agent-app-install" || request.op === "agent-app-sign-in") {
         state.appActions = [...(state.appActions ?? []), `${request.op}:${request.name}`];
         const installing = request.op === "agent-app-install";
+        if (installing && request.name === "codex" && state.codexReplace) {
+          (state.codexRequests ??= []).push(request);
+          const failure = (code, message, detail) => ({ v: 1, event: "result", ok: false, error: { code: "OPERATION_FAILED", message, native: { code, detail } } });
+          if (request.replace !== true) return failure("CODEX_REPLACE_REQUIRED", "The Codex installer stopped with exit code 1", "Cannot replace older standalone install without confirmation: C:\\Users\\Test\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin");
+          await new Promise(resolve => { window.__codexProgress = resolve; });
+          send({ v: 1, event: "agent-app-progress", name: "codex", line: "Replacing the older Codex installation…" });
+          await new Promise(resolve => { window.__codexFinish = resolve; });
+          if (state.codexReplace === "refused") return failure("CODEX_REPLACE_FAILED", "Check for unrelated files in the older Codex installation folder before updating it.", "Refusing to replace non-empty directory");
+          const app = { ...state.agentApps.find(item => item.name === "codex"), state: "signed-out", version: "0.174.0" };
+          state.agentApps = state.agentApps.map(item => item.name === "codex" ? app : item);
+          return ok({ app });
+        }
         for (const line of installing ? state.installLines ?? ["Downloading the installer from its maker", "Installing native build latest…"] : ["Opening browser to sign in…", "If the browser didn't open, visit:", "https://claude.ai/oauth/authorize?code=true"]) send({ v: 1, event: "agent-app-progress", name: request.name, line });
         if (installing ? state.appInstallHold : state.signInHold) await new Promise(() => {});
         if (installing && state.appInstallUnknown) return fail("OPERATION_UNKNOWN", "The service disconnected before returning the install result.");
@@ -490,6 +502,30 @@ const appOwnerRefusals = [
   ["no-user-services", "Cotal can't reach this Linux session's user services. Open Cotal from a desktop session, then choose Check again.", "Check again"],
 ];
 const appsScenarios = [
+  ...["done", "refused"].map(outcome => ({
+    name: `agent-apps-codex-update-${outcome}`,
+    state: { ...connectedApps, platform: "win32", agentApps: noApps, codexReplace: outcome },
+    act: async page => {
+      await openApps(page);
+      const row = page.locator('[data-app="codex"]');
+      await row.getByRole("button", { name: "Install: Codex", exact: true }).click();
+      const update = row.getByRole("button", { name: "Update Codex: Codex", exact: true });
+      await update.waitFor();
+      assert.deepEqual(await row.getByRole("button").allTextContents(), ["Update Codex"]);
+      assert.match(await row.locator(".app-status").textContent(), /replace your older standalone Codex installation/);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }]);
+      await update.click();
+      await row.getByText("Starting OpenAI’s installer…", { exact: true }).waitFor();
+      assert.equal(await row.getByRole("button").count(), 0);
+      await page.evaluate(() => window.__codexProgress());
+      await row.getByText("Replacing the older Codex installation…", { exact: true }).waitFor();
+      await page.evaluate(() => window.__codexFinish());
+      await row.getByText(outcome === "done" ? "Codex is installed" : "Check for unrelated files in the older Codex installation folder before updating it.", { exact: true }).waitFor();
+      assert.deepEqual(await page.evaluate(() => window.__renderState.codexRequests), [{ op: "agent-app-install", name: "codex" }, { op: "agent-app-install", name: "codex", replace: true }]);
+      assert.deepEqual(await row.getByRole("button").allTextContents(), outcome === "done" ? ["Sign in"] : []);
+      assert.deepEqual(await page.evaluate(() => window.__renderState.appActions), ["agent-app-install:codex", "agent-app-install:codex"]);
+    },
+  })),
   { name: "agent-apps-before-setup", state: { trackAppNavigation: true, agentApps: noApps, appManagement: "local" }, act: async page => {
     await page.locator("#sign-in-panel:not([hidden])").waitFor();
     const title = await page.locator("#connection-title").textContent();
