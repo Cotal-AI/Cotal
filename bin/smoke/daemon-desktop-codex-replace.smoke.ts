@@ -32,13 +32,13 @@ interface Frame {
 }
 
 async function request(replace?: true): Promise<Frame[]> {
-  const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { env, windowsHide: true });
+  const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { env, windowsHide: true, timeout: 180_000 });
   child.stdin.end(JSON.stringify({ op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr);
   let output = "";
   for await (const chunk of child.stdout.setEncoding("utf8")) { output += chunk; process.stdout.write(chunk); }
   const frames = output.trim().split("\n").map(line => JSON.parse(line) as Frame);
-  assert.equal(frames.at(-1)?.event, "result", output);
+  assert.equal(frames.at(-1)?.event, "result", `The Codex installer request did not return a result within three minutes:\n${output}`);
   assert.match(frames[0]?.line ?? "", /^Downloading the Codex installer from chatgpt\.com$/);
   const failure = frames.at(-1)?.error;
   assert.ok(!`${failure?.message ?? ""}\n${failure?.native?.detail ?? ""}`.includes("download OpenAI’s Codex installer"), `Could not download OpenAI’s Codex installer from https://chatgpt.com/codex/install.ps1:\n${output}`);

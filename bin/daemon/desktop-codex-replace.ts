@@ -19,22 +19,27 @@ type Emit = (line: string) => void;
 export function codexReplacementConsole(dir: string, write: Emit, progress: Emit) {
   let output = "";
   let confirmed = false;
-  let answeredLine = "";
+  let answeredAt = -1;
+  let discarded = 0;
   return {
     get confirmed() { return confirmed; },
     push(chunk: string) {
-      output = (output + chunk).slice(-4096);
+      output += chunk;
+      if (output.length > 4096) {
+        discarded += output.length - 4096;
+        output = output.slice(-4096);
+      }
       const clean = stripVTControlCharacters(output);
       const lines = clean.split(/[\r\n]+/).map(line => line.trim()).filter(Boolean);
       const line = lines.at(-1) ?? "";
-      const promptSnapshot = lines.join("\n");
+      const position = discarded + output.trimEnd().length;
       const target = lines.map(line => olderInstallLine.exec(line)?.[1]).findLast(Boolean);
       if (!confirmed && line === replacePrompt && target && target.toLowerCase() === dir.toLowerCase()) {
         confirmed = true;
-        answeredLine = promptSnapshot;
+        answeredAt = position;
         write("y\r");
         progress("Replacing the older Codex installation…");
-      } else if (promptSnapshot !== answeredLine && /\?\s*(?:\[[^\]]+\])?\s*:?$|\[(?:y(?:es)?\s*[/|]\s*n(?:o)?|n(?:o)?\s*[/|]\s*y(?:es)?)\]\s*:?$/i.test(line)) {
+      } else if ((line !== replacePrompt || position !== answeredAt) && /\?\s*(?:\[[^\]]+\])?\s*:?$|\[(?:y(?:es)?\s*[/|]\s*n(?:o)?|n(?:o)?\s*[/|]\s*y(?:es)?)\]\s*:?$/i.test(line)) {
         // Read-Host can split its question and answer hint across writes.
         if ([replacePrompt, launchPrompt].some(prompt => prompt.startsWith(line) && prompt !== line)) return;
         return { question: line, installed: confirmed && line === launchPrompt && installedLine.test(clean) };
@@ -62,7 +67,7 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   });
   const detail = result.tail.join("\n");
   if (result.stopUnconfirmed) throw codexReplacementFailure("Cotal couldn’t confirm that OpenAI’s installer stopped; wait for it to close before trying again.", detail);
-  if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve.", detail);
+  if (result.unexpectedPrompt) throw codexReplacementFailure("Cotal stopped because OpenAI’s installer asked a question it could not approve.", `${result.unexpectedPrompt}\n${detail}`);
   if (detail.includes("Could not download OpenAI’s Codex installer")) throw codexReplacementFailure("Check your internet connection because Cotal couldn’t download OpenAI’s Codex installer.", detail);
   if (result.timedOut) throw codexReplacementFailure("OpenAI’s installer took too long and was stopped.", detail);
   if (detail.includes("Refusing to replace non-empty directory")) throw codexReplacementFailure("Check for unrelated files in the older Codex installation folder before updating it.", detail);
