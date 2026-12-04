@@ -40,6 +40,7 @@ jobs:
           echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
       - run: pnpm install --frozen-lockfile --child-concurrency=2
       - run: pnpm --filter cotal-ai... --workspace-concurrency 3 build
+      - run: pnpm --filter @cotal-ai/seat build:native
       - run: node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
       - name: Update an occupied installed LaunchAgent
         run: node --import tsx bin/smoke/macos-hosted-manager-update.smoke.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence"

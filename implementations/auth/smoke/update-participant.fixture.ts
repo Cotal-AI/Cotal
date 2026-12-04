@@ -15,7 +15,7 @@ export interface UpdateParticipantContext {
   project: string;
   cotalHome: string;
   report: Record<string, unknown>;
-  observeHostedManager?: (reader: CotalEndpoint) => void;
+  observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint) => void;
 }
 
 /** Uses join-user's broker/auth/IdP composition, selecting the private registry home until close. */
@@ -32,34 +32,23 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
   let service: Awaited<ReturnType<typeof startAuthService>> | undefined;
   let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
   let reader: CotalEndpoint | undefined;
+  let peer: CotalEndpoint | undefined;
   let tokenReads = 0;
   const close = async () => {
     report.participant = { ...report.participant as object, tokenReads, localManagerStarted: false };
-    try { await reader?.stop(); }
-    finally {
-      try { await service?.close(); }
-      finally {
-        try {
-          try {
-            await delivery?.stop();
-          } finally {
-            try {
-              if (exchange?.listening) await new Promise<void>((resolve, reject) => exchange!.close(error => error ? reject(error) : resolve()));
-            } finally {
-              if (idp?.listening) await new Promise<void>((resolve, reject) => idp!.close(error => error ? reject(error) : resolve()));
-            }
-          }
-        } finally {
-          try { await fixture?.close(); }
-          finally {
-            for (const key of pathKeys) {
-              if (prior[key] === undefined) delete process.env[key];
-              else process.env[key] = prior[key];
-            }
-          }
-        }
-      }
+    const errors: unknown[] = [];
+    const closeServer = async (server: Server | undefined) => {
+      if (server?.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    };
+    for (const step of [() => reader?.stop(), () => peer?.stop(), () => service?.close(), () => delivery?.stop(),
+      () => closeServer(exchange), () => closeServer(idp), () => fixture?.close()]) {
+      try { await step(); } catch (error) { errors.push(error); }
     }
+    for (const key of pathKeys) {
+      if (prior[key] === undefined) delete process.env[key];
+      else process.env[key] = prior[key];
+    }
+    if (errors.length) throw new AggregateError(errors, "update participant cleanup failed");
   };
   try {
     fixture = await startHostedAuthFixture("update-participant", 1);
@@ -155,7 +144,19 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
         channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
         card: { name: "update-lease-reader", kind: "endpoint" } });
       await reader.start();
-      observeHostedManager(reader);
+      const token = await fetch(`${origin}/api/auth/token`, { headers: { authorization: `Bearer ${session}` } });
+      assert(token.ok, "fixture IdP must issue a token to the peer");
+      const { token: idpToken } = await token.json() as { token: string };
+      const exchanged = await fetch(`${exchangeUrl}/exchange`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
+      });
+      assert(exchanged.ok, `fixture messaging exchange returned ${exchanged.status}`);
+      const { token: bearer } = await exchanged.json() as { token: string };
+      peer = new CotalEndpoint({ space: account.space, servers: fixture.servers, sentinelCreds: bundle.sentinelCreds, bearer,
+        lifecycleUid: cliLifecycle, channels: [], registerPresence: false, watchPresence: false, watchChannels: false,
+        card: { name: "update-mesh-peer", kind: "endpoint", owner, actor: "cli" } });
+      await peer.start();
+      observeHostedManager(reader, peer);
     }
     return close;
   } catch (error) {
