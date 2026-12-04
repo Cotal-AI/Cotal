@@ -10642,9 +10642,13 @@ issuance and policy evidence by admission reference. `manifest` by that referenc
 body, complete work set and ordered page digests; `page` adds a page number. `disposition` by
 reference stores the original outcome and winning position or terminal unknown. `copy` is one
 recipient obligation; `receipt` on its logical key stores settlement. Use a distinct receipt
-for the denied-mention notice key in §4. `quota` by charged member and admission class stores
-reserved amounts and outstanding reservation IDs; `reclaim` by manifest or binding ID records
-a fenced cleanup and its progress. For a composite logical key use the lowercase hex SHA-256 of its RFC 8785
+for the denied-mention notice key in §4. Member quota keys bind the charged member and class.
+Use `[space, scheduleId, "incoming", publishingMember, receivingMember]` for each directed pair,
+including a member paired with itself. `quota.<digestHex>` stores `{v:1, key, allocationId,
+maxBytes, maxEntries, holds}`: `key` is that complete tuple, `allocationId` is never reused,
+and each hold binds its operation ID and fingerprint to reserved bytes and entries. Verify the
+tuple and allocation before a revision-checked debit or credit. The protected `reclaim` row
+binds the cleanup slot and operation number below to the exact key being collected. For a composite logical key use the lowercase hex SHA-256 of its RFC 8785
 JSON tuple as the final token; store and verify the full coordinates on every lookup. Refuse a
 key collision. Store a binding reservation by `X` and a separate index by `G` (`B` is the
 same token). Use tagged tuple keys `["x",X]` and `["g",G]`. Neither record alone opens a
@@ -10683,26 +10687,81 @@ or reopens a spent window. No implicit default or unlimited class. Unknown limit
 An increase, new publisher, recipient lifecycle, membership, mention eligibility or subscription
 that expands possible work needs the same proof before admission. Do not displace held coverage.
 
-Reserve publisher and receiver work separately. The publisher pays for its input, ID, append
-attempt and bounded admission work. For every publisher and possible receiving member, preassign
-a separate incoming-delivery allowance. It covers that pair's maximum number of concurrent
-recipient lifecycles and live bindings, not the number currently connected. Deduplicate overlapping
-memberships for one lifecycle. Reserve shared body, original binding and entitlement evidence at
-full cost in each allowance that may need to retain it. Charging only a pointer while leaving the
-publisher liable for the last unread copy is insufficient. Neither a new post nor a late ack can
-draw on the recipient's publishing, bootstrap or interest allowance or another pair's allowance.
+The space authority allocates capacity from one committed schedule. Record two finite sets of
+verified member keys: `P` for all admitted publishers and `R` for all admitted receivers,
+including offline holders. Reserve every ordered pair in `P × R`, even if currently hidden or
+inactive; a new member cannot join either set without repricing. Three publishing members and
+50 receiving members require 150 pair reservations. All publishing aliases of a member share
+one append rate `A[p]`. Record per receiver the number `L[r]` of lifecycle slots, `B[r]` of
+physical binding slots, and per pair a positive cap `K[p,r]` on simultaneous admission and
+handoff transactions. A slot in use by retired or offline work is not free for another identity.
+`sum(L[r])` and `sum(B[r])` bound the durable and live audiences for one original. Record and
+enforce a positive maximum `M` for directed mentions per original. No client chooses these limits.
 
-Size each incoming allowance for unread recipients. For each admitted lifecycle and each
-participating §8 store, use its finite count limit plus room for an incoming copy before the
-oldest expires. With only an age limit, bound arrivals over every window touching that age using
-the admitted publishers' rates, including both boundary windows. Include maximum allowed body
-size, copies, indexes, receipts, pending native writes and settlement evidence in bytes and
-entries. Size live work from the maximum bindings, append rate and release window. Include
-handoff and cleanup overlap under an enforced bound on concurrent work. If neither contractual
-retention nor a proved equivalent transfer supplies a finite bound, or a required family has
-unbounded audience, do not enable that coverage. Do not shorten §8 retention, skip a recipient
-or invent an acknowledgment to make a post fit. An unread copy within the admitted limits must
-not prevent another authorized recipient receiving the next admitted post.
+Use the following arithmetic on pairs `(physical bytes, entries)`, component by component.
+Every operand is an integer; use checked arithmetic and refuse negative, missing or overflowing
+inputs. `unit[class]` is an explicit pair of positive integers in the placement schedule, not
+an estimate chosen by the reader. For each class record the maximum count of each native/private
+record family it can allocate or keep alive, and the maximum physical bytes of one such record
+on this storage placement. The unit is `(sum(count × bytes), sum(count))`. Include maximum
+encoded key, headers, body, file/index allocation, replication and copy-on-update peaks. Include
+full authority, audience, manifest and pages wherever one surviving copy may retain them;
+sharing does not lower a unit. Bounds must cover the largest legal inputs and be enforced at
+admission. A sample or an unknown broker overhead cannot certify a placement. Operators may
+reserve more physical capacity, but two builders using the same schedule must price the same
+units. This is a trusted allocator over Q, not broker enforcement of per-member quotas.
+
+At the common cut the authority reads each actual INBOX and DLV stream configuration from its
+leader and pins its incarnation, count and age in the schedule. Price the stores **separately**,
+even when configured alike. For each pair and one receiving lifecycle, let `U=1+M`. Bound
+fresh admissions over an interval of `t` seconds by `F(t)=A[p] × (ceil(t/60)+1)`. A delayed
+append or transfer can arrive during an age window from earlier work. Bound those arrivals too:
+
+- `NI` is the smaller finite term of the INBOX count per lifecycle and
+  `U × (F(INBOXageSeconds)+K[p]+K[p,r])` if INBOX has an age.
+- `ND` is the smaller finite term of the DLV count per lifecycle and
+  `NI + U × (F(DLVageSeconds)+K[p]+2×K[p,r])` if DLV has an age. `NI` covers a full older
+  INBOX draining after an outage; the two pair batches cover preparation and transfer in flight.
+
+Omit an unlimited term; no finite term refuses the cut. `K[p]` is the concurrent publisher
+transaction limit below. Require that every outstanding original or transfer not yet charged to
+one of the two store allowances occupies a transaction slot, including during replay. If an
+implementation can accumulate another unbounded queue between them, it cannot use this bound.
+Repeated physical writes for one logical copy must also be bounded by the in-flight reservation.
+Use these classes for each `(p,r)`:
+
+| Units | Number reserved |
+| --- | --- |
+| Durable copy in INBOX, including private dependencies and receipt | `L[r] × (NI+1)` |
+| Durable copy in DLV, including private dependencies and receipt | `L[r] × (ND+1)` |
+| Live offer, attempt and final claim | `B[r] × (F(30)+K[p])` |
+| In-flight pair work, including unsettled writes and transfer or cleanup overlap | `K[p,r]` |
+
+Sum the four numbers multiplied by their respective units. The `+1` in each store provides
+space for the incoming copy before count eviction. An in-flight unit must cover one complete
+maximum transaction for the pair, including all its copies before transfer. Charge the publisher
+for its input, ID, attempt and bounded admission independently. Never draw receiver costs from
+another pair, the recipient's publishing capacity or the publisher's allowance after transfer.
+The two native stores retain their §8 semantics: their count is per recipient lifecycle across
+all publishers. A newer A copy can therefore evict an older B copy on that lifecycle. Pair
+reservations guarantee funding, not a separate retention promise per publisher. Source history
+is a separate read only while the original is retained and both §15.23 checks pass.
+For example, with counts 3 and 7 respectively, neither age set, `L=2`, `B=3`, `A=5` and
+`K[p]=1`, `K[p,r]=2`, reserve 8 INBOX, 16 DLV, 33 live and 2 in-flight units for this pair. Do not select
+the smaller store count for both or multiply one pair by the number of active subscribers.
+
+For publisher work, the schedule also pins a maximum admitted generation lifetime `H` in
+seconds, maximum event source subjects per publisher member `S[p]`, and a positive maximum
+of concurrent publisher transactions `K[p]`. Reserve `A[p] × (ceil(H/60)+1)` ID units,
+`1,441 × A[p]` caller-reconciliation units, `S[p] × (Nsrc[p]+1)` retained-original units
+and `K[p]` complete append transaction units. For `Nsrc[p]` use the smaller finite term of
+the actual EVPOST count per subject and `F(EVPOSTageSeconds)+K[p]`; no finite
+term refuses the placement. All units use the same verified cost table. Allocate bootstrap
+and interest capacity separately, including `11 × bootstrapRate` possible X reservations for
+the 600-second window and every closed interest still charged until its binding is fenced.
+A placement must bound uncollected interests by its enforced interest rate and binding horizon,
+not solely its current subscription count. Refuse an overlong new generation rather than
+silently reducing existing obligations. Include EVPOST in retention-change preflight below.
 
 Allocate the quota ledgers before admitting the participants. A copy can outlive a publisher
 reservation only after a confirmed transfer of its bytes, authority and remaining obligations to
@@ -10710,20 +10769,45 @@ its preassigned allowance. For each fresh append, bootstrap X or interest ID, re
 ledgers before creating any request-specific key. Charge abandoned attempts and count aliases
 against the same member's caps. Reserve all parts of an append under one recoverable decision
 in an order shared with audience changes. Partial reservations never authorize append. Settle or undo them idempotently from that decision after fencing pending
-writes. Do not wait for a recipient acknowledgment to release the publisher's transferred work.
-An over-limit new operation receives the fixed `unavailable` response (no pair for bootstrap);
-it creates no delivery work. Within the admitted audience/rates, an unread recipient is not an
-over-limit publisher. An actual storage or continuity failure is an operating fault: withhold
-unproved effects, retain reservations and report the fault rather than charging another member.
+writes. A confirmed transfer binds the winning receipt and exact recipient work set to verified private
+bytes and authority, with the full debit for every receiving pair durable before releasing the
+publisher's corresponding hold. Verify the destination's original incarnation/position, body
+digest, manifest/pages and receipt by leader read or equivalent non-rollback evidence. A native
+publish acknowledgment, content pointer or partial set does not establish transfer. Do not wait
+for a recipient acknowledgment after transfer.
 
-The operating reserve covers the maximum simultaneous retirement, settlement, cleanup and restore
-transactions permitted by the schedule, including one complete verified batch and its retry
-journal per active worker. Include their worst-case bytes and entries in addition to the member
-allowances. Serialize maintenance where necessary to meet that bound, with independent capacity
-for immediate withdrawal fences. If a cost, audience limit or isolation proof is missing, refuse
-the switch. If protected capacity is lost later, close affected admissions, keep outstanding
-work fenced and report the fault; never report a withdrawal complete from a quota result. Only
-authorized operators see the schedule and usage.
+An over-limit new operation receives fixed `unavailable` (no pair for bootstrap). If a required
+pair has no free reserved transition slot, do not append for a subset: withhold this whole new
+original before any source write. This does not block originals whose required pairs have room.
+Saturation by ordinary unread entries within the admitted contract must fit the formula; if a
+verified mandatory operation still cannot fit, report a capacity fault, not a publisher overrun.
+On contractual count eviction or age expiry verify the original recipient entry, native store
+incarnation and actual eviction or expiry *on that store*. Settle only that obligation and
+credit its allocation once under the cleanup fence. An authorized equivalent handoff may still
+owe its own copy. A late acknowledgment for the old position cannot consume a newer entry,
+restore the expired one or release a second credit. Neither a timeout nor EVPOST expiry proves
+a member copy expired.
+
+The schedule specifies `workers[c]`, `batch[c]` and the per-worker journal unit for each of
+`withdraw`, `settle`, `reclaim` and `restore`. Each is a positive integer or pair as appropriate.
+A worker may own at most one batch, with at most `batch[c]` records in flight; `workers[reclaim]`
+is the number of cleanup slots below. Reserve `sum(workers[c] × (unit[journal,c] + batch[c] ×
+unit[item,c]))` **in addition** to all member and pair allocations. Size the independent
+withdrawal portion for the largest admitted simultaneous fence, including pending releases;
+a maintenance queue cannot consume it. An implementation that cannot prove that bound cannot
+enable the binding. Loss of protected capacity after enablement is a fault; keep affected work
+fenced, never report withdrawal complete from a quota result. Only authorized operators see
+the schedule or usage.
+
+Before changing the EVPOST, INBOX or DLV count or age, member/lifecycle or binding caps,
+rates, storage layout, worker caps, or the charged record formats, price the entire resulting
+schedule under the same admission fence. Reserve any increase before the first native update.
+Also fund any intermediate pair of stream configurations if updates are not atomic. Refuse an
+unfunded proposed change without touching either store or displacing held work. After a partial
+update retain the larger required reservation for each store, report the actual configuration,
+and reconcile before further changes. A decrease is not credit for entries not yet proved gone.
+Retire an allocation only when the authority durably ends admissions to its identity, fences
+all late operations, and proves every existing obligation settled or transferred.
 
 Before reclaiming a key, the custodian records a revision-checked cleanup intent, fences all
 writers and pending native operations on it, and proves no current or recoverable obligation
@@ -10736,10 +10820,27 @@ stays closed against join retries until its binding is fenced; a `bind` reservat
 also waits for X's bootstrap horizon. The `id` rule above preserves uniqueness without an
 unbounded lifetime list of IDs. A pending or unknown effect is never freed merely by age.
 
-`authority`, `audience`, `manifest`, `page`, `body`, `original` and `disposition` end only after
-all writes, live offers, member copies, notices, reader checks, caller reconciliation and backup
-cuts that can use them have settled, expired under their own contracts, or taken verified
-independent custody. A terminal unknown is not a negative receipt: close its WAL lineage to
+At reservation record the trusted authority's time `t0`. The private caller-reconciliation
+window for this original ends at `t0 + 86,400 seconds`. It does not extend an expired G or
+authorize a successor to use the old caller route. Budget for each publisher's maximum append
+rate across all 1,441 UTC windows touching that day, including unsuccessful admitted attempts.
+Keep the ID separately until its own generation fence and horizon. After the reconciliation
+window, a request without independent standing read authority receives the same `unavailable`
+as for an unknown original; an older backup cannot start another window.
+
+For `authority`, `disposition`, `original`, `audience`, `manifest`, `page` and `body`, the
+custodian tests the following remaining references under the cleanup fence. Caller recovery
+ends at the stated deadline; live interest for this original ends at the earlier of the
+30-second release deadline and binding horizon, after fencing pending releases. Native history
+ends on proved removal of this exact EVPOST position. Each copy and notice ends at confirmed
+handling or the applicable §8 store's proved count eviction/age expiry, or transfers to the
+verified receiver allocation above. A backup stops pinning the live copy when its independent
+sealed cut is confirmed or its capture is verifiably abandoned. Resolve or fence the original
+append, source replay and all pending writes before deleting evidence. On the first cleanup
+pass after all references end or transfer, reclaim the row. A last retained original with no
+age limit may legitimately need evidence indefinitely; charge it to that source's reserved
+retained set, rather than inventing a time at which it disappears. A lost native response is
+an unresolved operation in its assigned slot, not a fresh 24-hour entitlement. A terminal unknown is not a negative receipt: close its WAL lineage to
 retry and keep the outstanding obligations in their receiving allowances. A `copy` or `receipt`
 ends only when no live original, native redelivery, private work set or restore can recreate or
 spend that obligation. A `quota` row ends when the admitted allocation is retired, no operation
@@ -10805,8 +10906,10 @@ on restart; the established G can continue until its own fence or horizon.
 
 1. The host's census observer obtains the existing short-lived account census credential from
    the authorized SYS issuer for each observation or group of observations within its lifetime.
-   Never lend it or its signer to a viewer or delivery worker. Without a fresh authenticated
-   observation before release, return no pair. Through that credential, request account-scoped
+   The deployment must have an operator-authorized host that actually holds that signing authority;
+   a mint helper does not locate a signer or start an issuer. Never lend the credential or its
+   signer to a viewer or delivery worker. Without a fresh authenticated observation before release,
+   return no pair. Through that credential, request account-scoped
    CONNZ on the pinned broker. Check the replying server ID, account, live CID and broker-authenticated principal
    against the recorded exchange. Bind the server ID to one process boot: the operator must
    fence old listeners and pending requests before a server identity can be reused. A CID or
@@ -10947,7 +11050,9 @@ publisher lifecycle, exact serialized public envelope bytes, message ID and expe
 subject sequence with the §13.19 transaction. Freeze the envelope timestamp and sender display
 fields too. Record `prepared` durably before any send. The exclusive sender moves it to
 `send-possible` and confirms that write before any code may release the request. This marker
-records possibility, not broker receipt, and cannot be reset. A continuous journal still at
+records possibility, not broker receipt, and cannot be reset. A journal is continuous only
+when the authority verifies its non-rollback commitment, every transition from `prepared`, and
+exclusive custody of every sender that could have sent. A continuous journal still at
 `prepared` after every sender has been permanently fenced is evidence that no send began. A
 missing row, a restored older journal or a lost transition response is not that evidence.
 In the reference format this is WAL v5. Readers that do not support v5 refuse it
@@ -10977,10 +11082,22 @@ After G expires, fence all pending writes and effects. If the end of source rete
 verified loss of source continuity makes a positive or negative decision impossible, persist
 terminal `closed-unknown` in `disposition` and close that WAL transaction to further attempts.
 It remains `unavailable` to the caller: do not advance its input as delivered, repeat a sibling,
-acknowledge a recipient, or start a successor over the gap. A separately authorized new input
-lineage needs an explicit discontinuity recorded for the owner. Any outstanding durable
-obligation, evidence or quota reservation remains until independently settled or its own
-contractual retention ends. Terminal uncertainty is not a successful release.
+acknowledge a recipient, or start a successor over the gap. The publisher's trusted input
+custodian records the stopped source cursor and terminal outcome in the durable WAL. Only the
+principal authorized to start a new input lineage may request a discontinuity; the custodian
+records the authorization, old stopped lineage/cursor, outcome and new lineage together and
+reports it to the owner. The old cursor never advances as delivered. This also applies to a
+proved never-sent frozen append after G closes.
+
+When `t0 + 86,400 seconds` has passed and G is permanently fenced, stop accepting caller
+reconciliation for the original. For `closed-unknown`, transfer the no-retry obligation to the
+non-rollback stopped-lineage record above, and all positive or unresolved recipient obligations
+to their private pair allocations before reclaiming the disposition under the listed reference
+checks. Proved irreversible retirement of the source incarnation can end its native-history
+reference; loss of contact cannot. If a pending effect or outstanding copy cannot be accounted
+for, retain the evidence in its reserved slot and report the fault. The 24-hour limit bounds
+caller service, not the lifetime of an unread copy. Terminal uncertainty is never a successful
+release.
 Return no other publisher's body, identifier or position to explain a conflict. Uncertain work cannot reopen the next publisher's
 interval or authorize repeating a sibling that may already have landed.
 
