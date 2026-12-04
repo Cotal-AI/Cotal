@@ -1184,7 +1184,7 @@ stock profile overlaps several of those grants. Refuse issuance if the profile c
 
 | Profile | Application publish | Read surface | Notes |
 | --- | --- | --- | --- |
-| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). |
+| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. An interactive ledger row grants `inspect` and `ps` on that instance whatever its scope. Its stock `despawn`, `attach`, `input` and `interrupt` rows use owner mode with the caller's own owner as target (§13.21). When §15.13 applies, mint `attach`, `input` or `interrupt` only for paths verified to enforce that section; withhold other covering rows and fence any already issued. |
 | `observer` | none | chat, CHAT history, presence, channel registry | DMs invisible |
 | `admin` | none | whole space live tap plus DM history | plaintext god-view, opt-in |
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
@@ -6865,9 +6865,16 @@ is self-asserted there, and the route's guarantees are outside the security clai
 whatever the row's scope. A parent cannot hand its kind to the agents it spawns, so no agent
 credential carries these rows. They ride the person's sign-in, and a process that uses that sign-in,
 such as a shell running as the person where they are signed in, uses them too.
-A `manager-caller` view minted from an interactive row carries the Manager's `inspect` and `ps`, and owner-mode
-`despawn`, `attach`, `input` and `interrupt` (§9), on its instance, the target owner pinned to the
-caller's own. An `agent` credential minted from one subscribes `chat.<owner>.*.events.<owner>.*`:
+In the stock profile an interactive `manager-caller` view carries `inspect` and `ps` and the
+owner-mode `despawn`, `attach`, `input` and `interrupt` rows on its Manager instance (§9). The
+latter pin the caller's own owner, not a target actor or lifecycle. Where §15.13 applies, mint a
+row covering `input` or `interrupt` only if every reachable Manager enforces `message` through
+the actual effect on the verified target. Mint `attach` only if the Manager and its terminal
+bridge also enforce that section through redemption and frame release. Otherwise omit the row;
+before the change takes effect, fence existing covering grants, offers and sessions or refuse
+the change (§15.5). Interactive kind does not waive these checks.
+
+An `agent` credential minted from an interactive row subscribes `chat.<owner>.*.events.<owner>.*`:
 every post a principal under its owner makes on the event channels (§13.19) of the agents under that
 owner in the stock binding. It also holds one create of its own `chathist_` reader with that filter. These are the
 stock rows: with scoped discovery on, §§15.22–15.24 separate ordinary posts, live event posts
@@ -9525,8 +9532,9 @@ Before switching, provide a confined way for a supported client to obtain its ow
 under §13.15, or refuse the switch. Fence outstanding reads and their old destinations. Reconnect every principal in batches under the reissue
 budget (§15.10). Remove every consumer those reads created,
 including presence and registry watches, or verify it cannot deliver to any destination a client
-still holds. Fence the old event publishers and history consumers (§15.22, §15.23). Report the
-withdrawal applied only after the whole boundary is confirmed. Report a replacement separately
+still holds. Fence the old event publishers and history consumers (§15.22, §15.23). Establish
+the §15.22 event-post frontier for memberships already open before admitting posts on the new
+rail. Report the withdrawal applied only after the whole boundary is confirmed. Report a replacement separately
 as pending until its connection is accepted, or report verified disconnection rather than a
 successful reconnect. Retain the prior credential's recorded renewal deadline for that report
 (§15.10). Later hides reissue only viewers whose
@@ -9780,6 +9788,18 @@ names (§13.21). Its retained side is served under §15.23. This revision does n
 event-post subject. Moving an event post to that rail preserves the channel's §4 delivery class,
 including its durable backstop for eligible members within retention. This does not turn a
 separate tool payload into a channel post.
+
+At the switch, keep publication on the new rail closed and order joins and leaves against the
+cut. For every concrete or family durable membership open at that cut, including an offline
+member's, establish `join[S]` at the last assigned sequence of the new event-post source
+incarnation `S` at the cut (zero for a verified fresh source with no assigned sequence).
+Preserve the membership's lifecycle, generation and CHAT interval. The first new-rail post
+after the cut is in that open interval without a rejoin; normal read and delivery checks still
+apply. A membership closed before the cut gains no interval on `S`; a join after it takes its
+own frontier (§7). Commit the complete mapping and the switch together before opening the
+rail. If the membership census, source continuity or cut cannot be proved, refuse the switch
+and any hide that depends on it. Do not invent a frontier, skip offline members or expose the
+private position in a reply (§15.23).
 
 A payload-stream record is an event payload. On the scoped event-post rail only its publisher
 can write its events. For chat records under an event-shaped name, record the cutover position
