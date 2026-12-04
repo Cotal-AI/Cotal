@@ -181,6 +181,31 @@ function checkSleepContracts(): void {
   }
 }
 
+function checkInitialDmBatchOptions(): void {
+  const options = { space: "sleep-options", card: { name: "batch-test", kind: "endpoint" as const }, initialDmBatch: 2 };
+  const incompatible = [
+    ["dmOnly", {
+      card: { ...options.card, id: newIdentity().id },
+      creds: async () => { throw new Error("constructor must not request credentials"); },
+      lifecycleUid: mintLifecycleUid(),
+      registerPresence: false,
+      watchPresence: false,
+      watchChannels: false,
+      dmOnly: { handler: () => {} },
+    }, /EndpointOptions\.initialDmBatch.*dmOnly/],
+    ["consume: false", { consume: false }, /EndpointOptions\.initialDmBatch.*consume/],
+  ] as const;
+  for (const [mode, overrides, refusal] of incompatible) {
+    const label = `initialDmBatch is refused with ${mode}`;
+    try {
+      assert.throws(() => new CotalEndpoint({ ...options, ...overrides }), refusal);
+      check(label, true);
+    } catch (error) {
+      check(label, false, String(error));
+    }
+  }
+}
+
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 async function until<T>(fn: () => Promise<T | undefined | false> | T | undefined | false, timeoutMs = 25_000, intervalMs = 150): Promise<T | undefined> {
   const deadline = Date.now() + timeoutMs;
@@ -494,6 +519,7 @@ configurePiHome(sandboxHome, sandboxConfig, provider.url);
 
 try {
   checkSleepContracts();
+  checkInitialDmBatchOptions();
   // ---------------------------------------------------------------------------
   // 0. Runtime contract & LegacyPtyRuntime sleepPolicy check
   // ---------------------------------------------------------------------------
@@ -1796,7 +1822,7 @@ try {
   console.log(`sleep-wake command cells: ${JSON.stringify(commandCounts)} (expected ${JSON.stringify(expected)})`);
   if (!countsMatch) failed++;
 }
-const EXPECTED_CHECKS = 99;
+const EXPECTED_CHECKS = 101;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
