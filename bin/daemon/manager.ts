@@ -7,7 +7,7 @@ import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff 
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
 import type { DaemonPaths } from "./endpoint.js";
-import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import {
@@ -35,7 +35,7 @@ import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type Stal
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
 import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
-import { managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, safeDiagnostic } from "./manager-unit-log.js";
+import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, safeDiagnostic } from "./manager-unit-log.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
@@ -237,6 +237,20 @@ function hostedLogWriter(l: Live, root: string, append: (text: string) => void, 
     else if (previous !== undefined) writes?.wrote?.(root);
     if (message !== previous) notify();
   };
+}
+
+function managerLaunchEnv(version: string): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
+  // The native service does not inherit the updater's environment. Delegate only from the
+  // verified journal for this generation, so boot can materialize connectors under its closure.
+  const recovery = readUpdateRecovery();
+  if (recovery?.phase === "verified-ready" && recovery.installed === version && recovery.owner && liveUpdateClosureOwner(recovery)) {
+    env.COTAL_UPDATE_CLOSURE_OWNER = String(recovery.owner.pid);
+    env.COTAL_UPDATE_CLOSURE_NONCE = recovery.owner.nonce;
+    env.COTAL_UPDATE_CLOSURE_START = recovery.owner.start;
+    env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
+  }
+  return env;
 }
 
 function cleanupRemedyForSpace(home: string, space: string, instanceId: string | undefined, idpUrl?: string): string {
@@ -870,12 +884,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     mkSecretDir(root); mkSecretDir(join(root, ".cotal"));
     writeDefaultPersonaForLaunch(root);
     const logFile = join(root, "manager.log");
-    const append = (text: string) => {
-      const safe = safeDiagnostic(text);
-      if (existsSync(logFile) && statSync(logFile).size + Buffer.byteLength(safe) > 1024 * 1024) renameSync(logFile, `${logFile}.1`);
-      appendFileSync(logFile, safe, { mode: 0o600 });
-      chmodSync(logFile, 0o600);
-    };
+    const append = (text: string) => appendManagerLog(logFile, safeDiagnostic(text));
     let [node, ...argv] = daemonArgv();
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
@@ -895,16 +904,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
     const stderr = managerStderrTail();
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
-    // The native service does not inherit the updater's environment. Delegate only from the
-    // verified journal for this generation, so boot can materialize connectors under its closure.
-    const recovery = readUpdateRecovery();
-    if (recovery?.phase === "verified-ready" && recovery.installed === version && recovery.owner && liveUpdateClosureOwner(recovery)) {
-      env.COTAL_UPDATE_CLOSURE_OWNER = String(recovery.owner.pid);
-      env.COTAL_UPDATE_CLOSURE_NONCE = recovery.owner.nonce;
-      env.COTAL_UPDATE_CLOSURE_START = recovery.owner.start;
-      env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
-    }
+    const env = managerLaunchEnv(version);
     const args = [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version];
     const session = independentUnits ? loadIdpSession(home, entry.userAuth.idp.url) : undefined;
     const login = session?.sub ? managerLogin(entry.userAuth.idp.url, session.sub, session.token) : undefined;

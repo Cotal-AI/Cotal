@@ -1,8 +1,15 @@
-import { appendFileSync, renameSync, statSync } from "node:fs";
+import { appendFileSync, chmodSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";
 export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
 const redactConsoleLinks = (line: string) => line.replace(/(https?:\/\/[^\s]+\/#t=)\S+/g, "$1<redacted>");
 const statusLine = (line: string) => redactConsoleLinks(safeDiagnostic(line)).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim().slice(0, 300);
+
+export function appendManagerLog(file: string, text: string): void {
+  const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  if (size + Buffer.byteLength(text) > 1024 * 1024) renameSync(file, `${file}.1`);
+  appendFileSync(file, text, { mode: 0o600 });
+  if (process.platform !== "win32") chmodSync(file, 0o600);
+}
 
 // Each pipe has its own line boundary. Discard oversized lines in full so a split credential cannot be reconstructed.
 export function managerLogLines(accept: (line: string) => void) {
@@ -54,9 +61,7 @@ export function logManagerUnit(root: string, startup: (line: string) => void): (
   const append = (line: string) => {
     const text = redactConsoleLinks(line);
     try {
-      const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
-      if (size + Buffer.byteLength(text) > 1024 * 1024) renameSync(file, `${file}.1`);
-      appendFileSync(file, text, { mode: 0o600 });
+      appendManagerLog(file, text);
     } catch { /* Diagnostics cannot stop the independent Manager. */ }
   };
   const stdoutLine = managerLogLines(append);
