@@ -7886,9 +7886,9 @@ with no details. A repeated confirm of an attachment still in state `attached` c
 past its expiry before the server has tombstoned it: its expiry and row stay as they were. Once the
 server has turned it into an expired tombstone, a confirm while the bytes still exist (a reservation
 from a re-put holds them) is a new attachment with a new 14-day expiry; after the bytes are removed it
-is refused. An attachment lapses 14 days after it is made unless pinned. For a governed event
-attachment, §15.22 also requires original-source and publisher evidence; a sequence on the
-scoped event rail does not name a CHAT entry.
+is refused. An attachment lapses 14 days after it is made unless pinned. In scoped discovery,
+§15.22 also requires original-source and publisher evidence for an event attachment; a sequence
+on the scoped event rail does not name a CHAT entry. Installing support changes no unscoped read.
 
 **Serving across a lease change.** The server checks that it still serves the endpoint immediately
 before every store write and before every reply, a refusal included, and a request that would take a
@@ -9378,10 +9378,29 @@ bind the holder and one issuer-identified mint attempt to the named lineage and 
 acceptance ID. An attempt identifies one issuance. Return its recorded outcome on retry only
 while it remains current. Without a proved first start or that predecessor binding, mint nothing.
 The one-use reconnect claim below is the extra authority to exchange after eviction. Neither a
-client-supplied ID nor a lost response can turn a replacement into a first start. On positive
-broker admission, condition the head advance on the same recorded start or predecessor binding,
-mint attempt and unchanged expected head. Never admit a competing or late candidate to governed use;
-if it might already hold broker rights, fence and verify eviction before reopening admission.
+client-supplied ID nor a lost response can turn a replacement into a first start.
+
+For a nonempty head, a proved failed attempt does not advance the head or reopen a consumed
+reconnect claim. Record failure only after proving the broker never accepted that attempt and
+it can no longer land. A later ordinary §10 exchange may replace its attempt ID on the same
+lineage. Verify the holder and profile and current policy; compare and set the failed attempt
+and its unchanged expected predecessor together. Concurrent retries find the one new attempt;
+a changed head requires reconciliation against the winner. A disconnect or expiry proves
+neither nonacceptance nor failure. Do not retry an uncertain release as a new attempt.
+
+Before a successor can use governed rights, fence the predecessor's affected issuance, native
+rights, relay operations and final handoffs, including at ordinary renewal. Do not retire a
+different lineage. Reserve one exclusive current attempt against the expected predecessor;
+fence all other candidates before releasing native authority to the broker. Keep service-mediated
+use closed until positive broker evidence advances that attempt and expected head together.
+For rights the broker makes usable immediately at acceptance, the reservation must make that
+acceptance the sole possible successor: no competing head change, older usable credential or
+pending predecessor handoff may cross it. Recovery may record the already ordered acceptance
+but may not choose a different winner. If a placement can expose native rights before it can
+establish that ordering, do not release the credential there. A database write after an
+unfenced admission cannot repair the interval. A withdrawal can supersede the reservation under
+§15.5: contain every candidate it could have released without waiting for a head verdict. Keep
+the affected paths closed on uncertainty.
 Independent lineages require distinct start authorizations. Their connections have distinct
 heads and snapshots even when the generation is the same.
 Retirement closes admission of new work on the old binding. Before confirming it,
@@ -9417,6 +9436,16 @@ which MUST be finite and separate from the client exchange rate limit (§10). Ke
 | Member's outside-reach rate (§15.12) | At the same commit, once per affected credential binding outside that member's reach. Two independent accepted bindings count separately even if their credential bytes or generation match. Several changed rows on one binding count once. |
 | Space batch budget | One unit per distinct replacement credential admitted to a batch, regardless of how many committed writes it fulfills. Reserve the unit before dispatch. Reconcile a retry of the same attempt against its reservation. |
 
+For each count the space authority records its finite positive limit and window duration in
+whole seconds. Use fixed, half-open UTC windows anchored at Unix time zero for that schedule;
+a position at the upper boundary belongs to the next window. Order a change at commit using
+a trusted clock and record its window, schedule revision and cause sequence. Clock rollback
+never reopens a closed window. The policy mutation, audit, member charges (or unresolved charge
+records), and changed queue obligations commit as one recoverable decision. Concurrent writers
+must compare with the balance after the preceding decision; replay after a crash applies that
+decision once. A tentative reservation or refused write never becomes a charge. An unwritten
+loss has the same durable ordering and queue decision without a fictitious policy mutation.
+
 Count an offline head once if its credential can still be used or its holder remains entitled
 to renew it and the write changes its required replacement. Expiry with a live renewal right
 does not erase the head. An expired or retired credential with no right to reconnect or renew
@@ -9430,8 +9459,12 @@ that can add access. Unknown binding state is not absence. For a withdrawal-only
 unwritten loss, apply §15.5 containment. Record any unresolved accounting obligation at the
 original change: record the responsible member, affected scope, window and change position,
 leaving the indeterminate principal or binding count unknown. Complete that charge once from
-verified evidence at its original position. Until then refuse gains that depend on the unknown
-remaining balance, without charging another member or blocking a withdrawal.
+verified evidence at its original position. After rollover, settle the recorded historical
+window, not the discovery window. Recompute that member's write-budget carry from that position,
+crediting each intervening window's allowance once. The outside-reach rate measures bindings
+in the original window; settling it does not spend a unit in the current window. Do not reverse
+an already committed withdrawal or charge an unrelated member. Until the resulting balance can
+be proved, refuse gains that depend on it. No accounting delay may keep withdrawn access open.
 
 A member requests a retirement or end of lifecycle when one of that member's
 principals, or the member as a person, issues the command that ends it. Count those reissues
@@ -9455,7 +9488,15 @@ admission changes, observed losses and collateral interruption. Call this the re
 sequence. Assign a position once when recording the cause and link it to the §15.6 audit `seq`
 when there is one. An unwritten loss has a cause position without a member mutation record.
 Retries keep the position. Remove fulfilled obligations before choosing the next binding; do
-not transfer priority between siblings. Reserve capacity at admission to meet deadlines in the
+not transfer priority between siblings. Bind each space batch reservation to its batch window,
+lineage, expected predecessor and one mint attempt. Immediately before dispatch, recheck all
+four against the outstanding obligation. If superseded, retired or no longer needed, return
+an unused slot to its original window only after proving the attempt was never dispatched and
+cannot still dispatch. Mark the slot spent durably before dispatch can begin. A lost response
+retains that debit; reconciliation of the same attempt consumes no new slot. If a distinct
+signed attempt is needed after a proved failure, it needs its own slot. Never recycle a spent
+slot or move unused capacity out of a closed window. Recompute the remaining queued work and
+capacity against the original deadline, without a second member charge or a new deadline. Reserve capacity at admission to meet deadlines in the
 stated dispatch order. A deadline does not reorder the queue. If availability or lost capacity
 makes the deadline impossible, report the miss under the rule below.
 
@@ -9540,8 +9581,26 @@ must fit the limits in force. This neither enables a mode nor accepts an otherwi
 forbid. Until the switch, refuse other policy changes that alter a compiled row, including
 changes to older rules, operator grants, assignments, the baseline and discovery settings. A
 repair has the same tests. A mediated-only change needs no size switch. An unwritten loss of
-access takes effect in either mode. A size-only switch does not revoke or replace a credential
-whose effective authority is unchanged; apply the new encoding on its next actual issuance.
+access takes effect in either mode. Switching only the signed-size limit does not revoke or
+replace a credential whose effective authority is unchanged; use the new encoding when the
+issuer next signs that holder's credential.
+
+For example, consider an existing wildcard grant near its pre-switch §13.9 limit. With forbid
+writes off, a first forbid narrowing that wildcard is an enabling write, not a pure legacy
+withdrawal. Test the mandatory replacement under the **current lower limit**, including all
+unrelated held rights. If neither safe spelling fits, store neither the switch nor that forbid;
+leave existing admissions and coverage intact. With forbid writes already on, every issued
+and obtainable governed profile must already have this reservation under that same limit,
+including profiles that predate installation. An old enabled flag without that proof does not
+establish a conforming enabled mode. Later admissions must preserve the reservation. A supported
+withdrawal then commits and the fitting replacement preserves the unrelated held rights. A
+placement or capacity fault after admission is a fault, not the normal result of a member's
+withdrawal. No holder has to enable the higher size limit to use its existing reservation.
+
+Before either switch, removing an independently removable legacy grant remains available under
+the existing grant authority. Removing one literal allow with no dependents, for example, needs
+no new forbid, re-encoding of unrelated rows or larger gate. Preserve every unaffected admission.
+This does not create support for narrowing a pattern by adding a forbid to an unprepared space.
 
 Enabling policy writes, forbid writes, owner-keyed policy, the size bound, DM or role mediation,
 or scoped discovery requires the following check. Enabling forbid writes for the first time is
@@ -9610,11 +9669,28 @@ comparison (§15.12). For each candidate, discard any representation that change
 including coverage of later targets. A wildcard requires a grant for every later target it
 would reach under current policy. An absent channel name that a rule already covers belongs
 in the decision now. A hide on a set that can be listed MUST be compiled by omission (§15.18).
-Remove duplicate rows and sort each permission array by unsigned lexicographic order of its
-RFC 8785 UTF-8 bytes of the encoded JSON string, including its quotes and escapes. Between the
-permitted explicit-list and wildcard-with-denies representations choose the smaller canonical permission block in UTF-8 bytes; on a tie use the
-lexicographically smaller block. Apply this selection to every group candidate and to the final
-mint. Do not retain an older spelling merely because its coverage is equivalent.
+Construct two permission blocks. Keep native fields fixed outside this compilation, including
+mandatory profile restrictions and the structural wildcards each wire form requires. In the
+literal block, emit one row per eligible concrete target in the selector positions. Use it
+only if that list is complete for present and future coverage. In the pattern block, use the
+union of the specified native translations of the eligible positive selectors intersected with
+the profile ceiling in that field. Use each resulting literal or pattern once. A tag contributes
+its proved matches, not a pattern inferred from their common prefix. Add the restrictions
+needed by those allows: use the native translation of each applicable forbid or grant exception
+only where its entire intersection with the allows must be excluded. For the remaining exclusions
+use their complete literal list. Never let a deny suppress an independently allowed exception.
+If a required intersection is not a native pattern or complete finite literal set, or either
+block cannot express the decision in full, discard that block. Do not invent wildcards from a
+sample of names, search for intermediate covers, or mix pieces of the two blocks to improve size.
+
+Within each field and polarity, remove duplicate rows. Remove a row strictly contained in
+another row of that polarity only when doing so preserves every required restriction and
+coverage, including broker admission of permitted subscription filters. For equivalent rows
+retain the lexicographically first encoded row. Sort each array by unsigned byte order of the
+RFC 8785 UTF-8 encoding of its strings. Compare the complete eligible blocks by UTF-8 byte
+length, then lexicographic byte order. If only one is eligible use it; if neither is eligible
+the candidate has no native encoding. Apply the same construction at every group and to the
+owners-only comparison. An older equivalent spelling does not change the result.
 
 The precommit check MUST size the same credential the issuer would release. Held rows and pins
 come from the broker-confirmed predecessor of the credential being replaced, within the same
@@ -9628,7 +9704,16 @@ At each step, compile the complete candidate including prior reservations, sign 
 real mint and test both its JWT size and the applicable §13.9 transport bound: the encoded
 CONNECT line or the entire sealed response. For an offline binding check every placement its
 admission permits for the next connection: the client, issuer path and broker listener that can
-handle it. Use the smallest verified applicable limit, including any lower client limit. Without a verified bound refuse a newly allowing write
+handle it. Use the smallest verified applicable limit, including any lower client limit. When
+future connection coordinates do not yet exist, prove an upper bound on the actual serialized
+candidate for each allowed placement. Bound every variable input after encoding: connection
+name and escaping, broker and client identifiers including decimal width, expiry, user and
+signer keys, wrapper claims, nonce, signature and sealing or CONNECT framing. Use the actual
+signer, serializer and transport format, or a verified bound on the lengths they emit. Fixed-width
+stand-ins prove only that width. One sample connection, a shortest legal name or the longest
+observed response does not bound all legal inputs. A placement may constrain inputs only when
+it enforces those constraints at every issue and renewal without losing held coverage. Do not
+record a synthetic mint or mark it accepted. Without a verified bound refuse a newly allowing write
 that requires a replacement. For a §15.5 withdrawal or unwritten loss, contain the old access
 and report replacement unavailable under §15.5 until a fit is verified. Always recheck at actual connection. A group that passes the JWT
 gate but fails transport does not fit. For this issuance, include step 1 and every additional group its step requires. The advance
@@ -9700,10 +9785,23 @@ and the named rows still available to the subject's owner and the space owner, p
 
 ### 15.12 Another member's writes
 
-Under these two bounds, for every kind of write, charge only compiled effects on credentials
-outside the initiating
-member's reach. Charge the member the writer acts for. All agents of that member share the
-charge. A mediated-only change costs nothing. Apply both of the following bounds:
+For accounting, classify the affected credential by the policy subject it represents: a managed
+agent by its verified owner and permanent ID, a person's interactive, CLI, observer or admin
+profile by its verified `[issuer, sub]`. Use the acting writer's §15.2 subject-side reach at the
+committed starting revision, regardless of which side or action the write actually uses. A
+space owner acting as a person reaches people and agents in the space. Other writers reach only
+managed agents under their verified owner, including when an agent acts for the space owner.
+Thus changing an interactive person's profile is outside an ordinary agent writer's reach even
+when their owner strings match. Object control, visibility and the ability to call an endpoint
+do not bring a viewer's credential inside that reach. For an eligibility change attributed to a
+target rather than a policy writer, use that target's verified person or agent capacity under
+the same rule. Unknown subject or writer scope is not inside reach.
+
+Bill the member for whom the writer acts; all that member's agents share one account. Billing
+an agent's work to the space owner does not give the agent the person's space-wide reach. These
+two bounds count compiled effects outside that reach. Keep the two-owner support test below
+separate from reach, and count within-reach principals too for §15.10's member write budget. A
+mediated-only change costs nothing. Apply both bounds:
 
 - **Share of credential bytes.** Reserve part of each credential for its owner and the space
   owner. Attribute the compacted candidate's permission rows as specified below. The remaining
@@ -9713,10 +9811,17 @@ charge. A mediated-only change costs nothing. Apply both of the following bounds
   if it raises their combined bytes above that share or raises them while already above it.
   Apply §15.11's withdrawal-capacity check to the byte share as well as total size. A later
   member withdrawal may not exhaust the replacement of an otherwise admitted holder. A
-  change that frees bytes, or one by either owner, MUST NOT be refused for the share. If an owner's
-  change leaves a held row supported only by others, the charge can remain above the share. A
-  change of support alone reissues nobody. A later write that does not increase the charge passes
-  this test. Alias activation has the separate group check below.
+  change that frees bytes, or one by either owner, is not refused by this attribution test.
+  The §15.11 mandatory reservation still applies before admitting new held coverage or new
+  outside support that can sustain it after owner withdrawal. Count that possible loss of
+  support then, even if the current charge is zero. In a correctly reserved profile, removing
+  owner support alone cannot take its mandatory replacement above the reserved share.
+  Reattributing an unchanged held row reissues nobody. An observed over-share charge on an
+  unchanged credential can remain visible; it is not permission to admit that state at a switch
+  or issue a replacement above its bound. If a previously verified reservation has failed,
+  commit a supported withdrawal, contain old access and withhold the unproved replacement under
+  §15.5. A later write that does not increase the charge passes the attribution test, not all
+  admission tests. Alias activation has the separate group check below.
 - **Rate of reissue.** Count each credential outside the initiating member's reach once per
   change that reissues it within the window. Refuse a write above the rate when the writer's
   policy newly allows access. A withdrawal admissible under §15.5 still counts, but MUST proceed
@@ -9785,6 +9890,17 @@ either part; a member-triggered switch may not strand any admitted holder. If th
 both parts together, but charge the switch as the authority's change with policy otherwise
 unchanged. Charge the member only the hide's effect in the scoped space.
 
+Attribute a new launch or alias activation to the target agent's authenticated owning member,
+an interactive session admission to that session's verified member, and a newly served command
+on an unchanged lifecycle to that target's same verified member. Use the same rule for
+reactivation. A service retry is not a new initiator. One operation that admits a session and
+changes its alias/serve eligibility has one cause; deduplicate each viewer binding across those
+effects. When a policy write itself changes eligibility, use the actual writer and the policy-write
+checks instead; never relabel a newly allowing write as a launch to obtain deferral. No unknown
+member may create uncharged additions. A loss without a member request still takes effect
+under §15.10. Apply the withdrawal/addition rate split below to all these eligibility changes;
+new principal-route pins still use their own §15.11 groups, not the event rows' step 5.
+
 A change of holder counts under the rate as a change by the alias's owner. The activation fence
 is the §15.5 fence that orders a successor's activation at an alias against the credential
 changes it causes. At the activation fence, compute support for the successor. A held row counts
@@ -9793,6 +9909,19 @@ held row is not newly charged. Check the alias's group at step 5 of §15.11. If 
 omit every row of the group, including any newly charged held row. Withdraw held rows under the
 fence before activation. Do not remove other rows to make room. The launch goes ahead, with
 reduced access recorded for viewers whose rows were omitted.
+
+Use the §13.1 activation operation ID for these changes. Before the alias head CAS, record the
+expected head, successor UID, affected lineage heads, cause sequence, required withdrawals,
+charges and deferrals. Keep successor issuance and serving closed until each unsafe predecessor
+path is verifiably fenced. A missing withdrawal proof leaves activation pending; inability to
+fit an optional viewer gain does not. Reconcile an uncertain head CAS before deciding its
+outcome. On a confirmed win, resume only that operation and its obligations; open the successor
+gate last. On a proved loss, burn the losing UID under §13.1, cancel additions never dispatched
+and recompute affected viewers against the actual head and current policy. Never restore a
+revoked bearer, blindly re-add prior rows, or charge a second member unit to repair the same
+interruption. Charge each committed viewer reduction at its recorded cause, even before dispatch;
+charge no uncommitted gain. Release only provably unused batch reservations under §15.10. On uncertainty keep unsafe paths fenced. An independent
+policy withdrawal still commits while activation is pending.
 
 Always apply the withdrawal. Compute the rate before activating, including this change's
 mandatory withdrawals and all proposed additions as one set for the initiating member, before
@@ -10413,9 +10542,17 @@ present targets cannot replace it. Leave the prior mode and admissions unchanged
 Use the §15.1 person key `[issuer, sub]` from the upstream identity provider's verified `iss`
 and `sub`. A Cotal owner string, the bearer's claims, and `sub` without its issuer are not this
 key. Verify the person's relation to each target from its authoritative lifecycle or interactive
-session record. Verify the served command and form against its §13.21 cluster declaration and
-the authenticated target lifecycle's admitted serve rows. Visibility or presence alone supplies
-no serve authority. Include an interactive session only when its verified person key
+session record. Require both the declared command/form and a current trusted serving record.
+Bind that record to the authenticated target lifecycle, process incarnation, accepted serving
+connection, verified handler set and its §13.21 ready subscription. The trusted host must
+observe handler installation and broker-confirmed readiness on that connection and order
+changes to either with caller issuance and retirement. A broad serve grant, an agent's own
+readiness report, advisory presence or a successful request is not this record. On confirmed
+unsubscribe, handler removal or loss of the serving connection, close its record and reevaluate
+affected callers. A restart cannot reuse the previous process's readiness: require new proof.
+If the deployment cannot observe these transitions or exclude a second uncontrolled subscriber,
+it cannot enable that governed form. Loss of evidence after admission is unavailability, not
+proof of a new grant or a completed withdrawal. Include an interactive session only when its verified person key
 matches and it serves the command; an acting call to that session requires `message` to that person.
 
 For each eligible target pin owner, actor and lifecycle in the head of the caller's `owner`
@@ -10424,8 +10561,9 @@ command and caller's own triple. The caller and target owner MUST match. Issue n
 without positive target and serve evidence. A failed lookup of a held target proves neither
 retirement nor continuing authority: keep its §15.11 reservation, report verification unavailable,
 and contain any release whose authority cannot be confirmed (§15.5). Do not issue an unverified
-replacement or erase the pin as a proved loss. A supervised restart preserving the lifecycle
-and its verified serve eligibility retains the pin. An `owner` pin cannot be used on a `grant` row.
+replacement or erase the pin as a proved loss. A supervised restart may keep the lifecycle pin
+only if the old runtime is fenced and no replacement runtime can receive any request under it
+before the host confirms the new serving record for the same eligible command and form. An `owner` pin cannot be used on a `grant` row.
 
 A verified launch, session admission or change to a lifecycle's serve eligibility triggers
 recompilation for affected callers. Reissue only for changed rows, subject to §15.12's rate
@@ -10519,11 +10657,16 @@ in the existing mode still follows §15.5. A forbid committed first precludes ac
 existing durable decision stands: replay it under §13.4, without admitting a second effect. A
 separately governed later handoff still needs its own check.
 
-A changed ceiling requires a fresh listing generation and binding. Fence the superseded binding;
-do not overwrite §13.15's immutable accepted row or reuse its token for different rights. Use a
-new connection identity or credential as required for a fresh token, even where an application
-request still uses the legacy rail. A new instance already reached through class rows changes no
-caller row.
+Fence the superseded binding when a ceiling changes. If the replacement carries a listing
+route, bind it to a fresh eligible generation under §13.15. Never overwrite an immutable
+accepted row or reuse a token for different rights. A profile with no listing entitlement
+keeps no listing rows. A legacy credential without expiry cannot acquire a listing generation;
+apply §13.15's omission rule on a token conflict. Do not invent expiry or issue a listing grant
+to permit an unrelated command. Where the proposed mode requires that listing, prove a fresh
+eligible binding and confined path before enabling it, or refuse the switch. On loss of proof
+after a supported withdrawal keep the unproved listing closed; a mint without listing rows
+is not a successful restoration of required listing coverage. A new instance already reached
+through class rows changes no caller row.
 
 A member may forbid their own agents from making calls on the subject side without service or
 operator authority, even for class-wide calls to a single-label endpoint. A caller-side forbid
@@ -10541,7 +10684,7 @@ every profile they can obtain, including CLI operator mints, observers, admins a
 `session-caller`. For that profile check the attachment's input and output under §15.13; it has no bulk channel read. A profile that
 retains an unfiltered read around the decision MUST NOT be issued. The one exception is the
 admin profile's existing payload read while scoped discovery is off. Preserve that read's
-existing scope under §15.24. At a governed switch §15.10 still requires a confined delivery
+existing scope under §15.24. At a switch enabling any mode listed in §15.11, §15.10 requires a confined delivery
 path for the same authorized payloads, or refusal of the switch.
 With scoped discovery on, remove the all-payload read and apply §15.22 to the person.
 
@@ -10657,13 +10800,17 @@ For each still-entitled read, prove the record kind, its binding and a way to se
 for its remaining lifetime under the resulting rules. Refuse the switch if any such obligation
 cannot be excluded or preserved. A name of event shape does not establish a record kind.
 
-Once scoped, an ordinary attachment retains its §13.23 checks. For an event post or payload,
-withhold confirmation and access unless the index binds the artifact to the original source
-incarnation, sequence, record kind and authenticated publisher, and the reader may read that
-record under §15.23. Once the original has expired, authenticated classification and binding retained with the
-attachment can still prove its ordinary origin. A name alone cannot. Do not serve an
-unclassified legacy row through the ordinary path. This
-revision supplies no cross-source index or new read grant.
+Once scoped, an ordinary attachment retains its §13.23 checks. On an event-shaped name, the
+trusted attachment authority records the kind and original binding when it verifies the post at
+confirmation, or establishes them from authenticated migration evidence. That evidence can
+outlive CHAT. Do not classify an ambiguous legacy row on such a name as ordinary. For an event
+post or payload, require a binding to the original source incarnation, sequence, record kind
+and authenticated publisher, and require the reader to be entitled to that record under
+§15.23. A channel reader who cannot see that event attachment receives the same `unknown digest`
+as for an absent attachment, including on each chunk. Filter it before list counts, ordering,
+paging or expiry information. If authority cannot be verified, do not claim a definitive denial
+or absence; use a uniform unavailable response that does not distinguish hidden attachments.
+This revision supplies no cross-source index or new read grant.
 
 ### 15.23 Retained reads
 
@@ -10736,15 +10883,19 @@ cannot admit, queue or hand off a copy and no pending effect from it can still c
 cleanup is uncertain, keep that generation fenced through recovery. Do not report a durable
 join or discard a separately confirmed, still-authorized live subscription (§7).
 
-For a leave, order concurrent membership changes and source appends with one decision covering
-all of the principal's open generations for the channel. Fix the complete generation set and all
-its source-incarnation frontiers in a durable decision before applying any tombstone. If that
-cut cannot be committed, close none and keep the live subscription. On an uncertain commit or
-partial application, withhold affected handoffs and do not acknowledge them. Recover the decision:
-if committed, finish its generation-guarded tombstones at the recorded positions, never at newer
-heads; if proved absent, restore the unchanged memberships. Keep the fence on missing proof.
+For a scoped leave, give the operation one never-reused decision ID and order concurrent
+membership changes and source appends with that decision. Fix the complete set of the principal's
+open generations for the channel and all their source-incarnation frontiers durably before any
+tombstone. Fence concurrent rejoins through settlement; do not capture a later generation for
+this leave. If the decision provably cannot commit, close none and keep the live subscription.
+On an uncertain commit or partial application, withhold affected handoffs without acknowledging
+them. Return `unavailable` with unknown outcome on a §13.3 call; never report leave complete or
+expose the private positions. If committed, finish its generation-guarded tombstones at the
+recorded positions. Restore the unchanged memberships only after proving this decision absent
+**and** fencing every pending attempt so it cannot still commit. Keep the fence on missing proof.
 Confirm leave and close the live subscription only after all closures are confirmed. Authorized
-backlog inside the recorded intervals remains deliverable within retention (§7).
+backlog inside the recorded intervals remains deliverable within retention. Unscoped leave keeps
+the §7 single-source contract; installing this binding does not move its frontier.
 
 To serve a retained record, including a queued copy, the trusted reader MUST verify both:
 
@@ -10772,8 +10923,12 @@ A loss binds from commit. A gain that changes a live row arrives with the accept
 A retained-only gain reissues nobody. If the accepted entitlement already allowed the record,
 serve it at once when policy allows it again. Otherwise it waits for the next accepted issuance.
 Preview and explanation MUST show that wait. At issuance record retained authority separately:
-intersect this profile's retained-read ceiling with the retained grants, restrictions and publisher
-scope of the issuance revision. Bind that snapshot only on verified acceptance. Omitting or
+intersect the retained operations in this profile's issuance ceiling with its retained grants
+and restrictions at that revision. Record which original publishers each grant covers. An
+ID-pinned grant does not follow a successor. A grant by channel name covers a later publisher
+only if its fixed selection, visibility and viewer-to-publisher conditions at issuance cover
+that publisher under step 2; a literal list of then-present IDs is not future coverage. Bind
+that snapshot only on verified acceptance. Omitting or
 deferring an optional **live** row for size, share or rate neither subtracts an independently
 authorized retained read from this snapshot nor adds one. A profile without a retained-read
 entitlement gets none. A trusted reader must check both steps above at release. Neither a live
@@ -10816,8 +10971,9 @@ the actual enforcement, including a remaining admin payload read. Once scoped, u
 all records and all profiles.
 
 While unscoped, refuse a new `read` or `post` forbid whose selector after exceptions contains any
-name of event shape: `events.` followed by a well-formed principal key. Test IDs, patterns and trusted
-tag matches by name, whether or not a holder exists. For example, `>` covers such names and waits
+name of event shape: `events.<owner>.<actor>` with the two principal tokens of §2. An edit to
+a grandfathered forbid that brings another such name into its effective set counts as a new
+forbid for that name. Test IDs, patterns and trusted tag matches by name, whether or not a holder exists. For example, `>` covers such names and waits
 for scoped discovery. `>` except `events.*.*` covers none and passes this test. Refuse a tag
 edit that would add any such name to either kind of stored forbid, including by removing an
 exception tag. Apply that test per name even if a pre-install forbid already covers another
