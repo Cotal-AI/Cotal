@@ -117,6 +117,13 @@ const EVENT_QUIESCE_MS = 10_000;
 // loaded host to register its replacement; an eviction with no replacement must end the seat.
 const PLUGIN_RELOAD_GRACE_MS = 5_000;
 
+function exitUnlessOpenCodeSetsUp(message: string): void {
+  guard.__cotalOpencodeReload = setTimeout(() => {
+    log(message);
+    process.exit(1);
+  }, PLUGIN_RELOAD_GRACE_MS).unref();
+}
+
 /** The 2.x `setup(context)` entry point. Concurrent callers share the attempt's result. A refused
  *  attempt releases its slot; a completed one owns it until its teardown has finished. */
 export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<void>) | void> {
@@ -124,23 +131,21 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? undefined : previous.ready;
   const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
+  const replacing = guard.__cotalOpencodeReload !== undefined;
+  clearTimeout(guard.__cotalOpencodeReload);
+  delete guard.__cotalOpencodeReload;
   const state: SetupState = {
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
     ready: Promise.resolve().then(async () => {
       const teardown = await setupSession(ctx);
-      clearTimeout(guard.__cotalOpencodeReload);
-      delete guard.__cotalOpencodeReload;
       state.complete = true;
       let stopping: Promise<void> | undefined;
       return () => stopping ??= teardown().finally(() => {
         if (guard.__cotalOpencodeSetup !== state) return;
         delete guard.__cotalOpencodeSetup;
         if (!seatServer) return;
-        guard.__cotalOpencodeReload = setTimeout(() => {
-          log("OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting");
-          process.exit(1);
-        }, PLUGIN_RELOAD_GRACE_MS).unref();
+        exitUnlessOpenCodeSetsUp("OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting");
       });
     }),
   };
@@ -148,6 +153,11 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
   try { return await state.ready; }
   catch (error) {
     if (guard.__cotalOpencodeSetup === state) delete guard.__cotalOpencodeSetup;
+    // OpenCode handles rejection by trying the original module. Let that setup cancel the exit.
+    if (seatServer && replacing) {
+      log("OpenCode could not set up the replacement Cotal plugin; waiting for fallback");
+      exitUnlessOpenCodeSetsUp("OpenCode did not recover the Cotal plugin after replacement failed; the seat is exiting");
+    }
     throw error;
   }
 }

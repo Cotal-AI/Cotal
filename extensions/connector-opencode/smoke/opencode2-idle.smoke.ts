@@ -55,7 +55,26 @@ function prepareReload(env: NodeJS.ProcessEnv, root: string): string {
   const plugin = join(root, "plugin");
   cpSync(config.plugin[0], plugin, { recursive: true });
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...config, plugin: [plugin] });
-  return join(plugin, "index.js");
+  const entry = join(plugin, "index.js");
+  // Wrap only the scratch bundle. OpenCode invokes the same setup and cleanup callbacks as usual.
+  appendFileSync(entry, `
+const originalSetup = plugin_entry_default.setup;
+plugin_entry_default.setup = async (context) => {
+  const started = Date.now();
+  const cleanup = await originalSetup(context);
+  if (!cleanup) return cleanup;
+  const finished = globalThis[Symbol.for("cotal.idle-smoke.cleanup-complete")];
+  if (finished !== undefined) {
+    console.error("[idle-smoke] reload setup complete: gap_ms=" + (started - finished) +
+      " total_ms=" + (Date.now() - finished));
+  }
+  return async () => {
+    await cleanup();
+    globalThis[Symbol.for("cotal.idle-smoke.cleanup-complete")] = Date.now();
+  };
+};
+`);
+  return entry;
 }
 
 async function main(): Promise<void> {
@@ -152,9 +171,12 @@ async function main(): Promise<void> {
     appendFileSync(pluginEntry, '\nconsole.error("[idle-smoke] plugin revision loaded");\n');
     await until(() => (output.match(/\[cotal-session\]/g)?.length ?? 0) >= 2, "OpenCode reloaded the edited plugin");
     assert.match(output, /\[idle-smoke\] plugin revision loaded/);
+    const timing = output.match(/\[idle-smoke\] reload setup complete: gap_ms=\d+ total_ms=\d+/);
+    assert.ok(timing, "reload setup timing was recorded");
+    console.log(timing[0]);
     assert.deepEqual([...output.matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]), [session, session]);
     await until(row, "reloaded plugin rejoined the mesh");
-    // Let the grace expire: a new module revision must cancel the old module's exit timer.
+    // Let the original grace expire: setup must have cancelled the exit timer.
     await sleep(6_000);
     assert.equal(child.exitCode, null, "reload must keep the original launcher alive");
     await dm("IDLE_PROBE_RELOADED");
