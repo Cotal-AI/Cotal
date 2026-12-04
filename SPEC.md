@@ -8869,9 +8869,10 @@ scope. The same failure MUST refuse any dependent operation authorized by a trus
 All readers MUST support forbids and fail closed on unknown records in a release before any writer
 can store a forbid. Only the authority can set the durable per-space forbid-write enable marker.
 Without the marker no writer may store a forbid. The authority MUST set it only after a complete
-census confirms support in every issuer and authorizer and verifies that no incompatible process
-or issuer session still holds authority.
-The census MUST use the space authority's registry of issuers and authorizers as its expected set.
+feature-support census confirms support in every issuer and authorizer and verifies that no
+incompatible process or issuer session still holds authority. Enabling forbid writes also
+requires the §15.11 withdrawal-capacity census.
+The feature-support census MUST use the space authority's registry of issuers and authorizers as its expected set.
 It MUST cover all serving replicas and credential and operation paths, including renewals and
 trusted readers. An incomplete census MUST NOT enable writes.
 The authority MUST serialize enablement with issuer and authorizer admission and enforce the same
@@ -9189,7 +9190,9 @@ under the same ID or a new launch of the child.
 
 An older edge that records only an alias keeps its existing lookup for unchanged operation. The
 current holder does not prove who launched the child. Use the authority's authenticated launch
-and alias history at the time of the edge to bound the possible parents. Incomplete history
+and alias history for this child at the time of the edge to bound the possible parents. The
+records must come from the authority's custody, not from an owner or candidate parent.
+This revision does not require that older deployments have such records. Incomplete history
 cannot establish an empty set. Without a complete set, a withdrawal needs a proof independent
 of parent identity; otherwise its effect is unknown. A newly allowing or unknown-effect write that needs an unresolved
 edge waits unstored for repair. If a withdrawal provably adds no access under **every** possible
@@ -9199,9 +9202,10 @@ unconfirmed and request operator isolation. Identify the unresolved edges to the
 child's owner may supply a parent ID as a lookup hint. An assertion by the owner does not
 exclude any possible parent. Keep the restrictions of every possible parent until the authority
 proves who launched the child from authenticated records for that edge. Re-evaluate current
-policy before lifting containment. If the records cannot resolve the edge, the owner may launch
-the child anew under current launch authority. The new launch has its own verified edge and
-does not release the old child or its descendants from containment. An unchanged running child
+policy before lifting containment. Without that proof containment does not expire. A restart
+or launch that continues the same permanent ID inherits it. The owner may launch a new child
+under current launch authority with a new ID and a verified edge; this does not release the
+old child or any surviving descendant from containment. An unchanged running child
 MUST NOT be stopped or refused renewal merely because of the upgrade.
 
 ### 15.10 Enforcement paths
@@ -9235,8 +9239,8 @@ even when message mediation is on and scoped discovery is off. A publish or subs
 does not establish that confinement (§9).
 
 Before enabling policy writes, DM mediation, role mediation or scoped discovery, inventory the
-resulting combination, including features that remain off. For policy writes and scoped
-discovery this fence also requires the withdrawal reservation in §15.11. For each obtainable
+resulting combination, including features that remain off. At each of these fences repeat the
+withdrawal-capacity census in §15.11 for the resulting profiles and placements. For each obtainable
 profile and read operation, identify the records it can return, who selects its destination and who can receive
 there. Include old credentials, consumers, pending pulls and watches. Confinement must hold at
 both ends: every record is allowed for the viewer and no caller can redirect it to another
@@ -9289,7 +9293,9 @@ the space, never a generation shared by two connections. A lineage is the ordere
 accepted bindings for one independently authorized admission to a space, principal, lifecycle
 and profile. Its unique, never-reused ID remains the same across replacements.
 
-An enrollment supplies **one first start per (space, lifecycle UID)**, across all profiles.
+In a space accepting §15 policy writes, an enrollment supplies **one first start per
+(space, lifecycle UID)** across all profiles. The following first-start and retry requirements
+do not change stock §10 credential exchange, including `dm-reader`, while policy writes are off.
 The enrolling authority binds that start to the authenticated holder and the profile it admits.
 Verify its §13.1 active lifecycle mapping and live holder grant. For a §10 chat leaf verify the
 active session row, active `chatholder` index, current parent pin and holder exchange. A change
@@ -9300,12 +9306,14 @@ retirement has its own UID. A root row, bare UID reservation or repeated exchang
 
 An additional independent session on the same lifecycle needs a separate recorded authorization
 from an authority independently authorized to admit another session for that holder and profile.
-The issuer must verify that authority under the holder's admission policy. The record must name
+The issuer must verify that an existing admission mechanism gives the writer that authority.
+This section specifies no new issuer or wire record for granting it. The record must name
 the space, lifecycle, profile and authenticated holder, explicitly admit another session and be
 consumable once. For either kind of start, atomically consume its decision and reserve its one
 empty lineage; concurrent retries must find the same reservation. If the consumption history is
-unverifiable, do not treat it as unused. Without this separate authorization, a second independent
-profile on the same lifecycle cannot start, including a `dm-reader` alongside an `agent`. A stock
+unverifiable, do not treat it as unused. While policy writes are enabled, a second independent
+profile on the same lifecycle cannot start without this separate authorization. This includes
+a `dm-reader` alongside an `agent`. A stock
 lifecycle grant, new socket or client nonce is not that authorization.
 
 A retry finds the same reservation and recorded attempt. Never release superseded rights. If
@@ -9478,32 +9486,32 @@ The authority MUST refuse the switch while any admitted credential cannot fit. K
 off, or separately stop the affected admission through its existing authorized lifecycle path.
 Confirm the stop, including that the same over-bound profile cannot renew or wake. Its owner
 may then make a new admission with fewer launch grants if current rules permit it. Repeat the
-census over issued and obtainable profiles; stopping a socket or editing a local credential
+size census over issued and obtainable profiles; stopping a socket or editing a local credential
 file is not a remedy. Before the switch an unchanged renewal keeps its bounds. Until the
 switch, refuse every policy change that alters a compiled row, including a change to an older
 rule, an operator grant, an assignment, the baseline or a discovery setting. Calling a write a
 repair does not exempt it. A mediated-only change needs no size
 switch. A loss of access that nobody wrote takes effect with or without the switch.
 
-At the fence that enables policy writes, the size bound or scoped discovery, the authority MUST
-prove the withdrawal reservation below for every issued and obtainable governed profile in the
-resulting mode. Include existing admissions, each independent accepted binding, offline and
+At the fence that enables policy writes, the size bound, DM or role mediation, or scoped
+discovery, the authority MUST prove the withdrawal reservation below for every issued and
+obtainable governed profile in the resulting mode. Include existing admissions, each independent accepted binding, offline and
 asleep holders, and every placement on which they may renew or wake. Check the limits that
 apply in that mode. A credential that fits today does not establish this reservation. Order
-changes to admissions, coverage and placements with the census through commit. If the inventory
-is incomplete or any proof fails, leave the switch off and its associated write unstored. An
-authorized operator may separately stop the failing admission as described above; repeat the
-census only after verifying that it can no longer issue, renew or wake. Enabling a switch does
-not itself authorize stopping an admission.
+changes to admissions, coverage and placements with the withdrawal-capacity census through
+commit. If this census is incomplete or any profile's reservation cannot be proved, refuse the entire
+enabling write. Keep the prior mode and admissions unchanged. An authorized operator may
+separately stop the failing admission as described above. Notify its holder or owner; stopping
+an admission does not retire its permanent ID. After confirming it can no longer issue, renew
+or wake, repeat the withdrawal-capacity census under the admission fence. A switch request
+does not authorize that stop or impose a deadline for it.
 
 At enablement, before admitting a governed profile, and before granting coverage that would
 enter step 1 on acceptance, reserve room for **step 1 only** after any sequence of authorized
 member withdrawals, whoever the initiating member is. Protect all still-allowed held
 coverage, its required restrictions and still-eligible held acting pins.
 This reservation buys no new pin or refill. The group tests in steps 2–6 still apply to each
-actual candidate. Here a withdrawal by another member means one initiated for a member other
-than the subject's owner, even if the subject's owner is the space owner. Every governed holder
-gets the same protection. An own-object hide or forbid must also meet §15.12's rule against
+actual candidate. Every governed holder, including the space owner, gets the same protection. An own-object hide or forbid must also meet §15.12's rule against
 adding allow rows to somebody else's credential.
 
 Use a sum, without relying on compaction savings. For fixed exact grants count each row the
@@ -9518,16 +9526,21 @@ absent, or no finite inventory covers the allowed and denied spellings, do not a
 native coverage. There is no search over subsets. In particular, do not bound a wildcard by
 the length of its present spelling or assume that a smaller grant has a shorter deny list.
 
-**Open owner decision:** Whether the first governed release preserves following a channel
-family as new channels appear, and what happens at enablement if it cannot, remains undecided.
+**Open owner decision:** How the first governed release preserves or replaces coverage whose
+required rows can grow, including channel families, admin reads, acting pins and launch
+patterns, remains undecided; descriptions of stock wildcard or family coverage apply with
+policy writes off and do not waive the reservation in a governed space.
 
 Add the fixed permission structure, claims, header, signature and encoding overhead to the
 row bound. Check the resulting signed size and the complete applicable transport envelope on
 every admitted placement. For the §15.12 share, count the row bytes that can be charged to
 outside members, including rows that can lose owner support, using its base64url byte rule.
 If support cannot be proved to remain owner-only, count the row as outside for this bound.
-If a bound fails, use a confined mediated path only where the contract permits it and it keeps
-the same rights. Otherwise leave the affected native path off. Do not refuse a later conforming
+At enablement, a failed bound refuses the whole switch as stated above. After enablement,
+when considering a new admission or additional coverage, use a confined mediated path only
+where the contract permits it and it preserves the requested rights. Otherwise refuse the
+new admission or coverage; do not turn off an existing admitted path to make the request fit.
+Do not refuse a later conforming
 withdrawal, object creation or launch to save an earlier wildcard. Recheck before adding held
 coverage or a placement with a lower limit. An independent infrastructure failure requires
 containment and repair under §15.5. Conformance includes one member's repeated withdrawals
@@ -9634,7 +9647,8 @@ charge. A mediated-only change costs nothing. Apply both of the following bounds
 - **Share of credential bytes.** Reserve part of each credential for its owner and the space
   owner. Attribute the compacted candidate's permission rows as specified below. The remaining
   share is one bound for all other members together. One member's gain can therefore leave no
-  room for another member's gain. Refuse another member's newly allowing write
+  room for another member's gain. This is a byte bound on one credential; the §15.10 spending
+  limit is per member. Refuse another member's newly allowing write
   if it raises their combined bytes above that share or raises them while already above it.
   Apply §15.11's withdrawal-capacity check to the byte share as well as total size. A later
   member withdrawal may not exhaust the replacement of an otherwise admitted holder. A
@@ -10034,8 +10048,9 @@ hide. The size bound MUST already be on. Both switch paths require the §15.11 w
 reservation for the resulting scoped mode. The owner's choice to interrupt an incompatible
 client does not waive that check. For a member's hide, verify that no session would be stopped and that every admitted session still
 able to reconnect has declared scoped discovery, including asleep and offline sessions. Check
-each session with its credential. Commit the switch and hide together or neither. If a check
-fails, refuse the hide, tell the member hiding is not yet available and the space owner has been
+each session with its credential. Commit the switch and hide together or neither. If any check
+fails, including the withdrawal-capacity check, refuse the hide, tell the member hiding is not
+yet available and the space owner has been
 asked, and show that request in the space owner's access state. Return no census counts to the
 member.
 
