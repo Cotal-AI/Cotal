@@ -7,7 +7,7 @@ audience: "first-time users"
 
 import { Card, Cards } from 'fumadocs-ui/components/card';
 
-Install the `cotal` command on your machine, then use the Quickstart to create your first space.
+Install the `cotal` command on your machine. Then [connect it to Cotal Cloud](headless-cli.mdx) or [start a self-hosted mesh](self-hosted-mesh.mdx).
 Choose the shell installer on macOS or Linux, or use npm if you already have Node.js.
 For the `.deb` and `.rpm` desktop packages, see [Install the desktop app on Linux](#install-the-desktop-app-on-linux).
 
@@ -85,8 +85,7 @@ To install and open guided setup in one command instead, omit `--no-setup`:
 curl -fsSL https://get.cotal.ai | sh
 ```
 
-For the manual Quickstart, choose not to start a session at the end of setup.
-The Quickstart starts the prepared space separately.
+To start the stack yourself, choose not to start a session at the end of setup. Follow [Start the mesh](self-hosted-mesh.mdx#start-the-mesh) to bring up the prepared space.
 
 ## Install with npm
 
@@ -335,8 +334,8 @@ This removes the systemd service only. See [Daemon commands](cli-processes.mdx#d
 ## Next steps
 
 <Cards>
-<Card title="Quickstart" href="getting-started.mdx">
-Connect this computer to Cotal Cloud and launch your first agent.
+<Card title="Headless CLI" href="headless-cli.mdx">
+Connect this computer to Cotal Cloud from the command line.
 </Card>
 
 <Card title="Run your own mesh" href="self-hosted-mesh.mdx">

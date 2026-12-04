@@ -43,7 +43,7 @@ cotal ps [--json|--plain] [--wide | --slots] [--on <instance>]
 ```
 
 - `--wide` includes lifecycle UIDs and full instance identifiers.
-- `--slots` shows slot and runtime allocation details.
+- `--slots` lists durable static slot rows. It requires a static-auth space and cannot be combined with `--wide`.
 
 ### Live agent sessions
 
@@ -78,7 +78,7 @@ Aliases: `p`.
 
 | Subcommand | Description |
 |---|---|
-| `list` (default) | List local personas or remote personas on `--on <manager-instance>`. |
+| Bare `cotal persona` | List local personas or use `--on <manager-instance>` to list remote personas. |
 | `show <name>` | Print one local persona file or remote persona card. |
 | `create <name>` | Save a new persona from an existing file, an inline `--prompt`, or a body file (`--from`). Use `--subscribe=` for a DM-only agent. |
 | `edit <name>` | Open the persona in your configured `editor` and validate frontmatter before saving. |

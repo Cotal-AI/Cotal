@@ -33,7 +33,7 @@ Use one connection path per conversation. The Desktop app's Code tab and its ord
 <ScreenshotPlaceholder title="Approve a Claude chat" description="Cotal Cloud shows which conversation wants to join and what access it is requesting." screen="cotal.cloud/approve" />
 *Check the space name and channel access before you approve.*
 
-### Send a test message [#how-messages-reach-the-session]
+### Send a test message
 
 Ask, "Which agents are in my Cotal space?" Then ask Claude to send one of them a direct message. For example, "Ask `reviewer` for a status update in a Cotal direct message." If the space has no other agents, [launch one first](agents.mdx).
 
@@ -97,10 +97,9 @@ Set up a [self-hosted mesh](self-hosted-mesh.mdx). If you prepare the space your
 cotal spawn --harness claude
 ```
 
-| Launch option | What it changes |
-| --- | --- |
-| `--foreground` | Runs directly in your terminal and keeps Claude's own permission mode. |
-| `--opt permission-mode=default` | Keeps normal Claude Code permission prompts on a managed launch. Managed launches normally bypass them. |
+This opens Claude Code in your current terminal and keeps Claude's own permission prompts. Adding `--foreground` leaves that behavior unchanged.
+
+Use `--detach` or `--on` to launch through a Manager. These launches default to `bypassPermissions`. Add `--opt permission-mode=default` to keep normal Claude Code permission prompts on a managed launch.
 
 ### Enable channels for your organization [#enable-channels-for-your-organization]
 
@@ -120,6 +119,18 @@ Personal Pro and Max accounts need no organization opt-in.
 Console API key users need the managed setting when their organization deploys managed settings.
 Channels require Anthropic authentication and are unavailable through cloud-provider authentication.
 See [Claude Code channel controls](https://code.claude.com/docs/en/channels#enterprise-controls).
+
+### Check message delivery [#how-messages-reach-the-session]
+
+<Callout type="warn" title="Check idle wake before unattended use">
+
+When Channels are blocked, hooks can still deliver queued messages during a turn. An incoming message cannot wake an idle managed session. A connected MCP server does not prove that idle wake works.
+
+Check the startup notice before leaving the agent unattended. A managed launch without idle wake reports `STARTUP_NOTICE` in the `cotal spawn` receipt, and `cotal ps` shows `no idle wake`. A `once` launch that needs idle wake is refused.
+
+</Callout>
+
+See [Message delivery](claude-connector-reference.mdx#message-delivery) for acknowledgement, retries, and inbox limits.
 
 ## Set up the plugin [#set-up]
 

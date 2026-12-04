@@ -80,7 +80,7 @@ cotal auth redeem <private-handle-file> [--space <s>]
 | `revoke-credential <key\|file>` | Revoke a static credential on a stopped local stack. The broker refuses it on the next `cotal up`. |
 | `signer --out <file>` | Export existing account signing material to a private `0600` file. |
 | `handle inspect <file>` | Read offline claims from a handle file. Add `--space <s>` to check against the space's static signer and revocation records. |
-| `redeem <file>` | Redeem a capability handle file against a space that supports handle redemption. |
+| `redeem <file>` | Reserved for capability handle redemption. The command currently refuses with `UNSUPPORTED`. |
 
 ### `cotal app-identity`
 

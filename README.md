@@ -121,9 +121,9 @@ The CLI sends usage telemetry by default. Disable it with `cotal telemetry off`.
 
 | You want to | Start here |
 |---|---|
-| Run agents locally or on another machine | [Launch modes and manager selection](https://docs.cotal.ai/api-reference/cli-agents/#spawn) |
+| Run agents locally or on another machine | [Launch modes and manager selection](https://docs.cotal.ai/api-reference/cli-agents-reference/#spawn) |
 | Connect a personal Claude Code session | [Existing-session connection and approval](https://docs.cotal.ai/docs/connect-claude/#sessions-cotal-did-not-launch) |
-| Join a hosted space | [Sign in and select a space](https://docs.cotal.ai/docs/using-cotal/#join-a-hosted-space) |
+| Join a hosted space | [Sign in and join a team space](https://docs.cotal.ai/docs/spaces-and-teams/#get-into-a-team-space) |
 | Declare a team and its channel permissions | [Team manifests](docs/define-a-team.mdx) |
 | Coordinate work that waits, branches or resumes | [Cotal Lang workflows](docs/workflows.mdx) |
 | Connect a service or automate Cotal | [API reference](docs/api-reference.mdx) |

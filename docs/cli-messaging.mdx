@@ -31,7 +31,7 @@ Name one destination and one message body. For example, `cotal send --to builder
 
 ### `cotal chat`
 
-Open a live interactive chat session under your identity.
+Open a live interactive chat. Each session has a new principal in the space.
 
 ```bash
 cotal chat [<channel>] [--name <n>] [--plain | --stdio] [--space <s>]
@@ -79,7 +79,7 @@ Aliases: `h`.
 
 | Flag | Description |
 |---|---|
-| `--dms` | Read or clear direct messages instead of a channel. |
+| `--dms` | Read all accessible channels and direct messages. Requires a DM read grant. With `clear`, also clear DM history. |
 | `--since <time\|seq>` | Start from a relative duration, ISO timestamp, or stream sequence number. |
 | `--limit <n>` | Maximum number of messages to print. |
 | `--from <name>` | Filter messages by sender name. |
@@ -115,11 +115,14 @@ Aliases: `w`.
 cotal who [--waiting] [--all] [--json|--plain] [--space <s>] [--server <url>] [--creds <path>]
 cotal whoami [--json|--plain] [--space <s>] [--server <url>]
 cotal whoami --creds <file> [--json|--plain]
-cotal status [<agent>] [--all] [--verbose] [--components] [--on <manager-instance>] [--space <s>] [--json|--plain]
+cotal status [<agent>] [--all] [--verbose] [--on <manager-instance>] [--space <s>] [--json|--plain]
+cotal status --components [--space <s>] [--server <url>]
 ```
 
 | Command | Alias | Description |
 |---|---|---|
 | `who` | none | Print the live roster with status, attention state, harness, model, host, and Manager ownership. Pass `--waiting` to filter to blocked seats or `--all` to include infrastructure endpoints. |
 | `whoami` | none | Print the identity `cotal` uses in the selected space along with its read, publish, and capability grants. |
-| `status` | `s` | Print read-only status for this machine, local processes, recorded spaces, or one named agent. Pass `--components` to inspect installed component versions and states. |
+| `status` | `s` | Print read-only status for this machine, local processes, recorded spaces, or one named agent. |
+
+`cotal status --components` probes component health. It reports `serving`, `absent`, `not-serving`, or `refused` and exits with the highest corresponding code: `0`, `1`, `2`, or `3`. This mode takes no `--json`, `--plain`, or `--all`. See [Component health](cli-selection.mdx#mesh-registry) for details.

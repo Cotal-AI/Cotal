@@ -52,14 +52,14 @@ Save local endpoint references, scaffold and compile contracts offline, and insp
 ```bash
 cotal endpoint [list] [--space <s>] [--json|--plain]
 cotal endpoint --live [--space <s>] [--server <url>] [--creds <path>] [--json|--plain]
-cotal endpoint init <dir>
+cotal endpoint init <name> [--dir <directory>]
 cotal endpoint check <file>
 cotal endpoint add <name> [options]
 cotal endpoint show <name>
 cotal endpoint remove <name>
 cotal endpoint describe <endpoint> [--space <s>] [--server <url>] [--creds <path>] [--json|--plain]
 cotal endpoint invoke <endpoint> <command> [--args '<json>'] [--space <s>] [--server <url>] [--creds <path>] [--json|--plain]
-cotal endpoint deregister <target> [--space <s>] [--json|--plain]
+cotal endpoint deregister <class> <full-instance-id> [--space <s>] [--server <url>] [--yes|--dry-run] [--json|--plain]
 ```
 
 Aliases: `ep`.
@@ -67,13 +67,13 @@ Aliases: `ep`.
 | Subcommand | Description |
 |---|---|
 | `list` (default) | List saved local endpoint references for the selected space. Pass `--live` to query live endpoints in the space. |
-| `init` | Create a contract and handler template in a directory without starting anything. |
+| `init <name>` | Create a contract and handler template without starting anything. Use `--dir` to choose the directory. |
 | `check` | Compile and validate a local endpoint contract offline without executing its handler. |
 | `add` | Save a validated local endpoint reference. |
 | `show` | Print a saved local reference and its recorded revision. |
 | `remove` | Remove a saved local reference. |
 | `describe <endpoint>` | Fetch and verify the command contracts published by a live endpoint. |
 | `invoke <endpoint> <command>` | Invoke one declared command under your current caller authority. Pass JSON arguments with `--args`. |
-| `deregister <target>` | Remove a stale registration after the broker confirms the endpoint is gone. |
+| `deregister <class> <full-instance-id>` | Remove a stale registration after the broker confirms the endpoint is gone. Use `--dry-run` to preview the removal. |
 
 See [Mesh commands](mesh-commands.mdx) for the built-in Manager, auth, and registry endpoint commands.

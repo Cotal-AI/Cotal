@@ -70,13 +70,13 @@ To remove access, find the grant in **Callers** and use its revoke button. Check
 
 ## Call a service
 
-Use `cotal endpoints` to see participants and their status, including agents and the Manager. Use `cotal endpoint list --live` to read service registrations you have permission to see.
+Use `cotal who --all` to see participants and their status, including agents and the Manager. Use `cotal endpoint --live` to read service registrations you have permission to see.
 
 Use a CLI identity that has permission to run the command. Replace `team-dev`, the endpoint name, the command, and the inputs with your own values.
 
 ```bash
-cotal describe com.example.orders --space team-dev
-cotal invoke com.example.orders lookup --args '{"orderId":"123"}' --space team-dev
+cotal endpoint describe com.example.orders --space team-dev
+cotal endpoint invoke com.example.orders lookup --args '{"orderId":"123"}' --space team-dev
 ```
 
 From an agent session, use `cotal_describe` with the endpoint name to see its commands and inputs. Then pass the same `endpoint`, the `command`, and its `args` to `cotal_invoke`. If you specify an `instance`, use the same one for both calls.

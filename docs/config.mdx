@@ -35,10 +35,12 @@ Run `cotal config` to inspect every key's active value, winning layer, and shado
 
 ## File paths
 
+The configuration directory is `$XDG_CONFIG_HOME/cotal` when `XDG_CONFIG_HOME` is set and non-empty. Otherwise it is `%APPDATA%\Cotal` on Windows when `APPDATA` is set, or `~/.config/cotal`.
+
 | Path | Contents | Permissions |
 |---|---|---|
-| `~/.cotal/preferences.json` | Saved user and per-space preferences (schema version 1). Must be a regular file, never a symlink. | Private to owner |
-| `~/.cotal/meshes.json` | Registered spaces, broker URLs, and auth modes. | Private to owner |
+| `preferences.json` in the configuration directory | Saved user and per-space preferences (schema version 1). Must be a regular file, never a symlink. | Private to owner |
+| `~/.cotal/meshes/space.<key>.json` | One file per registered space, with its broker URL and auth mode. | Private to owner |
 | `<project>/.cotal/agents/<name>.md` | Project persona definitions. | Repo or local file |
 | `<project>/cotal.yaml` | Declarative space and team manifest. | Repo or local file |
 
