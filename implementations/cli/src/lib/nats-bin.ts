@@ -1,8 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { realpathSync } from "node:fs";
 import { BROKER_FLOOR, meetsBrokerFloor } from "@cotal-ai/core";
-import { CommandFailure, executionIdentity, isCommandFailure, protectedLocalEntry, resolveOnPath } from "@cotal-ai/workspace";
+import { CommandFailure, isBundledDesktopRuntime, isCommandFailure, protectedLocalEntry, resolveOnPath } from "@cotal-ai/workspace";
 
 /** Platform-package prefix the bundled binary ships under. Swapping providers
  *  (e.g. to our own @cotal-ai/nats-server-*) is a one-line change here. */
@@ -82,8 +81,7 @@ async function bundledBinaryPath(): Promise<string> {
     const mod = (await import(pkg)) as { getBinaryPath(): string };
     return mod.getBinaryPath();
   } catch {
-    const entry = executionIdentity()?.loadedEntry;
-    if (entry && existsSync(join(dirname(dirname(entry)), "desktop-runtime.json"))) {
+    if (isBundledDesktopRuntime()) {
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Cotal Desktop does not include a local broker.", {
         remedy: `install nats-server ${FLOOR} or newer from https://github.com/nats-io/nats-server/releases and put it on PATH`,
       });

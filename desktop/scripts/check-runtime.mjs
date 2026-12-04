@@ -164,10 +164,12 @@ try {
   writeFileSync(setupConnector, `import { registry } from ${JSON.stringify(core)};
 registry.register({ kind: 'connector', name: 'setup-smoke', requires: [], buildLaunch() { throw new Error('unexpected harness launch'); } });\n`);
   const localUp = run(['up', '-f', manifestYaml], undefined, noBrokerEnv);
+  const programUp = spawnSync(node, [join(relocated, 'dist/cotal-program.js'), 'up', '-f', manifestYaml],
+    { cwd: scratch, env: noBrokerEnv, encoding: 'utf8', timeout: 30000 });
   const localSetup = spawnSync(node, ['--import', pathToFileURL(setupConnector).href, cli,
     'setup', '--destination', 'local', '--harness', 'setup-smoke', '--project', setupProject, '--space', 'localcheck', '--yes', '--start', '--detach', '--json',
   ], { cwd: scratch, env: noBrokerEnv, encoding: 'utf8', timeout: 30000 });
-  for (const result of [localUp, localSetup]) {
+  for (const result of [localUp, programUp, localSetup]) {
     const output = result.stdout + result.stderr;
     assert.equal(result.status, 2, output);
     assert.match(output, /DEPENDENCY_UNAVAILABLE/);
@@ -178,7 +180,7 @@ registry.register({ kind: 'connector', name: 'setup-smoke', requires: [], buildL
   const setupReceipt = JSON.parse(localSetup.stdout);
   assert.equal(setupReceipt.target.space, 'localcheck');
   assert.equal(existsSync(join(setupProject, '.cotal')), false);
-  console.log('PASS up and setup --start explain how to supply a broker for Cotal Desktop');
+  console.log('PASS both up entry points and setup --start explain how to supply a broker for Cotal Desktop');
 
   const addons = manifest.files.filter((file) => file.path.endsWith('.node')).map((file) => join(relocated, file.path));
   assert.ok(addons.length >= 2, `expected at least 2 native .node addons, found ${addons.length}`);
