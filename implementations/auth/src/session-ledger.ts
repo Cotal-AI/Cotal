@@ -141,7 +141,7 @@ export async function openSessionAuthStore(nc: NatsConnection, space: string): P
 
 // ---- the session ledger over session.<sessionId> rows ------------------------------------------
 
-function parseRow(raw: Uint8Array, key: string): SessionLedgerRow {
+export function parseSessionLedgerRow(raw: Uint8Array, key: string): SessionLedgerRow {
   let o: unknown;
   try {
     o = JSON.parse(dec.decode(raw));
@@ -167,11 +167,16 @@ function parseRow(raw: Uint8Array, key: string): SessionLedgerRow {
   // poison row can never make a transition/sweep/release act on a DIFFERENT session.
   if (key !== sessionLedgerKey(r.sessionId))
     throw new EpEnvelopeError("internal", `the session row at ${key} embeds sessionId "${r.sessionId}" (key ${sessionLedgerKey(r.sessionId)}); a key-mismatched row never authorizes (SPEC 13.6)`);
+  return r as SessionLedgerRow;
+}
+
+export function parseAuthSessionLedgerRow(raw: Uint8Array, key: string): SessionLedgerRow {
+  const r = parseSessionLedgerRow(raw, key);
   // CREDENTIAL-ID BINDING: each id must be the DETERMINISTIC per-party coordinate, so a
   // semantically poisoned row cannot swap the caller/serving rails.
   if (r.credCaller !== callerCredId(r.holder.lifecycleUid, r.sessionId) || r.credServing !== servingCredId(r.endpoint, r.serving.instanceId, r.sessionId))
     throw new EpEnvelopeError("internal", `the session row ${key} names non-deterministic credential ids (caller "${r.credCaller}", serving "${r.credServing}"); a swapped/aliased id never authorizes (SPEC 13.6)`);
-  return r as SessionLedgerRow;
+  return r;
 }
 
 /** The real-KV {@link SessionLedger}: create-only CAS for the one-use `issuing` row,
@@ -187,7 +192,7 @@ export function kvSessionLedger(kv: KV): SessionLedger {
     // reconciliation ("nothing to reconcile") and every sweep.
     if (entry.operation !== "PUT")
       throw new EpEnvelopeError("failed-precondition", `the session row ${key} carries a ${entry.operation} marker; a session row is never deleted (corruption, not absence, SPEC 13.12)`);
-    return { row: parseRow(entry.value, key), revision: entry.revision };
+    return { row: parseAuthSessionLedgerRow(entry.value, key), revision: entry.revision };
   };
   return {
     async read(sessionId) {
@@ -443,7 +448,7 @@ export function sessionRedemptionHooks(deps: SessionHookDeps): SessionRedemption
     const rowEntry = await kv.get(sessionLedgerKey(sessionId));
     if (!rowEntry || rowEntry.operation !== "PUT")
       throw new EpEnvelopeError("failed-precondition", `no session row for ${sessionId}; nothing releases without its authority row (SPEC 13.6)`);
-    const row = parseRow(rowEntry.value, sessionLedgerKey(sessionId));
+    const row = parseAuthSessionLedgerRow(rowEntry.value, sessionLedgerKey(sessionId));
     if (row.state !== "active")
       throw new EpEnvelopeError("failed-precondition", `session ${sessionId} is "${row.state}", not active; a credential is authority only once its row is active (SPEC 13.6)`);
     // The NORMATIVE ledger row is the authority a release checks (§13.1: unledgered mints
@@ -736,7 +741,7 @@ export async function sweepSessions(
   for (const item of await enumerateSessionEntries(scanner)) {
     if (item.op === "DEL" || item.op === "PURGE") { failed.push(item.key); continue; } // a marker is corruption, reported, never invisible
     try {
-      const row = parseRow(item.data, item.key);
+      const row = parseAuthSessionLedgerRow(item.data, item.key);
       if (await sweepSessionRow(row, hooks, opts)) acted++;
     } catch {
       failed.push(item.key); // one poison row never blocks the rest of the bucket's containment

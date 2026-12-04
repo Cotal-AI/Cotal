@@ -1,6 +1,7 @@
 import { DiscardPolicy, type ConsumerInfo, type JetStreamManager, type StreamInfo } from "@nats-io/jetstream";
-import { anycastStoreDefinition, assertAuthStoreConfig, assertRecordsStoreConfig, endpointDataStreamConfigs, endpointNameOf, eptReqStreamName,
-  eptSubject, epwStreamName, parseEpSubject, poolConsumerConfig, spaceQuiescenceResources, streamReadPolicyBaseline,
+import { anycastStoreDefinition, assertAuthorityStreamShape, assertAuthStoreConfig, assertRecordsStoreConfig, assertSessionsStoreConfig,
+  endpointDataStreamConfigs, endpointNameOf, eptReqStreamName, eptSubject, epwStreamName, parseEpSubject,
+  poolConsumerConfig, spaceQuiescenceResources, streamReadPolicyBaseline,
   subjectMatches, timerWriterConsumerConfig, validateCanonicalBackupStreamConfig, validatePersistentConsumer,
   validatePullConsumerReadConfig, validateStreamReadConfig } from "@cotal-ai/core";
 import { controlConsumerWork } from "./quiescence-control-consumers.js";
@@ -61,7 +62,10 @@ export async function observeQueueQuiescence(jsm: JetStreamManager, space: strin
       const declared = endpointStreams.get(stream);
       if (stream === `KV_${resources.auth}`) assertAuthStoreConfig(info.config, space);
       else if (stream === `KV_${resources.records}`) assertRecordsStoreConfig(info.config, space);
-      else if (stream === `KV_${resources.anycast}`) {
+      else if (stream === `KV_${resources.sessions}`) {
+        assertSessionsStoreConfig(info.config, space);
+        assertAuthorityStreamShape(info.config, resources.sessions);
+      } else if (stream === `KV_${resources.anycast}`) {
         const definition = anycastStoreDefinition(space);
         validateStreamReadConfig(stream, info.config as unknown as Record<string, unknown>, {
           ...streamReadPolicyBaseline(stream, [`$KV.${definition.bucket}.>`]),

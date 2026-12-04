@@ -3,18 +3,56 @@
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
 import { encodeUser } from "@nats-io/jwt";
 import { createAccount, fromPublic, fromSeed } from "@nats-io/nkeys";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { anycastSubject, chatStream, credsFromJwt, eptReqStreamName, fanoutDurableConfig, inboxReaderConfig,
-  inboxStream, markLedgerRowRevoked, mintCreds, newIdentity, recordsBucket, setupSpaceStreams,
-  standaloneConnectOpts, taskDurable, taskDurableConfig, taskStream, timerWriterConsumerConfig } from "@cotal-ai/core";
+import { anycastSubject, chatStream, commitSiblingIssuance, credentialIdOf, credsClaims, credsFromJwt, eptReqStreamName,
+  epcredRowKey, fanoutDurableConfig, inboxReaderConfig, inboxStream, markLedgerRowRevoked, mintCreds,
+  mintLifecycleUid, newArtifactSigner, newIdentity, provisionEndpointGateOpen, recordsBucket,
+  serveIssuanceGateKv, sessionLedgerKey, sessionsBucket, setupSpaceStreams, standaloneConnectOpts,
+  taskDurable, taskDurableConfig, taskStream, timerWriterConsumerConfig, type SessionGrant } from "@cotal-ai/core";
 import { activateLifecycle, openLifecycleRegistry, registryStores } from "../src/lifecycle-registry.js";
 import { finalizeAgentMint, stageAgentMint } from "../src/credential-ledger.js";
-import { observeSpaceQuiescence } from "../dist/index.js";
+import { observeSpaceQuiescence, type SpaceQuiescenceObservation } from "../dist/index.js";
+import { ManagerSessionPlane } from "../../manager/dist/session/index.js";
+import { createRuntime } from "../../manager/dist/runtime/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
 const { check, finish, passed, failed } = createSuite();
+
+async function checkAttach(space: string, writer: NatsConnection, openBridge: () => Promise<NatsConnection>,
+  observe: () => Promise<SpaceQuiescenceObservation>): Promise<SessionGrant> {
+  const sessions = await new Kvm(writer).open(sessionsBucket(space));
+  const signer = newArtifactSigner();
+  const plane = new ManagerSessionPlane({
+    space, serving: { instanceId: mintLifecycleUid(), epoch: 1 }, signer: { keyId: "fixture", keyPair: signer }, ttlMs: 60_000,
+    resolveAnchor: () => ({ keyId: "fixture", publicKey: signer.publicKey, owner: "manager", roles: ["sessions"],
+      scope: { sessions: ["manager"] }, validFrom: Date.now() - 60_000, validTo: Date.now() + 120_000 }),
+    ledgerKv: sessions,
+    servingCredential: {
+      mint: async grant => ({ id: `${grant.sessionId}.s`, creds: "", exp: grant.exp }),
+      observeGate: async () => ({ key: "fixture", revision: 0 }),
+      stage: async () => {}, open: openBridge, revoke: async () => {},
+    },
+  });
+  const runtime = createRuntime("pty", "quiescence-attach");
+  const seat = runtime.spawn("worker", { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] }, process.cwd());
+  try {
+    const { grant } = await plane.establishAttach({ owner: "local", actor: "cli", uid: mintLifecycleUid() },
+      { name: "worker", lifecycleUid: mintLifecycleUid() }, seat.attach());
+    const active = await observe();
+    check("a live Manager attach in the dedicated ledger blocks quiescence", active.state === "active" && active.complete && active.counts.liveAuthorityRows === 1, active);
+    await plane.drain("target-despawn");
+    const drained = await observe();
+    check("a drained Manager attach does not leave caller cleanup debt", drained.state === "quiescent" && drained.complete, drained);
+    return grant;
+  } finally {
+    await plane.drain("target-despawn");
+    seat.stop({ graceful: false });
+  }
+}
+
 const fx = await startHostedAuthFixture("quiet-complete", 1, { keepFiles: process.argv.includes("--keep-fixture") });
 const account = fx.accounts[0]!, space = account.space;
 let writer: NatsConnection | undefined;
@@ -27,7 +65,8 @@ try {
   const jwt = await encodeUser("isolated-observation-fixture", fromPublic(id.id), fromPublic(account.auth.account.pub), {}, {
     signer: fromSeed(new TextEncoder().encode(account.auth.account.signingSeed)), exp: Math.floor(Date.now() / 1000) + 120,
   });
-  writer = await connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: credsFromJwt(jwt, id), tls: false }), reconnect: false });
+  const openWriter = () => connect({ servers: fx.servers, ...standaloneConnectOpts({ creds: credsFromJwt(jwt, id), tls: false }), reconnect: false });
+  writer = await openWriter();
   const jsm = await jetstreamManager(writer), js = jetstream(writer);
   await jsm.consumers.add(chatStream(space), fanoutDurableConfig(space));
   await jsm.consumers.add(inboxStream(space), inboxReaderConfig(space));
@@ -38,7 +77,7 @@ try {
   const recordsAtStart = (await jsm.streams.info(`KV_${recordsBucket(space)}`)).state.messages;
   const empty = await observe();
   check("a complete native observation proves an idle account", empty.state === "quiescent" && empty.complete && empty.reasons.length === 0, empty);
-  check("coverage counts include twelve eager streams, three consumers and no initialization records", empty.counts.streams === 12 && empty.counts.consumers === 3 && empty.counts.authRecords === 0 && recordsAtStart === 0 && empty.counts.records === recordsAtStart, empty.counts);
+  check("coverage counts include thirteen eager streams, three consumers and no initialization records", empty.counts.streams === 13 && empty.counts.consumers === 3 && empty.counts.authRecords === 0 && recordsAtStart === 0 && empty.counts.records === recordsAtStart, empty.counts);
   const mismatch = await observeSpaceQuiescence({ ...opts, accountPublicKey: createAccount().getPublicKey() });
   check("a credential for another account is refused before source reads", mismatch.state === "unknown" && !mismatch.complete && mismatch.counts.streams === 0 && mismatch.reasons[0]?.source === "identity");
   const long = await mintCreds(account.auth, newIdentity(), "space-quiescence-reader", { expiresInSeconds: 600 });
@@ -57,6 +96,31 @@ try {
 
   const registry = await openLifecycleRegistry(writer, space);
   const { authKv } = registryStores(registry);
+  const grant = await checkAttach(space, writer, openWriter, observe);
+  const instanceId = mintLifecycleUid();
+  await provisionEndpointGateOpen(authKv, { endpoint: "manager", instanceId, principal: "local.serve" });
+  const gate = serveIssuanceGateKv(authKv, space, { endpoint: "manager", instanceId });
+  const observed = await gate.observe();
+  if (!observed) throw new Error("serving gate was not provisioned");
+  const servingId = newIdentity();
+  const servingCreds = await mintCreds(account.auth, servingId, "session-serving", {
+    expiresAt: Math.floor(Date.now() / 1000) + 60,
+    sessionServing: { endpoint: "manager", sessionId: grant.sessionId, epoch: grant.serving.epoch },
+  });
+  const credentialId = credentialIdOf(servingCreds), exp = credsClaims(servingCreds).exp;
+  if (exp === undefined) throw new Error("serving JWT has no expiry");
+  await commitSiblingIssuance(gate, observed, {
+    credentialId, credentialKey: servingId.id,
+    holderPrincipal: "local.serve", endpoint: "manager", lifecycleUid: instanceId,
+    sourceChain: [`session.${grant.sessionId}`], state: "active", exp,
+    generation: observed.generation, processEpoch: observed.processEpoch,
+    registrationRevision: observed.registrationRevision, nameAuthorityRevision: observed.nameAuthorityRevision,
+  });
+  const serving = await observe();
+  check("an unexpired session-serving JWT row blocks quiescence", serving.state === "active" && serving.complete && serving.counts.liveAuthorityRows === 1, serving);
+  await markLedgerRowRevoked(authKv, epcredRowKey("manager", instanceId, credentialId));
+  check("revoking the session-serving row clears its blocker", (await observe()).state === "quiescent");
+
   const actor = await activateLifecycle(registry, { owner: "local", actor: "worker", managerInstance: "fixture" });
   const root = async (credentialId: string) => {
     const staged = await stageAgentMint(registry, { lifecycleUid: actor.mapping.lifecycleUid, credentialId,
@@ -113,6 +177,11 @@ try {
   const all = [];
   for await (const stream of jsm.streams.list()) all.push(stream);
   check("observations created no additional JetStream consumers", all.reduce((sum, stream) => sum + stream.state.consumer_count, 0) === 4);
+  const sessions = await new Kvm(writer).open(sessionsBucket(space));
+  await sessions.delete(sessionLedgerKey(grant.sessionId));
+  const deletedSession = await observe();
+  check("a session deletion marker makes authority unknown", deletedSession.state === "unknown" && !deletedSession.complete &&
+    deletedSession.reasons.some(reason => reason.source === "authority"), deletedSession);
 } catch (error) {
   check(`harness: ${error instanceof Error ? error.message : "unknown failure"}`, false);
 } finally {
@@ -120,7 +189,7 @@ try {
   if (stalled) await new Promise<void>(resolve => stalled!.close(() => resolve()));
   await writer?.close();
   await fx.close();
-  if (passed() + failed() !== 19) check(`cell count: ran ${passed() + failed()}, expected 19`, false);
+  if (passed() + failed() !== 24) check(`cell count: ran ${passed() + failed()}, expected 24`, false);
   finish();
 }
 process.exit(process.exitCode ?? 0);

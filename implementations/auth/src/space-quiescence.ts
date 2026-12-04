@@ -148,7 +148,10 @@ export async function observeSpaceQuiescenceInWorker(opts: SpaceQuiescenceOption
     }
     const auth = await kvm.open(resources.auth, { allow_direct: false });
     const records = await kvm.open(resources.records, { allow_direct: false });
-    const authority = await observeAuthorityQuiescence(auth, records, { space: opts.space, accountPublicKey: opts.accountPublicKey, nowMs: startedAt });
+    const sessions = await kvm.open(resources.sessions, { allow_direct: false });
+    const authority = await observeAuthorityQuiescence(auth, records, sessions, {
+      space: opts.space, accountPublicKey: opts.accountPublicKey, nowMs: startedAt,
+    });
     if (finished) return result;
     result.counts.authRecords = authority.authRecords;
     result.counts.records = authority.lifecycleRecords;
@@ -163,7 +166,10 @@ export async function observeSpaceQuiescenceInWorker(opts: SpaceQuiescenceOption
     if (workflows.unknown) return unknown("workflows");
     const after = await observeQueueQuiescence(jsm, opts.space);
     if (finished) return result;
-    if (after.state === "unknown" || snapshot(before) !== snapshot(after) || workflows.recordsEnumerated !== authority.lifecycleRecords)
+    const sessionState = after.streams.get(`KV_${resources.sessions}`)?.state;
+    const sessionKeys = sessionState?.messages === 0 ? 0 : sessionState?.num_subjects;
+    if (after.state === "unknown" || snapshot(before) !== snapshot(after) ||
+        workflows.recordsEnumerated !== authority.lifecycleRecords || sessionKeys !== authority.sessionsEnumerated)
       return unknown("stability");
     const finalIdentity = await observeBrokerConnectionIdentity(connection, { user, account: opts.accountPublicKey });
     if (finished) return result;
