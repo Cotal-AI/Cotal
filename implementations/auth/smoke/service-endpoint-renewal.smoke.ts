@@ -31,6 +31,8 @@
  *      fixed text, and recovers once signed in again;
  *  L13 a store read or write failure and a corrupt record are fixed text and `unavailable`, and
  *      the source recovers under the same ids once they are restored.
+ *  L14 a renewal proof that expires at the authority first triggers one shared reactivation;
+ *      if sign-in is missing, the next pull retries the activation with the same request id.
  */
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -48,7 +50,7 @@ import { deriveOwnerForIdpSubject } from "../src/derive.js";
 import { grantActor } from "../src/ledger.js";
 import { deleteIdpSession, saveIdpSession } from "../src/login.js";
 import { openAuthorityClient } from "../src/authority-client.js";
-import { ensurePinnedIdp, loadOwnerSecret, saveAuthServiceInfo } from "../src/store.js";
+import { ensurePinnedIdp, loadIssuer, loadOwnerSecret, saveAuthServiceInfo } from "../src/store.js";
 import type { ServiceEndpointHost, ServiceHostRequest, ServiceHostResult } from "../src/service-host-contract.js";
 import { parseServiceRequestIntentIndexRecord } from "../src/service-host-ops.js";
 import { startAuthService, type AuthServiceHandle } from "../src/service-host.js";
@@ -351,6 +353,45 @@ try {
     } finally { saveIdpSession(home, idpUrl, { token: "session-a", expiresAt: nowS() + 3600, sub: "user-a" }); }
     tokensSeen.push(await s2.bearer());
     c.check("L12 once signed in again, the same source recovers to current", s2.state().state === "current" && await count(ep, seven.instanceId, "activate") === 1);
+  });
+
+  await cell("L14 an unauthenticated renewal reactivates under the persisted activate id", async () => {
+    const [online, signedOut] = [await registeredWitness(ep), await registeredWitness(ep)];
+    const live = source(online.witness), retry = source(signedOut.witness);
+    tokensSeen.push(await live.bearer(), await retry.bearer());
+    const issuer = (await loadIssuer(a.store, space))!;
+    const expiresAt = nowS() + 2;
+    const onlineRecord = (await recordOf(online.witness))!, retryRecord = (await recordOf(signedOut.witness))!;
+    for (const [witness, { key, ...rec }] of [[online.witness, onlineRecord], [signedOut.witness, retryRecord]] as const) {
+      // The authority sees the signed deadline. The caller still sees a future expiry, as with clock skew.
+      rec.material.renewalProof = await issuer.issueServiceRenewal({ witness, expiresAt });
+      clientStore.values.set(key, JSON.stringify(rec));
+    }
+    await new Promise((resolve) => setTimeout(resolve, expiresAt * 1000 - Date.now()));
+
+    const posts0 = doorPosts;
+    const [bearer, credential] = await Promise.all([live.bearer(), live.credential()]);
+    tokensSeen.push(bearer, credential.accessBearer);
+    c.check("L14 concurrent pulls share one refused renew and one successful activate", doorPosts === posts0 + 2
+      && live.state().state === "current" && bearer === credential.accessBearer && await dialOk(bearer));
+    c.check("L14 reactivation adds no request intent", await count(ep, online.instanceId, "activate") === 1 && await count(ep, online.instanceId, "renew") === 0);
+
+    deleteIdpSession(home, idpUrl);
+    const posts1 = doorPosts;
+    let thrown = "";
+    try { await retry.bearer(); } catch (e) { thrown = e instanceof Error ? e.message : String(e); }
+    finally { saveIdpSession(home, idpUrl, { token: "session-a", expiresAt: nowS() + 3600, sub: "user-a" }); }
+    c.check("L14 a refused renewal and missing sign-in leave the source unavailable", doorPosts === posts1 + 1
+      && retry.state().state === "unavailable" && /sign-in/.test(thrown), { state: retry.state(), thrown });
+
+    const posts2 = doorPosts;
+    tokensSeen.push(await retry.bearer());
+    const restored = await recordOf(signedOut.witness);
+    c.check("L14 sign-in recovery replays activate without resending the refused proof", doorPosts === posts2 + 1
+      && retry.state().state === "current" && await count(ep, signedOut.instanceId, "renew") === 0
+      && restored?.activateRequestId === retryRecord.activateRequestId && restored?.renewRequestId === retryRecord.renewRequestId);
+    tokensSeen.push(await retry.bearer());
+    c.check("L14 the next pull renews with the replacement proof", await count(ep, signedOut.instanceId, "renew") === 1);
   });
 
   await cell("L13 store and record failures are fixed text and unavailable", async () => {
