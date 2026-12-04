@@ -759,14 +759,16 @@ async function serve(args: ParsedArgs): Promise<void> {
     const { runNativeDaemonWorker } = await import("./worker-lifecycle.js");
     return runNativeDaemonWorker(paths, home, binVersion(), unit);
   }
-  if (process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.env.INVOCATION_ID && logicalExecutionEntry()) {
-    const { paths, home } = resolveTarget(args);
-    if (readReceipt(paths)) await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2));
+  const { paths, home } = resolveTarget(args);
+  const entry = logicalExecutionEntry();
+  const nativeReceipt = process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.env.INVOCATION_ID && entry
+    ? readReceipt(paths) : undefined;
+  if (nativeReceipt && !(await import("@cotal-ai/cli/update")).updateRuntime.checkout()) {
+    await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2));
   }
   // The app's Background service log reads a private daemon.log; set it up before anything below can fail.
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.platform !== "win32") await privateServiceLog(args);
   const { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate } = await prepareDaemonStartup(args);
-  const { paths, home } = resolveTarget(args);
   let running;
   let updates: ReturnType<typeof automaticUpdates> | undefined;
   let owned = false;
@@ -798,11 +800,10 @@ async function serve(args: ParsedArgs): Promise<void> {
   };
   const nativeLaunchd = isDarwinNativeDaemon(home);
   try {
-    const nativeWorker = process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID && readReceipt(paths) && logicalExecutionEntry()
-      ? await import("./worker-owner.js") : undefined;
-    const ownerUnit = nativeWorker ? (process.env.COTAL_DAEMON_OWNER_UNIT ?? readReceipt(paths)!.unit) : undefined;
+    const nativeWorker = nativeReceipt && !recoveryRuntime.checkout() ? await import("./worker-owner.js") : undefined;
+    const ownerUnit = nativeReceipt && (process.env.COTAL_DAEMON_OWNER_UNIT ?? nativeReceipt.unit);
     running = await serveDaemon({ paths, updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); }, updateStatus: () => updates?.status() ?? { current: binVersion(), automatic: false, failures: 0, lastResult: "starting" }, version: binVersion(), peerUid, stopAllowed,
-      ...(nativeWorker && ownerUnit ? { worker: (opts, machineHome, services, notify) => nativeWorker.createWorkerOwner({ opts, machineHome, services, notify, ownerUnit, logicalEntry: logicalExecutionEntry()! }) } : {}),
+      ...(nativeWorker && ownerUnit && entry ? { worker: (opts, machineHome, services, notify) => nativeWorker.createWorkerOwner({ opts, machineHome, services, notify, ownerUnit, logicalEntry: entry }) } : {}),
       independentManagerUnits: nativeLaunchd || process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" || process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID,
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
