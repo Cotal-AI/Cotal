@@ -190,6 +190,8 @@
     "smoke:codex-native-timeouts": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/native-timeouts.smoke.ts",
     "smoke:codex-steer-host": "pnpm --filter @cotal-ai/connector-codex... build && tsx extensions/connector-codex/smoke/steer-host.smoke.ts",
     "smoke:codex-dist": "tsx extensions/connector-codex/smoke/codex-dist.smoke.ts",
+    "smoke:codex-live-fork": "tsx extensions/connector-codex/smoke/live-fork.smoke.ts",
+    "smoke:codex-live-fork-host": "tsx extensions/connector-codex/smoke/live-fork-host.smoke.ts",
     "smoke:tree-hygiene": "tsx bin/smoke/tree-hygiene.smoke.ts",
     "smoke:no-npx-tsx": "tsx bin/smoke/no-npx-tsx.smoke.ts",
     "smoke:auth-openapi": "tsx implementations/auth/smoke/openapi.smoke.ts",

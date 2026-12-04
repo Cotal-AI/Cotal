@@ -34,7 +34,7 @@
  * Identity comes from COTAL_* env (the launcher decides once); a missing identity is a
  * broken launch and fails loud — this binary is never run standalone by an operator.
  */
-import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { delimiter, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
@@ -49,7 +49,7 @@ function onPath(bin: string): boolean {
   }
   return false;
 }
-import { hardenPrivate, loadAgentFile, openPrivateAppend } from "@cotal-ai/core";
+import { hardenPrivate, loadAgentFile, openPrivateAppend, processRuntime } from "@cotal-ai/core";
 import {
   MeshAgent,
   configFromEnv,
@@ -80,6 +80,8 @@ import { hostPresence } from "./host-presence.js";
 import { CodexSentRuns } from "./sent-runs.js";
 import { codexSeatHome, codexSessionCheckpoint, codexSessionTarget, persistCodexSession } from "./session.js";
 import { codexHostControl } from "./host-control.js";
+import { forkApprovedCodexBundle, takeApprovedCodexFork } from "./approved-fork.js";
+import { codexForkSource } from "./fork-source.js";
 import { codexHostTui } from "./host-tui.js";
 
 const ERROR_RETRY_INITIAL_MS = 1_000;
@@ -289,6 +291,11 @@ export async function runCodexHost(): Promise<void> {
   const codexHome = prepareCodexHome(config.space, config.name);
   const checkpoint = codexSessionCheckpoint(codexHome, config.lifecycleUid);
   const exactTarget = codexSessionTarget(process.env);
+  // A Manager-approved fork of another live seat (approved-fork.ts): forked in this new home just
+  // before the first start, then started like any other thread.
+  const forkBundle = takeApprovedCodexFork();
+  if (forkBundle && exactTarget) throw new Error("codex connector: an approved fork starts a new session, not a continued one");
+  let forkedThread: string | undefined;
   const codexBin = process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || undefined;
   // Validate the operator's launch config BEFORE anything is listening, so a bad launch throws
   // with nothing left behind to reap.
@@ -850,7 +857,7 @@ export async function runCodexHost(): Promise<void> {
       // This replacement's own incarnation id. Every await below is a point where IT can die and
       // a further restart can overtake this tail; from there on nothing here may touch host state
       // or tear anything down, or it would act on — and `die()` over — its own successor.
-      const launch = driver.start(exactTarget?.threadId ?? establishedThread);
+      const launch = driver.start(exactTarget?.threadId ?? forkedThread ?? establishedThread);
       const gen = driver.gen;
       let tid: string;
       try {
@@ -1028,20 +1035,30 @@ export async function runCodexHost(): Promise<void> {
   // Socket path from the env, control key and version from the launch material (see controlFromEnv).
   const control = controlFromEnv();
   if (control) {
+    const session = () => ready && !driver.stopped ? driver.thread : undefined;
+    const busyReason = () => driving || steering || driver.busy || driver.turnRequestPending || awaitingTurnEnd || prompts.pending || agent.queuedCommands > 0 || errorRetryTimer || pendingPullHint
+      ? "Codex turn, approval, command or delivery is in flight" : undefined;
     controlServer = startControlServer(
       agent,
       control,
       async () => ({ ok: false, error: "codex runs cotal in-process; hook control is unsupported" }),
-      codexHostControl({
-        agent, codexHome, checkpoint, tui, shutdown: () => void shutdown(),
-        generation: () => driver.gen,
-        session: () => ready && !driver.stopped ? driver.thread : undefined,
-        stopping: () => shuttingDown,
-        busyReason: () => driving || steering || driver.busy || driver.turnRequestPending || awaitingTurnEnd || prompts.pending || agent.queuedCommands > 0 || errorRetryTimer || pendingPullHint
-          ? "Codex turn, approval, command or delivery is in flight" : undefined,
-        confirmIdle: (threadId) => driver.confirmIdle(threadId),
-        resume: () => { void drive(pendingPullHint); },
-      }),
+      {
+        ...codexHostControl({
+          agent, codexHome, checkpoint, tui, shutdown: () => void shutdown(),
+          generation: () => driver.gen,
+          session,
+          stopping: () => shuttingDown,
+          busyReason,
+          confirmIdle: (threadId) => driver.confirmIdle(threadId),
+          resume: () => { void drive(pendingPullHint); },
+        }),
+        ...(process.platform === "linux" && { onForkSource: codexForkSource({
+          codexHome, directory: realpathSync(process.cwd()), session,
+          busy: () => shuttingDown || agent.quiesced || busyReason() !== undefined,
+          confirmIdle: (threadId) => driver.confirmIdle(threadId),
+          runtimeId: () => processRuntime(config.lifecycleUid).id,
+        }) }),
+      },
     );
   }
   // Config and control pair are both materialized now, so the pointer to the launch material has no
@@ -1070,7 +1087,8 @@ export async function runCodexHost(): Promise<void> {
   // the teardown in the catch would be tearing down the REPLACEMENT.
   let gen = -1;
   try {
-    const launch = driver.start(exactTarget?.threadId);
+    if (forkBundle) forkedThread = await forkApprovedCodexBundle({ codexHome, bundle: forkBundle, bin, cwd: process.cwd(), configOverrides: baseOverrides });
+    const launch = driver.start(exactTarget?.threadId ?? forkedThread);
     gen = driver.gen;
     const threadId = await launch;
     if (superseded(gen)) return;

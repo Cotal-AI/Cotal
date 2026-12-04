@@ -13,9 +13,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
-import { registry, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
+import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpts, type Connector, type LaunchModes, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo, type ModeInfo } from "@cotal-ai/core";
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
+import { approvedCodexForkLaunch } from "./approved-fork.js";
+import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV } from "./fork-bundle.js";
 import type { CodexSkill } from "./app-server.js";
 import { codexSkillEntries } from "./skills.js";
 import { CODEX_FIXED_OPTIONS, launchedWidening, launchRefusal } from "./fixed-options.js";
@@ -140,7 +142,8 @@ async function codexSkillCatalog(opts: CommandListOpts): Promise<CommandCatalog>
 
 /** Refuse a launch this connector cannot honour, before anything is written. */
 function refuseUnsupported(opts: LaunchOpts): void {
-  if (opts.resume !== undefined)
+  // Only a live seat's snapshot that the Manager approved can be forked (approved-fork.ts).
+  if (opts.resume !== undefined && !opts.resumeFromHandle)
     throw new Error("codex connector: resuming an existing session (resume) requires forking, which is not supported");
   // Tool-sharing isn't wired: rendering operator MCP servers into the per-agent codex config
   // means resolving `${VAR}` secret refs into a child config surface; that expansion story is a
@@ -202,9 +205,12 @@ export const codexConnector: Connector = {
   fixedOptions: CODEX_FIXED_OPTIONS,
 
   supportsLaunchValidation: true,
+  // A live seat can be forked into a new one through the Manager (fork-source.ts, approved-fork.ts).
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   buildLaunch(opts: LaunchOpts): LaunchSpec {
     const sessionEnv = codexSessionEnv(opts);
     refuseUnsupported(opts);
+    const fork = approvedCodexForkLaunch(opts);
 
     // The launch's artifact list (core launch-artifacts): the launcher removes every entry once the
     // child has exited.
@@ -335,6 +341,10 @@ export const codexConnector: Connector = {
     // child has exited (core launch-artifacts).
     Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
+    if (fork) {
+      env[FORK_FILE_ENV] = writeLaunchArtifact(artifacts, "cotal-codex-fork-", FORK_FILE_NAME, fork.text);
+      env[FORK_REVISION_ENV] = fork.revision;
+    }
 
     return { command: HOST_COMMAND, args: [HOST_ENTRY], env, control, sessionStatePath, ...(artifacts.length > 0 ? { artifacts } : {}) };
   },
