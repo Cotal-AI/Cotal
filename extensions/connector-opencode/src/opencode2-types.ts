@@ -65,6 +65,7 @@ interface OpenCode2ToolHooks {
 
 /** The 2.x `setup(context)` argument, structurally, restricted to what plugin2.ts reads. */
 export interface OpenCode2Context {
+  location?: { directory: string; workspaceID?: string };
   session: OpenCode2SessionHooks;
   tool: OpenCode2ToolHooks;
   event: { subscribe: OpenCode2EventSubscribe };

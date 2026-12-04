@@ -1,12 +1,12 @@
-/** Real OpenCode 2.4.x, a private mesh and loopback model. Run: pnpm smoke:opencode2-idle:live. */
+/** Real OpenCode 2.4.3, a private mesh and loopback model. Run: pnpm smoke:opencode2-idle:live. */
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { CotalEndpoint, isReachable, seedChannelRegistry } from "@cotal-ai/core";
+import { CotalEndpoint, isReachable, mintLifecycleUid, seedChannelRegistry } from "@cotal-ai/core";
 import { awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { opencodeConnector as connectorType } from "../src/extension.js";
 
@@ -49,6 +49,15 @@ function modelFixture() {
   });
 }
 
+/** Edit a private copy of the exact bundle the real launcher would load. */
+function prepareReload(env: NodeJS.ProcessEnv, root: string): string {
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT!) as { plugin: [string] };
+  const plugin = join(root, "plugin");
+  cpSync(config.plugin[0], plugin, { recursive: true });
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ ...config, plugin: [plugin] });
+  return join(plugin, "index.js");
+}
+
 async function main(): Promise<void> {
   const root = mkdtempSync(join("/var/tmp", `${SMOKE_BROKER_TOKEN}oc2-idle-`));
   const cwd = join(root, "work");
@@ -79,7 +88,7 @@ async function main(): Promise<void> {
   let output = "";
   try {
     const version = execFileSync(bin, ["--version"], { cwd, env, encoding: "utf8" }).trim();
-    assert.match(version, /^(?:opencode\s+)?v?2\.4\./);
+    assert.match(version, /^(?:opencode\s+)?v?2\.4\.3$/, "the reload smoke needs OpenCode 2.4.3");
     console.log(`${bin} --version: ${version}`);
     model.listen(0, "127.0.0.1");
     await once(model, "listening");
@@ -96,9 +105,11 @@ async function main(): Promise<void> {
     // Launch artifacts follow tmpdir(), so pin that before the connector creates any.
     process.env.TMPDIR = root;
     const launch = opencodeConnector.buildLaunch({ name: "idle_seat", id: "idle_seat", space, servers, workspaceRoot: root,
-      events: false, model: "smoke/echo" });
+      events: false, model: "smoke/echo", lifecycleUid: mintLifecycleUid() });
     artifacts = launch.artifacts ?? [];
-    seat = spawn(launch.command, launch.args, { cwd, env: { ...launch.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    const childEnv = { ...launch.env, ...env };
+    const pluginEntry = prepareReload(childEnv, root);
+    seat = spawn(launch.command, launch.args, { cwd, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
     const child = seat;
     for (const stream of [seat.stdout!, seat.stderr!]) stream.on("data", (chunk) => { output += String(chunk); });
     const handshake = () => /\[cotal-serve\] (.+)/.exec(output)?.[1];
@@ -117,6 +128,7 @@ async function main(): Promise<void> {
         console.error(await (await api(`/api/session/${session}/message`)).text());
         throw error;
       }
+      await until(() => row()?.status === "idle", `${marker} turn completed`);
       console.log(`roster=idle_seat DM="ack ${marker}" session=${session}`);
     }
     await dm("IDLE_PROBE_BEFORE");
@@ -135,12 +147,22 @@ async function main(): Promise<void> {
     }
     assert.ok(!evicted && row() && alive, "idle expiry must leave the seat available on the mesh");
     await dm("IDLE_PROBE_AFTER");
-    // The plugin can exit before the eviction request finishes writing its response.
-    const response = await api(`/api/debug/location?directory=${encodeURIComponent(cwd)}`, "DELETE").catch(() => undefined);
-    if (response) assert.equal(response.status, 204, "OpenCode must accept the explicit location eviction");
+
+    appendFileSync(pluginEntry, '\nconsole.error("[idle-smoke] plugin revision loaded");\n');
+    await until(() => (output.match(/\[cotal-session\]/g)?.length ?? 0) >= 2, "OpenCode reloaded the edited plugin");
+    assert.match(output, /\[idle-smoke\] plugin revision loaded/);
+    assert.deepEqual([...output.matchAll(/\[cotal-session\] (\S+)/g)].map((match) => match[1]), [session, session]);
+    await until(row, "reloaded plugin rejoined the mesh");
+    // Let the grace expire: a new module revision must cancel the old module's exit timer.
+    await sleep(6_000);
+    assert.equal(child.exitCode, null, "reload must keep the original launcher alive");
+    await dm("IDLE_PROBE_RELOADED");
+
+    const response = await api(`/api/debug/location?directory=${encodeURIComponent(cwd)}`, "DELETE");
+    assert.equal(response.status, 204, "OpenCode must accept the explicit location eviction");
     await until(() => child.exitCode !== null && !row(), "explicit location disposal exits the seat and removes presence");
     assert.equal(child.exitCode, 1);
-    assert.match(output, /OpenCode unloaded the Cotal plugin; the seat is exiting/);
+    assert.match(output, /OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting/);
     console.log(`explicit location disposal: roster=absent launcher pid=${child.pid} exit=${child.exitCode}`);
   } catch (error) {
     console.error(output.slice(-20000));
@@ -158,4 +180,4 @@ async function main(): Promise<void> {
 }
 
 await main();
-emitSentinel({ passed: 3, failed: 0 });
+emitSentinel({ passed: 4, failed: 0 });

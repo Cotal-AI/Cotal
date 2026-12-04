@@ -150,8 +150,8 @@ type TuiArgv = (server: { url: string; session: string; line: 1 | 2 }) => [comma
  *  server still reads. */
 type ServeEnv = (agentHome: string) => NodeJS.ProcessEnv;
 
-function seatServerEnv(env: NodeJS.ProcessEnv, version: string): NodeJS.ProcessEnv {
-  if (!supportsLocationIdleTimeout(version)) return env;
+function seatServerEnv(env: NodeJS.ProcessEnv, line: 1 | 2): NodeJS.ProcessEnv {
+  if (line === 1) return env;
   // The seat needs the location's plugin to accept a mesh message while OpenCode is idle.
   // Inline config overrides project/user files without changing them or sending keepalive turns.
   const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { experimental?: Record<string, unknown> };
@@ -229,6 +229,8 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     process.exit(1);
   }
   const line = opencodeLine(versionRaw, BIN);
+  if (line === 2 && !supportsLocationIdleTimeout(versionRaw))
+    throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
 
   mkdirSync(agentHome, { recursive: true });
   if (process.env[FORK_FILE_ENV] !== undefined || process.env[FORK_REVISION_ENV] !== undefined) {
@@ -264,7 +266,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const tuiControl = process.env.COTAL_SERVE_HEADLESS?.trim() === "1" ? undefined : mintTuiEndpoint();
   const serve = spawn(serveCommand, serveArgs, {
     env: {
-      ...seatServerEnv({ ...process.env, ...serveEnv?.(agentHome) }, versionRaw),
+      ...seatServerEnv({ ...process.env, ...serveEnv?.(agentHome) }, line),
       COTAL_OPENCODE_SERVER_URL: url,
       COTAL_OPENCODE_LINE: String(line),
       COTAL_OPENCODE_VERSION: versionRaw,
