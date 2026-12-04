@@ -1,7 +1,7 @@
 /** One recovery loop per released run, and a note that belongs to one space.
  *  Run: pnpm smoke:interrupted-run-recovery */
 import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -146,26 +146,31 @@ async function until(label: string, ready: () => boolean, budget = 4_000): Promi
 }
 
 if (process.getuid && process.getuid() !== 0) {
-  const dir = join(root, "unreadable");
-  const path = join(dir, "interrupted-run-recovery.json");
-  writeInterruptedRunRecovery(dir, [note("run-one"), note("run-two")]);
-  const before = readFileSync(path, "utf8");
-  const logs: string[] = [];
-  const host = hosting("space-unreadable", dir, logs);
-  const addThird = (read: ReturnType<typeof readInterruptedRunRecovery>) => [...read.notes, note("run-three")];
-  chmodSync(path, 0o000);
-  try {
-    const error = await updateInterruptedRunRecovery(dir, addThird).then(() => undefined, (e: NodeJS.ErrnoException) => e);
-    check("updating an unreadable note rejects with EACCES", error?.code === "EACCES", error);
-    await host.reconcile();
-    check("reconcile logs the filesystem read error", logs.some((line) => line.includes("could not read its note") && line.includes("EACCES")), logs);
-  } finally {
-    chmodSync(path, 0o600);
-    await host.stop();
+  for (const blocked of ["file", "directory"] as const) {
+    const dir = join(root, `unreadable-${blocked}`);
+    const path = join(dir, "interrupted-run-recovery.json");
+    writeInterruptedRunRecovery(dir, [note("run-one"), note("run-two")]);
+    const before = readFileSync(path, "utf8");
+    const logs: string[] = [];
+    const host = hosting(`space-unreadable-${blocked}`, dir, logs);
+    const addThird = (read: ReturnType<typeof readInterruptedRunRecovery>) => [...read.notes, note("run-three")];
+    const target = blocked === "file" ? path : dir;
+    const mode = statSync(target).mode & 0o777;
+    chmodSync(target, 0o000);
+    try {
+      const error = await updateInterruptedRunRecovery(dir, addThird).then(() => undefined, (e: NodeJS.ErrnoException) => e);
+      check(`updating with an unreadable ${blocked} rejects with EACCES`, error?.code === "EACCES", error);
+      check(`updating leaves ${blocked} permissions unchanged`, (statSync(target).mode & 0o777) === 0);
+      await host.reconcile();
+      check(`reconcile logs the ${blocked} read error`, logs.some((line) => line.includes("could not read its note") && line.includes("EACCES")), logs);
+    } finally {
+      chmodSync(target, mode);
+      await host.stop();
+    }
+    check(`an unreadable ${blocked} leaves the original note intact`, readFileSync(path, "utf8") === before, ids(dir));
+    await updateInterruptedRunRecovery(dir, addThird);
+    check(`after restoring ${blocked} access, an update keeps the original notes`, ids(dir).join() === "run-one,run-two,run-three", ids(dir));
   }
-  check("read errors leave the original note intact", readFileSync(path, "utf8") === before, ids(dir));
-  await updateInterruptedRunRecovery(dir, addThird);
-  check("the next update keeps the original notes", ids(dir).join() === "run-one,run-two,run-three", ids(dir));
 }
 
 {

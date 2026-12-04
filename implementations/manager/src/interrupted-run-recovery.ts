@@ -3,8 +3,8 @@
  * reads it and continues those retries. The note is this process's own bookkeeping, not a run record.
  * It lives under the space's own directory, so another space on the same root never reads it.
  */
-import { createPrivateRecord, mkSecretDir, rejectionText } from "@cotal-ai/core";
-import { closeSync, constants, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createPrivateRecord, hardenPrivate, mkSecretDir, rejectionText } from "@cotal-ai/core";
+import { closeSync, constants, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { spaceSegment } from "@cotal-ai/workspace";
@@ -96,7 +96,8 @@ export const interruptedRunRecoveryStore = {
 /** Read the note, change it, and write it back while holding the directory lock. A second process
  *  waits for the same lock, so the two updates cannot drop each other's rows. */
 export async function updateInterruptedRunRecovery(dir: string, change: (read: InterruptedRunRecoveryRead) => readonly InterruptedRunRecovery[]): Promise<InterruptedRunRecoveryRead> {
-  mkSecretDir(dir);
+  // Keep the lock directory private on creation, without changing access to any existing notes before the locked read.
+  if (mkdirSync(dir, { recursive: true, mode: 0o700 }) !== undefined) hardenPrivate(dir, "dir");
   const release = await lockInterruptedRunRecovery(dir);
   try {
     const read = readInterruptedRunRecovery(dir);
