@@ -8,6 +8,7 @@ import { writerGapThrough } from "../src/windows-writer-check.js";
 const SELF = "S-1-5-21-1-2-3-1001";
 const OTHER = "S-1-5-21-1-2-3-1002";
 const SYSTEM = "S-1-5-18";
+const NETWORK_SERVICE = "S-1-5-20";
 const ADMINS = "S-1-5-32-544";
 const USERS = "S-1-5-32-545";
 const EVERYONE = "S-1-1-0";
@@ -135,6 +136,18 @@ check(windowsWriterGap([], SELF), "W11 nothing read is a gap");
 // so an owned entry with an empty list is not a gap. A missing list (W9) is the opposite.
 check(windowsWriterGap(chain(file(SELF, []), ...defaults()), SELF) === undefined, "W14 an owned entry with an empty access list has no gap");
 check(windowsWriterGap(chain(file(OTHER, []), ...defaults()), SELF)?.reason === "is owned by another account", "W14 an empty access list does not excuse a foreign owner");
+
+const volume = { path: "D:\\", security: dir(NETWORK_SERVICE, [allow(USERS, READ_EXECUTE | ADD_SUBDIR)]) };
+const retention = { path: "D:\\retention", security: inherited() };
+check(windowsWriterGap([retention, volume], SELF, true) === undefined, "a Network Service volume permits creation without replacement");
+check(windowsWriterGap([retention, { ...volume, security: dir(NETWORK_SERVICE, [allow(USERS, DELETE_CHILD)]) }], SELF, true)?.path === volume.path,
+  "a Network Service volume still refuses delete-child rights for ordinary users");
+check(windowsWriterGap([retention, { ...volume, path: "D:\\parent" }], SELF, true)?.reason === "is owned by another account",
+  "Network Service ownership is not trusted below the volume root");
+for (const owner of [SYSTEM, ADMINS, TRUSTED_INSTALLER]) {
+  check(windowsWriterGap([retention, { ...volume, security: inherited(owner) }], SELF, true) === undefined, "a privileged ancestor owner is allowed");
+  check(windowsWriterGap([{ ...retention, security: inherited(owner) }, volume], SELF, true)?.path === retention.path, "retention itself must be owned by this account");
+}
 
 // W15: an access entry of a type this check does not understand (here 9, a callback allow) is a gap
 // with its own reason, on the entry and on the parent; an inherit-only one does not apply.

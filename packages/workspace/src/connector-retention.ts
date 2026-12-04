@@ -480,7 +480,7 @@ function ownedDirectory(path: string): void {
 }
 
 function assertWindowsRetentionPath(path: string): void {
-  const gap = localWriterGapWin32(path);
+  const gap = localWriterGapWin32(path, true);
   if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
 }
 

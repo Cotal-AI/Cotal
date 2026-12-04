@@ -44,6 +44,7 @@ const FILE_GENERIC_WRITE = 0x00120116;
 
 /** The well-known accounts that already control every file on the machine. */
 const SYSTEM = "S-1-5-18";
+const NETWORK_SERVICE = "S-1-5-20";
 const ADMINISTRATORS = "S-1-5-32-544";
 const TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 /** CREATOR OWNER applies only to entries created later, as their new owner; never to this entry. */
@@ -107,7 +108,8 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
  *  and any reparse point are gaps too.
  *
  *  What it does not cover:
- *  - Administrators, SYSTEM and TrustedInstaller, which are trusted.
+ *  - Administrators, SYSTEM and TrustedInstaller, which are trusted. A drive root above the entry
+ *    can also be owned by Network Service, but its access list is still checked.
  *  - A process of this same account at lower integrity. The mandatory label is not read, so an
  *    entry under `AppData\LocalLow`, or one labelled Low, reads clean.
  *  - The children of a directory entry, which are not read. A caller that trusts files inside a
@@ -117,12 +119,16 @@ function untrustedRights(security: WindowsSecurity, self: string, rights: number
  *  - Every reparse tag is refused, not only links. That includes WOF/CompactOS-compressed files,
  *    OneDrive placeholders, dedup files, and app-execution aliases such as WinGet `Links` and Store
  *    `WindowsApps` entries, so those always report a gap. */
-export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string): { path: string; reason: string } | undefined {
+export function windowsWriterGap(chain: readonly { path: string; security: WindowsSecurity }[], self: string, requireEntryOwner = false): { path: string; reason: string } | undefined {
   if (!chain.length) return { path: "", reason: "could not be read" };
   for (const [index, { path, security }] of chain.entries()) {
     const entry = index === 0;
     if (security.reparse) return { path, reason: "is a link, junction or other reparse point" };
-    if (!trusted(security.owner, self)) return { path, reason: "is owned by another account" };
+    // A provisioned volume can belong to the built-in Network Service account. Trust its
+    // ownership at the root only; the same ACL checks still apply to the root and every parent.
+    const serviceVolume = !entry && index === chain.length - 1 && /^[A-Z]:\\$/i.test(path) && security.owner === NETWORK_SERVICE;
+    if (entry && requireEntryOwner ? security.owner !== self : !serviceVolume && !trusted(security.owner, self))
+      return { path, reason: "is owned by another account" };
     const own = untrustedRights(security, self, entry ? ENTRY_RIGHTS : ANCESTOR_RIGHTS);
     if (own?.unknown) return { path, reason: "has an access entry this check does not understand" };
     if (own) return { path, reason: `lets another account ${names(own.mask)}` };
