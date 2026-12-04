@@ -438,11 +438,12 @@ try {
   const current = new Map(managerClusterDocument().commands.map(c => [c.name, c]));
   const drifted = Object.entries(r58.commands).filter(([name, d]) => {
     const c = current.get(name);
-    return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation")
-      || (c.outputDigest !== d.output) !== (name === "status") || c.capability !== d.capability;
+    // `run-status` gained an optional `outline` request field and the reply fields it asks for.
+    return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation" || name === "run-status")
+      || (c.outputDigest !== d.output) !== (name === "status" || name === "run-status") || c.capability !== d.capability;
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
-  cell("old clients: only the preservation input and status output change, and new commands are additive",
+  cell("old clients: only the preservation and run-status inputs and the status and run-status outputs change, and new commands are additive",
     drifted.length === 0 && added.join(",") === "harness-sessions,set-limits", { drifted, added });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
