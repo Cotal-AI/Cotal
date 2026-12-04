@@ -1359,6 +1359,8 @@ a failure with an observed code or signal and recent stderr, and disappearance w
 During startup, status includes elapsed seconds and the last startup line. The background service
 waits while startup work progresses. After 90 seconds without progress it stops the Manager and
 records the reason and last evidence in status and `manager.log`.
+During registration and goal recovery, startup lines report completed artifact checks, credential
+revocation and verified eviction, and predecessor goals examined.
 A Manager's `reason` never holds a command or a web address:
 the step to take is in `next`, which the app does not show.
 A stopped row keeps its instance and last observation, clears the PID, and names setup as its next

@@ -3,8 +3,8 @@ export const managerStartupSilenceMs = 90_000;
 const completedWork = [
   /^manager registration: revoked (\d+) of (\d+) superseded credential rows$/,
   /^manager registration: verified (\d+) of (\d+) contract artifacts$/,
-  /^manager registration: verified eviction for (\d+) of (\d+) superseded holders$/,
-  /^manager startup: reconciled (\d+) of (\d+) predecessor goals$/,
+  /^manager registration: verified eviction for (\d+) superseded holders$/,
+  /^manager startup: examined (\d+) of (\d+) predecessor goals$/,
 ];
 
 /** Observations are local to one launch, including the high-water mark of work that can retry. */
@@ -29,7 +29,7 @@ export class ManagerStartProgress {
     for (const [kind, pattern] of completedWork.entries()) {
       const match = pattern.exec(line);
       if (!match) continue;
-      const done = Number(match[1]), total = Number(match[2]);
+      const done = Number(match[1]), total = match[2] === undefined ? done : Number(match[2]);
       if (!Number.isSafeInteger(done) || !Number.isSafeInteger(total) || done > total || done <= (this.completed.get(kind) ?? 0)) return false;
       this.completed.set(kind, done);
       this.lastLine = line;
