@@ -1189,8 +1189,9 @@ client-chosen connection name (user mode, §10). This is the one place the wire 
 credential diverge (§2): the principal keys subjects/durables/presence; the connId keys the inbox.
 
 These are the stock profiles. A stock wildcard is not an exception to the governed
-withdrawal-capacity check (§15.11). A second independent profile, including `dm-reader`,
-requires the governed first-start proof (§15.10) when policy writes are enabled.
+withdrawal-capacity check (§15.11). When policy writes are enabled, a second independent
+profile on the same lifecycle, including `dm-reader`, needs a separate recorded session
+authorization (§15.10). It cannot consume the enrollment's first start again.
 DM mediation replaces raw DM reads (§15.14). Independently, role
 mediation replaces raw role reads (§15.15). Each restriction applies across all affected profiles,
 including `agent`, `admin` and `dm-reader`, whether or not the other switch is on. With
@@ -1513,8 +1514,8 @@ face. Its dedicated authority path checks native service custody rather than an 
 The stock `dm-reader` view MUST NOT be issued once DM mediation is on. A replacement reader must
 satisfy §15.14; a loopback connection does not authorize a raw fetch. When issued, the stock
 `dm-reader` view needs no ledger scope and MUST remain loopback-only. It rides only a
-purpose-bound IdP proof. That proof alone does not start a second independent lineage when
-policy writes are enabled (§15.10). The proof carries the bridge's dedicated `dmReaderAudience`, which is
+purpose-bound IdP proof. When policy writes are enabled, a second independent lineage on the
+same lifecycle also requires a separate recorded session authorization (§15.10). The proof carries the bridge's dedicated `dmReaderAudience`, which is
 explicit configuration and MUST differ from the ordinary audience. It also carries
 `purpose: "dm-reader"` and the `actor`, `lifecycle` and `space` claims. The exchange MUST refuse
 unless the request names `view: "dm-reader"`, `actor` equals the requested actor, `lifecycle`
@@ -9504,8 +9505,8 @@ rule, an operator grant, an assignment, the baseline or a discovery setting. Cal
 repair does not exempt it. A mediated-only change needs no size
 switch. A loss of access that nobody wrote takes effect with or without the switch.
 
-At the fence that enables policy writes (including forbid writes and owner-keyed policy), the
-size bound, DM or role mediation, or scoped discovery, the authority MUST complete the
+At a switch from disabled to enabled for policy writes (including forbid writes and owner-keyed
+policy), the size bound, DM or role mediation, or scoped discovery, the authority MUST complete the
 withdrawal-capacity census: prove the step 1 reservation below for every issued and
 obtainable governed profile in the resulting mode. Include existing admissions, each independent accepted binding, offline and
 asleep holders, and every placement on which they may renew or wake. Check the limits that
@@ -9513,8 +9514,9 @@ apply in that mode. A credential that fits today does not establish this reserva
 changes to admissions, coverage and placements with the withdrawal-capacity census through
 commit. If this census is incomplete or any profile's reservation cannot be proved, refuse the entire
 enabling write. Keep the prior mode and admissions unchanged. An authorized operator may
-separately stop the failing admission as described above. Show that stop to its holder or
-owner in their authenticated access state (§15.25); it does not retire the permanent ID.
+separately stop the failing admission as described above. Report that admission's stop to its
+authenticated holder or controller, without exposing other admissions or the space owner's
+access state (§15.25). The stop does not retire the permanent ID.
 After confirming the admission can no longer issue, renew or wake, a new switch request must
 repeat the census while ordering concurrent admissions, coverage and placements with commit. A switch request
 does not authorize that stop or impose a deadline for it.
@@ -9620,9 +9622,8 @@ that can add access. For a withdrawal-only write, use the capacity reserved befo
 never dispatch an over-bound replacement or charge the withdrawal for a capacity fault.
 Step 3 alone admits new acting pins. Continue with the room still available:
 
-3. Take all other eligible targets of the principal-route acting list together (§15.19). If the
-   discretionary policy write makes a target eligible, refuse that write when the group does
-   not fit. Launch or session admission is not such a write: do not refuse an otherwise eligible
+3. Take all other eligible targets of the principal-route acting list together (§15.19). If a proposed policy change would add access by making a target eligible,
+   refuse that write when the group does not fit. Launch or session admission is not such a write: do not refuse an otherwise eligible
    target because its viewer's group does not fit (§15.19). An issuance without such a write may omit the group. If an unwritten loss leaves no room even for kept
    pins, omit the whole acting list. A write MUST NOT drop kept pins to make room for itself.
 4. Take as one group the other still-allowed rows omitted earlier for size or share that the
@@ -9811,11 +9812,12 @@ guarantees after a policy change. It does not require reverse `message` access. 
 still lose a reply in flight. A new direct message with `replyTo` requires a new decision.
 
 In a mediated space, bind a mention's unique visible target and lifecycle at the original
-post's publish position (§4). Trusted ingress must preserve or reconstruct, at that original
-stream incarnation and sequence, the authenticated sender lifecycle, its authority to post on
-that channel, and the complete visible resolution that selected one target lifecycle. A present roster does not prove any of
-those historical facts. Do not enable a path that promises directed mentions without this
-evidence; it is not required for an otherwise authorized ambient post. Before a directed copy or wake, verify the sender's current reach
+post's publish position (§4). The service that authenticates and admits the original post must
+preserve those facts, or the directed-delivery service must reconstruct them from authenticated
+records ordered with admission: the source incarnation and sequence, sender lifecycle, its
+authority to post on that channel and the visible resolution that selected one target lifecycle.
+A present roster does not prove them. Without that evidence disable directed copies and wakes on
+that path. This does not refuse an otherwise supported forbid write or block an authorized ambient post. Before a directed copy or wake, verify the sender's current reach
 to that same lifecycle and the target's current channel read. If publish-time resolution or
 the handoff binding cannot be proved, do not send a directed copy or wake. Never resolve a
 successor from the display name during delayed processing. The ambient post remains. A conforming client MUST wake on the daemon's notice
@@ -10165,7 +10167,7 @@ return an unprojected governed record.
 | Presence and registry `STREAM.INFO` by subject filter | Withdraw. |
 | Chat `STREAM.INFO` | Withdraw. Return visible counts and join positions through `channels`. |
 | Event payload `STREAM.INFO` | Withdraw. |
-| Own-owner and concrete event channel and payload reads | Enforce by name, publisher and record form (§15.22). Use the trusted reader for retained records. |
+| Own-owner and concrete event channel and payload reads | Apply the Appendix B event-payload rows for the viewer's profile. Enforce by name, publisher and record form (§15.22). Use the trusted reader for retained records. |
 | Channel patterns on the chat rail | Keep ordinary posts under matching names. Move managed event posts off this rail. Preserve eligible own-owner reads under §15.22. |
 | Observer and admin channel membership feed | Project for the governed person or refuse to issue the profile. |
 | Daemon's boot and single-channel membership answer | End an exact hidden membership under §7. A family has one interval: exclude a hidden child from live delivery, family expansion and queued release without ending eligible siblings. Fence every path that previously covered the child before applying the hide. Project each answer by concrete channel. |
@@ -10180,12 +10182,18 @@ return an unprojected governed record.
 | Host reading for a run's actor | Decide every read for that actor. |
 | Preview, explanation and refusal records (pending owner decision 9) | Project names, groups, counts and both sides of a preview. |
 
-A new family join still requires the whole §7 `allowSubscribe` coverage admitted under §15.11.
-An existing admitted family's interval can survive a hide without authorizing the hidden
-child. An unhide does not reopen a removed membership or recreate withdrawn copies. For any
-remaining in-interval backlog, check the original position, current decision and accepted
-entitlement under §15.23. Unaffected siblings keep their intervals and acknowledged positions.
-This defines no new way to admit a family while the §15.11 owner decision is open.
+For a new durable family join, require one admitted §7 `allowSubscribe` entry and proof that
+the entire requested family is eligible. If a hide or read restriction excludes a child, refuse the
+family join without naming the child; do not silently admit a subset. Test coverage of the
+pattern, not occupancy of an excluded name. A live subscription with an exception under §15.18
+does not prove this durable join. The §15.11 decision on admitting family coverage stays open.
+
+For an already admitted family, hiding one child leaves the family's membership interval and
+siblings' acknowledgments intact. Withhold an existing unacknowledged copy for the child in
+trusted custody; hiding alone neither deletes it nor acknowledges it. Ordinary retention
+still applies (§8). Fence any old delivery to the viewer. An unhide does not reopen a removed
+membership, synthesize a missed copy or undo retention. Release surviving backlog only after
+checking its original position, current decision and accepted entitlement (§15.23).
 
 ### 15.18 Projection
 
@@ -10335,7 +10343,7 @@ Tell the caller of a refused call or request without naming the blocking rule.
 
 A person is a policy identity across all their interactive principals. Apply the same decision to
 every profile they can obtain, including CLI operator mints, observers, admins and
-`session-caller`. Count the latter's actual operations, not a bulk channel read it does not hold. A profile that
+`session-caller`. For that profile check the attachment's input and output under §15.13; it has no bulk channel read. A profile that
 retains an unfiltered read around the decision MUST NOT be issued. The one exception is the
 admin profile's existing payload read while scoped discovery is off. For that read the decision
 is the rail-by-rail enforcement of §15.24.
@@ -10375,7 +10383,8 @@ an independently visible ordinary channel or its posts. Its configuration stays 
 
 In a scoped space managed event posts MUST use a separate rail that no ordinary channel pattern
 covers. Recompute the own-owner event coverage and grants by name against the full scoped
-policy, including visibility and fences on the actual publishers. Do not copy the old wildcard.
+policy, including visibility and fences on the actual publishers. Keep an own-owner pattern only
+if its resulting effective coverage meets §§15.11, 15.18 and 15.24.
 In this section and §§15.17–19 and 15.23–24, a kept pattern or family means coverage actually
 admitted under §15.11. The open owner decision supplies no such admission. On the chat rail,
 any such admitted pattern covers ordinary posts, including names of event shape. A
@@ -10407,21 +10416,37 @@ sender to the principal in the name and resolve that sender by the committed lin
 stream incarnation and sequence. A match to a managed agent makes the record its event even if
 the agent intended an ordinary post. A person's session posting under its own name, or a different
 identified sender posting there, produces an ordinary record. Do not serve an unattributable
-record. Before cutover establish durable, verified publisher intervals for each affected source
-stream and incarnation, including historical CHAT events and EVP payloads. Retain them while any
-record or queued copy depends on them. On restore verify their continuity with the original
-source incarnations and publisher identities before serving. A present alias link or a frontier
-from another stream cannot attribute an old record. Withhold an individual read without proof.
-If the missing evidence is needed to preserve a required read or backlog at migration, refuse
-the entire switch instead of enabling a mode that loses it. A later holder inherits neither a
-predecessor's events nor its permanent-ID rules.
+record. Track publisher identity separately for each alias and original source incarnation,
+including historical CHAT and EVP. Before admitting the publisher's first write to that
+source, fence writes as that alias by any other lifecycle and record the source's last assigned sequence
+as its opening frontier. At loss or replacement of the binding, fence new writes, settle or
+exclude pending appends under it, and record the last assigned sequence as its closing frontier.
+An original belongs to the publisher only above the opening frontier and at or below the closing
+frontier, if closed. An empty gap grants nothing. A successor opens its own interval. These are
+publisher frontiers, not membership or listing positions.
+
+For pre-existing records, accept a migrated interval only with authenticated evidence of the
+original source incarnation, both applicable cuts and exclusive publishing authority throughout;
+an authenticated publisher binding at the individual original append also suffices for that
+record. A current alias, a wall-clock interval, a copied sequence or matching restored bytes
+alone proves none of this. Retain the evidence while an original or queued copy depends on it;
+a restored reader must establish continuity back to that original before release.
+
+At migration preserve every within-retention record an admitted viewer remains entitled to
+read under the resulting rules, including unacknowledged in-interval durable backlog. Include
+offline holders. If the authority cannot exclude such an obligation for an unattributed record
+or cannot prove how to honor it, refuse the whole switch, leaving the prior mode unchanged.
+A record proved outside every such obligation need not block the switch; a later individual
+read still withholds it without proof. A successor inherits no predecessor event or ID rule.
 
 The §13.23 `confirm-attach` operation takes a CHAT sequence. It cannot confirm a post from a
 different source by substituting its sequence, or authorize artifact bytes by channel name
-alone. Withhold confirmation and access for an event attachment unless the index binds the
-artifact to the original source incarnation, sequence, record kind and authenticated publisher,
-and the reader may read that record now under §15.23. This revision supplies no cross-source
-index or new read grant. The existing ordinary CHAT case keeps its verified checks.
+alone. For an artifact referenced by an event post or payload, withhold confirmation and access
+unless the index binds the artifact to the original source incarnation, sequence, record kind
+and authenticated publisher, and the reader may read that record now under §15.23. Treat a
+legacy index row on an event-shaped name this way unless the original CHAT entry proves it was
+an ordinary post. The ordinary case retains its existing checks. This revision supplies no
+cross-source index or new read grant.
 
 ### 15.23 Retained reads
 
@@ -10430,14 +10455,20 @@ an event-shaped channel name on every stream holding channel records, including 
 channels and payloads. Fence existing consumers (§15.5). A row naming one ordinary channel with
 wildcards only at sender positions may stay within §15.4. The trusted history reader MUST serve
 retained reads under admitted channel patterns and of event channels on every affected stream,
-including for a governed person. Census the actual placement: ordinary CHAT and, for isolated
-plugin channels, EXT; a legacy plugin channel may still be on CHAT. Fence the matching create,
-bind, fetch, acknowledgment, outstanding delivery and consumer cleanup on each source.
+including for a governed person. In the NATS binding, legacy plugin channels are CHAT posts.
+Where trusted space configuration selects isolated plugin channels, `ext.<plugin>.<resource>`
+uses stream `EXT_<space>` with subject `cotal.<space>.ext.<owner>.<actor>.<plugin>.<resource>`.
+The plugin ID is one literal token and the resource is one or more channel segments. CHAT
+wildcards do not reach this stream. Census current and retained placements on both sides of any
+routing change; the current setting does not relocate an original. Fence matching creates, binds,
+fetches, acknowledgments, outstanding deliveries, unchecked Direct Get and `STREAM.MSG.GET`
+requests and their replies on each source; verify consumer cleanup under §15.5.
 
 EVP uses owner and actor rather than a channel-position filter. For every governed viewer,
 including an observer, admin or sibling under the publisher's owner, withdraw native EVP
-history creates and fence existing consumers, binds, pulls, acknowledgments and outstanding
-delivery destinations at the scoped switch. Use the trusted reader for per-record release.
+history creates and unchecked Direct Get and `STREAM.MSG.GET` reads at the scoped switch.
+Fence existing consumers, binds, pulls, acknowledgments, outstanding deliveries and direct-read
+replies. Appendix B lists the profile changes. Use the trusted reader for per-record release.
 Census the independent §13.19 publish on `cotal.<space>.evp.<owner>.<actor>` and the live
 payload subscribes as well. A permitted read creates no publish right; an allowed publisher
 keeps only its own permitted publish. A retirement or change of alias holder does not give a
@@ -10471,18 +10502,24 @@ incarnation. Never use a CHAT sequence to order a post from another stream, subs
 position for a private frontier, or return the raw private frontier to the viewer. For example, if the last visible CHAT record is 10 and
 hidden record 11 is the frontier at join, backfill reports 10 and durable inclusion starts
 after 11. If the common cut cannot be established, keep partial durable state fenced and undo
-only the attempted membership generation. Do not report a durable join or discard a separately
-confirmed, still-authorized live subscription (§7).
+only the attempted membership generation. Release the cleanup fence only after confirming that
+the generation cannot admit, queue or hand off a copy and that no pending effect from it can
+still complete. If cleanup is uncertain, keep that generation fenced through recovery. Do not
+report a durable join or discard a separately confirmed, still-authorized live subscription (§7).
 
 To serve a retained record, including a queued copy, the trusted reader MUST verify both:
 
 1. Committed policy allows that record under §15.22 for its own publisher, resolved at the
    record's stream incarnation and sequence, including while the alias is free. Evaluate that
    original permanent agent ID or verified person key and channel name against current policy.
-   Use retained assignments on those objects with their recorded writers and current §15.3
-   caps. Retirement does not transfer a grant to a successor or revive a retired writer's grant
-   authority; apply the distinct §15.1 rules for forbids. If a required identity, assignment or
-   cap cannot be proved, do not release the record.
+   For a retired publisher use the authenticated owner and controller of that original publisher
+   at publication, retained with its source binding, for owner selectors and the §15.22 test
+   for a viewer under X's owner. Compare the viewer's verified owner in the view being evaluated;
+   neither today's alias owner nor a successor supplies X's owner. These historical attributes
+   identify the object, not a live delegation. Use retained assignments on that object with their
+   recorded writers and current §15.3 caps. Retirement does not revive a writer's grant authority;
+   apply §15.1 to forbids. Withhold if a required identity, owner relation, assignment or cap is
+   unproved.
 2. The entitlement of the credential under which this viewer's connection was last accepted
    allows the record. The authority retains that credential's policy revision and issuance
    ceiling. The revision preserves the authority inputs at acceptance, including tag assignments and their
@@ -10512,8 +10549,11 @@ when a tag or owner forbid can reach future publishers or a closed baseline does
 access. Lower a `read` forbid inside an event pattern on the same terms. These exact event rows
 name aliases, not lifecycle pins.
 
-For exact enumeration a fresh issuance lists active allowed publishers only. It does not
-promise coverage of future publishers. A wildcard requires proof for future publishers and
+For exact enumeration a fresh issuance lists active allowed publishers only, including when
+the policy grants a literal name. Keep the name's policy while it is vacant (§15.1), but issue
+no new exact live event or payload row for that vacant alias. Following the alias identifies
+the next target to evaluate; it does not preauthorize that target or remove ordinary CHAT access.
+Exact enumeration does not promise coverage of future publishers. A wildcard requires proof for future publishers and
 the §15.11 reservation. Do not retain superseded authority if an exact replacement does not
 fit; apply the §15.5 withdrawal and report replacement separately. A credential already issued
 keeps an otherwise permitted alias row through a vacancy until the next issuance. Before confirming a successor's activation,
@@ -10673,6 +10713,24 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
 The raw read rows below describe stock profiles. For every profile in a §15 space, §15.10
 also governs reads listed as available without DM mediation, role mediation or scoped discovery.
 Remove or replace an unconfined read before the enabling write; installation alone changes none.
+
+**Event payloads (§13.19).** `EVP` below is `EVP_<space>`; `F` is one live filter from the
+profile's row below, and `R` is one of its connection-bound history reader names. The stock
+EVP history grant for these viewers is publish to `$JS.API.STREAM.INFO.EVP`,
+`$JS.API.CONSUMER.CREATE.EVP.R.F`, and `$JS.API.CONSUMER.<INFO|MSG.NEXT|DELETE>.EVP.R`.
+Substitute the stream name, reader and complete filter; this is not a bare create. This group
+includes no EVP Direct Get, `STREAM.MSG.GET` or `$JS.ACK` permission.
+
+| Viewer | Stock live subscribe and history filters `F` | Stock payload publish | With scoped discovery |
+| --- | --- | --- | --- |
+| Agent, including interactive `agent` | `P.evp.<owner>.*` plus `P.evp.<other-owner>.<actor>` for each concrete foreign event channel in `allowSubscribe`. Ordinary chat patterns add no payload filter. EVP history grant above. | `P.evp.<owner>.<actor>` unless payload publication was withheld. | Compile only authorized live coverage under §§15.22, 15.24. Remove the native history and stream-info group; use the trusted reader for retained bodies. Check the original publish grant and `post` separately. |
+| Observer | `P.evp.<owner>.*`; EVP history grant above. | None. | Same live and retained read checks for the governed viewer. No publish. |
+| Admin | `P.evp.>`; EVP history grant above. | None. | Remove the all-payload read and native history and stream-info group. Only independently authorized live coverage and trusted filtered reads remain. No publish. |
+| Operator, `dm-reader`, `session-caller`, and other member views without EVP rows | No EVP live or history read. | None. | Switching adds no EVP grant. Check any service acting for the viewer under the viewer's own authority. |
+
+Backup, restore and stream provisioning are infrastructure operations, not viewer profiles or
+permission to serve payloads. Census them separately wherever a service can present content.
+Fence all outstanding reads and deliveries under §15.23, including any broader older grants.
 
 ### Agent
 
