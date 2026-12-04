@@ -24,6 +24,7 @@ import {
   type LaunchOpts,
   type LaunchSpec,
   type Presence,
+  type RuntimeReference,
 } from "@cotal-ai/core";
 import {
   agentLifecycleSecretFilePaths,
@@ -517,6 +518,8 @@ async function prepareWakeStart(
   persistedSession: boolean,
 ) {
   let spec: LaunchSpec | undefined;
+  let custody: RuntimeReference | undefined;
+  const seat = { name: wakeEntry.name, id: seatIdOf(record), lifecycleUid: wakeEntry.identity.lifecycleUid };
   try {
     const built = await resolveWakeLaunchSpec(deps, record, wakeEntry, origSource, persistedSession);
     if (!built.ok) return wakeDidNotStart(wakeEntry.name, built.error);
@@ -533,19 +536,34 @@ async function prepareWakeStart(
       if (stored) adoptedSeed = identityFromCreds(stored).seed;
     }
     const readinessTimeoutMs = built.connector.readinessTimeoutMs ?? deps.config.readinessTimeoutMs;
-    const resumeId = seatIdOf(record);
-    const custody = deps.m["reserveCustody"](built.runtime);
-    if (custody) await deps.m["recordSlotCustody"]({ name: wakeEntry.name, id: resumeId, lifecycleUid: wakeEntry.identity.lifecycleUid }, custody);
+    custody = deps.m["reserveCustody"](built.runtime);
+    if (custody) await deps.m["recordSlotCustody"](seat, custody);
     deps.recordPlacement();
-    return { ...built, joinedAfter, adoptedSeed, readinessTimeoutMs, resumeId, custody };
+    return { ...built, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody };
   } catch (error) {
     try {
       discardLaunchArtifacts(spec?.artifacts);
     } catch (cleanupError) {
       console.error(`! ${wakeEntry.name}: could not remove unused wake launch artifacts: ${rejectionText(cleanupError)}`);
     }
-    return wakeDidNotStart(wakeEntry.name, error);
+    return refuseWakeWithCustody(deps.m, seat, custody, error);
   }
+}
+
+async function refuseWakeWithCustody(
+  manager: Manager,
+  seat: { name: string; id: string; lifecycleUid: string },
+  reserved: RuntimeReference | undefined,
+  cause: unknown,
+): Promise<WakeRelaunchFailure> {
+  if (reserved) {
+    try {
+      await manager["seatCustody"].clearRefusedWakeCustody(seat, reserved);
+    } catch (error) {
+      return { ok: false, code: "OPERATION_UNKNOWN", error: `could not clear ${seat.name}'s refused wake reservation; custody was kept (${wakeFailureCause(error)})` };
+    }
+  }
+  return wakeDidNotStart(seat.name, cause);
 }
 
 async function spawnWokenProcess(
@@ -557,13 +575,13 @@ async function spawnWokenProcess(
 ): Promise<{ ok: true } | WakeRelaunchFailure> {
   const prepared = await prepareWakeStart(deps, record, wakeEntry, origSource, persistedSession);
   if (!prepared.ok) return prepared;
-  const { connector, runtime, launchOpts, spec, retainedSession, joinedAfter, adoptedSeed, readinessTimeoutMs, resumeId, custody } = prepared;
+  const { connector, runtime, launchOpts, spec, retainedSession, joinedAfter, adoptedSeed, readinessTimeoutMs, seat, custody } = prepared;
   let handle;
   try {
     handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
   } catch (error) {
     // A runtime can lose the handle after starting a child. Only SpawnRefused proves no handoff.
-    if (error instanceof SpawnRefused) return wakeDidNotStart(wakeEntry.name, error);
+    if (error instanceof SpawnRefused) return refuseWakeWithCustody(deps.m, seat, custody, error);
     return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${wakeFailureCause(error)}` };
   }
   const idObj = record.agent.identity;
@@ -572,7 +590,7 @@ async function spawnWokenProcess(
     ...(wakeEntry.displayName !== undefined ? { displayName: wakeEntry.displayName } : {}),
     role: wakeEntry.role,
     agent: wakeEntry.launch.connector,
-    id: resumeId,
+    id: seat.id,
     seed: adoptedSeed,
     ...(idObj.mode === "static" && idObj.issued ? { issued: idObj.issued } : {}),
     lifecycleUid: idObj.lifecycleUid,

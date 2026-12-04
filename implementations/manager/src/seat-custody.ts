@@ -97,6 +97,25 @@ export class SeatCustody {
     }
   }
 
+  /** Clear just the reservation from a wake proved not to have started a process. */
+  async clearRefusedWakeCustody(a: { name: string; id: string; lifecycleUid: string }, reserved: RuntimeReference): Promise<void> {
+    if (!this.deps.staticAuth()) return;
+    const pin = { owner: DEV_OWNER, actor: a.id, lifecycleUid: a.lifecycleUid, alias: a.name };
+    const clear = async (t: LifecycleStateTransport) => {
+      const slot = await readStaticSlot(t, DEV_OWNER, a.name);
+      const ref = slot?.row.runtime;
+      if (!slot || slot.row.lifecycleUid !== a.lifecycleUid || ref?.kind !== reserved.kind || ref.id !== reserved.id) return;
+      if (slot.row.phase !== "active") throw new Error(`the static slot for ${a.name} is ${slot.row.phase}`);
+      await casStaticSlot(t, { ...slot.row, runtime: undefined }, slot.revision);
+    };
+    try {
+      await this.deps.withLifecycleExecutor(pin, clear);
+    } catch {
+      // Re-read with a fresh connection: the CAS could have lost its revision or committed without an acknowledgement.
+      await this.deps.withLifecycleExecutor(pin, clear);
+    }
+  }
+
   /** Mint the custody reference for a seat this manager is about to spawn, BEFORE the processes
    *  exist. Absent for a runtime with no durable custody (there is nothing a successor could reap
    *  by reference), which is the only case that still spawns unreserved. */
