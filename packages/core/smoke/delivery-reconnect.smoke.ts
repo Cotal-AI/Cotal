@@ -624,7 +624,7 @@ async function checkOffOnlyDeliveryCredential() {
       attempts[1]! - attempts[0]! >= 200 && attempts[2]! - attempts[1]! >= 450, attempts);
     const stream = pluginChannelStream(space);
     check("an off-only delivery credential leaves no EXT consumer", (await jsm.streams.info(stream)).state.consumer_count === 0);
-    const stale = { ...control, id: randomUUID(), channel };
+    const stale: CotalMessage = { ...control, id: randomUUID(), channel, to: undefined, toService: undefined };
     const staleSubject = chatSubject(space, writerCreds.owner, writerCreds.actor, channel);
     await jetstream(writerWire!).publish(staleSubject, JSON.stringify(stale), { msgID: stale.id });
     const queued = { ...stale, id: randomUUID() };
