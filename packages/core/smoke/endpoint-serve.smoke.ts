@@ -78,6 +78,9 @@ const IID_C = "g".repeat(26);
 const IID_D = "h".repeat(26);
 const IID_E = "i".repeat(26);
 const IID_F = "j".repeat(26);
+const IID_G = "k".repeat(26);
+const IID_H = "m".repeat(26);
+const IID_I = "n".repeat(26);
 const UID = "c".repeat(26);
 const T_UID = "d".repeat(26);
 const OTHER_UID = "e".repeat(26);
@@ -296,7 +299,7 @@ authorization { users: [
 ] }
 `);
 }
-const heldInstances = [IID_A, IID_C, IID_D, IID_E, IID_F];
+const heldInstances = [IID_A, IID_C, IID_D, IID_E, IID_F, IID_G, IID_H, IID_I];
 writeBrokerConfig(heldInstances);
 const broker = spawn("nats-server", ["-c", confPath], { stdio: ["ignore", "ignore", "pipe"] });
 broker.stderr.resume();
@@ -1177,6 +1180,47 @@ try {
   await swap("reload", { from: IID_A, to: IID_B, reload: true });
   await swap("granted", { from: IID_C, to: IID_D });
   await swap("gap", { from: IID_E, to: IID_F, gapMs: 400 });
+
+  // Every instance is retired. The call must end inside its deadline without running anything, and the
+  // handle it leaves must not stay cached: a successor that starts later is reached on the same connection.
+  {
+    executions.length = 0;
+    const ep = new CotalEndpoint({ servers, space: SPACE, user: "caller", pass: "caller",
+      card: { name: replacementCaller.actor, id: replacementCaller.actor, owner: replacementCaller.owner, kind: "endpoint" },
+      lifecycleUid: replacementCaller.uid, consume: false, registerPresence: false, watchPresence: false });
+    ep.on("error", () => {});
+    const retire = async (instance: Awaited<ReturnType<typeof startInstance>>, instanceId: string) => {
+      await instance.serving.stop();
+      await deregisterServiceInstance(kv, { endpoint: replacementEndpoint, instanceId,
+        registrationRevision: instance.registration.registrationRevision,
+        observeGeneration: () => gateStates.get(`${replacementEndpoint}/${instanceId}`)!.coord().generation });
+    };
+    let successor: Awaited<ReturnType<typeof startInstance>> | undefined;
+    try {
+      await ep.start();
+      const deadlineMs = 1500;
+      const call = () => ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs }).catch((e: unknown) => e);
+      const first = await startInstance(IID_G);
+      const second = await startInstance(IID_H);
+      c("none: an unaddressed call runs on a live instance", !((await call()) instanceof Error) && executions.length === 1);
+      await retire(first, IID_G);
+      await retire(second, IID_H);
+      const ran = executions.length;
+      const started = Date.now();
+      const none = await call();
+      const took = Date.now() - started;
+      console.log(`  · none: with every instance retired: ${verdict(none)} after ${took}ms`);
+      c("none: with every instance retired the call fails inside its deadline, says nobody answered, and runs nothing",
+        none instanceof EpEnvelopeError && unansweredRequest(none) && took < deadlineMs + 500 && executions.length === ran, verdict(none));
+      successor = await startInstance(IID_I);
+      const later = await call();
+      c("none: a later call, once a new instance serves, reaches it (no dead handle was left cached)",
+        !(later instanceof Error) && executions[executions.length - 1] === IID_I, verdict(later));
+    } finally {
+      await successor?.serving.stop();
+      await ep.stop();
+    }
+  }
 
   await replySub.drain();
   await nc.close();

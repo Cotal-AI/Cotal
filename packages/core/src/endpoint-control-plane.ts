@@ -469,9 +469,11 @@ export class EndpointControlPlane {
     try {
       return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {
+      let failure = e;
       // Nobody listened and nothing ran, so a handle that names no instance may point at one that
       // has since been replaced. Resolve afresh and call once more on the time left. A second
-      // refusal stands and leaves no handle cached.
+      // `unavailable` stands and leaves no handle cached. Any other failure of the second call goes
+      // on to the permission recovery below, which runs at most once.
       if (deadline > Date.now() && opts.instanceId === undefined && opts.classInstanceId === undefined && notExecutedUnavailable(e)) {
         opts.signal?.throwIfAborted();
         this.clearResolvedService(endpoint);
@@ -479,11 +481,12 @@ export class EndpointControlPlane {
           return await this.invokeServiceOnce(endpoint, command, args, { ...opts, deadlineMs: deadline - Date.now() }, deadline);
         } catch (again) {
           if (notExecutedUnavailable(again)) this.clearResolvedService(endpoint);
-          throw again;
+          failure = again;
         }
       }
-      if (!(e instanceof EpEnvelopeError) || e.code !== "permission-denied" || e.outcome !== "not-executed"
-        || deadline <= Date.now()) throw e;
+      if (!(failure instanceof EpEnvelopeError) || failure.code !== "permission-denied" || failure.outcome !== "not-executed"
+        || deadline <= Date.now()) throw failure;
+      const refusal: EpEnvelopeError = failure;
       opts.signal?.throwIfAborted();
       const recovery = (async () => {
         // Re-read the live set: calls admitted while earlier ones settle must keep their replies.
@@ -491,7 +494,7 @@ export class EndpointControlPlane {
         // rebuildPromise instead of publishing on the connection being replaced.
         for (;;) {
           opts.signal?.throwIfAborted();
-          if (deadline <= Date.now()) throw e;
+          if (deadline <= Date.now()) throw refusal;
           const pending = this.serviceInvocations.get(nc);
           if (!pending?.size) break;
           await Promise.allSettled([...pending]);
@@ -499,7 +502,7 @@ export class EndpointControlPlane {
         if (this.conn.nc === nc) await this.reconnect();
         else await this.lifecycle.rebuildPromise;
       })();
-      await this.waitServiceRecovery(recovery, deadline, opts.signal, () => e);
+      await this.waitServiceRecovery(recovery, deadline, opts.signal, () => refusal);
       this.clearResolvedService(endpoint);
       return this.invokeServiceOnce(endpoint, command, args, { ...opts, deadlineMs: deadline - Date.now() }, deadline);
     }
