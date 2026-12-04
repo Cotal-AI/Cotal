@@ -744,10 +744,10 @@ derived from consumer topology, and an agent MUST NOT self-assert its own member
 the server-side delivery daemon in response to a durable-join command on the `delivery` endpoint
 (§8, §13, Appendix B), distinct from and not required by the self-serve live subscribe. The implementation MUST re-authorize every
 **durable-backstop** read of `(instance, channel, message)` against the instance's current read ACL
-and membership before surfacing content, so a channel dropped from the ACL or **left** is no longer
-surfaced from the backstop: **leave is a hard read boundary for the durable backstop** (it does not
-revoke the ACL: an instance may still re-subscribe live, or read ACL-bounded history, within
-`allowSubscribe`). Membership remains observability data for liveness/roster purposes and MUST NOT be
+and, for durable fan-out, the original post's membership interval before surfacing content.
+Removing read access bars even an already queued copy. An ordinary leave closes the interval
+at its source frontier; otherwise authorized posts inside that interval remain deliverable
+within retention. Leave does not revoke the ACL for live subscription or history. Membership remains observability data for liveness/roster purposes and MUST NOT be
 used as a send authorization gate.
 
 On a `durable` channel, membership carries the member's **join cursor** (the CHAT frontier at
@@ -896,10 +896,10 @@ delete the backstop entry until the member has confirmed the copy was surfaced o
 been transferred to an equivalent per-member at-least-once mechanism with the same ack semantics); on a
 downstream nak, timeout, or crash before that confirmation, the entry remains pending and redelivers, so
 a crash between the `dlv` handoff and the member surfacing the message cannot lose it, and `durable`
-stays at-least-once end-to-end, not maybe-once. Content
-for a channel dropped from the ACL, or (for a durable channel) left, is never surfaced (at-least-once for
-the member within retention; **leave is a hard read boundary for the backstop**); a `live`-channel
-`@mention` copy is delivered and `id`-deduped the same way. The read MUST run in this trusted component
+stays at-least-once end-to-end, not maybe-once. For example, with a single membership interval
+`(40, 42]`, queued originals 41 and 42 remain deliverable after leave if still readable.
+Original 43 is outside that interval. Losing read access also withholds 41 and 42. A
+`live`-channel `@mention` copy uses the same handoff and `id` deduplication. The read MUST run in this trusted component
 the agent cannot bypass, because a self-bound consumer has no server-side per-message ACL/membership
 filter. The store's stream/subject layout, the fan-out writer, the trusted reader, and the membership
 registry are reference-implementation, not normative; a conformant deployment MAY realize the backstop
@@ -1319,12 +1319,11 @@ DM and TASK confidentiality, and the CHAT read boundary, close the leak paths:
 5. **The durable backstop is read by a trusted reader, not the agent.** The agent holds no
    content-bearing read on the mixed pre-auth fan-out store; a trusted reader (the server-side delivery
    daemon) MUST re-authorize `(instance, channel, message)` against the member's current read ACL and,
-   for `durable`-channel fan-out entries, its current membership, before handing the authorized
-   copy off to the member's own lifecycle-scoped `dlv_<owner>-<actor>-<uid>` DELIVER consumer:
-   broker ownership of an inbox ("this is agent A's") is not authorization, since the store can hold
-   messages for channels A has since dropped from its ACL or left, and a self-bound consumer cannot
-   filter per-message on membership. Fan-out-on-write is routing, not an authorization check; for a
-   durable channel a `leave` is a hard read boundary on the backstop. History/backfill reads are instead
+   for `durable`-channel fan-out entries, a covering membership interval for the original post
+   (§7), before handoff to the member's lifecycle-scoped `dlv_<owner>-<actor>-<uid>` DELIVER
+   consumer. An inbox can hold copies the member can no longer read; fan-out alone does not
+   authorize release. An ordinary leave sets the interval's upper bound. It does not discard
+   authorized in-interval backlog. History/backfill reads are instead
    self-served and bounded by the current read ACL (the pinned single-filter create above), subject
    to the trusted history path in §15 when a pinned filter cannot enforce the policy. An `@mention`
    durable copy is written only to a target authorized to read the
@@ -1678,8 +1677,9 @@ A conformant authenticated NATS client MUST:
     durable membership via the privileged provisioner; if it cannot be established, report `joined live`
     with the durable backstop unestablished, never `joined durable` (§7, §9).
 14. Bound history/backfill reads by the current read ACL, and re-authorize every durable-backstop read
-    against the current read ACL (and, for `durable`-channel entries, membership) before surfacing
-    content, treating a leave as a hard read boundary on the backstop (§7, §9).
+    against the current read ACL before surfacing content. For durable fan-out, also check whether
+    the original falls within a covering membership interval, including a closed interval with
+    an inclusive leave frontier (§7, §9).
 
 Test vectors use these sample principals (`<owner>.<actor>`); `<ownerA>` = `u_aaaaaaaaaaaaaaaaaaaaaaaaaa`,
 `<ownerB>` = `u_bbbbbbbbbbbbbbbbbbbbbbbbbb` (owner tokens are `u_` + 26 base32-lower, §2):
