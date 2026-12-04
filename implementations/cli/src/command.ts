@@ -1164,7 +1164,9 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
       const repeated = duplicate(cmd);
       if (repeated) return repeatedGlobalFlag(repeated, cmd, ownWords(cmd), warnings);
       routeCollisionWarnings(warnings, cmd, ownWords(cmd), wantsHelp);
-      ({ cmd, rest } = await serviceSurface(cmd, ownWords(cmd)));
+      const refreshed = await serviceSurface(cmd, ownWords(cmd));
+      ({ cmd, rest } = refreshed);
+      if (!parsed && cmd && !isExtensionStub(cmd)) parsed = parseOrExit(cmd, rest, refreshed.noMoreOperands);
       arm();
     }
   }
