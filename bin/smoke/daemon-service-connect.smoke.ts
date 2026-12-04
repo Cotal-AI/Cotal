@@ -6008,10 +6008,12 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
         }
         if (retainHostedRepro || occupiedBridgeRepro) {
           const name = "retained_upgrade_seat";
+          const renewalStage = retainedRenewal ? join(globalPrefix, "lib/node_modules", ".renewal-fixture-staged") : undefined;
+          if (renewalStage) cpSync(join(upgradeFixture!, "hoisted-fix2-0.151.3"), renewalStage, { recursive: true, verbatimSymlinks: true });
           const pin = { instanceId: manager.instanceId };
           const resolveTarget = () => resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
           const target = await resolveTarget();
-          const renewProbeAuth = retainedAutoUpdate && realManagerUnits;
+           const renewProbeAuth = realManagerUnits;
           const control = { versionSkew: (text: string) => text, roster: async () => [] };
           const call = async (op: "start" | "stop" | "ps" | "managerStatus", args?: Record<string, unknown>) => {
             const { server, auth } = renewProbeAuth ? await resolveTarget() : target;
@@ -6513,13 +6515,11 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               assert.equal(code, 0, `occupied cotal update --self must succeed without stopping agents or asking for consent: ${output.trim()}`);
               assert.doesNotMatch(output, /stop (?:these |the )?(?:running )?agents|waiting for (?:1|\d+) seat/i);
               if (!occupiedBridgeRepro) assert.doesNotMatch(output, /activation deferred/i);
-             } else if (retainedRenewal && renewalGate) {
-               const staged = join(globalPrefix, "lib/node_modules", ".renewal-fixture-staged");
+             } else if (renewalStage && renewalGate) {
                const installed = dirname(dirname(cliEntry));
-               cpSync(join(upgradeFixture!, "hoisted-fix2-0.151.3"), staged, { recursive: true, verbatimSymlinks: true });
                await Promise.race([renewalGate.entered, sleep(55_000).then(() => { throw new Error("fixture did not observe machine credential renewal"); })]);
-               renameSync(installed, `${staged}-previous`);
-               renameSync(staged, installed);
+               renameSync(installed, `${renewalStage}-previous`);
+               renameSync(renewalStage, installed);
              } else await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
             if (retainedNativeIdentity) {
               try {
