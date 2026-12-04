@@ -19,14 +19,13 @@ import { buildRetainedWorker } from '../../packages/lang/scripts/build-retained-
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const windows = process.platform === 'win32';
-const args = process.argv.slice(2);
-const versionFlag = args.findIndex(arg => arg.startsWith('--versions='));
-const versions = versionFlag === -1 ? ['0.151.2', '0.151.3'] : args.splice(versionFlag, 1)[0].slice('--versions='.length).split(',');
+const versions = process.env.COTAL_TEST_UPGRADE_FIXTURE_VERSIONS?.split(',') ?? ['0.151.2', '0.151.3'];
 if (versions.length !== 2 || new Set(versions).size !== 2 || versions.some(version => !/^\d+\.\d+\.\d+$/.test(version))) {
-  throw new Error('Provide two distinct stable versions as --versions=<source>,<target>');
+  throw new Error('The upgrade fixture needs two distinct numeric versions');
 }
+const args = process.argv.slice(2);
 if (args.length < 1 || args.length > 2 || args[0].startsWith('-') || (args[1] !== undefined && args[1] !== '--workspace-source')) {
-  throw new Error('Usage: node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory> [--workspace-source] [--versions=<source>,<target>] (build cotal-ai and its dependencies first)');
+  throw new Error('Usage: node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory> [--workspace-source] (build cotal-ai and its dependencies first)');
 }
 if (windows && args[1] !== '--workspace-source') throw new Error('Use --workspace-source on Windows');
 const out = resolve(args[0]);

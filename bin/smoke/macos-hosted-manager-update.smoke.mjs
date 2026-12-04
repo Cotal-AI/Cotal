@@ -38,7 +38,7 @@ Object.assign(env, { HOME: home, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: join(ho
   npm_config_cache: join(root, 'cache'), PATH: `${join(prefix, 'bin')}:${env.PATH}` });
 delete env.DO_NOT_TRACK;
 
-const report = { calls: [], source: A, target: B };
+const report = { calls: [], source: A, target: B, mode, ...(offlineOperation ? { offlineOperation } : {}), testedHead: process.env.GITHUB_SHA };
 const exec = promisify(execFile);
 async function run(file, args) {
   const result = await exec(file, args, { cwd: project, env, timeout: 420_000, maxBuffer: 8 * 1024 ** 2 })
@@ -89,8 +89,8 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
 <key>RunAtLoad</key><true/><key>KeepAlive</key><false/><key>Umask</key><integer>63</integer>
 </dict></plist>`, { mode: 0o600 });
   assert.equal(darwinLaunchdJob(label).state, 'absent');
-  ok(await run('/bin/launchctl', ['bootstrap', domain, source]));
   try {
+    ok(await run('/bin/launchctl', ['bootstrap', domain, source]));
     await until(() => existsSync(ready), Boolean, 10_000);
     const observed = json(ready);
     const dictionary = darwinLaunchdJob(label);
@@ -104,7 +104,15 @@ setInterval(()=>{},1000);`, { mode: 0o600 });
     await use?.(label, nativeIdentity);
     assert.equal(darwinLaunchdJob(label).job?.pid, nativeIdentity.pid);
     assert.equal(processStartTime(nativeIdentity.pid), nativeIdentity.start);
-  } finally { ok(await run('/bin/launchctl', ['bootout', `${domain}/${label}`])); }
+  } finally {
+    const job = darwinLaunchdJob(label);
+    if (job.state !== 'absent') {
+      assert.equal(job.state, 'loaded');
+      assert.equal(job.job.program, argv[0]);
+      assert.deepEqual(job.job.programArguments, argv);
+      ok(await run('/bin/launchctl', ['bootout', `${domain}/${label}`]));
+    }
+  }
   assert.equal(darwinLaunchdJob(label).state, 'absent');
 }
 
@@ -197,9 +205,20 @@ async function capture(space, instance, reader) {
   assert(lease, 'Manager must hold its broker lease');
   assert.equal(lease.info.instanceId, instance);
   assert.equal(lease.info.pid, manager.pid);
-  return { service: { ...identity(service.pid), version: service.version }, manager: { ...identity(manager.pid), instance },
+  const launch = mode === 'retained' ? managerJob(space, manager.pid) : undefined;
+  return { service: { ...identity(service.pid), version: service.version }, manager: { ...identity(manager.pid), instance, ...(launch ? { launch } : {}) },
     seat: { ...identity(seats[0].pid), id: seats[0].id, lifecycleUid: seats[0].lifecycleUid },
     lease: { holder: lease.info.holder, instance: lease.info.instanceId, revision: lease.revision, created: lease.created } };
+}
+
+function managerJob(space, pid) {
+  const ticketPath = join(cotalHome, 'daemon', `space.${Buffer.from(space).toString('hex')}`, 'manager-unit.json');
+  const ticket = json(ticketPath);
+  const label = ticket.native.label;
+  const job = darwinLaunchdJob(label);
+  assert.equal(job.state, 'loaded');
+  assert.equal(job.job.pid, pid);
+  return { label, program: job.job.program, args: job.job.programArguments };
 }
 
 async function exchange(peer, seat, sequence) {
@@ -251,7 +270,7 @@ async function waitForReplacement(before, space, version) {
   return until(async () => {
     const row = await cli('daemon', 'status', '--space', space, '--json');
     return row.code === 0 ? JSON.parse(row.stdout).result : undefined;
-  }, row => row?.version === version && row.pid !== before.pid && row.manager?.state === 'answering', 180_000);
+  }, row => row?.version === version && row.pid !== before.pid && row.managers?.some(manager => manager.space === space && manager.state === 'answering'), 180_000);
 }
 
 function assertContinued(before, after) {
@@ -287,6 +306,7 @@ async function offlineStop(mode, snapshot, idp) {
   }
   await until(() => processStartTime(snapshot.manager.pid), birth => birth !== snapshot.manager.start);
   await until(() => processStartTime(snapshot.seat.pid), birth => birth !== snapshot.seat.start);
+  assert.equal(darwinLaunchdJob(snapshot.manager.launch.label).state, 'absent');
   assert.equal(darwinLaunchdJob(label).state, 'absent');
   console.log('OFFLINE MANAGER RETIRED', JSON.stringify({ mode, manager: snapshot.manager, seat: snapshot.seat }));
 }
@@ -318,7 +338,7 @@ async function rejectStalePid(space, snapshot, other) {
 const npm = await registry();
 const restoreRegistry = configureCandidateRegistry(home, npm.url);
 env.npm_config_registry = npm.url;
-let closeParticipant, reader, peer, space, instance;
+let closeParticipant, reader, peer, watchLease, closeLeaseWatch, space, instance, ownsInstall;
 try {
   assert.equal(darwinLaunchdJob('ai.cotal.daemon').state, 'absent');
   await qualifyLaunchd();
@@ -327,28 +347,38 @@ try {
     ...(published ? ['--registry=https://registry.npmjs.org/'] : [])]));
   assert.equal(result(await cli('telemetry', 'off', '--json')).source, 'file');
   ok(await cli('ext', 'seed'));
-  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, observeHostedManager: (leaseReader, messagingPeer) => {
+  closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report, observeHostedManager: (leaseReader, messagingPeer, watch) => {
     reader = leaseReader;
     peer = messagingPeer;
+    watchLease = watch;
   } });
   space = report.participant.space;
   writeConnector();
   ok(await cli('ext', 'add', fixture));
   writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: false, notify: true }), { mode: 0o600 });
+  const plan = result(await cli('daemon', 'install', '--dry-run', '--json'));
+  assert.equal(plan.state, 'would-install');
+  assert.equal(plan.unit, 'ai.cotal.daemon');
+  ownsInstall = true;
   const setup = result(await cli('daemon', 'setup', '--space', space, '--json'));
   assert.equal(setup.manager.state, 'answering');
   instance = setup.manager.instanceId;
   ok(await cli('spawn', '--agent', 'hosted-proof', '--on', instance, '--name', 'hosted_update_worker', '--detach', '--no-events', '--space', space));
   await until(() => existsSync(join(root, 'seat-ready.json')), Boolean);
   report.before = await capture(space, instance, reader);
+  const leaseEvents = report.leaseEvents = [];
+  closeLeaseWatch = await watchLease(instance, row => leaseEvents.push({ ...row, observedAt: Date.now() }));
+  await until(() => leaseEvents.at(-1), row => row?.lease?.holder === report.before.lease.holder, 10_000);
   console.log('OCCUPIED BEFORE', JSON.stringify(report.before));
 
-  const now = Date.now();
-  writeFileSync(join(cotalHome, 'update-check.json'), JSON.stringify({ v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000 }), { mode: 0o600 });
   const attempt = join(cotalHome, 'update-attempt.json');
-  writeFileSync(attempt, JSON.stringify({ version: B, next: 0, result: 'fixture due', failures: 0 }), { mode: 0o600 });
   const startScheduler = async () => {
+    writeFileSync(attempt, JSON.stringify({ version: B, next: Date.now() + 3_600_000, result: 'fixture held', failures: 0 }), { mode: 0o600 });
     writeFileSync(join(cotalHome, 'update-settings.json'), JSON.stringify({ v: 1, auto: true, notify: true }), { mode: 0o600 });
+    await until(status, row => row.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
+    const now = Date.now();
+    writeFileSync(join(cotalHome, 'update-check.json'), JSON.stringify({ v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000 }), { mode: 0o600 });
+    writeFileSync(attempt, JSON.stringify({ version: B, next: 0, result: 'fixture due', failures: 0 }), { mode: 0o600 });
     report.scheduler = await until(() => json(attempt), row => row.result !== 'fixture due');
     console.log('OCCUPIED SCHEDULER', JSON.stringify(report.scheduler));
   };
@@ -371,6 +401,10 @@ try {
     console.log('KEEPALIVE ADOPTED', JSON.stringify(report.recovered));
     assert.notEqual(report.recovered.service.start, report.after.service.start);
     assertContinued(report.after, report.recovered);
+    await until(() => leaseEvents.at(-1), row => row?.revision > report.before.lease.revision, 45_000);
+    assert(leaseEvents.every(row => row.operation === 'PUT' && row.lease.holder === report.before.lease.holder));
+    await closeLeaseWatch();
+    closeLeaseWatch = undefined;
     if (offlineOperation) {
       await qualifyLaunchd(async (_label, other) => {
         await rejectStalePid(space, report.recovered, other);
@@ -394,6 +428,9 @@ try {
     console.log('OCCUPIED AFTER', JSON.stringify(report.after));
     assert.deepEqual(report.after.service, report.before.service);
     assertContinued(report.before, report.after);
+    assert(leaseEvents.every(row => row.operation === 'PUT' && row.lease.holder === report.before.lease.holder));
+    await closeLeaseWatch();
+    closeLeaseWatch = undefined;
     report.verdict = 'occupied update deferred; same LaunchAgent service, Manager, seat and Manager lease holder';
     console.log('RED', report.verdict);
     if (published) {
@@ -409,13 +446,16 @@ try {
 } finally {
   try {
     if (instance) await cli('stop', 'hosted_update_worker', '--space', space, '--on', instance, '--json');
-    if (darwinLaunchdJob('ai.cotal.daemon').state === 'loaded') ok(await cli('daemon', 'uninstall', '--yes', '--json'));
+    if (ownsInstall && existsSync(join(cotalHome, 'daemon', 'service-unit.json'))) ok(await cli('daemon', 'uninstall', '--yes', '--json'));
   } finally {
     if (existsSync(join(cotalHome, 'daemon', 'daemon.log'))) {
       writeFileSync(join(output, 'daemon.log'), redactDiagnostic(readFileSync(join(cotalHome, 'daemon', 'daemon.log'), 'utf8')));
     }
     writeFileSync(join(output, 'result.json'), JSON.stringify(report, null, 2));
-    try { await closeParticipant?.(); }
-    finally { restoreRegistry(); await npm.close(); }
+    try { await closeLeaseWatch?.(); }
+    finally {
+      try { await closeParticipant?.(); }
+      finally { restoreRegistry(); await npm.close(); }
+    }
   }
 }

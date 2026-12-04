@@ -6,6 +6,18 @@ on:
       - '.github/workflows/macos-hosted-manager-update.yml'
       - 'bin/smoke/macos-hosted-manager-update.smoke.mjs'
       - 'bin/daemon/**'
+  workflow_dispatch:
+    inputs:
+      coordinate:
+        description: Installed source and expected custody
+        type: choice
+        options: [baseline, retained, '0.192.0', '0.193.1']
+        default: baseline
+      offline_operation:
+        description: Operation to verify after a retained update and crash
+        type: choice
+        options: [none, stop, remove, sign-out]
+        default: none
 permissions:
   contents: read
 jobs:
@@ -41,9 +53,22 @@ jobs:
       - run: pnpm install --frozen-lockfile --child-concurrency=2
       - run: pnpm --filter cotal-ai... --workspace-concurrency 3 build
       - run: pnpm --filter @cotal-ai/seat build:native
-      - run: node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
+      - name: Pack two real installations
+        shell: bash
+        env:
+          COORDINATE: ${{ inputs.coordinate || 'baseline' }}
+        run: |
+          versions=0.151.2,0.151.3
+          if [[ "$COORDINATE" == 0.19* ]]; then versions=0.151.2,0.193.2; fi
+          COTAL_TEST_UPGRADE_FIXTURE_VERSIONS="$versions" node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/hosted-update-packages" --workspace-source
       - name: Update an occupied installed LaunchAgent
-        run: node --import tsx bin/smoke/macos-hosted-manager-update.smoke.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence"
+        shell: bash
+        env:
+          COORDINATE: ${{ inputs.coordinate || 'baseline' }}
+          OFFLINE_OPERATION: ${{ inputs.offline_operation || 'none' }}
+        run: |
+          if [[ "$OFFLINE_OPERATION" == none ]]; then OFFLINE_OPERATION=; fi
+          node --import tsx bin/smoke/macos-hosted-manager-update.smoke.mjs "$RUNNER_TEMP/hosted-update-packages" "$RUNNER_TEMP/hosted-update-evidence" "$COORDINATE" "$OFFLINE_OPERATION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
