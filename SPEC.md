@@ -9287,9 +9287,12 @@ originals with the same envelope ID must still settle independently. At ingress 
 authenticated recipient-lifecycle pin, including a pin for an offline recipient, in the original's
 trusted evidence. Refuse a send path or migration that cannot carry it; never resolve the alias
 afresh in its place. Before making a copy, compare that pin with the verified recipient lifecycle
-at the original intake position. A proved mismatch gets no copy and, for a valid sender, the
-same outcome as an absent recipient. If either binding cannot be verified, hold the original
-unresolved rather than treating it as a mismatch.
+at the original intake position. A proved mismatch gets no copy. For a valid sender the
+addressed lifecycle is absent: use the same no-reachable-recipient answer and timing whether
+the alias is empty, has a hidden successor, or has a visible successor. Do not decide or report
+refusal against the successor. For a pinned send the visible-recipient refusal applies only
+when the pin matches a visible recipient and the sender lacks `message` permission. If the pin or intake
+binding cannot be verified, hold the original unresolved rather than treating it as a mismatch.
 
 Apply §8's age and count from original intake on the original sender-to-recipient subject.
 Every newer stored original on that subject counts, including one later refused without a copy.
@@ -9969,7 +9972,7 @@ Grouped placeholders such as `<CHAT|DM|TASK>` mean one concrete subject per list
   reader consumers and re-authorizes each read. Live event progress is the caller's own core
   subscription to granted `P.epe.…` subtrees within `allowSubscribe` (bytes land only on its
   own subscription, never a caller-chosen subject)
-- `$JS.API.INFO` without scoped discovery. With scoped discovery on, withdraw this raw account read from the governed viewer (§15.17).
+- `$JS.API.INFO` without scoped discovery. With scoped discovery on, remove this grant from the profile (§15.17).
 - `$JS.API.STREAM.INFO.<CHAT|KV|CHKV|DLVKV>`: CHAT plus the world-readable presence/registry/lease KVs only; **not** DM/DLV/EPC (an agent reaches those by name — its own pre-created `dmD`/`dlvD`, or a subject-scoped `DIRECT.GET` on EPC — and `subjects_filter` is a request-body field, so INFO there would only leak inbox/delivery subject metadata). `TASK` rides the `role` gate below, not this row. With scoped discovery on, withdraw `STREAM.INFO.<CHAT>` as well as the raw presence and registry info rows. The caller obtains visible counts and join positions through `channels` (§15.17).
 - `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.*.*.<ch>>` for every `allowSubscribe` channel (history reads; the single filter the server pins to the body, the agent's only CHAT consumer create. The live tail is the core `sub.allow` subscription above, not a JetStream consumer)
 - from an `interactive` row (§13.21): `$JS.API.CONSUMER.CREATE.<CHAT>.<chatHistD>.<P.chat.<owner>.*.events.<owner>.*>`, its one history read of the event channels of the agents under its owner
@@ -10049,7 +10052,7 @@ and 15.21–15.23 permit them. In scoped discovery, withdraw bulk presence, chan
 membership reads, including consumer and stream-info paths. Use the authorized viewer's scoped
 reads instead or refuse the profile. The stock `pub.allow` includes:
 
-- `$JS.API.INFO` without scoped discovery. With scoped discovery on, withdraw this raw account read from the governed viewer (§15.17).
+- `$JS.API.INFO` without scoped discovery. With scoped discovery on, remove this grant from the profile (§15.17).
 - `$JS.API.STREAM.INFO.<CHAT>`
 - `$JS.API.STREAM.INFO.<KV>`
 - `$JS.API.CONSUMER.CREATE.<CHAT>`
