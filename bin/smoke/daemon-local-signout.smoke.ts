@@ -11,7 +11,6 @@ import { registry } from "@cotal-ai/core";
 import { peerCredentials } from "@cotal-ai/seat";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { meshFile, recordMesh, spaceKey, spaceSegment, type ConversationSignOut } from "@cotal-ai/workspace";
-import { conversationAccountKey } from "../../implementations/auth/src/login.js";
 import { runDesktopBridge } from "../daemon/desktop.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
@@ -58,7 +57,7 @@ function fixture() {
       input: Readable.from([`${JSON.stringify({ op: "logout", idp, ...options })}\n`]), output });
     return JSON.parse(text.trim().split("\n").at(-1)!) as {
       ok: boolean;
-      result?: { serverRevoked?: boolean; disconnectedSpaces?: string[]; localLoginCleared?: boolean };
+      result?: { serverRevoked?: boolean; disconnectedSpaces?: string[]; localLoginCleared?: boolean; conversationCheck?: "unavailable" };
       error?: { code?: string; message?: string; detail?: { file?: string; fix?: string; stateChanged?: boolean } };
     };
   }
@@ -169,7 +168,7 @@ try {
     } finally { await daemon.close(); }
   });
 
-  await check("retire-own-conversations", async f => {
+  await check("local-signout-leaves-conversations-at-their-authorities", async f => {
     const seen: unknown[] = [];
     const hook: ConversationSignOut = { kind: "conversation-sign-out", name: "local-signout-smoke", async retire(input) { seen.push(input); return []; } };
     registry.register(hook);
@@ -177,8 +176,10 @@ try {
     writeFileSync(join(dir, "manager-cleanup.json"), "{damaged", { mode: 0o600 });
     const daemon = await f.start();
     try {
-      expectLocalSignout(await f.request(localOnly));
-      assert.deepEqual(seen, [{ dir: f.home, idp: f.idp, accountKey: conversationAccountKey(f.idp, own.sub) }]);
+      const reply = await f.request(localOnly);
+      expectLocalSignout(reply);
+      assert.deepEqual(seen, [], "local sign-out must not attempt conversation retirement");
+      assert.equal(reply.result?.conversationCheck, "unavailable");
     } finally { registry.unregister(hook.kind, hook.name); await daemon.close(); }
   });
 
