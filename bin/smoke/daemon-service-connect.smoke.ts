@@ -6556,13 +6556,17 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             assert.equal(bridge?.ok, true, JSON.stringify(frames));
              if (watcher) {
                const streams = await Promise.allSettled([watcher.checkB(), desktopWatch!.check("0.151.3", 1000), ...(heldRequests ? [heldRequests.results()] : [])]);
-               console.log("RH stream observations", JSON.stringify(streams.map(result => result.status === "fulfilled" ? "open" : (result.reason as Error).message)));
-                await Promise.race([bindingSwitch.entered, sleep(3000).then(() => { throw new Error("broker bindings were not sampled on both sides of the worker switch"); })]);
-                await finishRenewal?.();
-                if (retainedRenewal) { assert.ok((await machineProbe!.call()).reply.ok); await machineProbe!.pinnedDescribe(); }
-               endObservation.abort();
-               const reports = await Promise.all(observations);
-               console.log("RH connection observations", JSON.stringify({ machineCalls: reports[0], newClients: reports[1], machineBindings: reports[2], describeCalls: reports[3] }));
+                console.log("RH stream observations", JSON.stringify(streams.map(result => result.status === "fulfilled" ? "open" : (result.reason as Error).message)));
+                let reports: Awaited<(typeof observations)[number]>[] = [];
+                try {
+                  await Promise.race([bindingSwitch.entered, sleep(3000).then(() => { throw new Error("broker bindings were not sampled on both sides of the worker switch"); })]);
+                  await finishRenewal?.();
+                  if (retainedRenewal) { assert.ok((await machineProbe!.call()).reply.ok); await machineProbe!.pinnedDescribe(); }
+                } finally {
+                  endObservation.abort();
+                  reports = await Promise.all(observations);
+                  console.log("RH connection observations", JSON.stringify({ machineCalls: reports[0], newClients: reports[1], machineBindings: reports[2], describeCalls: reports[3] }));
+                }
               for (const stream of streams) if (stream.status === "rejected") throw stream.reason;
                if (retainedRenewal) console.log("RH natural renewal call failures", JSON.stringify(renewalCallFailures));
                for (const { successes, failures } of reports) {
