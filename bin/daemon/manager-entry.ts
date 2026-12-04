@@ -32,10 +32,11 @@ const command: Command = {
   // The daemon supplies a registered, pinned space. Start against its own authority so a catalog
   // outage does not prevent the child from reporting the cause through its parent channel.
   prepareMeshTarget: false,
-  flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }, { name: "supervised-linux-manager", type: "string", description: "run under the named independent Linux Manager unit" }, { name: "explicit-daemon-home", type: "boolean", description: "use the explicit daemon home endpoint" }],
+  flags: [...stock.flags ?? [], { name: "session-directory", type: "string", description: "the owning machine daemon's private sign-in directory" }, { name: "expected-connector-generation", type: "string", description: "the generation captured by the owning daemon" }, { name: "supervised-linux-manager", type: "string", description: "run under the named independent Linux Manager unit" }, { name: "supervised-launchd-manager", type: "string", description: "run under the named independent Manager LaunchAgent" }, { name: "explicit-daemon-home", type: "boolean", description: "use the explicit daemon home endpoint" }],
   async run(args) {
     const home = args.values["session-directory"];
-    const supervised = process.platform === "linux" ? args.values["supervised-linux-manager"] : undefined;
+    const supervised = process.platform === "linux" ? args.values["supervised-linux-manager"]
+      : process.platform === "darwin" ? args.values["supervised-launchd-manager"] : undefined;
     if (typeof home !== "string" || (!supervised && (!process.connected || parentGone))) throw new CommandFailure("refused", "USAGE_INVALID", "the machine Manager requires its daemon's session directory and control channel");
     try { checkDir(home); }
     catch (error) { report({ kind: "manager-start-failure", code: managerStartupCode(error) }); throw error; }

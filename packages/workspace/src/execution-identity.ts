@@ -9,7 +9,7 @@ export interface ExecutionIdentity {
 }
 
 function privateHostedRuntime(home: string, loaded: string): boolean {
-  if (process.platform !== "linux" || !isAbsolute(home) || realpathSync.native(home) !== home) return false;
+  if ((process.platform !== "linux" && process.platform !== "darwin") || !isAbsolute(home) || realpathSync.native(home) !== home) return false;
   const store = join(home, "daemon", "app-manager-runtimes");
   const [hash, name, extra] = relative(store, loaded).split(sep);
   if (!hash || !/^[a-f0-9]{64}$/.test(hash) || name !== "runtime" || extra !== undefined) return false;

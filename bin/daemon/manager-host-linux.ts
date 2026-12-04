@@ -1,15 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
-import { chmodSync, existsSync, lstatSync, readFileSync, rmSync } from "node:fs";
-import { connect, createServer } from "node:net";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
-import { localPeerCredentials } from "@cotal-ai/seat";
 import { spaceSegment } from "@cotal-ai/workspace";
-import { assertSocketPathFits, checkDir, checkSocket, daemonUserServiceEnv } from "./endpoint.js";
+import { assertSocketPathFits, daemonUserServiceEnv } from "./endpoint.js";
 import { processBirth } from "./lifetime.js";
 import type { ManagerHost, ManagerIdentity } from "./manager-host.js";
+
+import { connectUnixManager, listenUnixManager, readUnixManagerRecord, reapUnixManagerSocket } from "./manager-host-unix.js";
 
 const exec = promisify(execFile);
 const unavailable = "Linux hosted Managers require systemd-run and a running systemd user manager";
@@ -49,12 +48,7 @@ export const linuxManagerHost: ManagerHost = {
     return { file, identity: `${file}.pid`, socket, unit: `cotal-manager-${tag}-${ticket?.nonce.slice(0, 12)}.service` };
   },
   async assertAvailable() { await native("systemctl", ["show-environment"]); },
-  readRecord(file) {
-    checkDir(dirname(file));
-    const st = lstatSync(file);
-    if (!st.isFile() || st.uid !== process.geteuid!() || (st.mode & 0o077) !== 0 || st.size > 4096) throw new Error("Unsafe hosted Manager unit record");
-    return JSON.parse(readFileSync(file, "utf8"));
-  },
+  readRecord: file => readUnixManagerRecord(file, 4096),
   async prepareLaunch() {
     if (!processGroup(process.pid)) throw new Error("Independent hosted Managers require unified cgroup v2");
     await linuxManagerHost.assertAvailable();
@@ -70,9 +64,7 @@ export const linuxManagerHost: ManagerHost = {
     const state = await native("systemctl", ["show", "--property=LoadState,ActiveState", where.unit]);
     return /^ActiveState=(inactive|failed)$/m.test(state);
   },
-  reap(where) {
-    if (existsSync(where.socket)) { checkSocket(where.socket); rmSync(where.socket); }
-  },
+  reap(where) { reapUnixManagerSocket(where.socket); },
   async verify(where, id) {
     const state = await native("systemctl", ["show", "--property=MainPID,ControlGroup,Transient,InvocationID", where.unit]);
     const properties = new Map(state.split("\n").map(row => { const at = row.indexOf("="); return [row.slice(0, at), row.slice(at + 1)]; }));
@@ -85,30 +77,7 @@ export const linuxManagerHost: ManagerHost = {
   },
   async signal(where, signal) { await native("systemctl", ["kill", "--kill-whom=main", `--signal=${signal}`, where.unit]); },
   async stop(where) { await native("systemctl", ["stop", where.unit], undefined, 90_000); },
-  async connect(where, id) {
-    checkDir(dirname(where.socket));
-    checkSocket(where.socket);
-    const socket = connect(where.socket);
-    const timeout = setTimeout(() => socket.destroy(), 1000);
-    try {
-      await Promise.race([once(socket, "connect"), once(socket, "close").then(() => { throw new Error("Hosted Manager control did not connect"); })]);
-      const peer = localPeerCredentials(socket);
-      if (peer.uid !== process.geteuid!() || peer.pid !== id.pid || !alive(id)) throw new Error("Hosted Manager socket does not match its process record");
-      return socket;
-    } catch (error) { socket.destroy(); throw error; }
-    finally { clearTimeout(timeout); }
-  },
-  async listen(where, receive) {
-    if (existsSync(where.socket)) throw new Error("A hosted Manager already owns this control socket");
-    const server = createServer(socket => receive(socket, () => {
-      const peer = localPeerCredentials(socket);
-      return peer.uid === process.geteuid!() ? { pid: peer.pid } : undefined;
-    }));
-    server.listen(where.socket);
-    await once(server, "listening");
-    chmodSync(where.socket, 0o600);
-    server.unref();
-    return () => { server.close(); };
-  },
+  connect(where, id) { return connectUnixManager(where.socket, id.pid, () => alive(id)); },
+  listen(where, receive) { return listenUnixManager(where.socket, receive); },
   ownIdentity: () => ({ invocation: process.env.INVOCATION_ID }),
 };

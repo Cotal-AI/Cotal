@@ -605,8 +605,10 @@ and run `cotal daemon setup --space <space>` on that computer.
 A recorded native machine daemon checks for updates daily with up to one hour of jitter.
 A newly seen release waits one hour before installation. If the final npm check sees a different
 newer release, no update is installed and that release starts its own hold. Automatic installation uses
-`cotal update --self` and waits until every hosted Manager is empty, then holds its admission
-fence through the update. Running agents are not stopped to make room for an update.
+`cotal update --self`. On Linux and macOS, the background service can restart and adopt its
+independently hosted Managers with their agents still running. When the service cannot retain a
+Manager, it waits for an empty inventory and holds admission through the update. Running agents
+are not stopped to make room for an update.
 An explicit daemon home or a daemon not started by its recorded native service does not install
 automatic updates.
 
@@ -1523,6 +1525,10 @@ the job loads and at each login, and starts it again whenever it exits. Its outp
 `daemon.log` in the daemon's state directory. It needs a logged-in desktop session of that user: a
 GUI domain that does not answer refuses `TARGET_UNAVAILABLE`, and so does running it as root.
 `uninstall` boots the job out and removes the plist.
+Each hosted Manager runs in a separate LaunchAgent in that GUI domain. When the daemon updates or
+launchd restarts it after a crash, the replacement verifies and adopts the running Manager. The
+Manager keeps its agent processes and mesh connection. Stop, Remove and sign-out can also reach the
+owned Manager while the daemon is down. Sign-out applies only to Managers for the selected account.
 
 On Windows it is a scheduled task. Installation waits up to 60 seconds for Task Scheduler to
 confirm that the task name is unused. It writes the task definition to `service-task.xml` in the

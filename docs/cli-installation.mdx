@@ -488,7 +488,7 @@ Managers answering. It does not ask to stop those agents or restart the daemon i
 When the update may change the package closure or restart the global installation, it checks all
 active hosted Managers before reconciliation, even with `--space`.
 It pins each status request for a Manager that cannot be retained to its instance and refuses
-unreadable custody or a non-answering Manager. On Linux, an installed service that supports
+unreadable custody or a non-answering Manager. On Linux and macOS, an installed service that supports
 retention can update with running agents, including through `cotal update --self` and automatic
 updates. An older hosted Manager with running agents blocks a restart because restarting it would
 end them. The refusal names agents from the Manager's status and gives `cotal stop <name>` and
@@ -507,13 +507,16 @@ preservation guard before restarting the recorded native service. A refused prep
 the occupied Managers running.
 
 A direct installed `npm i -g cotal-ai@<version>` replacement is detected by the running daemon.
-It verifies the replacement entry's reported version and its recorded native service. On Linux,
-Managers launched in separate systemd user services keep their agents and mesh connections when
+It verifies the replacement entry's reported version and its recorded native service.
+Managers launched in separate systemd user services or macOS LaunchAgents keep their agents and mesh connections when
 the background service updates or recovers from a crash. Status marks these Managers as retained
 and reports the version they started with. Managers launched after activation use the new version.
 For a first upgrade from Linux Cotal 0.192.0, the installed service switches automatically after
 its agents finish. The updated app can use the controls the running service supports during that
 time. Updates initiated by older releases have not been qualified for this behavior.
+On macOS, a first upgrade from 0.192.0 or 0.193.1 also waits for its agents to finish. A Manager
+started by one of those releases cannot survive its service restarting. Later upgrades can activate
+while Managers started in separate LaunchAgents are still hosting agents.
 
 For Managers outside machine-daemon hosting, `update` reads the selected running manager before
 disk reconciliation. A machine with no recorded

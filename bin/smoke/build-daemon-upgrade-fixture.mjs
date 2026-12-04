@@ -19,7 +19,10 @@ import { buildRetainedWorker } from '../../packages/lang/scripts/build-retained-
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const windows = process.platform === 'win32';
-const versions = ['0.151.2', '0.151.3'];
+const versions = process.env.COTAL_TEST_UPGRADE_FIXTURE_VERSIONS?.split(',') ?? ['0.151.2', '0.151.3'];
+if (versions.length !== 2 || new Set(versions).size !== 2 || versions.some(version => !/^\d+\.\d+\.\d+$/.test(version))) {
+  throw new Error('The upgrade fixture needs two distinct numeric versions');
+}
 const args = process.argv.slice(2);
 if (args.length < 1 || args.length > 2 || args[0].startsWith('-') || (args[1] !== undefined && args[1] !== '--workspace-source')) {
   throw new Error('Usage: node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory> [--workspace-source] (build cotal-ai and its dependencies first)');
@@ -199,5 +202,22 @@ for (const version of versions) {
   const tgz = join(out, `cotal-ai-${version}.tgz`);
   if (!stat(tgz)?.isFile()) throw new Error(`npm pack did not produce ${tgz}`);
   artifacts.push({ version, build, tgz });
+  if (process.env.COTAL_TEST_UPGRADE_FIXTURE_SCOPE === 'true') {
+    const scoped = join(out, `scoped-${version}`);
+    mkdirSync(scoped);
+    const sources = new Map(closure);
+    for (const dir of readdirSync(join(build, 'seeded-connectors'))) {
+      const source = join(build, 'seeded-connectors', dir);
+      if (!stat(join(source, 'package.json'))) continue;
+      const name = json(join(source, 'package.json')).name;
+      if (workspace.has(name)) sources.set(name, workspace.get(name));
+    }
+    for (const [name, source] of sources) {
+      if (!name.startsWith('@cotal-ai/')) continue;
+      const target = join(scoped, name.slice('@cotal-ai/'.length));
+      await copyPackage(source, target, version);
+      run('npm', ['pack', '--ignore-scripts', '--offline', '--pack-destination', out], target);
+    }
+  }
 }
 console.log(JSON.stringify({ sameSource: true, privateFixtures: true, artifacts }, null, 2));

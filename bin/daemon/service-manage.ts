@@ -500,7 +500,7 @@ async function removeChecked(paths: DaemonPaths, home: string | undefined, opts:
 export async function manageDesktopService(req: { readonly op: "service" } | ({ readonly op: "restart" | "remove-service" } & Confirmed), paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait | { state: string; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
   if (req.op === "service") return servicePortrait(paths, home, opts);
   if (req.op === "restart") return restartDesktopService(req, paths, home, opts);
-  if (req.confirm !== true && process.platform === "linux") {
+  if (req.confirm !== true && (process.platform === "linux" || process.platform === "darwin")) {
     const identity = claimedIdentity(paths, home);
     if (typeof identity !== "string" && identity.same) {
       const lines = await readAgentLines(paths, opts, home);

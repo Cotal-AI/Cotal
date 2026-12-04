@@ -308,6 +308,14 @@ generation. A terminal success alone does not establish custody cleanup. Unknown
 the service for disposable-runner teardown. Off-before-tick and killed-before-result modes remain
 available in the scoped candidate-A diagnostic campaign.
 
+The macOS hosted Manager check installs the stock LaunchAgent into a disposable runner's GUI
+domain and hosts a PTY agent in a signed-in test mesh. It records kernel start times for the
+daemon, Manager and agent, observes the Manager lease at the broker and exchanges sequenced
+messages with the agent during the update. The published-source checks use the released 0.192.0
+and 0.193.1 npm packages and let the fixture task finish before verifying the first activation. A
+separate retained-source check requires activation with the same Manager and agent processes while
+the task is still running, then verifies adoption after launchd restarts a crashed daemon.
+
 The scheduler cells observe automatic-update eligibility for at most 90 seconds after the daemon
 answers, on Linux and macOS, before aging any clock or starting the upgrade observation. Readiness
 alone does not establish native ownership. The eligibility samples and deadline remain in the report;
