@@ -6159,8 +6159,8 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               return { holder, instanceId, pid, root };
             };
              const leaseBefore = leaseReader ? await lease() : undefined;
-             const workerBefore = realManagerUnits && retainedServiceConnection ? (await fixtureWorkers())[0] : undefined;
-             if (realManagerUnits && retainedServiceConnection) assert.ok(workerBefore, "A must run in a separate systemd worker unit");
+             const workerBefore = realManagerUnits ? (await fixtureWorkers())[0] : undefined;
+             if (realManagerUnits) assert.ok(workerBefore, "A must run in a separate systemd worker unit");
              const readyAfter = async (version: string, previousPid: number, changingWorker = false) => {
               let observed: Record<string, any> = {};
               const deadline = Date.now() + 40_000;
@@ -6482,7 +6482,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                 assert.equal(whileUnverified.pid, before.pid, "the daemon must keep serving until systemd confirms its Manager identity");
               } finally { rmSync(join(root, "unit-identity-withheld")); }
             }
-             const rolling = realManagerUnits && retainedServiceConnection;
+              const rolling = realManagerUnits;
              const after = await readyAfter("0.151.3", before.pid, rolling);
             releaseRequests?.();
             const frames = await desktop();

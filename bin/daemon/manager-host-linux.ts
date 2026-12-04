@@ -41,8 +41,8 @@ function alive(id: Pick<ManagerIdentity, "pid" | "birth">): boolean {
   throw new Error("Could not verify hosted Manager process lifetime");
 }
 
-async function launchUserUnit(unit: string, { node, args, root, env }: ManagerLaunch, properties: readonly string[] = [], message = unavailable): Promise<void> {
-  const entries = Object.entries(env).filter(([key, value]) => value !== undefined && /^(HOME|USER|LOGNAME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|COTAL_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key));
+async function launchUserUnit(unit: string, { node, args, root, env }: ManagerLaunch, properties: readonly string[] = [], message = unavailable, extraEnv: readonly string[] = []): Promise<void> {
+  const entries = Object.entries(env).filter(([key, value]) => value !== undefined && (extraEnv.includes(key) || /^(HOME|USER|LOGNAME|PATH|LANG|LC_\w+|TMPDIR|XDG_\w+|COTAL_\w+|DO_NOT_TRACK|NO_COLOR|\w*_PROXY|NODE_EXTRA_CA_CERTS)$/.test(key)));
   const childEnv = { ...daemonUserServiceEnv(), ...Object.fromEntries(entries) };
   await native("systemd-run", ["--quiet", "--collect", "--service-type=exec", `--unit=${unit}`, `--working-directory=${root}`,
     ...properties.map(property => `--property=${property}`), ...entries.map(([key]) => `--setenv=${key}`),
@@ -63,7 +63,8 @@ async function nativeInvocation(unit: string, id: Pick<ManagerIdentity, "pid" | 
 export const linuxDaemonWorkerHost: DaemonWorkerHost = {
   async launch(unit, ownerUnit, launch) {
     if (!/^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(unit) || !/^[A-Za-z0-9_.@-]+\.service$/.test(ownerUnit)) throw new Error("Invalid daemon worker unit identity");
-    await launchUserUnit(unit, launch, [`BindsTo=${ownerUnit}`, "Restart=on-failure", "RestartSec=1s"], "Could not launch the daemon worker with the systemd user manager");
+    await launchUserUnit(unit, launch, [`BindsTo=${ownerUnit}`, "Restart=on-failure", "RestartSec=1s"], "Could not launch the daemon worker with the systemd user manager",
+      ["npm_config_prefix", "npm_config_registry", "npm_config_cache", "npm_config_userconfig", "npm_config_globalconfig"]);
   },
   async verify(unit, id) {
     if (await nativeInvocation(unit, id, "daemon worker") !== id.invocation) throw new Error("The daemon worker invocation changed before authentication");
