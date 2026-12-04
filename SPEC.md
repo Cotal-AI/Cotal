@@ -760,12 +760,12 @@ channel owned by the authenticated principal, including earlier lifecycle rows, 
 live subscription. The delivery service's `listMemberships` request MAY include a concrete channel
 or channel family in `channel` to discover those rows with their `lifecycleUid` and `generation`.
 Without `channel`, discovery remains lifecycle-exact. Each tombstone retains its generation guard.
-The durable backstop is at-least-once (within retention)
-for messages whose stream sequence is **> the member's join cursor and ≤ its leave cursor**, where each
-cursor is the CHAT frontier captured at that transition for CHAT posts, or the corresponding
-private source frontier for scoped event posts (§15.23); messages published before a
-join or after a leave are not redelivered as durable and are reachable only via an ACL-bounded history
-read (within `allowSubscribe`). A rejoin takes a new join cursor, so messages published during the gap are not durably
+For a post at sequence `s` in source stream incarnation `S`, the durable backstop is at-least-once
+within retention when `join[S] < s` and, if the interval is closed, `s ≤ leave[S]`. Both frontiers
+are from `S`: use CHAT for CHAT posts and the scoped event-post source for its posts (§15.23).
+A missing or unverified frontier cannot be substituted from another source or incarnation. Posts
+outside the interval are not redelivered as durable and are reachable only via an ACL-bounded
+history read (within `allowSubscribe`). A rejoin takes a new join cursor, so messages published during the gap are not durably
 redelivered. A `durable` join is atomic across its two effects: the instance is durable-joined only
 once BOTH the broker-confirmed live subscribe AND the membership write have succeeded, and on a late
 subscribe refusal the membership record MUST be removed. If the live subscribe succeeds but durable
@@ -4256,7 +4256,10 @@ URL and never logged**; the holder **redeems** it by opening the session, which 
 CAS on the durable `session.<sessionId>` ledger row, §13.12; a second redeem is `conflict`). The grant
 is non-bearer: redemption is **presenter-equality** bound to `holder` (§13.10), so a leaked grant confers
 nothing. Authorization is the target command's own (`owner`/`any` + name authority, §13.9); a session is
-never a path around the despawn/attach authorization.
+never a path around the despawn/attach authorization. Where §15.13 governs a target, a redeemed
+grant does not authorize later frames by itself. The Manager's terminal bridge enforces §15.13
+on the live session, including queued input and screen replay; frames do not pass through command
+dispatch a second time.
 
 The byte stream rides two CORE-ONLY rails, `eps.<endpoint>.<sessionId>.<epoch>.<in|out>` (§13.9), never
 stream-captured: the holder publishes `in` and subscribes `out`, the serving endpoint the reverse; the
@@ -5387,7 +5390,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 | Principal-route `owner` request publish (§13.21) | an agent credential minted from an interactive ledger row, or a static `agent-caller` mint | per command the `agent` cluster admits with `owner`, and `describe`: `ep.prin.agent.<cO>.*.*.*.<command>.owner.<cO>.<cA>.<cUid>.*`, the head's owner pinned to the caller's own owner, never wildcarded | direct, untrusted input |
 | Principal-route `grant` request publish (§13.21) | a grantee lifecycle a target's owner names in a grant (issuance is not defined in this revision) | per granted command: `ep.prin.agent.<tO>.<tA>.<tUid>.*.<command>.grant.<cO>.<cA>.<cUid>.*`, the target's principal and lifecycle literal | direct, untrusted input |
 | Principal-route reply subscribe (§13.21) | every holder of a request row above | `ep.prin-reply.*.*.*.*.*.<cO>.<cA>.<cUid>.*` (exact arity) | direct read; own reply read only |
-| Person seat control (§13.21) | a `manager-caller` view minted from an interactive ledger row | the instance-pinned request rows of `inspect` and `ps`, and per command of `despawn`, `attach`, `input` and `interrupt` the instance-pinned request row in mode `owner`, `tOwner` the caller's own owner, never wildcarded | direct, untrusted input; the Manager decides against its records |
+| Person seat control (§13.21) | a `manager-caller` view minted from an interactive ledger row | the instance-pinned request rows of `inspect` and `ps`, and per command of `despawn`, `attach`, `input` and `interrupt` the instance-pinned request row in mode `owner`, `tOwner` the caller's own owner, never wildcarded | direct, untrusted input; for §15.13 `attach`, `input` and `interrupt` the issuer must verify the Manager and session enforcement or withhold the covering grant |
 | Person event read (§13.21) | an `agent` credential minted from an interactive ledger row | subscribe `chat.<cO>.*.events.<cO>.*`; publish `$JS.API.CONSUMER.CREATE.<CHAT>.<own chathist_>.<that subject>` | direct read; own owner only |
 | Issuance (§13.15) | the `issuer` principal, minted by the party holding the space signer: one auth-service session per account, space and authority plane for its callout's user-auth issuance, renewed before expiry; one-shot per issuance window or lifecycle terminal otherwise | `$KV.cotal_issued_<space>.>` and `$KV.cotal_accepted_<space>.>` publish, `STREAM.INFO`/`STREAM.MSG.GET` on `KV_cotal_issued_<space>`, `STREAM.INFO` on `KV_cotal_accepted_<space>` (the bind-time shape check of both stores), its own ordered consumers on that store, and ONE leader-served `STREAM.MSG.GET` on `KV_cotal_auth_<space>` for source liveness; NO auth-store write, no rail row | mediated; create-only CAS on evidence, revision-CAS on the attempt row |
 | Run admission (§14.8) | the `run-admitter` principal (one-shot, 60 s, minted per run by the hosting endpoint or the local operator) | exactly `$KV.cotal_admission_<space>.admission.v1.<endpoint>.<runId>` and `….revoked.v1.<endpoint>.<runId>` publish plus `STREAM.MSG.GET` on that store; nothing else | mediated; create-only |
@@ -6017,9 +6020,12 @@ apart from a listing generation's rows (below).
 
 **Listing issuance.** A credential on the legacy rail MAY carry one **listing generation**. It lets
 the credential ask the registry's `endpoints` question (§13.20) and nothing else on the versioned
-rail. The issuer adds three rows: the request publish for `registry` `endpoints` on the `one` route
-of `ep.v1` under the listing generation, the reply subscribe on that caller's own `ep.v1` reply rail,
-and the per-key `DIRECT.GET` of the listing's accepted row. That row's token is the first 32
+rail. The issuer grants the request publish for `registry` `endpoints` on the `one` route of
+`ep.v1` under the listing generation and the reply subscribe on that caller's own `ep.v1` reply
+rail. The third stock grant reads the listing's accepted row by per-key `DIRECT.GET`. In scoped
+discovery the issuer MUST omit that grant unless its reply destination is proved confined
+(§15.10). If omitted, use the confined bootstrap required by §15.16, never a broader read.
+The issuer still records the binding. That row's token is the first 32
 lowercase hex characters of SHA-256 over `"cotal.listing.v1\0"`, the connection id, `"\0"`, and the
 horizon in decimal. The connection id is the credential's nkey on a static mint and the inbox name
 at a user-auth callout. The horizon is the credential's expiry on a static mint and the bearer's
@@ -9256,10 +9262,21 @@ A Manager attachment (§13.6) requires `message` for input and visibility of the
 output. On loss of either, close the whole attachment and refuse pending redemptions before
 reporting the change applied. Manager `input` and `interrupt` require `message` to the actual
 target, including through `manager-caller`. The §13.2 `owner` and `any` request subjects carry
-only the target owner, not the actor or lifecycle. A trusted Manager checks the authenticated
-initiator and the verified target at dispatch, before it writes input or interrupts the process.
-If the deployment cannot enforce that check, withdraw and fence every covering request or
-attachment path before applying the restriction. Do not issue an actor pin on a request mode that carries no actor token. A separate caller-side `call` forbid still requires §15.20 enforcement.
+only the target owner, not the actor or lifecycle. The Manager MUST check the authenticated
+initiator and verified target and hold that decision through the terminal write or interrupt.
+For a redeemed attachment, the bridge MUST enforce current `message` permission before applying
+each input or resize frame, and current visibility before releasing replay or live output.
+Bind both to the original holder, target lifecycle and serving epoch. On withdrawal, close
+admission and settle or fence in-flight callbacks before commit so no later terminal write or
+output release can use the old decision. Receipt of bytes on a session subject is not handoff
+to the terminal.
+
+The authority MUST NOT issue or retain a covering command or session grant unless it verifies
+that every Manager and bridge reachable through that grant enforces these checks. If it cannot,
+withdraw and fence those grants, outstanding offers and existing sessions, or refuse the enabling
+write. Neither broker admission on an owner row nor an optional handler check is sufficient.
+Do not issue an actor pin on a mode with no actor token. A separate caller-side `call` forbid
+still requires §15.20 enforcement.
 
 A relay MUST use the initiator recorded when work was admitted. A run's actor inherits the
 starter's forbids but gains none of the starter's access (pending owner decision 6, §15.9).
