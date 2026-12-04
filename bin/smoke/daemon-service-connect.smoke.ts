@@ -2384,8 +2384,10 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
 const cmd=JSON.parse(process.env.COTAL_BEARER_CMD); const bearer=()=>new Promise((resolve,reject)=>execFile(cmd[0],cmd.slice(1),(e,out)=>e?reject(e):resolve(out.trim())));
 const ep=new CotalEndpoint({space:process.env.COTAL_SPACE,servers:process.env.COTAL_SERVERS,bearer,sentinelCreds:readFileSync(process.env.COTAL_SENTINEL_CREDS,'utf8'),lifecycleUid:process.env.COTAL_LIFECYCLE_UID,channels:[],consume:${retainHostedRepro},card:{owner:process.env.COTAL_OWNER,actor:process.env.COTAL_ACTOR,name:process.env.COTAL_NAME,kind:'agent'}});ep.on('error',()=>{});
 ${retainHostedRepro ? `const evidence = ${JSON.stringify(join(root, "seat-processes.log"))};
-appendFileSync(evidence, 'start ' + process.pid + '\\n');
-ep.on('transport', state => { if (!state.connected) appendFileSync(evidence, 'disconnect ' + process.pid + '\\n'); });
+if (process.env.COTAL_NAME === 'retained_upgrade_seat') {
+  appendFileSync(evidence, 'start ' + process.pid + '\\n');
+  ep.on('transport', state => { if (!state.connected) appendFileSync(evidence, 'disconnect ' + process.pid + '\\n'); });
+}
 ep.on('message', (message, delivery) => {
   const text = partsToText(message.parts);
   if (!text.startsWith('retain-hosted:')) { delivery.ack(); return; }
