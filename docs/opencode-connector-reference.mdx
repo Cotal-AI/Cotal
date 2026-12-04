@@ -53,6 +53,9 @@ refreshes. A managed Cotal seat reattaches to its original native session and hi
 replaying the launch prompt. If the original session is missing, Cotal refuses to create a
 replacement. Cotal does not offer a plugin reload action.
 
+The private server keeps the seat's location loaded while idle. If OpenCode unloads the Cotal plugin
+and does not reload it within a short grace period, the seat exits so the Manager can report the failure.
+
 Session Rules stay read-only. The native update replaces the entire session ruleset without
 checking its revision. A stale edit can discard another client's changes.
 
