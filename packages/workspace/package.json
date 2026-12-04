@@ -24,6 +24,10 @@
       "types": "./dist/liveness.d.ts",
       "import": "./dist/liveness.js"
     },
+    "./manager-seat-limit": {
+      "types": "./dist/manager-seat-limit.d.ts",
+      "import": "./dist/manager-seat-limit.js"
+    },
     "./conversation-resume": {
       "types": "./dist/conversation-resume.d.ts",
       "import": "./dist/conversation-resume.js"
