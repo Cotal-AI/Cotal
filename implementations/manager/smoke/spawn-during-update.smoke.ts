@@ -100,10 +100,12 @@ async function proveManagerResponds(): Promise<void> {
       args: { name, agent: "update-smoke", events: false },
     }, { deadlineMs: 12_000 });
     assert.ok(reply.reply.ok, JSON.stringify(reply.reply));
-    await until(() => existsSync(seatMarker(name)), `${name} seat did not launch`);
   };
   try {
-    const noLockGapMs = await measureTimerGap(() => launch("baseline"));
+    const noLockGapMs = await measureTimerGap(async () => {
+      await launch("baseline");
+      await until(() => existsSync(seatMarker("baseline")), "the baseline seat did not launch");
+    });
     const updateGapMs = await measureTimerGap(() => proveDuringHold(nc, route, caller, () => launch("probe")));
     console.log(`spawn-during-update: Manager's 50 ms timer gap: ${noLockGapMs} ms without lock, ${updateGapMs} ms during ${holdMs} ms update hold`);
     assert.ok(noLockGapMs < 1_500, `uncontended launch exceeded the 1,500 ms timer-gap budget (${noLockGapMs} ms)`);
@@ -142,6 +144,7 @@ async function proveDuringHold(
       assert.equal(existsSync(seatMarker("probe")), false);
     })()]);
     assert.deepEqual(await exited, [0, null]);
+    await until(() => existsSync(seatMarker("probe")), "the probe seat did not launch after the update");
   } finally {
     console.error = originalError;
     await killAndAwaitExit(holder);
