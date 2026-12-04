@@ -10,6 +10,7 @@
 import {
   readRunRecord,
   readRunAdmission,
+  readRunAdmissionRecord,
   listCheckpointAmendments,
   readCheckpointAnswer,
   readCheckpointStatus,
@@ -408,6 +409,13 @@ export const cotalLangRunHost: RunHost = {
     // The replay durable is named by the caller's takeover id (its credential's row); the read
     // half of that row is what a status view rides.
     const replay = await replayRunJournal(planes.js, planes.jsm, planes.space, req.runId, req.takeoverId);
+    let admission: Pick<RunStatusView, "admittedFor" | "admissionUnreadable">;
+    try {
+      const { caller: { owner, actor, uid } } = await readRunAdmissionRecord(planes.jsm, planes.space, req.endpoint, req.runId);
+      admission = { admittedFor: { owner, actor, uid } };
+    } catch {
+      admission = { admissionUnreadable: "The run admission could not be read." };
+    }
     let revocation: Pick<RunStatusView, "revoked" | "revocationUnreadable"> = {};
     try {
       const marker = await readRunRevocation(planes.jsm, planes.space, req.endpoint, req.runId);
@@ -427,6 +435,7 @@ export const cotalLangRunHost: RunHost = {
     const view: RunStatusView = {
       runId: req.runId,
       endpoint: req.endpoint,
+      ...admission,
       ...revocation,
       ...program,
       spec: record.spec.value,

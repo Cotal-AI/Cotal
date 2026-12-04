@@ -16,6 +16,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { jetstream } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -132,6 +133,29 @@ try {
   const paged = await status(runs.a, { journal: { offset: 0 } });
   c("a journal page carries the same programHash beside journalTotal",
     paged.programHash === before.a.programHash && paged.journalTotal === before.a.journal.length, { programHash: paged.programHash, journalTotal: paged.journalTotal });
+  const isOriginalCaller = (view: RunStatusView) => {
+    const starter = view.admittedFor;
+    return starter?.owner === caller.owner && starter.actor === caller.actor && starter.uid === caller.uid
+      && Object.keys(starter).length === 3 && !Object.hasOwn(view, "admissionUnreadable");
+  };
+  c("whole and paged status name the admitted caller without its generation", isOriginalCaller(before.a) && isOriginalCaller(paged));
+  const { admittedFor, ...withoutAdmission } = before.a;
+  const validate = service.commands.get("run-status")!.contract.output.validate;
+  c("the closed contract requires exactly one admission observation",
+    !validate(withoutAdmission) && !validate({ ...before.a, admissionUnreadable: "unreadable" })
+      && !validate({ ...before.a, admittedFor: { ...admittedFor, generation: issued.generation } }));
+
+  const reader = core.newIdentity();
+  const readerUid = core.mintLifecycleUid();
+  const readerCreds = await core.mintCreds(auth, reader, "agent", {
+    lifecycleUid: readerUid, endpointCapabilities: [{ endpoint: "manager", command: "run-status" }],
+  });
+  const readerNc = await connect({ servers, ...core.standaloneConnectOpts({ creds: readerCreds, tls: false }), maxReconnectAttempts: 0 });
+  try {
+    const readerService = await core.resolveService(readerNc, space, "manager", { owner: core.DEV_OWNER, actor: reader.id, uid: readerUid }, { deadlineMs: 10_000 });
+    const { reply } = await core.invokeCommand(readerNc, space, readerService, "run-status", { runId: runs.a }, { deadlineMs: 10_000 });
+    c("a different reader sees the original caller", reply.ok && isOriginalCaller(reply.data as RunStatusView), reply);
+  } finally { await readerNc.close(); }
 
   // Each record is rewritten through that run's own driver row, the narrowest credential that can
   // write it; the manager's instance id pins it as it pins a real drive.
@@ -169,6 +193,33 @@ try {
   c("run b: endpoint, spec, status, revocation and journal are unchanged",
     garbled.endpoint === "manager" && JSON.stringify(garbled.spec) === JSON.stringify(before.b.spec) && JSON.stringify(garbled.status) === JSON.stringify(before.b.status)
       && garbled.revoked === undefined && garbled.revocationUnreadable === undefined && JSON.stringify(garbled.journal) === JSON.stringify(before.b.journal));
+
+  console.log("5. admission and revocation reads report their own observations");
+  const oldId = "run-before-admission";
+  await asDriver(oldId, before.a, (kv) => core.createRunSpec(kv, "manager", oldId, {
+    pins: before.a.spec.pins, createdAt: Date.now(),
+  }));
+  const missingAdmission = await status(oldId);
+  c("a recorded run without an admission reports an unknown caller and still returns its spec and journal",
+    !!missingAdmission.admissionUnreadable && !Object.hasOwn(missingAdmission, "admittedFor")
+      && missingAdmission.spec.run === oldId && missingAdmission.journal.length === 0, missingAdmission);
+
+  const publishRow = async (id: string, key: string, data: string) => {
+    const creds = await core.mintCreds(auth, core.newIdentity(), "run-admitter", { runAdmitter: { endpoint: "manager", runId: id } });
+    const writer = await connect({ servers, ...core.standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
+    try { await jetstream(writer).publish(`$KV.${core.admissionBucket(space)}.${key}`, new TextEncoder().encode(data)); }
+    finally { await writer.close(); }
+  };
+  await publishRow(oldId, core.admissionKey("manager", oldId), "invalid json");
+  const malformedAdmission = await status(oldId, { journal: { offset: 0 } });
+  c("a malformed admission reports an unknown caller and preserves the paged journal and independent marker read",
+    !!malformedAdmission.admissionUnreadable && !Object.hasOwn(malformedAdmission, "admittedFor")
+      && malformedAdmission.journalTotal === 0 && malformedAdmission.revocationUnreadable === undefined, malformedAdmission);
+
+  await publishRow(runs.a, core.revocationKey("manager", runs.a), "invalid json");
+  const malformedMarker = await status(runs.a);
+  c("a malformed revocation marker does not hide a readable admission",
+    !!malformedMarker.revocationUnreadable && isOriginalCaller(malformedMarker), malformedMarker);
 } catch (e) {
   failed++;
   console.log("  ✗ FAIL: the suite threw", (e as Error).stack ?? String(e));

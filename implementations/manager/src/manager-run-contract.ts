@@ -155,9 +155,15 @@ const RUN_PAGE_SCHEMA = {
 export const RUN_PS_OUTPUT_SCHEMA = { anyOf: [{ type: "array", items: RUN_ROW_SCHEMA }, RUN_PAGE_SCHEMA] } as const;
 export const RUN_STATUS_OUTPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["runId", "endpoint", "spec", "journal"],
+  oneOf: [{ required: ["admittedFor"] }, { required: ["admissionUnreadable"] }],
   properties: {
     runId: { type: "string" },
     endpoint: { type: "string" },
+    admittedFor: {
+      type: "object", additionalProperties: false, required: ["owner", "actor", "uid"],
+      properties: { owner: { type: "string" }, actor: { type: "string" }, uid: { type: "string" } },
+    },
+    admissionUnreadable: { type: "string" },
     revoked: RUN_ROW_SCHEMA.properties.revoked,
     revocationUnreadable: RUN_ROW_SCHEMA.properties.revocationUnreadable,
     programHash: RUN_ROW_SCHEMA.properties.programHash,

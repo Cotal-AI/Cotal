@@ -677,10 +677,16 @@ try {
   for (let attempt = 0; attempt < 60; attempt++) {
     const status = await invokeCommand(d.nc, a.space, d.selected, "run-status", { runId }, { deadlineMs: 5000 });
     assert.equal(status.reply.ok, true);
-    if ((status.reply.data as { status?: { state: string } }).status?.state === "completed") { completed = true; break; }
+    const view = status.reply.data as RunStatusView;
+    if (view.status?.state === "completed") {
+      assert.deepEqual(view.admittedFor, { owner: d.caller.owner, actor: d.caller.actor, uid: d.caller.uid });
+      assert.equal(view.admissionUnreadable, undefined);
+      completed = true;
+      break;
+    }
     await new Promise(resolve => setTimeout(resolve, 100));
   }
-  assert.ok(completed); console.log("PASS actual signerless driver completes harmless run with no locally held account signer or model seat");
+  assert.ok(completed); console.log("PASS actual signerless driver completes the run and its status identifies the admitted caller");
   // Fresh exchange is a new generation, not authority to take over the original reservation.
   const fresh = await dial(); assert.notEqual(fresh.caller.generation, d.caller.generation);
   const freshSameId = prepareKeyedRunSubmission(a.space, fresh.selected, submission.submissionId, source);

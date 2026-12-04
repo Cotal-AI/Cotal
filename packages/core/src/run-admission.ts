@@ -267,9 +267,8 @@ export async function readCancellationAdmission(jsm: JetStreamManager, space: st
   } catch { throw new EpEnvelopeError("unavailable", "run-cancel admission or marker is unreadable"); }
 }
 
-/** The admission a host acts on: the record must exist, match its coordinates, and carry no
- *  revocation marker. Missing, unreadable, malformed, mismatched, or revoked all refuse. */
-export async function readRunAdmission(jsm: JetStreamManager, space: string, endpoint: string, runId: string): Promise<RunAdmissionView> {
+/** Read the immutable admission alone. Its revocation marker is a separate observation. */
+export async function readRunAdmissionRecord(jsm: JetStreamManager, space: string, endpoint: string, runId: string): Promise<RunAdmission> {
   const entry = await readLeader(jsm, space, admissionKey(endpoint, runId));
   if (entry === undefined)
     throw new EpEnvelopeError("permission-denied", `run ${runId} has no admission record on endpoint ${endpoint}; a run with no admission runs no channel effect (SPEC 14.8)`);
@@ -281,6 +280,12 @@ export async function readRunAdmission(jsm: JetStreamManager, space: string, end
   }
   if (admission.space !== space || admission.endpoint !== endpoint || admission.runId !== runId)
     throw new EpEnvelopeError("permission-denied", `run ${runId}'s admission record names other coordinates (${admission.space}/${admission.endpoint}/${admission.runId}); refused (SPEC 14.8)`);
+  return admission;
+}
+
+/** The admission a host acts on, with its current revocation marker. */
+export async function readRunAdmission(jsm: JetStreamManager, space: string, endpoint: string, runId: string): Promise<RunAdmissionView> {
+  const admission = await readRunAdmissionRecord(jsm, space, endpoint, runId);
   // Its own read of the marker, not a call into the display helper below. Sharing one reader was
   // tried and measured: a mutation of the helper's key then breaks every host read too, so the
   // suite dies at `resume` before the cell that grades the table ever runs, and the mutant is

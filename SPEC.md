@@ -8590,6 +8590,12 @@ record held elsewhere refuses before a write unless a marker already exists, in 
 reply reports `not-driven-here` without stopping a local handle. An absent run record, a spec
 without status, and a released run remain distinct from another holder's running attempt.
 
+The closed `run-status` view carries `admittedFor: { owner, actor, uid }` from the run's immutable
+admission, independently of the revocation marker. When the status read is authorized but the
+admission is missing or unreadable, the view MUST carry `admissionUnreadable: string` and omit
+`admittedFor`. This projection does not authorize the read; the signerless issuer still requires
+a readable admission for the admitting-instance check before it issues the run-scoped operator.
+
 The closed `run-status` view also carries optional `revoked: { by, reason }` and
 `revocationUnreadable: string`, with the same meaning as the run list. The marker is read
 independently of the recorded state. A running record with a marker does not prove cessation;

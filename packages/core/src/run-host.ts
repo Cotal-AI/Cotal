@@ -16,6 +16,7 @@ import type { KV } from "@nats-io/kv";
 import type { Extension } from "./registry.js";
 import type { RunSpecValue, RunStatusValue } from "./run-record.js";
 import type { RunAdmissionView } from "./run-admission.js";
+import type { EpCaller } from "./endpoint-subjects.js";
 
 /** The kind every run host registers under. */
 export const RUN_HOST_KIND = "run-host";
@@ -288,6 +289,10 @@ export interface RunStatusView {
   readonly endpoint: string;
   readonly spec: RunSpecValue;
   readonly status?: RunStatusValue;
+  /** The caller triple from the immutable admission, independent of the current driver. */
+  readonly admittedFor?: Readonly<EpCaller>;
+  /** The admission could not be read; the admitted caller is unknown. */
+  readonly admissionUnreadable?: string;
   /** The independently observed marker, not proof that the recorded holder has stopped. */
   readonly revoked?: { readonly by: string; readonly reason: string };
   /** A failed marker read is unknown, not an absent marker or a resumable run. */
