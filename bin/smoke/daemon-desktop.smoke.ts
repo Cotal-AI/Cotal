@@ -1,5 +1,6 @@
 /** Live Linux local-control checks through the actual desktop stdio entry, with an owned daemon. */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -259,11 +260,12 @@ try {
   await runDesktopBridge({ resolveTarget: () => ({ paths }), version, input: Readable.from(['{"op":"status-watch"}\n']),
     output: skewOutput });
   check("status-watch streams the compatible service's actual version", skewFrames[0]?.event === "status" && skewFrames[0]?.result.version === "0.0.0-test-skew");
-  daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", peerUid: (sock) => peerCredentials(sock).uid });
+  const update = { current: "0.0.0-test-skew", automatic: false, failures: 0, lastResult: "fixture" };
+  daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", updateStatus: () => update, updateCheck: async () => update, peerUid: (sock) => peerCredentials(sock).uid });
   daemon.generationPending(version, "The old service cannot activate. Run `cotal daemon restart`.");
   const pending = await request({ op: "status" });
   check("desktop status does not expose a terminal instruction in generation state", !JSON.stringify(pending.result.generation).includes("cotal daemon restart"));
-  for (const op of ["name", "update-settings"] as const) {
+  for (const op of ["name", "update-settings", "update-check"] as const) {
     const reply = await request({ op });
     check(`${op} returns sanitized generation state`, reply.ok && !JSON.stringify(reply.result).includes("cotal daemon restart"));
   }
@@ -276,6 +278,21 @@ try {
   const refreshAcrossUpgrade = await request({ op: "spaces", refresh: true });
   check("catalog refresh is forwarded to the compatible service", refreshAcrossUpgrade.ok === true || refreshAcrossUpgrade.error.code !== "VERSION_MISMATCH");
   await daemon.close(); daemon = undefined;
+
+  daemon = await serveDaemon({ paths, version });
+  daemon.generationPending("1.0.0", "The old service cannot activate. Run `cotal daemon restart`.");
+  mkdirSync(dirname(native.unitPath), { recursive: true, mode: 0o700 });
+  const unit = `[Service]\nExecStart="${process.execPath}" "${join(repo, "bin/cotal.ts")}" daemon serve\n`;
+  writeFileSync(native.unitPath, unit, { mode: 0o600 });
+  const receipt = join(paths.state, "service-unit.json");
+  writeFileSync(receipt, JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath: native.unitPath, unitSha256: createHash("sha256").update(unit).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+  try {
+    const installed = await request({ op: "install" });
+    check("install returns sanitized nested status", installed.ok && installed.result.status.generation?.waiting === "The background service is checking the installed version.");
+  } finally {
+    await daemon.close(); daemon = undefined;
+    rmSync(receipt); rmSync(native.unitPath);
+  }
 
   // Simulate an older pre-status-watch daemon that replies UNKNOWN_OP to status-watch and answers status.
   const lock = holdLifetime(paths.lock);
