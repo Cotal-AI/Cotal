@@ -4603,7 +4603,7 @@
     {
       "path": "packages/workspace/src/chat/static-session.ts",
       "kind": "derived-output",
-      "anchor": "refuseWithoutLiveManager(mesh.space, mesh.server, auth, { space: mesh.space }, purpose)",
+      "anchor": "refuseWithoutLiveManager(mesh.space, mesh.server, auth, { space: mesh.space }, purpose, control.bareUpCommand)",
       "class": "non-render/control",
       "rationale": "Static chat control path: refuses before asking when no live manager answers for the pinned space record (mesh); no presence is rendered."
     },

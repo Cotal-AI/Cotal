@@ -235,10 +235,13 @@ try {
     const retried = cotal(...retry.slice(launcher.length + 1).split(" "));
     check("the printed retry returns JSON without starting the stack's manager", retried.status === 0 && retried.env?.result?.kind === "controller-stack-up" && running("stack-manager") === undefined, shown(retried));
   }
-  const again = cotal("up", "--json");
+  const chat = from(home, "chat", "--space", space, "--stdio", "--name", "fixture-chat");
+  const command = /start the stack's manager with bare `([^`]+)`/.exec(chat.stderr)?.[1];
+  if (chat.status !== 2 || !command || !chat.stderr.includes(root)) throw new Error("missing local Manager recovery for static chat");
+  const again = spawnSync(command, { cwd: root, env, shell: true, encoding: "utf8", timeout: 120_000 });
   const stackManager = running("stack-manager")?.instanceId;
   const stackBroker = running("stack-broker")?.instanceId;
-  check("bare up starts the stack's own manager without saving the refused cap", again.status === 0 && stackManager !== undefined && stackBroker !== undefined && cap() === undefined, shown(again));
+  check("the printed chat recovery starts the stack's own manager without saving the refused cap", again.status === 0 && stackManager !== undefined && stackBroker !== undefined && cap() === undefined, { exit: again.status });
   const sameCap = cotal("up", "--seat-cap", "unlimited", "--json");
   check("explicit unlimited reuses the default-cap manager and broker", sameCap.status === 0 && cap() === undefined
     && running("stack-manager")?.instanceId === stackManager && running("stack-broker")?.instanceId === stackBroker, shown(sameCap));

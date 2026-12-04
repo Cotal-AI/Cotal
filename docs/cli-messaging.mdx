@@ -243,7 +243,7 @@ even if the check fails. For example, `SIGTERM` gives exit 143.
 
 On a static mesh, `chat` checks for a live manager registration before it asks for a session. If
 there is none, it refuses `TARGET_UNAVAILABLE` (exit 2) at once. A manager may still be starting
-or unable to register. If you stopped the local manager, restart it with bare `cotal up`. If a
+or unable to register. For a local stack that can start its manager, run the printed command from the recorded project folder. It works without a global CLI. If a
 registered manager does not answer the initial description request, `chat` refuses with the same code after the deadline. No session was requested. Check `cotal status` using the same space and broker options you used for chat.
 
 A static or user session shows its end time in the banner, and says when it ends a minute before.
