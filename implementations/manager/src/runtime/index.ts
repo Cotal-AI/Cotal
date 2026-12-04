@@ -1,5 +1,6 @@
 import {
   discardLaunchArtifacts,
+  ownedLaunchArtifactDirs,
   reclaimWithChild,
   registry,
   SpawnRefused,
@@ -210,6 +211,7 @@ function ownLaunchArtifacts(runtime: Runtime): Runtime {
     try {
       launch = reclaimWithChild(spec);
     } catch (error) {
+      removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
       throw new SpawnRefused(rejectionText(error));
     }
     let handle: AgentHandle;
