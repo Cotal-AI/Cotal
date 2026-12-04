@@ -101,12 +101,7 @@ function installTerminal(): void {
     }
   } else {
     // Go through main(), including desktop detection, package staging, launcher and PATH setup.
-    const args = [join(repo, "install.sh"), "--no-setup"];
-    if (order === "app-first") {
-      env.COTAL_BIN_DIR = dirname(launcher);
-      args.push("--yes", "--no-modify-path", "--version", appVersion.replace(/^cotal-ai /, ""));
-    }
-    const result = run("/bin/sh", args);
+    const result = run("/bin/sh", [join(repo, "install.sh"), "--no-setup"]);
     console.log(result);
   }
 }
@@ -152,11 +147,55 @@ function assertAppLauncher(): void {
 }
 
 const editedLine = windows ? "\r\n# local edit\r\n" : "\n# local edit\n";
+
+function checkAppFirstInstaller(): void {
+  const version = appVersion.replace(/^cotal-ai /, "");
+  const install = (selected: string, ...args: string[]) => spawnSync("/bin/sh", [join(repo, "install.sh"),
+    "--yes", "--no-setup", "--no-modify-path", "--version", selected, ...args], {
+    cwd, env: { ...env, COTAL_BIN_DIR: dirname(launcher) }, encoding: "utf8", timeout: 180_000,
+  });
+  const output = (result: ReturnType<typeof install>) => `${result.stdout}\n${result.stderr}\n${result.error ?? ""}`;
+  const dryRun = install(version, "--dry-run");
+  assert.equal(dryRun.status, 0, output(dryRun));
+  assert.match(output(dryRun), /Would write a launcher/);
+  assert.ok(!existsSync(dirname(launcher)) && !existsSync(prefix));
+  console.log("app-first: dry run reports the launcher and writes neither launcher directory nor runtime");
+
+  const other = version === "0.0.1" ? "0.0.2" : "0.0.1";
+  const mismatch = install(other);
+  assert.equal(mismatch.status, 1, output(mismatch));
+  assert.ok(output(mismatch).includes(`provides Cotal ${version}, so this installer will not add Cotal ${other} beside it.`));
+  assert.ok(!existsSync(dirname(launcher)) && !existsSync(prefix));
+  console.log("app-first: a mismatched version is refused before writing the launcher or runtime");
+
+  const first = install(version);
+  assert.equal(first.status, 0, output(first));
+  assertAppLauncher();
+  console.log("app-first: the explicit launcher runs the app runtime at the requested version");
+  const original = readFileSync(launcher);
+  const again = install(version);
+  assert.equal(again.status, 0, output(again));
+  assert.deepEqual(readFileSync(launcher), original);
+  console.log("app-first: the second install exits 0 and preserves the launcher bytes");
+
+  for (const [label, bytes] of [["foreign file", Buffer.from("#!/bin/sh\nexit 42\n")],
+    ["hand-edited forwarder", Buffer.concat([original, Buffer.from(editedLine)])]] as const) {
+    writeFileSync(launcher, bytes);
+    const refused = install(version);
+    assert.equal(refused.status, 1, output(refused));
+    assert.match(output(refused), /This computer has two Cotal installations/);
+    assert.deepEqual(readFileSync(launcher), bytes);
+    console.log(`app-first: ${label} is refused and preserved byte for byte`);
+  }
+  writeFileSync(launcher, original);
+}
+
 let edited: Buffer | undefined;
 if (order === "app-first") {
   await installApp();
   assert.equal(terminalCommand(), realpathSync(entry), `app alone runs ${appCommand}`);
-  installTerminal();
+  if (windows) installTerminal();
+  else checkAppFirstInstaller();
 } else {
   installTerminal();
   assert.equal(terminalCommand(), realpathSync(cliEntry), "terminal-only install is runnable");
