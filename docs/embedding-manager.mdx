@@ -76,8 +76,9 @@ wake returns a seat to sleep when the Manager proves no process started or prove
 process it started has exited. For a proved refusal before start, the reply is `DEPENDENCY_UNAVAILABLE`
 with outcome `not-executed`: “`<name>`'s wake did not start;
 `<name>` is still asleep and can be woken again: `<cause>`”. If a custody reservation cannot be cleared,
-the reply says so. The next wake, stop, or same-instance restart retries that clear. If the start may
-have happened and the Manager has no process identity, wake and stop refuse with `OPERATION_UNKNOWN`
+the reply says so. When the broker refuses the clear, an unused reservation can stay on the seat's
+slot until the next wake replaces it; no shipped runtime reserves custody on a wake. If the start
+may have happened and the Manager has no process identity, wake and stop refuse with `OPERATION_UNKNOWN`
 and the reply says custody was kept. The Manager does not start a presence keeper. Recovery from that
 state is tracked in [#12194](https://github.com/Cotal-AI/Cotal/issues/12194).
 
