@@ -80,7 +80,7 @@ export async function readMachineBindings(monitorPort: number, space: string, in
     ["one", "all", "inst"].map(mode => `${spacePrefix(space)}.${rail}.${mode}.${endpointToken("ai.cotal.machine")}.${mode === "inst" ? `${instanceId}.` : ""}${command}.>`)));
   const expected = new Set(subjects);
   const bindings = connections.flatMap(connection => (connection.subscriptions_list_detail ?? [])
-    .filter(row => expected.has(row.subject)).map(row => ({ cid: connection.cid, ...row })));
+    .filter(row => expected.has(row.subject)).map(({ subject, qgroup }) => ({ cid: connection.cid, subject, qgroup })));
   assert.deepEqual([...new Set(bindings.map(row => row.subject))].sort(), subjects.sort(), "machine-service broker bindings disappeared");
   return bindings.sort((left, right) => left.cid - right.cid || left.subject.localeCompare(right.subject));
 }
