@@ -1,5 +1,31 @@
 # @cotal-ai/auth
 
+## 0.194.0
+
+### Patch Changes
+
+- dfc735d: Signing out now reports when a newer login was kept and preserves the daemon's saved account space records. The CLI and desktop explain that the newer sign-in was kept.
+- 40dbfb0: Keep running agents and their hosted Managers connected when the Linux background service activates an installed update or recovers from a crash. Status shows the version of each retained Manager. The desktop app can use compatible controls while an older background service waits for its agents to finish.
+  
+  Signing out on this computer stops its hosted Managers without revoking remote registrations. Explicitly enable the space again to resume hosting after a local sign-out.
+  
+  A slow Linux Manager launch has the same identity wait as the Manager startup budget. If identity arrives after that wait, the daemon can adopt the original unit without another setup command.
+- c6a5438: Manager embeddings can put idle Pi seats to sleep and wake them under the same lifecycle. Sleeping seats keep their name and queued messages across Manager restarts without occupying a live seat slot. User-auth sleep checks the retained root expiry before it touches the seat.
+- Updated dependencies [bd423aa]
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [40dbfb0]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [5ef9fd0]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+- Updated dependencies [2a5e1d9]
+  - @cotal-ai/workspace@0.194.0
+  - @cotal-ai/core@0.194.0
+  - @cotal-ai/lang@0.194.0
+
 ## 0.193.1
 
 ### Patch Changes

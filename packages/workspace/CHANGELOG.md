@@ -1,5 +1,27 @@
 # @cotal-ai/workspace
 
+## 0.194.0
+
+### Patch Changes
+
+- bd423aa: A daemon installed or repaired with `DO_NOT_TRACK=1`, `COTAL_TELEMETRY_DISABLED=1` or `COTAL_TELEMETRY=off` now stays off. The background service starts with its unit's environment and never saw those variables, so it reported at the level in `~/.cotal/telemetry.json`, `regular` by default. The install or repair now records `off` in that file before the service starts. An install without those variables never switches a recorded `off` back on. The unit files are unchanged, so an update does not rewrite or restart the service. `docs/telemetry.mdx` now says which processes the variables reach.
+- 40dbfb0: Keep running agents and their hosted Managers connected when the Linux background service activates an installed update or recovers from a crash. Status shows the version of each retained Manager. The desktop app can use compatible controls while an older background service waits for its agents to finish.
+  
+  Signing out on this computer stops its hosted Managers without revoking remote registrations. Explicitly enable the space again to resume hosting after a local sign-out.
+  
+  A slow Linux Manager launch has the same identity wait as the Manager startup budget. If identity arrives after that wait, the daemon can adopt the original unit without another setup command.
+- 5ef9fd0: On macOS, the background service can update while hosted agents keep running. Managers started by the updated service run in separate LaunchAgents, so they keep their agents and mesh connections when the daemon changes version or recovers from a crash. An update from an occupied legacy service waits for its agents to finish before activating.
+- 2a5e1d9: Connector repair and update on Windows keep the connectors that running agents use. Writes build a separate copy, and cleanup keeps earlier copies whenever their holders cannot be verified.
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+  - @cotal-ai/core@0.194.0
+  - @cotal-ai/owner-session@0.194.0
+
 ## 0.193.1
 
 ### Patch Changes
