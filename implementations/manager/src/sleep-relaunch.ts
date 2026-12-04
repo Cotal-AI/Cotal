@@ -494,8 +494,11 @@ async function spawnWokenProcess(
   try {
     handle = await deps.m["spawnCustodied"](runtime, wakeEntry.name, spec, wakeEntry.launch.cwd, custody);
   } catch (error) {
+    // The start call itself failed, so it returned no process. There is nothing whose exit needs
+    // proving, and the seat goes back to asleep for the next wake or stop. A child that may exist
+    // is the other case: that one keeps refusing until its exit is proved.
     if (error instanceof SpawnRefused) return { ok: false, error: error.message };
-    return { ok: false, code: "OPERATION_UNKNOWN", error: `could not confirm ${wakeEntry.name}'s wake process did not start: ${rejectionText(error)}` };
+    return { ok: false, error: `${wakeEntry.name}'s wake did not start: ${rejectionText(error)}` };
   }
   const idObj = record.agent.identity;
   const managed: ManagedAgent = {

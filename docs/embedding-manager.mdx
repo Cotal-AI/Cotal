@@ -71,8 +71,10 @@ A user-auth seat can sleep only if its authority reports the retained root expir
 hour before that expiry, or earlier if the embedding sets `sleepMaxDurationMs`. The Manager refuses
 sleep before touching the process if it cannot establish the expiry or there are fewer than five
 minutes available. On a local user-auth mesh, the auth service reads the expiry from its existing
-lifecycle registry. On restart, the Manager restores sleeping seats without launching them. An
-interrupted wake keeps the name reserved and starts no keeper while its process may still exist.
+lifecycle registry. On restart, the Manager restores sleeping seats without launching them. A wake
+whose process start fails before it returns a child puts the seat back to sleep and says so in one
+sentence, so the next wake or stop can act. An interrupted wake keeps the name reserved and starts
+no keeper while its process may still exist.
 
 
 ### Signer custody
