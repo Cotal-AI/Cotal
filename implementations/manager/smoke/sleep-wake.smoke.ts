@@ -455,10 +455,15 @@ async function checkFailedCustodyClear(manager: Manager, peer: CotalEndpoint, wo
     const before = JSON.parse(readFileSync(path, "utf8"));
     const result = await refuseWithSlotFault(manager, workspace, space, holders, name, action === "before-placement");
     const slot = await manager["readStaticReconcileSlot"](name);
-    const record = JSON.parse(readFileSync(path, "utf8"));
     const keeper = manager["sleepComponent"].asleep.get(name)?.keeper;
     const after = roster()?.ts ?? 0;
-    const renewed = keeper !== undefined && await until(() => (roster()?.ts ?? 0) > after, 5_000);
+    const heartbeat = keeper !== undefined && await until(() => (roster()?.ts ?? 0) > after, 5_000);
+    const restored = JSON.parse(readFileSync(path, "utf8"));
+    const credential = restored.sleep.keepers?.[0]?.credentialId;
+    await keeper?.["renewCredential"]();
+    const record = JSON.parse(readFileSync(path, "utf8"));
+    const renewed = Boolean(credential && record.sleep.keepers?.length === 1 &&
+      record.sleep.keepers[0].credentialId !== credential);
     const cause = action === "before-placement" ? "could not record the custody reference" : "an interrupted update needs restoration; run `cotal update --self`";
     const error = result.reply.error ?? "";
     const unused = references[1]!;
@@ -469,9 +474,9 @@ async function checkFailedCustodyClear(manager: Manager, peer: CotalEndpoint, wo
       error.includes(`; could not clear ${name}'s refused wake reservation (`) && !/[\r\n]/.test(error) &&
       result.clearAttempts === 2 && result.placement === (action === "before-placement" ? "asleep" : "waking") &&
       result.reachedSource && !result.launched && starts() === 1 && !existsSync(join(root, unused.id)) &&
-      !manager["agents"].has(name) && record.state === "asleep" && record.wakeProcess === undefined && renewed &&
+      !manager["agents"].has(name) && record.state === "asleep" && record.wakeProcess === undefined && heartbeat && renewed &&
       Object.keys(record.sleep).sort().join() === Object.keys(before.sleep).sort().join() && slot?.runtime?.id === unused.id,
-      { ...result, starts: starts(), state: record.state, sleepFields: Object.keys(record.sleep), renewed, runtime: slot?.runtime });
+      { ...result, starts: starts(), state: record.state, sleepFields: Object.keys(record.sleep), heartbeat, renewed, runtime: slot?.runtime });
 
     if (action === "wake") {
       const reply = await manager.wake(name);
