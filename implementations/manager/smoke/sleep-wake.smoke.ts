@@ -40,7 +40,7 @@ import { spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -887,6 +887,138 @@ async function checkWakeAsleepRecordFault(manager: Manager, peer: CotalEndpoint,
   }
 }
 
+function wakeRefusalSays(name: string, cause: string) {
+  return `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`;
+}
+
+async function checkWakeRefusalDiagnostics(manager: Manager, workspace: string, space: string): Promise<void> {
+  const name = "wake-diagnostic";
+  writePersona(workspace, name);
+  const spawned = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  assert.ok(spawned.ok, JSON.stringify(spawned));
+  const slept = await manager.sleep(name);
+  assert.ok(slept.ok, JSON.stringify(slept));
+  try {
+    await checkWakeCause(manager, name);
+    await checkWakeAuthorityUnavailable(manager, name);
+    await checkWakePersonaPreparation(manager, workspace, space, name);
+    await checkWakePersonaRemoval(manager, name);
+  } finally {
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
+async function checkWakeCause(manager: Manager, name: string): Promise<void> {
+  const connector = registry.resolve<Connector>("connector", "pi");
+  const buildLaunch = connector.buildLaunch;
+  const prefix = "first second third ";
+  try {
+    for (const [label, cause, expected] of [
+      ["32a", `first\r\nsecond\x07third\u2028${"x".repeat(350)}`, `${prefix}${"x".repeat(300 - prefix.length)}…`],
+      ["32b", "\t\n\x07", "no cause was reported"],
+    ]) {
+      connector.buildLaunch = function (opts) {
+        if (opts.name === name && !opts.validateOnly) throw new Error(cause);
+        return buildLaunch.call(this, opts);
+      };
+      const reply = await manager.wake(name);
+      check(`Cell ${label}: a proved refusal reports one bounded cause or the empty-cause fallback`,
+        !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+        reply.error === wakeRefusalSays(name, expected), reply);
+    }
+  } finally {
+    connector.buildLaunch = buildLaunch;
+  }
+}
+
+async function checkWakeAuthorityUnavailable(manager: Manager, name: string): Promise<void> {
+  const probe = manager["probeStaticCredential"];
+  const cause = "unreachable";
+  const entry = manager["sleepComponent"].asleep.get(name);
+  assert.ok(entry?.keeper);
+  const keeper = entry.keeper;
+  manager["probeStaticCredential"] = async () => ({ ok: false, reason: cause });
+  try {
+    const reply = await manager.wake(name);
+    check("Cell 33a: unavailable retained authority refuses before touching the keeper",
+      !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+      reply.error === wakeRefusalSays(name, `retained credential for ${name} is not accepted by the current broker (${cause})`) &&
+      entry.keeper === keeper && entry.record.state === "asleep" && !manager["agents"].has(name), reply);
+  } finally {
+    manager["probeStaticCredential"] = probe;
+  }
+}
+
+async function checkWakePersonaPreparation(manager: Manager, workspace: string, space: string, name: string): Promise<void> {
+  const parent = join(workspace, ".cotal", "run", "sleep-wake");
+  const path = join(parent, space);
+  const saved = `${path}.smoke-saved`;
+  mkdirSync(parent, { recursive: true });
+  const existed = existsSync(path);
+  if (existed) renameSync(path, saved);
+  try {
+    writeFileSync(path, "not a directory");
+    const reply = await manager.wake(name);
+    check("Cell 34: a filesystem refusal preparing the wake persona returns a proved refusal",
+      !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+      reply.error === wakeRefusalSays(name, `refusing to write under "${path}": not a directory`) &&
+      readSeatRecord(workspace, space, name)?.state === "asleep" && !manager["agents"].has(name), reply);
+  } finally {
+    rmSync(path, { force: true });
+    if (existed) renameSync(saved, path);
+  }
+}
+
+async function checkWakePersonaRemoval(manager: Manager, name: string): Promise<void> {
+  const connector = registry.resolve<Connector>("connector", "pi");
+  const buildLaunch = connector.buildLaunch;
+  let dir: string | undefined;
+  const cause = "smoke: launch planning refused";
+  connector.buildLaunch = function (opts) {
+    if (opts.name !== name || opts.validateOnly) return buildLaunch.call(this, opts);
+    assert.ok(opts.configPath);
+    dir = dirname(opts.configPath);
+    chmodSync(dirname(dir), 0o500);
+    throw new Error(cause);
+  };
+  try {
+    const reply = await manager.wake(name).catch((error: unknown) => ({ thrown: String(error) }));
+    check("Cell 35: a real persona removal failure preserves the proved refusal",
+      dir !== undefined && existsSync(dir) && "ok" in reply && !reply.ok &&
+      reply.outcome === "not-executed" && reply.error === wakeRefusalSays(name, cause), reply);
+  } finally {
+    connector.buildLaunch = buildLaunch;
+    if (dir !== undefined) {
+      chmodSync(dirname(dir), 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+}
+
+function checkWindowsPtyPreparation(): void {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const runtime = new LegacyPtyRuntime();
+  let reachedConfirmation = false;
+  let refusal: unknown;
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    runtime.spawn("win32-prepare-refusal", {
+      command: "missing-smoke-command.exe", args: [], env: { PATH: "" },
+      get confirm() {
+        reachedConfirmation = true;
+        return " ";
+      },
+    }, scratch);
+  } catch (error) {
+    refusal = error;
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+  check("Cell 36: simulated Win32 command preparation refuses before the runtime can start a process",
+    refusal instanceof SpawnRefused && refusal.message === "could not resolve or prepare the terminal command" && !reachedConfirmation,
+    { refusal: String(refusal), reachedConfirmation });
+}
+
 function findPiSessionFile(homeDir: string, sessionId: string): string | undefined {
   const sessionsRoot = join(homeDir, ".pi", "agent", "sessions");
   if (!existsSync(sessionsRoot)) return undefined;
@@ -1162,11 +1294,17 @@ try {
 
     // Addendum 1 check on wake: if eviction fails for non-expired keeper, wake must fail closed and stay asleep!
     allowEviction = false;
-    const blockedWake = await mgr.wake("sleeper-a");
-    check("Addendum 1a: Wake fails closed and keeps seat asleep when non-expired keeper eviction is not verified",
-      blockedWake?.ok === false && readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep",
-      blockedWake);
-    allowEviction = true;
+    try {
+      const blockedWake = await mgr.wake("sleeper-a");
+      check("Addendum 1a: Wake fails closed and keeps seat asleep when non-expired keeper eviction is not verified",
+        !blockedWake.ok && readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep", blockedWake);
+      check("Cell 37: a returned keeper-fence refusal reports the cause and no start",
+        !blockedWake.ok && blockedWake.code === "DEPENDENCY_UNAVAILABLE" && blockedWake.outcome === "not-executed" &&
+        blockedWake.error === wakeRefusalSays("sleeper-a",
+          "could not fence the presence keeper (the delivery daemon refused the family eviction: smoke: simulated eviction failure)"), blockedWake);
+    } finally {
+      allowEviction = true;
+    }
 
     const fenceName = "wake-fence-record";
     await prepareWakeFaultSleeper(mgr, peerA, staticWs, fenceName, false);
@@ -1640,6 +1778,9 @@ try {
 
     const clearFaultBoot = await checkWakeRefusals(mgr, peerA, staticWs, staticSpace);
 
+    await checkWakeRefusalDiagnostics(mgr, staticWs, staticSpace);
+    checkWindowsPtyPreparation();
+
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
     await checkRefusedWakeDoesNotRetry(mgr, peerA, staticWs, sandboxHome);
     await checkWakeAsleepRecordFault(mgr, peerA, staticWs, staticSpace);
@@ -2048,6 +2189,26 @@ try {
         wakeBySleep?.ok === true && (wakeBySleep.data as { wakeBy?: number } | undefined)?.wakeBy === targetRootExp - 3_600_000,
         wakeBySleep);
 
+      const retainedAuthority = userMgr.remote.validateRetainedAgent;
+      const unavailable = "smoke: retained authority temporarily unavailable";
+      userMgr.remote.validateRetainedAgent = async (input) => {
+        if (input.actor === "user_wakeby") throw new Error(unavailable);
+        return retainedAuthority(input);
+      };
+      try {
+        const reply = await userMgr.manager.wake("user_wakeby", {
+          caller: principalKey(owner, "launcher").key,
+          admin: false,
+          epCaller: { owner, actor: "launcher", uid: epCaller.uid },
+        });
+        check("Cell 33b: unavailable user authority leaves the seat asleep",
+          !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+          reply.error === wakeRefusalSays("user_wakeby", `retained user principal ${owner}.user_wakeby could not be reused: ${unavailable}`) &&
+          readSeatRecord(userRoot, acc.space, "user_wakeby")?.state === "asleep" && !userMgr.manager["agents"].has("user_wakeby"), reply);
+      } finally {
+        userMgr.remote.validateRetainedAgent = retainedAuthority;
+      }
+
       // Move persisted wakeBy into the past (simulating sleeping past wakeBy) and attempt wake
       const wakeByRecordPath = seatRecordPath(userRoot, acc.space, "user_wakeby");
       if (existsSync(wakeByRecordPath)) {
@@ -2142,7 +2303,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 
 // 55 baseline + 9 refusals/ambiguity (22) + 12 launch refusals (23–26) + 12 custody clears (27)
 // + 2 handle faults (28) + 4 wake faults (29) + 4 mixed artifact checks (30–31) + 1 shutdown.
-const EXPECTED_CHECKS = 94;
+const EXPECTED_CHECKS = 102;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
