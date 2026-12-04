@@ -579,15 +579,14 @@ export class ManagerSleep {
       now,
     );
     if (!relaunched.ok) {
+      const { refusedWake, ...reply } = relaunched;
       if (!this.m["agents"].has(name) && relaunched.code !== "OPERATION_UNKNOWN") {
-        await this.restartKeeperAfterFailedWake(entry, relaunched.code === "DEPENDENCY_UNAVAILABLE" ? relaunched.refusedWakeCustody : undefined);
+        await this.restartKeeperAfterFailedWake(entry, refusedWake?.reference);
         if (entry.record.state !== "asleep") {
           return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as asleep after its failed wake; custody was kept` };
         }
       }
-      if (relaunched.code !== "DEPENDENCY_UNAVAILABLE") return relaunched;
-      const { refusedWakeCustody: _reserved, ...reply } = relaunched;
-      return reply;
+      return refusedWake ? { ...reply, error: `${reply.error}; ${refusedWake.error}` } : reply;
     }
     const managed = this.m["agents"].get(name)!;
     try {
