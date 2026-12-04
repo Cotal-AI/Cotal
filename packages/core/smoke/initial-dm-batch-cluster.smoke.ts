@@ -1,4 +1,4 @@
-/** Run with pnpm exec tsx packages/core/smoke/initial-dm-batch-cluster.smoke.ts. */
+/** Run with pnpm smoke:initial-dm-batch-cluster. */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -11,7 +11,7 @@ import { createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOn
 import { CotalEndpoint, DEV_OWNER, dmDurable, dmStream, mintLifecycleUid, type CotalMessage, type Delivery } from "../src/index.js";
 import { dmDurableConfig, spaceMessageStreamConfigs } from "../src/streams.js";
 
-const { check, finish } = createSuite();
+const { check, finish, passed, failed } = createSuite();
 const root = await mkdtemp(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const brokers: ChildProcess[] = [];
 const releases: Array<() => void> = [];
@@ -352,4 +352,5 @@ try {
   for (const release of releases) release();
   await rm(root, { recursive: true, force: true });
 }
+assert.equal(passed() + failed(), 8, "initial-dm-batch-cluster check count");
 finish();
