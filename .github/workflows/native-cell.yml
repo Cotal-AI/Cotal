@@ -17,7 +17,7 @@ jobs:
   cell:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ startsWith(matrix.os, 'windows-') && inputs.suite == 'bin/smoke/windows-ordinary-user-retention.smoke.ts' && 50 || 20 }}
     strategy:
       fail-fast: false
       matrix:

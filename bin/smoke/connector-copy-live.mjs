@@ -286,12 +286,14 @@ async function upgradeCell(verdict) {
       return active;
     };
     const original = await open("original", registry.before, true);
+    console.log(`${new Date().toISOString()} START seat spawn`);
     const old = await original.seat("first_seat");
     console.log(`Original seat PID ${original.report("first_seat")?.pid}, root ${old}`);
     check("repair: original seat starts from the original selection", old === original.selected(), old);
     damageClaude(original);
     const treeBefore = tree(join(old, "extensions"));
     const beforeRepair = original.report("first_seat");
+    console.log(`${new Date().toISOString()} START Repair`);
     const repairStarted = performance.now();
     const repair = await call(entry, original.root, { ...env, COTAL_CONNECTOR_COPY_TIMING: "1" }, ["ext", "seed", "--repair"]);
     const afterRepair = Math.max(Date.now(), original.report("first_seat")?.t ?? 0);
@@ -316,6 +318,7 @@ async function upgradeCell(verdict) {
       { manager: repairedManager, name: "after_repair_fresh_manager", root: repaired },
     ].map(seat => ({ ...seat, before: seat.manager.report(seat.name) }));
     const repairedBefore = tree(join(repaired, "extensions"));
+    console.log(`${new Date().toISOString()} START update`);
     const update = await call(entry, original.root, env, ["update", "--self", "--space", original.space], true);
     const occupied = seats.map(seat => ({ ...seat, after: Math.max(Date.now(), seat.manager.report(seat.name)?.t ?? 0) }));
     const shown = await call(entry, original.root, env, ["--version"]);
