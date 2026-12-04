@@ -1032,6 +1032,15 @@ function isExplicitDocsHelp(registry: Registry, builtin: Command | undefined, wa
     && metadataPositionals(builtin, words).positionals[0]?.value === "docs";
 }
 
+async function refuseExtensionLoad(cmd: Command, e: unknown, rest: string[]): Promise<never> {
+  const why = displayRemedy((e as Error).message);
+  stderrLine("✗ ", why, c.red);
+  const status = await acpLoadFailure((cmd as Command & { extension?: string }).extension, e, rest, why) ?? 1;
+  // The local text can name the extension folder, so the intake gets the class and a fixed line.
+  if (status !== 0) recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed extension that provides this command could not be loaded");
+  process.exit(status);
+}
+
 async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptions, scope: OperationScope): Promise<void> {
   const startedAt = Date.now();
   const { leading, original, word, args } = leadingInvocation(argv);
@@ -1174,12 +1183,7 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     try {
       cmd = await materializeExtensionCommand(cmd);
     } catch (e) {
-      const why = displayRemedy((e as Error).message);
-      stderrLine("✗ ", why, c.red);
-      const status = await acpLoadFailure((cmd as Command & { extension?: string }).extension, e, rest, why) ?? 1;
-      // The local text can name the extension folder, so the intake gets the class and a fixed line.
-      if (status !== 0) recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed extension that provides this command could not be loaded");
-      process.exit(status);
+      return refuseExtensionLoad(cmd, e, rest);
     }
     parsed = parseOrExit(cmd, rest);
   }
