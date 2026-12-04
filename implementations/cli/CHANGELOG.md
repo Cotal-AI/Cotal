@@ -1,5 +1,28 @@
 # @cotal-ai/cli
 
+## 0.194.0
+
+### Patch Changes
+
+- 5ebe3da: When the built-in connector reconcile that runs before a command refuses, a command without structured output, such as `cotal ext remove` or `cotal ext add`, now records the refusal in its usage event. It records the class and outcome that a structured command such as `cotal space` already reports. It used to arrive as a bare exit 1 with no code. The local message and exit status are unchanged.
+- 2a5e1d9: Connector repair and update on Windows keep the connectors that running agents use. Writes build a separate copy, and cleanup keeps earlier copies whenever their holders cannot be verified.
+- e5d1b10: On Windows, an update on a busy computer no longer refuses with "Windows process inspection could not list the process table". Before it updates, Cotal lists the running processes through Windows PowerShell to find Managers it must keep, and it gave that listing 15 seconds. PowerShell can take longer than that to start when the computer is busy. The limit is now 60 seconds.
+- Updated dependencies [bd423aa]
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [40dbfb0]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [5ef9fd0]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+- Updated dependencies [2a5e1d9]
+  - @cotal-ai/workspace@0.194.0
+  - @cotal-ai/core@0.194.0
+  - @cotal-ai/owner-session@0.194.0
+  - @cotal-ai/seat@0.194.0
+
 ## 0.193.1
 
 ### Patch Changes
