@@ -6,10 +6,8 @@ export const retainedManagerNode = (root: string): string => join(root, process.
 
 export function retainedManagerRuntime(source: string, entry: string, logicalEntry: string | undefined, independent: boolean, appRuntime: boolean, retain: (source: string, logicalEntry?: string) => Promise<string>): Promise<{ node: string; entry: string }> | undefined {
   if (independent && usesLinkedLinuxRuntime()) return;
-  if (appRuntime && (independent || process.platform === "darwin" || process.platform === "linux")) {
-    return retain(source).then(root => ({ node: retainedManagerNode(root), entry: join(root, "runtime", "dist", "cotal.js") }));
-  }
-  if (!appRuntime && independent && (logicalEntry || process.platform === "win32")) {
+  const retainDesktop = appRuntime && (independent || process.platform === "darwin" || process.platform === "linux");
+  if (retainDesktop || (!appRuntime && independent && (logicalEntry || process.platform === "win32"))) {
     return retain(source, logicalEntry ?? entry).then(launcher => ({ node: retainedManagerNode(dirname(launcher)), entry: launcher }));
   }
 }

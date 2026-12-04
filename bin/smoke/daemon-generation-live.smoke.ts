@@ -1,8 +1,9 @@
 /** CI acceptance for copied-install generation changes and guarded manual update admission. */
 import { spawn, spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -10,11 +11,13 @@ import { Worker } from "node:worker_threads";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { releaseWatcherActivation, waitForLegacySeats } from "../daemon/update-watcher-admission.js";
 
-if (process.platform !== "linux") skipSuite("daemon-generation-live: Linux only");
+const args = process.argv.slice(2);
+const connectorsOnly = args.includes("--retained-app-connectors-only");
+if (process.platform !== "linux" && !(process.platform === "darwin" && connectorsOnly)) skipSuite("daemon-generation-live: Linux only outside the retained app connector cell");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 // All copies stay under this suite's private TMPDIR. The invoking lane owns cleanup once no
 // process can enter them. Never merge artifact assembly into an existing install.
-const root = mkdtempSync(join(tmpdir(), "daemon-generation-ci-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "daemon-generation-ci-")));
 const fixture = join(root, "packages");
 async function run(args: string[], env = process.env, cpuQuota?: string): Promise<void> {
   const child = cpuQuota
@@ -23,7 +26,69 @@ async function run(args: string[], env = process.env, cpuQuota?: string): Promis
   const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("exit", resolve); });
   if (code !== 0) throw new Error(`generation acceptance subprocess exited ${code}`);
 }
-const args = process.argv.slice(2);
+/** Use the production launch decision, retention worker and bootstrap to resolve a copied app's connectors. */
+async function checkRetainedAppConnectors(): Promise<void> {
+  const home = join(root, "connector-home");
+  const config = join(root, "connector-config");
+  mkdirSync(join(home, "daemon"), { recursive: true, mode: 0o700 });
+  const workspace = pathToFileURL(join(repo, "packages/workspace/dist/index.js")).href;
+  const observe = `const { connectorConfigDir } = await import(${JSON.stringify(workspace)}); console.log(connectorConfigDir());\n`;
+  const install = (name: string, version: string): { runtime: string; entry: string; selection: string } => {
+    const runtime = join(root, name);
+    mkdirSync(join(runtime, "dist"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(runtime, "package.json"), JSON.stringify({ name: "cotal-ai", type: "module", version, bin: { cotal: "./dist/cotal.js" } }));
+    const entry = join(runtime, "dist", "cotal.js");
+    copyFileSync(join(repo, "bin/dist/cotal.js"), entry);
+    writeFileSync(join(runtime, "dist", "cotal-program.js"), observe);
+    const key = createHash("sha256").update(entry).digest("hex");
+    const set = join(config, "cotal", "installs", key, "sets", version);
+    const selection = join(set, "cotal");
+    mkdirSync(join(selection, "extensions"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(selection, "extensions", "extensions.json"), '{"extensions":[]}');
+    writeFileSync(join(set, "selection.json"), JSON.stringify({ v: 1, entry, version, root: selection }), { mode: 0o600 });
+    return { runtime, entry, selection };
+  };
+  const old = install("connector-cli", "0.192.0");
+  const app = install("connector-app", "0.195.0");
+  writeFileSync(join(app.runtime, "desktop-runtime.json"), "{}");
+  // Match a packaged app's Node permissions regardless of the CI runner's tool-cache mode.
+  const appNode = join(root, "app-node");
+  copyFileSync(process.execPath, appNode);
+  chmodSync(appNode, 0o700);
+  mkdirSync(join(config, "cotal", "extensions"), { mode: 0o700 });
+  const invoke = (node: string, entry: string) => {
+    const child = spawnSync(node, [entry], { env: { ...process.env, XDG_CONFIG_HOME: config }, encoding: "utf8", timeout: 15_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    return child.stdout.trim();
+  };
+  assert.equal(invoke(process.execPath, old.entry), old.selection);
+  assert.equal(invoke(process.execPath, app.entry), app.selection);
+  const { retainedManagerRuntime } = await import("../daemon/manager-runtime-node.js");
+  const launch = await retainedManagerRuntime(app.runtime, app.entry, app.entry, process.platform === "darwin", true, async (source, logicalEntry) => {
+    const worker = pathToFileURL(join(repo, "bin/dist/daemon/manager-runtime-worker.js")).href;
+    const child = spawnSync(appNode, ["--input-type=module", "-e", `
+      import { once } from "node:events";
+      import { Worker } from "node:worker_threads";
+      const [url, data] = process.argv.slice(1);
+      const [path] = await once(new Worker(new URL(url), { execArgv: [], workerData: JSON.parse(data) }), "message");
+      console.log(path);
+    `, worker, JSON.stringify({ home, source, logicalEntry })], { encoding: "utf8", timeout: 30_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    return child.stdout.trim();
+  });
+  assert.ok(launch);
+  assert.equal(invoke(launch.node, launch.entry), app.selection, "the retained hosted Manager uses the app's selected connector set");
+  console.log("daemon-generation-live: copied app Manager uses the app's own connector set");
+}
+
+if (connectorsOnly) {
+  try { await checkRetainedAppConnectors(); }
+  finally { rmSync(root, { recursive: true, force: true }); }
+  process.exit(0);
+}
+
 if (args.length === 0 || args.includes("--runtime-owner-only")) {
   const cases = [
     { name: "installed CLI", node: join(root, "installed", "bin", "node"), installedCli: true, accepts: true },
@@ -173,7 +238,11 @@ if (args.length === 0 || args.includes("--runtime-copy-only")) {
   const child = spawnSync(node, [join(repo, "node_modules/tsx/dist/cli.mjs"), fileURLToPath(import.meta.url), "--runtime-copy-node"], { stdio: "inherit", timeout: 60_000 });
   assert.ifError(child.error);
   assert.equal(child.status, 0, "group- and other-writable Node must support private Manager runtime retention");
-  if (args.includes("--runtime-copy-only")) process.exit(0);
+  if (args.includes("--runtime-copy-only")) {
+    try { await checkRetainedAppConnectors(); }
+    finally { rmSync(root, { recursive: true, force: true }); }
+    process.exit(0);
+  }
 }
 if (args.length === 0 || args.includes("--retain-hosted-repro") || args.includes("--runtime-copy-node")) {
   const home = join(root, "copy-home"), source = join(root, "copy-source");
