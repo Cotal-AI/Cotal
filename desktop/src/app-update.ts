@@ -1,7 +1,7 @@
 import { agentInventory } from "./agents";
 import { launchReady, TEMPORARY_COPY } from "./model";
 
-export type AppUpdatePhase = "unconfigured" | "idle" | "checking" | "current" | "available" | "downloading" | "ready" | "preparing" | "failed" | "installing";
+export type AppUpdatePhase = "unconfigured" | "idle" | "checking" | "current" | "available" | "downloading" | "download-failed" | "ready" | "preparing" | "failed" | "installing";
 export interface AppUpdate {
   phase: AppUpdatePhase;
   version?: string;
@@ -86,7 +86,7 @@ export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
 /** Only native manifest results supply a candidate. Registry availability cannot authorize installation. */
 export function appUpdateSummary(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
   const summary = appUpdateResult(state, automatic);
-  return automatic === "unreadable" && !["checking", "downloading", "installing", "unconfigured"].includes(state.phase)
+  return automatic === "unreadable" && !["checking", "downloading", "download-failed", "installing", "unconfigured"].includes(state.phase)
     ? `${summary} Could not read the automatic update preference.`
     : summary;
 }
@@ -98,7 +98,7 @@ function appUpdateResult(state: AppUpdate, automatic: AutomaticUpdatePreference)
       : `${updatePhaseSummary(state, automatic)} ${message}`;
   }
   const message = updatePhaseSummary(state, automatic);
-  return state.reason && state.phase !== "failed" && state.phase !== "unconfigured" ? `${message} ${state.reason}` : message;
+  return state.reason && !["failed", "download-failed", "unconfigured"].includes(state.phase) ? `${message} ${state.reason}` : message;
 }
 function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreference): string {
   switch (state.phase) {
@@ -107,8 +107,9 @@ function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreferen
     case "checking": return "Checking for desktop updates…";
     case "current": return automatic === false ? "Automatic updates are off. You are up to date." : "You are up to date.";
     case "installing": return `Installing Cotal ${state.version} and restarting…`;
-    case "available": return `Version ${state.version} is available.${state.reason ? "" : automatic === true ? " Restart to update, or close the window to update automatically." : `${automatic === false ? " Automatic updates are off." : ""} Choose Restart to update.`}`;
+    case "available": return `Version ${state.version} is available.${state.reason ? "" : automatic === true ? " Download update, or close the window to update automatically." : `${automatic === false ? " Automatic updates are off." : ""} Choose Download update.`}`;
     case "downloading": return `Downloading Cotal ${state.version}${state.total ? ` (${Math.min(100, Math.floor((state.downloaded ?? 0) / state.total * 100))}%)` : ""}…`;
+    case "download-failed": return state.reason ?? "The download was interrupted.";
     case "ready": return `Cotal ${state.version} is downloaded and verified.${state.reason ? "" : automatic === true ? " Restart to update, or close the window to update automatically." : " Choose Restart to update."}`;
     case "preparing": return "The newest release is still being prepared.";
     case "failed": return `Desktop update failed: ${state.reason ?? "Unknown failure"}. It will retry at the next check.`;
@@ -117,7 +118,7 @@ function updatePhaseSummary(state: AppUpdate, automatic: AutomaticUpdatePreferen
 
 /** A publication gap retains the previous candidate without adding a new main-view notice. */
 export function appUpdateNotice(state: AppUpdate, dismissed?: string): string | undefined {
-  return state.version && state.version !== dismissed && ["available", "downloading", "ready", "preparing", "failed"].includes(state.phase) ? state.version : undefined;
+  return state.version && state.version !== dismissed && ["available", "downloading", "download-failed", "ready", "preparing", "failed"].includes(state.phase) ? state.version : undefined;
 }
 
 export function renderAppUpdate(node: HTMLElement, state: AppUpdate, automatic: AutomaticUpdatePreference): void {

@@ -240,10 +240,11 @@ A macOS or Windows build without an updater key checks GitHub Releases at launch
 runs, even when the background service is stopped. **Download update** opens the installer for this
 computer. Settings keeps **Notify me about updates** and **Check now**. Configured macOS and Windows builds
 request the manifest again on **Check now** rather than using the automatic daily cache.
-They download and replace the installation only before a window appears, with all windows hidden,
-or after **Restart to update**. Sign-in, setup and connection operations hold that work back.
-Turning off **Install updates automatically** does not remove **Restart to update**. If you
-opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
+Choose **Download update** to download while the window is open. If the connection drops
+or stops sending data for 30 seconds, choose **Retry download**. Once Cotal verifies the download,
+choose **Restart to update**. These buttons also work with **Install updates automatically** off.
+Automatic updates still run with all windows hidden. Sign-in, setup and connection operations hold
+that work back. If you opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
 The app relaunches after replacement, then waits for the target background service and ready
 inventories before reporting success. Linux deb/rpm builds still use the [package installer](computers.mdx).
 There is no automatic rollback.
