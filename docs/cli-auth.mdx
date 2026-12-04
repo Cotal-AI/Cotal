@@ -445,7 +445,8 @@ the next connect with no restart, and evicts the principal's live connections. I
 takes no `--yes`, because a later grant gives the actor access again under a new lifecycle. It reports
 `verified gone` only when the delivery daemon's eviction result names the principal and shows a
 complete scan with no connection left; any other result prints `live-connection eviction INCOMPLETE`
-with its counts, or with the reason the result was not accepted. The spawn path writes managed-agent
+with its counts, or with the reason the result was not accepted. A broker connection-list error
+or a missing connection list leaves the scan incomplete. The spawn path writes managed-agent
 rows separately from interactive rows. `cotal actor grant` and `cotal auth grant` cannot replace a
 managed grant. Choose an unused actor name for the interactive grant.
 `actor revoke` and `auth revoke` leave managed grants unchanged
