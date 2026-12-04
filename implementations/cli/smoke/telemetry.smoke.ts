@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, authDir, CommandFailure, maintenancePaths, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
@@ -1429,6 +1429,29 @@ for (const { level, extra, name } of [
   const minimal = await s.run(["version"], { COTAL_TELEMETRY: "minimal" });
   await settled();
   check("minimal sends no account field", minimal.sent.length === 1 && !("account" in (minimal.sent[0] ?? {})), keysOf(minimal.sent[0]));
+}
+
+// ---- a daemon install or repair records an environment opt-out for the service it starts ----
+if (process.platform !== "win32") {
+  const home = mkdtempSync(join(tmpdir(), "cotal-telemetry-record-"));
+  homes.push(home);
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const file = join(home, ".cotal", "telemetry.json");
+    const level = () => existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Body).level : undefined;
+    const none = recordEnvironmentOptOut({}), minimal = recordEnvironmentOptOut({ COTAL_TELEMETRY: "minimal" });
+    check("an install without an opt-out records nothing and creates no settings file", !none && !minimal && !existsSync(file), { none, minimal });
+    const recorded = recordEnvironmentOptOut({ DO_NOT_TRACK: "1" });
+    check("an install with DO_NOT_TRACK records off before the service starts", recorded && level() === "off", level());
+    const again = recordEnvironmentOptOut({ COTAL_TELEMETRY: "off" }), later = recordEnvironmentOptOut({ COTAL_TELEMETRY: "regular" });
+    check("a recorded off is neither rewritten nor switched back on by a later install", !again && !later && level() === "off", { again, later, level: level() });
+    writeFileSync(file, `${JSON.stringify({ ...(JSON.parse(readFileSync(file, "utf8")) as Body), level: "regular" })}\n`, { mode: 0o600 });
+    const disabled = recordEnvironmentOptOut({ COTAL_TELEMETRY_DISABLED: "1" });
+    check("an install with COTAL_TELEMETRY_DISABLED turns a recorded regular off", disabled && level() === "off", level());
+  } finally {
+    process.env.HOME = saved;
+  }
 }
 
 finish();

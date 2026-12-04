@@ -35,12 +35,19 @@ environment forces `off`, `cotal telemetry <level>` saves nothing and creates no
 `no-op` with an `ENVIRONMENT_OPT_OUT` warning. Otherwise `cotal telemetry <level>` is a `no-op` only
 when the file already holds that level, so the run that creates the file reports `ok`.
 
-These variables, `COTAL_TELEMETRY_URL` and `CI` reach the processes Cotal starts from the environment
-that sets them: the daemons, the services `cotal service start` launches and the agents a manager
-spawns. A `cotal` command one of them runs therefore reports, or stays off, as the command that
-started it would. A seat a running manager launches carries the manager's environment, not that of
-the `cotal spawn` that asked for it, and a service your login starts after `cotal service install`
-carries its unit's. `cotal telemetry off` is in the file every one of them reads.
+These variables, `COTAL_TELEMETRY_URL` and `CI` apply to the process they are set for and to the
+processes it starts: the services `cotal service start` launches and the agents a manager spawns.
+A `cotal` command one of them runs therefore reports, or stays off, as the command that started it
+would. A seat a running manager launches carries the manager's environment, not that of the
+`cotal spawn` that asked for it.
+
+A background service that your login or the system starts carries its unit's environment instead.
+That covers the daemon after `cotal daemon install` or setup, and a service after
+`cotal service install`. Such a service, and everything it starts, follows the level in the settings
+file. A daemon install or repair that runs with `DO_NOT_TRACK=1`, `COTAL_TELEMETRY_DISABLED=1` or
+`COTAL_TELEMETRY=off` records `off` in that file before the service starts, creating the file if
+needed. An install without those variables never switches a recorded `off` back on.
+`cotal telemetry off` records the same setting.
 
 The settings live in the OS user's own Cotal directory, `~/.cotal/telemetry.json`
 (`%LOCALAPPDATA%\Cotal\telemetry.json` on Windows), mode `0600`: the level, a random install id
