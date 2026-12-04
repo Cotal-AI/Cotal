@@ -239,7 +239,7 @@ export class AgentApps {
       const detail = refusalDetail(error);
       if (replace) {
         const message = error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED"
-          ? refusalMessage(error) : "Choose Check again to see whether the Codex update finished.";
+          ? refusalMessage(error) : "Cotal couldn’t confirm whether the Codex update finished.";
         this.activity.set(name, { kind: "update-failed", message, detail });
         this.host.announce(message);
       } else if (name === "codex" && this.host.platform() === "win32" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_REQUIRED") {
