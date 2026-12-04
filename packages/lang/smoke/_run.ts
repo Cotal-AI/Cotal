@@ -19,6 +19,7 @@ const FILES = [
   "dispatch-failure",
   "fuel",
   "dryrun",
+  "outline",
   "examples",
   "options",
   "notify-fact",

@@ -298,6 +298,12 @@ export interface RunStatusView {
   /** Why the recorded program could not be read or parsed. The view then carries no `programHash`,
    *  and the run's program identity is unknown, not absent. */
   readonly programUnreadable?: string;
+  /** On a read that asks for it: every step the recorded program's source writes, as the language's
+   *  own outline rows, opaque here. Absent for a run with no readable recorded program. */
+  readonly outline?: readonly object[];
+  /** Why the recorded program has no outline on this host, which read it but refuses to parse it.
+   *  The view then carries no `outline`, and what the program writes is unknown, not nothing. */
+  readonly outlineUnreadable?: string;
   readonly journal: RunJournalRow[];
   /** On a paged read, the journal's row count; `journal` then holds the rows from the requested
    *  offset that fit in one reply. */
@@ -346,7 +352,7 @@ export interface RunHost extends Extension {
   /** The run's record plus its journal view, or undefined when no run record exists. The replay
    *  rides a durable named by `takeoverId`, the one the caller's credential row pins. With
    *  `journal`, the view holds one page of the journal, measured by `context`. */
-  status(planes: RunHostPlanes, req: { readonly endpoint: string; readonly runId: string; readonly takeoverId: string; readonly journal?: RunJournalPageRequest }, context?: RunJournalPageContext): Promise<RunStatusView | undefined>;
+  status(planes: RunHostPlanes, req: { readonly endpoint: string; readonly runId: string; readonly takeoverId: string; readonly journal?: RunJournalPageRequest; readonly outline?: boolean }, context?: RunJournalPageContext): Promise<RunStatusView | undefined>;
   /** Every run recorded on `endpoint`, or on every endpoint when none is named. */
   list(planes: RunHostPlanes, req: { readonly endpoint?: string }): Promise<RunListRow[]>;
   /** Bounded diagnostic pages, when supported. Never emulate with a full list followed by slicing. */
