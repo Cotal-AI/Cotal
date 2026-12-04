@@ -5965,7 +5965,10 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               for (;;) {
                 const attempt = JSON.parse(readFileSync(join(home, "update-attempt.json"), "utf8"));
                 assert.doesNotMatch(attempt.result, /waiting for idle Managers/, "scheduled updates must not wait for occupied independent Managers");
-                if (attempt.result === "updated to 0.151.3" || attempt.result === "updating to 0.151.3" && !realManagerUnits) break;
+                if (attempt.result === "updated to 0.151.3" || (attempt.result === "updating to 0.151.3" && !realManagerUnits)) {
+                  console.log(`RH automatic scheduler persisted result: ${attempt.result}`);
+                  break;
+                }
                 assert.ok(Date.now() < deadline || realManagerUnits && Date.now() < deadline + 240_000, `automatic update did not advance: ${attempt.result}`);
                 await sleep(250);
               }
@@ -6029,7 +6032,9 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:after"), `${previous.pid}:retain-hosted:after`);
             assert.deepEqual(await lease(), leaseBefore);
             assert.equal(readFileSync(join(root, "seat-processes.log"), "utf8"), `start ${previous.pid}\n`, "the seat must neither relaunch nor disconnect");
-            check("RH installed daemon activates B with the same answering Manager and seat", true);
+            check(retainedAutoUpdate
+              ? "RH scheduled update activates B with the same Manager, seat and mesh lease"
+              : "RH installed daemon activates B with the same answering Manager and seat", true);
             if (retainedWithdrawal) {
               const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
               writeFileSync(`${intent}.withdrawn`, JSON.stringify({ v: 1, space: ON }), { mode: 0o600 });
