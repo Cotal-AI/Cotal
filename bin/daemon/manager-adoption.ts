@@ -1,11 +1,19 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { spaceSegment } from "@cotal-ai/workspace";
 import type { DaemonPaths } from "./endpoint.js";
-import { readManagerCleanup } from "./manager-cleanup.js";
+import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
 import { assertManagerUserService, findManagerUnit, ManagerUnit } from "./manager-unit.js";
 
 export const withdrawalFile = (intent: string) => `${intent}.withdrawn`;
+export const daemonManagerIntentFile = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager-host.json");
+
+export function clearCompletedLocalWithdrawal(home: string, space: string): void {
+  const intent = daemonManagerIntentFile(space, home);
+  if (withdrawalOptions(intent, space)?.local && !existsSync(intent) && !existsSync(managerCleanupFile(home, space))) rmSync(withdrawalFile(intent), { force: true });
+}
 
 export function recordManagerWithdrawal(intent: string, space: string, local: boolean): void {
   const saved = withdrawalOptions(intent, space);

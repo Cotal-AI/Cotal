@@ -35,6 +35,7 @@ import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSe
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
+import { clearCompletedLocalWithdrawal } from "./manager-adoption.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
@@ -403,7 +404,10 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         }));
       };
       if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-        managerResult(() => req.op === "manager-start" ? managers.start(req.space) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
+        managerResult(() => req.op === "manager-start" ? reconciler.serial(() => {
+          clearCompletedLocalWithdrawal(machineHome, req.space);
+          return managers.start(req.space);
+        }) : req.op === "manager-repair-cleanup" ? managers.repairCleanup(req.space) : managers.refresh(req.space));
         return;
       }
       if (req.op === "managers-stop" || req.op === "connectors-repair") {

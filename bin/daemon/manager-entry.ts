@@ -10,6 +10,7 @@ import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
 import { logManagerUnit } from "./manager-unit-log.js";
+import { daemonManagerIntentFile, withdrawalOptions } from "./manager-adoption.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
 function report(frame: object): void {
@@ -45,7 +46,9 @@ const command: Command = {
     if (!authority) throw new CommandFailure("refused", "UNSUPPORTED", "the auth provider does not support hosted Manager authority");
     const unit = typeof supervised === "string" && typeof args.values.space === "string" ? await serveManagerUnit(home, args.values.space,
       args.values["explicit-daemon-home"] === true ? daemonPathsFor(home) : daemonPaths(process.env, home), expected, supervised) : undefined;
-    const control = unit ?? { send: report, receive: (handler: (frame: unknown) => void) => { process.on("message", handler); } };
+    const channel = unit ?? { send: report, receive: (handler: (frame: unknown) => void) => { process.on("message", handler); } };
+    const space = args.values.space;
+    const control = { ...channel, localWithdrawal: () => typeof space === "string" && withdrawalOptions(daemonManagerIntentFile(space, home), space)?.local === true };
     if (unit) logManagerUnit(process.cwd());
     provider.managerServiceAuthority = async (request) => {
       bindManagerCleanup(home, request.request.space, request.request.instanceId);

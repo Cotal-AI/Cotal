@@ -105,6 +105,8 @@ import { createHash } from "node:crypto";
 import { Transform } from "node:stream";
 import { peerCredentials } from "@cotal-ai/seat";
 import { connect as connectNats } from "@nats-io/transport-node";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { readSvcRecordLeader } from "../../packages/core/src/endpoint-service.js";
 import {
   CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, partsToText, provisionAgentDurables, type CotalMessage,
@@ -145,6 +147,8 @@ const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
 const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
 const retainedOfflineLogout = process.argv.includes("--retained-offline-logout");
 const retainedDamagedLocalLogout = process.argv.includes("--retained-damaged-local-logout");
+const damagedLogoutCase = process.argv.find(arg => arg.startsWith("--damaged-logout-case="))?.split("=")[1];
+const damagedLogoutOnMain = process.argv.includes("--damaged-logout-on-main");
 const retainedInterruptedLogout = process.argv.includes("--retained-interrupted-logout");
 const retainedLocalLogoutRetry = process.argv.includes("--retained-local-logout-retry");
 const retainedDesiredLogout = process.argv.includes("--retained-desired-logout");
@@ -515,7 +519,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     return void res.end(JSON.stringify({ access_token: SESSION, expires_in: 3600 }));
   }
   // Per-space fixtures do not implement account-computer routes.
-  if (!accountOnly && !(retainedDesiredLogout && accountDesired) && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
+  if (!accountOnly && !((retainedDesiredLogout || damagedLogoutCase === "restored") && accountDesired) && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
     if (process.argv.includes("--exchange-retry-repro")) {
       if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
       unsupportedComputerReads++;
@@ -534,7 +538,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (accountDesired !== intent.enabled) { accountDesired = intent.enabled; accountBindingRevision = ++accountRevision; }
     res.end(JSON.stringify({ v: 1, machineId: req.url.split("/")[3], revision: accountRevision })); return;
   }
-  if ((accountOnly || retainedDesiredLogout) && req.url?.startsWith("/api/cli/machines/")) {
+  if ((accountOnly || retainedDesiredLogout || damagedLogoutCase === "restored") && req.url?.startsWith("/api/cli/machines/")) {
     if (process.argv.includes("--account-custody-repro") && req.headers.host === new URL(idpOrigin).host && custodyOldFails) {
       if (custodyStatus === 429) res.setHeader("retry-after", "1");
       res.writeHead(custodyStatus); res.end("{}"); return;
@@ -869,7 +873,7 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
     if (Date.now() >= until) process.exit(89);
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
-  if (${retainedInterruptedLogout}) process.kill(process.ppid, 'SIGKILL');
+  if (${retainedInterruptedLogout || damagedLogoutCase === "restored"}) process.kill(process.ppid, 'SIGKILL');
 } else process.exit(89);
 `, { mode: 0o700 });
     if (retainHostedRepro) writeFileSync(join(native, "systemd-run"), `#!${process.execPath}
@@ -5951,26 +5955,82 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
             if (retainedOfflineLogout) {
               recordingRestart = false;
               await killAndAwaitExit(child, "SIGKILL");
-              const refused = (await desktop({ op: "logout", idp: idpUrl })).at(-1);
-              assert.equal(errorOf(refused!).code, "AGENTS_RUNNING", JSON.stringify(refused));
-              assert.equal(processBirth(previous.pid), birth);
+              if (!damagedLogoutOnMain) {
+                const refused = (await desktop({ op: "logout", idp: idpUrl })).at(-1);
+                assert.equal(errorOf(refused!).code, "AGENTS_RUNNING", JSON.stringify(refused));
+                assert.equal(processBirth(previous.pid), birth);
+              }
               if (retainedDamagedLocalLogout) {
                 const accountFile = join(daemonDir, "account-spaces.json");
                 const originalAccountState = existsSync(accountFile) ? readFileSync(accountFile) : undefined;
-                writeFileSync(accountFile, "{", { mode: 0o600 });
-                const signedOut = await desktop({ op: "logout", idp: idpUrl, localOnly: true }).then(frames => frames.at(-1)).finally(() => {
+                const broker = await connectNats({ servers, ...standaloneConnectOpts({ creds: await mintCreds(ctx[0]!.auth, newIdentity(), "provisioner"), tls: false }) });
+                const readRegistration = async () => readSvcRecordLeader(await jetstreamManager(broker), ON, `svc.manager.${manager.instanceId}.spec`);
+                const restore = () => {
                   // The suite brings its own daemon back after this cell.
                   if (originalAccountState) writeFileSync(accountFile, originalAccountState, { mode: 0o600 });
                   else rmSync(accountFile, { force: true });
-                });
-                assert.equal(signedOut?.ok, true, JSON.stringify(signedOut));
-                assert.equal(resultOf(signedOut!).localLoginCleared, true, JSON.stringify(signedOut));
-                assert.equal(resultOf(signedOut!).serverRevoked, false);
-                assert.ok(resultOf(signedOut!).disconnectedSpaces?.includes(ON));
-                assert.equal(loadIdpSession(home, idpUrl), undefined);
-                assert.ok(processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8")));
-                assert.ok(processBirth(previous.pid) !== birth || /\) [ZX] /.test(readFileSync(`/proc/${previous.pid}/stat`, "utf8")), "offline local-only sign-out must stop the live seat");
-                check("RH offline local-only sign-out retires the retained Manager despite damaged account state", true);
+                };
+                const exited = (pid: number, started: string) => processBirth(pid) !== started || /\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+                try {
+                  if (damagedLogoutOnMain) {
+                    const deadline = Date.now() + 10_000;
+                    while (!exited(manager.pid, managerBirth) && Date.now() < deadline) await sleep(100);
+                  }
+                  const registration = await readRegistration();
+                  const lifecycle = await openLifecycleRegistry(broker, ON);
+                  const seatHead = await readLifecycleHeadForOperation(lifecycle, fixture.owner, name);
+                  if (!damagedLogoutOnMain) assert.ok(registration && "revision" in registration, "broker must record the Manager before logout");
+                  if (damagedLogoutCase === "restored") {
+                    const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+                    const backup = JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } });
+                    writeFileSync(accountFile, "{", { mode: 0o600 });
+                    if (!damagedLogoutOnMain) await assert.rejects(desktop({ op: "logout", idp: idpUrl, localOnly: true }));
+                    assert.ok(exited(manager.pid, managerBirth), "the original Manager must exit before account state is restored");
+                    assert.ok(loadIdpSession(home, idpUrl), "the interrupted sign-out must still have a login");
+                    writeFileSync(accountFile, backup, { mode: 0o600 });
+                    const intent = join(daemonDir, spaceSegment(ON), "manager-host.json");
+                    const pollsBefore = accountPolls;
+                    const startsBefore = catalogManagerStarts;
+                    const registrationsBefore = exchangeReads.length;
+                    accountDesired = true;
+                    child = await startDaemon();
+                    const deadline = Date.now() + 45_000;
+                    while (accountPolls < pollsBefore + 7 && Date.now() < deadline) await sleep(100);
+                    assert.ok(accountPolls >= pollsBefore + 7, "the restored binding must be polled repeatedly");
+                    const status = resultOf(await ask(paths.socket, { op: "status" }));
+                    const withdrew = status.account?.spaces?.find((row: { space: string }) => row.space === ON)?.observed;
+                    const custody = JSON.parse(readFileSync(accountFile, "utf8")).spaces[ON];
+                    const attempts = catalogManagerStarts - startsBefore;
+                    const managerMints = exchangeReads.slice(registrationsBefore).filter(row => row.managerInstanceId === manager.instanceId).length;
+                    console.log("RH restored state", JSON.stringify({ intent: existsSync(intent), custody, attempts, managerMints, polls: accountPolls - pollsBefore }));
+                    if (!damagedLogoutOnMain) {
+                      assert.equal(withdrew, "removed on this computer", "the restored binding must remain explicitly withdrawn");
+                      assert.equal(existsSync(intent), false, "restoring account state cannot rehost a locally withdrawn Manager");
+                      assert.equal(attempts, 0, "restoring account state cannot request fresh Manager authority for a withdrawn space");
+                      assert.equal(managerMints, 0, "restoring account state cannot mint credentials for a withdrawn Manager");
+                    }
+                    check("RH restored account state was reconciled after interrupted local-only sign-out", true);
+                    return;
+                  }
+                  writeFileSync(accountFile, damagedLogoutCase === "schema" ? '{"v":1,"spaces":[]}' : "{", { mode: 0o600 });
+                  const signedOut = (await desktop({ op: "logout", idp: idpUrl, localOnly: true })).at(-1);
+                  const after = await readRegistration();
+                  const seatHeadAfter = await readLifecycleHeadForOperation(lifecycle, fixture.owner, name);
+                  if (damagedLogoutOnMain) {
+                    console.log("RH main local-only", JSON.stringify({ signedOut, registrationBefore: registration, registrationAfter: after, managerExited: exited(manager.pid, managerBirth), seatExited: exited(previous.pid, birth), loginKept: Boolean(loadIdpSession(home, idpUrl)) }));
+                    return;
+                  }
+                  assert.equal(signedOut?.ok, true, JSON.stringify(signedOut));
+                  assert.equal(resultOf(signedOut!).localLoginCleared, true, JSON.stringify(signedOut));
+                  assert.equal(resultOf(signedOut!).serverRevoked, false);
+                  assert.ok(resultOf(signedOut!).disconnectedSpaces?.includes(ON));
+                  assert.equal(loadIdpSession(home, idpUrl), undefined);
+                  assert.ok(exited(manager.pid, managerBirth));
+                  assert.ok(exited(previous.pid, birth), "offline local-only sign-out must stop the live seat");
+                  assert.deepEqual(after, registration, "local-only sign-out must leave the Manager's broker registration untouched");
+                  assert.deepEqual(seatHeadAfter?.mapping, seatHead?.mapping, "local-only sign-out must leave the seat's broker lifecycle untouched");
+                  check("RH offline local-only sign-out retires the retained Manager despite damaged account state", true);
+                } finally { accountDesired = false; restore(); await broker.close(); }
                 return;
               }
               if (retainedInterruptedLogout) {
@@ -6144,8 +6204,8 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               rmSync(intent);
               await killAndAwaitExit(child, "SIGKILL");
               const deadline = Date.now() + 30_000;
-              while (existsSync(`${intent}.withdrawn`) && Date.now() < deadline) await sleep(250);
-              assert.equal(existsSync(`${intent}.withdrawn`), false, "startup must finish the recorded withdrawal after the daemon crashes");
+              while ((existsSync(intent) || existsSync(managerCleanupFile(home, ON))) && Date.now() < deadline) await sleep(250);
+              assert.equal(existsSync(`${intent}.withdrawn`), true, "completed local withdrawal must keep fencing automatic rehosting");
               assert.equal(existsSync(intent), false, "withdrawal must not recreate hosting intent");
               assert.equal(deregisterRequests, remoteBefore, "a crash must not turn local withdrawal into remote deregistration");
               check("RH startup completes a durable Manager withdrawal", true);

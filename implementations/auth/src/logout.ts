@@ -67,8 +67,7 @@ export async function signOutIdpSession({ dir, idp, local, onCredentialKept }: {
   try { session = loadIdpSession(dir, idp); }
   catch { throw new CommandFailure("refused", "SCHEMA_INVALID", "the cached login could not be read; nothing was cleared", { target: { idp } }); }
   if (!session) return { kind: "logout", localLogin: "absent", serverRevoked: null };
-  const conversations = await retireConversations(dir, idp, session);
-  // Local sign-out leaves the IdP session valid. Conversation retirement goes to each space.
+  const conversations = local ? { conversationCheck: "unavailable" as const } : await retireConversations(dir, idp, session);
   if (!local) {
     try { await revokeIdpSession(idp, session.token); }
     catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ["server-side session revocation was not confirmed; the local login is kept so it can be retried", ...conversationLogoutWarnings(conversations)].join("\n"), { target: { idp }, remedy: `retry logout for this provider, or revoke the session at the provider; to forget the login on this machine only, run \`cotal logout --idp ${idp} --local\`` }); }

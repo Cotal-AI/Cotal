@@ -380,6 +380,7 @@ function serveParentGeneration(mgr: Manager, control: MachineManagerControl): vo
 export interface MachineManagerControl {
   readonly send: (frame: object) => void;
   readonly receive: (handler: (frame: unknown) => void) => void;
+  readonly localWithdrawal?: () => boolean;
 }
 
 /** The machine daemon's private composition path can supply its same-user PATH reader. */
@@ -855,7 +856,10 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     }
     shuttingDown = true;
     disposeObserver?.();
-    stopped = mgr.stop({ withAgents })
+    let local = false;
+    try { local = control?.localWithdrawal?.() === true; }
+    catch { local = true; } // An unreadable withdrawal cannot authorize remote retirement.
+    stopped = mgr.stop({ withAgents, local })
     .then(() => {
       publishManagerSpareCapability(managerContext, false);
       releasePidRecord();

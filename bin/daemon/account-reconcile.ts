@@ -11,6 +11,7 @@ import { checkHostingPrerequisite, ensureHostedManager } from "./hosting.js";
 import { managerStartFailure, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import { daemonManagerRoot } from "./manager-root.js";
 import { closedProposalReason } from "./register.js";
+import { clearCompletedLocalWithdrawal, daemonManagerIntentFile, withdrawalFile } from "./manager-adoption.js";
 
 interface ManagedSpace { owner: string; id: string; revision: number; removedAt?: number }
 interface Saved { v: 1; spaces: Record<string, ManagedSpace> }
@@ -34,12 +35,17 @@ function accountCustody(saved: Saved, owner: string): Map<string, string> {
   return held;
 }
 
-function readSavedSpaces(file: string): Saved {
+export class DamagedAccountSpaceState extends Error {}
+
+export function readSavedSpaces(file: string): Saved {
   if (!existsSync(file)) return { v: 1, spaces: {} };
-  const raw = JSON.parse(readFileSync(file, "utf8")) as Saved;
-  if (raw.v !== 1 || !raw.spaces || typeof raw.spaces !== "object" || Array.isArray(raw.spaces)
+  const text = readFileSync(file, "utf8");
+  let raw: Saved | null;
+  try { raw = JSON.parse(text) as Saved | null; }
+  catch { throw new DamagedAccountSpaceState("invalid account space state"); }
+  if (raw?.v !== 1 || !raw.spaces || typeof raw.spaces !== "object" || Array.isArray(raw.spaces)
     || Object.values(raw.spaces).some(row => !row || typeof row.owner !== "string" || typeof row.id !== "string" || !Number.isSafeInteger(row.revision) || row.revision < 0 || (row.removedAt !== undefined && (!Number.isSafeInteger(row.removedAt) || row.removedAt < 0))))
-    throw new Error("invalid account space state");
+    throw new DamagedAccountSpaceState("invalid account space state");
   return raw;
 }
 
@@ -127,14 +133,9 @@ function saveAccountSpaces(file: string, saved: Saved, observe?: ObserveWrite): 
 
 /** Record local removal while the caller excludes daemon startup. Polling already honors
  * removedAt for the same binding and permits explicit re-enable or a newer revision. */
-export function holdOfflineAccountWithdrawal(home: string, space: string, allowMalformedAccountState = false): void {
+export function holdOfflineAccountWithdrawal(home: string, space: string): void {
   const file = join(home, "daemon", "account-spaces.json");
-  let saved: Saved;
-  try { saved = readSavedSpaces(file); }
-  catch (error) {
-    if (allowMalformedAccountState && error instanceof SyntaxError) return;
-    throw error;
-  }
+  const saved = readSavedSpaces(file);
   const row = saved.spaces[space];
   if (!row || row.removedAt === row.revision) return;
   row.removedAt = row.revision;
@@ -251,10 +252,12 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     if (state) { state.removedAt = state.revision; persist(); }
   };
   const localAddition = (space: string) => {
+    clearCompletedLocalWithdrawal(home, space);
     const state = saved.spaces[space];
     if (state) { delete state.removedAt; persist(); retryAt.delete(space); }
   };
   const desiredByOwner = new Map<string, Set<string>>();
+  const withdrawn = (space: string) => existsSync(withdrawalFile(daemonManagerIntentFile(space, home)));
   const desiredAll = () => new Set([...desiredByOwner.values()].flatMap(set => [...set]));
   const apply = (account: AuthSpaceCatalogAccount, snapshot: SpaceCatalogSnapshot, revision: number, bindingRevisions: Record<string, number>, fresh = true, signal?: AbortSignal) => serial(async () => {
     signal?.throwIfAborted();
@@ -263,7 +266,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     desiredByOwner.set(account.ownerKey, desired);
     const failures = report.desired(account.ownerKey, snapshot.spaces);
     for (const [space, state] of Object.entries(saved.spaces)) {
-      if (state.owner !== account.ownerKey || desired.has(space) || Date.now() < (retryAt.get(space) ?? 0)) continue;
+      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(space) || Date.now() < (retryAt.get(space) ?? 0)) continue;
       if (state.removedAt !== undefined) { if (fresh) { delete saved.spaces[space]; persist(); } continue; }
       try {
         await disconnect(space);
@@ -272,6 +275,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     }
     for (const row of snapshot.spaces) {
       signal?.throwIfAborted();
+      if (withdrawn(row.slug)) { failures.delete(row.id); continue; }
       const prior = saved.spaces[row.slug];
       if (prior && prior.owner !== account.ownerKey && rekeyCloudAlias(prior, account, row, observe)) { persist(); conflicts.delete(row.slug); refusals.delete(row.slug); }
       if (prior && movedToCurrentCloud(prior, account, row)) { failures.delete(row.id); continue; }
@@ -342,7 +346,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       ? { holder: conflict.holder, candidate: conflict.candidate } : undefined;
   };
   const spaceView = (space: string, desired: boolean) => {
-    const removed = saved.spaces[space]?.removedAt !== undefined, managerOnlyHere = managerOnly.has(space);
+    const removed = withdrawn(space) || saved.spaces[space]?.removedAt !== undefined, managerOnlyHere = managerOnly.has(space);
     const hosted = removed ? undefined : managers.status(space), service = services.status(space).state;
     // An answering Manager lets the account launch here; one that lost its connection names why.
     const observed = removed ? "removed on this computer" : hosted?.connection?.state ?? (hosted?.state === "answering" ? "connected" : managerOnlyHere ? hosted?.state ?? service : service);

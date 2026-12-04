@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, type ManagerChild } from "./manager-unit.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, recordManagerWithdrawal, verifyHostedHandoff, withdrawalFile, withdrawalOptions } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, daemonManagerIntentFile, recordManagerWithdrawal, verifyHostedHandoff, withdrawalFile, withdrawalOptions } from "./manager-adoption.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -39,7 +39,7 @@ import { daemonManagerRoot } from "./manager-root.js";
 const diskFullRestartReason = "The disk is full. Free up space on this computer so Cotal can restart the hosted Manager.";
 
 export { daemonManagerRoot } from "./manager-root.js";
-export const daemonManagerIntentFile = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager-host.json");
+export { daemonManagerIntentFile } from "./manager-adoption.js";
 
 /** Forget only the daemon's per-space hosting records after its owned service was removed. */
 export function forgetHostedManagerIntents(home: string): void {
@@ -520,7 +520,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const blockedUnits = new Map<string, string>();
   let attachingUnits: Promise<void> | undefined;
   let adoptionRetry: ReturnType<typeof setTimeout> | undefined;
-  const withdrawing = (space: string) => linuxUnits && existsSync(withdrawalFile(daemonManagerIntentFile(space, home)));
+  const withdrawing = (space: string) => existsSync(withdrawalFile(daemonManagerIntentFile(space, home)));
   let closed = false;
   let generationPending = false;
   let handoffPending = false;
@@ -1293,10 +1293,10 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The retained Manager could not be verified; its registration and hosting intent were kept", "The background service kept the Manager registration.");
       // A crash during child shutdown must not restore a withdrawn hosting intent.
       const intent = daemonManagerIntentFile(space, home);
-      if (withdrawing(space)) options = { ...options, ...withdrawalOptions(intent, space) };
+      if (withdrawing(space) && !options?.local) options = { ...options, ...withdrawalOptions(intent, space) };
       const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
-      if (linuxUnits && hadIntent) recordManagerWithdrawal(intent, space, options?.local === true);
+      if (options?.local || (linuxUnits && hadIntent)) recordManagerWithdrawal(intent, space, options?.local === true);
       remove(intent);
       const l = live.get(space);
       if (l) {
@@ -1332,7 +1332,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       }
       catch { incomplete("the recorded Manager identity could not be read; its registration may be left behind"); }
       if (!l && !hadIntent && !instanceId && !existsSync(refusalFile(space)) && !existsSync(managerCleanupFile(home, space))) {
-        remove(withdrawalFile(intent));
+        if (!options?.local) remove(withdrawalFile(intent));
         return undefined;
       }
       live.set(space, held);
@@ -1351,7 +1351,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       }
       held.view = { ...held.view, state: "stopped", pid: undefined, reason: undefined, lastRefusal: undefined, next: options?.account ? "enable this space for this computer in the dashboard to host its Manager again" : `run \`cotal daemon setup --space ${space}\` to host its Manager again` };
       held.agents = undefined; held.startupFailure = undefined;
-      remove(withdrawalFile(intent));
+      if (!options?.local) remove(withdrawalFile(intent));
       remove(refusalFile(space));
       notify();
       return skippedRemoteInstanceId ? { skippedRemoteInstanceId } : undefined;
