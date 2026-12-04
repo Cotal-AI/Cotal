@@ -178,10 +178,13 @@ function writeConnector() {
   const seat = join(fixture, 'seat.mjs');
   writeFileSync(join(fixture, 'package.json'), JSON.stringify({ name: 'cotal-hosted-update-fixture', version: '1.0.0', type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '*' } }));
   writeFileSync(join(fixture, 'index.js'), `import {registry} from '@cotal-ai/core';
-registry.register({kind:'connector',name:'hosted-proof',requires:['node'],buildLaunch:o=>({
-  command:process.execPath,args:[${JSON.stringify(seat)}],env:{...process.env,COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,
-  COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,
-  COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}})});`);
+registry.register({kind:'connector',name:'hosted-proof',requires:['node'],buildLaunch:o=>{
+  const cleanEnv = { ...process.env };
+  for (const key of Object.keys(cleanEnv)) if (key.startsWith('COTAL_')) delete cleanEnv[key];
+  return {command:process.execPath,args:[${JSON.stringify(seat)}],env:{...cleanEnv,COTAL_SPACE:o.space,COTAL_SERVERS:o.servers,
+    COTAL_NAME:o.name,COTAL_OWNER:o.userAuth.owner,COTAL_ACTOR:o.userAuth.actor,COTAL_SENTINEL_CREDS:o.userAuth.sentinelCredsPath,
+    COTAL_BEARER_CMD:JSON.stringify(o.userAuth.bearerCmd),COTAL_LIFECYCLE_UID:o.lifecycleUid}};
+}});`);
   writeFileSync(seat, `import {CotalEndpoint, partsToText} from ${JSON.stringify(core)};
 import {execFile} from 'node:child_process';
 import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs';

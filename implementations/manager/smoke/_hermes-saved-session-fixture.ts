@@ -58,9 +58,13 @@ export async function hermesSavedSessionFixture(uv: string, root: string, cwd: s
     await provider.close();
     await rm(temp, { recursive: true, force: true });
   };
-  const run = (args: string[]) => exec(uv, ["run", "--no-sync", "--project", pkg, "--quiet", ...args], {
-    cwd, env: { ...process.env, ...vars }, timeout: 15_000,
-  });
+  const run = (args: string[]) => {
+    const cleanEnv = { ...process.env };
+    for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
+    return exec(uv, ["run", "--no-sync", "--project", pkg, "--quiet", ...args], {
+      cwd, env: { ...cleanEnv, ...vars }, timeout: 15_000,
+    });
+  };
   try {
     assert.match((await run(["hermes", "--version"])).stdout, /Hermes Agent v0\.19\.0\b/);
     await run(["python", "-I", "-c", seed, profile, cwd, other, "seed"]);

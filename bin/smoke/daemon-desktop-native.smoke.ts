@@ -12,9 +12,11 @@ if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== 
 }
 
 const file = fileURLToPath(new URL("daemon-install-real.smoke.mjs", import.meta.url));
+const cleanEnv = { ...process.env };
+for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
 const child = spawnSync(process.execPath, [file], {
   stdio: "inherit",
-  env: { ...process.env, COTAL_TEST_REAL_SERVICE: "1" },
+  env: { ...cleanEnv, COTAL_TEST_REAL_SERVICE: "1" },
   timeout: 14 * 60_000,
 });
 if (child.error) throw child.error;
