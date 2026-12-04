@@ -752,6 +752,14 @@ async function prepareDaemonStartup(args: ParsedArgs) {
   return { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate };
 }
 
+async function nativeRuntimeMode() {
+  const nativeLinux = process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID;
+  const { linkedRuntimeNotice, usesLinkedLinuxRuntime } = await import("./runtime-layout.js");
+  const runtimeNotice = nativeLinux && usesLinkedLinuxRuntime() ? linkedRuntimeNotice : undefined;
+  const entry = nativeLinux ? logicalExecutionEntry() : undefined;
+  return { nativeLinux, runtimeNotice, entry, workerEligible: entry !== undefined && runtimeNotice === undefined };
+}
+
 async function serve(args: ParsedArgs): Promise<void> {
   if (process.platform === "linux" && process.env.COTAL_DAEMON_WORKER_UNIT) {
     const unit = process.env.COTAL_DAEMON_WORKER_UNIT;
@@ -761,16 +769,12 @@ async function serve(args: ParsedArgs): Promise<void> {
     return runNativeDaemonWorker(paths, home, binVersion(), unit);
   }
   const { paths, home } = resolveTarget(args);
-  const nativeLinux = process.platform === "linux" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && !!process.env.INVOCATION_ID;
-  const { linkedRuntimeNotice, usesLinkedLinuxRuntime } = await import("./runtime-layout.js");
-  const linkedRuntime = nativeLinux && usesLinkedLinuxRuntime();
-  const entry = logicalExecutionEntry();
-  const workerEligible = nativeLinux && !linkedRuntime && entry !== undefined;
+  const { nativeLinux, runtimeNotice, entry, workerEligible } = await nativeRuntimeMode();
   if (workerEligible && readReceipt(paths)) await (await import("./worker-owner.js")).pinDaemonOwner(paths, home ?? homeCotalDir(), process.argv.slice(2));
   // The app's Background service log reads a private daemon.log; set it up before anything below can fail.
   if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" && process.platform !== "win32") await privateServiceLog(args);
   const { observedLiveUpdater, recoveryRuntime, recoverInterruptedUpdate } = await prepareDaemonStartup(args);
-  if (linkedRuntime) process.stderr.write(`daemon: ${linkedRuntimeNotice}\n`);
+  if (runtimeNotice) process.stderr.write(`daemon: ${runtimeNotice}\n`);
   let running;
   let updates: ReturnType<typeof automaticUpdates> | undefined;
   let owned = false;
@@ -807,7 +811,7 @@ async function serve(args: ParsedArgs): Promise<void> {
     const ownerUnit = workerReceipt && (process.env.COTAL_DAEMON_OWNER_UNIT ?? workerReceipt.unit);
     running = await serveDaemon({ paths, updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); }, updateStatus: () => updates?.status() ?? { current: binVersion(), automatic: false, failures: 0, lastResult: "starting" }, version: binVersion(), peerUid, stopAllowed,
       ...(nativeWorker && ownerUnit && entry ? { worker: (opts, machineHome, services, notify) => nativeWorker.createWorkerOwner({ opts, machineHome, services, notify, ownerUnit, logicalEntry: entry }) } : {}),
-      ...(linkedRuntime ? { runtimeNotice: linkedRuntimeNotice } : {}),
+      ...(runtimeNotice ? { runtimeNotice } : {}),
       independentManagerUnits: nativeLaunchd || process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" || nativeLinux,
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
