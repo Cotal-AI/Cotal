@@ -131,7 +131,8 @@ if (args.length === 0 || args.includes("--retain-hosted-repro")) {
   } finally { process.umask(mask); }
   if (args.includes("--runtime-copy-only")) process.exit(0);
 }
-await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"]);
+await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"],
+  args.includes("--retained-incompatible-worker") ? { ...process.env, COTAL_SMOKE_INCOMPATIBLE_WORKER: "1" } : process.env);
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
 if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")) {
   const home = join(root, "cold-home");

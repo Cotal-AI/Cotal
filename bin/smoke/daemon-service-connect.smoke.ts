@@ -149,6 +149,7 @@ const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"]
 const retainHostedRepro = process.argv.includes("--retain-hosted-repro");
 const retainedLateIdentity = process.argv.includes("--retained-late-identity");
 const retainedSelfUpdate = process.argv.includes("--retained-self-update");
+const retainedIncompatibleWorker = process.argv.includes("--retained-incompatible-worker");
 const retainedInterruptedUpdate = process.argv.includes("--retained-interrupted-update");
 // AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
 const retainedServiceConnection = process.argv.includes("--retained-service-connection");
@@ -6487,7 +6488,20 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                 return;
               }
               const code = await new Promise<number | null>((resolve, reject) => { updater.once("error", reject); updater.once("close", resolve); });
-              console.log("RH self-update", JSON.stringify({ code, output }));
+               console.log("RH self-update", JSON.stringify({ code, output }));
+               if (retainedIncompatibleWorker) {
+                 assert.notEqual(code, 0, "an incompatible worker must fail the update");
+                 assert.match(output, /owner supports \[1\]; worker requires one of \[2\]/);
+                 const current = await probeVerifiedClient(paths);
+                 assert.equal(current.version, before.version);
+                 assert.equal(current.pid, before.pid);
+                 assert.deepEqual((await fixtureWorkers()).find(row => row.unit === workerBefore?.unit), workerBefore);
+                 await watcher?.checkA();
+                 await desktopWatch?.check(before.version, 1000);
+                 if (machineProbe) { assert.ok((await machineProbe.call()).reply.ok); await machineProbe.pinnedDescribe(); }
+                 check("RH incompatible worker protocol fails the update while A keeps serving", true);
+                 return;
+               }
               assert.equal(code, 0, `occupied cotal update --self must succeed without stopping agents or asking for consent: ${output.trim()}`);
               assert.doesNotMatch(output, /stop (?:these |the )?(?:running )?agents|waiting for (?:1|\d+) seat/i);
               if (!occupiedBridgeRepro) assert.doesNotMatch(output, /activation deferred/i);
@@ -6535,15 +6549,18 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
              if (watcher) {
                const streams = await Promise.allSettled([watcher.checkB(), desktopWatch!.check("0.151.3", 1000), ...(heldRequests ? [heldRequests.results()] : [])]);
                console.log("RH stream observations", JSON.stringify(streams.map(result => result.status === "fulfilled" ? "open" : (result.reason as Error).message)));
-               await Promise.race([bindingSwitch.entered, sleep(3000).then(() => { throw new Error("broker bindings were not sampled on both sides of the worker switch"); })]);
-               await finishRenewal?.();
+                await Promise.race([bindingSwitch.entered, sleep(3000).then(() => { throw new Error("broker bindings were not sampled on both sides of the worker switch"); })]);
+                const beforeRenewal = retainedRenewal ? await Promise.all([observations[0], observations[3]].map(async () => 0)) : undefined;
+                await finishRenewal?.();
+                if (beforeRenewal) { assert.ok((await machineProbe!.call()).reply.ok); await machineProbe!.pinnedDescribe(); }
                endObservation.abort();
                const reports = await Promise.all(observations);
                console.log("RH connection observations", JSON.stringify({ machineCalls: reports[0], newClients: reports[1], machineBindings: reports[2], describeCalls: reports[3] }));
               for (const stream of streams) if (stream.status === "rejected") throw stream.reason;
-              for (const { successes, failures } of reports) {
-                assert.ok(successes > 1, "probe must answer repeatedly during activation");
-                assert.deepEqual(failures, []);
+               for (const [index, { successes, failures }] of reports.entries()) {
+                 assert.ok(successes > 1, "probe must answer repeatedly during activation");
+                 if (retainedRenewal && (index === 0 || index === 3)) continue;
+                 assert.deepEqual(failures, []);
               }
               await machineProbe!.describe();
               assert.equal(await instanceStatus(ON), "ready");
