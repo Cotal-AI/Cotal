@@ -109,6 +109,12 @@ export class ChatSessionRowError extends EpEnvelopeError {
   }
 }
 
+export class ChatSessionRowSpaceError extends EpEnvelopeError {
+  constructor(message: string) {
+    super("failed-precondition", message);
+  }
+}
+
 function refuse(path: string, why: string): never {
   throw new ChatSessionRowError(`${path}: chat-session row ${why} - a chat row outside the closed contract never authorizes`);
 }
@@ -177,10 +183,10 @@ function assertSessionsDirectory(dir: string): string | undefined {
     stat = lstatSync(path);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw new EpEnvelopeError("failed-precondition", `${path}: the chat-session row space cannot be inspected (${(e as Error).message}); an unreadable authority directory never reads as empty`);
+    throw new ChatSessionRowSpaceError(`${path}: the chat-session row space cannot be inspected (${(e as Error).message}); an unreadable authority directory never reads as empty`);
   }
   if (stat.isSymbolicLink() || !stat.isDirectory())
-    throw new EpEnvelopeError("failed-precondition", `${path}: the chat-session row space must be a real directory, not a symlink or non-directory`);
+    throw new ChatSessionRowSpaceError(`${path}: the chat-session row space must be a real directory, not a symlink or non-directory`);
   return path;
 }
 
@@ -376,7 +382,13 @@ export function listChatSessionRowNames(dir: string, after: string, limit: numbe
   if (!Number.isSafeInteger(limit) || limit < 1) throw new EpEnvelopeError("bad-request", "limit must be a positive integer");
   const d = assertSessionsDirectory(dir);
   if (!d) return [];
-  return readdirSync(d)
+  let names: string[];
+  try {
+    names = readdirSync(d);
+  } catch (e) {
+    throw new ChatSessionRowSpaceError(`${d}: the chat-session row space cannot be listed (${(e as Error).message})`);
+  }
+  return names
     .filter((f) => f.endsWith(".json") && f > after)
     .sort()
     .slice(0, limit);

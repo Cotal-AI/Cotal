@@ -90,6 +90,9 @@ or view. A change to the person's `cli` grant refuses each open session's next b
 Closing a session retires its lifecycle before its quota slot is freed. The service also sweeps
 expired and abandoned sessions and keeps a retired row for 24 hours after its expiry. The sweep
 logs and skips individual files it cannot read or validate. Those files cannot authorize a session.
+If the session directory is unreadable, the sweep reports the fault and still checks holder indexes
+and quotas. A retirement that still needs to update its session file keeps its quota slot until
+that update can finish.
 A provider without the optional chat methods cannot open a user-mode session, and the client
 refuses with no other identity tried.
 
