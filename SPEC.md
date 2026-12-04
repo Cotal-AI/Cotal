@@ -9196,9 +9196,13 @@ edge waits unstored for repair. If a withdrawal provably adds no access under **
 parent, commit it under §15.5 and contain every possibly affected descendant; no unproved edge
 grants or restores access. If that affected set cannot be bounded and isolated, report enforcement
 unconfirmed and request operator isolation. Identify the unresolved edges to their owner. The
-authority may prove a single holder from its records since the edge was made, or the child's
-owner may confirm the parent by ID or launch the child anew. An
-unchanged running child MUST NOT be stopped or refused renewal merely because of the upgrade.
+child's owner may supply a parent ID as a lookup hint. An assertion by the owner does not
+exclude any possible parent. Keep the restrictions of every possible parent until the authority
+proves who launched the child from authenticated records for that edge. Re-evaluate current
+policy before lifting containment. If the records cannot resolve the edge, the owner may launch
+the child anew under current launch authority. The new launch has its own verified edge and
+does not release the old child or its descendants from containment. An unchanged running child
+MUST NOT be stopped or refused renewal merely because of the upgrade.
 
 ### 15.10 Enforcement paths
 
@@ -9231,8 +9235,9 @@ even when message mediation is on and scoped discovery is off. A publish or subs
 does not establish that confinement (§9).
 
 Before enabling policy writes, DM mediation, role mediation or scoped discovery, inventory the
-resulting combination, including features that remain off. For each obtainable profile and read
-operation, identify the records it can return, who selects its destination and who can receive
+resulting combination, including features that remain off. For policy writes and scoped
+discovery this fence also requires the withdrawal reservation in §15.11. For each obtainable
+profile and read operation, identify the records it can return, who selects its destination and who can receive
 there. Include old credentials, consumers, pending pulls and watches. Confinement must hold at
 both ends: every record is allowed for the viewer and no caller can redirect it to another
 recipient or to a subject where it would be accepted as a different kind of message.
@@ -9294,33 +9299,37 @@ another independent admission if its authority cannot supply one. A new enrollme
 retirement has its own UID. A root row, bare UID reservation or repeated exchange is not a start.
 
 An additional independent session on the same lifecycle needs a separate recorded authorization
-from the authority that controls that holder's session admissions. That authorization must name
+from an authority independently authorized to admit another session for that holder and profile.
+The issuer must verify that authority under the holder's admission policy. The record must name
 the space, lifecycle, profile and authenticated holder, explicitly admit another session and be
 consumable once. For either kind of start, atomically consume its decision and reserve its one
 empty lineage; concurrent retries must find the same reservation. If the consumption history is
-unverifiable, do not treat it as unused. If the path has no separate session record, it cannot
-start another independent lineage. A stock lifecycle grant, new socket or client nonce is not
-that authorization.
+unverifiable, do not treat it as unused. Without this separate authorization, a second independent
+profile on the same lifecycle cannot start, including a `dm-reader` alongside an `agent`. A stock
+lifecycle grant, new socket or client nonce is not that authorization.
 
 A retry finds the same reservation and recorded attempt. Never release superseded rights. If
 the head is empty, the same authorized holder may make a new attempt on that reservation only
 after the authority proves that the previous attempt never reached acceptance and cannot still
 reach it. Verify expiry or fence and withdraw the old release; expiry alone does not establish
-nonacceptance. Atomically replace the terminal attempt only if the head is still empty and that
-attempt is still current. Recheck holder, profile and current policy before minting. Do not spend
+nonacceptance. Once both facts are proved, atomically replace that attempt with a new attempt
+ID only if the head is still empty and the old attempt is still current. Recheck holder,
+profile and current policy before minting. Do not spend
 another start. On uncertain acceptance, reconcile the original attempt or keep issuance closed.
 If acceptance occurred, use its recorded head and the replacement procedure instead.
 
 The lineage head is empty until acceptance and then points to its latest acceptance ID; the
 issuance identity names the signed credential, not that acceptance. For a renewal or replacement,
 bind the holder and one issuer-identified mint attempt to the named lineage and expected prior
-acceptance ID. An attempt identifies one issuance, including recovery of its outcome. Without a
-proved first start or that predecessor binding, mint nothing. The one-use reconnect claim below
-is the extra authority to exchange after eviction. Neither a client-supplied ID nor a lost
-response can turn a replacement into a first issuance. On positive broker admission, condition the head advance on the same recorded start
-or predecessor binding, mint attempt and unchanged expected head. Never admit a competing or late candidate to governed use;
+acceptance ID. An attempt identifies one issuance. Return its recorded outcome on retry only
+while it remains current. Without a proved first start or that predecessor binding, mint nothing.
+The one-use reconnect claim below is the extra authority to exchange after eviction. Neither a
+client-supplied ID nor a lost response can turn a replacement into a first start. On positive
+broker admission, condition the head advance on the same recorded start or predecessor binding,
+mint attempt and unchanged expected head. Never admit a competing or late candidate to governed use;
 if it might already hold broker rights, fence and verify eviction before reopening admission.
-Two independent connections with the same generation have distinct heads and snapshots.
+Independent lineages require distinct start authorizations. Their connections have distinct
+heads and snapshots even when the generation is the same.
 Retirement closes admission of new work on the old binding. Before confirming it,
 settle or fence every admitted operation through its final delivery to the governed destination.
 Neither closing the socket nor observing a handler return proves that a queued reply cannot
@@ -9358,7 +9367,7 @@ Count an offline head once if its credential can still be used or its holder rem
 to renew it and the write changes its required replacement. Expiry with a live renewal right
 does not erase the head. An expired or retired credential with no right to reconnect or renew
 requires no replacement and counts zero; retain its history. With proved absence of a prior binding,
-a future first issuance costs zero outside-reach reissue units; do not invent a binding or a
+a future first start costs zero outside-reach reissue units; do not invent a binding or a
 reconnect. Fence pending admissions and revoke every unaccepted credential that could still
 confer superseded rights. They supply no held access. A principal that requires no replacement
 costs no member reissue unit. If the authority cannot enumerate all issued credentials, pending
@@ -9476,25 +9485,41 @@ rule, an operator grant, an assignment, the baseline or a discovery setting. Cal
 repair does not exempt it. A mediated-only change needs no size
 switch. A loss of access that nobody wrote takes effect with or without the switch.
 
-Before enabling a governed profile, or granting coverage that would enter step 1 on acceptance,
-reserve room for **step 1 only** after any sequence of authorized member withdrawals. Protect
-all still-allowed held coverage, its required restrictions and still-eligible held acting pins.
+At the fence that enables policy writes, the size bound or scoped discovery, the authority MUST
+prove the withdrawal reservation below for every issued and obtainable governed profile in the
+resulting mode. Include existing admissions, each independent accepted binding, offline and
+asleep holders, and every placement on which they may renew or wake. Check the limits that
+apply in that mode. A credential that fits today does not establish this reservation. Order
+changes to admissions, coverage and placements with the census through commit. If the inventory
+is incomplete or any proof fails, leave the switch off and its associated write unstored. An
+authorized operator may separately stop the failing admission as described above; repeat the
+census only after verifying that it can no longer issue, renew or wake. Enabling a switch does
+not itself authorize stopping an admission.
+
+At enablement, before admitting a governed profile, and before granting coverage that would
+enter step 1 on acceptance, reserve room for **step 1 only** after any sequence of authorized
+member withdrawals, whoever the initiating member is. Protect all still-allowed held
+coverage, its required restrictions and still-eligible held acting pins.
 This reservation buys no new pin or refill. The group tests in steps 2–6 still apply to each
 actual candidate. Here a withdrawal by another member means one initiated for a member other
 than the subject's owner, even if the subject's owner is the space owner. Every governed holder
 gets the same protection. An own-object hide or forbid must also meet §15.12's rule against
 adding allow rows to somebody else's credential.
 
-Use a sum, without relying on compaction savings. For fixed exact grants count each admitted
-row separately, in its field and direction. Include every allow and deny row either permitted
+Use a sum, without relying on compaction savings. For fixed exact grants count each row the
+profile would hold on acceptance, separately in its field and direction. Include every allow and deny row either permitted
 spelling can require after narrowing; count a row at its longest encoded JSON string length,
 plus one comma. For variable rows multiply the maximum encoded length plus comma by their
-maximum count. A fixed list of literal names uses their actual lengths and count. A variable
-namespace needs numeric count and length limits from this specification. Today's population,
+maximum count. A fixed list of literal names uses their actual lengths and count. A namespace
+whose names or number of required rows can vary needs numeric count and length limits from
+this specification. Today's population,
 operator forecasts and a proposed limit on future launches do not count. If either limit is
 absent, or no finite inventory covers the allowed and denied spellings, do not admit that
 native coverage. There is no search over subsets. In particular, do not bound a wildcard by
 the length of its present spelling or assume that a smaller grant has a shorter deny list.
+
+**Open owner decision:** Whether the first governed release preserves following a channel
+family as new channels appear, and what happens at enablement if it cannot, remains undecided.
 
 Add the fixed permission structure, claims, header, signature and encoding overhead to the
 row bound. Check the resulting signed size and the complete applicable transport envelope on
@@ -9505,8 +9530,9 @@ If a bound fails, use a confined mediated path only where the contract permits i
 the same rights. Otherwise leave the affected native path off. Do not refuse a later conforming
 withdrawal, object creation or launch to save an earlier wildcard. Recheck before adding held
 coverage or a placement with a lower limit. An independent infrastructure failure requires
-containment and repair under §15.5. Conformance includes repeated withdrawals against an owner
-and a non-owner; both keep the unrelated rights in step 1.
+containment and repair under §15.5. Conformance includes one member's repeated withdrawals
+affecting a different member's principal and the space owner's principal; both keep the
+unrelated rights in step 1.
 
 Use one canonical spelling for both the full candidate that will be signed and the owners-only
 comparison (§15.12). For each candidate, discard any representation that changes coverage,
@@ -9607,7 +9633,8 @@ charge. A mediated-only change costs nothing. Apply both of the following bounds
 
 - **Share of credential bytes.** Reserve part of each credential for its owner and the space
   owner. Attribute the compacted candidate's permission rows as specified below. The remaining
-  share is one bound for all other members together. Refuse another member's newly allowing write
+  share is one bound for all other members together. One member's gain can therefore leave no
+  room for another member's gain. Refuse another member's newly allowing write
   if it raises their combined bytes above that share or raises them while already above it.
   Apply §15.11's withdrawal-capacity check to the byte share as well as total size. A later
   member withdrawal may not exhaust the replacement of an otherwise admitted holder. A
@@ -10003,8 +10030,9 @@ turning it on. Once on, the setting stays on. No reverse migration is defined.
 
 A new governed space starts scoped and cannot admit a client that lacks the declaration. An
 existing space switches by an explicit act of the space owner or as part of a member's first
-hide. The size bound MUST already be on (§15.11). For a
-member's hide, verify that no session would be stopped and that every admitted session still
+hide. The size bound MUST already be on. Both switch paths require the §15.11 withdrawal
+reservation for the resulting scoped mode. The owner's choice to interrupt an incompatible
+client does not waive that check. For a member's hide, verify that no session would be stopped and that every admitted session still
 able to reconnect has declared scoped discovery, including asleep and offline sessions. Check
 each session with its credential. Commit the switch and hide together or neither. If a check
 fails, refuse the hide, tell the member hiding is not yet available and the space owner has been
@@ -10427,7 +10455,10 @@ for scoped discovery. `>` except `events.*.*` covers none and passes this test. 
 edit that would add any such name to a stored `read` forbid's set, including by removing an
 exception tag. Apply that test per name even if a pre-install forbid already covers another
 such name. This is a restriction on which writes the unscoped mode supports, not a credential
-fit or budget refusal. Apply it before the §15.5 classification. An edit that only removes
+fit or budget refusal. Apply it before the §15.5 classification. While scoped discovery remains
+off, the refused forbid is not stored and prior policy still governs. An admitted session that
+has not declared scoped discovery blocks a member-triggered switch (§15.16); only the space
+owner may choose the specified interruption on the explicit switch. An edit that only removes
 names is subject to the ordinary write checks. A change of holder never alters this gate.
 
 ### 15.25 Change records
