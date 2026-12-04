@@ -15,6 +15,7 @@ export class ManagerUnitIdentityTimeout extends Error {
   constructor() { super("The hosted Manager unit did not publish its process identity"); }
 }
 type Frame = Record<string, unknown>;
+export type ManagerControl = (space: string, launch: string, frame: object) => Promise<Frame>;
 export type ManagerChild = ChildProcess | ManagerUnit;
 
 function readTicket(host: ManagerHost, file: string): Ticket {
@@ -63,7 +64,7 @@ export class ManagerUnit extends EventEmitter {
   connected = true;
   private readonly watch: ReturnType<typeof setInterval>;
 
-  constructor(private readonly host: ManagerHost, private readonly where: ManagerLocation, private readonly ticket: Ticket, private readonly id: Identity) {
+  constructor(private readonly host: ManagerHost, private readonly where: ManagerLocation, private readonly ticket: Ticket, private readonly id: Identity, private readonly relay?: (frame: object) => Promise<Frame>) {
     super();
     this.watch = setInterval(() => {
       try { if (host.alive(id)) return; } catch { return; }
@@ -79,6 +80,7 @@ export class ManagerUnit extends EventEmitter {
   get stderr(): undefined { return undefined; }
 
   async request(frame: object): Promise<Frame> {
+    if (this.relay) return this.relay(frame);
     const socket = await this.host.connect(this.where, this.id);
     try {
       const reply = readFrame(socket, 10_000);
@@ -154,7 +156,7 @@ export function recordedManagerInvocation(home: string, space: string, paths: Da
   return { unit: host.location(home, space, paths, ticket).unit, launch: id.launch, invocation: id.invocation, binding: ticket.binding };
 }
 
-export async function findManagerUnit(home: string, space: string, paths: DaemonPaths, reap = true, host = platformManagerHost): Promise<ManagerUnit | undefined> {
+export async function findManagerUnit(home: string, space: string, paths: DaemonPaths, reap = true, host = platformManagerHost, control?: ManagerControl): Promise<ManagerUnit | undefined> {
   let where = host.location(home, space, paths);
   if (!lstatSync(where.file, { throwIfNoEntry: false })) return;
   const ticket = readTicket(host, where.file);
@@ -163,7 +165,7 @@ export async function findManagerUnit(home: string, space: string, paths: Daemon
   do {
     if (lstatSync(where.identity, { throwIfNoEntry: false })) {
       const id = readIdentity(host, where.identity, ticket);
-      if (host.alive(id)) return new ManagerUnit(host, where, ticket, id);
+      if (host.alive(id)) return new ManagerUnit(host, where, ticket, id, control && (frame => control(space, id.launch, frame)));
     }
     if (await host.inactive(where, ticket)) {
       // Recheck identity after the native lookup; the launch may have reported in the meantime.
@@ -180,7 +182,7 @@ export async function findManagerUnit(home: string, space: string, paths: Daemon
   throw new Error("The hosted Manager unit could not be verified; its registration was kept");
 }
 
-export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv, binding?: ManagerBinding, host = platformManagerHost): Promise<ManagerUnit> {
+export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv, binding?: ManagerBinding, host = platformManagerHost, control?: ManagerControl): Promise<ManagerUnit> {
   const ticket: Ticket = { v: 1, nonce: randomBytes(32).toString("hex"), version, binding };
   const where = host.location(home, space, paths, ticket);
   const launch = { node, args, root, env };
@@ -191,7 +193,8 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
   const deadline = Date.now() + managerStartBudgetMs;
   do {
     if (existsSync(where.identity)) {
-      const child = new ManagerUnit(host, where, ticket, readIdentity(host, where.identity, ticket));
+      const id = readIdentity(host, where.identity, ticket);
+      const child = new ManagerUnit(host, where, ticket, id, control && (frame => control(space, id.launch, frame)));
       try { await child.verifyNative(); return child; }
       catch (error) { child.release(); throw error; }
     }
@@ -203,6 +206,20 @@ export async function launchManagerUnit(home: string, space: string, paths: Daem
     await pause(50);
   } while (Date.now() < deadline);
   throw new ManagerUnitIdentityTimeout();
+}
+
+export function relayManagerControl(home: string, paths: DaemonPaths): ManagerControl {
+  return async (space, launch, frame) => {
+    const host = platformManagerHost;
+    const ticket = readTicket(host, host.location(home, space, paths).file);
+    const where = host.location(home, space, paths, ticket);
+    const id = readIdentity(host, where.identity, ticket);
+    if (id.launch !== launch) throw new Error("The hosted Manager changed before the control request");
+    const unit = new ManagerUnit(host, where, ticket, id);
+    unit.release();
+    await unit.verifyNative();
+    return unit.request(frame);
+  };
 }
 
 export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, unit: string, host = platformManagerHost) {

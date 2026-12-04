@@ -114,6 +114,17 @@ and [process supervision](cli-processes.mdx#owned-process-services) covers works
 The [schema inspection reference](embedding-schema-inspection.mdx) describes the read-only resource
 catalog and comparisons, which do not authorize initialization or repair.
 
+## Linux machine daemon [#workstation-services]
+
+On Linux, the installed machine daemon has a connection owner and a worker. The owner holds the
+local socket, status watches, and the machine endpoint's broker connections and credentials. Systemd
+runs the worker in a separate unit. The worker handles local operations and coordinates with hosted
+Managers over a versioned private connection to the owner. During an update, the current worker
+serves until its replacement is ready. If a worker exits, systemd restarts it; the owner keeps
+connections open and reports any unconfirmed request outcome. Replacing the owner reconnects clients
+and the machine endpoint. The first update from 0.192.0 or 0.193.1 also reconnects once and keeps the
+machine registration.
+
 ## Observers [#observers]
 
 An endpoint observer reads presence, live messages, and history without publishing its own presence.
