@@ -32,9 +32,11 @@ export async function nativeRemoteManager(args: {
     mintSessionServing: async (a) => r.materialCredential(await args.call(r.remoteManagerAuthorityRequest(state, "cli", "session", { registrationProof: remoteManagerRegistrationProof(owner, state), session: { id: a.identity.id, endpoint: a.endpoint, sessionId: a.sessionId, epoch: a.epoch, exp: a.exp } })), "sessionServing", a.identity),
     mintRetirementRequester: async (a) => r.materialCredential(await args.call(r.remoteManagerAuthorityRequest(state, "cli", "retire", { registrationProof: remoteManagerRegistrationProof(owner, state), retirement: { id: a.identity.id, target: a.target, opId: a.opId, serveEpoch: a.serveEpoch } })), "retirementRequester", a.identity),
     prepareAgentRetirement: async (a) => { const q = r.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, epoch, a.target, a.opId); r.remoteManagedAgentRetirementPrepared(await args.call(q), q); },
-    validateRetainedAgent: async ({ owner: targetOwner, actor, lifecycleUid, actorToken, sentinelCreds }) => {
+    validateRetainedAgent: async (input) => {
+      const { owner: targetOwner, actor, lifecycleUid, actorToken, sentinelCreds } = input;
       const q = r.remoteRetainedAgentValidationRequest(state, "cli", proof, epoch, { owner: targetOwner, actor, lifecycleUid }, actorToken, sentinelCreds);
-      return r.retainedAgentAuthority(await args.call(q), q);
+      const request = "includeRootExpiresAt" in input ? { ...q, includeRootExpiresAt: input.includeRootExpiresAt } : q;
+      return r.retainedAgentAuthority(await args.call(request), q);
     },
     enrollManagedAgent: async ({ target, spawn, requestId }) => {
       const q = r.remoteManagedAgentEnrollmentRequest(state, "cli", proof, epoch, target, spawn, requestId);
