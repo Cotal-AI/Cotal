@@ -69,7 +69,7 @@ interface SetupState {
 }
 const guard = globalThis as {
   __cotalOpencodeSetup?: SetupState;
-  __cotalOpencodeReload?: { location: string; timer: ReturnType<typeof setTimeout> };
+  __cotalOpencodeReload?: ReturnType<typeof setTimeout>;
 };
 
 /** 2.x model check: `GET /api/model` lists the configured model directly (no `/provider.all`
@@ -124,15 +124,12 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? undefined : previous.ready;
   const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
-  const location = JSON.stringify([ctx.location?.directory, ctx.location?.workspaceID]);
-  const reload = guard.__cotalOpencodeReload;
-  if (reload && reload.location !== location) return;
   const state: SetupState = {
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
     ready: Promise.resolve().then(async () => {
       const teardown = await setupSession(ctx);
-      clearTimeout(reload?.timer);
+      clearTimeout(guard.__cotalOpencodeReload);
       delete guard.__cotalOpencodeReload;
       state.complete = true;
       let stopping: Promise<void> | undefined;
@@ -140,11 +137,10 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
         if (guard.__cotalOpencodeSetup !== state) return;
         delete guard.__cotalOpencodeSetup;
         if (!seatServer) return;
-        const timer = setTimeout(() => {
+        guard.__cotalOpencodeReload = setTimeout(() => {
           log("OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting");
           process.exit(1);
         }, PLUGIN_RELOAD_GRACE_MS).unref();
-        guard.__cotalOpencodeReload = { location, timer };
       });
     }),
   };
@@ -200,8 +196,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
   const modelReady = (async () => {
-    // The existing root already passed preflight. OpenCode can expose a partial catalog during reload.
-    if (!selectedModel || reattaching) return;
+    if (!selectedModel) return;
     await verifyServerModel2(serverUrl, serverAuth, selectedModel, modelListBudget());
   })();
 

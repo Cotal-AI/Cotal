@@ -9,8 +9,7 @@ import { scrubTuiEndpoint, tuiEndpointFromEnv } from "./tui-control.js";
 
 interface RootSession { id?: string | undefined; directory?: string | undefined }
 type Launch = ReturnType<typeof readLaunch> & { root?: Promise<RootSession>; bootSent?: true };
-// OpenCode loads an edited local plugin as a new module revision in the same process.
-const custody = globalThis as { __cotalOpencode2Launch?: { key: string; launch: Launch } };
+let retained: { key: string; launch: Launch } | undefined;
 
 function readLaunch() {
   const config = configFromEnv();
@@ -34,10 +33,9 @@ export function opencode2Launch(serverUrl: string): Launch {
   if (!uid || !/^(?:opencode\s+)?v?2\.4\.3$/i.test(process.env.COTAL_OPENCODE_VERSION?.trim() ?? "")) return readLaunch();
   const key = JSON.stringify([serverUrl, uid, process.env.COTAL_SPACE, process.env.COTAL_NAME,
     process.env.COTAL_ID, process.env.COTAL_AGENT_FILE]);
-  const retained = custody.__cotalOpencode2Launch;
   if (retained?.key === key && !process.env[LAUNCH_MATERIAL_ENV]) return retained.launch;
   const launch = readLaunch();
-  custody.__cotalOpencode2Launch = { key, launch };
+  retained = { key, launch };
   return launch;
 }
 

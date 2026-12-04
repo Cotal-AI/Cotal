@@ -98,6 +98,7 @@ async function main(): Promise<void> {
       provider: { smoke: { npm: "@ai-sdk/openai-compatible", name: "Smoke", options: { baseURL: `http://127.0.0.1:${modelPort}/v1` },
         models: { echo: { name: "Echo", tool_call: true, limit: { context: 16384, output: 2048 } } } } },
       small_model: "smoke/echo",
+      model: "smoke/echo",
     }));
     await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
     await seedChannelRegistry({ servers, space, file: { defaults: { replay: false }, channels: {} } });
@@ -105,7 +106,7 @@ async function main(): Promise<void> {
     // Launch artifacts follow tmpdir(), so pin that before the connector creates any.
     process.env.TMPDIR = root;
     const launch = opencodeConnector.buildLaunch({ name: "idle_seat", id: "idle_seat", space, servers, workspaceRoot: root,
-      events: false, model: "smoke/echo", lifecycleUid: mintLifecycleUid() });
+      events: false, lifecycleUid: mintLifecycleUid() });
     artifacts = launch.artifacts ?? [];
     const childEnv = { ...launch.env, ...env };
     const pluginEntry = prepareReload(childEnv, root);
