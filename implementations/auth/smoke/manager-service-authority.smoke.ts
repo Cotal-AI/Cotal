@@ -440,7 +440,7 @@ async function checkIssuanceGateDispatch(dir: string): Promise<void> {
   const unreachable = () => { throw new Error("unexpected authority dependency"); };
   let canSign = true;
   const { issueManagerServiceAuthority } = managerIssuanceAuthority({
-    server: "", space, dataAccount, log: unreachable, standingTtl: 600, remoteIssuer: {} as never, scanner: {} as never,
+    server: "", tlsRequired: false, space, dataAccount, log: unreachable, standingTtl: 600, remoteIssuer: {} as never, scanner: {} as never,
     authKv: kv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate: observeManagerGate,
     registeredManagerCluster: unreachable, refuseIfFenced: () => {}, issuerAuth: () => {
       assert.equal(canSign, true, "refused requests must not reach signing");

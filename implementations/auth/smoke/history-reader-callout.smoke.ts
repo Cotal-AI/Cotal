@@ -162,7 +162,7 @@ async function checkDelegationDoors(channel: string, dial: (row: ReturnType<type
   const registrationProof = remoteManagerCurrentRegistrationProof(dataAccount.signingSeed, OWNER, manager, { registrationRevision, processEpoch: serveEpoch });
   const unexpectedRetirement = async () => { throw new Error("no retirement in the fixture"); };
   const authority = managedAgentAuthority({
-    server: SERVERS, space, dataAccount, issuerAuth: () => auth, refuseIfFenced: () => {},
+    server: SERVERS, tlsRequired: false, space, dataAccount, issuerAuth: () => auth, refuseIfFenced: () => {},
     observeLegacyManagerGate: async () => ({ state: "open", space, endpoint: "manager", lifecycleUid: instanceId,
       principal: remoteManagerServePrincipal(OWNER, instanceId), registrationRevision, processEpoch: serveEpoch,
       generation: 1, nameAuthorityRevision: 1, revision: 1 }),
