@@ -114,6 +114,10 @@ signing seed lands on the hosted disk. What remains is signer **isolation**. The
 in-process at the manager's uid. That issue needs an OS sandbox or remote signer; it is no longer a
 custody problem. The other knobs are `workspaceRoot` and the process-global `COTAL_HOME`.
 
+If the delivery renewal claim is refused during a renewal pass, the manager logs the refusal and
+skips delivery-owned credentials. It still checks its own credentials and its managed static seats'
+credentials for renewal in the same pass.
+
 ### Rejection handling
 
 A store, runtime, extension or host callback the manager calls may reject with any value, including
