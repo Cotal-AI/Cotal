@@ -145,7 +145,7 @@ function check(label: string, cond: unknown, extra?: unknown): void {
   }
 }
 
-const commandCounts = { contract: 0, cli: 0, optIn: 0, mixed: 0 };
+const commandCounts = { contract: 0, cli: 0, optIn: 0, mixed: 0, review: 0 };
 function cell(group: keyof typeof commandCounts, label: string, cond: unknown, extra?: unknown): void {
   commandCounts[group]++;
   check(`${group}: ${label}`, cond, extra);
@@ -355,6 +355,81 @@ function writePersona(workspaceRoot: string, name: string, extraFrontmatter = ""
     join(agentsDir, `${name}.md`),
     `---\nname: ${name}\nmodel: mock/gpt-6.2-sol\nsubscribe: [general]\nallowSubscribe: [general]\nallowPublish: [general]\n${extraFrontmatter}---\nYou are ${name}. Reply concisely.\n`,
   );
+}
+
+async function checkLifecycleReplacement(
+  mgr: Manager,
+  root: string,
+  space: string,
+  invoke: (verb: "sleep" | "wake", target: { owner: string; actor: string; lifecycleUid: string; mode: "any" }) => Promise<Awaited<ReturnType<typeof invokeCommand>>["reply"]>,
+): Promise<void> {
+  const { createServer: createNetServer } = await import("node:net");
+  const assertRunning = async (name: string) => {
+    const row = await until(() => {
+      const live = mgr["agents"].get(name);
+      return live?.handle.status() === "running" && !mgr["agentGoals"].has(name) &&
+        mgr["ep"].getRoster().some((p: Presence) => p.card.name === name && p.lifecycleUid === live.lifecycleUid && p.status === "idle") ? live : undefined;
+    }, 30_000);
+    assert.ok(row, `${name} did not reach idle`);
+    return row;
+  };
+  for (const verb of ["sleep", "wake"] as const) {
+    const name = `reused-${verb}`;
+    const launch = { name, agent: "pi", model: "mock/gpt-6.2-sol", events: false };
+    writePersona(root, name);
+    assert.equal((await mgr.startAgent(launch)).ok, true);
+    const original = await assertRunning(name);
+    if (verb === "wake") assert.equal((await mgr.sleep(name)).ok, true);
+    const target = { mode: "any" as const, owner: DEV_OWNER, actor: original.id, lifecycleUid: original.lifecycleUid };
+    const operation = mgr[verb];
+    const attempts = { quiesce: 0, pause: 0, stop: 0 };
+    const socket = join(tmpdir(), `seat-probe-${randomUUID().slice(0, 8)}.sock`);
+    const spy = createNetServer((conn) => { attempts.quiesce++; conn.destroy(); });
+    await new Promise<void>((done) => spy.listen(socket, done));
+    let unchanged: boolean | undefined;
+    mgr[verb] = async (requested, opts) => {
+      assert.equal(requested, name);
+      assert.equal(mgr["findManagedByTarget"](target)?.lifecycleUid, original.lifecycleUid);
+      // Dispatch has authorized the exact request. Finish retirement and replacement before the operation takes its lock.
+      const stopped = await mgr["opStop"]({ name, graceful: true }, "operator", true);
+      assert.equal(stopped.ok, true, JSON.stringify(stopped));
+      assert.ok(await until(() => !mgr["retirement"].hasHold(name) && !mgr["agents"].has(name), 20_000));
+      const spawned = await mgr.startAgent(launch);
+      assert.equal(spawned.ok && (spawned.data as { name?: string })?.name, name, JSON.stringify(spawned));
+      const successor = await assertRunning(name);
+      assert.notEqual(successor.lifecycleUid, original.lifecycleUid);
+      assert.ok(successor.handle.pid && successor.control);
+      const handle: AgentHandle & { pause?: () => Promise<void> } = successor.handle;
+      const { pid, stop, pause } = handle;
+      const start = processStartToken(pid!);
+      assert.ok(start);
+      const control = successor.control;
+      const record = readSeatRecord(root, space, name);
+      successor.control = { ...control, path: socket };
+      handle.stop = () => { attempts.stop++; };
+      handle.pause = async () => { attempts.pause++; };
+      try {
+        return await operation.call(mgr, requested, opts);
+      } finally {
+        unchanged = mgr["agents"].get(name) === successor && successor.handle === handle && handle.status() === "running" &&
+          processStartToken(pid!) === start && !mgr["sleepComponent"].hasAsleep(name) &&
+          JSON.stringify(readSeatRecord(root, space, name)) === JSON.stringify(record);
+        handle.stop = stop;
+        handle.pause = pause;
+        successor.control = control;
+      }
+    };
+    try {
+      const reply = await invoke(verb, target);
+      cell("review", `${verb} refuses a same-name successor after dispatch authorizes the old lifecycle`,
+        !reply.ok && reply.error.code === "expired" && reply.error.message.includes(`lifecycle ${target.lifecycleUid}) is not held`) &&
+        unchanged === true && attempts.quiesce === 0 && attempts.pause === 0 && attempts.stop === 0, { reply, unchanged, attempts });
+    } finally {
+      mgr[verb] = operation;
+      await new Promise<void>((done) => spy.close(() => done()));
+      await mgr["opStop"]({ name, graceful: true }, "operator", true);
+    }
+  }
 }
 
 async function wakeCrashHost(): Promise<void> {
@@ -678,6 +753,17 @@ try {
         return p?.status === "idle" && (p.activeAt ?? 0) >= firstTurnAfterWake!.at;
       })(),
     20_000);
+
+    if (commandCells) {
+      const nc = await connect({ servers: staticBroker.servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }) });
+      try {
+        const service = await resolveService(nc, staticSpace, "manager", instrument.epCaller, { instanceId: staticInstance, commands: ["sleep", "wake"] });
+        await checkLifecycleReplacement(mgr, staticWs, staticSpace, async (verb, target) =>
+          (await invokeCommand(nc, staticSpace, service, verb, {}, { target, deadlineMs: 90_000 })).reply);
+      } finally {
+        await nc.close();
+      }
+    }
 
     // --- Cell 2: Sleep mid-turn ---
     const midTurnBefore = provider.turns.length;
@@ -1298,8 +1384,10 @@ try {
       // Keep the remote v1 assertion and exercise the real local provider's loopback read.
       const baseValidateRetained = userMgr.remote.validateRetainedAgent;
       let localExpiry = !commandCells;
+      let optedLocalReads = 0;
       userMgr.remote.validateRetainedAgent = async (input) => {
         if (!localExpiry) return baseValidateRetained(input);
+        if (input.includeRootExpiresAt === true) optedLocalReads++;
         const { includeRootExpiresAt: _flag, ...wireV1 } = input;
         const retained = await baseValidateRetained(wireV1);
         assert.equal(retained.rootExpiresAt, undefined, "v1 request did not opt into an expiry field");
@@ -1389,6 +1477,26 @@ try {
           unknownManaged.handle.status() === "running",
           { unknownSleep, legacyExpiryReads, quiesceAttempts, pauseAttempts, stopAttempts });
         if (commandCells) {
+          const assertLocalExpiryRefusal = (label: string, reply: typeof unknownSleep, expectedLocalReads: number) => {
+            cell("review", `local expiry ${label} refuses opted sleep before quiesce, pause or stop`,
+              !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
+              String(reply.error).includes("cannot tell when user_unknown_exp's credential expires") &&
+              optedLocalReads === expectedLocalReads && legacyExpiryReads === 1 && quiesceAttempts === 0 && pauseAttempts === 0 && stopAttempts === 0 &&
+              userMgr!.manager["agents"].get("user_unknown_exp") === unknownManaged && unknownManaged.handle.status() === "running",
+              { reply, optedLocalReads, legacyExpiryReads, quiesceAttempts, pauseAttempts, stopAttempts });
+          };
+          assertLocalExpiryRefusal("HTTP 404", unknownSleep, 1);
+          authPkg.clearAuthServiceInfo(acc.stateDir);
+          assertLocalExpiryRefusal("missing service info", await userMgr.manager.sleep("user_unknown_exp"), 2);
+          const dead = spawnProcess(process.execPath, ["-e", ""]);
+          await new Promise<void>((done, reject) => {
+            dead.once("error", reject);
+            dead.once("exit", () => done());
+          });
+          assert.ok(dead.pid);
+          assert.throws(() => process.kill(dead.pid!, 0), { code: "ESRCH" });
+          authPkg.saveAuthServiceInfo(acc.stateDir, { url: legacyUrl, cap: authService.cap, pid: dead.pid });
+          assertLocalExpiryRefusal("dead service pid", await userMgr.manager.sleep("user_unknown_exp"), 3);
           localExpiry = false;
           legacyAuth = true;
           const denied = await userMgr.manager.sleep("user_unknown_exp");
@@ -1547,12 +1655,12 @@ try {
 }
 
 if (commandCells) {
-  const expected = { contract: 6, cli: 12, optIn: 4, mixed: 2 };
+  const expected = { contract: 6, cli: 12, optIn: 4, mixed: 2, review: 5 };
   const countsMatch = JSON.stringify(commandCounts) === JSON.stringify(expected);
   console.log(`sleep-wake command cells: ${JSON.stringify(commandCounts)} (expected ${JSON.stringify(expected)})`);
   if (!countsMatch) failed++;
 }
-const EXPECTED_CHECKS = commandCells ? 79 : 55;
+const EXPECTED_CHECKS = commandCells ? 84 : 55;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
