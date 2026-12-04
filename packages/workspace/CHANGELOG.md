@@ -1,5 +1,16 @@
 # @cotal-ai/workspace
 
+## 0.195.0
+
+### Minor Changes
+
+- 2d95004: Windows background service updates can keep hosted Managers and their agents running. Managers started by the new service run in separate scheduled tasks and keep their mesh leases across service replacement or recovery. A first update from an older Windows service still waits for its agents to finish.
+
+### Patch Changes
+
+- @cotal-ai/core@0.195.0
+  - @cotal-ai/owner-session@0.195.0
+
 ## 0.194.0
 
 ### Patch Changes
