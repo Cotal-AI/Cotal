@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { isMainEntry } from './main-entry.mjs';
+
+export function isInstalledSelectionRoot(path, root) {
+  // Match connector retention's root names at the exact set path for this fixture.
+  if (typeof root !== 'string') return false;
+  const name = basename(root);
+  return /^cotal(?:-[a-f0-9]{16})?$/.test(name) && root === join(dirname(path), name);
+}
 
 export function verifySelectedGraphs(graph, version) {
   assert(graph && typeof graph.logicalEntry === 'string' && graph.logicalEntry.startsWith('/'), 'selected root identity missing');
@@ -11,7 +18,8 @@ export function verifySelectedGraphs(graph, version) {
   assert(typeof canonical === 'string' && canonical.startsWith('/'), 'canonical graph root missing');
   const expected = join(canonical, 'installs', createHash('sha256').update(graph.logicalEntry).digest('hex'), 'sets', version, 'selection.json');
   assert.equal(graph.selectionPath, expected, 'selected root path differs');
-  assert.deepEqual(graph.selection, { v: 1, entry: graph.logicalEntry, version, root: join(dirname(expected), 'cotal') }, 'selected root record differs');
+  assert(isInstalledSelectionRoot(expected, graph.selection?.root), 'selected root record differs');
+  assert.deepEqual(graph.selection, { v: 1, entry: graph.logicalEntry, version, root: graph.selectedRoot }, 'selected root record differs');
   assert.equal(graph.selectedRoot, graph.selection.root, 'selected root missing');
   const validRows = rows => Array.isArray(rows) && rows.every(row => Array.isArray(row) && typeof row[0] === 'string' && ['file', 'link', 'directory'].includes(row[1]) && (row[1] === 'directory' || typeof row[2] === 'string'));
   const hasManifest = rows => rows.some(row => row[0] === 'extensions/extensions.json' && row[1] === 'file');
