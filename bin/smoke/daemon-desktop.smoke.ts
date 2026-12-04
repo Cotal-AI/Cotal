@@ -269,11 +269,11 @@ try {
     output: skewOutput });
   check("status-watch streams the compatible service's actual version", skewFrames[0]?.event === "status" && skewFrames[0]?.result.version === "0.0.0-test-skew");
   const update = { current: "0.0.0-test-skew", automatic: false, failures: 0, lastResult: "fixture" };
-  daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", updateStatus: () => update, updateCheck: async () => update, peerUid: (sock) => peerCredentials(sock).uid });
+  daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", updateStatus: () => update, peerUid: (sock) => peerCredentials(sock).uid });
   daemon.generationPending(version, "The old service cannot activate. Run `cotal daemon restart`.");
   const pending = await request({ op: "status" });
   check("desktop status does not expose a terminal instruction in generation state", !JSON.stringify(pending.result.generation).includes("cotal daemon restart"));
-  for (const op of ["name", "update-settings", "update-check"] as const) {
+  for (const op of ["name", "update-settings"] as const) {
     const reply = await request({ op });
     check(`${op} returns sanitized generation state`, reply.ok && !JSON.stringify(reply.result).includes("cotal daemon restart"));
   }

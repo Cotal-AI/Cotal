@@ -34,8 +34,6 @@ pub enum DesktopRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         notify: Option<bool>,
     },
-    #[serde(rename = "update-check")]
-    UpdateCheck {},
     #[serde(rename = "update-release")]
     UpdateRelease { version: String },
     /// The newest released desktop version, read from the release feed without the background service.
@@ -421,7 +419,7 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","path":"/foreign"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-settings","auto":false,"notify":true}"#).is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-settings","notify":"on"}"#).is_err());
-        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check","force":true}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check"}"#).is_err());
         assert!(DesktopRequest::UpdateRelease { version: "0.160.5".into() }.validate().is_ok());
         assert!(DesktopRequest::UpdateRelease { version: "../latest".into() }.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"command-line"}"#).unwrap().validate().is_ok());

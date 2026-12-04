@@ -31,7 +31,6 @@ export type DesktopRequest =
   | AgentRowRequest
   | { readonly op: "update-policy"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
-  | { readonly op: "update-check" }
   | { readonly op: "update-latest" }
   | { readonly op: "update-release"; readonly version: string }
   | { [K in "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]: { readonly op: K } }["about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]
@@ -67,7 +66,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])] };
   }
-  const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-check", "update-latest", "start"].includes(String(o.op));
+  const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-latest", "start"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
   const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
@@ -103,7 +102,7 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     if (o.confirm !== true || !Array.isArray(o.agents) || o.agents.some((id) => typeof id !== "string" || id.length === 0 || id.length > 512)) throw new Error("invalid service confirmation");
     return { op: o.op, confirm: true, agents: o.agents as string[] };
   }
-  if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-check" | "update-latest" | "start" };
+  if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-latest" | "start" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status", space: o.space };
@@ -828,7 +827,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: false, error: { code: "VERSION_MISMATCH", message: "The running daemon and this app have different versions. Update them together before making changes." } });
       return;
     }
-    if (req.op === "update-settings" || req.op === "update-check") {
+    if (req.op === "update-settings") {
       emit({ v: 1, event: "result", ok: true, result: desktopStatus(await updateViaDaemon(client, req), opts.version) }); return;
     }
     if (req.op === "login") {
@@ -864,7 +863,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
     const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal}` : ""}`
       : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
-      : e instanceof CommandFailure && (req.op === "update-settings" || req.op === "update-check") && e.native?.code === "OPERATION_FAILED" ? e.message
+      : e instanceof CommandFailure && req.op === "update-settings" && e.native?.code === "OPERATION_FAILED" ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
         ? "You stopped the background service. Start it to run agents on this computer again."
         : stoppedService
@@ -887,7 +886,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
 /** Shared by the app adapter and the ordinary daemon CLI commands. */
 export async function exchangeDesktopRequest(
   opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">,
-  request: Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "update-check" } | { readonly op: "spaces" } | { readonly op: "logout" } | { readonly space: string }>, { readonly op: "setup" }>,
+  request: Exclude<Extract<DesktopRequest, { readonly op: "name" } | { readonly op: "update-settings" } | { readonly op: "spaces" } | { readonly op: "logout" } | { readonly space: string }>, { readonly op: "setup" }>,
 ): Promise<DaemonResponse> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {

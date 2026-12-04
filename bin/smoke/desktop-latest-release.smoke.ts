@@ -21,6 +21,7 @@ function reply(location?: string, status = 302): typeof fetch {
 
 assert.deepEqual(parseDesktopRequest({ op: "update-latest" }), { op: "update-latest" });
 assert.throws(() => parseDesktopRequest({ op: "update-latest", url: "https://example.test/feed.json" }));
+assert.throws(() => parseDesktopRequest({ op: "update-check" }));
 assert.deepEqual(await readLatestRelease(reply(tag), at), { version: "0.186.0", checkedAt: at() });
 assert.deepEqual(await readLatestRelease(reply("/Cotal-AI/Cotal/releases/tag/v0.186.0"), at), { version: "0.186.0", checkedAt: at() });
 

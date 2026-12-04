@@ -80,7 +80,6 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
       if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
       if (r.op === "update-settings") { update = { ...update!, ...(r.notify !== undefined ? { notify: r.notify } : {}), ...(r.auto !== undefined ? { automatic: r.auto } : {}) }; return ok({ update }); }
-      if (r.op === "update-check") return ok({ update });
       if (r.op === "update-latest") return ok({ version: update?.latest ?? options.appVersion ?? "0.0.0", checkedAt: now });
       if (r.op === "update-release") return ok({ assets: [] });
       if (r.op === "command-line") return ok({ launchers: [] });
@@ -297,7 +296,7 @@ for (const phase of ["current", "failed"] as const) {
       await a.click("check-updates");
       assert.equal(a.checkArgs.length, 2, "manual check must bypass the automatic timer");
       assert.equal(a.checkArgs[1]!.manual, true, "the manual request is unchanged");
-      assert.ok(!a.calls.some(call => call.op === "update-check"), "configured manifest checks do not depend on the registry request");
+      assert.ok(!a.calls.some(call => call.op === "update-latest"), "configured manifest checks do not use the installer release feed");
       await a.tick();
       assert.equal(a.checkArgs.length, 2, "manual checks do not trigger another immediate automatic check");
     } finally { a.dom.window.close(); }
