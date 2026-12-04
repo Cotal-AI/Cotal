@@ -9004,9 +9004,9 @@ withdraw selectively: do not issue overlapping profiles that require independent
 under one indivisible native credential. Check this before issuance, not when a member later
 withdraws access. A future unissued profile needs an issuance fence but no revocation.
 
-Apply the mode, supported operation and writer-authority checks first. These include the
-pre-switch freeze on compiled changes (§15.11) and the unscoped event-name restriction (§15.24).
-Neither an unsupported write nor a switch is a withdrawal exception. For an admissible write,
+Check the current mode, supported operation and writer authority first, including the unscoped
+event-name restriction (§15.24). Neither an unsupported write nor a switch is a withdrawal
+exception. The pre-switch size rule in §15.11 uses the following classification. For an admissible write,
 compare its entire proposed effect with the same committed starting revision. A withdrawal-only
 write removes access and provably adds none for any current or obtainable profile, including
 through dependencies. An obtainable profile is one the current lifecycle, holder, placements and
@@ -9533,11 +9533,15 @@ off, or separately stop the affected admission through its existing authorized l
 Confirm the stop, including that the same over-bound profile cannot renew or wake. Its owner
 may then make a new admission with fewer launch grants if current rules permit it. Repeat the
 size census over issued and obtainable profiles; stopping a socket or editing a local credential
-file is not a remedy. Before the switch an unchanged renewal keeps its bounds. Until the
-switch, refuse every policy change that alters a compiled row, including a change to an older
-rule, an operator grant, an assignment, the baseline or a discovery setting. Calling a write a
-repair does not exempt it. A mediated-only change needs no size
-switch. A loss of access that nobody wrote takes effect with or without the switch.
+file is not a remedy. Before the switch an unchanged renewal keeps its bounds. A separately
+authorized write supported in the current mode that provably only withdraws access commits
+under §15.5, even if it removes or narrows a compiled row. Contain the old grant; any replacement
+must fit the limits in force. This neither enables a mode nor accepts an otherwise unsupported
+forbid. Until the switch, refuse other policy changes that alter a compiled row, including
+changes to older rules, operator grants, assignments, the baseline and discovery settings. A
+repair has the same tests. A mediated-only change needs no size switch. An unwritten loss of
+access takes effect in either mode. A size-only switch does not revoke or replace a credential
+whose effective authority is unchanged; apply the new encoding on its next actual issuance.
 
 Enabling policy writes, forbid writes, owner-keyed policy, the size bound, DM or role mediation,
 or scoped discovery requires the following check. Enabling forbid writes for the first time is
@@ -9681,8 +9685,9 @@ replacement list is larger. The admission check above must already cover that re
 Commit the withdrawal in the enabled mode, contain superseded access, and issue the verified
 replacement. If the bound cannot be re-established, report the capacity fault under §15.5;
 do not silently drop other held access or make the holder wait for the writer to undo the rule.
-This rule neither enables a size switch nor permits a compiled-row change during its pre-switch
-freeze. In a valid replacement use any freed room in the stated order.
+Before the size switch, commit a supported withdrawal under the bounds already in force as
+specified above. Do not combine it with an unproved switch or gain. In a valid replacement use
+any freed room in the stated order.
 
 An unwritten loss such as retirement or lapse has no write to refuse. Never leave lost access
 in force. Confirm revocation, eviction and consumer fences (§15.5) before issuing the safe
@@ -10535,8 +10540,9 @@ A person is a policy identity across all their interactive principals. Apply the
 every profile they can obtain, including CLI operator mints, observers, admins and
 `session-caller`. For that profile check the attachment's input and output under §15.13; it has no bulk channel read. A profile that
 retains an unfiltered read around the decision MUST NOT be issued. The one exception is the
-admin profile's existing payload read while scoped discovery is off. For that read the decision
-is the rail-by-rail enforcement of §15.24.
+admin profile's existing payload read while scoped discovery is off. Preserve that read's
+existing scope under §15.24. At a governed switch §15.10 still requires a confined delivery
+path for the same authorized payloads, or refusal of the switch.
 With scoped discovery on, remove the all-payload read and apply §15.22 to the person.
 
 A `read` forbid for one person on one channel narrows each credential's live subscriptions and
@@ -10566,8 +10572,8 @@ payload rail nor lifts an existing denial.
 A grant by name resolves to the channel by ID or by tag after exceptions. An `all` selector on
 channels counts as a pattern. A launch pattern bounds a grant by name. Alone it gives no read of
 another owner's agent's payload, or of that agent's event posts in a scoped space. A pattern in
-a forbid or exception still covers every matching name. A `post` forbid on the name removes both
-event publish rows. No grant carries from one form to another or opens a rail the publisher's
+a forbid or exception still covers every matching name. In scoped discovery a `post` forbid on
+the name removes both event publish rows. Apply §15.24 while unscoped. No grant carries from one form to another or opens a rail the publisher's
 ceiling withheld. Hiding X removes X's events for the viewer. It does not hide
 an independently visible ordinary channel or its posts. Its configuration stays the space owner's.
 
@@ -10643,12 +10649,21 @@ read still withholds it without proof. A successor inherits no predecessor event
 
 The §13.23 `confirm-attach` operation takes a CHAT sequence. It cannot confirm a post from a
 different source by substituting its sequence, or authorize artifact bytes by channel name
-alone. For an artifact referenced by an event post or payload, withhold confirmation and access
-unless the index binds the artifact to the original source incarnation, sequence, record kind
-and authenticated publisher, and the reader may read that record now under §15.23. Treat a
-legacy index row on an event-shaped name this way unless the original CHAT entry proves it was
-an ordinary post. The ordinary case retains its existing checks. This revision supplies no
-cross-source index or new read grant.
+alone. While unscoped, §13.23 continues to govern confirmed attachments for their own lifetime,
+including after the CHAT post expires. Installation does not change those reads. Check channel
+access on behalf of the actual reader; never reopen a prior denial. Before a scoped cut, include
+unexpired attachments in the retained-obligation census even if their source posts have expired.
+For each still-entitled read, prove the record kind, its binding and a way to serve the attachment
+for its remaining lifetime under the resulting rules. Refuse the switch if any such obligation
+cannot be excluded or preserved. A name of event shape does not establish a record kind.
+
+Once scoped, an ordinary attachment retains its §13.23 checks. For an event post or payload,
+withhold confirmation and access unless the index binds the artifact to the original source
+incarnation, sequence, record kind and authenticated publisher, and the reader may read that
+record under §15.23. Once the original has expired, authenticated classification and binding retained with the
+attachment can still prove its ordinary origin. A name alone cannot. Do not serve an
+unclassified legacy row through the ordinary path. This
+revision supplies no cross-source index or new read grant.
 
 ### 15.23 Retained reads
 
@@ -10715,11 +10730,21 @@ frontiers at leave. Apply the §7 membership interval to each post only within i
 incarnation. Never use a CHAT sequence to order a post from another stream, substitute a public
 position for a private frontier, or return the raw private frontier to the viewer. For example, if the last visible CHAT record is 10 and
 hidden record 11 is the frontier at join, backfill reports 10 and durable inclusion starts
-after 11. If the common cut cannot be established, keep partial durable state fenced and undo
-only the attempted membership generation. Release the cleanup fence only after confirming that
-the generation cannot admit, queue or hand off a copy and that no pending effect from it can
-still complete. If cleanup is uncertain, keep that generation fenced through recovery. Do not
-report a durable join or discard a separately confirmed, still-authorized live subscription (§7).
+after 11. On a failed join, keep partial durable state fenced and undo only the attempted
+membership generation. Release the cleanup fence only after confirming that the generation
+cannot admit, queue or hand off a copy and no pending effect from it can still complete. If
+cleanup is uncertain, keep that generation fenced through recovery. Do not report a durable
+join or discard a separately confirmed, still-authorized live subscription (§7).
+
+For a leave, order concurrent membership changes and source appends with one decision covering
+all of the principal's open generations for the channel. Fix the complete generation set and all
+its source-incarnation frontiers in a durable decision before applying any tombstone. If that
+cut cannot be committed, close none and keep the live subscription. On an uncertain commit or
+partial application, withhold affected handoffs and do not acknowledge them. Recover the decision:
+if committed, finish its generation-guarded tombstones at the recorded positions, never at newer
+heads; if proved absent, restore the unchanged memberships. Keep the fence on missing proof.
+Confirm leave and close the live subscription only after all closures are confirmed. Authorized
+backlog inside the recorded intervals remains deliverable within retention (§7).
 
 To serve a retained record, including a queued copy, the trusted reader MUST verify both:
 
@@ -10746,8 +10771,13 @@ To serve a retained record, including a queued copy, the trusted reader MUST ver
 A loss binds from commit. A gain that changes a live row arrives with the accepted reissue.
 A retained-only gain reissues nobody. If the accepted entitlement already allowed the record,
 serve it at once when policy allows it again. Otherwise it waits for the next accepted issuance.
-Preview and explanation MUST show that wait. A reduced credential can lack a live row and retain
-the history its accepted entitlement allows. Neither a live deny against the current holder nor a
+Preview and explanation MUST show that wait. At issuance record retained authority separately:
+intersect this profile's retained-read ceiling with the retained grants, restrictions and publisher
+scope of the issuance revision. Bind that snapshot only on verified acceptance. Omitting or
+deferring an optional **live** row for size, share or rate neither subtracts an independently
+authorized retained read from this snapshot nor adds one. A profile without a retained-read
+entitlement gets none. A trusted reader must check both steps above at release. Neither a live
+deny against the current holder nor a
 native create row decides the read of a predecessor. The viewer can read a visible predecessor's
 allowed events by name even when the current holder is hidden, and cannot read a hidden
 predecessor's events by acquiring a live grant on the current holder.
@@ -10779,17 +10809,17 @@ and group order in §15.11 and §15.12. Do not refuse the launch to fit the view
 changed rows reissue viewers.
 
 Without scoped discovery, native retained readers keep their owner-and-actor filters. Install
-changes no live or retained read. A `read` forbid stored before install keeps its enforcement
-rail by rail on every profile and renewal. If it denied chat only, do not extend it to payloads
-until the scoped switch. Do not reopen an existing denial. Preview and explanation MUST describe
+changes no live or retained read and no publication right. A `read` or `post` forbid stored
+before install keeps its enforcement rail by rail on every profile and renewal. If it denied
+chat only, do not extend it to payloads until the scoped switch. Do not reopen an existing denial. Preview and explanation MUST describe
 the actual enforcement, including a remaining admin payload read. Once scoped, use §15.22 for
 all records and all profiles.
 
-While unscoped, refuse a new `read` forbid whose selector after exceptions contains any name
-of event shape: `events.` followed by a well-formed principal key. Test IDs, patterns and trusted
+While unscoped, refuse a new `read` or `post` forbid whose selector after exceptions contains any
+name of event shape: `events.` followed by a well-formed principal key. Test IDs, patterns and trusted
 tag matches by name, whether or not a holder exists. For example, `>` covers such names and waits
 for scoped discovery. `>` except `events.*.*` covers none and passes this test. Refuse a tag
-edit that would add any such name to a stored `read` forbid's set, including by removing an
+edit that would add any such name to either kind of stored forbid, including by removing an
 exception tag. Apply that test per name even if a pre-install forbid already covers another
 such name. This is a restriction on which writes the unscoped mode supports, not a credential
 fit or budget refusal. Apply it before the §15.5 classification. While scoped discovery remains
