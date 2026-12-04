@@ -168,7 +168,10 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
   console.log("daemon-generation-live: retired app runtime acceptance passed");
   process.exit(0);
 } else {
-  const cases = args.includes("--manual-admission-repros")
+  const serviceConnectionFlags = ["--retain-hosted-repro", "--retained-service-connection", "--real-manager-units"];
+  const cases = args.includes("--service-connection-repros")
+    ? [[...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"]]
+    : args.includes("--manual-admission-repros")
     ? [["--update-repro", "--manual-admission-race-repro"], ["--update-repro", "--manual-admission-empty-repro"],
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private"],
        ["--update-repro", "--manual-admission-empty-repro", "--round-three-rollback-private", "--rollback-wait-bound"],
