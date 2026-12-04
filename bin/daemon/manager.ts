@@ -7,7 +7,7 @@ import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff 
 import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
 import { readSavedSpaces } from "./account-reconcile.js";
 import type { DaemonPaths } from "./endpoint.js";
-import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import {
@@ -34,7 +34,8 @@ import { readManagerCleanup, writeManagerCleanup, validateManagerCleanupAuthorit
 import { repairStaleCleanup, type StaleCleanup, type StaleCleanupDeps, type StaleCleanupOutcome } from "./manager-stale-cleanup.js";
 import { observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { plainManagerReason } from "./manager-reason.js";
-import { hostedManagerChildren, HostedWorkflowsActive, managerLogLines, safeDiagnostic } from "./manager-children.js";
+import { hostedManagerChildren, HostedWorkflowsActive } from "./manager-children.js";
+import { appendManagerLog, managerExitReason, managerLogLines, managerStartupLine, managerStderrTail, observeChildExit, safeDiagnostic } from "./manager-unit-log.js";
 import { isManagerStartFailureCode, ManagerStartupError, managerStartupCode, type ManagerStartFailureCode } from "./manager-start-failure.js";
 import {
   observeGenerationWork,
@@ -142,7 +143,7 @@ export interface Live {
   healthTimer?: ReturnType<typeof setTimeout>;
   healthTask?: Promise<void>;
   stopping: boolean;
-  stopTask?: Promise<void>;
+  stopTask?: Promise<string | undefined>;
   failures: number;
   healthFailures?: number;
   /** Consecutive health checks in which the Manager graded its serve connection unbound. */
@@ -236,6 +237,20 @@ function hostedLogWriter(l: Live, root: string, append: (text: string) => void, 
     else if (previous !== undefined) writes?.wrote?.(root);
     if (message !== previous) notify();
   };
+}
+
+function managerLaunchEnv(version: string): NodeJS.ProcessEnv {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
+  // The native service does not inherit the updater's environment. Delegate only from the
+  // verified journal for this generation, so boot can materialize connectors under its closure.
+  const recovery = readUpdateRecovery();
+  if (recovery?.phase === "verified-ready" && recovery.installed === version && recovery.owner && liveUpdateClosureOwner(recovery)) {
+    env.COTAL_UPDATE_CLOSURE_OWNER = String(recovery.owner.pid);
+    env.COTAL_UPDATE_CLOSURE_NONCE = recovery.owner.nonce;
+    env.COTAL_UPDATE_CLOSURE_START = recovery.owner.start;
+    env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
+  }
+  return env;
 }
 
 function cleanupRemedyForSpace(home: string, space: string, instanceId: string | undefined, idpUrl?: string): string {
@@ -869,12 +884,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     mkSecretDir(root); mkSecretDir(join(root, ".cotal"));
     writeDefaultPersonaForLaunch(root);
     const logFile = join(root, "manager.log");
-    const append = (text: string) => {
-      const safe = safeDiagnostic(text);
-      if (existsSync(logFile) && statSync(logFile).size + Buffer.byteLength(safe) > 1024 * 1024) renameSync(logFile, `${logFile}.1`);
-      appendFileSync(logFile, safe, { mode: 0o600 });
-      chmodSync(logFile, 0o600);
-    };
+    const append = (text: string) => appendManagerLog(logFile, safeDiagnostic(text));
     let [node, ...argv] = daemonArgv();
     const identity = executionIdentity();
     const source = dirname(dirname(identity?.loadedEntry ?? argv.at(-1)!));
@@ -893,17 +903,8 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let nativeReason: string | undefined, nativeCode: ManagerStartFailureCode | undefined;
     let authorityTerminal = false;
     let authorityStatus: number | undefined;
-    let stderr = "";
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") || ["COTAL_HOME", "COTAL_SKIP_CONNECTOR_SEED", "COTAL_TELEMETRY"].includes(key)));
-    // The native service does not inherit the updater's environment. Delegate only from the
-    // verified journal for this generation, so boot can materialize connectors under its closure.
-    const recovery = readUpdateRecovery();
-    if (recovery?.phase === "verified-ready" && recovery.installed === version && recovery.owner && liveUpdateClosureOwner(recovery)) {
-      env.COTAL_UPDATE_CLOSURE_OWNER = String(recovery.owner.pid);
-      env.COTAL_UPDATE_CLOSURE_NONCE = recovery.owner.nonce;
-      env.COTAL_UPDATE_CLOSURE_START = recovery.owner.start;
-      env.COTAL_UPDATE_CLOSURE_TRANSACTION = "1";
-    }
+    const stderr = managerStderrTail();
+    const env = managerLaunchEnv(version);
     const args = [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version];
     const session = independentUnits ? loadIdpSession(home, entry.userAuth.idp.url) : undefined;
     const login = session?.sub ? managerLogin(entry.userAuth.idp.url, session.sub, session.token) : undefined;
@@ -923,9 +924,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     l.view = { ...l.view, pid: child.pid, retained: undefined, managerVersion: child instanceof ManagerUnit ? child.version : undefined };
     let instanceId: string | undefined;
     let ready = false;
+    let lastStartupLine: string | undefined;
     const report = (message: unknown) => {
       if (!message || typeof message !== "object") return;
-      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown };
+      const frame = message as { kind?: unknown; instanceId?: unknown; reason?: unknown; terminal?: unknown; status?: unknown; code?: unknown; line?: unknown };
+      if (frame.kind === "manager-startup-line" && typeof frame.line === "string") lastStartupLine = managerStartupLine(frame.line) ?? lastStartupLine;
       if ((frame.kind === "manager-refusal" || frame.kind === "manager-start-failure") && isManagerStartFailureCode(frame.code)) nativeCode = frame.code;
       if (frame.kind === "manager-refusal" && typeof frame.reason === "string") {
         nativeReason = safeDiagnostic(frame.reason).slice(0, 1500);
@@ -949,7 +952,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     let ended = false;
     l.exited = new Promise<void>((resolve) => {
       child.once("error", (error) => { closeProbeSession(l); nativeReason = safeDiagnostic(error.message).slice(0, 1500); nativeCode = managerStartupCode(error); ended = true; resolve(); });
-      child.once("exit", (code, signal) => {
+      const onExit = (code: number | null, signal: NodeJS.Signals | null, unitStderr?: string) => {
         closeProbeSession(l);
         stdoutLine("", true);
         stderrLine("", true);
@@ -959,23 +962,27 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
         generationAttempts.delete(child);
         if (l.child === child) l.child = undefined;
         resolve();
-        const lastLine = stderr.trim().split("\n").pop()?.slice(-500);
-        const exitReason = `Manager exited (${signal ?? `code ${code}`})`;
+        const tail = code !== 0 ? unitStderr ?? stderr.read() : "";
+        const exitReason = managerExitReason(code, signal);
         l.unboundSamples = 0;
-        l.view = { ...l.view, pid: undefined, connection: undefined, lastExit: l.stopping && code === 0 && signal === null ? undefined : `${exitReason}${lastLine ? `: ${lastLine}` : ""}` };
+        const lastExit = l.stopping && code === 0 ? undefined : tail ? `${exitReason}: ${tail}` : exitReason;
+        l.view = { ...l.view, pid: undefined, connection: undefined, lastExit };
         if (!nativeReason) nativeReason = exitReason;
         if (!l.stopping && !closed && (l.view.state === "answering" || (l.view.state === "starting" && !l.starting))) {
           l.view = { ...l.view, reason: exitReason };
           schedule(l);
         }
-      });
+      };
+      if (child instanceof ManagerUnit) child.once("exit", onExit);
+      else observeChildExit(child, onExit);
     });
     child.stderr?.setEncoding("utf8");
     const logged = hostedLogWriter(l, root, append, notify, writes);
     const stdoutLine = managerLogLines(logged);
     const stderrLine = managerLogLines((line) => {
       logged(line);
-      stderr = (stderr + line).slice(-8192);
+      stderr.add(line);
+      lastStartupLine = managerStartupLine(line) ?? lastStartupLine;
       if (!authorityTerminal && /✗|remote supervision.*refused|the manager did not start/.test(line)) nativeReason = line.slice(0, 1500);
     });
     child.stdout?.setEncoding("utf8");
@@ -1018,7 +1025,9 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       await pause(250);
     }
     if (closed && child instanceof ManagerUnit) return l.view;
-    await stopChild(l);
+    const expired = !ended && !closed && !l.stopping && Date.now() >= deadline;
+    const deadlineReason = await stopChild(l, expired ? { ms: managerStartBudgetMs, lastLine: lastStartupLine, log: logged } : undefined);
+    if (deadlineReason && !authorityTerminal) nativeReason = deadlineReason;
     if (closed || l.stopping) return l.view;
     const reason = plainManagerReason(safeDiagnostic(nativeReason ?? (last instanceof Error ? last.message : typeof last === "string" ? last : "the Manager exited before answering status")), "the Manager exited before answering status").slice(0, 1500);
     l.startupFailure = nativeCode ?? managerStartupCode(last);
@@ -1167,7 +1176,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       handoffPending = false; resumeGenerationActivity(); return false;
     },
     abortHandoff() { handoffPending = false; resumeGenerationActivity(); },
-    start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && child.exitCode === null && child.signalCode === null; },
+    start, status, refresh, repairConnectors, repairConnectorsFor, startupFailure, hasLiveChild: (space: string) => { const child = live.get(space)?.child; return !!child?.pid && (child instanceof ManagerUnit ? child.connected : child.exitCode === null && child.signalCode === null); },
     serviceStatus: localServiceStatus({ live, status, refresh, describeLoss, generationPending: () => generationPending }), ...hostedAgentActions(home, live),
     async refreshConnectors(): Promise<void> {
       if (closed || generationPending) return;
