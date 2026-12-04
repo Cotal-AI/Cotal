@@ -40,7 +40,7 @@ import { spawn as spawnProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,6 +72,7 @@ import {
   staticSlotKey,
   type AgentHandle,
   type Connector,
+  type LaunchSpec,
   type LifecycleStateTransport,
   type Presence,
   type StaticManagedSlotRow,
@@ -684,6 +685,111 @@ async function refuseWake(manager: Manager, workspace: string, holders: string, 
   }
 }
 
+function obstructSeatRecordWrite(path: string): () => void {
+  const saved = `${path}.smoke-saved`;
+  renameSync(path, saved);
+  mkdirSync(path);
+  return () => {
+    rmdirSync(path);
+    renameSync(saved, path);
+  };
+}
+
+async function prepareWakeFaultSleeper(manager: Manager, peer: CotalEndpoint, workspace: string, name: string, persist: boolean): Promise<string> {
+  writePersona(workspace, name);
+  const started = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  assert.ok(started.ok, JSON.stringify(started));
+  assert.ok(await until(() => peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
+  if (persist) {
+    const text = `persist ${name} before the wake fault`;
+    await sendPeerDm(peer, name, text);
+    assert.ok(await until(() => provider.turns.some((turn) => turn.allText.includes(text))));
+    assert.ok(await until(() => provider.inFlightRequests === 0 && peer.getRoster().find((row) => row.card.name === name && row.status === "idle")));
+  }
+  const slept = await manager.sleep(name);
+  assert.ok(slept.ok, JSON.stringify(slept));
+  return (slept.data as { sessionId: string }).sessionId;
+}
+
+async function checkWakeRelaunchFault(manager: Manager, name: string, inject: (spec: LaunchSpec) => LaunchSpec) {
+  const runtime = manager["runtimeFor"]("pty");
+  const spawn = runtime.spawn;
+  let attempts = 0;
+  let children = 0;
+  runtime.spawn = function (alias, spec, cwd, ref) {
+    const handle = spawn.call(this, alias, alias === name && ++attempts === 1 ? inject(spec) : spec, cwd, ref);
+    if (alias === name) children++;
+    return handle;
+  };
+  try {
+    const reply = await manager.wake(name);
+    return { reply, attempts, children, state: manager["sleepComponent"].asleep.get(name)?.record.state };
+  } finally {
+    runtime.spawn = spawn;
+  }
+}
+
+async function checkRefusedWakeDoesNotRetry(manager: Manager, peer: CotalEndpoint, workspace: string, home: string): Promise<void> {
+  const name = "refusal-session-gone";
+  const sessionId = await prepareWakeFaultSleeper(manager, peer, workspace, name, true);
+  const sessionFile = findPiSessionFile(home, sessionId);
+  assert.ok(sessionFile);
+  const result = await checkWakeRelaunchFault(manager, name, (spec) => {
+    rmSync(sessionFile);
+    return { ...spec, confirm: " \t" };
+  });
+  check("Cell 29a: a proved pre-start refusal does not retry fresh when the saved session disappears",
+    !result.reply.ok && result.attempts === 1 && result.children === 0 && result.state === "asleep", result);
+  await manager["opStop"]({ name }, "operator", true);
+}
+
+async function checkWakeSessionScanFault(manager: Manager, home: string): Promise<void> {
+  const name = "wake-session-scan";
+  const path = join(home, ".pi", "agent", "sessions");
+  const saved = `${path}.smoke-saved`;
+  let obstructed = false;
+  try {
+    const result = await checkWakeRelaunchFault(manager, name, (spec) => {
+      renameSync(path, saved);
+      obstructed = true;
+      writeFileSync(path, "not a directory");
+      return { ...spec, command: process.execPath, args: ["-e", "process.exit(17)"], confirm: undefined };
+    });
+    check("Cell 29b: a failed session scan preserves the proved-exit reply",
+      !result.reply.ok && result.reply.code === "OPERATION_FAILED" && result.reply.error?.includes("it was stopped and stays asleep") &&
+      result.attempts === 1 && result.children === 1 && result.state === "asleep", result);
+  } finally {
+    if (obstructed) {
+      rmSync(path, { force: true });
+      renameSync(saved, path);
+    }
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
+async function checkWakeAsleepRecordFault(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
+  const name = "wake-record-asleep";
+  await prepareWakeFaultSleeper(manager, peer, workspace, name, false);
+  let restore: (() => void) | undefined;
+  try {
+    const result = await checkWakeRelaunchFault(manager, name, (spec) => {
+      const path = seatRecordPath(workspace, space, name);
+      assert.equal(readSeatRecord(workspace, space, name)?.state, "waking");
+      restore = obstructSeatRecordWrite(path);
+      return { ...spec, confirm: " \t" };
+    });
+    check("Cell 29d: wake reports when it could not record the proved refusal as asleep",
+      !result.reply.ok && result.reply.code === "OPERATION_UNKNOWN" &&
+      result.reply.error === `could not record ${name} as asleep after its failed wake; custody was kept` &&
+      result.attempts === 1 && result.children === 0 && result.state === "waking", result);
+  } finally {
+    restore?.();
+    const entry = manager["sleepComponent"].asleep.get(name);
+    if (restore && entry?.record.state === "waking") manager["sleepComponent"]["markAsleep"](entry);
+    await manager["opStop"]({ name }, "operator", true);
+  }
+}
+
 function findPiSessionFile(homeDir: string, sessionId: string): string | undefined {
   const sessionsRoot = join(homeDir, ".pi", "agent", "sessions");
   if (!existsSync(sessionsRoot)) return undefined;
@@ -965,6 +1071,25 @@ try {
       blockedWake?.ok === false && readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep",
       blockedWake);
     allowEviction = true;
+
+    const fenceName = "wake-fence-record";
+    await prepareWakeFaultSleeper(mgr, peerA, staticWs, fenceName, false);
+    let restoreFenceRecord: (() => void) | undefined;
+    onEviction = async () => {
+      onEviction = undefined;
+      restoreFenceRecord = obstructSeatRecordWrite(seatRecordPath(staticWs, staticSpace, fenceName));
+    };
+    try {
+      const fencedWake = await mgr.wake(fenceName).catch((error: unknown) => ({ thrown: String(error) }));
+      check("Cell 29c: a seat-record write error during keeper fencing returns a proved refusal",
+        !!restoreFenceRecord && "ok" in fencedWake && !fencedWake.ok && fencedWake.code === "DEPENDENCY_UNAVAILABLE" &&
+        fencedWake.outcome === "not-executed" && fencedWake.error?.includes("could not fence the presence keeper") &&
+        !mgr["agents"].has(fenceName), fencedWake);
+    } finally {
+      onEviction = undefined;
+      restoreFenceRecord?.();
+      await mgr["opStop"]({ name: fenceName }, "operator", true);
+    }
 
     const turnsBeforeWake = provider.turns.length;
     const wake1 = await mgr.wake("sleeper-a");
@@ -1420,6 +1545,10 @@ try {
     await checkWakeRefusals(mgr, peerA, staticWs, staticSpace);
 
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
+    await checkRefusedWakeDoesNotRetry(mgr, peerA, staticWs, sandboxHome);
+    await checkWakeAsleepRecordFault(mgr, peerA, staticWs, staticSpace);
+    const scanSession = await prepareWakeFaultSleeper(mgr, peerA, staticWs, "wake-session-scan", true);
+    assert.ok(findPiSessionFile(sandboxHome, scanSession));
     const expSpawn = await mgr.startAgent({ name: "expired-cred-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Cell 20a: expired-cred-seat spawns on static mesh", expSpawn.ok, expSpawn);
     await until(() => peerA!.getRoster().find((p) => p.card.name === "expired-cred-seat" && p.status === "idle"), 20_000);
@@ -1459,6 +1588,8 @@ try {
 
     mgr = new FixtureManager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
     await mgr.start();
+
+    await checkWakeSessionScanFault(mgr, sandboxHome);
 
     const bootName = "clear-failure-boot";
     const bootSlot = await mgr["readStaticReconcileSlot"](bootName);
@@ -1924,7 +2055,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
   shutdownErrors.map(String));
 
 // 55 baseline + 22a–22i + three checks each for holder, PTY confirmation, artifacts and custody (23–26) + shutdown.
-const EXPECTED_CHECKS = 88;
+const EXPECTED_CHECKS = 92;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
