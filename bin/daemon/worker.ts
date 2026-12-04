@@ -326,7 +326,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  }), ...(opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
+  }), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
     const [agents] = await Promise.all([managers.agents(cachedAgents), cachedAgents ? undefined : managers.refreshConnectors()]);
     const result = { ...status(), agents };

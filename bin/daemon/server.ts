@@ -95,6 +95,7 @@ export interface ServeOptions {
   /** Native startup admission, checked under the lifetime lock before publishing an endpoint. */
   readonly admit?: () => void;
   readonly independentManagerUnits?: boolean;
+  readonly runtimeNotice?: string;
   readonly worker?: (opts: ServeOptions, home: string, services: ServiceConnections, notify: () => void) => Promise<DaemonRequestWorker>;
 }
 
