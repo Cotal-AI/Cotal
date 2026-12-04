@@ -976,8 +976,8 @@ computer's name. A change in that list is sent with the next poll.
 The heartbeat's `managerStartFailures` lists observed Manager startup failures for desired spaces.
 Each entry has `spaceId` as in `managers`, a stable `code`, an `action` (`repair`, `sign-in` or
 `none`), and a fixed plain-language `message` when it fits. If the heartbeat exceeds 16 KiB,
-the daemon removes the messages. If it still exceeds the limit, the daemon sends the original
-metadata without the report if that fits. Repair asks the computer to retry and repair
+the daemon removes the messages and keeps the remaining report if it fits without the repair ack.
+It omits the report if those fields still exceed the limit. Repair asks the computer to retry and repair
 its local setup. Sign-in is for the space and requires the person at the computer. A 429, a 5xx or no answer from the token route during a start reports `space-unavailable` with no action, as the account poll keeps the session through the same answers. The report
 contains no local error text, paths, account names or credentials. When the daemon observes
 recovery or the space is turned off, it sends the updated list at the next poll. A failed status
@@ -1024,7 +1024,7 @@ counter: `{revision, request: "plan"}`, or `{revision, request: "apply", digest,
 digest of a plan this computer answered. The document's ETag changes with that revision.
 
 The service answers in the heartbeat's `repair` field, sent on the next poll rather than at the next
-60-second heartbeat: `{revision, state, completedAt, digest?, repaired?, reason?, steps?}`.
+60-second heartbeat: `{revision, state, completedAt, digest?, repaired?, reason?, steps?, trimmed?}`.
 `completedAt` is an ISO time. `state` is one of these:
 
 - `planned`: the plan's `digest` and `steps`.
@@ -1047,7 +1047,12 @@ Each step has `step`, `outcome` and `found`, and may have `change`, `consent`, `
 did not run). `found` and `change` are fixed sentences for the step and its outcome, never Repair's
 own words or what the service said. A space is named only by the catalog id this computer recorded
 for the requesting account, and an id longer than 300 characters is left out. An ack has at most 32
-steps and no string over 300 characters.
+steps and no string over 300 characters. To fit an applied or failed ack in the heartbeat, the
+daemon removes `change` text and may remove trailing steps that did not run. It marks this ack
+with `trimmed: true` in the request. The daemon omits an ack that still cannot fit, including a
+plan that cannot fit in full or a failed answer whose failed step cannot fit. It logs whether the
+ack was shortened or omitted and tries the saved answer again at the next heartbeat. The
+desired-spaces poll can continue.
 
 A request acts for the account it came from: the spaces this computer holds for that account by
 its own records (the account's saved custody, or a catalog registration naming it as owner), and
@@ -1091,8 +1096,8 @@ when that save fails. With no readable record, the first `apply` seen is answere
 does not run. So a repeated request, an unchanged poll, a restart, a power cut or a lost record
 never runs a revision again. A digest stays valid whenever the computer is back in the same state,
 so an apply at a new revision with an earlier digest runs if nothing changed. Once an account has
-handled a revision, every heartbeat for it carries the latest ack. A newer revision replaces an
-older one that has not started, so a new `plan` withdraws an `apply` that is waiting. When several
+handled a revision, each heartbeat for it carries the latest ack if it fits. A newer revision
+replaces an older one that has not started, so a new `plan` withdraws an `apply` that is waiting. When several
 accounts ask in the same poll, one read of the computer answers every plan request, identical
 applies share one run, and each account gets its own ack.
 

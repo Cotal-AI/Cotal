@@ -6,7 +6,7 @@ import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cl
 import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
-import { REPAIR_CAPABILITY, type CloudRepair } from "./cloud-repair.js";
+import { fitRepairAck, REPAIR_CAPABILITY, type CloudRepair } from "./cloud-repair.js";
 
 const ACCOUNT_RETRY_EARLY_WINDOW_MS = 600_000;
 const ACCOUNT_RETRY_CEILING_MS = 300_000;
@@ -85,12 +85,12 @@ export function accountSignInRequired(reason?: "computer-removed"): { mode: "sig
     : { mode: "sign-in-required", message: "sign in again", logged: "needs a sign-in" };
 }
 
-interface AccountPollContext {
+export interface AccountPollContext {
   state: AccountComputerStatus;
   etag?: string;
   lastHeartbeat: number;
   sentHosting?: string;
-  sentAck?: string;
+  repairHeartbeat?: { key: string; delivery: "full" | "trimmed" | "omitted" };
   snapshot?: SpaceCatalogSnapshot;
   revision?: number;
   bindingRevisions?: Record<string, number>;
@@ -104,7 +104,10 @@ interface AccountPollHooks {
   beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number) => void;
   finishRetry: (context: AccountPollContext) => void;
   requireSignIn: (context: AccountPollContext, reason?: "computer-removed") => void;
+  log: (line: string) => void;
 }
+
+type AccountPollReconciler = Pick<ReturnType<typeof createAccountReconciler>, "hostedManagers" | "managerStartFailures" | "apply">;
 
 /** Ask the token route whether this cached session still stands. The call carries a cancel signal, so the answer is not a JWT held from an earlier call. A rejection is final. A transport problem is not. */
 async function accountSessionRejected(home: string, idpUrl: string, signal: AbortSignal): Promise<boolean> {
@@ -125,7 +128,7 @@ function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRe
 }
 
 /** One registration and one desired-spaces read. A refusal retries or asks for a sign-in, and never empties the desired set. */
-export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks, repair?: CloudRepair): Promise<{ transient: boolean }> {
+export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: AccountPollReconciler, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks, repair?: CloudRepair): Promise<{ transient: boolean }> {
   const state = context.state;
   // The host can name a Manager after this computer only when the computer says which ones it hosts.
   const spaces = context.snapshot?.spaces ?? [];
@@ -134,33 +137,46 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const hosting = { managers, managerStartFailures };
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
-  const sampled = vitals;
-  const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
-    ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) } }) });
+  const stop = AbortSignal.any([signal, context.abort.signal]);
+  const heartbeat: NonNullable<AccountPollContext["repairHeartbeat"]> = { key: ackKey, delivery: "full" };
+  const request = { dir: home, idpUrl: account.idpUrl, machineId, signal: stop };
   const settle = async (result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
     const bareRefusal = result.status === 401 || result.status === 403;
-    const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
+    const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, stop);
     const outcome = classifyAccountRead(result.status, result.body, rejected, result.retryAfterMs);
     if (outcome.kind === "sign-in") { hooks.requireSignIn(context, outcome.reason); return outcome; }
     if (outcome.kind === "transient") hooks.beginRetry(context, outcome.reason, outcome.retryAfterMs);
     return outcome;
   };
   // A new repair ack goes out on this poll, not at the next minute's heartbeat.
-  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
-    context.abort.signal.throwIfAborted();
-    const sentName = name;
-    const result = await call("PUT");
+  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.repairHeartbeat?.key)) {
+    stop.throwIfAborted();
+    const result = await requestAccountMachine({ ...request, method: "PUT", metadata: {
+      name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting,
+      ...(vitals && !vitalsError ? { vitals: vitals as never } : {}), ...repairMetadata(repair, ack),
+    }, fitRepair: ack && (bytes => {
+      const fitted = fitRepairAck(ack, bytes);
+      heartbeat.delivery = fitted ? "trimmed" : "omitted";
+      return fitted;
+    }) });
     const outcome = await settle(result);
     if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };
     if (result.status === 404) { state.mode = "per-space"; state.hostSupport = "unsupported"; state.message = "account computers unsupported; existing per-space connections remain local"; hooks.finishRetry(context); return { transient: false }; }
     if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
     const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
     if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
-    context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
+    stop.throwIfAborted();
+    const previous = context.repairHeartbeat;
+    if (ack && (previous?.key !== ackKey || previous.delivery !== heartbeat.delivery)) {
+      if (heartbeat.delivery === "trimmed") hooks.log(`cloud repair: revision ${ack.revision} ack was trimmed to fit the heartbeat`);
+      if (heartbeat.delivery === "omitted") hooks.log(`cloud repair: revision ${ack.revision} ack did not fit safely; will retry on the next heartbeat`);
+    }
+    context.repairHeartbeat = heartbeat;
+    context.lastHeartbeat = Date.now(); context.sentHosting = hostedKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
-  context.abort.signal.throwIfAborted();
-  const result = await call("GET");
-  context.abort.signal.throwIfAborted();
+  stop.throwIfAborted();
+  const result = await requestAccountMachine({ ...request, method: "GET", etag: context.etag });
+  stop.throwIfAborted();
   if (result.status === 304) {
     repair?.offer(repairAccount, undefined, false);
     if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal));
