@@ -1055,14 +1055,26 @@ is the same either way. The heartbeat's `managers` and `managerStartFailures` st
 document's rows, as they do for every account. Steps about the background service itself are shared
 by every account on the computer.
 
-Only starting stopped spaces and removing an old registration run from the account. Finding agent
-apps, moving the service to another installation, setting it up and starting it do not: finding
-agent apps refreshes the service, which rewrites its unit and restarts it, and the others move or
-start it, so each one would stop or replace the process that runs the request. Such a step shows as
-`needs-you`, and a plan with one is refused `needs-this-computer`. A step added to Repair later is
-local-only until this list names it. Of the consents, `remove-old-registration` is the one a
-request from the account can use. The service keeps only the consents the request names, and
-implies none.
+Only starting stopped spaces, removing an old registration and setting up the agent app connectors
+again run from the account. Finding agent apps, moving the service to another installation, setting
+it up and starting it do not: finding agent apps refreshes the service, which rewrites its unit and
+restarts it, and the others move or start it, so each one would stop or replace the process that
+runs the request. Such a step shows as `needs-you`, and a plan with one is refused
+`needs-this-computer`. A step added to Repair later is local-only until this list names it. Of the
+consents, `remove-old-registration` is the one a request from the account can use. The service keeps
+only the consents the request names, and implies none.
+
+Setting up the connectors again runs from an account when one of that account's own spaces stopped on
+connector setup. A connector failure that belongs only to another account is never offered to this one,
+and its apply is refused `needs-this-computer` with nothing run.
+
+Agent hosts that are running never hold the repair back, on this computer or another, whichever
+account they belong to. The repair writes the connectors to a new copy beside the one they run from and
+switches new launches to it. A running agent host keeps the copy it started with until it restarts.
+While the repair runs, a launch for one of that account's spaces waits for it and uses its result. A
+launch for any other space waits for it to end and then sets up its own connectors, so it never takes
+the other account's result. An update in progress makes the apply wait, and it is tried again on the
+next poll.
 
 The service takes the account's word for a consent. It does not see a person agree, so the account,
 or anyone who can answer for its address, can start these steps with no one at the computer. When
