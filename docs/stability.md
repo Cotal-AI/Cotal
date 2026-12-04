@@ -12,16 +12,16 @@ a service advertises in discovery.
 | Interface | Reference | Boundary |
 |---|---|---|
 | Messaging, presence, and channel access | [Spec](../SPEC.md), [Build a client](build-a-client.mdx) | Sender identity and durable state follow the documented lifecycle rules. |
-| Service discovery and invocation | [Control surface](control-surface.mdx) | Call through the discovered schema and an issued grant. A cached command name is not enough. |
+| Service discovery and invocation | [Service endpoints](endpoints.mdx) | Call through the discovered schema and an issued grant. A cached command name is not enough. |
 | TypeScript embedding | [Embedding Cotal](embedding.mdx) | Use the public exports, and keep the first-party package versions matched. |
-| CLI automation | [Structured output](cli.mdx#structured-output) | Each command declares its output formats and failure outcomes. |
-| Agent integrations | [Connectors](connectors.mdx) | Support for delivery, resume, and events varies by application. |
+| CLI automation | [Structured output](cli-reference.mdx#structured-output) | Each command declares its output formats and failure outcomes. |
+| Agent integrations | [Connect AI apps](connect-apps.mdx) | Support for delivery, resume, and events varies by application. |
 | Durable workflows | [Cotal Lang](../spec/cotal-lang.md), [Workflow runs](workflows.mdx) | Replay compatibility depends on the recorded language version and the step journal. |
 
 Every interface in the table is implemented, but a deployed host may not enable all of them.
 User-auth service serving, personal-session approval, and remote workflow hosting each need
 authority that the deployment supplies. The
-[composition limits](embedding.mdx#hosted-composition-gaps) are part of the embedding contract.
+[composition limits](embedding-reference.mdx#hosted-composition-gaps) are part of the embedding contract.
 
 ## Package versions
 

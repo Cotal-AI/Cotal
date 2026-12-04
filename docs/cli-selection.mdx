@@ -873,7 +873,7 @@ or the broker's payload limit is too low to start one.
 If the recorded broker address is occupied after a completed stop, `status` and `history` name the
 address and explain how to free it before restarting. The stack keeps its address.
 If a legacy `.cotal/nats.pid` file blocks a controller restart, `status` and `ps` name the file
-and give the same verification step as [startup](cli-startup.mdx#controller-recovery).
+and give the same verification step as [startup](cli-startup-reference.mdx#controller-recovery).
 A space that never started still reads as prepared but not started. When `ps` or `who` suggests starting it at a requested loopback address, the command runs from the invoking folder and names the prepared project root. A `who` read does not start the stack.
 If startup cannot write or search
 its `.cotal` directory, `status` and `ps` give the same repair as `cotal up` without changing permissions.
@@ -1116,7 +1116,7 @@ The scheme is recorded as enforced intent, so every later dial
 through the record demands the handshake (and `meshes add tls://…` against a plaintext broker is
 refused at registration). Without required TLS the fence admits loopback literals, and
 private-overlay literals only with `--allow-unencrypted-overlay`, which records your acceptance that
-the overlay is protected only while its tunnel is up ([Run a mesh](run-a-mesh.mdx#which-addresses-you-may-register)). RFC1918 addresses are refused in both modes because a cafe LAN is private but does not belong to you.
+the overlay is protected only while its tunnel is up ([Run a mesh](self-hosted-mesh.mdx)). RFC1918 addresses are refused in both modes because a cafe LAN is private but does not belong to you.
 `--force` does not change these address rules.
 
 A **user-auth** mesh registers from supplied pinned trust, never guessed: `--user-auth-file`

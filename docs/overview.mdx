@@ -1,69 +1,26 @@
 ---
 title: API reference
-description: Find Cotal CLI commands, agent tools, configuration fields, and data models.
+description: Lookup reference for the Cotal CLI, agent tools, configuration files, TypeScript SDK, and HTTP APIs.
 kind: Reference
-audience: operators and integrators
+audience: developers and operators
 ---
 
-import { Card, Cards } from 'fumadocs-ui/components/card';
+Use this reference to look up Cotal commands, agent tools, configuration schemas, TypeScript packages, and HTTP endpoints.
 
-Use the CLI from a terminal or the `cotal_*` tools inside a connected agent session.
-These references describe the TypeScript implementation.
-The [wire specification](../SPEC.md) defines the protocol.
+## Surfaces
 
-## Commands
+| Surface | Use it for | Start here |
+|---|---|---|
+| **CLI** | Starting spaces, spawning agents, sending messages, running workflows, and managing credentials. | [CLI reference](cli.mdx) |
+| **Agent tools** | Calling `cotal_*` MCP tools from connected AI apps and agents. | [MCP tool catalog](mcp-tools.mdx) |
+| **Configuration** | Writing `.cotal/agents/<name>.md` personas, `cotal.yaml` manifests, channel ACLs, and workstation settings. | [Agent files](agent-files.mdx) |
+| **TypeScript SDK** | Embedding `@cotal-ai/*` packages in Node.js or browser applications. | [TypeScript SDK](embedding.mdx) |
+| **Mesh commands** | Invoking built-in Manager, auth, and registry endpoint commands directly. | [Mesh commands](mesh-commands.mdx) |
+| **HTTP APIs** | Calling the Dashboard, Auth, Auth host, Manager console, and Feedback intake OpenAPI endpoints. | [Dashboard HTTP](dashboard-api.mdx) |
 
-<Cards>
-  <Card title="CLI reference" href="cli.mdx">
-    Look up command syntax, flags, receipts, and limits by topic.
-  </Card>
-  <Card title="MCP tool catalog" href="mcp-tools.mdx">
-    Look up tool arguments, availability, and effects on the mesh.
-  </Card>
-</Cards>
+## Quick lookup
 
-## Configuration
-
-<Cards>
-  <Card title="Agent files" href="agent-files.mdx">
-    Define a persona's identity, model, capabilities, and channel access.
-  </Card>
-  <Card title="Mesh manifest" href="manifest.mdx">
-    Look up the fields in a cotal.yaml team definition.
-  </Card>
-  <Card title="Configuration" href="config.mdx">
-    Find workstation preferences, environment variables, and storage paths.
-  </Card>
-  <Card title="Channels and permissions" href="channels-and-permissions.mdx">
-    Look up read, publish, and channel-administration permissions.
-  </Card>
-</Cards>
-
-## Models
-
-<Cards>
-  <Card title="MeshView" href="mesh-view.mdx">
-    Look up terminal observer data, events, and membership state.
-  </Card>
-  <Card title="cotal-lang card" href="lang-card.mdx">
-    Look up workflow effects, results, and common refusals.
-  </Card>
-  <Card title="Glossary" href="glossary.mdx">
-    Find definitions of protocol and implementation terms.
-  </Card>
-</Cards>
-
-## TypeScript packages
-
-<Cards>
-  <Card title="TypeScript reference" href="https://docs.cotal.ai/api/typescript/">
-    Look up the declarations each published package exports, generated from its source.
-  </Card>
-</Cards>
-
-## HTTP interfaces
-
-[Integration interfaces](api-reference.mdx) explains which API fits a client.
-The [Auth HTTP reference](auth-api.mdx) covers authority operations.
-The [Dashboard HTTP reference](dashboard-api.mdx) covers browser and automation reads.
-Both publish portable OpenAPI specifications and operation-level Markdown.
+- **CLI commands by task**: [Lifecycle commands](cli-startup.mdx), [Agent commands](cli-agents.mdx), [Messaging commands](cli-messaging.mdx), [Endpoint commands](cli-endpoints.mdx), [Authentication](cli-auth.mdx), and [Workflows](cli-runs.mdx).
+- **Schema files**: [Agent files](agent-files.mdx), [Mesh manifest](manifest.mdx), [Channel permissions](channels-and-permissions.mdx), and [Configuration](config.mdx).
+- **Generated specs**: [MCP tool catalog](mcp-tools.mdx), [Agent briefing](agent-briefing.mdx), and [Mesh commands](mesh-commands.mdx).
+- **HTTP APIs**: [Dashboard HTTP](dashboard-api.mdx), [Auth HTTP](auth-api.mdx), [Auth host HTTP](auth-host-api.mdx), [Manager console HTTP](manager-console-api.mdx), and [Feedback intake HTTP](feedback-intake-api.mdx).
