@@ -2,4 +2,4 @@
 "@cotal-ai/cli": patch
 ---
 
-When an installed extension command cannot load, for example `cotal acp` after `npm i -g cotal-ai` left `@cotal-ai/acp` at the older version, the usage event now records the refusal as `DEPENDENCY_UNAVAILABLE` with a fixed description. It used to arrive as a bare exit 1 with no code. The local message and exit status are unchanged.
+When `npm i -g cotal-ai` leaves `@cotal-ai/acp` at an older version, `cotal acp` now shows an ACP client why instead of exiting with a message the client does not display. The client sees an agent that offers only **Sign in to Cotal**, and each new thread fails with the reason and the `cotal update --self` remedy. That sign-in runs `cotal update --self` in a terminal, then signs in. When any installed extension command cannot load, the usage event records the refusal as `DEPENDENCY_UNAVAILABLE` with a fixed description. It used to arrive as a bare exit 1 with no code.

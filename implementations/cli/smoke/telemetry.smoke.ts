@@ -58,13 +58,14 @@ function sandbox(projectName = "project") {
   const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY_URL: url, SHELL: "/bin/zsh", TERM_PROGRAM: "smoke-term" };
   const settingsPath = join(home, ".cotal", "telemetry.json");
   // Asynchronous, so the intake in this process keeps answering while the child runs.
-  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN]) => {
+  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN], input?: string) => {
     const before = received.length;
     const started = Date.now();
     const options = { cwd: project, env: { ...env, ...extra } };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
-    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], timeout: 120_000 });
+    child.stdin?.end(input);
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
@@ -371,6 +372,20 @@ for (const denied of [false, true]) {
     event?.outcome === "refused" && event.exitCode === 1 && event.errorCode === "DEPENDENCY_UNAVAILABLE" &&
     event.errorMessage === "the installed extension that provides this command could not be loaded" && event.errorStack === null &&
     !JSON.stringify(r.sent).includes(s.home), { ...shown(r), event });
+
+  // An ACP client does not show stderr, so the refusal reaches it as a sign-in it can show.
+  const requests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } },
+    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: s.project, mcpServers: [] } },
+  ];
+  const client = await s.run(["acp"], {}, [BIN], requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+  let replies: Body[] = [];
+  try { replies = client.stdout.trim().split("\n").map((line) => JSON.parse(line) as Body); } catch { replies = []; }
+  const [hello, refused] = replies as unknown as Array<{ id?: number; result?: { authMethods?: Array<{ type?: string; args?: string[] }> }; error?: { code?: number; message?: string } }>;
+  check("an ACP client meets an extension that cannot load as a terminal sign-in carrying the remedy",
+    client.status === 1 && replies.length === 2 && hello?.id === 1 && hello.result?.authMethods?.[0]?.type === "terminal" &&
+    hello.result.authMethods[0].args?.join(" ") === "--auth" && refused?.id === 2 && refused.error?.code === -32000 &&
+    refused.error.message?.includes("cotal update --self") === true && !existsSync(marker), { ...shown(client), replies });
 }
 
 for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
