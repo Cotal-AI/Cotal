@@ -1,30 +1,33 @@
 import { lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { win32 } from "node:path";
-import { StartupConfirmMatcher } from "@cotal-ai/seat";
+import { normalizeConfirmText } from "@cotal-ai/seat";
 import { CommandFailure } from "@cotal-ai/workspace";
 
 export const codexWindowsInstaller = "https://chatgpt.com/codex/install.ps1";
 export const codexReplaceBlocked = "Cannot replace older standalone install without confirmation:";
 const replacePrompt = "Replace it with the current Codex setup now? [y/N]:";
-const otherPrompts = ["Uninstall the existing npm-managed Codex now?", "Uninstall the existing bun-managed Codex now?", "Start Codex now?"];
+const otherPrompts = ["Uninstall the existing npm-managed Codex now?", "Uninstall the existing bun-managed Codex now?", "Start Codex now?"]
+  .map(prompt => normalizeConfirmText(`${prompt} [y/N]:`));
 
 type Emit = (line: string) => void;
 
 /** Reply once to each known prompt, including declining the vendor's unrelated offers. */
 export function codexReplacementConsole(write: Emit, progress: Emit) {
-  const replace = new StartupConfirmMatcher(replacePrompt);
-  const decline = otherPrompts.map(prompt => new StartupConfirmMatcher(`${prompt} [y/N]:`));
+  const replace = normalizeConfirmText(replacePrompt);
+  const decline = new Set(otherPrompts);
+  let output = "";
   let confirmed = false;
   return {
     get confirmed() { return confirmed; },
     push(chunk: string) {
-      if (replace.push(chunk)) {
+      output = (output + chunk).slice(-4096);
+      const line = output.split(/[\r\n]/).map(normalizeConfirmText).filter(Boolean).at(-1);
+      if (!confirmed && line === replace) {
         confirmed = true;
         write("y\r");
         progress("Replacing the older Codex installation…");
-      }
-      for (const prompt of decline) if (prompt.push(chunk)) write("n\r");
+      } else if (line && decline.delete(line)) write("n\r");
     },
   };
 }

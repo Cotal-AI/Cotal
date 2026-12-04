@@ -381,12 +381,13 @@ try {
 async function standardCells() {
   const replies: string[] = [], stages: string[] = [];
   const replacement = codexReplacementConsole(value => replies.push(value), value => stages.push(value));
-  replacement.push("Uninstall the existing npm-managed Codex now? [y/N]: ");
+  replacement.push("Diagnostic: Replace it with the current Codex setup now? [y/N]: \r\n");
+  replacement.push("Uninstall the existing npm-managed Codex now? [y/N]: \r\n");
   replacement.push("Replace it with the current Codex");
   check(!replacement.confirmed && replies.join("") === "n\r", "replacement waits for the full prompt and declines an unrelated uninstall");
   replacement.push(" setup now? \x1b[0m[y/N]: ");
-  replacement.push("Replace it with the current Codex setup now? [y/N]: ");
-  replacement.push("Start Codex now? [y/N]: ");
+  replacement.push("\r\nReplace it with the current Codex setup now? [y/N]: ");
+  replacement.push("\r\nStart Codex now? [y/N]: ");
   assert.deepEqual(replies, ["n\r", "y\r", "n\r"]); checks++;
   assert.deepEqual(stages, ["Replacing the older Codex installation…"]); checks++;
   check(replacement.confirmed, "only the exact Codex replacement prompt is approved once");
