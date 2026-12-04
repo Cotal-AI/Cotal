@@ -1,26 +1,40 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, parse } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, parse, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { win32ProcessBinding } from "../../packages/workspace/src/win32-process.js";
 
 if (process.platform !== "win32") process.exit(0);
 const temp = process.env.RUNNER_TEMP!;
 const drive = parse(temp).root;
+const repo = resolve(import.meta.dirname, "../..");
 const binding = win32ProcessBinding();
 const ps = (script: string) => execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8" }).trim();
 console.log(JSON.stringify({ runner: binding.userSid(), drive, ...binding.securityInfo(drive) }));
 console.log(ps(`$acl = Get-Acl -LiteralPath '${drive}'; $acl | Select-Object Owner, Sddl, AccessToString | ConvertTo-Json`));
+for (let folder = temp; folder !== drive; folder = dirname(folder)) {
+  console.log(JSON.stringify({ folder, ...binding.securityInfo(folder) }));
+}
 
 // The published cell exercises the same CLI and npm package paths as the upgrade matrix.
-const { matrixCell } = await import(pathToFileURL(join(import.meta.dirname, "../../scripts/automatic-update-platform-baseline.mjs")).href);
+const { matrixCell } = await import(pathToFileURL(join(repo, "scripts/automatic-update-platform-baseline.mjs")).href);
+const { proofRegistry } = await import(pathToFileURL(join(import.meta.dirname, "fixtures/windows-update-proof-registry.mjs")).href);
 const ownerRefusal = /connector retention path is not private: [A-Z]:\\ is owned by another account/i;
 const busy = /Windows could not replace a file in the npm installation because it is in use/;
 const output = join(temp, "windows-npm-update-refusal");
 mkdirSync(output, { recursive: true });
+const fixed = !process.env.GITHUB_REF_NAME?.endsWith("-red");
+const registry = await proofRegistry(output, repo, fixed);
+process.env.npm_config_registry = registry.url;
 const results = [];
+try {
 for (const forceRefusal of [false, true]) {
+  if (forceRefusal) {
+    process.env.RUNNER_TEMP = join(homedir(), "cotal-rollback-cell");
+    assert.notEqual(parse(process.env.RUNNER_TEMP).root, drive, "rollback must use a separate drive with an accepted owner");
+  }
   const nativeLoads = join(output, `native-loads-${forceRefusal}.jsonl`);
   const report = await matrixCell({
     source: "0.193.1", layout: "npm", state: "fresh", method: "self", "expected-target": "0.194.0",
@@ -52,9 +66,26 @@ if (process.argv.includes('install') && process.argv.includes('cotal-ai@0.193.1'
   const update = report.calls.find((row: { label: string }) => row.label === "upgrade under test");
   if (existsSync(nativeLoads)) console.log(readFileSync(nativeLoads, "utf8"));
   console.log(JSON.stringify({ forceRefusal, result: report.result, update, assertions: report.assertions, error: report.error }));
-  results.push(update);
+  results.push({ update, report });
 }
-assert.ok(results[0], "drive-root case reached the update");
-assert.ok(results[1], "explicit ACL case reached the update");
-assert.ok(!ownerRefusal.test(results[0].stderr), results[0].stderr);
-assert.ok(!busy.test(results[1].stderr), results[1].stderr);
+} finally {
+  process.env.RUNNER_TEMP = temp;
+  await registry.close();
+}
+const upgrade = results[0]!;
+const rollback = results[1]!;
+assert.ok(upgrade.update, "drive-root case reached the update");
+assert.ok(rollback.update, "explicit ACL case reached the update");
+if (!fixed) {
+  assert.match(upgrade.update.stderr, ownerRefusal);
+  assert.match(rollback.update.stderr, /connector retention path is not private: .*installs lets another account delete its contents/);
+  assert.match(rollback.update.stderr, busy);
+  assert.fail("published Windows npm upgrade failed the drive-root and rollback checks");
+}
+assert.ok(!ownerRefusal.test(upgrade.update.stderr), upgrade.update.stderr);
+assert.equal(upgrade.report.result, "passed", upgrade.report.refusal);
+assert.match(rollback.update.stderr, /connector retention path is not private: .*installs lets another account delete its contents/);
+assert.ok(!busy.test(rollback.update.stderr), rollback.update.stderr);
+assert.match(rollback.update.stderr, /cotal-ai@0\.193\.1 was restored and reconciled/);
+assert.equal(rollback.report.selectedCliVersion, "0.193.1");
+assert.ok(rollback.report.assertions.some((row: { name: string; passed: boolean }) => row.name === "no paused recovery record" && row.passed));
