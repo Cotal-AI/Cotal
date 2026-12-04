@@ -36,7 +36,7 @@ export function codexReplacementFailure(reason: string, detail = ""): CommandFai
 export async function replaceStandaloneCodex(powershell: string, command: string, dir: string, env: NodeJS.ProcessEnv, timeoutMs: number, progress: Emit, clean: (line: string) => string) {
   try {
     const folder = lstatSync(dir, { throwIfNoEntry: false });
-    if (!folder?.isDirectory() || folder.isSymbolicLink()) {
+    if (!folder?.isDirectory() || folder.isSymbolicLink() || !["codex.exe", "rg.exe"].every(name => lstatSync(win32.join(dir, name), { throwIfNoEntry: false })?.isFile())) {
       throw codexReplacementFailure("Choose Check again because the older Codex installation is no longer at the expected location.");
     }
   } catch (error) {
@@ -49,9 +49,12 @@ export async function replaceStandaloneCodex(powershell: string, command: string
   const detail = result.tail.join("\n");
   if (result.timedOut) throw codexReplacementFailure("Open PowerShell and run OpenAI’s Codex installer because the update did not finish in Cotal.", detail);
   if (detail.includes("Refusing to replace non-empty directory")) throw codexReplacementFailure("Check for unrelated files in the older Codex installation folder before updating it.", detail);
+  if (/being used by another process|sharing violation/i.test(detail)) throw codexReplacementFailure("Close any running Codex processes before updating the older installation.", detail);
   if (detail.includes(codexReplaceBlocked)) throw codexReplacementFailure("Open PowerShell and approve the replacement in OpenAI’s Codex installer because Cotal couldn’t confirm it.", detail);
   if (result.code !== 0) throw codexReplacementFailure("Open PowerShell and run OpenAI’s Codex installer to see why it stopped.", detail);
-  const replaced = result.confirmed && lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink();
+  let replaced = false;
+  try { replaced = result.confirmed && lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true; }
+  catch { throw codexReplacementFailure("Choose Check again because Cotal could not read the Codex installation after the update.", detail); }
   if (!replaced) throw codexReplacementFailure("Choose Check again because OpenAI’s installer did not confirm that it replaced the older Codex.", detail);
   return { code: result.code, timedOut: result.timedOut, tail: result.tail };
 }

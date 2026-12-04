@@ -509,7 +509,7 @@ const appsScenarios = [
       await openApps(page);
       const row = page.locator('[data-app="codex"]');
       await row.getByRole("button", { name: "Install: Codex", exact: true }).click();
-      const update = row.getByRole("button", { name: "Update Codex: Codex", exact: true });
+      const update = row.getByRole("button", { name: "Update Codex", exact: true });
       await update.waitFor();
       assert.deepEqual(await row.getByRole("button").allTextContents(), ["Update Codex"]);
       assert.match(await row.locator(".app-status").textContent(), /replace your older standalone Codex installation/);

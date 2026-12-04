@@ -85,7 +85,7 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
     button.type = "button"; button.className = "button secondary";
     if (view.action.kind === "open-page") button.className = "text-button";
     button.textContent = view.action.label;
-    button.setAttribute("aria-label", `${view.action.label}: ${app.title}`);
+    if (view.action.kind !== "update") button.setAttribute("aria-label", `${view.action.label}: ${app.title}`);
     const kind = view.action.kind;
     button.addEventListener("click", () => act(kind));
     holder.replaceChildren(button);

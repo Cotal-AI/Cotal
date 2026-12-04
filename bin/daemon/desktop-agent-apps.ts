@@ -348,6 +348,7 @@ async function installAgentApp(app: Declared, download: Emit, emit?: Emit, repla
     const code = canReplace && ran.tail.at(-1)?.startsWith(codexReplaceBlocked) ? "CODEX_REPLACE_REQUIRED" : "INSTALLER_FAILED";
     throw new CommandFailure("failed", "OPERATION_FAILED", `the ${app.install.title} installer stopped with exit code ${ran.code}${reason}`, { native: { code, detail: ran.tail.join("\n") } });
   }
+  if (replace) download("Checking that Windows can find Codex…");
   let path = await accountPath();
   let pathAdded: string | undefined;
   const unresolved = () => app.requires.filter(command => !resolveOnPath(command, { ...process.env, PATH: path }));
@@ -443,7 +444,8 @@ export async function agentAppRequest(req: AgentAppRequest, management: "service
   try {
     return await installAgentApp(declared(req.name), progress, management === "local" ? progress : undefined, req.replace);
   } catch (error) {
-    if (management === "local") throw error;
+    if (management === "local" || error instanceof CommandFailure &&
+        (error.native?.code === "CODEX_REPLACE_REQUIRED" || error.native?.code === "CODEX_REPLACE_FAILED")) throw error;
     throw new CommandFailure("failed", "OPERATION_FAILED", "The agent app operation could not finish.");
   }
 }

@@ -377,7 +377,9 @@ mod tests {
             r#"{"op":"setup","space":"team","idp":"https://example.com","command":"sh"}"#,
             r#"{"op":"agent-app-install","name":"claude","script":"https://example.com/x.sh"}"#,
             r#"{"op":"agent-app-install"}"#,
+            r#"{"op":"agent-app-install","name":"codex","replace":null}"#,
             r#"{"op":"agent-app-sign-in","name":"claude","args":["auth","login"]}"#,
+            r#"{"op":"agent-app-sign-in","name":"codex","replace":true}"#,
             r#"{"op":"agent-apps","path":"/foreign"}"#,
         ] {
             assert!(serde_json::from_str::<DesktopRequest>(input).is_err());
@@ -397,6 +399,13 @@ mod tests {
         assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![] }.validate().is_err());
         assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![] }.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps","refresh":true}"#).unwrap().validate().is_ok());
+        let replace = serde_json::json!({"op": "agent-app-install", "name": "codex", "replace": true});
+        let request: DesktopRequest = serde_json::from_value(replace.clone()).unwrap();
+        assert!(request.validate().is_ok());
+        assert_eq!(serde_json::to_value(request).unwrap(), replace);
+        for (name, replace) in [("codex", false), ("claude", true)] {
+            assert!(DesktopRequest::AgentAppInstall { name: name.into(), replace: Some(replace) }.validate().is_err());
+        }
         for (name, valid) in [("claude", true), ("connector-2", true), ("", false), ("-x", false), ("Claude", false), ("a b", false), ("../x", false), (&"a".repeat(65)[..], false)] {
             assert_eq!(DesktopRequest::AgentAppInstall { name: name.into(), replace: None }.validate().is_ok(), valid, "{name}");
             assert_eq!(DesktopRequest::AgentAppSignIn { name: name.into() }.validate().is_ok(), valid, "{name}");
