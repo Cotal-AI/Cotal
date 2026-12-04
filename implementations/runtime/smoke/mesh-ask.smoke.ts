@@ -619,6 +619,7 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   for (let i = 0; i < 100 && s4.bound.attempt !== 2; i += 1) await wait(100);
   c("the resume re-judges the recorded settle and opens attempt 2 under the same derived token",
     s4.bound.attempt === 2 && s4.bound.askToken === s3.bound.askToken
+      && s4.bound.agent === a6b.agent && s4.bound.deadlineAt === s3.bound.deadlineAt
       && typeof s4.bound.refused === "string" && (s4.bound.refused as string).includes('"estimate" wants number'),
     JSON.stringify(s4.bound));
   c("attempt 2 was relayed exactly once, by the live path: the re-judging resume found its goal and told the seat nothing twice",
@@ -636,8 +637,9 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   const h5 = mk("ak-6c");
   const a6c = await spawnSeat(h5, "6c");
   const attempt2 = digestIdToken(`${T3}:ask-attempt-2`);
+  const deadlineAt = Date.now() + 600_000;
   const s5 = stepCtx(T3, {
-    attempt: 2, askToken: attempt2, deadlineAt: Date.now() + 600_000,
+    attempt: 2, askToken: attempt2, deadlineAt,
     refused: 'the reply\'s "estimate" wants number',
   });
   const h6 = mk("ak-6c");
@@ -648,7 +650,8 @@ const relayOf = (tok: unknown): { invoke?: (typeof turnInvokes)[number]; ask?: R
   const relay5 = relayOf(attempt2);
   c("a resume whose relay never landed re-tells the seat WITH the refusal the entry recorded",
     relay5.ask?.attempt === 2 && typeof relay5.ask?.refused === "string"
-      && String(relay5.ask?.refused).includes('"estimate" wants number'),
+      && String(relay5.ask?.refused).includes('"estimate" wants number')
+      && s5.bound.agent === a6c.agent && s5.bound.deadlineAt === deadlineAt && s5.bound.askToken === attempt2,
     JSON.stringify(relay5.ask));
   await answerToken(attempt2, { estimate: 31 });
   const v3 = await withDeadline(rerelayed.then((v) => v, () => undefined), 20_000, "the re-relayed ask");

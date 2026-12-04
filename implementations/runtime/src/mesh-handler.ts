@@ -1069,17 +1069,18 @@ export class MeshHandler {
     // first pass already wrote, and every retry after that hits it identically: the run wedges on
     // the one effect whose whole design is that re-running it is safe. A crash between the write
     // and the settling append is ordinary, so the retry has to rewrite the same bytes.
+    const agents = req.agents.map((agent) => agent.agent);
     const recorded = ctx.resume?.at;
     const at = typeof recorded === "number" ? recorded : this.now();
-    if (typeof recorded !== "number") await ctx.bind({ at });
+    if (typeof recorded !== "number" || ctx.resume?.agents === undefined) await ctx.bind({ at, agents });
     const step = stepKeyString(ctx.key);
-    for (const agent of req.agents) {
-      const noticeId = runNoticeId(ctx.requestId, agent.agent);
+    for (const addressee of agents) {
+      const noticeId = runNoticeId(ctx.requestId, addressee);
       await writeRunNotice(this.kv, this.binding.endpoint, noticeId, {
         v: 1,
         run: this.binding.runId,
         step,
-        addressee: agent.agent,
+        addressee,
         fact: req.fact,
         at,
       });

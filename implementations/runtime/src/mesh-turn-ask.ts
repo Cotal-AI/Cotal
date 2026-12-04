@@ -460,7 +460,8 @@ export class TurnAsk {
     const deadlineAt = resume?.deadlineAt
       ?? this.now() + parseDuration(req.deadline ?? this.binding.defaultCheckpointTimeout);
     let attempt = resume?.attempt ?? 1;
-    // The resumed attempt is already bound; every attempt this call opens binds before it arms.
+    // On resume keep the attempt and deadline, recording the target if the entry lacks it.
+    if (resume !== undefined && ctx.resume?.agent === undefined) await ctx.bind({ ...ctx.resume, agent: req.agent.agent });
     let bindOwed = resume === undefined;
     let refused: string | undefined = resume?.refused;
     for (;;) {
@@ -470,6 +471,7 @@ export class TurnAsk {
           attempt,
           askToken: token,
           deadlineAt,
+          agent: req.agent.agent,
           ...(refused !== undefined ? { refused } : {}),
         });
       }

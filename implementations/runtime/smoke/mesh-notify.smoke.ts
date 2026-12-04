@@ -185,11 +185,12 @@ const filed = async (agent: string) => await listRunNotices(kv, EP, RUN, agent);
 
   await moving.notify(req as never, capturing());
   c("the instant every notice carries is BOUND with the step, not left to the next clock read",
-    typeof bound.at === "number", JSON.stringify(bound));
-  const retried = await moving.notify(req as never, capturing({ ...bound }))
+    typeof bound.at === "number" && JSON.stringify(bound.agents) === JSON.stringify([PLANNER]), JSON.stringify(bound));
+  delete bound.agents;
+  const retried = await moving.notify(req as never, capturing({ at: bound.at }))
     .then(() => "ok" as const, (e: unknown) => (e as Error).message);
   c("so the resumed pass rewrites the same bytes and the create-only store returns its own record",
-    retried === "ok", retried);
+    retried === "ok" && JSON.stringify(bound.agents) === JSON.stringify([PLANNER]), retried);
   const one = (await filed(PLANNER)).filter((n) => n.spec.step === "/notify:moved#0");
   c("and there is still exactly one notice for that step", one.length === 1, one.length);
 }

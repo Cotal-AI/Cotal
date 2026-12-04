@@ -307,6 +307,8 @@ const host = async (runId: string, mode: "new" | "existing", source: string) => 
 const PANEL = `const dev = await spawn("dev");
 const rev = await spawn("rev");
 const qa = await spawn("qa");
+await monitor(rev, { name: "watch-rev" });
+await notify([qa, dev], { decision: "review", outcome: "ready" }, { name: "tell-panel" });
 const got = await parallel({
   dev: () => ask(dev, { name: "dev-verdict", schema: { verdict: "string" } }),
   rev: () => ask(rev, { name: "rev-verdict", schema: { verdict: "string" } }),
@@ -410,6 +412,20 @@ try {
   const runId = "panel-shared";
   const drive = await host(runId, "new", PANEL);
   const open = await parkedPanel(runId);
+  const parked = await cotalLangRunHost.status(driver, { endpoint: EP, runId, takeoverId: newTakeoverId() });
+  const steps = (view: RunStatusView | undefined) => (view?.journal ?? []).filter((row) => row.kind === "step");
+  const spawnHandle = (name: string) => steps(parked).find((row) => row.effect === "spawn" && row.name === name && row.status === "ok")?.agent;
+  const handles = new Map(["dev", "rev", "qa"].map((name) => [name, spawnHandle(name)]));
+  c("settled spawn rows report distinct incarnation handles, and pending spawn rows have none",
+    [...handles].every(([name, handle]) => handle?.startsWith(`${name}-`) && /#s[0-9]{25}$/.test(handle))
+      && new Set(handles.values()).size === 3
+      && steps(parked).every((row) => row.effect !== "spawn" || row.state !== "pending" || row.agent === undefined));
+  const watching = steps(parked).find((row) => row.name === "watch-rev" && row.status === "ok");
+  const notice = steps(parked).find((row) => row.name === "tell-panel" && row.status === "ok");
+  c("monitor carries its target and notify carries both recipients in request order",
+    watching?.agent !== undefined && watching.agent === handles.get("rev")
+      && notice?.agent === undefined && notice?.agents?.length === 2
+      && notice.agents[0] === handles.get("qa") && notice.agents[1] === handles.get("dev"));
   // Two readers of the drive's own durable on the DRIVER's connection, back to back until the run
   // ends: every settle read the drive makes in that time has a status read beside it.
   const views: Array<RunStatusView | string | undefined> = [];
@@ -429,6 +445,11 @@ try {
     await withDeadline(readers.then(() => true), 30_000, "the status readers") === true);
   const panel = await panelHeld(runId, out);
   c("no branch fails while status reads the drive's own takeover id", panel.held, panel.detail);
+  const settled = await cotalLangRunHost.status(driver, { endpoint: EP, runId, takeoverId: newTakeoverId() });
+  c("each bound ask reports the same target before and after the answer",
+    [...handles].every(([name, agent]) => agent !== undefined
+      && steps(parked).some((row) => row.effect === "ask" && row.name === `${name}-verdict` && row.state === "pending" && row.agent === agent)
+      && steps(settled).some((row) => row.effect === "ask" && row.name === `${name}-verdict` && row.status === "ok" && row.agent === agent)));
   const rows = views.map((v) => (typeof v === "object" ? v.journal : undefined));
   const broken = views.filter((v, i) => typeof v !== "object" || rows[i]!.length === 0 || rows[i]![0]!.kind !== "activation");
   c("and every one of those status reads returned the run from its activation, none torn and none empty",
@@ -535,7 +556,7 @@ try {
   await nc.close();
 }
 
-const EXPECTED_CELLS = 20;
+const EXPECTED_CELLS = 23;
 const ran = ok + fail;
 console.log(`run-host-replay.smoke: ${ok} passed, ${fail} failed`);
 if (ran !== EXPECTED_CELLS) {

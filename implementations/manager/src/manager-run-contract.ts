@@ -187,6 +187,8 @@ export const RUN_STATUS_OUTPUT_SCHEMA = {
           endedAt: { type: "number" },
           winner: { type: "string" },
           lostRace: { type: "string" },
+          agent: { type: "string" },
+          agents: { type: "array", items: { type: "string" } },
           asks: { type: "string" },
           schema: {},
           addressee: { type: "string" },

@@ -280,6 +280,8 @@ let P = "";
     !Object.hasOwn(journalStepRow(1, { ...pending, external: { asks: "Which?" } }), "schema"));
   c("an open hold does not borrow the earlier attempt's schema",
     !Object.hasOwn(journalStepRow(1, { ...pending, external: { asks: "Old?", schema: CHECKPOINT_SCHEMA }, hold: { asks: "New?" } }), "schema"));
+  const heldSpawn = journalStepRow(1, { ...base, kind: "spawn", hold: { asks: "What happened?" }, result: { agent: "answer#uid", persona: "fixture" } });
+  c("a supplied hold outcome cannot identify a seat as produced by a spawn", heldSpawn.agent === undefined);
 }
 
 // A terminal resume changes neither the recorded holder nor the journal and emits no program output.
@@ -1399,7 +1401,7 @@ Kvm.prototype.open = async function (...args) {
 
 // The sentinel: a skipped block above would exit green while running fewer cells than the suite
 // declares, and a count is the only reader that can see that.
-const DECLARED = 161;
+const DECLARED = 162;
 if (ok + fail !== DECLARED) {
   fail += 1;
   console.error(`  ✗ FAIL: the suite declares ${DECLARED} cells but ran ${ok + fail - 1}`);

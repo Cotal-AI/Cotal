@@ -8608,6 +8608,12 @@ its question. A status reader MUST preserve a recorded schema, including an empt
 `null`, and MUST NOT infer one from the program when the entry recorded none. This field provides
 answer guidance and does not impose checkpoint answer validation.
 
+In `run-status`, a `spawn` or `participant` step row carries `agent` when the effect returned
+that handle. `turn`, `ask` and `monitor` rows carry `agent` once the journal records the target,
+while pending and after settlement. A `notify` row carries its recorded `agents` array in request
+order. Each handle is `name#lifecycleUid`, as used by the run. A reader MUST omit these fields
+where the entry does not record the handle or recipient list. An open checkpoint's `addressee` is separate.
+
 A `run-status` request MAY carry `journal: { offset }`, a row offset into the journal. The reply
 then carries `journalTotal`, the journal's row count, and its `journal` holds the rows from
 `offset`, in journal order, that fit in one reply under the serving connection's payload limit: at

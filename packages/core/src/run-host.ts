@@ -249,6 +249,11 @@ export type RunJournalRow =
       /** On a step in a branch that lost a `race`, that race's step key. The program never read
        *  what the step settled with, so an answer it holds was not acted on. */
       readonly lostRace?: string;
+      /** The recorded `name#lifecycleUid` produced by `spawn` or `participant`, or addressed by
+       *  `turn`, `ask` or `monitor`. */
+      readonly agent?: string;
+      /** The recorded `name#lifecycleUid` handles addressed by `notify`, in request order. */
+      readonly agents?: readonly string[];
       /** What an open pause asks, present only while it is open. */
       readonly asks?: string;
       /** The schema recorded for an open checkpoint, passed through without interpretation. */

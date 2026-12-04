@@ -196,8 +196,11 @@ reports; `programHash` is absent for a run with no recorded program), `failure` 
 with its `code` and `message`, and `revoked` or `revocationUnreadable` when the marker says so. A journal row is an `activation` or a `step`. A
 step row carries its `step` key, the `effect` kind and its `name`, `state`, `outcome`, the recorded
 `status` and `errorCode` once settled, the recorded `errorMessage` of a failed or refused step,
-and `startedAt` and `endedAt` in epoch milliseconds. An open
-pause adds its `asks`, its `deadlineAt`, and for a checkpoint its recorded `schema`, the `onExpiry` it was armed with and
+and `startedAt` and `endedAt` in epoch milliseconds. Once recorded, `agent` is the
+`name#lifecycleUid` handle that `spawn` or `participant` returned, or that `turn`, `ask` or
+`monitor` addressed. A `notify` row carries the handles it addressed in `agents`, in request
+order. These fields are absent when the journal did not record the handle or recipient list.
+An open pause adds its `asks`, its `deadlineAt`, and for a checkpoint its recorded `schema`, the `onExpiry` it was armed with and
 the `addressee` its `to` names. A checkpoint's escalation is armed with `proceed`, so it never
 escalates again. A settled pause adds its `answer` and its `amendments`, as the text view prints
 them. A field the

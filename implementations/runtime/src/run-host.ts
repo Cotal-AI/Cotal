@@ -97,6 +97,24 @@ export function journalOutcomeOf(e: JournalEntry): string {
 
 type StepJournalRow = Extract<RunJournalRow, { readonly kind: "step" }>;
 
+function journalStepAgent(e: JournalEntry): string | undefined {
+  if (e.kind === "spawn" || e.kind === "participant") {
+    // A hold's answer is a supplied outcome; the step did not return this value itself.
+    if (e.state !== "settled" || e.status !== "ok" || e.hold !== undefined) return undefined;
+    const agent = (e.result as { agent?: unknown } | null | undefined)?.agent;
+    return typeof agent === "string" ? agent : undefined;
+  }
+  if (e.kind === "turn") {
+    const { name, uid } = e.external ?? {};
+    return typeof name === "string" && typeof uid === "string" ? `${name}#${uid}` : undefined;
+  }
+  if (e.kind === "ask" || e.kind === "monitor") {
+    const agent = e.external?.agent;
+    return typeof agent === "string" ? agent : undefined;
+  }
+  return undefined;
+}
+
 /** Build the one step-row view used by both hosted status reads and the local journal command. */
 export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
   const outcome = journalOutcomeOf(e);
@@ -125,6 +143,8 @@ export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
   const winner = e.kind === "race" && e.status === "ok" && result?.value !== null && typeof result?.value === "object"
     ? (result.value as { index?: unknown }).index
     : undefined;
+  const agent = journalStepAgent(e);
+  const agents = e.kind === "notify" ? e.external?.agents : undefined;
   return {
     n,
     kind: "step",
@@ -139,6 +159,8 @@ export function journalStepRow(n: number, e: JournalEntry): StepJournalRow {
     startedAt: e.startedAt,
     ...(e.endedAt !== undefined ? { endedAt: e.endedAt } : {}),
     ...(typeof winner === "string" ? { winner } : {}),
+    ...(agent !== undefined ? { agent } : {}),
+    ...(Array.isArray(agents) && agents.every((handle) => typeof handle === "string") ? { agents } : {}),
     ...(typeof external?.asks === "string" ? { asks: external.asks } : {}),
     ...(external?.schema !== undefined ? { schema: external.schema } : {}),
     ...(typeof external?.addressee === "string" ? { addressee: external.addressee } : {}),
