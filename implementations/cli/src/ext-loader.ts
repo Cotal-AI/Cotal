@@ -20,6 +20,7 @@ import {
   extensionProvides,
   extensionReinstallAdvice,
   importInstalledExtension,
+  installedProviderPackage,
   installedExtensionPackage,
   isBundledDesktopRuntime,
   isReleaseExtension,
@@ -179,12 +180,13 @@ export function isExtensionStub(cmd: Command): boolean {
 export function overlayExtensions(reg: Registry, warn = (message: string) => console.error(c.red(message))): Command[] {
   const commands = [...reg.all<Command>("command")];
   const owner = new Map<string, string>(); // command name or alias → "" for a builtin, else the owning ext pkg
-  for (const cm of commands) for (const word of [cm.name, ...(cm.aliases ?? [])]) owner.set(word, "");
+  for (const cm of commands) for (const word of [cm.name, ...(cm.aliases ?? [])]) owner.set(word, installedProviderPackage(cm) ?? "");
   for (const ext of loadExtensionsManifest().extensions) {
     for (const cached of ext.commands) {
       const words = [cached.name, ...(cached.aliases ?? [])];
       const clash = words.find((word) => owner.has(word));
       const holder = clash === undefined ? undefined : owner.get(clash);
+      if (holder === ext.pkg) continue; // That package already supplied the live command.
       if (holder !== undefined) {
         // add() refuses fresh collisions, so this install predates the clash: a base upgrade
         // shipped the name (builtin case), or the sibling was added under an older base that
