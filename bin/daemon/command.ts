@@ -32,6 +32,7 @@ import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resol
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths } from "./endpoint.js";
 import { serveDaemon } from "./server.js";
+import { waitForLockHolder } from "./lock-wait.js";
 import { loginFailure, loginFromCli } from "./cli-login.js";
 import { connectCheckViaDaemon, isDaemonConnectBusy, queryDaemon, registerViaDaemon, serviceViaDaemon } from "./client.js";
 import { admitWindowsNativeDaemon, applyInstall, applyUninstall, linuxAutostartUnverified, linuxAutostartWarning, observeDaemonOwnedService, personStopped, type DaemonOwnershipObservation, planInstall, planUninstall, repairMissingInstalledProgram, startInstalled, stopInstalled } from "./install.js";
@@ -784,7 +785,11 @@ async function serve(args: ParsedArgs): Promise<void> {
       ...(process.platform === "win32" && process.env.COTAL_DAEMON_NATIVE_SERVICE === "1" ? { admit: () => admitWindowsNativeDaemon(paths, home) } : {}),
       log: (l) => process.stderr.write(`${l}\n`), ...(home !== undefined ? { sessionDir: home } : {}) });
   } catch (e) {
-    if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
+    if (process.env.COTAL_DAEMON_NATIVE_SERVICE === "1") {
+      process.stderr.write(`daemon startup refused: ${e instanceof Error ? e.message : String(e)}\n`);
+      // launchd would restart a refused serve every ten seconds while the holder runs. Linux and Windows are unchanged.
+      if (process.platform === "darwin" && e instanceof EndpointRefusal && e.code === "LOCK_HELD") await waitForLockHolder(paths, (line) => process.stderr.write(`${line}\n`));
+    }
     throw asFailure(otherRuntimeRefusal(e, paths, home), home);
   }
   const workflowWait = async () => {
