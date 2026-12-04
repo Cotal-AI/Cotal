@@ -575,6 +575,38 @@ async function checkStopWhileRedialing(dir: string, space: string): Promise<void
   }
 }
 
+async function checkOffOnlyDeliveryCredential() {
+  const fixture = await startEnabledPluginSpace();
+  const { channel, chatChannel, endpoint, jsm, mintAgent, space } = fixture;
+  try {
+    const warnings: string[] = [];
+    const daemon = await fixture.startDelivery(async (ep) => {
+      ep.on("warning", (error: Error) => warnings.push(error.message));
+    }, false);
+    const lease = await daemon.acquireDeliveryLease(0);
+    const ready = await daemon.markDeliveryLeaseReady(0, lease);
+    const writerCreds = await mintAgent({ read: [chatChannel], post: [chatChannel, channel], legacy: true });
+    const writer = endpoint({ creds: writerCreds.creds, lifecycleUid: writerCreds.lifecycleUid, consume: false,
+      registerPresence: false, watchPresence: false, card: { kind: "agent", name: "off-only-delivery-writer" } });
+    await writer.start();
+    const control = await writer.multicast("chat with an off-only delivery credential", { channel: chatChannel });
+    const chat = await writer.readHistory(chatChannel);
+    check("CHAT remains ready when the isolated fan-out grant is refused", ready > 0 && chat.items.some(({ id }) => id === control.id));
+    const refused = await writer.multicast("plugin post refused by the off-only credential", { channel })
+      .then(() => false, (error: Error) => /permission|acl/i.test(error.message));
+    check("an off-only credential is refused publishing to EXT after the daemon binds",
+      writer.channelRoutingMode() === "isolated" && refused);
+    // Let more than one attempt pass so a repeated permission refusal would show up.
+    await wait(1_200);
+    check("the refused EXT bind logs one warning naming the space and broker refusal", warnings.length === 1 &&
+      warnings[0]?.includes(space) && /permission/i.test(warnings[0]), warnings);
+    const absent = await jsm.consumers.info(pluginChannelStream(space), PLUGIN_FANOUT_DURABLE)
+      .then(() => false, (error) => isConsumerNotFound(error));
+    check("an off-only delivery credential leaves no EXT consumer", absent);
+    await daemon.releaseDeliveryLease(0, ready);
+  } finally { await fixture.close(); }
+}
+
 async function checkLateDeliveryAuthority() {
   const fixture = await startEnabledPluginSpace();
   const { channel, endpoint, mintAgent, space } = fixture;
@@ -1122,6 +1154,7 @@ try {
   await checkPluginJoinReplay(check);
   await checkPluginFirstFanout(check);
   await checkEnabledUnreadableAuthority(check);
+  await checkOffOnlyDeliveryCredential();
   await checkLateDeliveryAuthority();
 
   console.log(`\nDELIVERY-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

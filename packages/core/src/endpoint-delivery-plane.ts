@@ -148,13 +148,16 @@ export class EndpointDeliveryPlane {
     boundRoute?: PluginChannelSpaceState;
     armed?: boolean;
     pluginFanout?: Promise<void>;
+    pluginFanoutReady?: boolean;
+    pluginFanoutWarned?: boolean;
     retry?: ReturnType<typeof setTimeout>;
     retryDelay?: number;
   };
   private daemonRouteUnknown = false;
 
   private withheldChannel(channel: string): boolean {
-    return this.daemonRouteUnknown && this.routeChannel(channel);
+    const wire = this.daemonRouteWire;
+    return this.routeChannel(channel) && (this.daemonRouteUnknown || (wire?.boundRoute?.enabled === true && !wire.pluginFanoutReady));
   }
 
   private routeChannel(channel: string): boolean {
@@ -293,9 +296,13 @@ export class EndpointDeliveryPlane {
     if (!wire.armed || !wire.admitted || this.daemonRouteWire !== wire ||
         !this.onDaemonRouteWire(wire.nc, wire.admitted) || !this.plane3MayAct()) return;
     if (!this.daemonRouteUnknown) {
+      const fanout = wire.boundRoute?.enabled ? wire.pluginFanout ??= this.bindPluginFanout() : undefined;
       try {
-        if (wire.boundRoute?.enabled) {
-          await (wire.pluginFanout ??= this.bindPluginFanout());
+        if (fanout) {
+          await fanout;
+          if (wire.pluginFanout !== fanout || this.daemonRouteWire !== wire || !wire.armed) return;
+          wire.pluginFanoutReady = true;
+          wire.pluginFanoutWarned = false;
         }
         if (!this.daemonRouteUnknown) {
           clearTimeout(wire.retry);
@@ -304,8 +311,12 @@ export class EndpointDeliveryPlane {
           return;
         }
       } catch (error) {
+        if (wire.pluginFanout !== fanout) return;
         wire.pluginFanout = undefined;
-        if (this.daemonRouteWire === wire && !this.lifecycle.stopped) this.emit("warning", error as Error);
+        if (this.daemonRouteWire === wire && wire.armed && !wire.pluginFanoutWarned && !this.lifecycle.stopped) {
+          wire.pluginFanoutWarned = true;
+          this.emit("warning", new Error(`isolated plugin fan-out unavailable in space ${this.identity.space}: ${(error as Error).message}`, { cause: error }));
+        }
       }
     }
     if (wire.retry || !wire.armed || this.daemonRouteWire !== wire || !this.plane3MayAct()) return;
@@ -347,7 +358,8 @@ export class EndpointDeliveryPlane {
     const wire = this.daemonRouteWire;
     const admitted = wire?.admitted;
     return () => current() && wire !== undefined && admitted !== undefined && this.daemonRouteWire === wire &&
-      wire.admitted === admitted && !wire.validating && !this.daemonRouteUnknown && this.onDaemonRouteWire(wire.nc, admitted);
+      wire.admitted === admitted && !wire.validating && !this.daemonRouteUnknown &&
+      (!wire.boundRoute?.enabled || wire.pluginFanoutReady === true) && this.onDaemonRouteWire(wire.nc, admitted);
   }
 
   /** Serve one runtime durable-membership control request (the server-side delivery daemon). The caller
@@ -658,6 +670,8 @@ export class EndpointDeliveryPlane {
       wire.retry = undefined;
       wire.armed = false;
       wire.pluginFanout = undefined;
+      wire.pluginFanoutReady = false;
+      wire.pluginFanoutWarned = false;
     }
     if (this.deliveryServeSub) {
       try { this.deliveryServeSub.unsubscribe(); } catch { /* already dead */ }
