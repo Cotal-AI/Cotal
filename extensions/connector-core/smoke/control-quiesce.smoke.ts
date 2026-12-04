@@ -19,7 +19,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { connect as connectSocket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
   CotalEndpoint,
@@ -39,7 +39,7 @@ import {
   killAndAwaitExit,
   teardownOnSignal,
 } from "@cotal-ai/smoke-kit";
-import { MeshAgent, type InboxItem } from "../src/agent.js";
+import { MAX_INBOX, MeshAgent, type InboxItem } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { startControlServer, type ControlServerOpts } from "../src/control.js";
 import { controlEndpoint } from "../src/runtime.js";
@@ -461,6 +461,31 @@ try {
     hookCalls === 1 && hookAfterUnquiesce.handled === true,
     { hookCalls, hookAfterUnquiesce },
   );
+
+  // Hold one more real delivery than the inbox cap, then simulate the successor's pull.
+  const texts = Array.from({ length: MAX_INBOX + 1 }, (_, index) => `dm-while-quiesced-${index}`);
+  const held = new Set<string>();
+  receiver.ep.on("message", (message) => {
+    if (message.text.startsWith("dm-while-quiesced-")) held.add(message.text);
+  });
+  receiver.quiesce();
+  const sentAt = Date.now();
+  for (const text of texts) await sender.unicast(receiver.id, text);
+  while (held.size < texts.length && Date.now() - sentAt < 15_000) await sleep(20);
+  assert.equal(held.size, texts.length, "the old connector must see more DMs than the cap before stopping");
+  await receiver.stop();
+  const consumer = await jetstream(observer).consumers.get(dmStream(space), durableName);
+  const returned = new Set<string>();
+  const batch = await consumer.fetch({ max_messages: texts.length, expires: 2_000 });
+  for await (const copy of batch) {
+    const { text } = copy.json<{ text: string }>();
+    if (held.has(text)) returned.add(text);
+    copy.ack();
+  }
+  const ackWait = (await consumer.info()).config.ack_wait!;
+  check("clean quiesced stop hands back every held DM above the inbox cap before ack wait",
+    returned.size === texts.length && (Date.now() - sentAt) * 1_000_000 < ackWait,
+    { held: held.size, returned: returned.size, missing: texts.filter((text) => !returned.has(text)) });
 
   finish();
 } finally {
