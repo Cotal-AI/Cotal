@@ -1038,6 +1038,7 @@ export class EndpointConnection {
   async stopOnce(): Promise<void> {
     if (this.conn.nc) this.parts.credentials.disableLibraryReconnect(this.conn.nc);
     this.lifecycle.stopped = true;
+    this.parts.deliveryPlane.clearPluginRouteRetry();
     this.conn.retiringConnection?.stop.abort();
     for (const follower of this.delivery.activeGoalFollowers) {
       follower.cancel();

@@ -16,7 +16,7 @@ import { connect as connectSocket, createServer, type AddressInfo, type Socket }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, headers, type NatsConnection } from "@nats-io/transport-node";
-import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { DeliverPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { CotalEndpoint, isReachable, createSpaceAuth, mintCreds, provisionAgent, mintLifecycleUid, serverConfig, newIdentity, setupSpaceStreams, principalKey, DEV_OWNER, membershipBucket, MEMBERSHIP_FEED_KEY, standaloneConnectOpts, dlvDurable, type MembershipChange } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -30,7 +30,7 @@ import { PLUGIN_CHANNEL_PROJECTION_KEY } from "../src/plugin-channel-projection.
 import { pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
 import { PLUGIN_CHANNEL_ROOT } from "../src/plugin-channel-route.js";
 import { CONTROL_DELIVERY, FANOUT_DURABLE, MENTION_NOTICE_KEY, chatStream, chatSubject, controlServiceSubject,
-  dlvStream, dmStream, inboxStream, membersBucket, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "../src/index.js";
+  dlvStream, dmStream, inboxStream, membersBucket, pluginFanoutDurableConfig, type CotalMessage, type Delivery, type MessageMeta, type PluginMentionPointer } from "../src/index.js";
 import { PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { PLUGIN_MENTION_POINTER_KEY } from "../src/types.js";
 import { isConsumerNotFound, isStreamNotFound } from "../src/jetstream-missing.js";
@@ -580,8 +580,15 @@ async function checkOffOnlyDeliveryCredential() {
   const { channel, chatChannel, endpoint, jsm, mintAgent, space } = fixture;
   try {
     const warnings: string[] = [];
+    const attempts: number[] = [];
     const daemon = await fixture.startDelivery(async (ep) => {
       ep.on("warning", (error: Error) => warnings.push(error.message));
+      const { nc } = (ep as unknown as { conn: ConnectionState }).conn;
+      const request = nc!.request.bind(nc);
+      nc!.request = (...args) => {
+        if (args[0].startsWith(`$JS.API.CONSUMER.CREATE.${pluginChannelStream(space)}.`)) attempts.push(performance.now());
+        return request(...args);
+      };
     }, false);
     const lease = await daemon.acquireDeliveryLease(0);
     const ready = await daemon.markDeliveryLeaseReady(0, lease);
@@ -597,13 +604,36 @@ async function checkOffOnlyDeliveryCredential() {
     check("an off-only credential is refused publishing to EXT after the daemon binds",
       writer.channelRoutingMode() === "isolated" && refused);
     // Let more than one attempt pass so a repeated permission refusal would show up.
-    await wait(1_200);
+    await until(() => attempts.length >= 3);
     check("the refused EXT bind logs one warning naming the space and broker refusal", warnings.length === 1 &&
-      warnings[0]?.includes(space) && /permission/i.test(warnings[0]), warnings);
+      warnings[0]?.includes(`plugin channel fan-out refused in space ${space}; chat delivery continues:`) && /permission/i.test(warnings[0]), warnings);
+    check("the refused EXT bind backs off across repeated broker denials", attempts.length >= 3 &&
+      attempts[1]! - attempts[0]! >= 200 && attempts[2]! - attempts[1]! >= 450, attempts);
     const absent = await jsm.consumers.info(pluginChannelStream(space), PLUGIN_FANOUT_DURABLE)
       .then(() => false, (error) => isConsumerNotFound(error));
     check("an off-only delivery credential leaves no EXT consumer", absent);
     await daemon.releaseDeliveryLease(0, ready);
+    await daemon.stop();
+    await fixture.startDelivery();
+    const consumers = await jsm.consumers.list(pluginChannelStream(space)).next();
+    check("a later permitted bind leaves exactly one canonical EXT fan-out consumer",
+      consumers.length === 1 && consumers[0]?.name === PLUGIN_FANOUT_DURABLE);
+  } finally { await fixture.close(); }
+}
+
+async function checkConflictingPluginFanout() {
+  const fixture = await startEnabledPluginSpace();
+  try {
+    const stream = pluginChannelStream(fixture.space);
+    const rejected = await fixture.startDelivery(async (ep) => {
+      const { nc } = (ep as unknown as { conn: ConnectionState }).conn;
+      const manager = await jetstreamManager(nc!);
+      await manager.consumers.add(stream, {
+        ...pluginFanoutDurableConfig(fixture.space), deliver_policy: DeliverPolicy.New,
+        filter_subject: pluginChannelSubject(fixture.space, "*", "*", fixture.channel),
+      });
+    }).then(() => false, (error: Error) => /noncanonical filter|consumer already exists/i.test(error.message));
+    check("an unrelated EXT bind error aborts startup when the durable has a conflicting filter", rejected);
   } finally { await fixture.close(); }
 }
 
@@ -1155,6 +1185,7 @@ try {
   await checkPluginFirstFanout(check);
   await checkEnabledUnreadableAuthority(check);
   await checkOffOnlyDeliveryCredential();
+  await checkConflictingPluginFanout();
   await checkLateDeliveryAuthority();
 
   console.log(`\nDELIVERY-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

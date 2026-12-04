@@ -22,6 +22,7 @@ import { issuedPermitsSubject } from "./issued-authority.js";
 import { isConsumerAlreadyExists, isJetStreamMissing, isStreamNotFound } from "./jetstream-missing.js";
 import { deleteMember, durableEligible, listLifecycleMemberChannels, listMembers, membersForFanout, membershipFamilies, readMember } from "./members.js";
 import { watchNativeConnection, type NativeConnectionBinding } from "./native-connection.js";
+import { isPermissionDenied } from "./permission-denied.js";
 import { parseSecretStoreIdentity, type SecretStoreIdentity } from "./secret-store.js";
 import { PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelStream } from "./plugin-channel-route.js";
 import { readPluginChannelSpaceAuthority, type PluginChannelSpaceState } from "./plugin-channel-space-state.js";
@@ -254,7 +255,7 @@ export class EndpointDeliveryPlane {
     if (!this.plane3?.readPluginChannelAuthority) return true;
     if (this.lifecycle.stopped || this.conn.nc !== nc || nc.isClosed()) return false;
     if (this.daemonRouteWire?.nc !== nc) {
-      clearTimeout(this.daemonRouteWire?.retry);
+      this.clearPluginRouteRetry();
       this.daemonRouteWire = { nc, watch: watchNativeConnection(nc, "delivery plugin channel authority") };
     }
     const wire = this.daemonRouteWire;
@@ -313,9 +314,10 @@ export class EndpointDeliveryPlane {
       } catch (error) {
         if (wire.pluginFanout !== fanout) return;
         wire.pluginFanout = undefined;
+        if (!isPermissionDenied(error)) throw error;
         if (this.daemonRouteWire === wire && wire.armed && !wire.pluginFanoutWarned && !this.lifecycle.stopped) {
           wire.pluginFanoutWarned = true;
-          this.emit("warning", new Error(`isolated plugin fan-out unavailable in space ${this.identity.space}: ${(error as Error).message}`, { cause: error }));
+          this.emit("warning", new Error(`plugin channel fan-out refused in space ${this.identity.space}; chat delivery continues: ${(error as Error).message}`, { cause: error }));
         }
       }
     }
@@ -332,6 +334,14 @@ export class EndpointDeliveryPlane {
       }).catch((error: Error) => { if (!this.lifecycle.stopped) this.emit("warning", error); });
     }, delay);
     wire.retry.unref();
+  }
+
+  clearPluginRouteRetry(): void {
+    const wire = this.daemonRouteWire;
+    if (!wire) return;
+    clearTimeout(wire.retry);
+    wire.retry = undefined;
+    wire.retryDelay = undefined;
   }
 
   /** Whether an ALREADY-DISPATCHED unit of Plane-3 work may still take effect.
@@ -666,8 +676,7 @@ export class EndpointDeliveryPlane {
     this.plane3Quiesced = true;
     const wire = this.daemonRouteWire;
     if (wire) {
-      clearTimeout(wire.retry);
-      wire.retry = undefined;
+      this.clearPluginRouteRetry();
       wire.armed = false;
       wire.pluginFanout = undefined;
       wire.pluginFanoutReady = false;
@@ -743,6 +752,8 @@ export class EndpointDeliveryPlane {
     this.armDeliveryControl();
     await this.parts.anycastRail.armAnycastRequests();
     await this.bindChannelFanout(chatStream(this.identity.space), FANOUT_DURABLE, "chat", fanoutDurableConfig(this.identity.space, { ackWaitMs: this.identity.ackWaitMs }));
+    // Callers that did not opt into broker-authority validation have no route watcher or retry.
+    // An explicitly routed bind in that mode must prove its fan-out before returning.
     if (!wire && this.conn.pluginChannelsEnabled) await this.bindPluginFanout();
     await this.runReader();
     if (this.conn.nc !== nc || !this.plane3MayAct()) throw new Error("delivery transport or lease changed while Plane-3 was binding");
