@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, lstatSync } from "node:fs";
+import { closeSync, lstatSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openPrivateAppend } from "@cotal-ai/core";
 import { spaceSegment } from "@cotal-ai/workspace";
@@ -30,7 +30,9 @@ export const darwinManagerHost: ManagerHost = {
     checkDir(root);
     const argv = managerLaunchdArgv(node, args, root, where.unit);
     const { sha256 } = managerLaunchdDefinition(where.unit, argv, log(where.file), env);
-    return { label: where.unit, argv, sha256 };
+    const receipt = { label: where.unit, argv, sha256 };
+    if (Buffer.byteLength(JSON.stringify(receipt)) > 60 * 1024) throw new Error("The hosted Manager LaunchAgent receipt exceeds its bounded size");
+    return receipt;
   },
   async launch(where, { env }, ticket) {
     const receipt = managerLaunchdReceipt(ticket.native, where.file, where.unit);
@@ -40,7 +42,7 @@ export const darwinManagerHost: ManagerHost = {
   alive(id) { return processBirth(id.pid) === id.birth; },
   async inactive(where, ticket) {
     const job = await observeManagerLaunchAgent(where.file, managerLaunchdReceipt(ticket.native, where.file, where.unit));
-    // A bootstrapped job may not have acquired its PID yet. Leave its launch pending.
+    // A bootstrapped job may not have acquired its PID yet. An existing identity proves it ran.
     return !job || job.pid === undefined && !!lstatSync(where.identity, { throwIfNoEntry: false });
   },
   async reap(where, ticket) {
@@ -55,21 +57,27 @@ export const darwinManagerHost: ManagerHost = {
   },
   async signal(where, signal, id, expected, ticket) {
     if (await darwinManagerHost.verify(where, id, ticket) !== expected) throw new Error("The hosted Manager LaunchAgent changed before signal");
-    await managerLaunchctl(["kill", signal, `${managerLaunchdDomain()}/${where.unit}`]);
+    await managerLaunchctl(["kill", signal.slice(3), `${managerLaunchdDomain()}/${where.unit}`]);
   },
   async stop(where, id, expected, ticket) {
     if (id.invocation !== expected) throw new Error("The hosted Manager LaunchAgent changed before stop");
     const receipt = managerLaunchdReceipt(ticket.native, where.file, where.unit);
     await bootoutManagerLaunchAgent(where.file, receipt, id);
-    await reapManagerLaunchAgent(where.file, receipt);
-    reapUnixManagerSocket(where.socket);
+    await darwinManagerHost.reap(where, ticket);
   },
   connect(where, id) { return connectUnixManager(where.socket, id.pid, () => darwinManagerHost.alive(id)); },
   listen(where, receive) { return listenUnixManager(where.socket, receive); },
   async ownIdentity(where, ticket) {
     const birth = processBirth(process.pid);
     if (!birth || process.ppid !== 1) throw new Error("The hosted Manager was not started by launchd");
-    await assertManagerLaunchAgentProcess(where.file, managerLaunchdReceipt(ticket.native, where.file, where.unit), process.pid, birth);
+    const receipt = managerLaunchdReceipt(ticket.native, where.file, where.unit);
+    const bootstrap = receipt.argv.findIndex(arg => arg.endsWith("/manager-launchd-entry.js"));
+    const [root, entry, ...args] = receipt.argv.slice(bootstrap + 1);
+    // The pinned CLI wrapper may replace argv[1] with its private runtime entry.
+    if (bootstrap < 1 || !root || realpathSync(root) !== process.cwd() || !entry || JSON.stringify(args) !== JSON.stringify(process.argv.slice(2))) {
+      throw new Error("The hosted Manager did not enter its recorded launch coordinates");
+    }
+    await assertManagerLaunchAgentProcess(where.file, receipt, process.pid, birth);
     return { invocation: invocation(where.unit, process.pid, birth) };
   },
 };

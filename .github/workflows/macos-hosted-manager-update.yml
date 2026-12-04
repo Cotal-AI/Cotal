@@ -20,6 +20,9 @@ on:
         default: none
 permissions:
   contents: read
+concurrency:
+  group: macos-hosted-update-${{ github.ref }}-${{ inputs.coordinate || 'retained' }}-${{ inputs.offline_operation || 'stop' }}
+  cancel-in-progress: true
 jobs:
   installed-service:
     runs-on: macos-15

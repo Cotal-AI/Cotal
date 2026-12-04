@@ -39,6 +39,14 @@ export function launchAgentLabel(daemonHome: string | undefined): string {
   return `ai.cotal.daemon.${createHash("sha256").update(daemonHome).digest("hex").slice(0, 16)}`;
 }
 
+/** A native marker or orphaned parent alone does not establish launchd custody. */
+export function isDarwinNativeDaemon(daemonHome: string | undefined): boolean {
+  if (process.platform !== "darwin" || process.env.COTAL_DAEMON_NATIVE_SERVICE !== "1" || process.ppid !== 1) return false;
+  const label = launchAgentLabel(daemonHome);
+  const result = darwinLaunchdJob(label);
+  return result.state === "loaded" && result.job.label === label && result.job.pid === process.pid;
+}
+
 /** Restore the previous plist if committing its matching receipt fails. The caller holds the service repair lock. */
 export function publishLaunchAgentPath(paths: DaemonPaths, receipt: UnitReceipt, previous: string, next: string): void {
   const unitSha256 = createHash("sha256").update(next).digest("hex");

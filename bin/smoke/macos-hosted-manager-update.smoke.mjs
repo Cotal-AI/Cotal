@@ -461,7 +461,7 @@ try {
     report.verdict = 'occupied update deferred; same LaunchAgent service, Manager, seat and Manager lease holder';
     console.log('RED', report.verdict);
     if (published) {
-      assert.equal(json(join(pkg, 'package.json')).version, B, 'update must stage/publish B before work is allowed to finish');
+      assert.equal(ok(await cli('--version')).trim(), `cotal-ai ${B}`, 'update must publish B before work is allowed to finish');
       writeFileSync(join(root, 'task-completed'), 'fixture task completed');
       await until(() => processStartTime(report.before.seat.pid), value => value !== report.before.seat.start);
       const activated = await waitForReplacement(report.before.service, space, B);
