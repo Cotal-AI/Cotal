@@ -89,6 +89,25 @@ export class EndpointConnection {
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly cred: CredentialState, private readonly channelRegistry: ChannelRegistryState, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointConnectionDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "channelDiscovery" | "consumers" | "credentials" | "deliveryLease" | "deliveryPlane" | "liveness" | "presence" | "principalServe" | "provisioning" | "reconnection" | "subscriptions">) {}
 
   private get authed() { return this.deps.authed(); }
+
+  private get mayCreatePresenceBucket(): boolean { return !this.authed && !this.identity.readOnce; }
+
+  private createPresenceBucket(kvm: Kvm): Promise<KV> {
+    return kvm.create(presenceBucket(this.identity.space), { ttl: this.identity.ttlMs, storage: PRESENCE_STORAGE });
+  }
+
+  async restorePresenceBucket(kv: KV, epoch: number): Promise<boolean> {
+    const nc = this.conn.nc;
+    const current = () => !this.lifecycle.stopped && this.lifecycle.presenceEpoch === epoch && this.conn.kv === kv;
+    if (!nc || !this.mayCreatePresenceBucket || !current()) return false;
+    // A publish with no responders also looks this way when JetStream is unavailable. Only
+    // broker-confirmed stream absence authorizes a create; never alter an existing bucket.
+    if (!await bucketExists(kv)) {
+      if (!current()) return false;
+      await this.createPresenceBucket(new Kvm(nc));
+    }
+    return current();
+  }
   private requireLifecycleUid(what: string): string { return this.deps.requireLifecycleUid(what); }
   private emitRecoverable(err: Error): void { return this.deps.emitRecoverable(err); }
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
@@ -222,8 +241,8 @@ export class EndpointConnection {
     const createBuckets = !this.authed && !this.identity.readOnce;
     if (this.identity.doWatch || this.identity.doRegister) {
       const kvm = new Kvm(this.conn.nc);
-      this.conn.kv = createBuckets
-        ? await kvm.create(presenceBucket(this.identity.space), { ttl: this.identity.ttlMs, storage: PRESENCE_STORAGE })
+      this.conn.kv = this.mayCreatePresenceBucket
+        ? await this.createPresenceBucket(kvm)
         : await kvm.open(presenceBucket(this.identity.space));
       if (!this.authed && this.identity.readOnce && !(await bucketExists(this.conn.kv))) this.conn.kv = undefined;
     }
@@ -573,6 +592,7 @@ export class EndpointConnection {
         }
         if (s.type === "reconnect") {
           this.parts.credentials.armAuthExpiryReconnectFence(nc);
+          if (this.mayCreatePresenceBucket) this.parts.presence.presenceTransportReconnected();
           // The library re-subscribed on a connection the broker authorized again: re-run the check.
           this.parts.principalServe.rebindPrincipalServes(true);
           this.emit("transport", { connected: true, server: s.server } satisfies TransportState);
