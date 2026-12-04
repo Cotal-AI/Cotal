@@ -1,3 +1,5 @@
+import { ConnectionError, wsconnect, type WsConnectionOptions, type NatsConnection } from "@nats-io/nats-core";
+
 /** How long a close waits for the peer to answer the websocket closing handshake. */
 export const CLOSE_ANSWER_MS = 5_000;
 
@@ -45,6 +47,7 @@ class DialedWebSocket {
   onmessage: Handler = null;
   onerror: Handler = null;
   onclose: Handler = null;
+  errorMessage?: string;
   private readonly socket: WebSocket;
   /** The URL without credentials or query, for messages. */
   private readonly target: string;
@@ -68,6 +71,7 @@ class DialedWebSocket {
       const message = this.openedAt === undefined
         ? `could not open a websocket to ${this.target}: it failed after ${duration(Date.now() - this.startedAt)}; ${reason}`
         : `the websocket to ${this.target} failed after ${duration(Date.now() - this.openedAt)} open; ${reason}`;
+      this.errorMessage = message;
       this.onerror?.({ type: "error", message, error: (event as { error?: unknown }).error });
     };
     this.socket.onclose = (event) => {
@@ -79,7 +83,9 @@ class DialedWebSocket {
       // The transport turns an unclean close into an error only when it has a reason, and with no
       // error it first waits for the send buffer to drain on a socket that has already closed.
       const when = this.openedAt === undefined ? "before it opened" : `after ${duration(Date.now() - this.openedAt)} open`;
-      this.finish({ wasClean, code, reason: `the websocket to ${this.target} closed with code ${code} ${when}${reason === "" ? "" : `: ${reason}`}` });
+      const message = `the websocket to ${this.target} closed with code ${code} ${when}${reason === "" ? "" : `: ${reason}`}`;
+      this.errorMessage ??= message;
+      this.finish({ wasClean, code, reason: message });
     };
   }
 
@@ -125,8 +131,24 @@ class DialedWebSocket {
   }
 }
 
-/** nats-core's `wsFactory` for a websocket dial: `url` is the server address as listed. nats-core
- *  passes its connection options as a second argument, which this does not read. */
-export function dialWebSocket(url: string): Promise<{ socket: WebSocket }> {
-  return Promise.resolve({ socket: new DialedWebSocket(url) as unknown as WebSocket });
+export async function connectWebSocket(options: WsConnectionOptions): Promise<NatsConnection> {
+  let socket: DialedWebSocket | undefined;
+  // The native handshake can see the transport close before it sees the socket error.
+  // Recover the diagnostic from the latest attempt; other errors keep their native type and cause.
+  const describe = <T>(error: T): T | ConnectionError => {
+    if (error instanceof ConnectionError && error.message === "connection closed" && socket?.errorMessage)
+      return new ConnectionError(socket.errorMessage, { cause: error });
+    return error;
+  };
+  const nc = await wsconnect({
+    ...options,
+    wsFactory: async (url) => {
+      socket = undefined;
+      socket = new DialedWebSocket(url);
+      return { socket: socket as unknown as WebSocket };
+    },
+  }).catch((error: unknown) => { throw describe(error); });
+  const closed = nc.closed().then(describe);
+  nc.closed = () => closed;
+  return nc;
 }
