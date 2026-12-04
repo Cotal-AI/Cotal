@@ -388,7 +388,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.reconnection.reconnect();
   }
 
-  /** Stop the endpoint and close its connection.
+  /** Stop the endpoint and close its connection. `flush` gives pending writes a bounded chance to leave.
    *
    *  Every principal serve ends first: its handlers' `signal` aborts, and stop waits for each
    *  handler in flight until its request's deadline at most, so a handler that never settles does
