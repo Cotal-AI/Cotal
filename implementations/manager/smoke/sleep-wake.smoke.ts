@@ -457,13 +457,21 @@ async function checkFailedCustodyClear(manager: Manager, peer: CotalEndpoint, wo
         { stop, starts, retired });
     }
   } finally {
-    if (action !== "boot") await retireCustodyClearFixture(manager, name);
-    manager["runtimeFor"] = runtimeFor;
     try {
+      if (action !== "boot") {
+        await retireCustodyClearFixture(manager, name);
+        // A live retry retires asynchronously and uses this runtime's pinned exit evidence.
+        assert.ok(await until(async () => (await manager["readStaticReconcileSlot"](name))?.phase === "retired"),
+          `${name}'s fixture retirement did not settle`);
+      }
       await Promise.all(references.map((ref) => runtime.reap(ref)));
     } finally {
-      discardLaunchArtifacts(artifacts);
-      rmSync(root, { recursive: true, force: true });
+      manager["runtimeFor"] = runtimeFor;
+      try {
+        discardLaunchArtifacts(artifacts);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     }
   }
 }
