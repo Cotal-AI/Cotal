@@ -19,7 +19,7 @@ function processGroup(pid: number): string | undefined {
 }
 
 async function native(command: string, args: string[], env = daemonUserServiceEnv(), timeout = 8000): Promise<string> {
-  try { return (await exec(command, ["--user", "--no-ask-password", ...args], { env, timeout, maxBuffer: 16_384 })).stdout.trim(); }
+  try { return (await exec(command, ["--user", "--no-ask-password", ...args], { env, timeout, maxBuffer: 16_384, windowsHide: true })).stdout.trim(); }
   catch (error) {
     const text = (error as { stdout?: string }).stdout?.trim();
     if (command === "systemctl" && args[0] === "show" && text && /^LoadState=not-found$/m.test(text) && /^ActiveState=inactive$/m.test(text)) return text;
