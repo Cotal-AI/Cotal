@@ -64,11 +64,13 @@ try {
   check("DM stream and consumer both have three replicas", (await jsm.streams.info(stream)).config.num_replicas === 3 &&
     consumerInfo.config.num_replicas === 3 && consumerInfo.cluster?.replicas?.length === 2, consumerInfo.cluster);
 
-  const opts = { space, servers, channels: [], card: { id: actor, name: actor, kind: "agent" as const }, lifecycleUid };
+  const opts = { space, servers, channels: [], watchPresence: false, registerPresence: false,
+    card: { id: actor, name: actor, kind: "agent" as const }, lifecycleUid };
   const old = new CotalEndpoint(opts);
   const sender = new CotalEndpoint({ ...opts, card: { ...opts.card, id: "sender", name: "sender" }, lifecycleUid: mintLifecycleUid() });
   endpoints.push(old, sender);
-  await Promise.all([old.start(), sender.start()]);
+  await old.start().catch((cause) => { throw new Error("starting the old endpoint", { cause }); });
+  await sender.start().catch((cause) => { throw new Error("starting the sender", { cause }); });
   const held = Promise.withResolvers<Delivery>();
   old.once("message", (_message, delivery) => held.resolve(delivery));
   await sender.unicastAttributed(old.ref().id, "held during sleep");
@@ -93,9 +95,10 @@ try {
   endpoints.push(waking);
   const received = new Map<string, number[]>();
   waking.on("message", (message, delivery) => {
-    const attempts = received.get(message.text) ?? [];
+    const text = message.parts.find((part) => part.kind === "text")?.text ?? "";
+    const attempts = received.get(text) ?? [];
     attempts.push(delivery.redelivery!.deliveryCount);
-    received.set(message.text, attempts);
+    received.set(text, attempts);
     delivery.ack();
   });
   let refusal: unknown;

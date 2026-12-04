@@ -466,7 +466,8 @@ try {
   const texts = Array.from({ length: MAX_INBOX + 1 }, (_, index) => `dm-while-quiesced-${index}`);
   const held = new Set<string>();
   receiver.ep.on("message", (message) => {
-    if (message.text.startsWith("dm-while-quiesced-")) held.add(message.text);
+    const text = message.parts.find((part) => part.kind === "text")?.text;
+    if (text?.startsWith("dm-while-quiesced-")) held.add(text);
   });
   receiver.quiesce();
   const sentAt = Date.now();
@@ -478,8 +479,8 @@ try {
   const returned = new Set<string>();
   const batch = await consumer.fetch({ max_messages: texts.length, expires: 2_000 });
   for await (const copy of batch) {
-    const { text } = copy.json<{ text: string }>();
-    if (held.has(text)) returned.add(text);
+    const text = copy.json<{ parts: Array<{ kind: string; text?: string }> }>().parts.find((part) => part.kind === "text")?.text;
+    if (text !== undefined && held.has(text)) returned.add(text);
     copy.ack();
   }
   const ackWait = (await consumer.info()).config.ack_wait!;
