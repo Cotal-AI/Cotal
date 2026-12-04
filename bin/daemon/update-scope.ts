@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
+import { processStatFields } from "@cotal-ai/seat";
 import { claimUpdateClosureAccess, inspectGlobalUpdateChild, isWaitingRestore, readUpdateRecovery } from "@cotal-ai/workspace";
 import { updateRuntime } from "@cotal-ai/cli/update";
 import { queryDaemon } from "./client.js";
@@ -89,9 +90,13 @@ export async function adoptAutomaticUpdateChild(): Promise<boolean | void> {
   const parentGroup = group(parent);
   const childGroup = group(self);
   const workerUnit = parentGroup.split("/").at(-1);
-  const worker = workerUnit && /^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(workerUnit)
-    && property(workerUnit, "MainPID") === String(parent) && property(workerUnit, "ControlGroup") === parentGroup
-    && property(workerUnit, "Transient") === "yes" && property(workerUnit, "BindsTo").split(/\s+/).includes(plan.unit);
+  const workerPid = Number(processStatFields(parent)?.[1]);
+  const workerBirth = workerPid > 1 ? processBirth(workerPid) : undefined;
+  const worker = workerBirth && workerUnit && /^cotal-daemon-worker-[a-f0-9]+-[a-f0-9]+\.service$/.test(workerUnit)
+    && property(workerUnit, "MainPID") === String(workerPid) && property(workerUnit, "ControlGroup") === parentGroup
+    && property(workerUnit, "Transient") === "yes" && property(workerUnit, "BindsTo").split(/\s+/).includes(plan.unit)
+    && statSync(`/proc/${workerPid}`).uid === process.getuid!() && group(workerPid) === parentGroup
+    && processBirth(workerPid) === workerBirth && processStatFields(parent)?.[1] === String(workerPid) && authenticate();
   if ((parentGroup === serviceGroup || worker) && childGroup === parentGroup) {
     const accepted = run("busctl", ["--user", "--no-pager", "--timeout=15s", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", scope, "fail", "2", "Description", "s", description, "PIDs", "au", "2", String(self), String(parent), "0"]);
     if (!/^o "\/org\/freedesktop\/systemd1\/job\/\d+"$/.test(accepted)) throw new Error(`scope start outcome is unknown: ${accepted}`);
