@@ -52,8 +52,8 @@ function seedRecords(home: string): void {
   }
 }
 
-/** A second installation: the same built CLI in another folder, as an app bundle or npm would place
- *  it. It shares this checkout's installed dependencies through a link, so only its entry differs. */
+/** A second CLI entry backed by the checkout's dependencies. The recording supervisor exercises
+ *  receipt ownership and takeover, but does not run separate systemd workers for these copies. */
 function otherInstallation(): string {
   const other = mkdtempSync(join(repo, ".repro-tmp", "other-install-"));
   cpSync(join(repo, "bin/dist"), join(other, "dist"), { recursive: true });
@@ -81,7 +81,7 @@ for (const mode of ["uninstall-erases", "declined", "app-change-running", "moved
   for (const path of [home, config, rt, native]) mkdirSync(path, { mode: 0o700 });
   const effects = join(root, "effects");
   const path = [native, ...(process.env.PATH ?? "").split(delimiter).filter(isAbsolute)].join(delimiter);
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rt, PATH: path, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "INVOCATION_ID")), HOME: home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: rt, PATH: path, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
   const paths = daemonPaths(env, home);
   mkdirSync(paths.state, { recursive: true, mode: 0o700 });
   seedRecords(home);
