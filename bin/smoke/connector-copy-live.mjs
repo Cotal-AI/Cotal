@@ -65,7 +65,7 @@ function environment(sb) {
 }
 
 async function seedFixture(run, src, reports) {
-  writeFileSync(join(src, "package.json"), JSON.stringify({ name: "copy-fixture-connector", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
+  writeFileSync(join(src, "package.json"), JSON.stringify({ name: "copy-fixture-connector", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0", "@cotal-ai/connector-core": ">=0.1.0" } }));
   // The seat periodically reads the entry from its own connector copy.
   writeFileSync(join(src, "dist/seat.mjs"), `
 import { readFileSync, writeFileSync } from "node:fs";
@@ -80,12 +80,13 @@ process.on("SIGTERM", () => process.exit(0));
 `);
   writeFileSync(join(src, "dist/index.js"), `
 import { registry } from "@cotal-ai/core";
+import { launchEnv } from "@cotal-ai/connector-core";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 const seat = fileURLToPath(new URL("./seat.mjs", import.meta.url));
 registry.register({ kind: "connector", name: "copy-fixture", requires: ["node"], buildLaunch: o => ({
   command: process.execPath, args: [seat], env: {
-    PATH: process.env.PATH, HOME: process.env.HOME, COPY_REPORT: join(${JSON.stringify(reports)}, o.name + ".json"),
+    ...launchEnv(), COPY_REPORT: join(${JSON.stringify(reports)}, o.name + ".json"),
   },
 }) });
 `);
