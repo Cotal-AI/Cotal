@@ -57,6 +57,8 @@ Read from `implementations/auth/src/service.ts` (`runAuthService`, `startAuthCon
   `armRenewal`'s spacing table in `packages/core/src/renewal.ts` (keyed by space). The other
   module-level maps on the service path are `WeakMap`s keyed by per-context objects. Two contexts in
   one process share no row of any of them.
+- A failed JetStream account check fails the current sealed scan. The next scan on that scanner
+  tries the check again. A successful check is cached for the life of the scanner.
 
 Two things are single-space by construction: the process shell in `runAuthService`, and the CLI's
 flags, which carry one space's listener settings.

@@ -250,8 +250,20 @@ try {
   {
     const g8 = mkGrant(sid(8), { exp: NOW + 5_000 });
     await redeemSession(g8, PRESENTER, hooks);
+    const request = nc.request;
+    const firstInfoFailure = new Error("first scanner account check failed");
+    nc.request = async (subject, payload, options) => {
+      if (subject === "$JS.API.INFO") throw firstInfoFailure;
+      return request.call(nc, subject, payload, options);
+    };
+    try {
+      const error = await sweepSessions(store, hooks, { now: NOW + 1_000 }, scanner).then(() => undefined, (e: unknown) => e);
+      c("the first sweep reports the scanner's account check error", error === firstInfoFailure, error);
+    } finally {
+      nc.request = request;
+    }
     const idle = await sweepSessions(store, hooks, { now: NOW + 1_000 }, scanner);
-    c("an in-life active row is left alone", idle.acted === 0, idle);
+    c("the next sweep scans successfully and leaves the in-life active row alone", idle.acted === 0, idle);
     const pass1 = await sweepSessions(store, hooks, { now: NOW + 6_000 }, scanner);
     c("past exp the sweep transitions and revokes (one row acted)", pass1.acted === 1, pass1);
     const row = JSON.parse(dec.decode((await kv.get(sessionLedgerKey(sid(8))))!.value)) as { state: string; revoked: { caller: boolean; serving: boolean } };

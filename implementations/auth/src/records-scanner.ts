@@ -47,11 +47,11 @@
  *   drain makes an OUT-OF-FILTER delivery from a foreign re-resolution loud, while a foreign
  *   same-or-narrower filter stays covered by that composition assumption, not by the check.
  */
-import { jetstream, jetstreamManager, type JetStreamClient, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, type JetStreamClient } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { EpEnvelopeError, RECORD_KINDS, assertInboxConnId, assertPrincipalOwnerToken, parseGoalIndexEntry, parseRecordKey, recordsBucket, recordsKvStreamName, type GoalIndexEntry, type PlaneConnTuple } from "@cotal-ai/core";
 import { openAuthorityClient, type AuthorityClient } from "./authority-client.js";
-import { drainLiteralConsumer, type LiteralConsumerProbe } from "./literal-consumer.js";
+import { drainLiteralConsumer, lazyScannerManager, type LiteralConsumerProbe } from "./literal-consumer.js";
 import { guardedScan, type ScanGuard } from "./plane-claim.js";
 import { serializedFor } from "./serialized.js";
 import type { ServiceKeys } from "./store.js";
@@ -200,9 +200,8 @@ function buildScanner(nc: NatsConnection, space: string, onClose: () => Promise<
   const bucket = recordsBucket(space);
   const stream = recordsKvStreamName(space);
   const keyPrefixLen = `$KV.${bucket}.`.length;
-  let jsmP: Promise<JetStreamManager> | undefined;
   let jsRef: JetStreamClient | undefined;
-  const jsmOf = (): Promise<JetStreamManager> => (jsmP ??= jetstreamManager(nc));
+  const jsmOf = lazyScannerManager(nc);
   const jsOf = (): JetStreamClient => (jsRef ??= jetstream(nc));
 
   const scanOnce = async (rawFilter: string): Promise<RawRecordsEntry[]> => {
