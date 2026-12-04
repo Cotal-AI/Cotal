@@ -225,6 +225,19 @@ function createHostingReport(saved: Saved, managers: Managers) {
   };
 }
 
+function withdrawn(home: string, space: string, owner: string, id: string, bindingRevision: number, session?: string): boolean {
+  const row = readManagerWithdrawal(home, space);
+  return !!(row?.local && row.completed && row.binding.owner === owner && row.binding.id === id &&
+    bindingRevision === row.binding.revision && row.binding.session === session);
+}
+
+function locallyRemovedSpace(home: string, space: string, prior: ManagedSpace | undefined): boolean {
+  const owner = prior && knownMachineAccounts(home).find(account => account.ownerKey === prior.owner);
+  const login = owner && loadIdpSession(home, owner.idpUrl);
+  const session = owner && login?.sub ? managerLogin(owner.idpUrl, login.sub, login.token).session : undefined;
+  return (prior && withdrawn(home, space, prior.owner, prior.id, prior.revision, session)) || prior?.removedAt !== undefined;
+}
+
 /** Reconcile through the same checked service and Manager operations as local setup. */
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
@@ -258,11 +271,6 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     if (state) { delete state.removedAt; persist(); retryAt.delete(space); }
   };
   const desiredByOwner = new Map<string, Set<string>>();
-  const withdrawn = (space: string, owner: string, id: string, bindingRevision: number, session?: string) => {
-    const row = readManagerWithdrawal(home, space);
-    return !!(row?.local && row.completed && row.binding.owner === owner && row.binding.id === id &&
-      bindingRevision === row.binding.revision && row.binding.session === session);
-  };
   const desiredAll = () => new Set([...desiredByOwner.values()].flatMap(set => [...set]));
   const apply = (account: AuthSpaceCatalogAccount, snapshot: SpaceCatalogSnapshot, revision: number, bindingRevisions: Record<string, number>, fresh = true, signal?: AbortSignal) => serial(async () => {
     signal?.throwIfAborted();
@@ -273,7 +281,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const login = loadIdpSession(home, account.idpUrl);
     const session = login?.sub ? managerLogin(account.idpUrl, login.sub, login.token).session : undefined;
     for (const [space, state] of Object.entries(saved.spaces)) {
-      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(space, state.owner, state.id, state.revision, session) || Date.now() < (retryAt.get(space) ?? 0)) continue;
+      if (state.owner !== account.ownerKey || desired.has(space) || withdrawn(home, space, state.owner, state.id, state.revision, session) || Date.now() < (retryAt.get(space) ?? 0)) continue;
       if (state.removedAt !== undefined) { if (fresh) { delete saved.spaces[space]; persist(); } continue; }
       try {
         await disconnect(space);
@@ -282,7 +290,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     }
     for (const row of snapshot.spaces) {
       signal?.throwIfAborted();
-      if (withdrawn(row.slug, account.ownerKey, row.id, bindingRevisions[row.id]!, session)) { failures.delete(row.id); continue; }
+      if (withdrawn(home, row.slug, account.ownerKey, row.id, bindingRevisions[row.id]!, session)) { failures.delete(row.id); continue; }
       const prior = saved.spaces[row.slug];
       if (prior && prior.owner !== account.ownerKey && rekeyCloudAlias(prior, account, row, observe)) { persist(); conflicts.delete(row.slug); refusals.delete(row.slug); }
       if (prior && movedToCurrentCloud(prior, account, row)) { failures.delete(row.id); continue; }
@@ -354,10 +362,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   };
   const spaceView = (space: string, desired: boolean) => {
     const prior = saved.spaces[space];
-    const owner = prior && knownMachineAccounts(home).find(account => account.ownerKey === prior.owner);
-    const login = owner && loadIdpSession(home, owner.idpUrl);
-    const session = owner && login?.sub ? managerLogin(owner.idpUrl, login.sub, login.token).session : undefined;
-    const removed = (prior && withdrawn(space, prior.owner, prior.id, prior.revision, session)) || prior?.removedAt !== undefined, managerOnlyHere = managerOnly.has(space);
+    const removed = locallyRemovedSpace(home, space, prior), managerOnlyHere = managerOnly.has(space);
     const hosted = removed ? undefined : managers.status(space), service = services.status(space).state;
     // An answering Manager lets the account launch here; one that lost its connection names why.
     const observed = removed ? "removed on this computer" : hosted?.connection?.state ?? (hosted?.state === "answering" ? "connected" : managerOnlyHere ? hosted?.state ?? service : service);
