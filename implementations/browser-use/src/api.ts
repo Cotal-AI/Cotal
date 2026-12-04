@@ -46,7 +46,8 @@ export interface RunRequest {
   sessionId?: SessionId;
   outputSchema?: Record<string, unknown>;
   model?: string;
-  maxCostUsd: number;
+  /** Replaces Browser Use's own budget for the session. Absent: the session keeps its budget. */
+  maxCostUsd?: number;
   networkPolicyId?: PolicyId;
 }
 
@@ -124,7 +125,8 @@ export class BrowserUseApi {
   /** Start a run, in a new session unless `sessionId` continues one. Returns at once. */
   async startRun(req: RunRequest): Promise<RunStarted> {
     const body = {
-      task: req.task, maxCostUsd: req.maxCostUsd,
+      task: req.task,
+      ...(req.maxCostUsd !== undefined ? { maxCostUsd: req.maxCostUsd } : {}),
       ...(req.sessionId ? { sessionId: req.sessionId } : {}),
       ...(req.outputSchema ? { outputSchema: req.outputSchema } : {}),
       ...(req.model ? { model: req.model } : {}),

@@ -1,13 +1,15 @@
 /**
- * The one session registry behind the endpoint. A lease records which caller opened a Browser Use
+ * One pool of Browser Use sessions, all started with one key. A lease records which caller opened a
  * session, and every command goes through it, so only that caller can run, read, stop or close what
- * it opened.
+ * it opened. An embedder that holds several keys keeps one pool per key and serves them all from one
+ * endpoint (see `browserUseCommandDefs`).
  *
  * Teardown takes the lease out of the registry before any upstream call, so no command can reach a
- * session while it is being stopped. A lease the caller stops calling lapses after `leaseMs`: its run
- * is cancelled and its browser stopped. A caller whose grant was removed cannot call, so its lease
- * lapses. A teardown that fails is tried again on every sweep until it succeeds. Shutdown stops every
- * browser this server opened.
+ * session while it is being stopped. A session closes when its run ends, unless that run set
+ * `keepSession`. A lease the caller stops calling lapses after `leaseMs`: its run is cancelled and its
+ * browser stopped. A caller whose grant was removed cannot call, so its lease lapses. The endpoint's
+ * host can stop any session with `stop`. A teardown that fails is tried again on every sweep until it
+ * succeeds. Shutdown stops every browser this pool opened.
  *
  * A session counts against `maxSessions` from the moment it starts opening until Browser Use confirms
  * its browser stopped. A start whose outcome is unknown (no answer, or a 5xx) may have a run and a
@@ -20,7 +22,9 @@
  * or restart keeps all of this: a settled session is stopped on the next start, and a start still
  * pending keeps holding its slot and policy until an operator releases it. Nothing is released on
  * time or on an empty listing: only a refusal, or Browser Use reporting every run of the session
- * ended, settles a start.
+ * ended, settles a start. Memory holds what this pool means to hold, ahead of the store, and every
+ * step that needs a change to be durable (asking Browser Use, answering a caller) waits for the save
+ * that carries it.
  */
 import { randomUUID } from "node:crypto";
 import { EpEnvelopeError, type EpErrorCode } from "@cotal-ai/core";
@@ -39,6 +43,8 @@ interface SessionLease {
   /** The session's latest run, or null for a session recorded by an earlier process: its teardown
    *  cancels every open run of the session instead. Cancelling a finished run is a no-op. */
   runId: RunId | null;
+  /** The latest run set `keepSession`, so the session stays open after it ends. */
+  keep: boolean;
   /** The allow-list policy this server created for the session, deleted after its browser stops. */
   readonly policyId: PolicyId | null;
   readonly custodyId: string;
@@ -46,9 +52,32 @@ interface SessionLease {
 
 export interface SessionLimits {
   readonly leaseMs: number;
-  readonly maxSessions: number;
-  readonly maxRunCostUsd: number;
+  /** Sessions this pool holds at once. Without it there is no cap. */
+  readonly maxSessions?: number;
+  /** Sent as every run's `maxCostUsd`, which replaces Browser Use's own budget for the session.
+   *  Without it nothing is sent, and Browser Use's default budget applies. */
+  readonly maxRunCostUsd?: number;
   readonly model?: string;
+}
+
+/** A session's browser opened, or closed for any reason once Browser Use confirmed it stopped. Each
+ *  session this pool opened reports `opened` once and `closed` once; a session recorded by an earlier
+ *  process reports only `closed`. */
+export interface SessionChange {
+  readonly kind: "opened" | "closed";
+  readonly sessionId: SessionId;
+  readonly caller: Caller;
+}
+
+export interface SessionOptions {
+  readonly log?: (line: string) => void;
+  /** The durable custody record. Without one, a browser open across a restart is never stopped. */
+  readonly store?: CustodyStore;
+  /** The embedder's name for this pool's key. Every entry the pool records carries it, and a store
+   *  holding an entry recorded under another key is refused. */
+  readonly keyRef?: string;
+  /** Called after each change. A listener that throws is logged and changes nothing. */
+  readonly onChange?: (change: SessionChange) => void;
 }
 
 export interface RunArgs {
@@ -56,6 +85,8 @@ export interface RunArgs {
   sessionId?: SessionId;
   outputSchema?: Record<string, unknown>;
   allowedDomains?: string[];
+  /** Keep the session open after this run ends, for a follow-up run. */
+  keepSession?: boolean;
 }
 
 export interface WatchedSession {
@@ -67,9 +98,21 @@ export interface WatchedSession {
   liveUrl: string | null;
 }
 
+/** Why a session closed, which its caller is told for one lease period afterwards. */
+type ClosedBy = "run-ended" | "stopped";
+interface ClosedSession { readonly caller: Caller; readonly runId: RunId | null; readonly by: ClosedBy; readonly at: number }
+
 const TERMINAL: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
 const refuse = (code: EpErrorCode, message: string) => new EpEnvelopeError(code, message, undefined, "not-executed");
 const sameCaller = (a: Caller, b: Caller) => a.owner === b.owner && a.actor === b.actor;
+const foreign = (sessionId: SessionId) =>
+  refuse("permission-denied", `session ${sessionId} belongs to another caller; only the caller that opened a session can use it`);
+const CLOSED_BECAUSE: Record<ClosedBy, string> = {
+  "run-ended": "closed when its run ended, because that run did not set keepSession; start a new session, and set keepSession on a run whose session you mean to continue",
+  stopped: "was stopped by the endpoint's host: its run was cancelled and its browser stopped; start a new session to go on",
+};
+const closedRefusal = (sessionId: SessionId, by: ClosedBy) => new EpEnvelopeError("failed-precondition",
+  `session ${sessionId} ${CLOSED_BECAUSE[by]}`, [{ kind: "ai.cotal.browser-use.session-closed", reason: by }], "not-executed");
 
 export class BrowserUseSessions {
   readonly #leases = new Map<SessionId, SessionLease>();
@@ -84,25 +127,37 @@ export class BrowserUseSessions {
   /** Changes to each custody id's start state (sent or answered). A teardown releases only if none
    *  happened while it ran. */
   readonly #starts = new Map<string, number>();
+  /** Sessions announced as open whose close is not announced yet. */
+  readonly #announced = new Set<SessionId>();
+  readonly #closed = new Map<SessionId, ClosedSession>();
   readonly #inflight = new Set<Promise<unknown>>();
   readonly #sweep: NodeJS.Timeout;
+  readonly #log: (line: string) => void;
+  readonly #store: CustodyStore | undefined;
+  readonly #keyRef: string | undefined;
+  readonly #onChange: ((change: SessionChange) => void) | undefined;
+  /** Saves run one at a time, each writing the record as it stands when its turn comes, so a slow
+   *  save never lands over a newer one. */
+  #saved: Promise<unknown> = Promise.resolve();
   #opening = 0;
   #stopping = false;
   #shutdown: Promise<number> | undefined;
 
-  constructor(
-    readonly api: BrowserUseApi,
-    readonly limits: SessionLimits,
-    readonly log: (line: string) => void = (line) => console.error(line),
-    readonly store?: CustodyStore,
-  ) {
-    for (const entry of store?.entries ?? []) {
+  constructor(readonly api: BrowserUseApi, readonly limits: SessionLimits, options: SessionOptions = {}) {
+    this.#log = options.log ?? ((line) => console.error(line));
+    this.#store = options.store;
+    this.#keyRef = options.keyRef;
+    this.#onChange = options.onChange;
+    for (const entry of this.#store?.entries ?? []) {
+      if (entry.keyRef !== this.#keyRef)
+        throw new Error(`custody entry ${entry.id} was recorded under key ${entry.keyRef ?? "(none)"}, not ${this.#keyRef ?? "(none)"}; a pool stops only what its own key started`);
       this.#custody.set(entry.id, entry);
       if (!entry.sessionId) { this.#unresolved.add(entry.id); continue; }
       // Counted and unreachable until the first sweep confirms it stopped.
-      this.#retiring.set(entry.id, { lease: { sessionId: entry.sessionId, caller: { owner: "", actor: "" }, task: "", startedAt: new Date(entry.askedAt), lastCallAt: 0, runId: entry.runId, policyId: entry.policyId, custodyId: entry.id }, attempt: null });
+      this.#announced.add(entry.sessionId);
+      this.#retiring.set(entry.id, { lease: { sessionId: entry.sessionId, caller: entry.caller, task: "", startedAt: new Date(entry.askedAt), lastCallAt: 0, runId: entry.runId, keep: false, policyId: entry.policyId, custodyId: entry.id }, attempt: null });
     }
-    if (this.#retiring.size) log(`custody holds ${this.#retiring.size} session(s) from an earlier process; the first sweep cancels their runs and stops their browsers`);
+    if (this.#retiring.size) this.#log(`custody holds ${this.#retiring.size} session(s) from an earlier process; the first sweep cancels their runs and stops their browsers`);
     for (const id of this.#unresolved) this.#logUnresolved(id);
     this.#sweep = setInterval(() => this.#expire(), Math.min(15_000, Math.max(100, limits.leaseMs / 4)));
     this.#sweep.unref();
@@ -112,19 +167,44 @@ export class BrowserUseSessions {
     return this.#command(async () => args.sessionId ? this.#continue(caller, args.sessionId, args) : this.#open(caller, args));
   }
 
+  /** The run's state. A run that ended closes its session unless the run set `keepSession`; its
+   *  caller can still read it for one lease period. */
   status(caller: Caller, runId: RunId): Promise<RunSummary> {
-    return this.#command(async () => { this.#ownRun(caller, runId); return this.api.run(runId); });
+    return this.#command(async () => {
+      const lease = this.#ownRun(caller, runId);
+      const run = await this.api.run(runId);
+      if (lease) this.#endIfDone(lease, run);
+      return run;
+    });
   }
 
   stopRun(caller: Caller, runId: RunId): Promise<RunSummary> {
-    return this.#command(async () => { this.#ownRun(caller, runId); return this.api.cancelRun(runId); });
+    return this.#command(async () => {
+      const lease = this.#ownRun(caller, runId);
+      if (!lease) return this.api.run(runId);
+      const run = await this.api.cancelRun(runId);
+      this.#endIfDone(lease, run);
+      return run;
+    });
   }
 
   close(caller: Caller, sessionId: SessionId): Promise<{ sessionId: SessionId; stoppedBrowsers: number }> {
     return this.#command(async () => {
-      const lease = this.#own(caller, sessionId);
-      this.#leases.delete(sessionId);
-      return { sessionId, stoppedBrowsers: await this.#retire(lease) };
+      const closed = this.#closed.get(sessionId);
+      // A session that closed when its run ended is closed already.
+      if (closed?.by === "run-ended" && sameCaller(closed.caller, caller)) return { sessionId, stoppedBrowsers: 0 };
+      return { sessionId, stoppedBrowsers: await this.#end(this.#own(caller, sessionId)) };
+    });
+  }
+
+  /** Stop a session for the endpoint's host, whoever opened it. This is not a mesh command: an
+   *  embedder calls it, for example for a person. For one lease period afterwards, the session's
+   *  caller is told it was stopped. */
+  stop(sessionId: SessionId): Promise<{ stoppedBrowsers: number }> {
+    return this.#command(async () => {
+      const lease = this.#leases.get(sessionId);
+      if (!lease) throw refuse("not-found", `session ${sessionId} is not open on this endpoint`);
+      return { stoppedBrowsers: await this.#end(lease, "stopped") };
     });
   }
 
@@ -152,9 +232,9 @@ export class BrowserUseSessions {
     let stopped = 0;
     for (const result of await Promise.allSettled(leases.map((lease) => this.#retire(lease)))) {
       if (result.status === "fulfilled") stopped += result.value;
-      else this.log(`stopping a session at shutdown failed: ${(result.reason as Error).message}`);
+      else this.#log(`stopping a session at shutdown failed: ${(result.reason as Error).message}`);
     }
-    this.log(`shutdown closed ${leases.length} session(s) and stopped ${stopped} browser(s)`);
+    this.#log(`shutdown closed ${leases.length} session(s) and stopped ${stopped} browser(s)`);
     return stopped;
   }
 
@@ -167,93 +247,136 @@ export class BrowserUseSessions {
   }
 
   async #open(caller: Caller, args: RunArgs): Promise<{ sessionId: SessionId; runId: RunId }> {
-    if (this.#leases.size + this.#opening + this.#retiring.size + this.#unresolved.size >= this.limits.maxSessions)
-      throw refuse("resource-exhausted", `this endpoint already holds its limit of ${this.limits.maxSessions} open sessions; close one first${this.#unresolved.size ? ` (${this.#unresolved.size} held by run starts with an unknown outcome until an operator releases them)` : ""}`);
+    const max = this.limits.maxSessions;
+    if (max !== undefined && this.#leases.size + this.#opening + this.#retiring.size + this.#unresolved.size >= max)
+      throw refuse("resource-exhausted", `this endpoint already holds its limit of ${max} open sessions; close one first${this.#unresolved.size ? ` (${this.#unresolved.size} held by run starts with an unknown outcome until an operator releases them)` : ""}`);
     this.#opening++;
     try {
       const policyId = args.allowedDomains ? await this.api.createPolicy(args.allowedDomains) : null;
-      const dropPolicy = () => policyId ? this.api.deletePolicy(policyId).catch(() => this.log(`network policy ${policyId} of a run that did not start could not be deleted`)) : undefined;
-      const entry: CustodyEntry = { id: randomUUID(), askedAt: new Date().toISOString(), policyId, sessionId: null, runId: null, pending: true };
-      try { this.#remember(entry); }
+      const dropPolicy = () => policyId ? this.api.deletePolicy(policyId).catch(() => this.#log(`network policy ${policyId} of a run that did not start could not be deleted`)) : undefined;
+      const entry: CustodyEntry = {
+        id: randomUUID(), askedAt: new Date().toISOString(), caller: { owner: caller.owner, actor: caller.actor },
+        ...(this.#keyRef !== undefined ? { keyRef: this.#keyRef } : {}), policyId, sessionId: null, runId: null, pending: true,
+      };
+      try { await this.#remember(entry); }
       catch (e) {
+        await this.#forget(entry.id);
         await dropPolicy();
         throw refuse("unavailable", `the custody record could not be written (${(e as Error).message}); nothing was started`);
       }
       const started = await this.api.startRun(this.#request(args, policyId)).catch(async (e: unknown) => {
         if (e instanceof BrowserUseError && e.outcome === "not-executed") {
           await dropPolicy();
-          this.#forget(entry.id);
+          await this.#forget(entry.id);
         } else {
           this.#unresolved.add(entry.id);
           this.#logUnresolved(entry.id);
         }
         throw e;
       });
-      // If this write fails, the record keeps the start pending: a restart holds its slot.
-      try { this.#remember({ ...entry, sessionId: started.sessionId, runId: started.runId, pending: false }); }
-      catch (e) { this.log(`recording session ${started.sessionId} failed (${(e as Error).message}); the record still holds start ${entry.id} as pending`); }
-      const lease: SessionLease = { sessionId: started.sessionId, caller, task: args.task, startedAt: new Date(), lastCallAt: Date.now(), runId: started.runId, policyId, custodyId: entry.id };
-      if (this.#stopping) {
-        await this.#retire(lease);
-        throw refuse("unavailable", "the endpoint began shutting down while the session opened; its run was cancelled and its browser stopped");
-      }
-      this.#leases.set(lease.sessionId, lease);
-      return { sessionId: lease.sessionId, runId: started.runId };
+      // If this save fails, the store keeps the start pending until a later save: a restart holds its slot.
+      await this.#remember({ ...entry, sessionId: started.sessionId, runId: started.runId, pending: false })
+        .catch((e: unknown) => this.#log(`recording session ${started.sessionId} failed (${(e as Error).message}); the record still holds start ${entry.id} as pending`));
+      await this.#admit({
+        sessionId: started.sessionId, caller, task: args.task, startedAt: new Date(), lastCallAt: Date.now(), runId: started.runId,
+        keep: args.keepSession === true, policyId, custodyId: entry.id,
+      });
+      return started;
     } finally { this.#opening--; }
+  }
+
+  /** Register a session whose browser Browser Use just opened, unless shutdown began meanwhile. */
+  async #admit(lease: SessionLease): Promise<void> {
+    if (!this.#stopping) this.#leases.set(lease.sessionId, lease);
+    this.#announce("opened", lease);
+    if (this.#stopping) {
+      await this.#retire(lease);
+      throw refuse("unavailable", "the endpoint began shutting down while the session opened; its run was cancelled and its browser stopped");
+    }
   }
 
   async #continue(caller: Caller, sessionId: SessionId, args: RunArgs): Promise<{ sessionId: SessionId; runId: RunId }> {
     if (args.allowedDomains) throw refuse("bad-request", "allowedDomains is set when a session opens; a continued session keeps its domains");
     const lease = this.#own(caller, sessionId);
+    if (!lease.keep) throw refuse("failed-precondition", `session ${sessionId} closes when its run ends, because that run did not set keepSession; start a new session, and set keepSession on a run whose session you mean to continue`);
     // One start per session awaits an answer at a time: a second would share the one pending mark.
     if (this.#custody.get(lease.custodyId)?.pending)
       throw refuse("conflict", `session ${sessionId} has a run start still waiting for Browser Use's answer; close the session instead`);
     // Pending until Browser Use answers: a close meanwhile keeps the entry and policy, and so does a crash.
-    try { this.#mark(lease.custodyId, true); }
-    catch (e) { throw refuse("unavailable", `the custody record could not be written (${(e as Error).message}); nothing was started`); }
+    try { await this.#mark(lease.custodyId, true); }
+    catch (e) {
+      await this.#mark(lease.custodyId, false).catch(() => {});
+      throw refuse("unavailable", `the custody record could not be written (${(e as Error).message}); nothing was started`);
+    }
     let started: Awaited<ReturnType<BrowserUseApi["startRun"]>>;
     try { started = await this.api.startRun({ ...this.#request(args, null), sessionId }); }
     catch (e) {
       if (e instanceof BrowserUseError && e.outcome === "not-executed") await this.#settled(lease, null);
-      else this.log(`run start in session ${sessionId} got no definite answer (${(e as Error).message}); the session stays held until an operator releases start ${lease.custodyId}`);
+      else this.#log(`run start in session ${sessionId} got no definite answer (${(e as Error).message}); the session stays held until an operator releases start ${lease.custodyId}`);
       throw e;
     }
     if (!(await this.#settled(lease, started.runId)))
       throw refuse("unavailable", "the session closed while this run started; the run was cancelled and its browser stopped");
     lease.task = args.task;
     lease.runId = started.runId;
+    lease.keep = args.keepSession === true;
     return { sessionId, runId: started.runId };
   }
 
   #request(args: RunArgs, policyId: PolicyId | null) {
     return {
-      task: args.task, maxCostUsd: this.limits.maxRunCostUsd,
+      task: args.task,
+      ...(this.limits.maxRunCostUsd !== undefined ? { maxCostUsd: this.limits.maxRunCostUsd } : {}),
       ...(args.outputSchema ? { outputSchema: args.outputSchema } : {}),
       ...(this.limits.model ? { model: this.limits.model } : {}),
       ...(policyId ? { networkPolicyId: policyId } : {}),
     };
   }
 
-  /** The caller's own lease, renewed by this call. */
+  /** The caller's own open session, renewed by this call. */
   #own(caller: Caller, sessionId: SessionId): SessionLease {
     const lease = this.#leases.get(sessionId);
-    if (!lease) throw refuse("not-found", `session ${sessionId} is not open on this endpoint`);
-    if (!sameCaller(lease.caller, caller)) throw refuse("permission-denied", `session ${sessionId} belongs to another caller; only the caller that opened a session can use it`);
+    if (!lease) {
+      const closed = this.#closed.get(sessionId);
+      if (!closed) throw refuse("not-found", `session ${sessionId} is not open on this endpoint`);
+      throw sameCaller(closed.caller, caller) ? closedRefusal(sessionId, closed.by) : foreign(sessionId);
+    }
+    if (!sameCaller(lease.caller, caller)) throw foreign(sessionId);
     lease.lastCallAt = Date.now();
     return lease;
   }
 
-  #ownRun(caller: Caller, runId: RunId): SessionLease {
+  /** The caller's open session whose latest run is `runId`, or null when that session closed as this
+   *  run ended, so the caller can still read the run. */
+  #ownRun(caller: Caller, runId: RunId): SessionLease | null {
     const lease = [...this.#leases.values()].find((l) => l.runId === runId);
-    if (!lease) throw refuse("not-found", `run ${runId} is not the latest run of a session open on this endpoint`);
-    return this.#own(caller, lease.sessionId);
+    if (lease) return this.#own(caller, lease.sessionId);
+    const closed = [...this.#closed].find(([, c]) => c.runId === runId);
+    if (!closed) throw refuse("not-found", `run ${runId} is not the latest run of a session open on this endpoint`);
+    const [sessionId, { caller: holder, by }] = closed;
+    if (!sameCaller(holder, caller)) throw foreign(sessionId);
+    if (by !== "run-ended") throw closedRefusal(sessionId, by);
+    return null;
+  }
+
+  /** Close the session in the background once its latest run ended, unless that run set `keepSession`. */
+  #endIfDone(lease: SessionLease, run: RunSummary): void {
+    if (lease.keep || !TERMINAL.has(run.status) || run.runId !== lease.runId || this.#leases.get(lease.sessionId) !== lease) return;
+    this.#background(this.#end(lease, "run-ended"), `session ${lease.sessionId} closed as its run ended; its teardown`);
+  }
+
+  /** Take an open session out of the registry, remember why its caller lost it, and tear it down. */
+  #end(lease: SessionLease, by?: ClosedBy): Promise<number> {
+    this.#leases.delete(lease.sessionId);
+    if (by) this.#closed.set(lease.sessionId, { caller: lease.caller, runId: lease.runId, by, at: Date.now() });
+    return this.#retire(lease);
   }
 
   /** A follow-up start got a definite answer. Record it, and if the session closed meanwhile, tear it
    *  down again so the new run is cancelled too. Returns whether the session is still open. */
   async #settled(lease: SessionLease, runId: RunId | null): Promise<boolean> {
-    try { this.#mark(lease.custodyId, false, runId); }
-    catch (e) { this.log(`recording the answer for session ${lease.sessionId} failed (${(e as Error).message}); the record keeps it pending`); }
+    await this.#mark(lease.custodyId, false, runId)
+      .catch((e: unknown) => this.#log(`recording the answer for session ${lease.sessionId} failed (${(e as Error).message}); the record keeps it pending`));
     if (this.#leases.get(lease.sessionId) === lease) return true;
     this.#unresolved.delete(lease.custodyId);
     await this.#retire({ ...lease, runId });
@@ -305,11 +428,12 @@ export class BrowserUseSessions {
     const merged: SessionLease = prior ? { ...prior.lease, runId: lease.runId ?? prior.lease.runId } : lease;
     const current = () => this.#retiring.get(id)?.attempt === attempt;
     const attempt: Promise<number> = (prior?.attempt ?? Promise.resolve(0)).catch(() => 0).then(() => this.#teardown(merged)).then(
-      (stopped) => {
+      async (stopped) => {
         if (!current()) return stopped;
         this.#retiring.delete(id);
         if (this.#custody.get(id)?.pending) { this.#unresolved.add(id); this.#logUnresolved(id); }
-        else this.#forget(id);
+        else await this.#forget(id);
+        this.#announce("closed", merged);
         return stopped;
       },
       (e: unknown) => { if (current()) this.#retiring.set(id, { lease: merged, attempt: null }); throw e; },
@@ -318,48 +442,64 @@ export class BrowserUseSessions {
     return attempt;
   }
 
+  #announce(kind: SessionChange["kind"], lease: SessionLease): void {
+    if (kind === "opened") this.#announced.add(lease.sessionId);
+    else if (!this.#announced.delete(lease.sessionId)) return;
+    try { this.#onChange?.({ kind, sessionId: lease.sessionId, caller: { owner: lease.caller.owner, actor: lease.caller.actor } }); }
+    catch (e) { this.#log(`the session change listener failed on ${kind} ${lease.sessionId}: ${(e as Error).message}`); }
+  }
+
   #logUnresolved(id: string): void {
     const entry = this.#custody.get(id);
     if (!entry) return;
-    this.log(`run start ${id} (sent ${entry.askedAt}${entry.sessionId ? `, session ${entry.sessionId}` : ""}) has no definite answer from Browser Use; it holds a session slot and its network policy ${entry.policyId ?? "(none)"}. Release it with --release-start ${id} only once Browser Use positively shows every run from it ended (finished, failed or cancelled) and every browser of its session stopped, or proves it never accepted the start; an empty listing proves nothing`);
+    this.#log(`run start ${id} (sent ${entry.askedAt}${entry.sessionId ? `, session ${entry.sessionId}` : ""}) has no definite answer from Browser Use; it holds a session slot and its network policy ${entry.policyId ?? "(none)"}. Release it with --release-start ${id} only once Browser Use positively shows every run from it ended (finished, failed or cancelled) and every browser of its session stopped, or proves it never accepted the start; an empty listing proves nothing`);
   }
 
-  #mark(id: string, pending: boolean, runId?: RunId | null): void {
+  #mark(id: string, pending: boolean, runId?: RunId | null): Promise<void> {
     this.#starts.set(id, (this.#starts.get(id) ?? 0) + 1);
     const entry = this.#custody.get(id);
-    if (entry) this.#remember({ ...entry, pending, ...(runId ? { runId } : {}) });
+    return entry ? this.#remember({ ...entry, pending, ...(runId ? { runId } : {}) }) : Promise.resolve();
   }
 
-  /** Write the record with `entry` in it, then keep it in memory. A failed write changes nothing. */
-  #remember(entry: CustodyEntry): void {
-    this.store?.save([...[...this.#custody.values()].filter((e) => e.id !== entry.id), entry]);
+  /** Hold `entry` now and resolve once a save that carries it settled; reject when that save failed. */
+  #remember(entry: CustodyEntry): Promise<void> {
     this.#custody.set(entry.id, entry);
+    return this.#save();
   }
 
-  /** Drop a confirmed-ended start. A failed write leaves it in the record, and the next process
+  /** Drop a start that needs no custody. A failed save leaves it in the record, and the next process
    *  tears it down again, which finds nothing to stop. */
-  #forget(id: string): void {
+  async #forget(id: string): Promise<void> {
     this.#starts.delete(id);
     if (!this.#custody.delete(id)) return;
-    try { this.store?.save([...this.#custody.values()]); }
-    catch (e) { this.log(`removing run start ${id} from the custody record failed (${(e as Error).message}); the next process will stop it again`); }
+    await this.#save().catch((e: unknown) => this.#log(`removing run start ${id} from the custody record failed (${(e as Error).message}); the next process will stop it again`));
+  }
+
+  #save(): Promise<void> {
+    const store = this.#store;
+    if (!store) return Promise.resolve();
+    const saved = this.#saved.then(() => store.save([...this.#custody.values()]));
+    this.#saved = saved.catch(() => {});
+    return saved;
+  }
+
+  /** Run a teardown no caller waits for, logging how it ended. Shutdown waits for it. */
+  #background(teardown: Promise<number>, what: string): void {
+    const done = teardown.then(
+      (stopped) => this.#log(`${what} stopped ${stopped} browser(s)`),
+      (e: unknown) => this.#log(`${what} failed: ${(e as Error).message}; the next sweep tries again`),
+    );
+    this.#inflight.add(done);
+    void done.finally(() => this.#inflight.delete(done));
   }
 
   #expire(): void {
-    const teardown = (lease: SessionLease, what: string) => {
-      const done = this.#retire(lease).then(
-        (stopped) => this.log(`${what} stopped ${stopped} browser(s)`),
-        (e: unknown) => this.log(`${what} failed: ${(e as Error).message}; the next sweep tries again`),
-      );
-      this.#inflight.add(done);
-      void done.finally(() => this.#inflight.delete(done));
-    };
-    for (const { lease, attempt } of this.#retiring.values()) if (!attempt) teardown(lease, `session ${lease.sessionId}: a retried teardown`);
+    for (const { lease, attempt } of this.#retiring.values()) if (!attempt) this.#background(this.#retire(lease), `session ${lease.sessionId}: a retried teardown`);
     const now = Date.now();
+    for (const [sessionId, closed] of this.#closed) if (now - closed.at >= this.limits.leaseMs) this.#closed.delete(sessionId);
     for (const lease of [...this.#leases.values()]) {
       if (now - lease.lastCallAt < this.limits.leaseMs) continue;
-      this.#leases.delete(lease.sessionId);
-      teardown(lease, `session ${lease.sessionId} lapsed after ${this.limits.leaseMs / 1000}s without a call; its teardown`);
+      this.#background(this.#end(lease), `session ${lease.sessionId} lapsed after ${this.limits.leaseMs / 1000}s without a call; its teardown`);
     }
   }
 }

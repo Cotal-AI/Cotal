@@ -1,9 +1,9 @@
 /**
  * Live against the real Browser Use API, with the project key from a private file:
  *
- *  - a run reads the main heading of https://example.com, `status` is polled to a result, `close`
- *    stops its browser, and the project then has no active browser;
- *  - a session whose caller stops calling lapses after a short lease, and the server stops its
+ *  - a run reads the main heading of https://example.com, `status` is polled to a result, the
+ *    run's end stops its browser, and the project then has no active browser;
+ *  - a kept session whose caller stops calling lapses after a short lease, and the server stops its
  *    browser on its own.
  *
  * Runs use `bu-fast` with a $0.20 cap each. A live view link carries its browser's control token, so
@@ -39,7 +39,7 @@ async function activeAfterSettling(): Promise<number> {
 }
 
 async function runToResult(): Promise<void> {
-  const s = new BrowserUseSessions(api, { leaseMs: 300_000, maxSessions: 1, maxRunCostUsd: 0.2, model: "bu-fast" }, (l) => logs.push(l));
+  const s = new BrowserUseSessions(api, { leaseMs: 300_000, maxSessions: 1, maxRunCostUsd: 0.2, model: "bu-fast" }, { log: (l) => { logs.push(l); } });
   const started = await s.run(agent, {
     task: "Open https://example.com and report the page's title.",
     outputSchema: { type: "object", additionalProperties: false, required: ["title"], properties: { title: { type: "string" } } },
@@ -56,16 +56,17 @@ async function runToResult(): Promise<void> {
   console.log(`  OBSERVED live view host: ${link ? new URL(link).host : "none seen"}`);
   check("the run reads the title of example.com", run.status === "completed" && /example domain/i.test(`${JSON.stringify(run.output)} ${run.result}`), run.status);
   check("watch showed a live view link while the run was open", link !== null && link.startsWith("https://"));
-  const closed = await s.close(agent, started.sessionId);
-  console.log(`  OBSERVED close stopped ${closed.stoppedBrowsers} browser(s)`);
+  const ended = () => logs.find((l) => l.startsWith(`session ${started.sessionId} closed as its run ended`));
+  for (let i = 0; i < 30 && !ended(); i++) await wait(1000);
+  console.log(`  OBSERVED ${ended() ?? "no teardown at the run's end"}`);
   const active = await activeAfterSettling();
-  check("after close, GET /browsers?filterBy=active lists zero browsers", active === 0, active);
+  check("after the run's end, GET /browsers?filterBy=active lists zero browsers", active === 0, active);
   await s.shutdown();
 }
 
 async function leaseLapses(): Promise<void> {
-  const s = new BrowserUseSessions(api, { leaseMs: 20_000, maxSessions: 1, maxRunCostUsd: 0.2, model: "bu-fast" }, (l) => logs.push(l));
-  const started = await s.run(agent, { task: "Open https://example.com, then open https://www.iana.org/help/example-domains, and summarize both pages in one sentence each." });
+  const s = new BrowserUseSessions(api, { leaseMs: 20_000, maxSessions: 1, maxRunCostUsd: 0.2, model: "bu-fast" }, { log: (l) => { logs.push(l); } });
+  const started = await s.run(agent, { task: "Open https://example.com, then open https://www.iana.org/help/example-domains, and summarize both pages in one sentence each.", keepSession: true });
   opened.push(started.sessionId);
   // Keep the lease while the browser comes up, then go quiet.
   for (let i = 0; i < 40 && !(await s.watch())[0]?.liveUrl; i++) { await s.status(agent, started.runId); await wait(1500); }

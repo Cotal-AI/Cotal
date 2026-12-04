@@ -2,23 +2,28 @@
  * The session registry and key file against a loopback stand-in for Browser Use (no network, no
  * key, no broker): ownership refusals, the session limit, lease expiry, a failed teardown retried
  * until it stops its browser, close and shutdown, the per-run cost cap and the allowed-domains
- * policy. Every upstream effect is counted on the stand-in.
+ * policy, a session closing when its run ends, one pool per key behind one set of commands, the
+ * host's stop, change events and a custody store whose saves take time. Every upstream effect is
+ * counted on the stand-in.
  *
  * Run: pnpm --filter @cotal-ai/browser-use test   (needs `pnpm build` of core and workspace first)
  */
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EpEnvelopeError } from "@cotal-ai/core";
+import { EpEnvelopeError, type EpErrorDetail, type EpServeContext } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { BrowserUseApi, BrowserUseError, BROWSER_USE_ORIGIN, readKeyFile, type RunId, type SessionId } from "../src/api.js";
-import { openCustody, type HeldCustody } from "../src/custody.js";
-import { BrowserUseSessions, type Caller, type SessionLimits } from "../src/sessions.js";
+import { browserUseCommandDefs } from "../src/contract.js";
+import { openCustody, type CustodyEntry, type CustodyStore, type HeldCustody } from "../src/custody.js";
+import { BrowserUseSessions, type Caller, type SessionChange, type SessionLimits } from "../src/sessions.js";
 import { routeToFake, startFakeBrowserUse } from "./fake-browser-use.js";
 
 const { check, finish } = createSuite();
 const KEY = "bu_fixture_key_0123456789";
-const fake = await startFakeBrowserUse(KEY);
+const MEMBER_KEY = "bu_fixture_member_key_0123456789";
+const fake = await startFakeBrowserUse(KEY, MEMBER_KEY);
 const restore = routeToFake(BROWSER_USE_ORIGIN, fake.local);
 const home = mkdtempSync(join(tmpdir(), "browser-use-smoke-"));
 const logs: string[] = [];
@@ -26,7 +31,8 @@ const alice: Caller = { owner: "local", actor: "alice" };
 const bob: Caller = { owner: "local", actor: "bob" };
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const limits = (over: Partial<SessionLimits> = {}): SessionLimits => ({ leaseMs: 60_000, maxSessions: 2, maxRunCostUsd: 1, model: "bu-fast", ...over });
-const registry = (over: Partial<SessionLimits> = {}, store?: HeldCustody) => new BrowserUseSessions(new BrowserUseApi(KEY), limits(over), (line) => logs.push(line), store);
+const log = (line: string) => { logs.push(line); };
+const registry = (over: Partial<SessionLimits> = {}, store?: CustodyStore) => new BrowserUseSessions(new BrowserUseApi(KEY), limits(over), { log, ...(store ? { store } : {}) });
 const custodyDir = () => mkdtempSync(join(home, "custody-"));
 const recorded = (dir: string) => { const c = openCustody(dir, "test.example.browser-use"); const entries = c.entries; c.release(); return entries; };
 /** A store whose process "dies" at release: later writes from that registry are lost, as after a crash. */
@@ -43,12 +49,13 @@ const asEnvelope = (e: unknown): never => {
   throw e;
 };
 
-/** The endpoint error a refused command rejects with, or undefined when it succeeded. */
-async function refusal(p: Promise<unknown>): Promise<{ code: string; outcome?: string; message: string } | undefined> {
+/** The endpoint error a refused command rejects with, or undefined when it succeeded. Any other
+ *  error comes back as code `not-an-endpoint-error`, so the cell that expected a refusal fails. */
+async function refusal(p: Promise<unknown>): Promise<{ code: string; outcome?: string; message: string; details?: EpErrorDetail[] } | undefined> {
   try { await p; return undefined; }
   catch (e) {
-    if (e instanceof EpEnvelopeError) return { code: e.code, ...(e.outcome ? { outcome: e.outcome } : {}), message: e.message };
-    throw e;
+    if (e instanceof EpEnvelopeError) return { code: e.code, ...(e.outcome ? { outcome: e.outcome } : {}), message: e.message, ...(e.details ? { details: e.details } : {}) };
+    return { code: "not-an-endpoint-error", message: String(e) };
   }
 }
 
@@ -120,7 +127,7 @@ async function sessionLimit(): Promise<void> {
 
 async function costModelAndDomains(): Promise<void> {
   const s = registry({ maxRunCostUsd: 0.25 });
-  const opened = await s.run(alice, { task: "limited", allowedDomains: ["example.com"], outputSchema: { type: "object" } });
+  const opened = await s.run(alice, { task: "limited", allowedDomains: ["example.com"], outputSchema: { type: "object" }, keepSession: true });
   const body = fake.runBodies.at(-1)!;
   const settings = body.browserSettings as { networkPolicyId?: string } | undefined;
   check("every run carries the --max-run-cost cap and the --model", body.maxCostUsd === 0.25 && body.model === "bu-fast", body);
@@ -132,8 +139,9 @@ async function costModelAndDomains(): Promise<void> {
   check("a continued session cannot change its domains", followUp?.code === "bad-request" && fake.runBodies.length === runs, followUp);
   await s.status(alice, opened.runId);
   await s.status(alice, opened.runId);
-  const next = await s.run(alice, { task: "again", sessionId: opened.sessionId });
-  check("a finished run's session continues with its own browser and no new policy", fake.runBodies.at(-1)?.sessionId === opened.sessionId && fake.runBodies.at(-1)?.browserSettings === undefined && next.sessionId === opened.sessionId);
+  const next = await s.run(alice, { task: "again", sessionId: opened.sessionId }).catch((e: unknown) => e as Error);
+  check("a finished run's kept session continues with its own browser and no new policy",
+    !(next instanceof Error) && fake.runBodies.at(-1)?.sessionId === opened.sessionId && fake.runBodies.at(-1)?.browserSettings === undefined && next.sessionId === opened.sessionId, next);
   const stops = fake.stops.length, deleted = fake.deletedPolicies.length;
   await s.close(alice, opened.sessionId);
   check("closing stops the browser, then deletes the policy once", fake.stops.length === stops + 1 && fake.deletedPolicies.length === deleted + 1 && fake.deletedPolicies.at(-1) === settings?.networkPolicyId);
@@ -142,7 +150,7 @@ async function costModelAndDomains(): Promise<void> {
 
 async function leaseExpiry(): Promise<void> {
   const s = registry({ leaseMs: 1500 });
-  const opened = await s.run(alice, { task: "kept alive" });
+  const opened = await s.run(alice, { task: "kept alive", keepSession: true });
   const stops = fake.stops.length;
   for (let i = 0; i < 8; i++) { await wait(300); await s.status(alice, opened.runId); }
   check("a caller that keeps calling keeps its session past the lease", fake.stops.length === stops && (await s.watch()).length === 1);
@@ -321,7 +329,7 @@ async function followUpUnknownKeepsSession(): Promise<void> {
   const dir = custodyDir();
   const store = openCustody(dir, "test.example.browser-use");
   const s = registry({ maxSessions: 1 }, store);
-  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"] });
+  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"], keepSession: true });
   const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
   await s.status(alice, opened.runId); await s.status(alice, opened.runId);
   fake.acceptThenFail = 1;
@@ -369,7 +377,7 @@ async function mismatchedAnswersKeepCustody(): Promise<void> {
   const dir = custodyDir();
   const store = openCustody(dir, "test.example.browser-use");
   const s = registry({ maxSessions: 1 }, store);
-  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"] });
+  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"], keepSession: true });
   const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
   await s.status(alice, opened.runId); await s.status(alice, opened.runId);
   fake.misattribute.start = 1;
@@ -384,10 +392,10 @@ async function mismatchedAnswersKeepCustody(): Promise<void> {
 
 async function onePendingStartPerSession(): Promise<void> {
   const s = registry({ maxSessions: 1 });
-  const opened = await s.run(alice, { task: "first turn" });
+  const opened = await s.run(alice, { task: "first turn", keepSession: true });
   await s.status(alice, opened.runId); await s.status(alice, opened.runId);
   fake.startDelayMs = 300;
-  const slow = s.run(alice, { task: "second turn, answered late", sessionId: opened.sessionId });
+  const slow = s.run(alice, { task: "second turn, answered late", sessionId: opened.sessionId, keepSession: true });
   await wait(50);
   const runs = fake.runBodies.length;
   const concurrent = await refusal(s.run(alice, { task: "third turn while the second waits", sessionId: opened.sessionId }).catch(asEnvelope));
@@ -436,7 +444,7 @@ async function oldTeardownCannotReleaseNewerStart(): Promise<void> {
   const dir = custodyDir();
   const store = openCustody(dir, "test.example.browser-use");
   const s = registry({ maxSessions: 2, leaseMs: 400 }, store);
-  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"] });
+  const opened = await s.run(alice, { task: "first turn", allowedDomains: ["example.com"], keepSession: true });
   const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
   await s.status(alice, opened.runId); await s.status(alice, opened.runId);
   fake.heldCancels.add(opened.sessionId); // no cancel ends a run of this session until it is released below
@@ -525,6 +533,224 @@ async function wrongKey(): Promise<void> {
     error instanceof BrowserUseError && error.status === 401 && error.outcome === "not-executed" && !error.message.includes("bu_wrong_key") && fake.badKey === before + 1, String(error));
 }
 
+async function until(ok: () => boolean, ms = 5000): Promise<boolean> {
+  for (const deadline = Date.now() + ms; !ok(); await wait(50)) if (Date.now() > deadline) return false;
+  return true;
+}
+const closedDetail = (r: { details?: EpErrorDetail[] } | undefined, reason: string) =>
+  r?.details?.length === 1 && r.details[0]!.kind === "ai.cotal.browser-use.session-closed" && r.details[0]!.reason === reason;
+const endedLog = (sessionId: string) => logs.some((l) => l.startsWith(`session ${sessionId} closed as its run ended; its teardown stopped 1`));
+
+async function runEndCloses(): Promise<void> {
+  const s = registry({ maxSessions: 1 });
+  const opened = await s.run(alice, { task: "one task", allowedDomains: ["example.com"] });
+  const policy = (fake.runBodies.at(-1)!.browserSettings as { networkPolicyId: string }).networkPolicyId;
+  const stops = fake.stops.length;
+  const first = await s.status(alice, opened.runId);
+  const done = await s.status(alice, opened.runId);
+  check("the status that sees the run end answers with its result", first.status === "running" && done.status === "completed" && done.result === "Example Domain", done);
+  const ended = await until(() => endedLog(opened.sessionId));
+  check("then the server stops the session's one browser and deletes its policy, with no close",
+    ended && fake.stops.length === stops + 1 && activeOf(opened.sessionId) === 0 && !fake.policies.has(policy), fake.stops.length - stops);
+  check("the ended session's slot is free under --max-sessions 1", (await refusal(s.run(bob, { task: "next" }).then((r) => s.close(bob, r.sessionId)))) === undefined);
+  const again = await s.status(alice, opened.runId);
+  check("its caller can still read the ended run's result", again.status === "completed" && again.result === "Example Domain");
+  const stranger = await refusal(s.status(bob, opened.runId));
+  check("another caller is still refused the ended run", stranger?.code === "permission-denied", stranger);
+  const runs = fake.runBodies.length;
+  const follow = await refusal(s.run(alice, { task: "more", sessionId: opened.sessionId }));
+  check("a follow-up is refused as failed-precondition with the session-closed detail, saying the run ended, and never reaches Browser Use",
+    follow?.code === "failed-precondition" && follow.outcome === "not-executed" && closedDetail(follow, "run-ended") && follow.message.includes("closed when its run ended") && fake.runBodies.length === runs, follow);
+  check("closing it answers that no browser was left to stop", (await s.close(alice, opened.sessionId)).stoppedBrowsers === 0);
+  const cancelled = await s.run(alice, { task: "cancelled by its caller" });
+  await s.stopRun(alice, cancelled.runId);
+  check("a run its caller cancels with stop-run closes its session too", await until(() => endedLog(cancelled.sessionId)) && activeOf(cancelled.sessionId) === 0);
+  const kept = await s.run(alice, { task: "first of two", keepSession: true });
+  await s.status(alice, kept.runId); await s.status(alice, kept.runId);
+  await wait(300);
+  const stillOpen = activeOf(kept.sessionId) === 1 && (await s.watch()).length === 1;
+  const next = await s.run(alice, { task: "second of two", sessionId: kept.sessionId }).catch((e: unknown) => e as Error);
+  check("with keepSession the browser stays after the run ends, and a follow-up runs in the same session",
+    stillOpen && !(next instanceof Error) && next.sessionId === kept.sessionId && fake.runBodies.at(-1)?.sessionId === kept.sessionId, next);
+  if (next instanceof Error) return void await s.shutdown();
+  const before = fake.runBodies.length;
+  const third = await refusal(s.run(alice, { task: "third", sessionId: kept.sessionId }));
+  check("a follow-up to a session whose latest run did not set keepSession is refused before Browser Use",
+    third?.code === "failed-precondition" && third.message.includes("did not set keepSession") && fake.runBodies.length === before, third);
+  await s.status(alice, next.runId); await s.status(alice, next.runId);
+  check("the end of that latest run closes the kept session", await until(() => endedLog(kept.sessionId)) && activeOf(kept.sessionId) === 0);
+  await s.shutdown();
+}
+
+async function poolsPerCaller(): Promise<void> {
+  const space = registry();
+  const member = new BrowserUseSessions(new BrowserUseApi(MEMBER_KEY), limits(), { log });
+  const pools = new Map<string, BrowserUseSessions>([["space-owner", space], ["member-owner", member]]);
+  const defs = new Map(browserUseCommandDefs(async (caller) => pools.get(caller.owner)).map((d) => [d.command, d]));
+  const invoke = async (caller: Caller, command: string, args: Record<string, unknown> = {}) =>
+    (await defs.get(command)!.handler({ subject: { caller }, request: { args } } as unknown as EpServeContext)) as Record<string, unknown>;
+  const agentA: Caller = { owner: "space-owner", actor: "agent-a" }, agentB: Caller = { owner: "member-owner", actor: "agent-b" };
+  const keys = fake.runKeys.length;
+  const a = await invoke(agentA, "run", { task: "on the space key" });
+  const b = await invoke(agentB, "run", { task: "on the member key" });
+  const sent = fake.runKeys.slice(keys).map((k) => (k === KEY ? "space" : k === MEMBER_KEY ? "member" : "other"));
+  check("one set of commands sends each caller's run with its own pool's key (space, then member)", sent.join() === "space,member", sent);
+  const ids = async (p: BrowserUseSessions) => (await p.watch()).map((w) => w.sessionId).join();
+  check("each pool holds only its own caller's session", (await ids(space)) === a.sessionId && (await ids(member)) === b.sessionId);
+  const crossed = await refusal(invoke(agentB, "status", { runId: a.runId }));
+  check("a caller cannot reach a session in another pool", crossed?.code === "not-found", crossed);
+  const watched = (await invoke({ owner: "space-owner", actor: "app" }, "watch")).sessions as { sessionId: string }[];
+  check("watch lists the sessions of the watcher's own pool only", watched.map((w) => w.sessionId).join() === a.sessionId, watched);
+  const calls = fake.calls.length;
+  const keyless: Caller = { owner: "no-key", actor: "agent-c" };
+  const refused = [
+    await refusal(invoke(keyless, "run", { task: "nowhere" })),
+    await refusal(invoke(keyless, "status", { runId: a.runId })),
+    await refusal(invoke(keyless, "close", { sessionId: a.sessionId })),
+    await refusal(invoke(keyless, "watch")),
+  ];
+  check("a caller no key serves is refused every command as failed-precondition, not-executed, naming the missing key (4 of 4), and nothing reaches Browser Use",
+    refused.filter((r) => r?.code === "failed-precondition" && r.outcome === "not-executed" && r.message.includes("no Browser Use key")).length === 4 && fake.calls.length === calls, refused);
+  await space.shutdown();
+  await member.shutdown();
+}
+
+async function hostStop(): Promise<void> {
+  const s = registry({ leaseMs: 1000 });
+  const opened = await s.run(alice, { task: "stopped by a person", keepSession: true });
+  const stops = fake.stops.length;
+  const stopped = await s.stop(opened.sessionId);
+  check("the host stops a session it did not open: its run is cancelled and its one browser stopped",
+    stopped.stoppedBrowsers === 1 && fake.stops.length === stops + 1 && activeOf(opened.sessionId) === 0 && fake.runs.get(opened.runId)?.status === "cancelled", stopped);
+  const calls = fake.calls.length;
+  const next = [
+    await refusal(s.status(alice, opened.runId)),
+    await refusal(s.stopRun(alice, opened.runId)),
+    await refusal(s.run(alice, { task: "go on", sessionId: opened.sessionId })),
+    await refusal(s.close(alice, opened.sessionId)),
+  ];
+  check("each of the agent's next calls says the session was stopped: failed-precondition with the session-closed detail (4 of 4), and nothing reaches Browser Use",
+    next.filter((r) => r?.code === "failed-precondition" && r.outcome === "not-executed" && closedDetail(r, "stopped") && r.message.includes("was stopped by the endpoint's host")).length === 4 && fake.calls.length === calls, next);
+  check("another caller is refused it as permission-denied", (await refusal(s.status(bob, opened.runId)))?.code === "permission-denied");
+  check("stopping a session that is not open is not-found", (await refusal(s.stop(randomUUID() as SessionId)))?.code === "not-found");
+  await wait(1500);
+  check("one lease period later the stopped session is simply not found", (await refusal(s.status(alice, opened.runId)))?.code === "not-found");
+  await s.shutdown();
+}
+
+async function changeEvents(): Promise<void> {
+  const seen: (SessionChange & { active: number })[] = [];
+  const s = new BrowserUseSessions(new BrowserUseApi(KEY), limits({ maxSessions: 5, leaseMs: 1000 }), { log, onChange: (e) => { seen.push({ ...e, active: activeOf(e.sessionId) }); } });
+  const byClose = await s.run(alice, { task: "closed by its caller" });
+  const byHost = await s.run(alice, { task: "stopped by the host", keepSession: true });
+  const byEnd = await s.run(bob, { task: "ends" });
+  const byLapse = await s.run(bob, { task: "lapses" });
+  check("each open is reported once while its browser runs (4 of 4)", seen.filter((e) => e.kind === "opened" && e.active === 1).length === 4 && seen.length === 4, seen);
+  await s.close(alice, byClose.sessionId);
+  await s.stop(byHost.sessionId);
+  await s.status(bob, byEnd.runId); await s.status(bob, byEnd.runId);
+  const closedOf = (id: string) => seen.filter((e) => e.kind === "closed" && e.sessionId === id);
+  await until(() => closedOf(byEnd.sessionId).length > 0 && closedOf(byLapse.sessionId).length > 0);
+  const atShutdown = await s.run(alice, { task: "open at shutdown" });
+  await s.shutdown();
+  const all = [byClose, byHost, byEnd, byLapse, atShutdown];
+  check("close, the host's stop, the run's end, a lapse and shutdown each report closed once, after Browser Use confirmed the browser stopped (5 of 5)",
+    all.filter((o) => closedOf(o.sessionId).length === 1 && closedOf(o.sessionId)[0]!.active === 0).length === 5 && seen.filter((e) => e.kind === "closed").length === 5, seen);
+  check("each event names the session's caller", seen.every((e) => e.caller.actor === ([byEnd, byLapse].some((o) => o.sessionId === e.sessionId) ? "bob" : "alice")));
+  const dir = custodyDir();
+  const first = crashable(dir);
+  const crashed = registry({ leaseMs: 60_000 }, first);
+  const left = await crashed.run(bob, { task: "left by a crash" });
+  first.release();
+  const after: SessionChange[] = [];
+  const store = openCustody(dir, "test.example.browser-use");
+  const restarted = new BrowserUseSessions(new BrowserUseApi(KEY), limits({ leaseMs: 400 }), { log, store, onChange: (e) => { after.push(e); } });
+  await until(() => after.length > 0);
+  check("after a restart, a session recorded by the earlier process reports closed once its browser stops, naming the caller the record kept",
+    after.length === 1 && after[0]!.kind === "closed" && after[0]!.sessionId === left.sessionId && after[0]!.caller.actor === "bob" && activeOf(left.sessionId) === 0, after);
+  await restarted.shutdown();
+  store.release();
+  await crashed.shutdown();
+}
+
+/** A custody store held in memory whose saves settle only when the check settles them, while `hold`
+ *  is set, and a moment later otherwise. */
+function slowStore(initial: readonly CustodyEntry[] = []) {
+  let entries = [...initial];
+  const held: { next: readonly CustodyEntry[]; settle: () => void }[] = [];
+  return {
+    hold: true, held,
+    get entries(): readonly CustodyEntry[] { return entries; },
+    save(next: readonly CustodyEntry[]): Promise<void> {
+      return new Promise<void>((resolve) => {
+        const settle = () => { entries = [...next]; resolve(); };
+        if (this.hold) held.push({ next, settle }); else setTimeout(settle, 5);
+      });
+    },
+  };
+}
+
+async function durableCustody(): Promise<void> {
+  const store = slowStore();
+  const s = new BrowserUseSessions(new BrowserUseApi(KEY), limits({ maxSessions: 3 }), { log, store, keyRef: "space" });
+  const runs = fake.runBodies.length;
+  let answered = false;
+  const opening = s.run(alice, { task: "recorded first" }).then((r) => { answered = true; return r; });
+  await until(() => store.held.length === 1);
+  await wait(100);
+  const pending = store.held[0]!.next;
+  check("Browser Use is not asked before the pending record's save settles, and that record names the caller and the key",
+    fake.runBodies.length === runs && pending.length === 1 && pending[0]!.pending && pending[0]!.keyRef === "space" && pending[0]!.caller.actor === "alice", pending);
+  store.held.shift()!.settle();
+  await until(() => store.held.length === 1);
+  await wait(100);
+  check("once it settles the start is sent, and the caller is not answered before the answered record's save settles", fake.runBodies.length === runs + 1 && !answered);
+  store.held.shift()!.settle();
+  const opened = await opening;
+  check("then the caller is answered, and the saved record names the session under its key",
+    store.entries.length === 1 && store.entries[0]!.sessionId === opened.sessionId && !store.entries[0]!.pending && store.entries[0]!.keyRef === "space");
+  const both = [s.run(alice, { task: "two at once, first" }), s.run(bob, { task: "two at once, second" })];
+  await until(() => store.held.length > 0);
+  await wait(100);
+  check("two starts at once: the second save waits for the first to settle (1 save outstanding)", store.held.length === 1, store.held.length);
+  // Settle newest first: a save that did not wait for the one before it would land an older record over a newer one.
+  const drain = setInterval(() => store.held.pop()?.settle(), 10);
+  const [two, three] = await Promise.all(both);
+  clearInterval(drain);
+  const saved = new Set(store.entries.map((e) => e.sessionId));
+  check("every save waited its turn, so the record holds all 3 sessions as answered", store.entries.length === 3 && [opened, two!, three!].every((o) => saved.has(o.sessionId)) && store.entries.every((e) => !e.pending), store.entries);
+  let closedYet = false;
+  const closing = s.close(alice, opened.sessionId).then((r) => { closedYet = true; return r; });
+  await until(() => activeOf(opened.sessionId) === 0 && store.held.length === 1);
+  await wait(100);
+  check("close stops the browser but does not answer before the record's removal is saved", activeOf(opened.sessionId) === 0 && !closedYet);
+  store.held.shift()!.settle();
+  check("then close answers, and the saved record no longer holds the session",
+    (await closing).stoppedBrowsers === 1 && store.entries.length === 2 && !store.entries.some((e) => e.sessionId === opened.sessionId));
+  // The process dies here, with two sessions open and no shutdown.
+  const recorded = [...store.entries];
+  check("a pool given a record made under another key, or under none, refuses to start (2 of 2)",
+    [{ keyRef: "member" }, {}].filter((o) => { try { new BrowserUseSessions(new BrowserUseApi(KEY), limits(), { log, store: slowStore(recorded), ...o }).shutdown(); return false; } catch { return true; } }).length === 2);
+  const next = slowStore(recorded);
+  next.hold = false;
+  const restarted = new BrowserUseSessions(new BrowserUseApi(KEY), limits({ leaseMs: 400 }), { log, store: next, keyRef: "space" });
+  const cleared = await until(() => next.entries.length === 0);
+  check("a pool built from that record after the crash stops both browsers it holds (2 of 2) and empties the record",
+    cleared && activeOf(two!.sessionId) === 0 && activeOf(three!.sessionId) === 0, next.entries);
+  await restarted.shutdown();
+  store.hold = false;
+  await s.shutdown();
+}
+
+async function capsOptional(): Promise<void> {
+  const s = new BrowserUseSessions(new BrowserUseApi(KEY), { leaseMs: 60_000 }, { log });
+  const opened = [];
+  for (const task of ["one", "two", "three"]) opened.push(await s.run(alice, { task }).catch((e: unknown) => e as Error));
+  check("with no maxSessions, a third session opens (3 of 3)", new Set(opened.map((o) => (o instanceof Error ? o.message : o.sessionId))).size === 3 && !opened.some((o) => o instanceof Error), opened);
+  check("with no maxRunCostUsd, no run sends maxCostUsd, so Browser Use's own session budget applies (0 of 3)", fake.runBodies.slice(-3).every((b) => !("maxCostUsd" in b)), fake.runBodies.slice(-3));
+  await s.shutdown();
+}
+
 try {
   keyFileRefusals();
   await ownership();
@@ -548,6 +774,12 @@ try {
   await listingWithoutKnownRunProvesNothing();
   await stopMustReportStopped();
   await shutdown();
+  await runEndCloses();
+  await poolsPerCaller();
+  await hostStop();
+  await changeEvents();
+  await durableCustody();
+  await capsOptional();
   await wrongKey();
   const active = [...fake.browsers.values()].filter((b) => b.active).length;
   check("no browser the stand-in started is still running", active === 0, active);

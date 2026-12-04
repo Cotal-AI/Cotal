@@ -16,7 +16,8 @@ export const SERVE_FLAGS = ["key-file", "endpoint", "lease", "max-sessions", "ma
 interface ServeOptions {
   keyFile: string;
   endpoint: string;
-  limits: SessionLimits;
+  /** The CLI always caps sessions and run cost, with explicit defaults. */
+  limits: SessionLimits & { readonly maxSessions: number; readonly maxRunCostUsd: number };
   releaseStart?: string;
   space?: string;
   server?: string;
@@ -70,15 +71,28 @@ export async function browserUse(args: ParsedArgs): Promise<void> {
   const custody = openCustody(dir, opts.endpoint);
   try {
     if (opts.releaseStart) releaseStart(custody, opts.releaseStart);
-    const sessions = new BrowserUseSessions(api, opts.limits, undefined, custody);
-    if (!auth) {
-      return await serveBrowserUseUserAuth({
-        endpoint: opts.endpoint, space: target.space, servers: target.server, tls: target.tlsRequired, sessions,
-        provider: resolveAuthProvider(), store: workspaceSecretStore(target.root), dir,
-      });
-    }
+    const sessions = new BrowserUseSessions(api, opts.limits, { store: custody });
+    if (!auth) return await serveUserAuth(target, opts.endpoint, dir, sessions);
     await serveStatic(target, auth, opts, sessions);
   } finally { custody.release(); }
+}
+
+/** Serve until Ctrl-C or SIGTERM, then stop every browser the sessions opened. */
+async function serveUserAuth(target: MeshTarget, endpoint: string, dir: string, sessions: BrowserUseSessions): Promise<void> {
+  const interrupt = new AbortController();
+  const onSignal = () => interrupt.abort();
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  try {
+    await serveBrowserUseUserAuth({
+      endpoint, space: target.space, servers: target.server, tls: target.tlsRequired, sessionsFor: () => sessions,
+      provider: resolveAuthProvider(), store: workspaceSecretStore(target.root), dir, signal: interrupt.signal,
+    });
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await sessions.shutdown();
+  }
 }
 
 /** The operator's positive reconciliation of a start serve cannot clear itself: they saw in Browser
@@ -127,7 +141,7 @@ async function serveStatic(target: MeshTarget, auth: SpaceAuth, opts: ServeOptio
   };
   const reg = await registerBrowserUseEndpoint({ auth, servers: target.server, space: target.space, tls: target.tlsRequired, endpoint })
     .catch((e: unknown) => failStart(`registering ${endpoint} failed`, e));
-  const handle = await runBrowserUseEndpoint(reg.bundle, sessions).catch(async (e: unknown) => {
+  const handle = await runBrowserUseEndpoint(reg.bundle, () => sessions).catch(async (e: unknown) => {
     await Promise.race([reg.deregister(), new Promise((r) => setTimeout(r, 10_000).unref())]).catch(() => {});
     return failStart(`${endpoint} did not start serving, and its registration removal was attempted`, e);
   });
@@ -139,6 +153,7 @@ async function serveStatic(target: MeshTarget, auth: SpaceAuth, opts: ServeOptio
     stopping = true;
     cancelRenewal();
     await handle.stop(10_000);
+    await sessions.shutdown();
     await Promise.race([reg.deregister(), new Promise((r) => setTimeout(r, 10_000).unref())]).catch((e: unknown) =>
       console.error(`deregistration failed (${(e as Error).message}); the record stays until the instance is registered again`));
     process.exit(code);

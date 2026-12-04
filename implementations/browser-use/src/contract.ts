@@ -1,6 +1,6 @@
 /**
- * The Cotal endpoint contract for a Browser Use server: five ephemeral, untargeted commands over the
- * session registry. `browser-use.drive` covers the agent commands and `browser-use.watch` covers
+ * The Cotal endpoint contract for a Browser Use server: five ephemeral, untargeted commands, each
+ * served by the session pool of the caller's Browser Use key. `browser-use.drive` covers the agent commands and `browser-use.watch` covers
  * `watch`, so an owner grants them separately. A watch reply holds live view links, and a live view
  * link controls its browser: grant `browser-use.watch` to the person's own app, never to an agent.
  */
@@ -26,6 +26,7 @@ const RUN_INPUT = {
     sessionId: ID,
     outputSchema: { type: "object" },
     allowedDomains: { type: "array", minItems: 1, maxItems: 100, uniqueItems: true, items: { type: "string", minLength: 1, maxLength: 253, pattern: "^[A-Za-z0-9.-]+$" } },
+    keepSession: { type: "boolean" },
   },
 } as const;
 const RUN_OUTPUT = { type: "object", additionalProperties: false, required: ["sessionId", "runId"], properties: { sessionId: ID, runId: ID } } as const;
@@ -80,6 +81,7 @@ const ROWS: CommandRow[] = [
       ...(a.sessionId !== undefined ? { sessionId: browserUseId<SessionId>(a.sessionId, "sessionId") } : {}),
       ...(a.outputSchema !== undefined ? { outputSchema: a.outputSchema as Record<string, unknown> } : {}),
       ...(a.allowedDomains !== undefined ? { allowedDomains: a.allowedDomains as string[] } : {}),
+      ...(a.keepSession !== undefined ? { keepSession: a.keepSession as boolean } : {}),
     }),
   },
   { name: "status", capability: DRIVE_CAPABILITY, input: RUN_REF, output: STATUS_OUTPUT, handler: (s, caller, a) => s.status(caller, runId(a)) },
@@ -116,7 +118,7 @@ const TABLE = serviceContractTable(ROWS);
 export const browserUseContractArtifactValues = TABLE.artifactValues;
 
 export function browserUseClusterDocument() {
-  return buildClusterDocument(BROWSER_USE_CLUSTER_URN, 1, ROWS.map((r) => ({ ...r, targeted: false })));
+  return buildClusterDocument(BROWSER_USE_CLUSTER_URN, 2, ROWS.map((r) => ({ ...r, targeted: false })));
 }
 
 export function browserUseClusterArtifacts(): { document: ReturnType<typeof browserUseClusterDocument>; rootDigest: string; manifest: ContractClosureManifest; closureDigest: string } {
@@ -125,14 +127,21 @@ export function browserUseClusterArtifacts(): { document: ReturnType<typeof brow
   return { document, rootDigest: manifest.root, manifest, closureDigest };
 }
 
+/** The pool that serves a caller, one per Browser Use key, or undefined when no key serves it. An
+ *  error it throws is the caller's answer. */
+export type BrowserUseSessionsFor = (caller: Caller) => BrowserUseSessions | undefined | Promise<BrowserUseSessions | undefined>;
+
 /** The `EpCommandDef[]` `serveEndpoint` consumes. The caller is the request subject's
- *  broker-authenticated owner and actor, never a value from the body. */
-export function browserUseCommandDefs(sessions: BrowserUseSessions): EpCommandDef[] {
+ *  broker-authenticated owner and actor, never a value from the body, and every command, `watch`
+ *  included, goes to the pool `sessionsFor` picks for it. */
+export function browserUseCommandDefs(sessionsFor: BrowserUseSessionsFor): EpCommandDef[] {
   return ROWS.map((r) => ({
     command: r.name,
     contract: TABLE.contracts[r.name]!,
     handler: async (ctx: EpServeContext) => {
       const caller: Caller = { owner: ctx.subject.caller.owner, actor: ctx.subject.caller.actor };
+      const sessions = await sessionsFor(caller);
+      if (!sessions) throw new EpEnvelopeError("failed-precondition", "no Browser Use key serves this caller; nothing was sent to Browser Use", undefined, "not-executed");
       try { return await r.handler(sessions, caller, (ctx.request.args ?? {}) as Args); }
       catch (e) { throw e instanceof BrowserUseError ? upstreamFailure(e) : e; }
     },

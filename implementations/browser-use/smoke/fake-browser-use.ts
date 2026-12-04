@@ -1,7 +1,7 @@
 /**
  * A loopback stand-in for the Browser Use v4 API: the calls the endpoint makes, with the state they
  * change, and a record of every request so a check can count what reached "Browser Use". A run
- * completes on its second status read. Any request without the expected key is answered 401.
+ * completes on its second status read. Any request without one of the expected keys is answered 401.
  */
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -19,6 +19,8 @@ export interface FakeBrowserUse {
   readonly calls: string[];
   /** Every POST /runs body. */
   readonly runBodies: Record<string, unknown>[];
+  /** The key each POST /runs carried, in order. */
+  readonly runKeys: string[];
   /** Browser ids stopped, in order. */
   readonly stops: string[];
   readonly cancels: string[];
@@ -52,12 +54,12 @@ export interface FakeBrowserUse {
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
-export async function startFakeBrowserUse(key: string): Promise<FakeBrowserUse> {
+export async function startFakeBrowserUse(...keys: string[]): Promise<FakeBrowserUse> {
   const fake = {
     runs: new Map<string, FakeRun>(), browsers: new Map<string, FakeBrowser>(), policies: new Map<string, string[]>(),
-    calls: [] as string[], runBodies: [] as Record<string, unknown>[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0, stopDelayMs: 0, acceptThenFail: 0, refuseStarts: 0, heldCancels: new Set<string>(), startDelayMs: 0, unlisted: new Set<string>(), stopsLeftActive: 0, onStartRun: null as (() => void) | null, misattribute: { list: 0, cancelRun: 0, cancelSession: 0, start: 0 },
+    calls: [] as string[], runBodies: [] as Record<string, unknown>[], runKeys: [] as string[], stops: [] as string[], cancels: [] as string[], deletedPolicies: [] as string[], badKey: 0, failStops: 0, stopDelayMs: 0, acceptThenFail: 0, refuseStarts: 0, heldCancels: new Set<string>(), startDelayMs: 0, unlisted: new Set<string>(), stopsLeftActive: 0, onStartRun: null as (() => void) | null, misattribute: { list: 0, cancelRun: 0, cancelSession: 0, start: 0 },
   };
-  const server = createServer((req, res) => void answer(fake, key, req, res));
+  const server = createServer((req, res) => void answer(fake, keys, req, res));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const local = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   return Object.assign(fake, {
@@ -72,18 +74,20 @@ const summary = (run: FakeRun) => ({
   workspaceId: null, totalInputTokens: 1, totalOutputTokens: 1, totalCostUsd: "0.004", createdAt: "2026-12-02T00:00:00Z", updatedAt: "2026-12-02T00:00:00Z",
 });
 
-async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, key: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+async function answer(fake: Omit<FakeBrowserUse, "local" | "close">, keys: string[], req: IncomingMessage, res: ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", "http://local");
   const path = url.pathname.replace(/^\/api\/v4/, "");
   fake.calls.push(`${req.method} ${path}`);
   const send = (status: number, body?: unknown) => { res.writeHead(status, { "content-type": "application/json" }).end(body === undefined ? undefined : JSON.stringify(body)); };
-  if (req.headers["x-browser-use-api-key"] !== key) { fake.badKey++; return send(401, { detail: "invalid api key" }); }
+  const key = req.headers["x-browser-use-api-key"];
+  if (typeof key !== "string" || !keys.includes(key)) { fake.badKey++; return send(401, { detail: "invalid api key" }); }
   let raw = "";
   for await (const part of req) raw += part;
   const body = raw ? JSON.parse(raw) as Record<string, unknown> : {};
   const segments = path.split("/").filter(Boolean);
   if (req.method === "POST" && path === "/runs") {
     if (fake.startDelayMs) await new Promise((r) => setTimeout(r, fake.startDelayMs));
+    fake.runKeys.push(key);
     return startRun(fake, body, send);
   }
   if (req.method === "GET" && segments[0] === "sessions" && segments.length === 2)
