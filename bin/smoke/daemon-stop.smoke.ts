@@ -122,7 +122,7 @@ if (process.platform === "linux") {
   };
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled" })}\n`);
   const asked = operations().length;
-  const plainStop = desktop({ op: "stop" });
+  const plainStop = desktop({ op: "stop", confirm: true, agents: [] });
   const plainOps = operations().slice(asked);
   check("the app stop request disables and then stops when no agent is running", plainStop.status === 0 && plainStop.frame?.ok === true && plainStop.frame.result?.state === "stopped"
     && plainOps.indexOf("disable") >= 0 && plainOps.indexOf("disable") < plainOps.lastIndexOf("stop") && existsSync(unitPath), plainStop.frame);
@@ -144,7 +144,7 @@ if (process.platform === "linux") {
   check("an unexpected stop leaves no person-stop marker", !existsSync(marker));
   const askedAgain = operations().length;
   const confirmAlone = desktop({ op: "stop", confirm: true });
-  check("confirm without the agent list does not stop", confirmAlone.frame?.result?.state === "needs-confirm" && !operations().slice(askedAgain).some((op) => op === "disable" || op === "stop"), confirmAlone.frame);
+  check("confirm without the agent list does not stop", confirmAlone.frame?.error?.code === "BAD_REQUEST" && !operations().slice(askedAgain).some((op) => op === "disable" || op === "stop"), confirmAlone.frame);
   const changed = desktop({ op: "stop", confirm: true, agents: ["someone-else"] });
   check("a different agent list does not stop", changed.frame?.result?.state === "needs-confirm" && !operations().slice(askedAgain).includes("stop"), changed.frame);
   const noTerminal = run("stop");

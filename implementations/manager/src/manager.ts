@@ -684,6 +684,7 @@ export class Manager {
   protected resumeCredRenewal?: () => void;
   protected daemonRenewalLeaseTimer?: ReturnType<typeof setInterval>;
   protected maintenanceState: ManagerMaintenanceState = "active";
+  private serviceAdmissionHeld = false;
   protected lifecycleInFlight = 0;
   private readonly idleExit: IdleExit | undefined;
   private lifecycleDrainWaiters: Array<() => void> = [];
@@ -1118,7 +1119,7 @@ export class Manager {
   /** Admit one lifecycle/control operation while active. The synchronous increment is the fence:
    * preserveState and stop close it before their first await, so work is either counted or rejected. */
   protected beginLifecycle(resumeOperation = false): (() => void) | undefined {
-    if (this.leaseStopping || this.maintenanceState !== "active" || (this.resumeRequired && !resumeOperation)) return undefined;
+    if (this.leaseStopping || this.serviceAdmissionHeld || this.maintenanceState !== "active" || (this.resumeRequired && !resumeOperation)) return undefined;
     this.lifecycleInFlight++;
     let released = false;
     return () => {
@@ -1150,6 +1151,7 @@ export class Manager {
 
   protected maintenanceError(): string {
     if (this.leaseStopping) return "manager is stopping; new lifecycle/control work is fenced";
+    if (this.serviceAdmissionHeld) return "background service controls are in progress; new lifecycle work is fenced";
     if (this.resumeRequired) return `manager is waiting for resume attempt ${this.config.resumeAttemptId}; ordinary lifecycle/control work is fenced`;
     return `manager is in ${this.maintenanceState} mode; new lifecycle/control work is fenced`;
   }
@@ -1877,6 +1879,14 @@ export class Manager {
   hostedSeatCount(): number { return this.statusAndModelsComponent.hostedSeatCount(); }
   hostedRunId(): string | undefined { return this.runHosting?.liveRunId; }
   holdWorkflowStarts(held: boolean): boolean { return this.runHosting?.holdWorkflowStarts(held) ?? true; }
+
+  async holdServiceAdmission(held: boolean): Promise<boolean> {
+    if (held && (this.leaseStopping || this.maintenanceState !== "active" || this.resumeRequired || !this.holdWorkflowStarts(true))) return false;
+    this.serviceAdmissionHeld = held;
+    if (held) await this.awaitLifecycleDrain();
+    else this.holdWorkflowStarts(false);
+    return true;
+  }
 
   /** {@link StatusAndModels.hostedAgents}. */
   hostedAgents(...args: Parameters<StatusAndModels["hostedAgents"]>): ReturnType<StatusAndModels["hostedAgents"]> { return this.statusAndModelsComponent.hostedAgents(...args); }

@@ -1753,9 +1753,10 @@ async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<vo
       }
     }
     const next = result?.state === "needs-confirm" ? readServiceLines(result.lines ?? result.agents) : undefined;
-    if (next?.length) {
+    if (next) {
       if (review !== stopReviewGeneration) return;
       stopNames = next;
+      text("service-confirm-copy", next.length ? "Stopping the background service stops these agents:" : "No agents are running.");
       el("service-confirm-agents").replaceChildren(...stopNames.map(line => Object.assign(document.createElement("li"), { textContent: line.label })));
       el<HTMLDetailsElement>("service-log").open = false;
       renderSettings(); el("service-confirm-title").focus();

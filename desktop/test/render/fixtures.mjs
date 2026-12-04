@@ -128,10 +128,9 @@ export function nativeStub(scenario) {
         state.stopRequestedAt ??= Date.now();
         if (state.stopNoReply) throw new Error("The daemon client exited without a result.");
         if (state.stopRefusal) return { v: 1, event: "result", ok: false, error: state.stopRefusal };
-        if (state.emptyStopReview) return ok({ state: "needs-confirm", agents: [], lines: [] });
         const lines = state.confirmLines ?? (state.confirmNames ?? []).map((label) => ({ id: label, label, kind: String(label).endsWith("'s agent host") ? "host" : "agent" }));
         const ids = lines.map((line) => line.id);
-        if ((ids.length || request.confirm === true) && (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids))) return ok({ state: "needs-confirm", agents: lines.map((line) => line.label), lines });
+        if (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids)) return ok({ state: "needs-confirm", agents: lines.map((line) => line.label), lines });
         if (state.stopReadyForMs) return ok({ state: "unconfirmed" });
         state.serviceStopped = true;
         state.stoppedByYou = true;
@@ -160,12 +159,12 @@ export function nativeStub(scenario) {
             state.serviceAgents = [];
             return ok({ state: "needs-confirm", agents: [], lines: [] });
           }
-          if ((ids.length || request.confirm === true) && (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids))) return ok({ state: "needs-confirm", agents: names === null ? [] : [...names], ...(lines ? { lines } : {}) });
+          if (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids)) return ok({ state: "needs-confirm", agents: [...names], ...(lines ? { lines } : {}) });
           state.serviceStopped = false;
           state.stoppedByYou = false;
           return ok({ state: "restarted", unit: "test-service" });
         }
-        if (request.confirm === true && JSON.stringify(request.agents) !== JSON.stringify(names)) return ok({ state: "needs-confirm", agents: [...names] });
+        if (request.confirm !== true || JSON.stringify(request.agents) !== JSON.stringify(ids)) return ok({ state: "needs-confirm", agents: [...names], ...(lines ? { lines } : {}) });
         if (portrait.own === false) return ok({ state: "kept" });
         state.servicePortrait = { availability: "absent", version: null, kind: null, own: false, agents: [] };
         state.installed = false;
@@ -2024,7 +2023,7 @@ export const scenarios = [
     const before = name === "not-sent" ? [{ op: "stop" }, { op: "stop", confirm: true, agents: ["old agent"] }] : [{ op: "stop" }];
     assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [...before, { op: "stop" }]);
   } })),
-  ...["running", "stopped", "unreadable", "empty-review", "no-reply", "windows-disable"].map(outcome => ({ name: outcome === "running" ? "service-stop-refused" : `service-stop-unconfirmed-${outcome}`, state: { installed: true, connected: true, signedIn: true, ...(outcome === "empty-review" ? { emptyStopReview: true } : outcome === "no-reply" ? { stopNoReply: true } : { stopRefusal: { code: outcome === "windows-disable" ? "OPERATION_UNKNOWN" : "DAEMON_LOST" } }) }, act: async page => {
+  ...["running", "stopped", "unreadable", "no-reply", "windows-disable"].map(outcome => ({ name: outcome === "running" ? "service-stop-refused" : `service-stop-unconfirmed-${outcome}`, state: { installed: true, connected: true, signedIn: true, ...(outcome === "no-reply" ? { stopNoReply: true } : { stopRefusal: { code: outcome === "windows-disable" ? "OPERATION_UNKNOWN" : "DAEMON_LOST" } }) }, act: async page => {
     await page.evaluate(() => window.__emitTauri("desktop-stop-service", null));
     await page.locator("#service-stop-result").waitFor({ timeout: 3500 });
     assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0);
@@ -2079,13 +2078,14 @@ export const scenarios = [
   } })),
   { name: "service-stop-slow", state: { installed: true, connected: true, signedIn: true, stopReadyForMs: 3500 }, act: async page => {
     await page.evaluate(() => window.__emitTauri("desktop-stop-service", null));
+    await page.click("#service-confirm");
     await page.locator("#service-stop-result").waitFor({ timeout: 3500 });
     assert.equal(await page.evaluate(() => window.__renderState.powerStatusReads ?? 0), 0);
   }, expect: async page => {
     await page.locator("#settings-panel").waitFor({ state: "hidden", timeout: 12000 });
     assert.equal(await page.getByRole("button", { name: "Stop again", exact: true }).count(), 0);
     assert.equal((await page.evaluate(() => window.__renderState.powerStatusReads)) > 1, true);
-    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }]);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }, { op: "stop", confirm: true, agents: [] }]);
     await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
   } },
   { name: "service-stop-no-agents", state: { installed: true, connected: true, signedIn: true }, act: async page => {
@@ -2093,9 +2093,11 @@ export const scenarios = [
     assert.equal(await page.locator("#stop-service").textContent(), "Stop");
     assert.equal(await page.getByRole("button", { name: "Stop", exact: true }).count(), 1);
     await page.click("#stop-service");
+    assert.equal(await page.locator("#service-confirm-copy").textContent(), "No agents are running.");
+    await page.click("#service-confirm");
     await page.locator("#settings-panel").waitFor({ state: "hidden" });
   }, expect: async page => {
-    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }]);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }, { op: "stop", confirm: true, agents: [] }]);
     assert.equal(await page.locator("#service-confirmation").isVisible(), false);
     await page.getByRole("button", { name: "Start service", exact: true }).waitFor();
   } },
@@ -2135,12 +2137,12 @@ export const scenarios = [
     assert.equal(await ask.isVisible(), false);
     await page.click("#restart-service");
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
+    await page.waitForFunction(() => document.querySelector("#service-manage-confirmation")?.hidden && document.querySelector("#service-portrait")?.textContent?.startsWith("Running"));
   }, expect: async page => {
     const sent = await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart"));
     assert.deepEqual(sent, [{ op: "restart", confirm: true, agents: ["alpha in Acme", "Acme's agent host"] }]);
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false);
-    assert.equal(await page.locator("#service-portrait").textContent(), "The background service restarted.");
+    assert.match(await page.locator("#service-portrait").textContent(), /^Running.*version/);
   } },
   { name: "service-restart-no-agents", state: { installed: true, connected: true, signedIn: true, serviceStopped: true, explicitStop: true }, act: async page => {
     await page.click("#view-settings");
@@ -2150,23 +2152,28 @@ export const scenarios = [
     assert.equal(await page.locator("#start-service").isVisible(), true);
     assert.equal(await page.locator("#stop-service").isVisible(), false);
     await page.click("#restart-service");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
+    assert.equal(await page.locator("#service-manage-copy").textContent(), "No agents are running.");
+    await page.click("#service-manage-confirm");
+    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent?.startsWith("Running"));
   }, expect: async page => {
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false);
-    assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [{ op: "restart" }]);
+    assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [{ op: "restart", confirm: true, agents: [] }]);
   } },
   { name: "service-restart-emptied", state: { installed: true, connected: true, signedIn: true, serviceAgents: ["alpha in Acme"], restartDropsAgents: true }, act: async page => {
     await page.click("#view-settings");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Running \u00b7 version 0.185.3 \u00b7 set up by this app.");
     await page.click("#restart-service");
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => window.__renderState.serviceRequests?.filter(request => request.op === "restart").length === 2 && document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
+    await page.getByText("No agents are running.", { exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart").length), 1);
+    await page.click("#service-manage-confirm");
+    await page.waitForFunction(() => document.querySelector("#service-manage-confirmation")?.hidden);
   }, expect: async page => {
     assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [
       { op: "restart", confirm: true, agents: ["alpha in Acme"] },
-      { op: "restart" },
+      { op: "restart", confirm: true, agents: [] },
     ]);
-    assert.equal(await page.locator("#service-portrait").textContent(), "The background service restarted.");
+    assert.match(await page.locator("#service-portrait").textContent(), /^Running.*version/);
   } },
   { name: "service-remove-ask", state: { installed: true, connected: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] } }, act: async page => {
     await page.click("#view-settings");
@@ -2175,7 +2182,7 @@ export const scenarios = [
     await page.click("#remove-service");
     const ask = page.locator("#service-manage-confirmation");
     assert.equal(await ask.getByRole("heading", { name: "Remove the background service?", exact: true }).count(), 1);
-    assert.equal(await ask.locator("#service-manage-copy").textContent(), "This stops the background service and every agent it runs, and disconnects this computer from your spaces. Your sign-in and your spaces stay in Cotal. After Set up again, you connect this computer to them again.");
+    assert.match(await ask.locator("#service-manage-copy").textContent(), /The app and Cotal in the terminal stay available/);
     assert.equal(await ask.locator("li").count(), 0);
     assert.deepEqual(await ask.getByRole("button").allTextContents(), ["Remove", "Cancel"]);
     await page.click("#service-manage-confirm");
@@ -2287,6 +2294,7 @@ export const scenarios = [
     await page.click("#view-settings");
     await page.waitForFunction(() => document.querySelector("#restart-service")?.hidden === false);
     await page.click("#restart-service");
+    await page.click("#service-manage-confirm");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is still restarting." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
     await page.click("#service-manage-action");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is busy." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
@@ -2326,7 +2334,7 @@ export const scenarios = [
   { name: "service-restart-still-on", state: {
     installed: true, connected: true, signedIn: true, serviceManageFails: true, serviceManageNative: "RESTART_FAILED",
     serviceManageMessage: "The background service could not be restarted. Automatic start is still on.",
-  }, act: async page => { await page.click("#view-settings"); await page.click("#restart-service"); }, expect: async page => {
+  }, act: async page => { await page.click("#view-settings"); await page.click("#restart-service"); await page.click("#service-manage-confirm"); }, expect: async page => {
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service could not be restarted. Automatic start is still on.");
     assert.equal(await page.locator("#service-manage-action").textContent(), "Repair");
     assert.equal(await page.locator("#start-service").isVisible(), false);
@@ -2334,7 +2342,7 @@ export const scenarios = [
   { name: "service-restart-automatic-off", state: {
     installed: true, connected: true, signedIn: true, serviceManageFails: true, serviceManageNative: "RESTART_STOPPED",
     serviceManageMessage: "The background service could not be restarted. Automatic start is off.",
-  }, act: async page => { await page.click("#view-settings"); await page.click("#restart-service"); }, expect: async page => {
+  }, act: async page => { await page.click("#view-settings"); await page.click("#restart-service"); await page.click("#service-manage-confirm"); }, expect: async page => {
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service could not be restarted. Automatic start is off.");
     assert.equal(await page.locator("#service-manage-action").textContent(), "Start service");
   } },
@@ -2358,7 +2366,7 @@ export const scenarios = [
     assert.equal(await page.locator("#service-manage-copy").textContent(), "These agent hosts stop, and they start again with the background service:");
     assert.deepEqual(await page.locator("#service-manage-agents li").allTextContents(), ["space's agent host", "space's agent host"]);
     await page.click("#service-manage-confirm");
-    await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service restarted.");
+    await page.waitForFunction(() => document.querySelector("#service-manage-confirmation")?.hidden);
   }, expect: async page => {
     assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter((request) => request.op === "restart")), [
       { op: "restart", confirm: true, agents: ["host:one", "host:two"] },
