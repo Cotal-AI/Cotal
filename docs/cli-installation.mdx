@@ -696,6 +696,9 @@ checkouts still install a separate global copy; Windows keeps npm's configured g
 On Windows, connector retention accepts protected paths on drives owned by Windows system
 accounts. Your account must own the retention directory, and another ordinary account must not
 be able to write it or replace any of its parent directories.
+The CLI checks Windows extension staging and rollback scratch paths under the global config
+folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write
+check applies POSIX permissions only.
 
 From 0.167.1, self-update restores owner write permission on user-owned package, `dist`,
 `node_modules` and `lib` directories before checking release archives. It leaves file modes and
