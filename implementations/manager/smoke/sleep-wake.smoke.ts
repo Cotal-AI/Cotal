@@ -45,6 +45,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
+import { makeSeatRoot } from "@cotal-ai/smoke-kit";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -343,7 +344,7 @@ async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspac
 }
 
 async function checkCustodialWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string): Promise<void> {
-  const root = mkdtempSync(join(tmpdir(), "wake-custody-"));
+  const root = makeSeatRoot("wake-custody-");
   const runtime = new CustodialPtyRuntime(root);
   const references: NonNullable<AgentHandle["reference"]>[] = [];
   const reserve = runtime.reserve.bind(runtime);
