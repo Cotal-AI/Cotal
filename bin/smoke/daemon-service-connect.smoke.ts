@@ -143,6 +143,7 @@ const upgradeFixture = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
 const retiredAppRuntime = process.env.COTAL_DAEMON_RETIRED_APP_RUNTIME;
 const upgrading = ["--upgrade-repro", "--update-repro", "--setup-upgrade-repro"].some((flag) => process.argv.includes(flag));
 const retainHostedRepro = process.argv.includes("--retain-hosted-repro");
+const retainedLateIdentity = process.argv.includes("--retained-late-identity");
 const retainedSelfUpdate = process.argv.includes("--retained-self-update");
 const retainedInterruptedUpdate = process.argv.includes("--retained-interrupted-update");
 // AGTEC-7275 qualification: the retained-Manager slice still restarts the daemon's serving sockets.
@@ -909,7 +910,9 @@ const file = ${JSON.stringify(native)} + '/' + match[1];
 const env = Object.fromEntries(args.filter(arg => arg.startsWith('--setenv=')).map(arg => [arg.slice(9), process.env[arg.slice(9)]]));
 env.INVOCATION_ID = require('node:crypto').createHash('sha256').update(match[1]).digest('hex').slice(0,32);
 const log = fs.openSync(file + '.log', 'a', 0o600);
-const child = require('node:child_process').spawn(command, argv, { cwd: work.slice(20), env, detached: true, stdio: ['ignore', log, log] });
+const gate = ${JSON.stringify(join(root, "release-manager-identity"))};
+const launch = ${retainedLateIdentity} ? ['-e', 'const fs = require("node:fs"); const [gate, command, ...args] = process.argv.slice(1); const timer = setInterval(() => { if (fs.existsSync(gate)) { clearInterval(timer); process.execve(command, [command, ...args], process.env); } }, 50);', '--', gate, command, ...argv] : argv;
+const child = require('node:child_process').spawn(${retainedLateIdentity} ? process.execPath : command, launch, { cwd: work.slice(20), env, detached: true, stdio: ['ignore', log, log] });
 child.once('spawn', () => { fs.writeFileSync(file, String(child.pid), { mode: 0o600 }); child.unref(); });
 child.once('error', error => { console.error(error.message); process.exitCode = 89; });
 `, { mode: 0o700 });
@@ -4143,8 +4146,33 @@ process.stdin.once('data', () => {
         if (retainedFreshIdentity) writeFileSync(join(root, "unit-identity-withheld"), "unknown");
         const setup = explicitHome
           ? { code: 0, doc: { result: { launchReady: true, manager: resultOf(await ask(paths.socket, { op: "manager-start", space: ON }, 100_000)) } } as Record<string, any>, err: "" }
-          : await cli("setup", "--space", ON, "--idp", idpUrl).finally(() => stopStatusPoll?.());
+          : await cli("setup", "--space", ON, "--idp", idpUrl).finally(() => {
+            stopStatusPoll?.();
+            if (retainedLateIdentity) writeFileSync(join(root, "release-manager-identity"), "released", { mode: 0o600 });
+          });
         console.log("  H1 setup", JSON.stringify(setup));
+        if (retainedLateIdentity) {
+          assert.match(setup.doc.error?.message ?? "", /did not publish its process identity/);
+          const native = join(root, "native");
+          const unit = readdirSync(native).find(file => /^cotal-manager-.*\.service$/.test(file));
+          assert.ok(unit, "the supervisor must still own the original Manager launch");
+          const pid = Number(readFileSync(join(native, unit), "utf8"));
+          const deadline = Date.now() + 35_000;
+          const identity = join(daemonDir, spaceSegment(ON), "manager-unit.json.pid");
+          while (!existsSync(identity) && Date.now() < deadline) await sleep(100);
+          assert.equal(JSON.parse(readFileSync(identity, "utf8")).pid, pid, "the original unit must publish its identity after setup returns");
+          let manager;
+          do {
+            manager = resultOf(await ask(paths.socket, { op: "status" })).managers?.find((row: { space: string }) => row.space === ON);
+            if (manager?.state === "answering") break;
+            assert.notEqual(manager?.state, "refused", "late identity must not leave the hosted Manager refused");
+            await sleep(200);
+          } while (Date.now() < deadline);
+          assert.equal(manager?.state, "answering", "the daemon must adopt the late Manager without another setup");
+          assert.equal(manager.pid, pid, "adoption must keep the original Manager process");
+          check("RH automatically adopts the original Manager after a late identity", true);
+          return;
+        }
         if (retainedFreshIdentity) {
           rmSync(join(root, "unit-identity-withheld"));
           assert.notEqual(setup.doc.result?.manager?.state, "answering", "a fresh Manager must not answer until systemd confirms its MainPID and cgroup");
