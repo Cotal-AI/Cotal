@@ -246,6 +246,7 @@ const stamp = Date.now();
 const spaces = [`ducr-on-${stamp}`, `ducr-off-${stamp}`] as const;
 const [ON, OFF] = spaces;
 const superviseOnly = process.argv.includes("--status-scope-refusal");
+let restrictedCliUid: string | undefined;
 const accounts = await Promise.all(spaces.map((s) => createSpaceAccountAuth(broker, s)));
 const handles: AuthServiceHandle[] = [];
 const deliveries: Awaited<ReturnType<typeof startDeliveryService>>[] = [];
@@ -287,7 +288,8 @@ try {
     await setupSpaceStreams({ servers, space: c.space, creds: await mintCreds(c.auth, newIdentity(), "provisioner") });
     const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(c.store, c.space))!, idpOrigin, "machine-owner");
     const restricted = superviseOnly && c.space === ON;
-    grantActor(c.stateDir, { owner, actor: "cli", scope: restricted ? ["supervise"] : ["supervise", "spawn", "run", "role:default"], allowSubscribe: restricted ? [] : [">"], allowPublish: restricted ? [] : [">"] });
+    const grant = grantActor(c.stateDir, { owner, actor: "cli", scope: restricted ? ["supervise"] : ["supervise", "spawn", "run", "role:default"], allowSubscribe: restricted ? [] : [">"], allowPublish: restricted ? [] : [">"] });
+    if (restricted) restrictedCliUid = grant.lifecycleUid;
   }
 
   for (const c of ctx) {
@@ -481,7 +483,8 @@ try {
     assert.equal(saved.restarts, 0);
     const c = ctx[0]!;
     const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(c.store, ON))!, idpOrigin, "machine-owner");
-    grantActor(c.stateDir, { owner, actor: "cli", scope: ["supervise", "spawn"], allowSubscribe: [], allowPublish: [] });
+    assert.ok(restrictedCliUid);
+    grantActor(c.stateDir, { owner, actor: "cli", lifecycleUid: restrictedCliUid, scope: ["supervise", "spawn"], allowSubscribe: [], allowPublish: [] });
     assert.equal((await start()).state, "answering");
     check("a supervise-only Manager is refused once and recovers after explicit retry with spawn scope", true);
   } else {
