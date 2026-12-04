@@ -60,7 +60,8 @@ try {
   const plain = pipe(["docs", "cli", "--plain"]);
   check("piped and plain pages retain Markdown without presentation changes", piped.status === 0 && plain.status === 0 && piped.stdout === plain.stdout && piped.stdout.includes(markdownLink));
   const plainTty = await terminal(["docs", "cli", "--plain"], 80);
-  check("--plain on a terminal retains Markdown links", plainTty.exitCode === 0 && plainTty.text.includes(markdownLink));
+  // Plain output wraps at the terminal width, so a link can break across lines; compare with whitespace collapsed.
+  check("--plain on a terminal retains Markdown links", plainTty.exitCode === 0 && plainTty.text.replace(/\s+/g, " ").includes(markdownLink));
 
   const followed = pipe(["docs", selection, "--json"]);
   const destination = JSON.parse(followed.stdout).result as { slug: string; body: string };
