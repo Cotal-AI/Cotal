@@ -247,7 +247,10 @@ async function runInstaller(installer: HarnessInstaller, path: string, emit?: Em
     // The desktop sidecar starts with a reduced environment; OpenAI's script checks $env:OS.
     const windowsEnv = { ...installerEnv, OS: "Windows_NT" };
     // A script that stops by throwing leaves its own sentence as the last line, not a PowerShell error record.
-    const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { irm '${installer.script}' | iex } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
+    const fetch = installer.script === codexWindowsInstaller
+      ? `try { $installer = irm '${installer.script}' -ErrorAction Stop } catch { throw "Could not download OpenAI’s Codex installer: $($_.Exception.Message)" }; $installer | iex`
+      : `irm '${installer.script}' | iex`;
+    const command = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); try { ${fetch} } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`;
     if (replacement) {
       const replaceEnv = { ...windowsEnv, CODEX_NON_INTERACTIVE: "0", CODEX_INSTALL_DIR: dir, CODEX_INSTALL_DAEMON_ONLY: "0", CODEX_INSTALL_DEFER_SELECTION: "0" };
       return await replaceStandaloneCodex(powershell, command, dir, replaceEnv, timeoutMs, replacement, shownLine);
