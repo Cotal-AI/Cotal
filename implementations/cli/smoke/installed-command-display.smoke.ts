@@ -212,7 +212,7 @@ try {
       suite.check("pnpm 11 dlx status uses the same runner in the stopped-stack footer and Next rows", stopped.status === 0 &&
         stopped.stdout.includes(`  ${prefix} space `) && stopped.stdout.includes(`run \`${prefix} up\` there to restart`) &&
         ps.status === 2 && ps.stderr.includes(`run \`${prefix} up\` there to restart`) &&
-        whoami.status === 2 && whoami.stderr.includes(`see \`${prefix} space\``) &&
+        whoami.status === 2 && whoami.stderr.includes(`see \`${prefix} space --plain\``) &&
         space.status === 0 && space.stdout.includes(`with \`${prefix} up\` in ${preparedRoot}`) &&
         preparedIdentity.status === 0 && preparedIdentity.stdout.includes(`with \`${prefix} up\` in ${preparedRoot}`) &&
         permanent.status === 0 && permanent.stdout.includes("run `cotal up` there to restart"), { stopped, ps, whoami, space, preparedIdentity, permanent });

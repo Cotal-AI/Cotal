@@ -122,6 +122,16 @@ function fixture(label: string) {
 }
 let passed = false;
 try {
+  if (process.platform === "linux") {
+    // Change only the OS label path so the dry run can exercise a minimal image on a normal host.
+    const script = installer.replaceAll("/etc/os-release", "./os-release"), env = { HOME: root, PATH: toolPath, NO_COLOR: "1", LANG: "C" };
+    for (const label of ["Linux", "Fixture Linux"]) {
+      if (label !== "Linux") writeFileSync(join(root, "os-release"), `PRETTY_NAME="${label}"\n`);
+      const preview = spawnSync("/bin/sh", ["-s", "--", "--dry-run"], { input: script, cwd: root, env, encoding: "utf8", timeout: 10_000 });
+      assert.equal(preview.status, 0, output(preview));
+      assert(preview.stdout.includes(`+ ${label} - `) && preview.stdout.includes("Would write"), "the dry run prints the available platform label and installation plan");
+    }
+  }
   // Execute the documented npm prefix/PATH commands with real npm and an offline package.
   // The separate published-package check covers Cotal's dependency closure and startup.
   const npmHome = join(root, "npm home's");
@@ -809,7 +819,7 @@ main --no-setup --no-modify-path --version "$FIXTURE_TARGET"
   assert.equal(evalExport.stdout, weirdBin, "manual PATH export evaluates to the exact literal BIN_DIR");
 
   console.log("INSTALLER SELECTION: all real-shell main-path controls passed");
-  emitSentinel({ passed: process.platform === "linux" ? 181 : 160, failed: 0 });
+  emitSentinel({ passed: process.platform === "linux" ? 185 : 160, failed: 0 });
   passed = true;
 } finally {
   if (passed) rmSync(root, { recursive: true, force: true });
