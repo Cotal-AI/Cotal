@@ -64,8 +64,9 @@ function sandbox(projectName = "project") {
     const options = { cwd: project, env: { ...env, ...extra } };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
-    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], timeout: 120_000 });
-    child.stdin?.end(input);
+    // Stdin ends at once unless the check gives it input, so a child reads end-of-file as from /dev/null.
+    const child = spawn(process.execPath, [...entry, ...args], { ...options, stdio: ["pipe", "pipe", "pipe"], timeout: 120_000 });
+    child.stdin.end(input);
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
