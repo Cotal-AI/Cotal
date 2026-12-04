@@ -74,7 +74,7 @@ const ANNOTATIONS = {
     availability: "always",
     notes:
       "A name must match a present peer's name in full (case-insensitive) or its instance id. On a miss nothing is sent, and the refusal lists present names that start with the target so you can choose one; it never picks one for you. Your own name is refused as this session, not as a missing peer. " +
-      "A DM publish timeout names its NATS subject and reports an unknown storage outcome. A timeout is not proof that the message was rejected or not delivered. Check before resending. A DM larger than the broker's message limit, envelope included, is refused with that limit in bytes; nothing was sent, so shorten it or split it across several DMs. A successful result includes `message_id: <id>` for the published message.",
+      "If the broker does not acknowledge the first DM publish in time, the tool retries with the same message ID within the publish deadline. A duplicate acknowledgement confirms that the broker already stored the message. If no acknowledgement arrives, the tool reports unconfirmed delivery and includes `message_id: <id>` so you can check before resending. A DM larger than the broker's message limit, envelope included, is refused with that limit in bytes; nothing was sent, so shorten it or split it across several DMs. A successful result includes `message_id: <id>` for the published message.",
   },
   cotal_anycast: {
     effect: "queues a request for one holder of a role; with `seq`, reads or cancels one you sent",
@@ -221,7 +221,7 @@ for (const n of Object.keys(ANNOTATIONS)) if (!specNames.has(n)) throw new Error
 
 const lines = [];
 lines.push(
-  "The tools are defined once, platform-neutrally, in `@cotal-ai/connector-core` and rendered onto each host's native tool API (an MCP server for [Claude Code](connect-claude.mdx), [Codex](connect-codex.mdx) and [Jcode](connect-more-apps.mdx), native plugin tools for [OpenCode](connect-opencode.mdx), [Hermes](connect-more-apps.mdx), and [pi](connect-more-apps.mdx)), so the surface cannot drift across connectors. Argument defaults shown below are rendered for an agent subscribed to `general`; an agent reads only the channels its persona lists, so one that lists none has no default channel at all and `cotal_send` requires an explicit `channel`. Channel-scoped calls are bounded by your ACLs ([channels & permissions](channels-and-permissions.mdx)).",
+  "The tools are defined once, platform-neutrally, in `@cotal-ai/connector-core` and rendered onto each host's native tool API (an MCP server for [Claude Code](connect-claude.mdx), [Codex](connect-codex.mdx) and [Jcode](connect-jcode.mdx), native plugin tools for [OpenCode](connect-opencode.mdx), [Hermes](connect-hermes.mdx), and [pi](connect-pi.mdx)), so the surface cannot drift across connectors. Argument defaults shown below are rendered for an agent subscribed to `general`; an agent reads only the channels its persona lists, so one that lists none has no default channel at all and `cotal_send` requires an explicit `channel`. Channel-scoped calls are bounded by your ACLs ([channels & permissions](channels-and-permissions.mdx)).",
 );
 lines.push("");
 lines.push(
