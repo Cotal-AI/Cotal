@@ -59,6 +59,9 @@ export interface RepairStep {
   readonly action?: "update" | "reinstall" | "move";
   /** A stale-registration step for a space the person disconnected: it stays disconnected. */
   readonly disconnected?: true;
+  /** The connectors step, narrowed to one account: one of that account's own spaces stopped on connector setup,
+   *  so a request from it may run the step. Present only in a plan narrowed by `scopePlan`. */
+  readonly ownFailure?: true;
   readonly owner?: ServiceOwner;
 }
 
@@ -273,12 +276,23 @@ export const connectorSetupFailed = (manager: HostedManager): boolean =>
   manager.state === "refused" && manager.startupFailure === "connector-setup-failed";
 
 /** The connectors step: set up the agent app connectors again when a space this computer still hosts
- *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing. */
+ *  stopped on them. The spaces step after it starts those spaces again. It stops nothing, so it asks nothing.
+ *  What `scopePlan` needs to narrow it is kept beside the plan (`connectorFailures`), never on the step. */
 function connectorsStep(status: DaemonStatus | undefined): RepairStep {
   if (!status) return unchecked("connectors", "Not checked yet: the background service must be running first.");
   if ((status.managers ?? []).some(manager => restartable(manager, status.account) && connectorSetupFailed(manager)))
     return { step: "connectors", outcome: "fix", found: "Cotal couldn't set up the agent app connectors on this computer.", change: "Set up the agent app connectors again." };
   return { step: "connectors", outcome: "ok", found: "The agent app connectors are set up." };
+}
+
+/** For each plan with a connectors fix: the spaces that stopped on connector setup. Kept out of the plan, so no
+ *  output (local or remote) carries it; the plan object is the key, so it is dropped with the plan. */
+const connectorFailures = new WeakMap<RepairPlan, readonly string[]>();
+
+function recordConnectorFailures(plan: RepairPlan, status: DaemonStatus | undefined): RepairPlan {
+  if (status?.managers && plan.steps.some(step => step.step === "connectors" && step.outcome === "fix"))
+    connectorFailures.set(plan, status.managers.filter(manager => restartable(manager, status.account) && connectorSetupFailed(manager)).map(manager => manager.space));
+  return plan;
 }
 
 /** Account intent can name a space whose Manager has never answered and saved a hosting record. */
@@ -330,15 +344,18 @@ export function accountSteps(status: DaemonStatus | undefined): RepairStep[] {
 }
 
 function digestOf(steps: readonly RepairStep[], recordDigest?: string): string {
-  return createHash("sha256").update(JSON.stringify(steps.map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected })))).update(recordDigest ?? "").digest("hex");
+  return createHash("sha256").update(JSON.stringify(steps.map(({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure }) => ({ step, outcome, consent, owner, agents, agentsUnknown, space, spaces, disconnected, ownFailure })))).update(recordDigest ?? "").digest("hex");
 }
 
 /** The spaces and the account one request may act on. */
 export interface RepairScope { readonly spaces: ReadonlySet<string>; readonly idpUrl?: string }
 
 /** The plan narrowed to one account: its own spaces and its own sign-in. Steps about the service
- *  itself stay, since there is one service for every account on this computer. */
+ *  itself stay, since there is one service for every account on this computer. The connectors step is the
+ *  account's (`ownFailure`) when one of its own spaces stopped on connector setup. Running agent hosts never
+ *  hold it back: a connector repair writes a new copy beside the one they run from. */
 export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
+  const failed = connectorFailures.get(plan);
   const steps = plan.steps.flatMap((step): RepairStep[] => {
     if (step.step === "spaces" && step.spaces) {
       const own = step.spaces.filter(space => scope.spaces.has(space));
@@ -346,6 +363,10 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
     }
     if (step.step === "stale-registration") return step.space !== undefined && scope.spaces.has(step.space) ? [step] : [];
     if (step.step === "account") return step.space === scope.idpUrl ? [step] : [];
+    if (step.step === "connectors" && step.outcome === "fix") {
+      const own = failed?.some(space => scope.spaces.has(space)) === true;
+      return [own ? { ...step, ownFailure: true } : step];
+    }
     return [step];
   });
   return steps.length === plan.steps.length && steps.every((step, index) => step === plan.steps[index]) ? plan : { digest: digestOf(steps), steps };
@@ -358,7 +379,7 @@ export function planFrom(probe: RepairProbe, version: string): RepairPlan {
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
   if (probe.service.kind === "lifetime-unverified") return { digest: digestOf([owner]), steps: [owner] };
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status), ...accountSteps(status)];
-  return { digest: digestOf(steps), steps };
+  return recordConnectorFailures({ digest: digestOf(steps), steps }, status);
 }
 
 /** Read this computer and say what Repair would do. Changes nothing. */
@@ -450,7 +471,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
   // The agent-app admission gate covers every step that changes the service, so no agent-app install,
   // sign-in or pickup runs across a set-up, start, restart, move or space start. The agent-apps step
   // goes through the agent-app routing, which takes the same gate itself, so it runs between them.
-  const done = await runSteps(plan.steps, step => fix(opts, step, probe.service), opts.report, error => { failure = error; },
+  const done = await runSteps(plan.steps, step => fix(opts, step, probe.service, opts.scope), opts.report, error => { failure = error; },
     run => withAppMutation(opts.paths, run), step => step.step === "agent-apps");
   // The command line reports a failed step as its refusal; the window reads the partial result.
   if (failure !== undefined) opts.onFailure?.(failure);
@@ -469,7 +490,7 @@ export function pickupOutcome(result: AgentAppResult): string {
   throw new Error("the background service did not confirm it picked up your agent apps");
 }
 
-async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"]): Promise<string> {
+async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["service"], scope?: RepairScope): Promise<string> {
   if (step.step === "service-owner" && service.kind === "lifetime") {
     await repairLinuxLifetime(opts.paths, service.digest, () => readLifetimeRepairReceipt(opts));
     return "The running background service's record was restored.";
@@ -517,7 +538,9 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     return pickupOutcome(await desktopAppRequest({ paths: opts.paths, home: opts.daemonHome, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid }, { op: "agent-apps", refresh: true }, line => opts.report?.(line)));
   }
   if (step.step === "connectors") {
-    await managerViaDaemon(opts, { op: "connectors-repair" });
+    // For one account, the service repairs as one step with its launches: while it runs, that account's launches
+    // wait for it and use its result, and other accounts' launches wait, then set up their own connectors.
+    await managerViaDaemon(opts, scope ? { op: "connectors-repair", spaces: [...scope.spaces] } : { op: "connectors-repair" });
     return "The agent app connectors were set up again.";
   }
   if (step.step === "stale-registration") {
