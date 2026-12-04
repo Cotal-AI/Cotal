@@ -127,6 +127,7 @@ function check(label: string, cond: unknown, extra?: unknown): void {
 }
 
 const shutdownErrors: unknown[] = [];
+let shutdownsChecked = 0;
 
 class FixtureManager extends Manager {
   private readonly tracked = new Set<ReturnType<Manager["runtimeFor"]>>();
@@ -162,6 +163,7 @@ class FixtureManager extends Manager {
         if (result.status === "rejected") shutdownErrors.push(result.reason);
       }
       this.children.clear();
+      shutdownsChecked++;
     }
   }
 }
@@ -379,10 +381,13 @@ async function checkCustodialWakeRefusal(manager: Manager, peer: CotalEndpoint, 
     manager["runtimeFor"] = runtimeFor;
     // Reap the fixture's custody records even if a check throws before the normal stop.
     const reaped = await Promise.allSettled(references.map((ref) => runtime.reap(ref)));
-    discardLaunchArtifacts(artifacts);
     const errors = reaped.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+    try {
+      discardLaunchArtifacts(artifacts);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
     if (errors.length) throw new AggregateError(errors, "custodial wake fixture did not shut down");
-    rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -2097,8 +2102,10 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-check("Fixture shutdown: every Manager stopped and all tracked children exited", shutdownErrors.length === 0,
-  shutdownErrors.map(String));
+const EXPECTED_SHUTDOWNS = 6;
+check("Fixture shutdown: every Manager stopped and all tracked children exited",
+  shutdownsChecked === EXPECTED_SHUTDOWNS && shutdownErrors.length === 0,
+  { shutdownsChecked, expected: EXPECTED_SHUTDOWNS, errors: shutdownErrors.map(String) });
 
 // 55 baseline + 22a–22i + three checks each for holder, PTY confirmation, artifacts and custody (23–26) + shutdown.
 const EXPECTED_CHECKS = 93;
