@@ -61,9 +61,13 @@ try {
   assert.equal(observed.view.pid, pid);
   assert.ok((observed.view.startup?.elapsedSeconds ?? 0) >= 90);
   assert.match(observed.view.startup?.lastLine ?? "", /revoked \d+ of 200/);
+  const quietAt = performance.now();
   writeFileSync(quiet, "done");
   const repeatResult = await repeatedLaunch;
   const stalled = await Promise.race([launched, pause(105_000, undefined, { ref: false }).then(() => assert.fail("silent child did not stop"))]);
+  assert.ok(performance.now() - quietAt >= 86_000, "the stall wait began at the last progress, not at launch");
+  const repeatedLog = readFileSync(join(daemonManagerRoot(repeated, home), "manager.log"), "utf8");
+  assert.ok([...repeatedLog.matchAll(/^manager startup: binding the service endpoint$/gm)].length >= 25, "the repeated line was still being emitted");
   for (const [view, evidence] of [[repeatResult, /binding the service endpoint/], [stalled, /revoked \d+ of 200/]] as const) {
     assert.equal(view.state, "restarting");
     assert.match(view.reason ?? "", /no startup progress for 90 seconds/);
