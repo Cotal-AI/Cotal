@@ -384,6 +384,57 @@ async function sendPeerDm(sender: CotalEndpoint, targetName: string, text: strin
   await sender.unicastAttributed(peer.card.id, text);
 }
 
+async function checkDmHeldDuringSleep(
+  manager: Manager, sender: CotalEndpoint, nc: NatsConnection, space: string, provider: LocalPiProvider,
+): Promise<void> {
+  const name = "quiesce-dm-seat";
+  const firstDm = "DM_DURING_QUIESCE";
+  const secondDm = "DM_AFTER_SLEEP";
+  const spawn = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  assert.ok(spawn.ok, JSON.stringify(spawn));
+  assert.ok(await until(() => sender.getRoster().find((p) => p.card.name === name && p.status === "idle")));
+  const { handle, id, lifecycleUid } = manager["agents"].get(name)!;
+  const jsm = await jetstreamManager(nc);
+  const info = () => jsm.consumers.info(dmStream(space), dmDurable(DEV_OWNER, id, lifecycleUid));
+  const stop = handle.stop;
+  const before = provider.turns.length;
+  let delivery: Promise<void> | undefined;
+  let sentAt = 0;
+  handle.stop = (opts) => {
+    // The Manager has received the real quiesce reply. Delay only the runtime's stop signal.
+    delivery = (async () => {
+      try {
+        sentAt = Date.now();
+        await sender.unicastAttributed(principalKey(DEV_OWNER, id).key, firstDm);
+        assert.ok(await until(async () => (await info()).num_ack_pending === 1, 5_000), "old Pi must receive the DM before exit");
+      } finally {
+        stop.call(handle, opts);
+      }
+    })();
+    void delivery.catch(() => {});
+  };
+  try {
+    const sleep = await manager.sleep(name);
+    assert.ok(delivery, JSON.stringify(sleep));
+    await delivery;
+    assert.ok(sleep.ok && handle.status() === "exited", JSON.stringify(sleep));
+    assert.equal(provider.turns.length, before, "old Pi must not handle the quiesced DM");
+    await sender.unicastAttributed(principalKey(DEV_OWNER, id).key, secondDm);
+    assert.ok(await until(async () => (await info()).num_pending >= 1, 5_000), "second DM must be pending before wake");
+    const { config, num_ack_pending, num_pending } = await info();
+    const wake = await manager.wake(name);
+    assert.ok(wake.ok, JSON.stringify(wake));
+    const first = await until(() => provider.turns[before], 15_000);
+    assert.ok(first && (first.at - sentAt) * 1_000_000 < config.ack_wait, "first wake request must arrive within the original ack wait");
+    const dms = first.lastUserText.match(/DM_DURING_QUIESCE|DM_AFTER_SLEEP/g) ?? [];
+    check("held DM and asleep DM each appear once in the first wake model request",
+      dms.length === 2 && dms.includes(firstDm) && dms.includes(secondDm), { dms, num_ack_pending, num_pending });
+  } finally {
+    handle.stop = stop;
+    await manager["opStop"]({ name, graceful: true }, "operator", true);
+  }
+}
+
 function writePersona(workspaceRoot: string, name: string, extraFrontmatter = ""): void {
   const agentsDir = join(workspaceRoot, ".cotal", "agents");
   mkdirSync(agentsDir, { recursive: true });
@@ -842,6 +893,17 @@ try {
         const service = await resolveService(nc, staticSpace, "manager", instrument.epCaller, { instanceId: staticInstance, commands: ["sleep", "wake"] });
         await checkLifecycleReplacement(mgr, staticWs, staticSpace, async (verb, target) =>
           (await invokeCommand(nc, staticSpace, service, verb, {}, { target, deadlineMs: 60_000 })).reply);
+      } finally {
+        await nc.close();
+      }
+    }
+
+    {
+      writePersona(staticWs, "quiesce-dm-seat");
+      const creds = await mintCreds(staticAuth, newIdentity(), "provisioner");
+      const nc = await connect({ servers: staticBroker.servers, ...standaloneConnectOpts({ creds, tls: false }) });
+      try {
+        await checkDmHeldDuringSleep(mgr, peerA, nc, staticSpace, provider);
       } finally {
         await nc.close();
       }
@@ -1822,7 +1884,7 @@ try {
   console.log(`sleep-wake command cells: ${JSON.stringify(commandCounts)} (expected ${JSON.stringify(expected)})`);
   if (!countsMatch) failed++;
 }
-const EXPECTED_CHECKS = 101;
+const EXPECTED_CHECKS = 102;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
