@@ -33,6 +33,13 @@
  *  U7  the planner's `agent-apps` fix (a pickup that refreshes and restarts the service) is needs-you
  *      for a request from the account, and an apply with every consent runs nothing;
  *  U8  a space id over 300 characters is left out of the ack.
+ *  U9  the connectors are offered to the account when one of its own spaces stopped on them; the local step keeps
+ *      main's fields, and the apply runs;
+ *  U10 another account's running agent host (answering, starting, restarting, stopping, refused with a process,
+ *      or an unknown state) does not hold the step back: it is offered and the apply runs. A connector failure
+ *      that is only another account's keeps the step needs-you, and the apply is refused needs-this-computer;
+ *  U11 a plan the planner didn't make (a copy, or one parsed from JSON) carries no failure facts, so the step is
+ *      never the account's. An update in progress (`GENERATION_PENDING`) is waiting; any other refusal is failed.
  *
  * Run: tsx bin/smoke/daemon-cloud-repair.smoke.ts   (Linux and macOS)
  */
@@ -48,8 +55,8 @@ import { skipSuite } from "@cotal-ai/smoke-kit";
 import { daemonPathsFor, ensureStateDir } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { ACK_MAX_BYTES, ACK_MAX_CHARS, createCloudRepair, parseRepairRequest, remoteRefusal, type CloudRepairRunner, type RepairAck } from "../daemon/cloud-repair.js";
-import { planFrom, scopePlan, type RepairPlan, type RepairStep } from "../daemon/repair.js";
-import type { DaemonStatus } from "../daemon/protocol.js";
+import { planFrom, runSteps, scopePlan, type RepairPlan, type RepairStep } from "../daemon/repair.js";
+import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
 
 if (process.platform === "win32") skipSuite("daemon cloud repair: unix socket fixture");
 const root = mkdtempSync(join(tmpdir(), "dcr-"));
@@ -396,6 +403,111 @@ await cell("U8 a space id over the character bound is left out of the ack", asyn
   assert.equal(strings.filter(item => item.length - 2 > ACK_MAX_CHARS).length, 0, `no string over ${ACK_MAX_CHARS} characters`);
   assert.equal(repair.ack(one)?.steps?.[0]?.spaces, undefined, "the over-long id is dropped");
   await repair.close();
+});
+// The connectors step, from the planner itself: account `one` holds `team`; `other` is account two's. A
+// connector repair writes a new connector copy beside the one running agent hosts use, so a running host of
+// any account never holds it back. These cells cover the plan and the door; the real run is R10 and R11.
+const seedFailed = (space: string): HostedManager => ({ space, state: "refused", restarts: 0, hostingIntent: true, reason: "hosted connector reconciliation failed", lastRefusal: "hosted connector reconciliation failed", startupFailure: "connector-setup-failed" });
+const SEED_FAILED = seedFailed("team");
+const computer = (managers?: HostedManager[]) => ({ version: "9.9.9", ...(managers ? { managers } : {}), agents: [] }) as unknown as DaemonStatus;
+const planned = (managers?: HostedManager[]) => planFrom({ status: computer(managers), statusUnknown: false, service: { kind: "this" } }, "9.9.9");
+const ONE = { spaces: new Set(["team"]) };
+/** The door with a runner that answers each apply as the service would: `refusal`, when set, is the code the
+ *  service's `connectors-repair` answered (through `managerViaDaemon`, which wraps it as `LIFECYCLE_BLOCKED`). */
+function connectorDoor(plan: RepairPlan, refusal?: string) {
+  let applies = 0;
+  const runner: CloudRepairRunner = {
+    plan: async () => plan,
+    apply: async (_digest, _consent, scope) => {
+      applies++;
+      let failure: unknown;
+      const steps = await runSteps(scopePlan(plan, scope).steps, async step => {
+        if (step.step === "connectors" && refusal) throw Object.assign(new Error(`the daemon refused connectors-repair: ${refusal}`), { code: "LIFECYCLE_BLOCKED", native: { code: refusal } });
+        return "done";
+      }, undefined, error => { failure = error; });
+      return { result: { steps, repaired: failure === undefined }, failure };
+    },
+    busy: () => false,
+  };
+  const repair = createCloudRepair(runner, { scope: key => { const own = SCOPES[key] ?? { spaces: new Set<string>(), ids: {} }; return { spaces: own.spaces, spaceId: slug => own.ids[slug] }; }, settleMs: 20 });
+  const account = (key: string) => { const dir = join(root, "connector-door", key); mkdirSync(dir, { recursive: true, mode: 0o700 }); writeFileSync(join(dir, "repair.json"), JSON.stringify({ v: 1, handled: 0 }), { mode: 0o600 }); return { key, dir }; };
+  const settle = async (test: () => boolean) => { for (let i = 0; i < 200 && !test(); i++) await sleep(10); };
+  return { repair, applies: () => applies, account, settle };
+}
+async function planThenApply(plan: RepairPlan, refusal?: string) {
+  const door = connectorDoor(plan, refusal);
+  const one = door.account("one");
+  door.repair.offer(one, { revision: 1, request: "plan" }, true);
+  await door.settle(() => door.repair.ack(one)?.state === "planned");
+  const offered = door.repair.ack(one)!;
+  door.repair.offer(one, { revision: 2, request: "apply", digest: offered.digest!, consent: [] }, true);
+  await door.settle(() => door.repair.ack(one)?.revision === 2 && (door.repair.ack(one)?.state !== "waiting" || door.applies() > 0));
+  const answered = door.repair.ack(one)!;
+  await door.repair.close();
+  return { offered, answered, applies: door.applies() };
+}
+await cell("U9 the connectors are offered to the account whose own space stopped on them", async () => {
+  // Other accounts' hosts that are not running change nothing either.
+  for (const others of [[], [{ space: "other", state: "stopped", restarts: 0 }], [{ space: "other", state: "refused", restarts: 0 }]] as HostedManager[][]) {
+    const plan = planned([SEED_FAILED, ...others]);
+    const local = plan.steps.find(item => item.step === "connectors")!;
+    assert.equal(local.outcome, "fix", "on this computer, Repair offers the connector repair");
+    assert.deepEqual(Object.keys(local).sort(), ["change", "found", "outcome", "step"], "the local step has main's fields and no others");
+    const { offered, answered, applies } = await planThenApply(plan);
+    const row = offered.steps?.find(item => item.step === "connectors");
+    assert.equal(row?.outcome, "fix", `the account is offered it (others: ${others.map(item => item.state).join() || "none"})`);
+    assert.equal(row?.change, "Set up the agent app connections again.");
+    assert.equal(answered.state, "applied", `the apply runs (${answered.state}${answered.reason ? `/${answered.reason}` : ""})`);
+    assert.equal(applies, 1, "1 apply");
+  }
+});
+await cell("U10 another account's running agent host does not hold the connectors back; a failure that is only another account's does", async () => {
+  const live: HostedManager[] = [
+    // Its agent apps are found, so the plan's only fix is the connectors (an answering host without them adds a
+    // local-only agent-apps step, U7).
+    { space: "other", state: "answering", restarts: 0, hostingIntent: true, pid: 4242, connectors: [{ agent: "claude", state: "available" }] },
+    { space: "other", state: "starting", restarts: 0, hostingIntent: true },
+    { space: "other", state: "restarting", restarts: 1, hostingIntent: true },
+    { space: "other", state: "stopping", restarts: 0 },
+    // Refused, but its process is still there.
+    { space: "other", state: "refused", restarts: 0, hostingIntent: true, pid: 4243 },
+    // Refused in a space this computer still hosts: a retry may start it by itself.
+    { space: "other", state: "refused", restarts: 2, hostingIntent: true },
+    // A state this version doesn't know is not taken for stopped.
+    { space: "other", state: "hibernating" as HostedManager["state"], restarts: 0 },
+  ];
+  for (const other of live) {
+    const { offered, answered, applies } = await planThenApply(planned([SEED_FAILED, other]));
+    const row = offered.steps?.find(item => item.step === "connectors");
+    assert.equal(row?.outcome, "fix", `another account's ${other.state} host: the account is still offered it`);
+    assert.equal(row?.change, "Set up the agent app connections again.");
+    assert.equal(answered.state, "applied", `another account's ${other.state} host: the apply runs (${answered.state}${answered.reason ? `/${answered.reason}` : ""})`);
+    assert.equal(applies, 1, "1 apply");
+  }
+  // Only account two's space stopped on connector setup, and no host is live: account one is not offered it.
+  const theirs = planned([seedFailed("other")]);
+  assert.equal(theirs.steps.find(item => item.step === "connectors")?.outcome, "fix", "on this computer it is a fix");
+  const { offered, applies } = await planThenApply(theirs);
+  assert.equal(offered.steps?.find(item => item.step === "connectors")?.outcome, "needs-you", "a failure that is only another account's is never the account's to fix");
+  assert.equal(applies, 0);
+  // Account two's own failure, with account one's host running: account two is offered its repair.
+  const both = planned([seedFailed("other"), { space: "team", state: "answering", restarts: 0, hostingIntent: true, pid: 4242, connectors: [{ agent: "claude", state: "available" }] }]);
+  assert.equal(remoteRefusal(scopePlan(both, { spaces: new Set(["other"]) }), []), undefined, "account two's request runs while account one's host is up");
+});
+await cell("U11 a plan the planner didn't make is never the account's; an update waits, and any other refusal fails once", async () => {
+  // The failures `scopePlan` reads are kept beside the plan the planner made. A copy of the plan has none of them.
+  const plan = planned([SEED_FAILED]);
+  assert.equal(scopePlan(plan, ONE).steps.find(item => item.step === "connectors")?.ownFailure, true);
+  assert.equal(scopePlan({ ...plan }, ONE).steps.find(item => item.step === "connectors")?.ownFailure, undefined, "a plan rebuilt from its JSON carries no failure facts");
+  assert.equal(remoteRefusal(scopePlan(JSON.parse(JSON.stringify(plan)) as RepairPlan, ONE), []), "needs-this-computer");
+  // A status with no list of agent hosts gives no connectors fix to narrow.
+  assert.equal(planned(undefined).steps.find(item => item.step === "connectors")?.outcome, "ok");
+  // An update in progress clears by itself: waiting, tried again on the next poll.
+  const updating = await planThenApply(plan, "GENERATION_PENDING");
+  assert.equal(updating.answered.state, "waiting", "an update in progress is answered waiting");
+  // A refusal that does not clear by itself is a failure, once.
+  const broken = await planThenApply(plan, "MANAGER_UNAVAILABLE");
+  assert.equal(broken.answered.state, "failed", "a failing repair is answered failed, not run again by itself");
 });
 console.log(`${passed} of ${passed + failures.length} cells passed${failures.length ? `; failed: ${failures.join(", ")}` : ""}. Fixture kept at ${root}`);
 if (failures.length) process.exit(1);

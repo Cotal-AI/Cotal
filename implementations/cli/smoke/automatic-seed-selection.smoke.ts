@@ -294,7 +294,8 @@ async function checkInstalledSeedCollection(): Promise<void> {
     for (const set of [fdSet, cwdSet, mapSet, unknownSet]) reclaimedOrUnknown(set, status);
     assert.equal(status.status, 0, status.stderr);
     const result = JSON.parse(status.stdout).result;
-    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \((?:1\.\d MiB on disk|size unavailable)\): (?:holder or connector state could not be read|local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account)/);
+    // A holder that can't be parsed counts as one whose exit can't be verified, so its set is kept for its holder.
+    assert.match(result.hints.join("\n"), /Connector set 0\.0\.3 kept \((?:1\.\d MiB on disk|size unavailable)\): (?:a seat holder is live or its exit cannot be verified|local process liveness could not be verified|the process check reached its time limit|a Cotal process is running under another account)/);
     assert.equal(manager.exitCode, null, "collection must not stop the foreign process");
     await stop(legacy);
     const retry = invoke(["ext", "seed"]);

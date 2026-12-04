@@ -234,6 +234,12 @@ const seatRecordV1 = z.strictObject({
   agent,
 });
 
+const keeperEntry = z.strictObject({
+  credentialId: z.string().min(1).max(256),
+  holderPrincipal: z.string().min(1).max(256),
+  exp: z.number().int().positive(),
+});
+
 const seatSleep = z.strictObject({
   at: z.number(),
   sessionId: z.string(),
@@ -242,6 +248,7 @@ const seatSleep = z.strictObject({
   wakeBy: z.number().optional(),
   keptUntil: z.number().optional(),
   reason: z.string().optional(),
+  keepers: z.array(keeperEntry).max(64).optional(),
 }).refine((sleep) => sleep.reopen || sleep.sessionDigest === undefined, {
   path: ["sessionDigest"], message: "requires reopen to be true",
 }).refine((sleep) => sleep.keptUntil === undefined || (sleep.wakeBy !== undefined && sleep.wakeBy <= sleep.keptUntil), {
@@ -249,18 +256,24 @@ const seatSleep = z.strictObject({
 });
 const seatRecordV2 = seatRecordV1.extend({
   version: z.literal("cotal-seat-record/v2"),
-  state: z.enum(["live", "asleep", "ended"]),
+  state: z.enum(["live", "asleep", "waking", "ended"]),
   agentUid,
   sleep: seatSleep.optional(),
-}).refine((record) => (record.state === "asleep") === (record.sleep !== undefined), {
-  path: ["sleep"], message: "required on an asleep seat and forbidden on a live or ended seat",
+  wakeProcess: z.strictObject({ boot: z.string().min(1), pid: z.number().int().positive(), start: z.string().regex(/^\d+$/) }).optional(),
+}).refine((record) => (record.state === "asleep" || record.state === "waking") === (record.sleep !== undefined), {
+  path: ["sleep"], message: "required on an asleep or waking seat and forbidden otherwise",
+}).refine((record) => record.wakeProcess === undefined || record.state === "waking", {
+  path: ["wakeProcess"], message: "allowed only during wake",
 }).refine((record) => record.agent.identity.mode !== "static" || record.sleep?.wakeBy === record.sleep?.keptUntil, {
   path: ["sleep", "wakeBy"], message: "must equal keptUntil for a static-auth seat",
 });
 
+export type PersistedKeeperEntry = z.infer<typeof keeperEntry>;
+export type SeatSleepRecord = z.infer<typeof seatSleep>;
 type SeatRecordV1 = Omit<z.infer<typeof seatRecordV1>, "agent"> & { agent: ManagerResumeAgent };
-export type SeatRecord = (SeatRecordV1 & { state: "live"; agentUid?: undefined }) |
-  (Omit<z.infer<typeof seatRecordV2>, "agent"> & { agent: ManagerResumeAgent });
+export type SeatRecordV2 = Omit<z.infer<typeof seatRecordV2>, "agent"> & { agent: ManagerResumeAgent };
+export type AsleepSeatRecord = Omit<SeatRecordV2, "state" | "sleep"> & { state: "asleep" | "waking"; sleep: SeatSleepRecord };
+export type SeatRecord = (SeatRecordV1 & { state: "live"; agentUid?: undefined }) | SeatRecordV2;
 
 export class HeldSeatRecordError extends Error {
   constructor(path: string, reason: string) {
@@ -284,6 +297,7 @@ export function reportHeldSeatRecord(manager: object, error: HeldSeatRecordError
 
 function seatRecordHold(record: SeatRecord): string | undefined {
   if (record.state === "asleep") return "it describes an asleep seat";
+  if (record.state === "waking") return "its wake may have left a live process";
   if (record.agentUid === undefined) return undefined;
   if (record.state !== "ended") return "its agent ID cannot be verified";
   return "its ended agent ID cannot be verified for compaction. The record was kept and nothing was deleted. " +
@@ -411,6 +425,57 @@ export function removeSeatRecord(root: string, space: string, name: string, life
     return;
   }
   if (seatRecordCanRemove(current, lifecycleUid)) rmSync(path, { force: true });
+}
+
+/** Write or update an asleep v2 seat record atomically for the same instance and lifecycle. */
+export function writeAsleepSeatRecord(root: string, record: AsleepSeatRecord): void {
+  const path = seatRecordPath(root, record.agent.space, record.agent.name);
+  const current = readSeatRecordIgnoringDamagedV1(root, record.agent.space, record.agent.name);
+  if (current?.version === "cotal-seat-record/v2") {
+    if (current.agentUid !== undefined && current.agentUid !== record.agentUid)
+      throw new HeldSeatRecordError(path, "its agent ID cannot be verified");
+    if (current.instanceId !== record.instanceId || !sameSeatIdentity(current.agent.identity, record.agent.identity))
+      throw new HeldSeatRecordError(path, `it describes a different ${current.state} lifecycle`);
+  }
+  const parsed = seatRecordV2.safeParse(record);
+  if (!parsed.success)
+    throw new Error(`asleep seat record ${path}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`).join("; ")}`);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeSecretFileAtomic(path, `${JSON.stringify(parsed.data)}\n`);
+}
+
+/** Transition an asleep seat record back to live for the exact same instance and lifecycle after keeper fencing succeeds. */
+export function clearAsleepSeatRecordToLive(root: string, record: SeatRecordV1 & { agentUid?: string }): void {
+  const path = seatRecordPath(root, record.agent.space, record.agent.name);
+  const current = readSeatRecordIgnoringDamagedV1(root, record.agent.space, record.agent.name);
+  if (current?.version === "cotal-seat-record/v2") {
+    if (current.instanceId !== record.instanceId || !sameSeatIdentity(current.agent.identity, record.agent.identity))
+      throw new HeldSeatRecordError(path, `it describes a different ${current.state} lifecycle`);
+    if (current.agentUid !== undefined || record.agentUid !== undefined) {
+      const nextV2 = seatRecordV2.parse({
+        ...record,
+        version: "cotal-seat-record/v2",
+        state: "live",
+        agentUid: record.agentUid ?? current.agentUid,
+      });
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      writeSecretFileAtomic(path, `${JSON.stringify(nextV2)}\n`);
+      return;
+    }
+  }
+  const nextV1 = seatRecordV1.parse(record);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeSecretFileAtomic(path, `${JSON.stringify(nextV1)}\n`);
+}
+
+/** Remove an asleep seat record only after its keepers and lifecycle are verified retired. */
+export function removeAsleepSeatRecord(root: string, space: string, name: string, instanceId: string, lifecycleUid: string): void {
+  const path = seatRecordPath(root, space, name);
+  const current = readSeatRecordIgnoringDamagedV1(root, space, name);
+  if (!current) return;
+  if (current.instanceId !== instanceId || current.agent.identity.lifecycleUid !== lifecycleUid) return;
+  if (current.version === "cotal-seat-record/v2" && current.agentUid !== undefined) return;
+  rmSync(path, { force: true });
 }
 
 /** The runtime reference of a seat a default stop released while it was still running. The seat

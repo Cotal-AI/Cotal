@@ -46,7 +46,7 @@ export class HostedWorkflowsActive extends Error {
 
 export type HostedGenerationWork = { seats: number; workflowsActive: boolean; runId?: string };
 export interface HostedManagerChildren {
-  generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
+  generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "hold-service" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
   stopChild: (l: Live) => Promise<void>;

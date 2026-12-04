@@ -502,7 +502,7 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
       ] }));
       return;
     }
-    const r = dry ? { ...planInstall(paths, home), state: "would-install" as const } : applyInstall(paths, home);
+    const r = dry ? { ...planInstall(paths, home), state: "would-install" as const } : await applyInstall(paths, home);
     const warning = dry ? undefined : linuxAutostartWarning(paths, home);
     const autostart = warning === null ? linuxAutostartUnverified(r.unit, r.user) : warning;
     const linger = warning === null ? "could not be verified" : r.lingerAlready ? "already enabled" : dry ? "would be enabled" : ("lingerEnabled" in r && r.lingerEnabled) ? "enabled by this install" : "not enabled";

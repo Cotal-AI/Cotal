@@ -1,5 +1,59 @@
 # @cotal-ai/auth
 
+## 0.193.1
+
+### Patch Changes
+
+- Updated dependencies [5076c22]
+  - @cotal-ai/workspace@0.193.1
+  - @cotal-ai/core@0.193.1
+  - @cotal-ai/lang@0.193.1
+
+## 0.193.0
+
+### Patch Changes
+
+- ba05bae: Closing the auth service now drains its callout subscription before it releases the plane claim and closes its connections. A broker connect the callout had already accepted gets its reply instead of failing with "connection refused". The wait is bounded by the broker auth timeout and ends early if the plane is fenced.
+- 93b87ad: Remote and pooled Managers can request a short-lived credential to keep a sleeping seat visible. The authority checks the Manager's serve epoch and the seat's active lifecycle, and records the keeper in the Manager credential family so it can be evicted separately from the Manager's serving connection.
+- 427d6c3: Retry a native conversation resume refusal once, keep approvals when the authority reports an incomplete check, and accept grants that differ only in order.
+- 5f78961: Let signed-in connectors use an address supplied by their host to store a DM for an agent they never saw online. The broker refuses the send if that address has changed or expired. Hosts must integrate issuance and retirement before enabling lookup.
+- 9b67c97: Managers can read a root credential expiry when one is supplied, while stock auth keeps v1 HTTP responses unchanged. The local auth authority can read the retained agent's current root expiry without minting a credential. Readers reject an expiry that is not a positive safe integer in epoch milliseconds.
+- 2365009: A busy or failing sign-in provider while a space starts no longer reports that the Manager could not start or offers Repair; it reports that the space can't be used from this computer right now, and the sign-in is kept.
+- 9725948: Finish updates without rolling back or pausing automatic updates when a hosted Manager cannot reach its broker after restart.
+- Updated dependencies [93b87ad]
+- Updated dependencies [5731bb2]
+- Updated dependencies [3ee646e]
+- Updated dependencies [8e93317]
+- Updated dependencies [442a616]
+- Updated dependencies [340c237]
+- Updated dependencies [2e030f0]
+- Updated dependencies [07a5b9a]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [0bafb85]
+- Updated dependencies [19ca372]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [8847fce]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [1165bfa]
+- Updated dependencies [418acaa]
+- Updated dependencies [b160b3c]
+- Updated dependencies [9cf50b0]
+- Updated dependencies [c5b90f0]
+- Updated dependencies [7413e98]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+- Updated dependencies [0752230]
+  - @cotal-ai/core@0.193.0
+  - @cotal-ai/workspace@0.193.0
+  - @cotal-ai/lang@0.193.0
+
 ## 0.192.0
 
 ### Patch Changes

@@ -35,12 +35,19 @@ environment forces `off`, `cotal telemetry <level>` saves nothing and creates no
 `no-op` with an `ENVIRONMENT_OPT_OUT` warning. Otherwise `cotal telemetry <level>` is a `no-op` only
 when the file already holds that level, so the run that creates the file reports `ok`.
 
-These variables, `COTAL_TELEMETRY_URL` and `CI` reach the processes Cotal starts from the environment
-that sets them: the daemons, the services `cotal service start` launches and the agents a manager
-spawns. A `cotal` command one of them runs therefore reports, or stays off, as the command that
-started it would. A seat a running manager launches carries the manager's environment, not that of
-the `cotal spawn` that asked for it, and a service your login starts after `cotal service install`
-carries its unit's. `cotal telemetry off` is in the file every one of them reads.
+These variables, `COTAL_TELEMETRY_URL` and `CI` apply to the process they are set for and to the
+processes it starts: the services `cotal service start` launches and the agents a manager spawns.
+A `cotal` command one of them runs therefore reports, or stays off, as the command that started it
+would. A seat a running manager launches carries the manager's environment, not that of the
+`cotal spawn` that asked for it.
+
+A background service that your login or the system starts carries its unit's environment instead.
+That covers the daemon after `cotal daemon install` or setup, and a service after
+`cotal service install`. Such a service, and everything it starts, follows the level in the settings
+file. A daemon install or repair that runs with `DO_NOT_TRACK=1`, `COTAL_TELEMETRY_DISABLED=1` or
+`COTAL_TELEMETRY=off` records `off` in that file before the service starts, creating the file if
+needed. An install without those variables never switches a recorded `off` back on.
+`cotal telemetry off` records the same setting.
 
 The settings live in the OS user's own Cotal directory, `~/.cotal/telemetry.json`
 (`%LOCALAPPDATA%\Cotal\telemetry.json` on Windows), mode `0600`: the level, a random install id
@@ -137,6 +144,7 @@ If `update` cannot read the mesh registry while checking Manager continuity, the
 If the continuity connection refuses, the event keeps its error code and reports fixed text about the failed check. The target, connection details and stack stay local.
 If the local daemon refuses access during the Manager continuity check, `update` reports the classified refusal, such as `PERMISSION_DENIED` for unsafe runtime permissions. The runtime path, mode and stack stay local.
 If built-in connector and extension reconciliation fails without a typed reason, the `update` event reports `OPERATION_FAILED` and names the failed step. Package manager details and the stack stay local.
+When the connector reconciliation that runs before another command refuses, that command's event reports the refusal's own code, or `DEPENDENCY_UNAVAILABLE` when it has none, with or without `--json`.
 If refreshing connector integrations fails without a typed reason, `update` reports `OPERATION_FAILED` and names that step. Connector names, local paths and diagnostic details stay local.
 If `update` cannot reserve the extension update pass, the event reports `OPERATION_FAILED` with fixed text. Lock paths, owner details and the stack stay local.
 If client integration refreshes fail without a shared typed reason, `update` reports `OPERATION_FAILED` with fixed text. Client names, local settings details and stacks stay local.

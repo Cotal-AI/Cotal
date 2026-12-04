@@ -291,7 +291,7 @@ export function serveCallout(nc: CalloutConnection, args: {
   /** The connect limits, shared with the exchange in the full service. Absent: the callout keeps
    *  its own at the defaults, as a replica does. */
   connectLimiter?: ConnectLimiter;
-}): { done: Promise<void> } {
+}): { done: Promise<void>; drain(): Promise<void> } {
   const { space, dir, callout, issuer, hooks } = args;
   const resolveLedgerAcl = ledgerAclResolver(dir);
   const resolveAcl = chatAwareAclResolver(dir, resolveLedgerAcl);

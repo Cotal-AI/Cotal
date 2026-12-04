@@ -22,6 +22,10 @@ To add it yourself, run this on the machine where the client runs its agents:
 cotal ext add @cotal-ai/acp
 ```
 
+After `npm i -g cotal-ai` upgrades Cotal, the extension stays at the older version until `cotal update --self` brings it to Cotal's version.
+Until then the client sees an agent that offers only **Sign in to Cotal**, and each new thread fails with the reason.
+That sign-in runs `cotal update --self` in a terminal, then signs in.
+
 The agent needs a [running mesh](run-a-mesh.mdx).
 It finds the space the way other commands do, from the folder the client starts it in.
 A client may start it anywhere, so pin the space with `--space`.

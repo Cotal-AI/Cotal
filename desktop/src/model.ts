@@ -229,6 +229,11 @@ export function localOnlyLogoutConfirmationCopy(provider: string | undefined, fi
   return file === "session" ? `${local} ${remote}` : `${local} Those spaces stay listed at ${hostName} until you remove this computer there. ${remote}`;
 }
 
+export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
+  const uncertain = result.conversationCheck === "unavailable" || (typeof result.unconfirmedConversationCount === "number" && result.unconfirmedConversationCount > 0);
+  return `Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`;
+}
+
 function cleanDetailText(text: string): string {
   return text
     .replace(/\n*Next:\s*[\s\S]*$/i, "")
@@ -476,7 +481,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     // A service started by hand or by a container has no unit Cotal can stop, so no button here can fix it.
     case "RUNNING_WITHOUT_UNIT": return { title: "A background service is already running", description: "Cotal did not set it up, so this app can't use it or stop it. Restarting this computer stops it.", action: "none", label: "" };
     case "MANAGER_UNAVAILABLE": return repair("The agent host for this space stopped", "Repair checks it and starts it again if it can.");
-    case "LOCK_HELD": case "PEER_NOT_LOCK_OWNER": return repair("The background service can't be checked", "Another program holds it, so this app cannot confirm it is Cotal's. Repair checks it and tells you what it found.");
+    case "PEER_NOT_LOCK_OWNER": case "LIFETIME_RESTORE_UNAVAILABLE": return repair("The background service can't be verified", "Repair checks whether it can reconnect to the running service without stopping it or its agents.");
+    case "LOCK_HELD": return repair("The background service can't be checked", "Another program holds it, so this app cannot confirm it is Cotal's. Repair checks it and tells you what it found.");
     // Nothing in this app can stop another account's service, so the sentence says why and offers no button.
     case "PEER_UID_MISMATCH": return { title: "The background service on this computer belongs to another user account, so this app can't stop it.", description: "", action: "none", label: "" };
     case "OFFLINE": return { title: CONNECTION_COPY.offline.title, description: CONNECTION_COPY.offline.description, action: "refresh", label: "Check again" };
@@ -525,7 +531,7 @@ export type StopRetryView = { description: string; action: "stop"; label: string
 /** Stop again only when another try can send the stop. Any other confirmed refusal keeps that code's own button. */
 export function stopOutcomeView(error: unknown): StopRetryView | undefined {
   if (!(error instanceof DaemonRefusal) || servicePowerUnconfirmed(error)) return undefined;
-  const retry = error.native === "STOP_NOT_SENT" || error.code === "TARGET_UNAVAILABLE" || error.code === "LOCK_HELD";
+  const retry = error.native === "STOP_NOT_SENT" || error.native === "AGENTS_UNREADABLE" || error.code === "TARGET_UNAVAILABLE" || error.code === "LOCK_HELD" || error.code === "LIFECYCLE_BLOCKED";
   if (!retry) return undefined;
   const fallback = error.native === "STOP_NOT_SENT" ? "The background service was not asked to stop."
     : error.code === "TARGET_UNAVAILABLE" ? "Cotal couldn't check the background service, so it wasn't stopped."

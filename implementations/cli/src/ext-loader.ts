@@ -211,6 +211,14 @@ function obsoleteWebCommand(): Command {
   };
 }
 
+/** An installed first-party extension at another release than this binary. `fix` is the cotal
+ *  command that brings it to this version, when this installation can run one. */
+export class ExtensionVersionSkew extends Error {
+  constructor(message: string, readonly fix?: readonly string[]) {
+    super(message);
+  }
+}
+
 /** Swap an extension STUB for its live command: verify the version pin, import the package (it
  *  self-registers), and return the freshly-registered command. Every failure is loud and names
  *  the package. */
@@ -224,9 +232,12 @@ export async function materializeExtensionCommand(stub: Command): Promise<Comman
   if (isReleaseExtension(ext) && ext.version !== cliVersion()) {
     const seeded = Object.values(SEEDED_EXTENSIONS).some((item) => item.pkg === ext.pkg);
     if (!seeded && isBundledDesktopRuntime()) {
-      throw new Error(`this Cotal app runs ${cliVersion()}, and another Cotal install on this account moved the shared extension ${ext.pkg} to ${ext.version}`);
+      throw new ExtensionVersionSkew(`this Cotal app runs ${cliVersion()}, and another Cotal install on this account moved the shared extension ${ext.pkg} to ${ext.version}`);
     }
-    throw new Error(`${ext.pkg} is ${ext.version} and this cotal is ${cliVersion()} - run \`${seeded ? "cotal ext seed" : "cotal update --self"}\` to ${seeded ? "bring it to this version" : "reconcile this installation"}`);
+    throw new ExtensionVersionSkew(
+      `${ext.pkg} is ${ext.version} and this cotal is ${cliVersion()} - run \`${seeded ? "cotal ext seed" : "cotal update --self"}\` to ${seeded ? "bring it to this version" : "reconcile this installation"}`,
+      seeded ? ["ext", "seed"] : ["update", "--self"],
+    );
   }
   await importInstalledExtension(ext, { kind: "command", name: stub.name }); // throws if the import doesn't advertise the stubbed command
   return registry.resolve<Command>("command", stub.name);

@@ -76,6 +76,7 @@
  * Add --renewal-only for the two-access-lifetime service renewal observation.
  * Add --renewal-resume-only for shipped restarts with an expired or removed human sign-in.
  * Service-only setup: --hosting-only --no-manager-only, optionally --account-only.
+ * Lost daemon-home recovery with a hosted seat: --hosting-only --lost-home-seat-repro.
  * Stock connector seeding: --hosting-only with --daemon-seed-repro or --hosted-seed-repro.
  * Both seed modes supply a stand-in pi executable without starting a seat.
  * Claude Code host setup: --hosting-only --claude-wake-only (stock connector, stand-in executable).
@@ -123,6 +124,7 @@ import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_T
 import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../implementations/auth/src/lifecycle-registry.js";
 import { openAuthorityClient } from "../../implementations/auth/src/authority-client.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
+import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
 import { cachedDaemonStatus } from "../daemon/client.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { processBirth } from "../daemon/lifetime.js";
@@ -425,7 +427,8 @@ process.env.DO_NOT_TRACK = "1";
   process.env.XDG_DATA_HOME = join(root, "data");
   process.env.XDG_CACHE_HOME = join(root, "cache");
 }
-const explicitHome = process.argv.includes("--explicit-home-repro") ? join(root, "explicit-daemon") : undefined;
+const lostHomeSeat = process.argv.includes("--lost-home-seat-repro");
+const explicitHome = lostHomeSeat || process.argv.includes("--explicit-home-repro") ? join(root, "explicit-daemon") : undefined;
 const paths = explicitHome ? daemonPathsFor(explicitHome, { XDG_RUNTIME_DIR: rtDir }) : daemonPaths({ XDG_RUNTIME_DIR: rtDir });
 
 // A loopback signed-JWT IdP: /jwks and /token (bearer = the session handle).
@@ -2343,7 +2346,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
     });
 
     await cell("H1 shipped setup hosts an answering Manager independently of machine approval", async () => {
-      seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true);
+      if (!lostHomeSeat) seedUnitReceipt(join(repo, "bin/dist/cotal.js"), true);
       await d.close();
       // D0 already activated this interactive actor. Extend its grant without replacing its lifecycle.
       const cliLifecycle = grantActor(ctx[0]!.stateDir, { owner: fixture.owner, actor: "cli", lifecycleUid: fixture.cliUid, scope: ["supervise", "spawn", "run", "role:default"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
@@ -2829,7 +2832,15 @@ process.stdin.once('data', () => {
         const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
         writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
       }
+      const lostHomeNative = lostHomeSeat ? lostHomeNativeFixture(root, explicitHome!, home, env.XDG_CONFIG_HOME) : undefined;
+      if (lostHomeNative) {
+        mkdirSync(explicitHome!, { recursive: true, mode: 0o700 });
+        Object.assign(env, lostHomeNative.env);
+        const installed = await cli("install");
+        assert.equal(installed.code, 0, JSON.stringify(installed));
+      }
       let child = await startDaemon();
+      if (lostHomeNative) lostHomeNative.running(child.pid!);
       let interferenceAt: number | undefined;
       const capRecord = invalidManagerRepro ? canonicalLocalProcessPath(MANAGER_SEAT_CAP_RECORD, { root: daemonManagerRoot(ON, home), space: ON }) : undefined;
       let cutListener: Promise<void> | undefined;
@@ -4205,6 +4216,30 @@ process.stdin.once('data', () => {
           return;
         }
         if (!claudeWakeOnly) check(explicitHome ? "Explicit-home manager-start returns answering hosted Manager" : "H1 setup exits 0 with answering hosted Manager", setup.code === 0 && setup.doc.result?.launchReady === true && setup.doc.result?.manager?.state === "answering", setup);
+        if (lostHomeNative) {
+          const manager = setup.doc.result?.manager;
+          assert.equal(manager?.state, "answering");
+          saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
+          const target = await resolveControlTarget({ space: ON }, "control-caller-privileged", manager.instanceId, { onRefusal: "throw", readOnly: true });
+          const client = { versionSkew: (text: string) => text, roster: async () => [] };
+          const name = "lost_home_seat";
+          const launched = await askManager(client, ON, servers, "start", { name, agent: "daemon-smoke", events: false, persona: { prompt: "Keep the owned seat running through recovery.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } }, target.auth, "owner", 40_000, { instanceId: manager.instanceId });
+          assert.ok(launched.ok, JSON.stringify(launched.error));
+          const seat = (snapshot: any) => snapshot?.agents?.flatMap((row: any) => row.agents ?? []).find((agent: any) => agent.name === name && agent.state === "running");
+          const before = (await cli("status")).doc.result;
+          assert.ok(seat(before)?.lifecycleUid, "the named seat is running before losing the daemon home");
+          const recordedCalls = readFileSync(lostHomeNative.calls, "utf8").length;
+          rmSync(explicitHome!, { recursive: true });
+          const receipt = await cli("install");
+          assert.equal(receipt.doc.result?.recovered, true, JSON.stringify(receipt));
+          const after = await cli("status");
+          assert.equal(after.code, 0, JSON.stringify(after));
+          check("H1 home recovery keeps the daemon and the same hosted agent serving", after.doc.result.pid === before.pid && after.doc.result.startedAt === before.startedAt
+            && seat(after.doc.result)?.lifecycleUid === seat(before).lifecycleUid);
+          assert.doesNotMatch(readFileSync(lostHomeNative.calls, "utf8").slice(recordedCalls), /"operation":"(?:start|stop|restart|enable|disable|daemon-reload)"/);
+          await askManager(client, ON, servers, "stop", { name }, target.auth, "owner", 10_000, { instanceId: manager.instanceId });
+          return;
+        }
         if (daemonSeedRepro || hostedSeedRepro) {
           const pi = setup.doc.result?.manager?.connectors?.find((row: { agent: string }) => row.agent === "pi");
           check("H1 hosted Manager discovers the seed fixture's pi executable", pi?.state === "available" && pi.binaries?.pi === seedPi, pi);
