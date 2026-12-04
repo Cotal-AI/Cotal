@@ -45,6 +45,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
@@ -101,7 +102,6 @@ import { MANAGER_CONTRACTS, managerClusterDocument } from "../src/manager-servic
 
 const repoRoot = resolve(import.meta.dirname, "../../..");
 const piBinDir = process.env.COTAL_SMOKE_PI_BIN_DIR ?? join(repoRoot, "extensions", "pi", "node_modules", ".bin");
-const commandCells = process.argv.includes("--commands");
 const runFile = promisify(execFile);
 
 type CliResult = {
@@ -488,7 +488,7 @@ const provider = await startLocalPiProvider();
 configurePiHome(sandboxHome, sandboxConfig, provider.url);
 
 try {
-  if (commandCells) checkSleepContracts();
+  checkSleepContracts();
   // ---------------------------------------------------------------------------
   // 0. Runtime contract & LegacyPtyRuntime sleepPolicy check
   // ---------------------------------------------------------------------------
@@ -542,8 +542,8 @@ try {
     await mgr.start();
     const staticInstance = mgr["managerInstanceId"]!;
     const staticCli = (...args: string[]) => cotal(staticWs, staticSpace, ...args);
-    if (commandCells) recordMesh({ space: staticSpace, server: staticBroker.servers, root: staticWs, mode: "auth", ts: new Date().toISOString() });
-    if (commandCells) {
+    recordMesh({ space: staticSpace, server: staticBroker.servers, root: staticWs, mode: "auth", ts: new Date().toISOString() });
+    {
       for (const verb of ["sleep", "wake"] as const) {
         const denied = await staticCli(verb, "--name=-agent", "--on=", "--json");
         cell("cli", `${verb} keeps a hyphen-leading name in its rerun`, denied.status === 1 && denied.error?.code === "USAGE_INVALID" &&
@@ -636,9 +636,9 @@ try {
       if (presence.lifecycleUid === initialUid && (samples.length || presence.status === "asleep")) samples.push(presence.status);
     };
     const watchA = watchSleeper(presenceA), watchB = watchSleeper(presenceB);
-    if (commandCells) peerA.on("presence", watchA);
-    const cliSleep = commandCells ? await staticCli("sleep", "--name=sleeper-a", "--on", staticInstance, "--json") : undefined;
-    const sleep1 = cliSleep?.status === 0 ? { ok: true, data: cliSleep.result } : await mgr.sleep("sleeper-a");
+    peerA.on("presence", watchA);
+    const cliSleep = await staticCli("sleep", "--name=sleeper-a", "--on", staticInstance, "--json");
+    const sleep1 = cliSleep.status === 0 ? { ok: true, data: cliSleep.result } : await mgr.sleep("sleeper-a");
     const sleep1Data = sleep1.data as { name?: string; lifecycleUid?: string; sessionId?: string; asleepAt?: number; wakeBy?: number } | undefined;
     check("Cell 1d: sleep('sleeper-a') succeeds and returns { name, lifecycleUid, sessionId, asleepAt } with no wakeBy on static auth",
       sleep1?.ok === true &&
@@ -649,10 +649,10 @@ try {
       sleep1Data?.wakeBy === undefined,
       sleep1);
     const initialSessionId = String(sleep1Data?.sessionId ?? "");
-    if (commandCells) {
-      cell("cli", "built sleep reports the Pi lifecycle, session and sleep time", cliSleep?.status === 0 && cliSleep.result?.lifecycleUid === initialUid &&
+    {
+      cell("cli", "built sleep reports the Pi lifecycle, session and sleep time", cliSleep.status === 0 && cliSleep.result?.lifecycleUid === initialUid &&
         cliSleep.result?.sessionId === sleeper.launch.sessionId && typeof cliSleep.result?.asleepAt === "number", cliSleep);
-      cell("cli", "the original Pi process has exited", cliSleep?.status === 0 && pid !== undefined && startToken !== undefined && processStartToken(pid) !== startToken && !mgr["agents"].has("sleeper-a"));
+      cell("cli", "the original Pi process has exited", cliSleep.status === 0 && pid !== undefined && startToken !== undefined && processStartToken(pid) !== startToken && !mgr["agents"].has("sleeper-a"));
       const again = await ask("sleep", { name: "sleeper-a" });
       cell("contract", "exact asleep target resolves and sleep reports the original receipt", again.ok && (again.data as typeof sleep1Data)?.asleepAt === sleep1Data?.asleepAt, again);
       const nc = await connect({ servers: staticBroker.servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }) });
@@ -701,7 +701,7 @@ try {
       ttlMs: 6_000,
     });
     peerB.on("error", () => {});
-    if (commandCells) peerB.on("presence", watchB);
+    peerB.on("presence", watchB);
     await peerB.start();
     await peerB.waitForPresenceSnapshot();
 
@@ -721,7 +721,7 @@ try {
     await sendPeerDm(peerA, "sleeper-a", "DM_FROM_PEER_A_WHILE_ASLEEP");
     await sendPeerDm(peerB, "sleeper-a", "DM_FROM_PEER_B_WHILE_ASLEEP");
 
-    if (commandCells) {
+    {
       const creds = await mintCreds(staticAuth, newIdentity(), "provisioner");
       const nc = await connect({ servers: staticBroker.servers, ...standaloneConnectOpts({ creds, tls: false }) });
       try {
@@ -746,8 +746,8 @@ try {
         sampleRoster(peerB, presenceB, heartbeatsB);
         if (i < 13) await wait(500);
       }
-      cell("cli", "the original peer reads asleep throughout", cliSleep?.status === 0 && peerASeesAsleep && heartbeatsA.size >= 2 && presenceA.length >= 15 && presenceA.every((status) => status === "asleep"), { presenceA, heartbeats: [...heartbeatsA] });
-      cell("cli", "the late peer reads asleep throughout", cliSleep?.status === 0 && peerBSeesAsleep && heartbeatsB.size >= 2 && presenceB.length >= 15 && presenceB.every((status) => status === "asleep"), { presenceB, heartbeats: [...heartbeatsB] });
+      cell("cli", "the original peer reads asleep throughout", cliSleep.status === 0 && peerASeesAsleep && heartbeatsA.size >= 2 && presenceA.length >= 15 && presenceA.every((status) => status === "asleep"), { presenceA, heartbeats: [...heartbeatsA] });
+      cell("cli", "the late peer reads asleep throughout", cliSleep.status === 0 && peerBSeesAsleep && heartbeatsB.size >= 2 && presenceB.length >= 15 && presenceB.every((status) => status === "asleep"), { presenceB, heartbeats: [...heartbeatsB] });
     }
 
     // Addendum 1 check on wake: if eviction fails for non-expired keeper, wake must fail closed and stay asleep!
@@ -758,14 +758,14 @@ try {
       blockedWake);
     allowEviction = true;
 
-    if (commandCells) {
+    {
       peerA.off("presence", watchA);
       peerB.off("presence", watchB);
       cell("cli", "the seat has no Pi process just before wake", pid !== undefined && startToken !== undefined && processStartToken(pid) !== startToken && !mgr["agents"].has("sleeper-a"));
     }
     const turnsBeforeWake = provider.turns.length;
-    const cliWake = commandCells ? await staticCli("wake", "sleeper-a", "--json") : undefined;
-    const wake1 = cliWake?.status === 0 ? { ok: true, data: cliWake.result } : await mgr.wake("sleeper-a");
+    const cliWake = await staticCli("wake", "sleeper-a", "--json");
+    const wake1 = cliWake.status === 0 ? { ok: true, data: cliWake.result } : await mgr.wake("sleeper-a");
     const wake1Data = wake1.data as { name?: string; lifecycleUid?: string; sessionId?: string; conversation?: string; asleepForMs?: number } | undefined;
     check("Cell 1i: wake('sleeper-a') succeeds with same lifecycleUid, same sessionId, and conversation='same'",
       wake1?.ok === true &&
@@ -782,8 +782,8 @@ try {
     check("Cell 1j: First turn after wake carries both queued DMs and 'You were asleep from ... to ...' notice",
       Boolean(firstTurnAfterWake) && /You were asleep from .+ to .+\./.test(firstTurnAfterWake!.allText),
       firstTurnAfterWake?.allText);
-    if (commandCells) {
-      cell("cli", "built wake keeps the exact lifecycle and Pi session", cliWake?.status === 0 && cliWake.result?.lifecycleUid === initialUid &&
+    {
+      cell("cli", "built wake keeps the exact lifecycle and Pi session", cliWake.status === 0 && cliWake.result?.lifecycleUid === initialUid &&
         cliWake.result?.sessionId === initialSessionId && cliWake.result?.conversation === "same", cliWake);
       const wireWake = await ask("wake", { name: "sleeper-a" });
       cell("contract", "exact live target resolves through the wake route", wireWake.ok && (wireWake.data as typeof wake1Data)?.asleepForMs === 0, wireWake);
@@ -799,12 +799,12 @@ try {
       })(),
     20_000);
 
-    if (commandCells) {
+    {
       const requests = provider.turns.slice(turnsBeforeWake);
       const first = requests[0];
       const dms = first?.lastUserText.match(/DM_FROM_PEER_[AB]_WHILE_ASLEEP/g) ?? [];
       cell("cli", "one model request carries both deferred DMs exactly once in the first wake turn",
-        cliWake?.status === 0 && wakeTurnSettled && requests.length === 1 && dms.length === 2 && new Set(dms).size === 2 &&
+        cliWake.status === 0 && wakeTurnSettled && requests.length === 1 && dms.length === 2 && new Set(dms).size === 2 &&
         !!first && /You were asleep from .+ to .+\./.test(first.allText), { requests: requests.length, dms });
       const nc = await connect({ servers: staticBroker.servers, ...standaloneConnectOpts({ creds: instrument.creds, tls: false }) });
       try {
@@ -827,7 +827,7 @@ try {
     assert.ok(heldStarted, `sleeper-a did not start held turn: inFlight=${provider.inFlightRequests}`);
     const midTurnPid = (mgr as unknown as { agents: Map<string, { handle: AgentHandle }> }).agents.get("sleeper-a")?.handle.pid;
     const midTurnSleep = await mgr.sleep("sleeper-a");
-    if (commandCells) {
+    {
       const denied = await staticCli("sleep", "sleeper-a", "--json");
       cell("cli", "sleep mid-turn refuses and keeps the Pi process", cliRefuses(denied, "LIFECYCLE_BLOCKED", /^sleeper-a is in a turn \(.+\); it can sleep when the turn ends$/) && mgr["agents"].get("sleeper-a")?.handle.pid === midTurnPid, denied);
     }
@@ -850,7 +850,7 @@ try {
         : origPendingForSeat(c);
     try {
       const heldTurnSleep = await mgr.sleep("sleeper-a");
-      if (commandCells) {
+      {
         const denied = await staticCli("sleep", "sleeper-a", "--json");
         cell("cli", "sleep while holding a workflow turn names the goal and refuses", cliRefuses(denied, "LIFECYCLE_BLOCKED", "sleeper-a holds workflow turn goal_workflow_hold_1; it can sleep after it yields the turn"), denied);
       }
@@ -895,7 +895,7 @@ try {
       const claudeSpawn = await mgr.startAgent({ name: "claude-seat", agent: "claude", model: "claude-opus-5-5", events: false });
       check("Cell 4a: Claude seat spawns for connector refusal probe", claudeSpawn.ok, claudeSpawn);
       const claudeSleep = await mgr.sleep("claude-seat");
-      if (commandCells) {
+      {
         const denied = await staticCli("sleep", "claude-seat", "--on", staticInstance, "--json");
         cell("cli", "sleep names a harness that cannot continue", cliRefuses(denied, "UNSUPPORTED", "claude cannot continue the same conversation after a restart, so claude-seat cannot sleep; stop it instead if it should end"), denied);
       }
@@ -945,7 +945,7 @@ try {
     const stopperSleep = await mgr.sleep("stopper-seat");
     check("Cell 11b: stopper-seat sleeps", stopperSleep?.ok === true, stopperSleep);
     await until(() => peerA!.getRoster().find((p) => p.card.name === "stopper-seat" && p.status === "asleep"), 10_000);
-    if (commandCells) {
+    {
       const stopped = await staticCli("stop", "stopper-seat", "--json");
       cell("cli", "built stop retires a sleeping seat", stopped.status === 0 && readSeatRecord(staticWs, staticSpace, "stopper-seat")?.state !== "asleep" && !mgr["sleepComponent"].asleep.has("stopper-seat"), stopped);
       const missing = await staticCli("wake", "stopper-seat", "--on", staticInstance, "--json");
@@ -970,7 +970,7 @@ try {
     }
     allowEviction = true;
 
-    if (commandCells) {
+    {
       const readiness = mgr["awaitReadiness"];
       mgr["awaitReadiness"] = async () => { throw new Error("smoke: Pi readiness failed"); };
       try {
@@ -1020,7 +1020,7 @@ try {
     await sendPeerDm(peerA, "fresh-seat", "DM_AFTER_SESSION_DELETED");
     const preFreshWakeTurns = provider.turns.length;
     let freshWake: Awaited<ReturnType<Manager["wake"]>> | undefined;
-    if (commandCells) {
+    {
       const wake = mgr.wake;
       mgr.wake = async (...args) => freshWake = await wake.apply(mgr, args);
       try {
@@ -1031,8 +1031,6 @@ try {
       } finally {
         mgr.wake = wake;
       }
-    } else {
-      freshWake = await mgr.wake("fresh-seat");
     }
     const freshWakeData = freshWake?.data as { conversation?: string; lifecycleUid?: string; sessionId?: string } | undefined;
     check("Cell 13d: Waking after session deletion succeeds with conversation='fresh', same lifecycleUid, and a new sessionId",
@@ -1064,7 +1062,7 @@ try {
 
     await sendPeerDm(peerA, "sleeper-a", "DM_KEPT_ACROSS_CAP_REFUSAL");
     const capWakeRefused = await mgr.wake("sleeper-a");
-    const deniedAtCap = commandCells ? await staticCli("wake", "sleeper-a", "--on", staticInstance, "--json") : undefined;
+    const deniedAtCap = await staticCli("wake", "sleeper-a", "--on", staticInstance, "--json");
     const stayedAsleepAtCap = readSeatRecord(staticWs, staticSpace, "sleeper-a")?.state === "asleep";
     check("Cell 9c: Wake at the seat cap refuses CONFLICT with '<name> stays asleep and its messages stay kept'",
       capWakeRefused?.ok === false &&
@@ -1085,9 +1083,7 @@ try {
     const capTurn = await until(() => provider.turns[preCapWakeTurns], 25_000);
     const capMessageKept = capTurn?.allText.includes("DM_KEPT_ACROSS_CAP_REFUSAL");
     check("Cell 9e: Queued DM arrived in first turn after post-cap wake", capMessageKept, capTurn?.allText);
-    if (deniedAtCap) {
-      cell("cli", "wake at the live cap leaves the seat asleep and keeps its queued DM", cliRefuses(deniedAtCap, "CONFLICT", /; sleeper-a stays asleep and its messages stay kept$/) && stayedAsleepAtCap && capMessageKept, deniedAtCap);
-    }
+    cell("cli", "wake at the live cap leaves the seat asleep and keeps its queued DM", cliRefuses(deniedAtCap, "CONFLICT", /; sleeper-a stays asleep and its messages stay kept$/) && stayedAsleepAtCap && capMessageKept, deniedAtCap);
     await until(() => peerA!.getRoster().find((p) => p.card.name === "sleeper-a" && p.status === "idle"), 20_000);
 
     // --- Addendum 2: Stop timeout during `sleep` (`waitForExit` timeout) ---
@@ -1103,13 +1099,11 @@ try {
     const prevStopWaitMs = stopConfig.sleepStopTimeoutMs;
     stopConfig.sleepStopTimeoutMs = 400;
     try {
-      const cliTimeout = commandCells ? await staticCli("sleep", "timeout-seat", "--json") : undefined;
-      const unconfirmedSleep = cliTimeout ? { ok: false, error: cliTimeout.error?.message } : await mgr.sleep("timeout-seat");
-      if (cliTimeout) {
-        cell("cli", "unconfirmed stop exits 3 and reports kept custody", cliTimeout.status === 3 && cliTimeout.error?.code === "OPERATION_UNKNOWN" &&
-          /^timeout-seat's stop did not confirm within 400ms, so sleep did not complete; custody was kept \(.+\)$/.test(cliTimeout.error.message) &&
-          !cliTimeout.error.message.includes("still running"), cliTimeout);
-      }
+      const cliTimeout = await staticCli("sleep", "timeout-seat", "--json");
+      const unconfirmedSleep = { ok: false, error: cliTimeout.error?.message };
+      cell("cli", "unconfirmed stop exits 3 and reports kept custody", cliTimeout.status === 3 && cliTimeout.error?.code === "OPERATION_UNKNOWN" &&
+        /^timeout-seat's stop did not confirm within 400ms, so sleep did not complete; custody was kept \(.+\)$/.test(cliTimeout.error.message) &&
+        !cliTimeout.error.message.includes("still running"), cliTimeout);
       check("Addendum 2b: waitForExit timeout keeps live custody in agents + v1/live seat record, writes no asleep presence, and reports unconfirmed without 'still running'",
         unconfirmedSleep?.ok === false &&
         String(unconfirmedSleep.error).includes("timeout-seat's stop did not confirm within") &&
@@ -1436,7 +1430,7 @@ try {
       userMgr = await nativeRemoteManager({ space: acc.space, servers: fx.servers, root: userRoot, exchangeUrl: authService.publicUrl!, execution: "runtime", call: humanCall, ManagerClass: CappedSleepManager });
       const userInstance = userMgr.state.instanceId;
       const userCli = (...args: string[]) => cotal(userRoot, acc.space, ...args, "--on", userInstance);
-      if (commandCells) {
+      {
         const idpUrl = `${origin}/api/auth`;
         const stateDir = userAuthStateDir(userRoot, acc.space);
         mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -1580,7 +1574,7 @@ try {
           unknownManaged.lifecycleUid === unknownUid &&
           unknownManaged.handle.status() === "running",
           { unknownSleep, legacyExpiryReads, quiesceAttempts, pauseAttempts, stopAttempts });
-        if (commandCells) {
+        {
           const assertLocalExpiryRefusal = (label: string, reply: typeof unknownSleep, expectedLocalReads: number) => {
             cell("review", `local expiry ${label} refuses opted sleep before quiesce, pause or stop`,
               !reply.ok && reply.code === "DEPENDENCY_UNAVAILABLE" && reply.outcome === "not-executed" &&
@@ -1648,7 +1642,7 @@ try {
         String(shortSleep.error).includes("user_short cannot sleep: its credential expires at") &&
         (userMgr.manager as unknown as { agents: Map<string, { handle: AgentHandle }> }).agents.get("user_short")?.handle.status() === "running",
         shortSleep);
-      if (commandCells) {
+      {
         const config: { sleepMaxDurationMs: number } = userMgr.manager["config"];
         const previousMax = config.sleepMaxDurationMs;
         await setRootCredentialExp("user_short", shortUid, Date.now() + 2 * maxDurationMs);
@@ -1673,7 +1667,7 @@ try {
         admin: false,
         epCaller: { owner, actor: "launcher", uid: epCaller.uid },
       });
-      if (commandCells) {
+      {
         const requests = validationRequests.slice(beforeSleep);
         const request = requests[0];
         cell("optIn", "Manager sleep makes one retained validation with includeRootExpiresAt", requests.length === 1 && request?.includeRootExpiresAt === true);
@@ -1713,7 +1707,7 @@ try {
         admin: false,
         epCaller: { owner, actor: "launcher", uid: epCaller.uid },
       });
-      if (commandCells) {
+      {
         const denied = await userCli("wake", "user_wakeby", "--json");
         cell("cli", "wake past the wake deadline refuses and names the remedy", cliRefuses(denied, "LIFECYCLE_BLOCKED", /^user_wakeby slept past its wake deadline at \S+, so it cannot wake without a new grant; stop it and start a new agent\. Its waiting messages stay with the old agent and are not carried over$/) &&
           !userMgr.manager["agents"].has("user_wakeby"), denied);
@@ -1787,16 +1781,17 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-if (commandCells) {
+{
   const expected = { contract: 6, cli: 24, optIn: 4, mixed: 3, review: 7 };
   const countsMatch = JSON.stringify(commandCounts) === JSON.stringify(expected);
   console.log(`sleep-wake command cells: ${JSON.stringify(commandCounts)} (expected ${JSON.stringify(expected)})`);
   if (!countsMatch) failed++;
 }
-const EXPECTED_CHECKS = commandCells ? 99 : 55;
+const EXPECTED_CHECKS = 99;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
 }
 console.log(`sleep-wake.smoke: ${passed} passed, ${failed} failed`);
+emitSentinel({ passed, failed });
 process.exit(failed === 0 ? 0 : 1);
