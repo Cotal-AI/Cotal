@@ -1,4 +1,5 @@
 import { brokerUrlCredentialProblem, brokerUrlHasUserinfo } from "./broker-display.js";
+import { brokerUrlKey, findMesh } from "./mesh-registry.js";
 import type { Check } from "./registration-policy.js";
 
 /** Check a broker address before it is probed, printed or persisted. The input may contain a secret,
@@ -32,8 +33,10 @@ export function firstStartServer(server?: string): string | undefined {
   return server !== undefined && server === server.trim() && port !== undefined && Number(port) <= 65535 ? server : undefined;
 }
 
-/** Required TLS from an explicit flag or a checked broker URL's scheme. The TCP client drops the
- *  scheme, so `tls://` must also become a dial option. WebSocket TLS is enforced by `wss://`. */
-export function tlsIntent(server: string, tlsFlag: boolean): boolean {
-  return tlsFlag || /^(tls|wss):\/\//i.test(server.trim());
+/** Required TLS from the flag, the broker URL's scheme, or a matching registration for `space`. */
+export function tlsIntent(server: string, tlsFlag: boolean, space?: string): boolean {
+  if (tlsFlag || /^(tls|wss):\/\//i.test(server.trim())) return true;
+  if (space === undefined) return false;
+  const recorded = findMesh(space);
+  return recorded?.tlsRequired === true && brokerUrlKey(recorded.server) === brokerUrlKey(server);
 }

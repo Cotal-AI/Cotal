@@ -744,11 +744,11 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     console.error(c.red(`✗ ${rejectionText(e)}`));
     process.exit(1);
   }
-  // Only the non-strict path needs a credless liveness hint. The supervisor connection checks
-  // required TLS and reports the native failure before it registers or serves anything.
+  // Required TLS is checked on the actual supervisor dial so its refusal retains the native cause.
   const tlsRequired = target.tlsRequired;
+  const brokerUnavailable = `Can't reach NATS at ${server}. Run: \`cotal up\``;
   if (!tlsRequired && !(await isReachable(server))) {
-    console.error(c.red(`Can't reach NATS at ${server}. Run: \`cotal up\``));
+    console.error(c.red(brokerUnavailable));
     process.exit(1);
   }
   const consolePort = v["console-port"] ? Number(v["console-port"]) : undefined;
@@ -915,6 +915,8 @@ async function runManager(args: ParsedArgs, defaultRuntime: RuntimeMode, service
     await stopped;
     if (tlsRequired && error instanceof ConnectionError && error.message === "server does not support 'tls'")
       throw new Error(`The broker at ${server} does not offer the required TLS`, { cause: error });
+    if (tlsRequired && error instanceof ConnectionError && (error.cause as NodeJS.ErrnoException | undefined)?.code === "ECONNREFUSED")
+      throw new Error(brokerUnavailable, { cause: error });
     throw !service && isAuthRejection(error) ? await refusedManagerCredential(error as Error, space, managerRoot, server, target.remoteUser) : error;
   } finally {
     // Closure delegation is for machine-hosted startup, not the Manager's serving lifetime.

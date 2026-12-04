@@ -300,6 +300,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
     await registrationPolicy(target);
     space = target.space;
     server = target.server;
+    auth.tls ||= target.tlsRequired;
     // Join never launches or attaches a harness, even headless. Required events apply to native
     // harness turns, not this endpoint's messages. Do not invent AG-UI runs for terminal sends.
     if (target.mode === "user") {
@@ -308,7 +309,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
         throw new Error("interactive join requires a complete user bearer, sentinel and lifecycle");
       lifecycleUid = userConnection.epCaller.uid;
     } else {
-      await preflightOrThrow(target); // one refusal if the mesh is down / won't auth, + stale-prune
+      await preflightOrThrow({ ...target, tlsRequired: auth.tls });
     }
     if (expiresAt !== undefined && !target.auth)
       throw expiryRefusal(`mesh "${space}" is open and mints no credential`);
@@ -322,10 +323,10 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       // The session's credential is an issuance (SPEC 13.15) whose evidence names this lifecycle's
       // gate, which leaving retires. The provisioner's own errors stay inside withProvisioner: a
       // failed stop never becomes this join's provisioning failure.
-      const seatTarget = { server, space, tlsRequired: target.tlsRequired, auth: spaceAuth };
+      const seatTarget = { server, space, tlsRequired: auth.tls, auth: spaceAuth };
       const thisSeat = { actor: identity.id, alias: identity.id, lifecycleUid };
       try {
-        await withProvisioner({ space, servers: server, auth: spaceAuth }, "join-provisioner", async (prov) => {
+        await withProvisioner({ space, servers: server, tls: seatTarget.tlsRequired, auth: spaceAuth }, "join-provisioner", async (prov) => {
           await activateTerminalSeat(seatTarget, thisSeat);
           retireSeat = async () => {
             await retireTerminalSeat(seatTarget, thisSeat);

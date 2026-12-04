@@ -329,7 +329,7 @@ export async function provisionUserForeground(
       custody: { kind: "foreground" },
     });
     ownedToken = grant.actorToken;
-    await withProvisioner({ space, servers: server, auth: infra }, "spawn-provisioner", (prov) =>
+    await withProvisioner({ space, servers: server, tls: target.tlsRequired, auth: infra }, "spawn-provisioner", (prov) =>
       // Full durable footprint, same as the static foreground path: the ACL row is what lets the
       // delivery daemon authorize this agent's durable joins. `--live-only` opts out.
       provisionAgentDurables(prov, { owner, actor: name, lifecycleUid: opts.lifecycleUid }, {

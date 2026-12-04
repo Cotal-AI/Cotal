@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedBinding, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
-import { retainConnectorSeat } from "@cotal-ai/workspace";
+import { retainConnectorSeat, tlsIntent } from "@cotal-ai/workspace";
 import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, manifestExtensionNames, materializeFromManifest, runtimeInstallHint, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
 import type { PersonaEndpoint, RunAdmission, Connector, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import {
@@ -70,7 +70,7 @@ import { readEndpointGateGeneration, deregisterServiceInstance, type ServiceDere
 import { MANAGER_ENDPOINT, type ManagerStaticReconciliationStatus, type ManagerStopImpact } from "./manager-service-contract.js";
 import type { NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
-import { managerTlsRequired, normalizeManagerMaxAgents, type ManagerBrokerOptions, type ManagerConfig } from "./manager-config.js";
+import { normalizeManagerMaxAgents, type ManagerBrokerOptions, type ManagerConfig } from "./manager-config.js";
 
 /** The bound on one {@link Connector.retireAfterExit} call. An expired bound is not proof: the debt
  *  stays and the turn sweep asks again. */
@@ -831,7 +831,7 @@ export class Manager {
       throw new Error("pooled control requires a closed host-issued all-duty renewal callback before construction");
     config.space = opts.space;
     config.servers = opts.servers;
-    config.tlsRequired = managerTlsRequired(opts);
+    config.tlsRequired = tlsIntent(opts.servers ?? DEFAULT_SERVER, opts.tlsRequired === true, opts.space);
     config.name = opts.name ?? "manager";
     config.workspaceRoot = opts.workspaceRoot ?? findCotalRoot();
     config.onServiceIdentity = opts.onServiceIdentity;

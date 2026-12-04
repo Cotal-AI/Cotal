@@ -389,7 +389,7 @@ async function provisionOnSpace(
       if (!local.sentinelCreds)
         throw new Error("this mesh has no human approval for a new conversation identity, so this unfinished one was not issued; disconnect it to remove its saved request");
       const grant = conversationGrant(local, record.selection);
-      await withProvisioner({ space: target.space, servers: target.server, auth: infra! }, "app-provisioner", (provisioner) =>
+      await withProvisioner({ space: target.space, servers: target.server, tls: target.tlsRequired, auth: infra! }, "app-provisioner", (provisioner) =>
         provisionAgentDurables(provisioner, local, { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) }));
     }
     if (watch && record.remote) {

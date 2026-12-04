@@ -1,11 +1,10 @@
 import { CotalEndpoint, mintCreds, newIdentity, type SpaceAuth } from "@cotal-ai/core";
 
-/** Where a short-lived provisioner connects. `tls` is set only by a caller that already required
- *  TLS on this connection: an omitted requirement is never filled in here. */
+/** Where a short-lived provisioner connects, with the caller's resolved TLS policy. */
 export interface ProvisionerTarget {
   space: string;
   servers: string;
-  tls?: boolean;
+  tls: boolean;
   auth: SpaceAuth;
 }
 
@@ -18,7 +17,7 @@ export async function withProvisioner<T>(target: ProvisionerTarget, name: string
   const ep = new CotalEndpoint({
     space: target.space,
     servers: target.servers,
-    ...(target.tls ? { tls: true } : {}),
+    tls: target.tls,
     creds: await mintCreds(target.auth, newIdentity(), "provisioner"),
     channels: [],
     consume: false,

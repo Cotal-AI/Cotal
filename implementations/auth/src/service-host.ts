@@ -43,7 +43,7 @@ import {
   saveAuthServiceRefusal,
   spaceIssuer,
 } from "./store.js";
-import { authBrokerTlsRequired, authServiceConfiguration, authHostSettings, checkPublicFace, type PublicFaceInput } from "./service-config.js";
+import { authServiceConfiguration, authHostSettings, checkPublicFace, type PublicFaceInput } from "./service-config.js";
 import {
   type AuthAuthorityPlane,
   type AuthServiceRuntimeOptions,
@@ -100,7 +100,7 @@ export async function runAuthService(args: ParsedArgs, store?: SecretStore, opti
     return runAuthServiceHost({ manifest: spaces, server, root, runtime: options, ...(limits !== undefined ? { limits } : {}) }, store);
   }
   const dir = userAuthStateDir(root, space);
-  const tlsRequired = authBrokerTlsRequired(space, server);
+  const tlsRequired = tlsIntent(server, false, space);
   const secrets = store ?? workspaceSecretStore(root);
   // Scrub any stale discovery file FIRST — a dead prior daemon's entry must never satisfy a
   // readiness poll for THIS start (the provider's ready() also pid-checks; belt and braces).
@@ -228,7 +228,7 @@ async function openAuthServiceLane(o: {
   const started = await startAuthContext({
     space,
     server: o.server,
-    tlsRequired: authBrokerTlsRequired(space, o.server),
+    tlsRequired: tlsIntent(o.server, false, space),
     port: 0,
     dir,
     identityRoot: root,

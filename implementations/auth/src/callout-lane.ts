@@ -17,7 +17,7 @@
 import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { dialerFor, EpEnvelopeError, holdIssuerSession, isReachable, nativeCredsAuthenticator, type SecretStore } from "@cotal-ai/core";
-import { loadManagerInstanceIdentity, userAuthStateDir } from "@cotal-ai/workspace";
+import { loadManagerInstanceIdentity, tlsIntent, userAuthStateDir } from "@cotal-ai/workspace";
 import { calloutReplicaGrants, openAuthorityClient, openAuthorityClientInternal, type AuthorityClient, type AuthorityClientOpts, type AuthorityRenewalProbe } from "./authority-client.js";
 import { makeDeliveryAdminEvictor } from "./barrier-evict.js";
 import { calloutAuthority, managerGateReads, serveCallout } from "./callout-authority.js";
@@ -29,7 +29,6 @@ import { parseServiceAdmissionRecord } from "./service-host-ops.js";
 import { ADMISSION_KEY } from "./service-host-kernel.js";
 import { startSessionConnectionSweep } from "./session-connections.js";
 import { dataAccountAuth, loadCalloutAuth, loadIssuer, loadServiceKeys, spaceIssuer } from "./store.js";
-import { authBrokerTlsRequired } from "./service-config.js";
 
 /** What one space's callout membership exposes to whoever holds it. */
 export interface CalloutLane {
@@ -82,7 +81,7 @@ export async function admitsServiceEndpoints(options: { space: string; server: s
   if (!keys) throw new Error(`admitsServiceEndpoints: the service keys for space "${space}" are missing - the space's auth service is not provisioned`);
   const client = await openAuthorityClient({
     server, space, dataAccount: { pub: keys.dataAccount.pub, signingSeed: keys.dataAccount.signingSeed },
-    tlsRequired: authBrokerTlsRequired(space, server),
+    tlsRequired: tlsIntent(server, false, space),
     label: `cotal:auth-replica-admission:${space}`, grants: (id) => calloutReplicaGrants(space, id), log: (l) => console.error(l), noReconnect: true,
   });
   try {
@@ -117,7 +116,7 @@ async function loadLaneMaterial({ space, server, secrets }: CalloutLaneOptions, 
 /** The lane composition. Only in-package smoke fixtures can supply a probe. */
 export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe?: LaneProbe): Promise<CalloutLane> {
   const { space, server, root } = options;
-  const tlsRequired = authBrokerTlsRequired(space, server);
+  const tlsRequired = tlsIntent(server, false, space);
   const dir = userAuthStateDir(root, space);
   const log = options.log ?? ((l: string) => console.error(l));
   const { keys, callout, issuer } = await loadLaneMaterial(options, tlsRequired);
