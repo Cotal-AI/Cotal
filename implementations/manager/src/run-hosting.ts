@@ -943,7 +943,7 @@ export class RunHosting {
       inherited = await this.withOperator({}, async (planes, kv) => {
         const out: typeof inherited = [];
         const prefix = `run.${this.ctx.endpoint}.`;
-        const records = new Map((await lastKvEntries(kv))
+        const records = new Map((await lastKvEntries(kv, `${prefix}>`))
           .filter((e) => e.operation === "PUT" && e.key.startsWith(prefix))
           .map((e) => [e.key, e]));
         for (const key of records.keys()) {
