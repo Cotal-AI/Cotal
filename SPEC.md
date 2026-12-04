@@ -9132,11 +9132,12 @@ support before applying the withdrawal exception above. For a caller without vis
 whole possible scope, consider every combination of unseen rules and hidden holders consistent
 with the visible inputs and §15.18's permitted observations, including no matching rule or
 holder where possible. Do not use the actual unreadable rules to classify a write as a gain
-or a pure withdrawal. For an otherwise authorized tag edit, run the §15.2 authority check
-on actual rules first. A blocking rule gives the §15.2 refusal even when the gain class
-would also be unsupported. Passing that check does not make unreadable rules visible inputs
-to classification. Use the withdrawal-only exception only if the write can add nothing in
-any compatible case.
+or a pure withdrawal. For every write, authenticate the caller and apply the §15.2 authority
+checks that govern that write before testing support for the class. A caller that lacks
+write authority gets the prescribed authorization refusal even if the class is unsupported.
+For a tag edit, check actual rules and return the §15.2 blocking-rule refusal when it applies.
+Passing authorization does not make unreadable rules visible inputs to classification. Use
+the withdrawal-only exception only if the write can add nothing in any compatible case.
 
 For a write that can add access, the gain requirements are all precommit checks for that write,
 including each affected credential's mode, §15.11 fit, §13.9 transport bounds, fences and
@@ -9146,36 +9147,49 @@ fence and reservation, the authority needs visible inputs or a guarantee that ho
 commit for every compatible hidden match. If a hidden holder's actual fit or the availability
 of its fence or reservation would decide the result, refuse the class unstored as unsupported
 for this caller, even when no such holder exists. A reservation from an earlier check must
-still prove the bound at this write. Establish class support before testing the budgets below.
+still prove the bound at this write. This includes reserving enough byte share for mandatory
+replacement after withdrawal. That reservation is not the measured byte-share check below.
 
-Three accounting checks on a supported gain are express §15.18 exceptions. Each may decide
-commit or refusal from verified actual accounting, including hidden contributions:
+Before testing any accounting limit, establish class support and a complete accounting view
+at the deciding revision. Prove coverage of the possible scope independently of which hidden
+holders match this request. If coverage is missing or lost before commit, refuse the class
+in all compatible cases, including no match. A known precommit refusal for missing accounting
+has the same response as any unsupported class: `failed-precondition`, `not-executed`,
+`write class unsupported for this caller; nothing stored`. Return no details or window end.
+Do not report a measured failure, even if a partial view shows one limit spent. This does not
+turn an unknown commit into a known refusal; reconcile an uncertain commit as specified below.
 
-- **Outside-reach byte share (§15.12):** apply the attributed-byte test to each actual affected
-  credential. This is the share of its permissions attributable to other members. It is not
-  the full credential or sealed response size used for the fit check above. A hidden credential
-  can cause a share refusal even when fit is guaranteed for the whole class.
-- **Outside-reach reissue rate (§15.12):** use the actual affected credentials and the
-  initiating member's window. Do not substitute the maximum possible hidden population.
-- **Member write budget (§15.10):** use the member's actual balance, including carry from
-  prior windows. A spent budget may refuse a gain; a charge for an accepted change may carry
-  into a later window. Space batch capacity paces dispatch and is not a fourth budget refusal.
+On a supported gain, apply the following three §15.18 accounting exceptions **in this order**
+to the same verified view. Skip an inapplicable check; stop on the first failure.
 
-Report only that the applicable check failed and nothing was stored, with the window end
-where specified. Do not identify a hidden credential, rule, byte total, count or charge.
-Fences and reservations are not accounting exceptions. A placement must prove it can obtain
-complete accounting through the decision; missing evidence is never a measured budget failure
-or permission to commit. Use the same rules for preview and retry, and charge only actual
-accepted work, once under each applicable bound. Do not split a mixed write. A supported
-write proved purely protective still commits under §15.5.
+1. **Member write budget (§15.10).** Use the member's actual balance, including carry from
+   prior windows. A spent budget may refuse a gain; an accepted charge can carry into a later
+   window. Space batch capacity paces dispatch and is not a fourth refusal ground.
+2. **Outside-reach reissue rate (§15.12).** Use the actual affected credential bindings and
+   the initiating member's window, not the maximum possible hidden population.
+3. **Outside-reach byte share (§15.12).** Apply the attributed-byte test to each actual
+   affected credential. A hidden credential's share attributable to other members can refuse
+   the write even when full credential and transport fit are guaranteed for the whole class.
+
+All three measured failures return the same public §13.3 error: `failed-precondition`,
+`not-executed`, with message `reissue budget, rate or share check failed; nothing stored; member write budget window ends at <end>`.
+Replace `<end>` with the exclusive end of the initiating member's §15.10 write-budget window
+at the decision, in decimal Unix seconds, for **all three** failures. It does not promise a
+successful retry at that time. The caller does not learn which check failed or how many
+failed. Include no error details, mutation receipt, balance, byte total or retry hint. Keep
+the normal request correlation and reply authentication. Preview uses the same order and projected refusal. A retry observing a decided operation returns its
+original result and window, not a fresh measurement. Charge only actual accepted work, once
+under each applicable bound. Do not split a mixed write. A supported write proved purely
+protective still commits under §15.5.
 
 For example, removing a channel tag can withdraw a visible grant and lift a forbid for a
 hidden class. Without the uniform gain proof, refuse that removal whether the hidden class is
 empty or contains an offline holder. No tag changes in either case. A different refusal string
-would not protect the observable tag. An owner authorized to remove the visible grant can
-instead request that removal directly, leaving the tag and the forbid in place. If that
-separate write is proved purely protective, it commits under §15.5 without requiring the
-owner to discover hidden holders. A placement must state the tag-edit limitation before
+would not protect the observable tag. A caller with the delegation authority and reach to
+write the visible grant rule on its recorded side may request removal of that rule under
+§15.2. Only a space owner acting as a person can remove an owner-wide rule. Owning the tag
+alone is insufficient. This separate write leaves the tag and forbid in place. If proved
+purely protective, it commits under §15.5 without requiring discovery of hidden holders. A placement must state the tag-edit limitation before
 enabling scoped discovery; existing hides remain enforced if it cannot support the edit.
 
 **Close admission.** The authority responsible for a path orders admission and closing on the
