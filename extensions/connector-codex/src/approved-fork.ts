@@ -1,5 +1,5 @@
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, isAbsolute, join, sep } from "node:path";
 import { LOCAL_FORK_SNAPSHOT_MAX_BYTES as MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
 import { askAppServer } from "./app-server-once.js";
 import { findRollout } from "./agui-rollout.js";
@@ -73,11 +73,23 @@ export async function forkApprovedCodexBundle(o: {
 }): Promise<string> {
   const placed: string[] = [];
   try {
+    if (lstatSync(o.codexHome).isSymbolicLink()) throw new Error();
     for (const file of o.bundle.files) {
       const id = basename(file.path).slice(-"00000000-0000-0000-0000-000000000000.jsonl".length, -".jsonl".length);
-      const target = join(o.codexHome, ...file.path.split("/"));
+      const parts = file.path.split("/");
+      const target = join(o.codexHome, ...parts);
       if (!target.startsWith(join(o.codexHome, "sessions") + sep) || findRollout(o.codexHome, id)) throw new Error();
-      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      // Down from the home one folder at a time, creating what is missing and following no link.
+      let dir = o.codexHome;
+      for (const part of parts.slice(0, -1)) {
+        dir = join(dir, part);
+        try {
+          if (!lstatSync(dir).isDirectory()) throw new Error();
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+          mkdirSync(dir, { mode: 0o700 });
+        }
+      }
       writeFileSync(target, file.text, { flag: "wx", mode: 0o600 });
       placed.push(target);
     }

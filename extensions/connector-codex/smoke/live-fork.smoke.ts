@@ -9,15 +9,16 @@
  * resume id keeps its old refusal. The host consumes its one-shot artifact once and refuses one with the wrong mode or
  * revision. The fork lands in a fresh home under a new id, and its next turn reaches the model with
  * the source's whole history; the source rollout is unchanged. A home that already holds the thread
- * is refused and keeps nothing new. After the source takes another turn, its old revision no longer
- * captures. A fork of that fork carries both rollouts and keeps all three turns.
+ * is refused and keeps nothing new, and so is one whose sessions folder is a link. After the source
+ * takes another turn, its old revision no longer captures. A fork of that fork carries both
+ * rollouts and keeps all three turns.
  *
  * Run: COTAL_CODEX_FORK_BIN=/abs/path/to/codex tsx extensions/connector-codex/smoke/live-fork.smoke.ts
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -206,6 +207,14 @@ try {
   let again = "accepted";
   try { await forkApprovedCodexBundle({ codexHome: homes.b, bundle: taken!, bin: bin!, cwd, configOverrides: [] }); } catch (e) { again = (e as Error).message; }
   check("a home that already holds the thread is refused and keeps nothing new", again.includes("could not be forked") && JSON.stringify(sessionFiles(homes.b)) === before, again);
+
+  const linked = join(root, "linked"), outside = join(root, "outside");
+  mkdirSync(linked, { mode: 0o700 });
+  mkdirSync(outside, { mode: 0o700 });
+  symlinkSync(outside, join(linked, "sessions"));
+  let viaLink = "accepted";
+  try { await forkApprovedCodexBundle({ codexHome: linked, bundle: taken!, bin: bin!, cwd, configOverrides: [] }); } catch (e) { viaLink = (e as Error).message; }
+  check("a home whose sessions folder is a link is refused and nothing lands outside it", viaLink.includes("could not be forked") && readdirSync(outside).length === 0, viaLink);
 
   // After the source changes, its old revision no longer captures.
   check("the source's next turn completes", await a.turn(source, "ECHO:delta-012") === "completed");
