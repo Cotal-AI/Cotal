@@ -812,6 +812,14 @@ mode.
 | `TASK_<space>` | `cotal.<space>.svc.>` | WorkQueue | file storage, no Direct Get |
 | `EVP_<space>` | `cotal.<space>.evp.>` | Limits | file storage, no age limit and 1,000 per subject at creation, `discard=Old`, `allow_msg_ttl=false`, `allow_direct=true` |
 
+The proposed scoped binding (§15.22) adds `EVPOST_<space>`, capturing only
+`cotal.<space>.evpost.*.*`. Use file-backed Limits retention, discard old, the space's chat
+age and per-subject count, the two-minute duplicate window, one replica for the serialized
+emitter, no per-message TTL and no Direct Get. Do not configure a mirror, source, subject
+transform or automatic republish. Its live destination is not stored a second time. Ordinary
+setup neither creates this stream nor issues grants for it. In a scoped space a chat retention
+change must cover this source too; do not report the change applied if the limits differ.
+
 Ordinary space setup creates EVP, independently of whether a member may publish or read it.
 `allow_direct` is a stream setting, not a viewer grant. Stock setup does not enable isolated
 plugin channels. Its authority reads `plugin-channel-space` from the leader of the §13.7
@@ -10226,7 +10234,7 @@ return an unprojected governed record.
 | Presence and registry `STREAM.INFO` by subject filter | Withdraw. |
 | Chat `STREAM.INFO` | Withdraw. Return visible counts and join positions through `channels`. |
 | Event payload `STREAM.INFO` | Withdraw. |
-| Own-owner and concrete event channel and payload reads | Apply the Appendix B event-payload rows for the viewer's profile. Enforce by name, publisher and record form (§15.22). Use the trusted reader for retained records. |
+| Own-owner and concrete event channel and payload reads | Apply the separate Appendix B managed-post and payload rows for the viewer's profile. Enforce by name, publisher and record form (§15.22). Use the trusted reader for retained records. |
 | Channel patterns on the chat rail | Keep ordinary posts under matching names. Move managed event posts off this rail. Preserve eligible own-owner reads under §15.22. |
 | Isolated plugin channel live and retained reads | No governed EXT read is specified. Refuse an admission or switch that relies on one (§15.23). A legacy plugin name reads its CHAT original under the CHAT rules. |
 | Observer and admin channel membership feed | Project for the governed person or refuse to issue the profile. |
@@ -10452,17 +10460,62 @@ admitted under §15.11. The open owner decision supplies no such admission. A va
 foreign EVP names requires the same §15.11 count and encoded-length limits. On the chat rail,
 any such admitted pattern covers ordinary posts, including names of event shape. A
 person's session keeps its sender-bounded read of its own owner's ordinary posts under such
-names (§13.21). Its retained side is served under §15.23. This revision assigns neither a
-publish nor a live subscribe subject for the separate scoped event-post rail. Every scoped
-space needs both, including for future publishers. Apply §15.16's unconditional entry refusal;
-do not substitute CHAT, EVP or a private subject. A later binding must specify the subjects,
-sender and reader grants, retained source and durable handoff. Each must be implemented and
-verified before entry; a wire assignment alone is insufficient. Moving an event post to that
-rail preserves the channel's §4 delivery class,
-including its durable backstop for eligible members within retention. This does not turn a
-separate tool payload into a channel post.
+names (§13.21). Its retained side is served under §15.23.
 
-At a switch permitted by that later binding, keep publication on the new rail closed and order joins and leaves against the
+**Wire binding.** For `P = cotal.<space>` and the two concrete §2 tokens `O`, `A` of a managed
+publisher, the logical channel is `events.O.A`. Append the §5 multicast envelope to
+`P.evpost.O.A` on `EVPOST_<space>` (§8). Only the active authorized publisher of that alias
+gets that subject. Use its authenticated publisher interval below; reject a mismatched sender,
+channel, or form before presentation. The §13.19 public frame rules still exclude tool arguments,
+results and private views. An envelope label does not change an ordinary CHAT post, an EVP
+payload or an imported record into an event post.
+
+A live subscriber receives the checked public envelope on `P.evlive.O.A` as a native NATS
+subscription. No viewer subscribes to the append subject. Only the trusted delivery service
+publishes live envelopes. It validates the committed original and emits its envelope without
+the incoming reply subject, transport headers or consumer metadata. A rejected or duplicate
+append cannot create another original. Do not mirror raw ingress, a recovery probe, or a
+JetStream republish frame to viewers. Before sending, verify the publisher interval is still
+current and that every credential able to receive on that destination may read this original
+under its accepted entitlement and current policy. Order the send with credential and alias
+changes (§§15.5, 15.24). Prove this from effective admitted coverage; a snapshot of online
+subscribers is insufficient. Do not broadcast an old holder's backlog to the new holder's
+audience or replay missed live sends on a consumer restart. For at-most-once live presentation,
+record the live-send attempt against the original before sending; an uncertain attempt cannot
+be retried as live. This does not settle a durable obligation. If the service cannot establish
+or maintain this boundary, it cannot offer this live path.
+
+Preserve the §4 delivery class. The provisioner creates one explicit-ack pull durable `fanout`
+on EVPOST, filtered to `P.evpost.*.*`, before publication opens. Its initial start is the first
+sequence after the proved switch frontier; on restart bind the same durable. Never start a
+replacement at today's head over an unprocessed gap. For durable fan-out or an eligible mention,
+use the existing private INBOX and trusted per-member handoff (§8), with the original EVPOST
+incarnation, stream-wide sequence, form and authenticated publisher. Key copy retries by that
+original and the receiving lifecycle and obligation, not just a public message ID. Acknowledge
+the fan-out delivery only after settling every required copy or proving none is owed. Recovery
+of a durable copy uses §15.23 and never republishes it as a new live post. EVP payloads enter
+neither this fan-out nor its live destination.
+
+**Write-ahead recovery.** Before first send, freeze the source incarnation, concrete subject,
+publisher lifecycle, exact frame, message ID and expected last subject sequence with the existing
+§13.19 transaction. Share the append frontier only among threads writing that subject in that
+incarnation; the sibling payload keeps its own frontier. Pin the publish expectation to the
+named stream as well. A lost acknowledgment requires evidence for that original frame at its
+original position. A duplicate ID alone, a visible latest-history item, a timeout or a recreated
+stream of the same name is insufficient. Obtain bounds and recovery evidence through the trusted
+host without giving a publisher stream-wide inspection. Keep uncertain work pending and do not
+advance the source cursor until all required siblings settle.
+
+At cutover, settle old pending CHAT work on CHAT. If an append is proved rejected and unable to
+land, it still has not been delivered: resolve the outstanding source transaction under its old
+contract before switching, or refuse the switch. Never send the frozen frame to EVPOST, transfer
+a CHAT expectation there, or clear a WAL to make entry succeed. A restore must prove continuity
+of originals, publisher and membership intervals, pending transactions and consumer progress,
+and re-establish exclusive publishing and serving authority before reopening. Restored bytes or
+a native consumer name do not establish that authority. A registry-only restore has no event
+post bodies and cannot claim to have restored their outstanding delivery obligations.
+
+At a permitted switch, keep publication on the new rail closed and order joins and leaves against the
 cut. For every concrete or family durable membership open at that cut, including an offline
 member's, establish `join[S]` at the last stream-wide sequence assigned by the new event-post
 source incarnation `S` at the cut. Use zero only with proof that `S` has never assigned a
@@ -10529,8 +10582,8 @@ an event-shaped channel name on every stream holding channel records, including 
 channels and payloads. Fence existing consumers (§15.5). A row naming one ordinary channel with
 wildcards only at sender positions may stay within §15.4. The trusted history reader MUST serve
 retained channel and event reads on their original sources: CHAT for legacy posts (including
-plugin channel names), EVP for payloads, and the separate event-post source only after a later
-binding permits entry (§15.16). Apply this also for a governed person. Never infer or move an
+plugin channel names), EVP for payloads, and EVPOST for scoped managed posts after activation
+(§§15.16, 15.22). Apply this also for a governed person. Never infer or move an
 original's position from its logical name.
 
 At each enabling fence in §15.11 read the leader's `plugin-channel-space` key under §8 and
@@ -10827,7 +10880,27 @@ includes no EVP Direct Get, `STREAM.MSG.GET` or `$JS.ACK` permission.
 An isolated routing configuration must deny the bare reserved `ext` name and `ext.>` on the
 legacy CHAT publish and subscribe paths and the matching legacy history creates. Those denies
 in a low-level builder do not activate isolation or authorize a new EXT row.
-No scoped event-post publish or subscribe subject is assigned here (§15.22).
+
+**Managed event posts (§15.22).** Stock profiles have no rows for EVPOST. The following table
+specifies the rows after activation only. Here `S` is `EVPOST_<space>`, `F` is `P.evpost.*.*`,
+and `O.A` is one concrete authorized publisher alias. `P.evlive.<owner>.*` is permitted only
+where §§15.11, 15.18 and 15.24 admit that whole own-owner coverage. Never translate an ordinary
+chat subscription or an EVP filter mechanically into a live event-post subscription.
+
+| Holder | Publish | Subscribe or bind |
+| --- | --- | --- |
+| Managed agent | `P.evpost.O.A` for itself only if §15.22 permits `post`. No `P.evlive` publish. | `P.evlive.O.A` for each permitted live read, or the admitted own-owner pattern above. |
+| Interactive agent, observer or admin | None on either subject. | Only live rows allowed by the original profile ceiling and §15.22 for this viewer; no admin-wide row. |
+| Other member profiles | None. | None unless the profile already authorizes this form under §15.22. No elevation for a backend acting on behalf of a person. |
+| Trusted delivery service | `P.evlive.*.*` within this space; existing private §8 INBOX handoff rights. No public append. | Bind the provisioned consumer with `$JS.API.CONSUMER.INFO.S.fanout`, `$JS.API.CONSUMER.MSG.NEXT.S.fanout` and `$JS.ACK.S.fanout.>` publishes and its confined reply subscription. No viewer may bind it. |
+| Trusted history and recovery reader | `$JS.API.STREAM.INFO.S` and `$JS.API.STREAM.MSG.GET.S` for original-source inspection. | Only its own confined replies. Serve viewers through §15.23, never as an unchecked broker proxy. |
+
+Only the provisioner configures `S` and its `fanout` consumer with filter `F`. Treat any
+service holding several roles as holding their combined rights in the census. An emitter or
+viewer gets no EVPOST stream info, native history, direct reads, consumer management, fetch or
+acknowledgment rights. A publisher may receive the acknowledgment to its own append through
+its confined reply path. Fence permissions delegated by imports, remaps, old credentials or
+shared replies as well as explicit rows before accepting the binding.
 
 Backup, restore and stream provisioning are infrastructure operations, not viewer profiles or
 permission to serve payloads. Census them separately wherever a service can present content.
