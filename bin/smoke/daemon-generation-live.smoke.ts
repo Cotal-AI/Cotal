@@ -51,6 +51,10 @@ async function checkRetainedAppConnectors(): Promise<void> {
   const old = install("connector-cli", "0.192.0");
   const app = install("connector-app", "0.195.0");
   writeFileSync(join(app.runtime, "desktop-runtime.json"), "{}");
+  // Match a packaged app's Node permissions regardless of the CI runner's tool-cache mode.
+  const appNode = join(root, "app-node");
+  copyFileSync(process.execPath, appNode);
+  chmodSync(appNode, 0o700);
   mkdirSync(join(config, "cotal", "extensions"), { mode: 0o700 });
   const invoke = (node: string, entry: string) => {
     const child = spawnSync(node, [entry], { env: { ...process.env, XDG_CONFIG_HOME: config }, encoding: "utf8", timeout: 15_000 });
@@ -62,9 +66,17 @@ async function checkRetainedAppConnectors(): Promise<void> {
   assert.equal(invoke(process.execPath, app.entry), app.selection);
   const { retainedManagerRuntime } = await import("../daemon/manager-runtime-node.js");
   const launch = await retainedManagerRuntime(app.runtime, app.entry, app.entry, process.platform === "darwin", true, async (source, logicalEntry) => {
-    const worker = new Worker(join(repo, "bin/dist/daemon/manager-runtime-worker.js"), { execArgv: [], workerData: { home, source, logicalEntry } });
-    const [path] = await once(worker, "message") as [string];
-    return path;
+    const worker = pathToFileURL(join(repo, "bin/dist/daemon/manager-runtime-worker.js")).href;
+    const child = spawnSync(appNode, ["--input-type=module", "-e", `
+      import { once } from "node:events";
+      import { Worker } from "node:worker_threads";
+      const [url, data] = process.argv.slice(1);
+      const [path] = await once(new Worker(new URL(url), { execArgv: [], workerData: JSON.parse(data) }), "message");
+      console.log(path);
+    `, worker, JSON.stringify({ home, source, logicalEntry })], { encoding: "utf8", timeout: 30_000 });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+    return child.stdout.trim();
   });
   assert.ok(launch);
   assert.equal(invoke(launch.node, launch.entry), app.selection, "the retained hosted Manager uses the app's selected connector set");
