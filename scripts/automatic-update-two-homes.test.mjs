@@ -29,6 +29,10 @@ test('graph evidence requires selected-root and every old byte/link receipt', ()
   const rows = [['extensions/extensions.json', 'file', 'a'.repeat(64)], ['extensions/node_modules/core', 'link', '/old/core']];
   const graph = { canonical, oldRoot: canonical, logicalEntry, version, selectionPath: path, selectedRoot, selection: { v: 1, entry: logicalEntry, version, root: selectedRoot }, selected: structuredClone(rows), old: [{ path: canonical, before: structuredClone(rows), after: structuredClone(rows) }] };
   verifySelectedGraphs(graph, version);
+  const copy = join(dirname(path), 'cotal-fedcba9876543210');
+  verifySelectedGraphs({ ...graph, selectedRoot: copy, selection: { ...graph.selection, root: copy } }, version);
+  const escaped = join(dirname(dirname(path)), 'cotal-fedcba9876543210');
+  assert.throws(() => verifySelectedGraphs({ ...graph, selectedRoot: escaped, selection: { ...graph.selection, root: escaped } }, version), /record differs/);
   for (const key of ['selectedRoot', 'selection', 'selected', 'old', 'oldRoot', 'canonical', 'logicalEntry']) {
     const missing = structuredClone(graph); delete missing[key];
     assert.throws(() => verifySelectedGraphs(missing, version), key);
@@ -53,7 +57,11 @@ test('installed selector requires exact entry/version, private real directories 
     const save = value => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
     save(record);
     assert.equal(selectedConnectorRoot(canonical, entry, version, true), root);
-    for (const bad of [{ ...record, entry: '/wrong' }, { ...record, version: '0.166.0' }, { ...record, root: canonical }]) {
+    const copy = join(dirname(path), 'cotal-0123456789abcdef');
+    for (const name of ['seed', 'extensions']) mkdirSync(join(copy, name), { recursive: true, mode: 0o700 });
+    save({ ...record, root: copy });
+    assert.equal(selectedConnectorRoot(canonical, entry, version, true), copy);
+    for (const bad of [{ ...record, entry: '/wrong' }, { ...record, version: '0.166.0' }, { ...record, root: canonical }, { ...record, root: `${root}-short` }]) {
       save(bad); assert.throws(() => selectedConnectorRoot(canonical, entry, version, true), /invalid installed selection/);
     }
     save(record); chmodSync(path, 0o644);
