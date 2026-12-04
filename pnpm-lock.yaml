@@ -658,11 +658,11 @@ importers:
   implementations/browser-use:
     dependencies:
       '@nats-io/kv':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
       '@nats-io/transport-node':
-        specifier: 3.4.0
-        version: 3.4.0
+        specifier: 3.5.0
+        version: 3.5.0
     devDependencies:
       '@cotal-ai/auth':
         specifier: workspace:*

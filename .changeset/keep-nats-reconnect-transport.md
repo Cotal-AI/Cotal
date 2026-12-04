@@ -1,6 +1,7 @@
 ---
 "cotal-ai": patch
 "@cotal-ai/auth": patch
+"@cotal-ai/browser-use": patch
 "@cotal-ai/cli": patch
 "@cotal-ai/connector-claude-code": patch
 "@cotal-ai/connector-codex": patch
