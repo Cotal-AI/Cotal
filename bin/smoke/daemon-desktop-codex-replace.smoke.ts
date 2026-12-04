@@ -1,14 +1,17 @@
 /** The actual OpenAI installer writes the current Windows user's PATH. Run on a disposable runner. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { mkSecretDir } from "@cotal-ai/core";
 
 assert.equal(process.platform, "win32");
+assert.equal(process.env.GITHUB_ACTIONS, "true");
 assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
-const root = mkdtempSync(join(tmpdir(), "cotal-codex-replace-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-codex-replace-")));
+const daemonHome = join(root, "daemon");
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
 const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:(?:COTAL|CODEX)_|OS$)/i.test(key)));
 Object.assign(env, {
@@ -29,7 +32,7 @@ interface Frame {
 }
 
 async function request(replace?: true): Promise<Frame[]> {
-  const child = spawn(process.execPath, [cli, "daemon", "desktop"], { env, windowsHide: true });
+  const child = spawn(process.execPath, [cli, "daemon", "desktop", "--daemon-home", daemonHome], { env, windowsHide: true });
   child.stdin.end(JSON.stringify({ op: "agent-app-install", name: "codex", ...(replace ? { replace } : {}) }) + "\n");
   child.stderr.pipe(process.stderr);
   let output = "";
@@ -41,6 +44,8 @@ async function request(replace?: true): Promise<Frame[]> {
 }
 
 try {
+  mkSecretDir(root);
+  mkSecretDir(daemonHome);
   for (const dir of [env.HOME!, env.COTAL_HOME!, env.XDG_CONFIG_HOME!, env.APPDATA!, env.TEMP!, bin]) mkdirSync(dir, { recursive: true });
   // The installer identifies the older layout by its filenames; it does not run these files.
   writeFileSync(join(bin, "codex.exe"), "old Codex fixture");
