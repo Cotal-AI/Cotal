@@ -1,5 +1,9 @@
 # @cotal-ai/acp
 
+## 0.193.0
+
+No changes in this release.
+
 ## 0.192.0
 
 ### Patch Changes

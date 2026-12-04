@@ -1,5 +1,11 @@
 # @cotal-ai/tmux
 
+## 0.193.0
+
+### Patch Changes
+
+- eb26e45: Avoid a false pane-close warning when the last tmux seat exits cleanly and its server is gone. A close still reports an error if the recorded server is alive but unreachable.
+
 ## 0.192.0
 
 No changes in this release.
