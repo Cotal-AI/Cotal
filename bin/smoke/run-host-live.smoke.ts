@@ -20,8 +20,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { connect as connectSocket, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as deadline } from "node:timers/promises";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { workspaceSecretStore } from "@cotal-ai/workspace";
+import { holdRunScan } from "./_run-scan-hold.js";
 
 const home = mkdtempSync(join(tmpdir(), "cotal-runhost-home-"));
 for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
@@ -77,6 +79,15 @@ const until = async <T>(read: () => Promise<T | undefined>, ms: number): Promise
     await wait(200);
   }
 };
+const within = <T>(task: Promise<T>, ms: number, message: string): Promise<T> =>
+  Promise.race([task, deadline(ms, undefined, { ref: false }).then(() => { throw new Error(message); })]);
+async function waitForRunGate(call: (command: string, args: Record<string, unknown>) => Promise<ReplyT>): Promise<void> {
+  const missing = await until(async () => {
+    const reply = await call("run-resume", { runId: `run-${"0".repeat(32)}` });
+    return reply.error?.code === "unavailable" ? undefined : reply;
+  }, 15_000);
+  if (missing?.error?.code !== "not-found") throw new Error(`run gate did not open: ${JSON.stringify(missing)}`);
+}
 
 const PURE = 'const xs = [1, 2, 3];\nlog("doubled", xs.map((x) => x * 2));\n';
 const CHECKPOINT = 'const d = await checkpoint("approve", "Ship it?");\nlog("resolved", d.status);\n';
@@ -143,6 +154,7 @@ let mgr: InstanceType<typeof Manager> | undefined;
 let mgrB: InstanceType<typeof Manager> | undefined;
 let nc: Awaited<ReturnType<typeof connect>> | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
+let successorRelay: Awaited<ReturnType<typeof holdRunScan>> | undefined;
 try {
   await setupSpaceStreams({ servers: brokerA.servers, space: spaceA, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   recordMesh({ space: spaceA, server: brokerA.servers, root: wsA, mode: "auth", ts: new Date().toISOString() });
@@ -192,6 +204,7 @@ try {
     v?.journal.find((r): r is StepRow => r.kind === "step" && r.state === "pending" && r.asks === asks);
   const pendingStep = (v: RunStatusViewT | undefined, step: string): StepRow | undefined =>
     v?.journal.find((r): r is StepRow => r.kind === "step" && r.state === "pending" && r.step === step);
+  await waitForRunGate(call);
 
   console.log("A1. a program that does not validate is refused with the language's own records");
   {
@@ -706,20 +719,38 @@ try {
       Date.now() - deliveryBootAt > LEASE_TTL_MS && leaseRow !== undefined && delivery!.ep.ownsDeliveryLease(leaseRow.info),
       { sinceBootMs: Date.now() - deliveryBootAt, rowPresent: leaseRow !== undefined });
     const t0 = Date.now();
-    mgrB = new Manager({ space: spaceA, servers: brokerA.servers, runtime: "pty", workspaceRoot: wsA });
-    await mgrB.start();
-    const serviceB = await resolveService(nc, spaceA, "manager", caller, { deadlineMs: 10_000 });
-    // The successor serves at epoch 1; a currency read pinned at 0 would reject its every reply.
-    callB = async (command: string, args?: Record<string, unknown>): Promise<ReplyT> =>
-      (await invokeCommand(nc!, spaceA, serviceB, command, args, {
-        deadlineMs: 30_000, currentEpoch: async () => serviceB.responder.epoch,
-        ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}),
-      })).reply;
+    const relay = successorRelay = await holdRunScan(brokerA.servers, spaceA);
+    mgrB = new Manager({ space: spaceA, servers: relay.servers, runtime: "pty", workspaceRoot: wsA });
+    // The hosted command emits manager-ready when this promise returns.
+    const ready = mgrB.start().then(() => performance.now());
+    void ready.catch(() => {});
+    try {
+      const scan = await within(relay.held, 15_000, "boot inventory read did not reach the relay");
+      const readyWhileHeld = await Promise.race([ready, wait(1_000).then(() => undefined)]);
+      const serviceB = await resolveService(nc, spaceA, "manager", caller, { deadlineMs: 10_000 });
+      callB = async (command: string, args?: Record<string, unknown>): Promise<ReplyT> =>
+        (await invokeCommand(nc!, spaceA, serviceB, command, args, {
+          deadlineMs: 30_000, currentEpoch: async () => serviceB.responder.epoch,
+          ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}),
+        })).reply;
+      const early = await callB("run-start", { source: PURE });
+      const earlyResume = await callB("run-resume", { runId });
+      const releasedAt = performance.now();
+      relay.release();
+      const readyAt = await ready;
+      console.log(`  scan held ${Math.round(releasedAt - scan.at)}ms; start returned ${Math.round(readyAt - scan.at)}ms after inventory reached relay (${Math.round(readyAt - releasedAt)}ms from release)`);
+      c("Manager.start returns while the predecessor scan is still held", readyWhileHeld !== undefined && readyAt < releasedAt);
+      c("run-start and run-resume are refused at the boot gate while the scan is held",
+        [early, earlyResume].every((reply) => !reply.ok && reply.error?.code === "unavailable" && reply.error.message.includes("still taking back")), { early, earlyResume });
+    } finally { relay.release(); }
+    await waitForRunGate(callB);
     const taken = await until(async () => { const v = await statusB(runId); return v?.status?.epoch === 3 ? v : undefined; }, 15_000);
     c("the successor takes the parked run back beyond an unnoted activation: epoch 3, the pause still open",
       taken?.status?.epoch === 3 && stateOf(taken) === "running" && pending(taken, "Ship it?") !== undefined, { status: taken?.status, ms: Date.now() - t0 });
     const busy = await callB("run-resume", { runId });
     c("and holds it: a resume is a conflict on the successor too", busy.ok === false && busy.error?.code === "conflict", busy.error);
+    const fresh = await callB("run-start", { source: PURE });
+    c("run-start is accepted after reconcile returns", fresh.ok === true, fresh);
     const activations = (taken?.journal ?? []).filter((row): row is Extract<RunJournalRowT, { kind: "activation" }> => row.kind === "activation");
     const holders = activations.map((row) => row.holder);
     c("each attempt activated under ITS OWN holder id (the manager's id plus the takeover id), so no two attempts share the tuple the barrier admits as one process",
@@ -746,6 +777,28 @@ try {
     const revokedId = await startPaused("revoked-on-retry.cotal.js");
     await mgrB.stop({ withAgents: true });
     mgrB = undefined;
+    await successorRelay?.close();
+    successorRelay = undefined;
+    const stopRelay = await holdRunScan(brokerA.servers, spaceA);
+    try {
+      const stoppingManager = mgrB = new Manager({ space: spaceA, servers: stopRelay.servers, runtime: "pty", workspaceRoot: wsA });
+      const ready = stoppingManager.start();
+      void ready.catch(() => {});
+      const { closed } = await within(stopRelay.held, 15_000, "stop fixture did not reach the inventory read");
+      await within(ready, 3_000, "Manager readiness was held up by the stop fixture's inventory read");
+      const reader = await connect({ servers: brokerA.servers, ...standaloneConnectOpts({
+        creds: await mintCreds(auth, newIdentity(), "run-operator", { runOperator: { endpoint: "manager", runId, takeoverId: newTakeoverId() } }), tls: false,
+      }), maxReconnectAttempts: 0 });
+      const stoppingAt = performance.now();
+      try {
+        const stopped = stoppingManager.stop({ withAgents: true });
+        await within(Promise.all([closed, stopped]), 4_000, "Manager stop did not close the held inventory connection");
+        console.log(`  stopped with inventory withheld in ${Math.round(performance.now() - stoppingAt)}ms`);
+        const record = await readRunRecord(await openRecordsBucket(reader, spaceA), "manager", runId);
+        c("stop closes the held scan and returns without taking back a run", record?.status?.value.epoch === 1 && record.status.value.state === "running", record?.status);
+      } finally { await reader.close(); }
+      mgrB = undefined;
+    } finally { await stopRelay.close(); }
     const logs: string[] = [];
     const sockets = new Set<Socket>();
     let droppedJwt: string | undefined;
@@ -837,6 +890,7 @@ try {
       deadlineMs: 30_000, currentEpoch: async () => serviceB.responder.epoch,
       ...(command === "run-answer" ? { target: { mode: "self" as const } } : {}),
     })).reply;
+    await waitForRunGate(callB);
   }
   console.log("A6. the boot gate: no start or resume is served until the reconcile has taken back the predecessor's runs");
   {
@@ -1310,6 +1364,7 @@ try {
 try { await nc?.drain(); } catch { /* teardown */ }
 try { await mgr?.stop({ withAgents: true }); } catch { /* teardown */ }
 try { await delivery?.stop(); } catch { /* teardown */ }
+await successorRelay?.close();
 {
   // An unverifiable seat is a failure here, never an exit: the cell cannot claim a clean teardown
   // for a process whose identity it could not check.
@@ -1325,7 +1380,7 @@ try { await delivery?.stop(); } catch { /* teardown */ }
   if (stillUp.running.length) console.log(`  ! seat processes still running after SIGKILL: ${stillUp.running.join(", ")}`);
 }
 
-const EXPECTED_CELLS = 118;
+const EXPECTED_CELLS = 122;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;
