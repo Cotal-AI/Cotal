@@ -1,74 +1,22 @@
 import { createHash, randomBytes } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { accessSync, chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { executionIdentity } from "./execution-identity.js";
-import { acquireLock, inspectLock, processStartToken } from "./advisory-lock.js";
+import { acquireLock, acquireLockAsync, inspectLock } from "./advisory-lock.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { assertExtensionPrefixIdle, claimExtensionMutationLock } from "./extension-mutation.js";
-import { claimLocalLaunchClosure, claimUpdateClosureAccess, installationWriter, liveUpdateClosureOwner } from "./update-closure.js";
+import { claimLocalLaunchClosure, claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWriter, liveUpdateClosureOwner } from "./update-closure.js";
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
 import { comparePeerVersions } from "./import-diagnosis.js";
 import { connectorProcessHolds } from "./connector-process-holds.js";
-import { probeLiveness } from "./liveness.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
 import { CommandFailure } from "./output.js";
 import { restoreManifestAccess } from "./manifest-access.js";
 // extensions.js imports this module too; both only call each other's functions at run time, never while loading.
 import { CorruptExtensionsManifestError, parseExtensionsManifestBytes } from "./extensions.js";
 import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
-import { nativeWin32CreationToken, readWindowsBinding, windowsHolderEvidence } from "./win32-process.js";
-
-interface ConnectorHolder {
-  v: 1;
-  manager: string;
-  agent: string;
-  custody?: { pid: number; start: string; boot: string };
-  /** The connector copy the holding process loaded from. Older holders omit it and keep every copy in their set. */
-  root?: string;
-}
-
-/** The current boot, so a holder from an earlier boot is known dead. Linux reads its boot id; macOS has a boot
- *  session id. Neither changes while a process lives, so it is read once. Elsewhere nothing is known. */
-let bootRead: { value: string | undefined } | undefined;
-function bootIdentity(): string | undefined {
-  if (process.platform === "win32") {
-    try { return String(readWindowsBinding(binding => binding.bootId(), null)); }
-    catch { return undefined; }
-  }
-  if (bootRead) return bootRead.value;
-  let value: string | undefined;
-  try {
-    value = process.platform === "darwin"
-      ? execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2000 }).trim() || undefined
-      : readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined;
-  } catch { value = undefined; }
-  bootRead = { value };
-  return value;
-}
-
-function holderStart(pid: number): string | undefined {
-  if (process.platform !== "win32") return processStartToken(pid);
-  try { return nativeWin32CreationToken(pid); }
-  catch { return undefined; }
-}
-
-function holderDead(holder: ConnectorHolder): boolean {
-  const c = holder.custody;
-  if (!c || !Number.isSafeInteger(c.pid) || c.pid <= 0 || typeof c.start !== "string" || !c.start || typeof c.boot !== "string" || !c.boot) return false;
-  if (process.platform === "win32") {
-    if (!/^(?:0|[1-9]\d{0,9})$/.test(c.boot) || Number(c.boot) > 0xffffffff || !/^[1-9]\d{0,19}$/.test(c.start) || BigInt(c.start) > 0xffffffffffffffffn) return false;
-    try {
-      const { boot, start, exited } = windowsHolderEvidence(c.pid);
-      return !!start && (String(boot) !== c.boot || start !== c.start || exited);
-    } catch { return false; }
-  }
-  const boot = bootIdentity();
-  const start = processStartToken(c.pid);
-  return (boot !== undefined && boot !== c.boot) || probeLiveness(c.pid) === "dead" ||
-    (boot === c.boot && start !== undefined && start !== c.start);
-}
+import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
 
 /** Every live or unproven holder in a set, as the copy it pins. `undefined` pins every copy: a holder with no
  *  copy recorded, an unreadable holder, or a set from before holders were recorded. */
@@ -99,28 +47,44 @@ function setHasHolders(path: string, unpublished = false): boolean {
 }
 
 /** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. */
-export function retainConnectorSeat(manager: string, agent: string, localLaunch = false): { active: boolean; launched(pid?: number): void; ended(): void } {
+export function retainConnectorSeat(manager: string, agent: string, localLaunch = false): SeatHolder {
   const pinned = windowsPin();
   const id = pinned ? undefined : identity();
-  if (!pinned && (!id || currentConfig(id) === undefined)) return { active: false, launched() {}, ended() {} };
+  if (!pinned && (!id || currentConfig(id) === undefined)) return inactiveSeatHolder;
   const release = localLaunch ? claimLocalLaunchClosure() : claimUpdateClosureAccess();
-  let file: string;
-  const holder: ConnectorHolder = { v: 1, manager, agent };
   try {
-    if (localLaunch && id && currentConfig(id) === undefined) return { active: false, launched() {}, ended() {} };
-    // The seat launches from the copy this process loaded its connectors from, or the selected one if it has
+    if (localLaunch && id && currentConfig(id) === undefined) return inactiveSeatHolder;
     const set = pinned ? dirname(pinned.root) : id!.path;
-    file = withSetPin({ path: set }, () => {
-      const root = pinned?.root ?? (id && (pinnedRoot(id) ?? currentConfig(id)));
-      if (root !== undefined) holder.root = root;
-      const directory = join(set, "holders");
-      mkdirSync(directory, { mode: 0o700, recursive: true });
-      ownedAncestors(directory);
-      const path = join(directory, `${randomBytes(16).toString("hex")}.json`);
-      writeFileSync(path, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
-      return path;
-    });
+    return withSetPin({ path: set }, () => recordSeatHolder(set, pinned?.root ?? (id && (pinnedRoot(id) ?? currentConfig(id))), manager, agent));
   } finally { release(); }
+}
+
+/** Use the same closure and set pin on a live event loop. */
+export async function retainConnectorSeatAsync(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
+  if (!windowsPin() && !identity()) return inactiveSeatHolder;
+  const release = await claimUpdateClosureAccessAsync(localLaunch);
+  try {
+    const pinned = windowsPin();
+    const id = pinned ? undefined : identity();
+    if (!pinned && (!id || currentConfig(id) === undefined)) return inactiveSeatHolder;
+    const set = pinned ? dirname(pinned.root) : id!.path;
+    ownedAncestors(set);
+    const pin = await acquireLockAsync(connectorSetLockPath(set, ".connector-pin.lock"), SET_PIN_OPTIONS);
+    try { return recordSeatHolder(set, pinned?.root ?? (id && (pinnedRoot(id) ?? currentConfig(id))), manager, agent); }
+    finally { pin.release(); }
+  } finally { release(); }
+}
+
+type SeatHolder = { active: boolean; launched(pid?: number): void; ended(): void };
+const inactiveSeatHolder: SeatHolder = Object.freeze({ active: false, launched() {}, ended() {} });
+
+function recordSeatHolder(set: string, root: string | undefined, manager: string, agent: string): SeatHolder {
+  const holder: ConnectorHolder = { v: 1, manager, agent, ...(root !== undefined ? { root } : {}) };
+  const directory = join(set, "holders");
+  mkdirSync(directory, { mode: 0o700, recursive: true });
+  ownedAncestors(directory);
+  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
+  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
   return {
     active: true,
     launched(pid) {
@@ -195,10 +159,12 @@ function inspectConnectorSetLock(set: string, name: ConnectorSetLock) {
   return inspectLock(connectorSetLockPath(set, name));
 }
 
+const SET_PIN_OPTIONS = { label: "a connector copy pin", waitMs: 60_000 };
+
 function withSetPin<T>(id: { path: string }, body: () => T): T {
   // Only for a set that exists (a selection was read from it): the lock never creates the set.
   ownedAncestors(id.path);
-  const lock = acquireLock(connectorSetLockPath(id.path, ".connector-pin.lock"), { label: "a connector copy pin", waitMs: 60_000 });
+  const lock = acquireLock(connectorSetLockPath(id.path, ".connector-pin.lock"), SET_PIN_OPTIONS);
   try { return body(); } finally { lock.release(); }
 }
 

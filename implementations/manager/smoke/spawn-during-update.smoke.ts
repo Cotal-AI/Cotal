@@ -5,8 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { DEV_OWNER, epCall, isReachable, mintLifecycleUid, newIdentity, registry } from "@cotal-ai/core";
-import { SMOKE_BROKER_TOKEN, awaitBrokerReady, freePort, killAndAwaitExit, skipSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { DEV_OWNER, epCall, isReachable, mintLifecycleUid, newIdentity, registry, type Connector } from "@cotal-ai/core";
+import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, freePort, killAndAwaitExit, skipSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { extensionsDir, inspectLock, readUpdateRecovery, recordMesh, retainConnectorConfig, saveExtensionsManifest } from "@cotal-ai/workspace";
 import { connect } from "@nats-io/transport-node";
 import { Manager } from "../src/manager.js";
@@ -41,7 +41,8 @@ assert.match(retainConnectorConfig(), /\/installs\/.*\/sets\//);
 function holdUpdate() {
   const workspace = import.meta.resolve("@cotal-ai/workspace");
   return spawn(process.execPath, ["--input-type=module", "-e", `
-    import { writeFileSync } from 'node:fs';
+    import assert from 'node:assert/strict';
+    import { existsSync, writeFileSync } from 'node:fs';
     import { setTimeout as delay } from 'node:timers/promises';
     import { claimUpdateClosureAccess, clearUpdateRecovery, updateClosureOwner, writeUpdateRecovery } from ${JSON.stringify(workspace)};
     const release = claimUpdateClosureAccess();
@@ -50,8 +51,8 @@ function holdUpdate() {
         phase: 'replacing', reason: 'smoke update holder', owner: updateClosureOwner() });
       writeFileSync(${JSON.stringify(holdStarted)}, 'held');
       await delay(${holdMs});
-      clearUpdateRecovery();
-    } finally { release(); }
+      assert.equal(existsSync(${JSON.stringify(seatStarted)}), false, 'the seat launched while the installation lock was held');
+    } finally { clearUpdateRecovery(); release(); }
   `], { stdio: ["ignore", "ignore", "inherit"], timeout: 15_000, killSignal: "SIGKILL" });
 }
 
@@ -60,10 +61,12 @@ const servers = `nats://127.0.0.1:${port}`;
 const broker = spawn(process.env.NATS_SERVER_BIN ?? "nats-server", ["-a", "127.0.0.1", "-p", String(port), "-js", "-sd", join(root, "js")], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(broker, root);
 const manager = new Manager({ space, servers, workspaceRoot: root, runtime: "pty" });
-registry.register({
+const connector: Connector = {
   kind: "connector", name: "update-smoke", requires: ["node"],
+  waitsForOperator: () => "a fixture prompt",
   buildLaunch: () => ({ command: process.execPath, args: ["-e", `require('node:fs').writeFileSync(${JSON.stringify(seatStarted)}, 'launched'); setInterval(() => {}, 1000);`] }),
-});
+};
+registry.register(connector);
 mkdirSync(join(root, ".cotal", "agents"), { recursive: true, mode: 0o700 });
 writeFileSync(join(root, ".cotal", "agents", "probe.md"), "---\nname: probe\nagent: update-smoke\n---\n");
 
@@ -112,6 +115,7 @@ try {
   recordMesh({ space, server: servers, root, mode: "open", ts: new Date().toISOString() });
   await manager.start();
   await proveManagerResponds();
+  emitSentinel({ passed: 1, failed: 0 });
 } finally {
   try { await manager.stop({ withAgents: true }); }
   finally { await releaseBroker(); }
