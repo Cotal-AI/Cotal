@@ -525,7 +525,10 @@ for (const level of ["regular", "minimal"]) {
   });
   const commands = r.sent.filter((body) => body.event === "command");
   check(`a seed child failed before removal at ${level}`, r.status === 1 && r.stderr.includes("failed to seed connector") && r.stderr.includes("npm install failed: fixture npm failure"), shown(r));
-  check(`only the operator's command reports at ${level}`, commands.length === 1 && commands[0]?.command === "ext" && commands[0]?.exitCode === 1 && commands[0]?.outcome === "error" && (level === "minimal" ? sameKeys(commands[0], MINIMAL) : commands[0]?.subcommand === "remove"), commands.map((body) => body.subcommand));
+  check(`only the operator's command reports at ${level}, with the seed refusal's class`, commands.length === 1 && commands[0]?.command === "ext" && commands[0]?.exitCode === 1
+    && commands[0]?.outcome === "refused"
+    && (level === "minimal" ? sameKeys(commands[0], MINIMAL) : commands[0]?.subcommand === "remove" && commands[0]?.errorCode === "DEPENDENCY_UNAVAILABLE"),
+  commands.map((body) => ({ sub: body.subcommand, outcome: body.outcome, code: body.errorCode })));
   check(`the seed child sends no install event at ${level}`, r.sent.filter((body) => body.event === "install").length === (level === "regular" ? 1 : 0));
 }
 
