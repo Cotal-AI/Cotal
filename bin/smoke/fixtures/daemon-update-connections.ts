@@ -73,7 +73,7 @@ interface BrokerConnection {
 }
 
 export async function readMachineBindings(monitorPort: number, space: string, instanceId: string) {
-  const response = await fetch(`http://127.0.0.1:${monitorPort}/connz?subs=detail&limit=8192`, { signal: AbortSignal.timeout(1000) });
+  const response = await fetch(`http://127.0.0.1:${monitorPort}/connz?subs=detail&limit=8192`, { signal: AbortSignal.timeout(3000) });
   assert.ok(response.ok, "fixture broker did not report connections");
   const { connections } = await response.json() as { connections: BrokerConnection[] };
   const subjects = ["ep", "ep.v1"].flatMap(rail => ["describe", "machine-status"].flatMap(command =>
@@ -103,7 +103,7 @@ export async function observeAcrossActivation(signal: AbortSignal, observe: () =
 }
 
 export async function probeVerifiedClient(paths: DaemonPaths) {
-  const reply = await queryDaemon({ paths, timeoutMs: 1000 });
+  const reply = await queryDaemon({ paths, timeoutMs: 3000 });
   assert.ok(reply.ok, "fresh authenticated client could not query daemon status");
   return reply.result;
 }

@@ -6491,11 +6491,14 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               assert.equal(code, 0, `occupied cotal update --self must succeed without stopping agents or asking for consent: ${output.trim()}`);
               assert.doesNotMatch(output, /stop (?:these |the )?(?:running )?agents|waiting for (?:1|\d+) seat/i);
               if (!occupiedBridgeRepro) assert.doesNotMatch(output, /activation deferred/i);
-             } else {
-               const installB = npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
-               if (retainedRenewal && renewalGate) await Promise.all([installB, Promise.race([renewalGate.entered, sleep(55_000).then(() => { throw new Error("fixture did not observe machine credential renewal"); })])]);
-               else await installB;
-             }
+             } else if (retainedRenewal && renewalGate) {
+               const staged = join(globalPrefix, "lib/node_modules", ".renewal-fixture-staged");
+               const installed = dirname(dirname(cliEntry));
+               cpSync(join(upgradeFixture!, "hoisted-fix2-0.151.3"), staged, { recursive: true, verbatimSymlinks: true });
+               await Promise.race([renewalGate.entered, sleep(55_000).then(() => { throw new Error("fixture did not observe machine credential renewal"); })]);
+               renameSync(installed, `${staged}-previous`);
+               renameSync(staged, installed);
+             } else await npmRun(["install", "-g", "--prefix", globalPrefix, "--ignore-scripts", join(upgradeFixture!, "cotal-ai-0.151.3.tgz")]);
             if (retainedNativeIdentity) {
               try {
                 await sleep(12_000);
