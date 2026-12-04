@@ -42,7 +42,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { processStatFields, processStartToken } from "@cotal-ai/seat";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
@@ -52,6 +52,7 @@ import {
   DEV_OWNER,
   createSpaceAuth,
   credRowKey,
+  discardLaunchArtifacts,
   epAuthBucket,
   issuedUserCaller,
   invokeCommand,
@@ -75,8 +76,12 @@ import "../../../extensions/connector-claude-code/dist/index.js";
 import {
   SEAT_CAP_UNLIMITED,
   authDir,
+  clearUpdateRecovery,
+  readUpdateRecovery,
+  retainConnectorConfig,
   saveSpaceAuth,
   workspaceSecretStore,
+  writeUpdateRecovery,
 } from "@cotal-ai/workspace";
 import { mintControlInstrument } from "../../../packages/workspace/src/connect.js";
 import { askManager } from "../../../packages/workspace/src/control/manager.js";
@@ -259,6 +264,137 @@ function configurePiHome(homeDir: string, configDir: string, providerUrl: string
       },
     },
   }, null, 2));
+}
+
+async function checkWakeRefusals(manager: Manager, peer: CotalEndpoint, workspace: string, space: string): Promise<void> {
+  const identity = Symbol.for("cotal.execution.identity");
+  const original = Object.getOwnPropertyDescriptor(globalThis, identity);
+  const install = realpathSync(mkdtempSync(join(scratch, "installed-")));
+  const entry = join(install, "dist", "cotal.js");
+  mkdirSync(dirname(entry));
+  writeFileSync(entry, "");
+  writeFileSync(join(install, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.1.0", bin: { cotal: "./dist/cotal.js" } }));
+  // Checkout launches have no retained copy. Publish a selection so the real holder path runs.
+  Object.defineProperty(globalThis, identity, {
+    value: Object.freeze({ logicalEntry: entry, loadedEntry: entry }), configurable: true,
+  });
+  try {
+    const holders = join(dirname(retainConnectorConfig()), "holders");
+    const invalidArtifact = join(workspace, "not-an-artifact");
+    const cases = [
+      { cell: "23", name: "holder-refusal", cause: "an interrupted update needs restoration; run `cotal update --self`" },
+      { cell: "24", name: "pty-refusal", cause: "startup confirmation prompt is empty after ANSI and whitespace normalization", confirm: " \t" },
+      { cell: "25", name: "artifact-refusal", cause: `refusing to remove launch artifact ${invalidArtifact}: not a cotal-* directory directly under ${resolve(tmpdir())}`, invalidArtifact },
+    ];
+    for (const test of cases) await checkWakeRefusal(manager, peer, workspace, space, holders, test);
+  } finally {
+    if (original) Object.defineProperty(globalThis, identity, original);
+    else Reflect.deleteProperty(globalThis, identity);
+  }
+}
+
+type WakeRefusalCase = { cell: string; name: string; cause: string; confirm?: string; invalidArtifact?: string };
+
+function seatHolders(holders: string, name: string): number {
+  return readdirSync(holders).filter((file) => JSON.parse(readFileSync(join(holders, file), "utf8")).agent === name).length;
+}
+
+async function checkWakeRefusal(manager: Manager, peer: CotalEndpoint, workspace: string, space: string, holders: string, test: WakeRefusalCase): Promise<void> {
+  const { cell, name, cause } = test;
+  writePersona(workspace, name);
+  const spawned = await manager.startAgent({ name, agent: "pi", model: "mock/gpt-6.2-sol", events: false });
+  assert.ok(spawned.ok, JSON.stringify(spawned));
+  const roster = () => peer.getRoster().find((p) => p.card.name === name);
+  assert.ok(await until(() => roster()?.status === "idle", 20_000), `${name} never became idle`);
+  const handle = manager["agents"].get(name)!.handle;
+  const readRecord = () => readSeatRecord(workspace, space, name);
+  const slept = await manager.sleep(name);
+  assert.ok(slept.ok, JSON.stringify(slept));
+  assert.ok(await until(() => seatHolders(holders, name) === 0, 10_000), `${name}'s original process holder did not clear`);
+  const before = await until(() => {
+    const row = roster();
+    return row?.status === "asleep" && row;
+  }, 10_000);
+  assert.ok(before, `${name} never appeared asleep`);
+  const failWake = () => refuseWake(manager, workspace, holders, test);
+  const first = await failWake();
+  const record = readRecord();
+  const peerAsleep = await until(() => {
+    const row = roster();
+    return row?.status === "asleep" && row.ts > before.ts;
+  }, 10_000);
+  const slot = await manager["readStaticReconcileSlot"](name);
+  const holdersAfter = seatHolders(holders, name);
+  const reservedLaunches = manager["pendingWork"]().reservedLaunches;
+  const released = holdersAfter === 0 && reservedLaunches === 0 && slot?.phase === "active" && slot.runtime === undefined;
+  const noProcess = handle.status() === "exited" && !manager["agents"].has(name) &&
+    record?.version === "cotal-seat-record/v2" && record.wakeProcess === undefined && !first.launched;
+  const exactReply = !first.reply.ok && first.reply.code === "DEPENDENCY_UNAVAILABLE" &&
+    first.reply.outcome === "not-executed" && first.reply.error === `${name}'s wake did not start; ${name} is still asleep and can be woken again: ${cause}`;
+  check(`Cell ${cell}a: ${name} replies with a proved refusal, restores asleep presence and gives back the launch reservation`,
+    exactReply && record?.state === "asleep" && peerAsleep && released && noProcess && first.reachedSource && first.artifactsClean !== false,
+    { ...first, state: record?.state, renewedPeerAsleep: Boolean(peerAsleep), holdersAfter, reservedLaunches, slotPhase: slot?.phase, slotRuntime: slot?.runtime, noProcess });
+
+  const retryWake = await manager.wake(name);
+  const retryState = readRecord()?.state;
+  check(`Cell ${cell}b: ${name} can wake on the second attempt`,
+    retryWake.ok && retryState === "live" && manager["agents"].get(name)?.handle.status() === "running",
+    { retryWake, state: retryState });
+
+  // Stop directly from the failed start, including when the preceding retry was refused.
+  const sleptAgain = retryWake.ok ? await manager.sleep(name) : undefined;
+  if (sleptAgain?.ok) await until(() => seatHolders(holders, name) === 0, 10_000);
+  const beforeStop = sleptAgain?.ok ? await failWake() : first;
+  const stopped = await manager["opStop"]({ name }, "operator", true);
+  check(`Cell ${cell}c: ${name} can stop directly after a refused start`,
+    sleptAgain?.ok && beforeStop.reachedSource && beforeStop.reply.outcome === "not-executed" &&
+    stopped.ok && !manager["agents"].has(name) && readRecord() === undefined,
+    { sleptAgain, beforeStop, stopped, state: readRecord()?.state });
+}
+
+async function refuseWake(manager: Manager, workspace: string, holders: string, test: WakeRefusalCase) {
+  const connector = registry.resolve<Connector>("connector", "pi");
+  const buildLaunch = connector.buildLaunch;
+  const runtime = manager["runtimeFor"]("pty");
+  const spawn = runtime.spawn;
+  const holderRefusal = test.confirm === undefined && test.invalidArtifact === undefined;
+  assert.equal(readUpdateRecovery(), undefined);
+  const marker = join(workspace, `${test.name}-started`);
+  let artifacts: readonly string[] | undefined;
+  let holdersAtSpawn: number | undefined;
+  try {
+    connector.buildLaunch = function (opts) {
+      const spec = buildLaunch.call(this, opts);
+      if (opts.name !== test.name || opts.validateOnly) return spec;
+      artifacts = spec.artifacts;
+      if (holderRefusal) {
+        // Stage a real unfinished update after launch planning. The next closure claim is the seat holder's.
+        writeUpdateRecovery({ previous: "0.1.0", target: "0.1.1", installed: "0.1.0", phase: "paused", reason: "smoke" });
+      }
+      return {
+        ...spec, confirm: test.confirm,
+        artifacts: test.invalidArtifact === undefined ? spec.artifacts : [...spec.artifacts ?? [], test.invalidArtifact],
+        command: process.execPath,
+        args: ["-e", `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started')`],
+      };
+    };
+    runtime.spawn = function (name, spec, cwd, reference) {
+      if (name === test.name) holdersAtSpawn = seatHolders(holders, name);
+      return spawn.call(this, name, spec, cwd, reference);
+    };
+    const reply = await manager.wake(test.name);
+    return {
+      reply, holdersAtSpawn, launched: existsSync(marker),
+      reachedSource: Boolean(artifacts?.length) && (holderRefusal ? holdersAtSpawn === undefined : holdersAtSpawn === 1),
+      // Reclaim rejects the entire malformed list before it can touch any directory.
+      artifactsClean: test.invalidArtifact === undefined ? !artifacts?.some(existsSync) : undefined,
+    };
+  } finally {
+    runtime.spawn = spawn;
+    connector.buildLaunch = buildLaunch;
+    if (holderRefusal) clearUpdateRecovery();
+    discardLaunchArtifacts(artifacts);
+  }
 }
 
 function findPiSessionFile(homeDir: string, sessionId: string): string | undefined {
@@ -987,6 +1123,8 @@ try {
       }
     }
 
+    await checkWakeRefusals(mgr, peerA, staticWs, staticSpace);
+
     // --- Cell 5 & Cell 20: Sleep, stop Manager (and expire static seat credential for expired-cred-seat), restart Manager, wake both ---
     const expSpawn = await mgr.startAgent({ name: "expired-cred-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     check("Cell 20a: expired-cred-seat spawns on static mesh", expSpawn.ok, expSpawn);
@@ -1476,8 +1614,8 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-// 55 before cell 22, plus 22a, 22b, 22c, 22d, 22e, 22f, 22g, 22h, 22i.
-const EXPECTED_CHECKS = 64;
+// 55 baseline + 22a–22i + three checks each for holder, PTY confirmation and artifact refusal (23–25).
+const EXPECTED_CHECKS = 73;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
