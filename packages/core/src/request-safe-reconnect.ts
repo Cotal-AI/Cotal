@@ -13,8 +13,8 @@ interface ReconnectOptions {
   deadline?: number;
   /** Fail this refresh as soon as the broker rejects the new credential. */
   failOnAuthError?: boolean;
-  /** Called in the same turn immediately before the native reconnect. */
-  beforeReconnect?: () => void;
+  /** Called immediately before native reconnect, after new requests are gated. */
+  beforeReconnect?: () => void | Promise<void>;
   /** Check the new bind before releasing waiting requests. Only the proof may send during this check. */
   afterReconnect?: (signal: AbortSignal) => Promise<void>;
 }
@@ -95,7 +95,8 @@ async function reconnectOnce(nc: NatsConnection, additionalPending: () => number
       proofAbort.abort();
       failed(new Error("credential reconnect: native readiness exceeded 5000ms; new requests were not sent"));
     }, remaining);
-    options.beforeReconnect?.();
+    const preparation = options.beforeReconnect?.();
+    if (preparation) await Promise.race([preparation, gate]);
     await nc.reconnect();
     await gate;
   } catch (error) {
