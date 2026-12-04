@@ -43,6 +43,8 @@ try {
   const started = Date.now();
   const reply = await Promise.race([queryDaemon({ paths }), delay(500).then(() => { throw new Error("client status blocked while native ownership check is running"); })]);
   assert.ok(reply.ok && reply.result?.state === "ready", "actual bundled client reads ready daemon during native check");
+  assert.match(reply.result.runtimeNotice ?? "", /dependencies outside the Cotal package.*restarts the service and its hosted Managers/);
+  assert.ok(!("hostedHandoff" in reply.result));
   assert.equal(reply.result.update?.automatic, true, "default automatic updates remain on during native verification");
   assert.equal(reply.result.update?.lastResult, "verifying native service ownership");
   const settings = join(home, "update-settings.json");
