@@ -52,6 +52,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import {
   CotalEndpoint,
   DEV_OWNER,
+  RetainedRootExpiryUnavailableError,
   createSpaceAuth,
   credRowKey,
   dmDurable,
@@ -1593,10 +1594,10 @@ try {
           assertLocalExpiryRefusal("missing service info", await sleepLocally(), 2);
           assert.ok(localValidation);
           const providerRefusal = await authPkg.cotalAuthProvider.validateRetainedAgent(localValidation).then(
-            () => undefined, (error: Error) => error.message,
+            () => undefined, (error: unknown) => error,
           );
           cell("review", "an opted-in local provider call refuses without returning unopted authority",
-            providerRefusal === "the auth service cannot provide the retained credential expiry", providerRefusal);
+            providerRefusal instanceof RetainedRootExpiryUnavailableError, String(providerRefusal));
           assertLocalExpiryRefusal("with a reworded provider error", await sleepLocally(true), 3);
           const dead = spawnProcess(process.execPath, ["-e", ""]);
           await new Promise<void>((done, reject) => {
