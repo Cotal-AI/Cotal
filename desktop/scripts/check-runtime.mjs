@@ -159,8 +159,11 @@ try {
   const noBrokerEnv = { ...env, PATH: noBrokerBin };
   const localUp = run(['up', '-f', manifestYaml], undefined, noBrokerEnv);
   assert.notEqual(localUp.status, 0);
-  assert.match(localUp.stdout + localUp.stderr, /nats-server not found on PATH/);
-  console.log('PASS local-broker command fails with clear nats-server not found refusal');
+  const localUpOutput = localUp.stdout + localUp.stderr;
+  assert.match(localUpOutput, /Cotal Desktop does not include a local broker/);
+  assert.match(localUpOutput, /Install nats-server \d+\.\d+ or newer .* and put it on PATH/);
+  assert.doesNotMatch(localUpOutput, /Node [<>]|\b(?:npm|npx)\b/);
+  console.log('PASS local-broker command explains how to supply a broker for Cotal Desktop');
 
   const addons = manifest.files.filter((file) => file.path.endsWith('.node')).map((file) => join(relocated, file.path));
   assert.ok(addons.length >= 2, `expected at least 2 native .node addons, found ${addons.length}`);

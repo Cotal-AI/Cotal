@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { BROKER_FLOOR, meetsBrokerFloor } from "@cotal-ai/core";
-import { CommandFailure, isCommandFailure, protectedLocalEntry, resolveOnPath } from "@cotal-ai/workspace";
+import { CommandFailure, executionIdentity, isCommandFailure, protectedLocalEntry, resolveOnPath } from "@cotal-ai/workspace";
 
 /** Platform-package prefix the bundled binary ships under. Swapping providers
  *  (e.g. to our own @cotal-ai/nats-server-*) is a one-line change here. */
@@ -81,6 +82,10 @@ async function bundledBinaryPath(): Promise<string> {
     const mod = (await import(pkg)) as { getBinaryPath(): string };
     return mod.getBinaryPath();
   } catch {
+    const entry = executionIdentity()?.loadedEntry;
+    if (entry && existsSync(join(dirname(dirname(entry)), "desktop-runtime.json"))) {
+      throw new Error(`Cotal Desktop does not include a local broker. Install nats-server ${FLOOR} or newer from https://github.com/nats-io/nats-server/releases and put it on PATH.`);
+    }
     // The bundled binary requires Node >= 22; npm silently skips an optional dependency whose
     // engine the running Node doesn't satisfy, so an install done under an older Node lacks it —
     // and npx reuses that binary-less tree even after Node is upgraded. Name the likely cause.
