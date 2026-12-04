@@ -76,6 +76,7 @@ async function app(options: { serviceControl?: (request: Request) => Record<stri
       assert.equal(cmd, "daemon_request"); const r = args.request!; calls.push(r);
       const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
       const serviceControl = options.serviceControl?.(r);
+      if (serviceControl?.event === "result" && serviceControl.ok === false) return serviceControl as unknown as Frame;
       if (serviceControl) return ok(serviceControl);
       const send = (frame: Frame, index: number) => callbacks.get(args.onEvent!.id)!({ message: frame, index });
       if (r.op === "update-policy") { if (options.policyError) throw new Error("Preference unavailable"); if (r.auto !== undefined) autoUpdates = r.auto; if (r.notify !== undefined) update = { ...update!, notify: r.notify }; return ok({ auto: autoUpdates, notify: update?.notify !== false }); }
@@ -1551,6 +1552,30 @@ test("Settings Remove warning names what keeps running", async () => {
     await a.click("remove-service");
     assert.equal(a.node("service-manage-agents").textContent, reviewer.label);
     assert.match(a.node("service-manage-copy").textContent!, /agents on other computers.*keep running/i);
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings asks again before removing the service without checking spaces", async () => {
+  const a = await app({ installed: true, connected: true, serviceControl: r => {
+    if (r.op === "service") return runningService;
+    if (r.op !== "remove-service") return undefined;
+    if (!r.localOnly) return { v: 1, event: "result", ok: false, error: { code: "OPERATION_PARTIAL", message: "Partial removal", native: {
+      code: "UNINSTALL_CLEANUP_INCOMPLETE", detail: { restoreRegistration: ["team-east"], localFailures: [] },
+    } } } satisfies Frame;
+    return { state: "removed", unconfirmedSpaces: ["team-east"] };
+  } });
+  try {
+    await a.click("view-settings");
+    await a.click("remove-service");
+    await a.click("service-manage-confirm");
+    assert.match(a.node("service-portrait").textContent!, /Restore the original space registration for team-east/);
+    assert.equal(a.node("service-manage-action").textContent, "Remove locally");
+    await a.click("service-manage-action");
+    assert.equal(a.calls.filter(r => r.op === "remove-service").length, 1);
+    assert.match(a.node("service-manage-copy").textContent!, /without contacting your spaces/);
+    await a.click("service-manage-confirm");
+    assert.equal(a.calls.filter(r => r.op === "remove-service").at(-1)?.localOnly, true);
+    assert.match(a.node("service-portrait").textContent!, /removed locally.*team-east.*Computers/);
   } finally { a.dom.window.close(); }
 });
 

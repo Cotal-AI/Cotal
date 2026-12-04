@@ -27,7 +27,7 @@ import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
 import { systemdUserUnitDirectory } from "@cotal-ai/cli";
-import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, keptCatalogCredentials, jsonFlag, plainFlag, presentationOf, recordOperationContext, renderReport, writeResult, type Report } from "@cotal-ai/workspace";
+import { CommandFailure, isCommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, keptCatalogCredentials, jsonFlag, plainFlag, presentationOf, recordOperationContext, renderReport, writeResult, type Report } from "@cotal-ai/workspace";
 import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
 import { EndpointRefusal, defaultPeerUid, defaultPeerPid, checkDir, daemonPaths, daemonPathsFor, daemonUserServiceEnv, ensureStateDir, type DaemonPaths } from "./endpoint.js";
@@ -61,6 +61,7 @@ const daemonFlags = [
   { name: "daemon-home", type: "string", value: "<abs dir>", completion: "files", description: "run or reach the daemon whose state lives in this separate absolute directory, not the Cotal home. Use mode 0700 and your own account as owner on POSIX. On Windows, use an ACL that grants access only to you, SYSTEM or Administrators, with one of those as owner. Without this flag, use the default daemon in the Cotal home." },
   { name: "refresh", type: "boolean", description: "spaces: refresh catalogs through the daemon-held sign-in" },
   { name: "dry-run", type: "boolean", description: "install, uninstall, stop: report the service it would write, remove or stop, and change nothing" },
+  { name: "local", type: "boolean", description: "uninstall: remove the local service without contacting spaces; remote registrations may remain (requires --yes)" },
   { name: "yes", type: "boolean", short: "y", description: "uninstall: confirm in a script. stop: confirm stopping whatever is running, including agents and a Manager that is still starting. repair --apply: approve every step that asks: moving the service from another Cotal installation, starting a stopped service, and removing an old registration" },
   { name: "apply", type: "string", value: "<digest>", description: "repair: run the plan with this digest, as `cotal daemon repair` printed it" },
   { name: "wait", type: "string", value: "<seconds>", description: "setup --no-manager only: how long to wait for machine approval (default 900, 0 reports what it reached)" },
@@ -485,7 +486,7 @@ async function serviceCommand(args: ParsedArgs, op: "service-connect" | "service
 /** Install or remove the daemon's platform user service. Both forms report the exact unit. */
 async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promise<void> {
   const presentation = presentationOf(args.values);
-  const values = args.values as { "dry-run"?: boolean; yes?: boolean; "daemon-home"?: string };
+  const values = args.values as { "dry-run"?: boolean; yes?: boolean; local?: boolean; "daemon-home"?: string };
   if (op === "install" && (values["daemon-home"] === undefined || isAbsolute(values["daemon-home"]))) {
     const requirement = daemonServiceRequirement(values["daemon-home"]);
     if (requirement) throw requirement;
@@ -521,25 +522,36 @@ async function unitCommand(args: ParsedArgs, op: "install" | "uninstall"): Promi
     return;
   }
   const dry = values["dry-run"] === true;
+  const localOnly = values.local === true;
+  if (localOnly && (dry || values.yes !== true)) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon uninstall --local needs --yes and cannot be combined with --dry-run; nothing was removed");
   if (!dry && values.yes !== true && !process.stdout.isTTY) throw new CommandFailure("refused", "USAGE_INVALID", "cotal daemon uninstall needs --yes outside a terminal; nothing was removed");
   if (!dry) {
     planUninstall(paths, home);
   }
-  const r = dry ? { ...planUninstall(paths, home), state: "would-remove" as const } : await applyUninstall(paths, home).catch((error: unknown) => {
+  const r = dry ? { ...planUninstall(paths, home), state: "would-remove" as const } : await applyUninstall(paths, home, { localOnly }).catch((error: unknown) => {
+    const detail = isCommandFailure(error) ? error.native?.detail : undefined;
+    const localFailures = detail && typeof detail === "object" && "localFailures" in detail ? detail.localFailures : undefined;
+    if (!localOnly && isCommandFailure(error) && (error.native?.code === "UNINSTALL_SPACE_RECORDS_UNREADABLE"
+      || (error.native?.code === "UNINSTALL_CLEANUP_INCOMPLETE" && Array.isArray(localFailures) && localFailures.length === 0))) {
+      throw new CommandFailure(error.outcome, error.code, error.message, { native: error.native, cause: error,
+        remedy: `to remove the service locally and leave remote registrations unconfirmed, run ${codeSpan(daemonCommandCopy("uninstall", home, ["--local", "--yes"]))}` });
+    }
     if (!isDaemonConnectBusy(error, paths.socket)) throw error;
     const status = codeSpan(daemonCommandCopy("status", home));
-    const retry = codeSpan(daemonCommandCopy("uninstall", home, values.yes ? ["--yes"] : []));
+    const retry = codeSpan(daemonCommandCopy("uninstall", home, localOnly ? ["--local", "--yes"] : values.yes ? ["--yes"] : []));
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the local daemon endpoint is busy; uninstall was not confirmed", {
       remedy: `check ${status} and the native service, then retry ${retry} if the service is still installed`,
     });
   });
   writeResult(presentation, { command: "daemon uninstall", target: { unit: r.unit }, result: r }, () => ({ sections: [
-    { title: dry ? "Would remove" : "Removed", blocks: [
+    { title: dry ? "Would remove" : localOnly ? "Removed locally" : "Removed", blocks: [
       { kind: "fields", rows: [["Unit", r.unit], ["Path", r.unitPath], ["Installed", r.installedAt]] },
       { kind: "lines", lines: [{ text: dry
         ? "Nothing was stopped, disabled or removed."
         : r.mechanism === "systemd-user" ? "The daemon is stopped and will not start at login. Linger is left enabled, because other user services may rely on it." : "The owned daemon job is stopped and will not start at login. Other user services were not changed.", tone: "hint" },
-        ...("removedServiceRecords" in r ? [{ text: `Removed local service credentials and identity records: ${r.removedServiceRecords.length ? r.removedServiceRecords.join(", ") : "none remained"}.`, tone: "hint" as const }] : [])] },
+        ...("removedServiceRecords" in r ? [{ text: `Removed local service credentials and identity records: ${r.removedServiceRecords.length ? r.removedServiceRecords.join(", ") : "none remained"}.`, tone: "hint" as const }] : []),
+        ...("unconfirmedSpaces" in r && r.unconfirmedSpaces.length ? [`Remote registrations were not checked for: ${r.unconfirmedSpaces.map(space => JSON.stringify(space.replace(/[\x7f-\x9f]/g, "\ufffd"))).join(", ")}. Check Computers in the dashboard for those spaces.`] : []),
+        ...("accountRecordsUnreadable" in r && r.accountRecordsUnreadable ? ["Saved account space records were unreadable and were kept. Other spaces may still list this computer under Computers in the dashboard."] : [])] },
     ] },
   ] }));
 }
@@ -999,7 +1011,7 @@ const daemonCommand: Command = {
     { name: "status", usage: "cotal daemon status [--space <s>] [--daemon-home <dir>] [--json|--plain]", summary: "ask the running daemon for its status and hosted Managers over the local endpoint", examples: [{ command: "cotal daemon status", note: "ask the running daemon for its status" }, { command: "cotal daemon status --json", note: "the same as one JSON document" }], flagNames: ["space", "daemon-home", "json", "plain"], outputs: ["json", "plain"], reads: true, prepareMeshTarget: false },
     { name: "serve", usage: "cotal daemon serve [--daemon-home <dir>] [--json|--plain]", summary: "run the daemon in the foreground and serve its local endpoint (refusals honor --json)", examples: [{ command: "cotal daemon serve", note: "run the machine daemon in this terminal" }], flagNames: ["daemon-home", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
     { name: "install", usage: "cotal daemon install [--daemon-home <dir>] [--dry-run] [--json|--plain]", summary: "install the daemon as this platform's user service; Linux also enables linger", examples: [{ command: "cotal daemon install", note: "run it as a persistent user service" }, { command: "cotal daemon install --dry-run", note: "show the unit it would write" }], flagNames: ["daemon-home", "dry-run", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
-    { name: "uninstall", usage: "cotal daemon uninstall [--daemon-home <dir>] [--yes|--dry-run] [--json|--plain]", summary: "stop the daemon's user service, disable autostart and remove its unit", examples: [{ command: "cotal daemon uninstall", note: "remove its login unit" }], flagNames: ["daemon-home", "yes", "dry-run", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
+    { name: "uninstall", usage: "cotal daemon uninstall [--daemon-home <dir>] [--yes|--dry-run] [--local] [--json|--plain]", summary: "stop the daemon's user service, disable autostart and remove its unit", examples: [{ command: "cotal daemon uninstall", note: "disconnect spaces and remove its login unit" }, { command: "cotal daemon uninstall --local --yes", note: "remove it locally and report spaces that may still list the computer" }], flagNames: ["daemon-home", "yes", "dry-run", "local", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
     { name: "repair", usage: "cotal daemon repair [--apply <digest> [--yes]] [--daemon-home <dir>] [--json|--plain]", summary: "check this computer's background service and say what Repair would fix; --apply runs that exact plan, and --yes approves every step that asks first", examples: [{ command: "cotal daemon repair", note: "show what Repair would fix" }, { command: "cotal daemon repair --apply <digest> --yes", note: "run the plan shown, moving the service if it needs to" }], flagNames: ["apply", "yes", "daemon-home", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
     { name: "login", usage: "cotal daemon login [--cloud | --idp <auth URL or name>] [--no-browser] [--client-id <id>] [--daemon-home <dir>] [--json|--plain]", summary: "sign the running daemon in to a provider with device approval; the daemon keeps the session", examples: [{ command: "cotal daemon login --idp <url>", note: "sign the daemon in with device approval" }], flagNames: ["cloud", "no-browser", "idp", "client-id", "daemon-home", "json", "plain"], outputs: ["json", "plain"], prepareMeshTarget: false },
     { name: "connect-check", usage: "cotal daemon connect-check --space <s> [--daemon-home <dir>] [--json|--plain]", summary: "ask the running daemon whether it could register with a space as its own service; registers nothing", examples: [{ command: "cotal daemon connect-check --space <space>", note: "check whether it could register" }], flagNames: ["space", "daemon-home", "json", "plain"], outputs: ["json", "plain"], reads: true, prepareMeshTarget: false },

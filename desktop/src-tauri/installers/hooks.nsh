@@ -342,8 +342,8 @@ FunctionEnd
     nsExec::ExecToStack /TIMEOUT=300000 '"$INSTDIR\cotal-desktop.exe" --remove-service'
     Pop $0
     Pop $1
+    DetailPrint "$1"
     ${If} $0 != "0"
-      DetailPrint "$1"
       Push "remove-service"
       Call un.CotalUninstallRefused
       ${IfNot} ${Silent}

@@ -452,55 +452,59 @@ async function restartChecked(paths: DaemonPaths, home: string | undefined, runn
   }
 }
 
-/** Compatibility entry for installers. The window request validator requires confirmation. */
-async function removeForInstaller(paths: DaemonPaths, home: string | undefined): Promise<{ state: "absent" | "kept" | "removed"; unit?: string; installed?: string }> {
-  return withAppMutation(paths, async () => {
-    if (!preflightInstalledDaemon(paths, home)) return { state: "absent" };
+/** Package uninstall may remove the owned local service without a network dependency. */
+async function removeForInstaller(paths: DaemonPaths, home: string | undefined, localOnly: boolean) {
+  return withAppMutation(paths, () => withServiceLock(paths, async () => {
+    if (!preflightInstalledDaemon(paths, home)) return { state: "absent" as const };
     const identity = installedDaemonIdentity(paths, home);
-    if (!identity.same) return { state: "kept", installed: identity.installed };
-    const removed = await applyUninstall(paths, home);
-    return { state: removed.state, unit: removed.unit };
-  });
+    if (!identity.same) return { state: "kept" as const, installed: identity.installed };
+    return removeOwnedService(paths, home, localOnly);
+  }));
 }
 
 /** Remove this installation's service after the window has shown what stops and what stays. */
-async function removeDesktopService(agents: readonly string[], paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
+async function removeDesktopService(agents: readonly string[], paths: DaemonPaths, home: string | undefined, opts: Peer, localOnly = false) {
   const portrait = await servicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
-  if (portrait.availability === "absent") return { state: "absent" };
+  if (portrait.availability === "absent") return { state: "absent" as const };
   if (!portrait.identityKnown) throw identityUnread();
-  if (!portrait.own) return { state: "kept" };
+  if (!portrait.own) return { state: "kept" as const };
   if (portrait.availability === "unknown" || portrait.lines === null) throw unread("removed");
   if (!sameIds(portrait.lines, agents)) return listed(portrait.lines);
   return withAppMutation(paths, () => withServiceLock(paths, async () => {
     const held = await holdServiceAgents(paths, opts, home);
     try {
       if (!sameIds(held.lines, agents)) return listed(held.lines);
-      return await removeChecked(paths, home, opts);
+      return await removeChecked(paths, home, opts, localOnly);
     } finally { held.release(); }
   }));
 }
 
-async function removeChecked(paths: DaemonPaths, home: string | undefined, opts: Peer) {
+async function removeChecked(paths: DaemonPaths, home: string | undefined, opts: Peer, localOnly: boolean) {
   const identity = claimedIdentity(paths, home);
   if (identity === "busy") throw serviceBusy();
   if (identity === "absent") return { state: "absent" as const };
   if (identity === "unread") throw identityUnread();
   if (!identity.same) return { state: "kept" as const };
   try {
-    const removed = await applyUninstall(paths, home, true);
-    return { state: removed.state, unit: removed.unit };
+    return await removeOwnedService(paths, home, localOnly);
   } catch (error) {
-    if (isCommandFailure(error) && error.native?.code === "UNINSTALL_CLEANUP_INCOMPLETE") throw error;
+    if (isCommandFailure(error) && error.outcome === "partial") throw error;
     const after = await servicePortrait(paths, home, opts);
-    if (after.availability === "absent") return { state: "removed" as const };
+    if (!localOnly && after.availability === "absent") return { state: "removed" as const };
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service could not be removed.", { native: { code: "REMOVE_FAILED" }, cause: error });
   }
 }
 
-export async function manageDesktopService(req: { readonly op: "service" } | ({ readonly op: "restart" | "remove-service" } & Confirmed), paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait | { state: string; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
+async function removeOwnedService(paths: DaemonPaths, home: string | undefined, localOnly: boolean) {
+  const { state, unit, unconfirmedSpaces, accountRecordsUnreadable } = await applyUninstall(paths, home, { lockHeld: true, localOnly });
+  return { state, unit, unconfirmedSpaces, accountRecordsUnreadable };
+}
+
+export async function manageDesktopService(req: { readonly op: "service" } | ({ readonly op: "restart" } & Confirmed) | ({ readonly op: "remove-service"; readonly localOnly?: boolean } & Confirmed) | { readonly op: "remove-service-for-uninstall" }, paths: DaemonPaths, home: string | undefined, opts: Peer) {
   if (req.op === "service") return servicePortrait(paths, home, opts);
   if (req.op === "restart") return restartDesktopService(req, paths, home, opts);
+  if (req.op === "remove-service-for-uninstall") return removeForInstaller(paths, home, true);
   if (req.confirm !== true && (process.platform === "linux" || process.platform === "darwin")) {
     const identity = claimedIdentity(paths, home);
     if (typeof identity !== "string" && identity.same) {
@@ -510,5 +514,5 @@ export async function manageDesktopService(req: { readonly op: "service" } | ({ 
       return removeDesktopService([], paths, home, opts);
     }
   }
-  return req.confirm === true && req.agents ? removeDesktopService(req.agents, paths, home, opts) : removeForInstaller(paths, home);
+  return req.confirm === true && req.agents ? removeDesktopService(req.agents, paths, home, opts, req.localOnly) : removeForInstaller(paths, home, false);
 }

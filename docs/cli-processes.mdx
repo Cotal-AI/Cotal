@@ -664,7 +664,7 @@ named space and reports incomplete outcomes per space without signing out.
 cotal daemon setup [--cloud | --idp <auth URL or name>] [--no-browser] [--client-id <id>] [--daemon-home <dir>] [--json|--plain]
 cotal daemon setup --space <s> [--idp <auth URL or name>] [--client-id <id>] [--no-manager] [--wait <seconds>] [--daemon-home <dir>] [--json|--plain]
 cotal daemon install [--daemon-home <dir>] [--dry-run] [--json|--plain]
-cotal daemon uninstall [--daemon-home <dir>] [--yes|--dry-run] [--json|--plain]
+cotal daemon uninstall [--daemon-home <dir>] [--yes|--dry-run] [--local] [--json|--plain]
 cotal daemon repair [--apply <digest> [--yes]] [--daemon-home <dir>] [--json|--plain]
 cotal daemon start [--daemon-home <dir>] [--json|--plain]
 cotal daemon stop [--daemon-home <dir>] [--yes|--dry-run] [--json|--plain]
@@ -1379,8 +1379,12 @@ names the affected spaces, and keeps their connection records and the installati
 missing local space registration from its original discovery URL or a backup. If the sign-in is
 missing or rejected, sign in with the original account on the same daemon home. Changes in
 **Computers** can remove the Cloud listing, but they do not restore a local registration or sign-in.
-If the original space is permanently unavailable, a retry cannot confirm its removal. The lifetime
-lock file and unrelated records remain.
+If the original space is permanently unavailable, choose **Remove locally** in Desktop or run
+`cotal daemon uninstall --local --yes`. This removes the service without contacting any space and
+names the spaces that may still list the computer (`result.unconfirmedSpaces` in JSON). Check
+**Computers** in the dashboard for those spaces. If the saved account records could not be read,
+local removal keeps them and reports that other registrations may remain. The lifetime lock file
+and unrelated records remain.
 Pause and rename are not implemented.
 
 Before restoring the previous CLI after an interrupted update, the default Linux service saves

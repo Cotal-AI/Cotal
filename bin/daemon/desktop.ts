@@ -36,7 +36,8 @@ export type DesktopRequest =
   | { [K in "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]: { readonly op: K } }["about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "start"]
   | { readonly op: "stop"; readonly confirm?: boolean; readonly agents?: readonly string[] }
   | { readonly op: "restart"; readonly confirm?: boolean; readonly agents?: readonly string[] }
-  | { readonly op: "remove-service"; readonly confirm?: boolean; readonly agents?: readonly string[] }
+  | { readonly op: "remove-service"; readonly confirm?: boolean; readonly agents?: readonly string[]; readonly localOnly?: boolean }
+  | { readonly op: "remove-service-for-uninstall" }
   | { readonly op: "space-recover"; readonly space: string; readonly candidate: string; readonly holder: string }
   | { readonly op: "space-intent"; readonly space: string; readonly enabled: boolean }
   | { readonly op: "name"; readonly name?: string }
@@ -66,10 +67,10 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
       || !Array.isArray(o.consent) || o.consent.length > REPAIR_CONSENTS.length || !o.consent.every(item => (REPAIR_CONSENTS as readonly unknown[]).includes(item))) throw new Error("invalid repair approval");
     return { op: "repair-apply", digest: o.digest, consent: [...new Set(o.consent as RepairConsent[])] };
   }
-  const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-latest", "start"].includes(String(o.op));
+  const simple = ["about", "command-line", "status", "status-watch", "install", "log", "service", "update-latest", "start", "remove-service-for-uninstall"].includes(String(o.op));
   const scoped = ["connect-check", "register", "service-connect", "service-disconnect", "service-status"].includes(String(o.op));
   const confirmed = o.op === "stop" || o.op === "restart" || o.op === "remove-service";
-  const fields = confirmed ? ["op", "confirm", "agents"] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
+  const fields = confirmed ? ["op", "confirm", "agents", ...(o.op === "remove-service" ? ["localOnly"] : [])] : o.op === "update-release" ? ["op", "version"] : o.op === "update-settings" || o.op === "update-policy" ? ["op", "auto", "notify"] : o.op === "name" ? ["op", "name"] : o.op === "space-recover" ? ["op", "space", "candidate", "holder"] : o.op === "space-intent" ? ["op", "space", "enabled"] : simple ? ["op"] : scoped ? ["op", "space"] : o.op === "setup" ? ["op", "space", "idp"] : o.op === "login" ? ["op", "idp"] : o.op === "logout" ? ["op", "idp", "stopAgents", "fixPermissions", "localOnly"] : o.op === "spaces" || o.op === "agent-apps" ? ["op", "refresh"] : o.op === "agent-app-install" || o.op === "agent-app-sign-in" ? ["op", "name"] : [];
   if (!fields.length || Object.keys(o).some((key) => !fields.includes(key))) throw new Error("unknown operation or field");
   if (o.op === "update-release") {
     if (typeof o.version !== "string" || !/^\d+\.\d+\.\d+$/.test(o.version)) throw new Error("invalid release version");
@@ -98,11 +99,12 @@ export function parseDesktopRequest(value: unknown): DesktopRequest {
     return { op: o.op, name: o.name };
   }
   if (o.op === "stop" || o.op === "restart" || o.op === "remove-service") {
+    if (o.localOnly !== undefined && (o.localOnly !== true || o.confirm !== true)) throw new Error("local-only removal requires confirmation");
     if (o.confirm === undefined && o.agents === undefined) return { op: o.op };
     if (o.confirm !== true || !Array.isArray(o.agents) || o.agents.some((id) => typeof id !== "string" || id.length === 0 || id.length > 512)) throw new Error("invalid service confirmation");
-    return { op: o.op, confirm: true, agents: o.agents as string[] };
+    return { op: o.op, confirm: true, agents: o.agents as string[], ...(o.localOnly === true ? { localOnly: true } : {}) };
   }
-  if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-latest" | "start" };
+  if (simple) return { op: o.op as "about" | "command-line" | "status" | "status-watch" | "install" | "log" | "service" | "update-latest" | "start" | "remove-service-for-uninstall" };
   if (scoped) {
     if (!isDaemonSpaceName(o.space)) throw new Error("invalid space");
     return { op: o.op as "connect-check" | "register" | "service-connect" | "service-disconnect" | "service-status", space: o.space };
@@ -755,7 +757,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       emit({ v: 1, event: "result", ok: true, result });
       return;
     }
-    if (req.op === "service" || req.op === "restart" || req.op === "remove-service") { emit({ v: 1, event: "result", ok: true, result: await manageDesktopService(req, paths, home, opts) }); return; }
+    if (req.op === "service" || req.op === "restart" || req.op === "remove-service" || req.op === "remove-service-for-uninstall") { emit({ v: 1, event: "result", ok: true, result: await manageDesktopService(req, paths, home, opts) }); return; }
     if (req.op === "stop" || req.op === "start") { emit({ v: 1, event: "result", ok: true, result: await servicePower(req, paths, home, opts) }); return; }
     if (req.op === "repair-plan" || req.op === "repair-apply") {
       const repair = { paths, daemonHome: home, version: opts.version, peerUid: opts.peerUid, peerPid: opts.peerPid, report: (line: string) => emit({ v: 1, event: "repair-progress", line }) };
@@ -862,7 +864,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
     const rawWait = notAnswering && e.native?.detail && typeof e.native.detail === "object" ? (e.native.detail as { waitSeconds?: unknown }).waitSeconds : undefined;
     const waitSeconds = typeof rawWait === "number" && Number.isInteger(rawWait) && rawWait > 0 ? rawWait : undefined;
     const baseMessage = notAnswering ? `Cotal asked the background service on this computer to start, and it ${waitSeconds !== undefined ? `did not answer within ${waitSeconds} seconds.` : "has not answered."}${refusal ? ` It refused to start: ${refusal}` : ""}`
-      : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
+      : e instanceof CommandFailure && (e.code === "CONFLICT" || req.op === "setup" || req.op === "install" || req.op === "remove-service-for-uninstall" || req.op === "remove-service" || req.op === "restart" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? e.message
       : e instanceof CommandFailure && req.op === "update-settings" && e.native?.code === "OPERATION_FAILED" ? e.message
       : code === "NOT_RUNNING" ? (stoppedByYou
         ? "You stopped the background service. Start it to run agents on this computer again."
@@ -878,7 +880,7 @@ export async function runDesktopBridge(opts: DesktopBridgeOptions): Promise<void
       ? `${baseMessage}${baseMessage.endsWith(".") ? "" : "."} Left out relative PATH entries: ${omittedRelativePathEntries.join(", ")}.`
       : baseMessage;
     emit({ v: 1, event: "result", ok: false, error: { code, message, ...(stoppedService ? { detail: { installed: true, ...(stoppedByYou ? { stopped: "by-you" } : {}), ...(stoppedAccount ? { account: stoppedAccount } : {}) } } : {}),
-      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native: e.native } : {}),
+      ...(e instanceof CommandFailure && (req.op === "setup" || req.op === "install" || req.op === "restart" || req.op === "remove-service" || req.op === "remove-service-for-uninstall" || req.op === "service" || req.op.startsWith("agent-app") || req.op.startsWith("repair-")) ? { remedy: notAnswering ? "choose Repair." : e.remedy, native: e.native } : {}),
     } });
   }
 }

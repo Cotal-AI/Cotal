@@ -288,6 +288,7 @@ If you installed the machine daemon, run `cotal daemon uninstall` from the insta
 In a script, use `cotal daemon uninstall --yes`. If you installed with `--daemon-home`, pass the same option and directory to both daemon commands.
 If the daemon endpoint is busy, uninstall cannot confirm shutdown. Check the status for the same daemon home and retry from the owning installation if the service is still installed.
 If the daemon uninstall fails, resolve the error before continuing.
+If a space cannot be reached and you need to remove the service anyway, `cotal daemon uninstall --local --yes` removes it from this computer and lists the spaces whose registrations were left unconfirmed.
 
 For an npm installation on macOS or Linux, remove the package and any generation store created by `cotal update --self`:
 
@@ -314,6 +315,11 @@ Delete each `# cotal` block the installer added to your shell startup files.
 
 For a Windows desktop installation made with the `.exe` setup program, open a terminal in
 the installation folder and run `.\uninstall.exe`. For a silent uninstall, run `.\uninstall.exe /S`.
+Windows Desktop uninstallers remove the background service locally so a missing space cannot prevent
+app removal. The `.exe` uninstaller reports unchecked spaces in its details, and the MSI reports
+them in its install log when logging is enabled. For confirmed disconnection from spaces, use
+**Remove** in Desktop Settings before uninstalling the app. Check **Computers** in the dashboard
+for any remaining registrations.
 A silent uninstall keeps the recorded installation folder in `HKEY_CURRENT_USER\Software\Cotal\Cotal`.
 Setup uses that record to reinstall to the same folder unless you choose another one.
 If you want setup to forget that location, run this in PowerShell or Command Prompt after uninstalling:

@@ -545,6 +545,15 @@ test('an uninstall refusal records which step refused and the line it printed, a
   }
   assert.equal(body.split('SetErrorLevel 21').length, 4, 'what the uninstaller refuses is unchanged: three refusals');
   assert.equal(body.split('Call un.CotalUninstallRefused').length, 4);
+  assert.match(body, /--remove-service'\n    Pop \$0\n    Pop \$1\n    DetailPrint "\$1"\n    \$\{If\} \$0 != "0"/);
+  const helper = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf8');
+  assert.match(helper, /write_all\(b"\{\\"op\\":\\"remove-service-for-uninstall\\"\}/);
+  assert.match(helper, /Remote registrations were not checked for/);
+  const msi = readText('main.wxs');
+  assert.match(msi, /Action="SetRemoveCotalServiceCommand" Before="RemoveCotalService">REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE/);
+  assert.match(msi, /Action="RemoveCotalService" Before="CloseCotalApp">REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE/);
+  assert.match(msi, /Property="WixQuietExecCmdLine" Value="&quot;\[!Path\]&quot; --remove-service"/);
+  assert.match(msi, /Id="RemoveCotalService" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="immediate" Return="check" Impersonate="yes"/);
   // Past all three steps, the record of an earlier refusal goes, inside the same not-update branch.
   const clear = body.indexOf('Delete "$LOCALAPPDATA\\CotalSetup\\uninstall-message.txt"');
   assert.ok(clear > body.lastIndexOf('SetErrorLevel 21') && clear < body.lastIndexOf('${EndIf}'));

@@ -1241,6 +1241,9 @@ export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, 
 interface UninstallResult extends UninstallPlan {
   readonly state: "removed";
   readonly removedServiceRecords: readonly string[];
+  readonly unconfirmedSpaces: readonly string[];
+  readonly accountRecordsUnreadable: boolean;
+  readonly localOnly: boolean;
 }
 
 export interface MoveResult {
@@ -1253,10 +1256,10 @@ export interface MoveResult {
 }
 
 /** Stop the owned service, disconnect its spaces under lifetime exclusion, then erase its records and receipt. */
-export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
-  if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
+export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, { lockHeld = false, localOnly = false } = {}): Promise<UninstallResult> {
+  if (lockHeld) return applyUninstallUnlocked(paths, daemonHome, localOnly);
   const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
-  try { return await applyUninstallUnlocked(paths, daemonHome); }
+  try { return await applyUninstallUnlocked(paths, daemonHome, localOnly); }
   finally { lock?.release(); }
 }
 
@@ -1265,10 +1268,10 @@ function uninstallUnconfirmedRemedy(daemonHome: string | undefined): string {
   return `inspect ${status} and the native service for that daemon, then retry the original uninstall command only if removal is still needed`;
 }
 
-async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallResult> {
+async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, localOnly: boolean): Promise<UninstallResult> {
   return stopAndDeregister(paths, daemonHome, true, "uninstall", async (plan, service) => {
-    let removedServiceRecords: string[];
-    try { removedServiceRecords = await (await import("./uninstall-spaces.js")).disconnectUninstalledSpaces(daemonHome ?? homeCotalDir(), daemonHome); }
+    let cleanup;
+    try { cleanup = await (await import("./uninstall-spaces.js")).disconnectUninstalledSpaces(daemonHome ?? homeCotalDir(), daemonHome, localOnly); }
     catch (error) {
       if (error instanceof CommandFailure) throw error;
       throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the background service stopped, but its saved space records could not be checked; the daemon source and receipt were retained", { remedy: uninstallUnconfirmedRemedy(daemonHome), cause: error });
@@ -1277,7 +1280,7 @@ async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | u
     if (!service) submitSystemdUnitRegistration("reload", plan.unit);
     rmSync(unitReceiptFile(paths), { force: true });
     clearPersonStop(paths);
-    return { ...plan, state: "removed" as const, removedServiceRecords };
+    return { ...plan, state: "removed" as const, localOnly, ...cleanup };
   });
 }
 

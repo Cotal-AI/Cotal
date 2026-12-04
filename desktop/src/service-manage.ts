@@ -22,7 +22,7 @@ export interface ServicePortrait {
   readonly lines?: readonly ServiceLine[] | null;
 }
 
-export type ServiceFix = "check" | "start" | "setup" | "repair";
+export type ServiceFix = "check" | "start" | "setup" | "repair" | "remove-locally";
 
 export function readServiceLines(value: unknown): ServiceLine[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -91,17 +91,19 @@ export function serviceFix(native: string | undefined): { label: string; fix: Se
 export function serviceSentence(error: unknown, fallback: string): string {
   if (error instanceof DaemonRefusal && error.native === "UNINSTALL_CLEANUP_INCOMPLETE" && error.detail) {
     const names = (value: unknown) => Array.isArray(value) ? value.filter(shownLabel).join(", ") : "";
-    const { pending, restoreRegistration, signIn, restoreLocalRecords, managerUnconfirmed, localFailures } = error.detail;
+    const { pending, restoreRegistration, signIn, accountRefused, restoreLocalRecords, managerUnconfirmed, localFailures } = error.detail;
     const unconfirmed = names(pending), registrations = names(restoreRegistration), accounts = names(signIn);
-    const records = names(restoreLocalRecords), managers = names(managerUnconfirmed), local = names(localFailures);
-    if (unconfirmed || registrations || accounts || records || managers || local) return ["The background service stopped.",
-      unconfirmed && `Could not confirm disconnection from ${unconfirmed}. Check those spaces under Computers in the dashboard and remove this computer there if it is still listed. Restore access to the original space authority before retrying. If it is permanently unavailable, a retry cannot confirm its removal.`,
+    const records = names(restoreLocalRecords), managers = names(managerUnconfirmed), local = names(localFailures), refused = names(accountRefused);
+    if (unconfirmed || registrations || accounts || refused || records || managers || local) return ["The background service stopped.",
+      unconfirmed && `Could not confirm disconnection from ${unconfirmed}. Check those spaces under Computers in the dashboard and remove this computer there if it is still listed.`,
       registrations && `Restore the original space registration for ${registrations} using its discovery URL or a backup. Changing Computers in the dashboard does not restore it. If you cannot restore it, uninstall cannot verify the disconnection.`,
       accounts && `Sign in again with the original account for ${accounts} on this computer.`,
+      refused && `The account host refused this computer for ${refused}. Check the computer's account access or contact the account administrator before retrying.`,
       records && `Restore this computer's original local records for ${records}.`,
       managers && `Manager registration removal is unconfirmed for ${managers}. Uninstall will not repeat it. Check Computers in the dashboard and contact the space operator to reconcile the registration.`,
       local && `Could not finish removing local service records for ${local}.`,
-      "The installation receipt was kept. Restore the required access and records before retrying removal."].filter(Boolean).join(" ");
+      "The installation receipt was kept. Restore the required access and records before retrying.",
+      !local && "Removing locally leaves remote registrations unconfirmed."].filter(Boolean).join(" ");
   }
   return error instanceof DaemonRefusal && !forTerminal(error.message) ? error.message : fallback;
 }
@@ -110,6 +112,7 @@ const ASK = {
   restart: { title: "Restart the background service?", copy: "These agents stop, and you'll need to start them again:", confirm: "Restart" },
   "remove-service": { title: "Remove the background service?", copy: "The background service and the agents it runs on this computer stop. Cotal disconnects this computer from its spaces. The app and Cotal in the terminal stay available. Your sign-in stays active, and agents on other computers keep running.", confirm: "Remove" },
 } as const;
+const LOCAL_REMOVE = { title: "Remove the background service locally?", copy: "The service and any agents it runs on this computer stop. Cotal removes the service without contacting your spaces. This computer may still be listed under Computers in the dashboard.", confirm: "Remove locally" };
 
 function readPortrait(result: Record<string, unknown>): ServicePortrait {
   const availability = result.availability;
@@ -145,7 +148,7 @@ type Deps = {
 
 let deps: Deps | undefined;
 let portrait: ServicePortrait | undefined;
-let review: { op: "restart" | "remove-service"; lines: ServiceLine[] } | undefined;
+let review: { op: "restart" | "remove-service"; lines: ServiceLine[]; localOnly?: true } | undefined;
 let outcome: { sentence: string; label: string; fix: ServiceFix | null } | undefined;
 let loading = false;
 let shown = false;
@@ -179,7 +182,7 @@ function paint(): void {
   const asking = review !== undefined && !outcome;
   node("service-manage-confirmation").hidden = !asking;
   if (review) {
-    const ask = ASK[review.op];
+    const ask = review.localOnly ? LOCAL_REMOVE : ASK[review.op];
     node("service-manage-title").textContent = ask.title;
     node("service-manage-copy").textContent = review.op === "restart" ? restartAsk(review.lines) : ask.copy;
     node("service-manage-confirm").textContent = ask.confirm;
@@ -242,6 +245,15 @@ function acceptedLines(result: Record<string, unknown>): ServiceLine[] | undefin
 async function perform(fix: ServiceFix): Promise<void> {
   if (!deps) return;
   if (fix === "check") { outcome = undefined; agentRechecked = true; shown = false; await load(); return; }
+  if (fix === "remove-locally") {
+    outcome = undefined;
+    await load();
+    if (!portrait?.own || portrait.lines === null || portrait.availability === "unknown" || portrait.availability === "absent") return;
+    review = { op: "remove-service", lines: shownLines(portrait), localOnly: true };
+    paint();
+    node("service-manage-title").focus();
+    return;
+  }
   outcome = undefined;
   if (fix === "start") await deps.start();
   else if (fix === "setup") await deps.setup();
@@ -250,16 +262,18 @@ async function perform(fix: ServiceFix): Promise<void> {
   if (fix !== "repair") await load();
 }
 
-async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[]): Promise<void> {
+async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[], localOnly?: true): Promise<void> {
   if (!deps) return;
   deps.clearStop();
   await deps.action(async () => {
-    const body: Request = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
+    const body: Request = lines ? { op, confirm: true, agents: lines.map((line) => line.id), ...(localOnly ? { localOnly } : {}) } : { op };
     let result: Record<string, unknown>;
     try { result = await deps!.request(body); }
     catch (error) {
       const native = error instanceof DaemonRefusal ? error.native ?? error.code : undefined;
-      const fix = serviceFix(native);
+      const localFailures = error instanceof DaemonRefusal ? error.detail?.localFailures : undefined;
+      const fix = op === "remove-service" && !localOnly && (native === "UNINSTALL_SPACE_RECORDS_UNREADABLE" || native === "UNINSTALL_CLEANUP_INCOMPLETE" && Array.isArray(localFailures) && localFailures.length === 0)
+        ? { label: "Remove locally", fix: "remove-locally" as const } : serviceFix(native);
       outcome = { sentence: serviceSentence(error, op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), ...fix };
       review = undefined;
       paint();
@@ -267,7 +281,7 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
     }
     const next = acceptedLines(result);
     if (next) {
-      review = { op, lines: next };
+      review = { op, lines: next, localOnly };
       outcome = undefined;
       paint();
       node("service-manage-title").focus();
@@ -275,7 +289,12 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
     }
     review = undefined;
     if (op === "remove-service" && (result?.state === "removed" || result?.state === "absent")) {
-      outcome = { sentence: result.state === "absent" ? "No background service is set up." : "The background service is removed. Agents won't run on this computer until you set it up again.", label: "Set up again", fix: "setup" };
+      const spaces = Array.isArray(result.unconfirmedSpaces) ? result.unconfirmedSpaces.filter(shownLabel) : [];
+      const sentence = result.state === "absent" ? "No background service is set up." : localOnly ? ["The background service was removed locally.",
+        spaces.length && `Remote registrations were not checked for ${spaces.join(", ")}. Check Computers in the dashboard for those spaces.`,
+        result.accountRecordsUnreadable === true && "Saved account space records were unreadable and were kept. Other spaces may still list this computer under Computers in the dashboard.",
+      ].filter(Boolean).join(" ") : "The background service is removed. Agents won't run on this computer until you set it up again.";
+      outcome = { sentence, label: "Set up again", fix: "setup" };
       deps!.disconnected();
     } else if (result?.state === "kept") outcome = { sentence: "Another copy of Cotal runs the background service, so it was not removed.", label: "Repair", fix: "repair" };
     else outcome = undefined;
@@ -317,7 +336,7 @@ export function bindServiceManagement(next: Deps): void {
     paint();
     node("service-manage-title").focus();
   });
-  node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.lines); });
+  node("service-manage-confirm").addEventListener("click", () => { if (review) void submit(review.op, review.lines, review.localOnly); });
   node("service-manage-cancel").addEventListener("click", () => { review = undefined; paint(); node("restart-service").focus(); });
   node("service-manage-action").addEventListener("click", () => {
     const fix = offeredFix();

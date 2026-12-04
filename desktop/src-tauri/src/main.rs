@@ -88,7 +88,7 @@ fn remove_windows_service() -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("the packaged runtime could not start: {e}"))?;
-    child.stdin.take().ok_or("the runtime has no input")?.write_all(b"{\"op\":\"remove-service\"}\n").map_err(|e| e.to_string())?;
+    child.stdin.take().ok_or("the runtime has no input")?.write_all(b"{\"op\":\"remove-service-for-uninstall\"}\n").map_err(|e| e.to_string())?;
     let mut output = String::new();
     child.stdout.take().ok_or("the runtime has no output")?.take(256 * 1024).read_to_string(&mut output).map_err(|e| e.to_string())?;
     child.wait().map_err(|e| e.to_string())?;
@@ -99,12 +99,27 @@ fn remove_windows_service() -> Result<String, String> {
         .ok_or("the runtime gave no answer, so removal of the background service is unconfirmed")?;
     if frame["ok"] == true {
         match frame["result"]["state"].as_str() {
-            Some(state @ ("removed" | "absent" | "kept")) => Ok(state.to_owned()),
+            Some("removed") => local_service_removal_message(&frame["result"]),
+            Some(state @ ("absent" | "kept")) => Ok(state.to_owned()),
             _ => Err("removal of the background service is unconfirmed".into()),
         }
     } else {
         Err(frame["error"]["message"].as_str().unwrap_or("the background service could not be removed").to_string())
     }
+}
+
+#[cfg(windows)]
+fn local_service_removal_message(result: &serde_json::Value) -> Result<String, String> {
+    let spaces = result["unconfirmedSpaces"].as_array().ok_or("the runtime did not report which space registrations were left unconfirmed")?;
+    let mut message = String::from("Removed locally.");
+    if !spaces.is_empty() {
+        message.push_str(&format!(" Remote registrations were not checked for: {}. Check Computers in the dashboard for those spaces.",
+            spaces.iter().map(serde_json::Value::to_string).collect::<Vec<_>>().join(", ")));
+    }
+    if result["accountRecordsUnreadable"] == true {
+        message.push_str(" Saved account space records were unreadable and were kept. Other spaces may still list this computer under Computers in the dashboard.");
+    }
+    Ok(message)
 }
 
 /// The uninstallers' call after the service is removed and before program files go. It ends

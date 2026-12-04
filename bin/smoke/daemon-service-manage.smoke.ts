@@ -70,7 +70,7 @@ if (process.platform !== "linux") {
       const result = spawnSync(process.execPath, [daemon, "daemon", verb, "--daemon-home", home, "--json", ...extra], {
         cwd: root, env, encoding: "utf8", timeout: 30_000,
       });
-      let doc: { result?: { state?: string; unit?: string }; error?: { message?: string; code?: string } } | undefined;
+      let doc: { result?: { state?: string; unit?: string }; error?: { message?: string; code?: string; remedy?: string } } | undefined;
       try { doc = result.stdout ? JSON.parse(result.stdout) as typeof doc : undefined; } catch { doc = undefined; }
       return { status: result.status, doc, stdout: result.stdout, stderr: result.stderr, error: result.error?.message };
     };
@@ -80,7 +80,7 @@ if (process.platform !== "linux") {
       });
       const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
         event?: string; ok?: boolean;
-        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; identityKnown?: boolean; busy?: boolean; location?: string };
+        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; identityKnown?: boolean; busy?: boolean; location?: string; unconfirmedSpaces?: string[]; accountRecordsUnreadable?: boolean };
         error?: { code?: string; message?: string; native?: { code?: string } };
       });
       return { status: result.status, frame: frames.at(-1), stdout: result.stdout, stderr: result.stderr };
@@ -373,14 +373,38 @@ if (process.platform !== "linux") {
     check("a space with unconfirmed disconnection prevents a clean remove", unconfirmed.frame?.ok === false
       && unconfirmed.frame.error?.native?.code === "UNINSTALL_CLEANUP_INCOMPLETE"
       && unconfirmed.frame.error.message?.includes("team") === true && existsSync(receiptPath) && existsSync(store), unconfirmed.frame ?? unconfirmed.stderr);
-    // Simulate resolving the remote registration before retry; an identity alone never registered.
-    for (const name of ["service-connect.json", "register-request.json", "service-store"]) rmSync(join(recordDir, name), { recursive: true });
-    const removed = desktop({ op: "remove-service", confirm: true, agents: [] });
+    const retry = run("uninstall", ["--yes"]);
+    check("a permanently missing mesh remains unconfirmed on retry and explains local removal", retry.status === 4
+      && /uninstall.*--local.*--yes/.test(retry.doc?.error?.remedy ?? "") && existsSync(receiptPath) && existsSync(store), retry);
+    const accountFile = join(home, "daemon", "account-spaces.json");
+    for (const type of ["directory", "corrupt file"]) {
+      if (type === "directory") mkdtempReady(accountFile);
+      else writeFileSync(accountFile, "not valid JSON", { mode: 0o600 });
+      const damaged = desktop({ op: "remove-service", confirm: true, agents: [] });
+      check(`Desktop names the unreadable account records (${type})`, damaged.frame?.ok === false
+        && damaged.frame.error?.native?.code === "UNINSTALL_SPACE_RECORDS_UNREADABLE"
+        && damaged.frame.error.message?.includes("account-spaces.json") === true && existsSync(receiptPath), damaged.frame ?? damaged.stderr);
+      if (type === "directory") rmSync(accountFile, { recursive: true });
+    }
+    const refusedLocal = desktop({ op: "remove-service", localOnly: true });
+    check("local-only Settings removal requires confirmation", refusedLocal.frame?.ok === false && refusedLocal.frame.error?.code === "BAD_REQUEST"
+      && existsSync(receiptPath) && existsSync(store), refusedLocal.frame ?? refusedLocal.stderr);
+    const refusedCli = run("uninstall", ["--local"]);
+    check("local-only CLI removal requires --yes", refusedCli.status === 1 && refusedCli.doc?.error?.code === "USAGE_INVALID" && existsSync(receiptPath), refusedCli);
+    const localSettings = desktop({ op: "remove-service", confirm: true, agents: [], localOnly: true });
+    check("confirmed Settings local removal completes for a missing mesh", localSettings.frame?.ok === true && localSettings.frame.result?.state === "removed"
+      && JSON.stringify(localSettings.frame.result.unconfirmedSpaces) === '["team"]' && !existsSync(receiptPath) && !existsSync(store), localSettings.frame ?? localSettings.stderr);
+    const reinstalled = run("install");
+    check("the stand-in can reinstall for package removal", reinstalled.status === 0 && existsSync(receiptPath), reinstalled);
+    writeFileSync(join(recordDir, "service-connect.json"), "private fixture record", { mode: 0o600 });
+    // Both Windows package uninstallers send this same bridge request through their native helper.
+    const removed = desktop({ op: "remove-service-for-uninstall" });
     const after = desktop({ op: "service" });
-    check("remove deletes the unit, the receipt, and the local service records", removed.frame?.ok === true && removed.frame.result?.state === "removed"
-      && !("deregistered" in (removed.frame.result ?? {}))
+    check("package uninstall completes locally and reports unchecked remote registrations", removed.frame?.ok === true && removed.frame.result?.state === "removed"
+      && removed.frame.result.accountRecordsUnreadable === true && JSON.stringify(removed.frame.result.unconfirmedSpaces) === '["team"]'
       && !existsSync(unitPath) && !existsSync(receiptPath)
       && ["service-connect.json", "service-store", "register-request.json", "service-identity.json"].every((name) => !existsSync(join(recordDir, name)))
+      && readFileSync(accountFile, "utf8") === "not valid JSON"
       && readFileSync(keptLog, "utf8") === "preserve Manager log"
       && after.frame?.ok === true && after.frame.result?.availability === "absent", { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
   } finally {

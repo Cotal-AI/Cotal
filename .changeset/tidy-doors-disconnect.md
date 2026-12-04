@@ -4,4 +4,4 @@
 "@cotal-ai/core": patch
 ---
 
-Removing the background service disconnects this computer from its spaces and names any disconnections it could not confirm. The sign-in stays available, and incomplete removal keeps the records needed to retry.
+Removing the background service disconnects this computer from its spaces and names any disconnections it could not confirm. You can explicitly remove the service locally if any space cannot be checked. The sign-in stays available.

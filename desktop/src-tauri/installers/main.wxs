@@ -113,6 +113,7 @@
     {{/if}}
     <InstallExecuteSequence>
       <RemoveShortcuts>Installed AND NOT UPGRADINGPRODUCTCODE</RemoveShortcuts>
+      <Custom Action="SetRemoveCotalServiceCommand" Before="RemoveCotalService">REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="RemoveCotalService" Before="CloseCotalApp">REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="CloseCotalApp" Before="InstallValidate">REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="RemoveCotalLogin" Before="RemoveFiles">REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
@@ -126,8 +127,10 @@
     <CustomAction Id="RemoveCotalCommand" FileKey="Path" ExeCommand="--remove-command-line" Execute="deferred" Impersonate="yes" Return="check" />
     <!-- Both run as the installing user before InstallValidate. That is where Windows Installer checks for files in use, and the service's
          processes have no window it could ask to close, so anything still running would leave the person on its "close these applications" prompt. -->
-    <!-- The installing user's background service, removed through the packaged runtime before anything else; a refusal ends the uninstall before any file changes. -->
-    <CustomAction Id="RemoveCotalService" FileKey="Path" ExeCommand="--remove-service" Execute="immediate" Return="check" />
+    <!-- Log the packaged runtime's local removal report. A refusal still ends the uninstall before file changes. -->
+    <Property Id="WixQuietExecCmdTimeout" Value="300000" />
+    <CustomAction Id="SetRemoveCotalServiceCommand" Property="WixQuietExecCmdLine" Value="&quot;[!Path]&quot; --remove-service" />
+    <CustomAction Id="RemoveCotalService" BinaryKey="WixCA" DllEntry="WixQuietExec" Execute="immediate" Return="check" Impersonate="yes" />
     <!-- The window only hides on close. End what still runs from this installation, as the NSIS uninstaller does. -->
     <CustomAction Id="CloseCotalApp" FileKey="Path" ExeCommand="--close-app" Execute="immediate" Return="check" />
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize" />

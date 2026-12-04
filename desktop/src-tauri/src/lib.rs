@@ -70,12 +70,14 @@ pub enum DesktopRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         agents: Option<Vec<String>>,
     },
-    #[serde(rename = "remove-service")]
+    #[serde(rename = "remove-service", rename_all = "camelCase")]
     RemoveService {
         #[serde(skip_serializing_if = "Option::is_none")]
         confirm: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         agents: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        local_only: Option<bool>,
     },
     #[serde(rename = "stop")]
     Stop {
@@ -157,8 +159,8 @@ impl DesktopRequest {
                 (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
                 _ => return Err("Invalid background service confirmation.".into()),
             },
-            Self::RemoveService { confirm, agents } => match (confirm, agents) {
-                (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
+            Self::RemoveService { confirm, agents, local_only } => match (confirm, agents) {
+                (Some(true), Some(names)) if *local_only != Some(false) && names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
                 _ => return Err("Invalid background service removal confirmation.".into()),
             },
             Self::SpaceRecover { space, candidate, holder } => {
@@ -354,6 +356,9 @@ mod tests {
         let remove = serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service"}"#).unwrap();
         assert!(remove.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service","confirm":true,"agents":[],"localOnly":true}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service","localOnly":true}"#).unwrap().validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service-for-uninstall"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":["alpha"]}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());

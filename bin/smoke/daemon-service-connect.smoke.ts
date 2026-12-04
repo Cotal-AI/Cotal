@@ -1438,6 +1438,9 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
 
         // Every native operation is a recorder, never the host's service manager.
         const native = join(root, "native");
+        const receiptBeforeRemove = readFileSync(unitReceiptFile(paths));
+        const unitSource = (JSON.parse(receiptBeforeRemove.toString("utf8")) as { unitPath: string }).unitPath;
+        const unitBeforeRemove = readFileSync(unitSource);
         writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nconst args=process.argv.slice(2).join(' ');if(args==='--user show-environment')console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(root, "config")}`)});else if(!['--user --no-ask-password --no-pager stop cotal-daemon.service','--user --no-ask-password --no-pager disable cotal-daemon.service','--user --no-ask-password --no-pager daemon-reload'].includes(args))process.exit(99);\n`, { mode: 0o700 });
         const preview = await cli(["uninstall", "--dry-run"]);
         assert.equal(preview.status, 0); assert.ok(existsSync(peerStore), "preview preserves credentials");
@@ -1511,14 +1514,37 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
           } finally { saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" }); }
           const accountFile = join(daemonDir, "account-spaces.json");
           const accountState = readFileSync(accountFile, "utf8");
+          const previousBinding = retirementBinding;
+          const previousCatalog = catalog;
+          retirementBinding = { machineId: previousBinding.machineId, space: ON };
+          catalog = { account: { idpUrl, issuer: account.issuer, sub: account.sub }, spaces: [
+            { id: ON, slug: ON, name: ON, kind: "team", role: "owner", unavailable: "fixture has no account discovery URL" },
+          ] };
+          accountDesired = true;
           writeFileSync(accountFile, JSON.stringify({ v: 1, spaces: { [ON]: { owner: account.ownerKey, id: ON, revision: 1 } } }), { mode: 0o600 });
           try {
             accountHttp = 401;
             const rejected = await cli(["uninstall", "--yes"]);
             assert.equal(rejected.status, 4, rejected.out + rejected.err);
             assert.deepEqual(rejected.doc?.error?.cause?.detail?.signIn, [ON]);
+            accountHttp = 403;
+            const forbidden = await cli(["uninstall", "--yes"]);
+            assert.equal(forbidden.status, 4, forbidden.out + forbidden.err);
+            assert.deepEqual(forbidden.doc?.error?.cause?.detail?.accountRefused, [ON]);
+            assert.match(forbidden.doc?.error?.message, /The account host refused this computer/);
+            accountHttp = 200;
+            intentHttp = 403;
+            const writeRefused = await desktop({ op: "remove-service", confirm: true, agents: [] });
+            assert.equal(writeRefused.ok, false, "account host refuses the PUT despite the successful GET");
+            assert.deepEqual(writeRefused.error?.native?.detail?.accountRefused, [ON]);
+            assert.match(writeRefused.error.message, /The account host refused this computer/);
+            assert.ok(existsSync(unitReceiptFile(paths)) && identityOf(ON));
           } finally {
             accountHttp = 200;
+            intentHttp = 200;
+            accountDesired = false;
+            retirementBinding = previousBinding;
+            catalog = previousCatalog;
             writeFileSync(accountFile, accountState, { mode: 0o600 });
           }
           const cleanup = managerCleanupFile(home, ON);
@@ -1546,6 +1572,20 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         assert.equal(existsSync(unitReceiptFile(paths)), false);
         assert.ok(existsSync(paths.lock), "the lifetime lock inode remains");
         assert.equal(readFileSync(managerFile, "utf8"), "retained");
+        writeFileSync(unitReceiptFile(paths), receiptBeforeRemove, { mode: 0o600 });
+        writeFileSync(unitSource, unitBeforeRemove, { mode: 0o600 });
+        writeFileSync(intentFile(ON), JSON.stringify({ v: 1, space: ON }), { mode: 0o600 });
+        writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner: account.ownerKey, id: ON, revision: 1 } } }), { mode: 0o600 });
+        const pollsBefore = accountPolls, writesBefore = intentWrites, hitsBefore = hits.length;
+        const local = await cli(["uninstall", "--local", "--yes"]);
+        assert.equal(local.status, 0, local.out + local.err);
+        assert.equal(local.doc?.result?.localOnly, true);
+        assert.deepEqual(local.doc?.result?.unconfirmedSpaces, [ON]);
+        assert.equal(accountPolls, pollsBefore);
+        assert.equal(intentWrites, writesBefore);
+        assert.equal(hits.length, hitsBefore);
+        assert.equal(JSON.parse(readFileSync(join(daemonDir, "account-spaces.json"), "utf8")).spaces[ON].removedAt, 1);
+        assert.ok(!existsSync(intentFile(ON)) && !existsSync(unitReceiptFile(paths)));
         check("C5r live retirement, failure recovery, isolation and sign-out passed", true);
       } finally {
         retirementBinding = undefined;
