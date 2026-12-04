@@ -11,6 +11,7 @@ const replacePrompt = "Replace it with the current Codex setup now? [y/N]:";
 const launchPrompt = "Start Codex now? [y/N]:";
 const installedLine = /Codex CLI \S+ installed successfully\./;
 const olderInstallLine = /^==> We found an older Codex install at (.+)$/;
+const questionLine = /\?\s*(?:\[[^\]]+\])?\s*:?$|\?[^\r\n]*:\s*$|\[(?:y(?:es)?\s*[/|]\s*n(?:o)?|n(?:o)?\s*[/|]\s*y(?:es)?)\]\s*:?$/i;
 const stopTimeoutMs = 10_000;
 
 type Emit = (line: string) => void;
@@ -39,7 +40,7 @@ export function codexReplacementConsole(dir: string, write: Emit, progress: Emit
         answeredAt = position;
         write("y\r");
         progress("Replacing the older Codex installation…");
-      } else if ((line !== replacePrompt || position !== answeredAt) && /\?\s*(?:\[[^\]]+\])?\s*:?$|\[(?:y(?:es)?\s*[/|]\s*n(?:o)?|n(?:o)?\s*[/|]\s*y(?:es)?)\]\s*:?$/i.test(line)) {
+      } else if ((line !== replacePrompt || position !== answeredAt) && questionLine.test(line)) {
         // Read-Host can split its question and answer hint across writes.
         if ([replacePrompt, launchPrompt].some(prompt => prompt.startsWith(line) && prompt !== line)) return;
         return { question: line, installed: confirmed && line === launchPrompt && installedLine.test(clean) };
@@ -76,8 +77,8 @@ export async function replaceStandaloneCodex(powershell: string, taskkill: strin
   if (result.code !== 0 && !result.installed) throw codexReplacementFailure("OpenAI’s installer stopped before completing the Codex update.", detail);
   let replaced = false;
   try { replaced = result.confirmed && lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink() === true; }
-  catch { throw codexReplacementFailure("Choose Check again because Cotal could not read the Codex installation after the update.", detail); }
-  if (!replaced) throw codexReplacementFailure("Choose Check again because OpenAI’s installer did not confirm that it replaced the older Codex.", detail);
+  catch { throw codexReplacementFailure("Cotal couldn’t read the Codex installation after the update.", detail); }
+  if (!replaced) throw codexReplacementFailure("OpenAI’s installer did not confirm that it replaced the older Codex.", detail);
   return { code: 0, timedOut: false, tail: result.tail };
 }
 
