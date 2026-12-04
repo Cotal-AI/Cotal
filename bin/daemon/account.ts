@@ -143,6 +143,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   const contexts = new Map<string, AccountContext>();
   const tasks = new Set<Promise<void>>();
   let stopped = false;
+  let paused = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let work: Promise<void> | undefined;
   const abort = new AbortController();
@@ -183,6 +184,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     noteCloud(context, next.logged);
   };
   const tick = async (scheduled = false) => {
+    if (paused || stopped) return;
     void sample();
     const accounts = signedInMachineAccounts(home).filter(account => !pausedLogoutIdps.has(normalizeIdpUrl(account.idpUrl)));
     reconciler.retainAccounts(accounts.map(account => account.ownerKey));
@@ -221,7 +223,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     });
   };
   function arm() {
-    if (stopped) return;
+    if (stopped || paused) return;
     if (timer) clearTimeout(timer);
     const now = Date.now();
     const waits = [...contexts.values()].flatMap(context => {
@@ -235,7 +237,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     timer.unref();
   }
   function run() {
-    if (stopped || work) return;
+    if (stopped || paused || work) return;
     work = tick(true).catch(() => { if (!stopped) { for (const context of contexts.values()) if (context.state.mode === "account") beginRetry(context, "unreachable"); } }).finally(() => {
       work = undefined;
       notify();
@@ -252,6 +254,8 @@ export function createAccountComputer(home: string, version: string, reconciler:
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
     async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
+    async pause() { paused = true; clearTimeout(timer); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    resume() { paused = false; run(); },
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,
     repairScope: (key: string) => accountScope(contexts, reconciler, key),

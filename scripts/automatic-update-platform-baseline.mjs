@@ -185,9 +185,9 @@ export function extensionVersionChecks({extensions, before, target, fixture, ins
 }
 
 /** Ask the same public CLI the cell drives, then verify its manifest and packages on disk. */
-export async function observedExtensions({ config, run, platform = process.platform, layout = 'npm' }) {
+export async function observedExtensions({ config, run, layout = 'npm' }) {
   let root = join(config, 'extensions');
-  if (platform !== 'win32' && layout !== 'checkout') {
+  if (layout !== 'checkout') {
     const reply = await run(['ext', '--json']);
     assert(reply.exit === 0 && reply.signal === null && reply.timeout === false, 'extension root observation failed');
     const result = JSON.parse(reply.stdout).result;
@@ -1481,8 +1481,8 @@ export async function matrixCell(options) {
       if (['npm', 'installer'].includes(options['follow-on-action']) && report.manualServiceFinalState.updateRoute !== 'in-place') report.manualServiceFinalState.passed = false;
       check('independent manual service final state', report.manualServiceFinalState.passed, report.manualServiceFinalState);
       if (!report.manualServiceFinalState.passed) report.result = 'failed';
-      if (nextHopMode) report.nextHop.passed = report.nextHop.passed === true && report.manualServiceFinalState.passed && report.assertions.every(row => row.passed);
-    } else if (nextHopMode && (state === 'recovery' || options['disabled-daemon-before-update'] === 'true' || Boolean(desktopRuntime))) {
+      if (report.nextHop) report.nextHop.passed = report.nextHop.passed === true && report.manualServiceFinalState.passed && report.assertions.every(row => row.passed);
+    } else if (report.nextHop && (state === 'recovery' || options['disabled-daemon-before-update'] === 'true' || Boolean(desktopRuntime))) {
       report.nextHop.passed = report.nextHop.passed === true && report.assertions.every(row => row.passed);
     }
     if (compositionCleanup && !daemonHostedManager) {

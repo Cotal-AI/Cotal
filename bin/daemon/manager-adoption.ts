@@ -2,12 +2,13 @@ import { existsSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
 import { readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
-import { assertManagerUserService, findManagerUnit, ManagerUnit } from "./manager-unit.js";
+import { assertManagerUserService, findManagerUnit, ManagerUnit, type ManagerControl } from "./manager-unit.js";
 
 type Adoption = {
   home: string;
   version: string;
   paths: DaemonPaths;
+  control?: ManagerControl;
   live: Map<string, Live>;
   intent: (space: string) => string;
   exited: (l: Live) => void;
@@ -16,7 +17,7 @@ type Adoption = {
 
 export async function attachHostedManagerUnit(deps: Adoption, space: string, existing?: Live): Promise<boolean> {
   const { home, version, paths, live, intent, exited, ready } = deps;
-  const unit = await findManagerUnit(home, space, paths);
+  const unit = await findManagerUnit(home, space, paths, true, undefined, deps.control);
   if (!unit) return false;
   let instanceId: string;
   try {
