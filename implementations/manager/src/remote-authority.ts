@@ -52,6 +52,7 @@ import {
 } from "@cotal-ai/core";
 import { claimIdentityRecord, identityOf, spaceKey } from "@cotal-ai/workspace";
 import type { RunHostingContext } from "./run-hosting.js";
+import type { ManagerOptions } from "./manager.js";
 
 export interface RemoteManagerIdentityState {
   v: 1;
@@ -474,6 +475,19 @@ export function remoteManagerMaintenanceResult(
     throw new Error(`manager maintenance has no result for operation ${unhandled}`);
   }
   return result;
+}
+
+export function remoteRetainedAgentValidator(
+  state: RemoteManagerIdentityState,
+  registrationProof: string,
+  serveEpoch: number,
+  validate: (request: RemoteRetainedAgentValidationRequest) => Promise<RemoteRetainedAgentValidationResult>,
+): NonNullable<ManagerOptions["remoteAuthority"]>["validateRetainedAgent"] {
+  return async ({ owner, actor, lifecycleUid, actorToken, sentinelCreds, includeRootExpiresAt }) => {
+    const request = remoteRetainedAgentValidationRequest(state, "cli", registrationProof, serveEpoch,
+      { owner, actor, lifecycleUid }, actorToken, sentinelCreds, includeRootExpiresAt);
+    return retainedAgentAuthority(await validate(request), request);
+  };
 }
 
 export function remoteRetainedAgentValidationRequest(

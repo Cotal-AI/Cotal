@@ -11,7 +11,7 @@ export const SLEEP_OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: ["name", "lifecycleUid", "sessionId", "asleepAt"],
-  properties: { ...seat, asleepAt: milliseconds, wakeBy: milliseconds, keptUntil: milliseconds },
+  properties: { ...seat, asleepAt: milliseconds, wakeBy: milliseconds },
 } as const;
 
 export const WAKE_OUTPUT_SCHEMA = {
@@ -22,12 +22,5 @@ export const WAKE_OUTPUT_SCHEMA = {
     ...seat,
     asleepForMs: milliseconds,
     conversation: { enum: ["same", "fresh", "copy"] },
-    interrupted: { type: "boolean" },
-    storedCopiesFull: {
-      type: "object",
-      additionalProperties: false,
-      required: ["limit"],
-      properties: { limit: { type: "integer", minimum: 1 } },
-    },
   },
 } as const;

@@ -83,7 +83,7 @@ import { askManager, scatterManager, managerFailure, readFailure, refuseUnregist
  * Detached LAUNCH is `cotal spawn --detach` (spawn.ts) — one launch grammar for both modes.
  */
 
-const nameFlag = (what: string) =>
+export const nameFlag = (what: string) =>
   ({ name: "name", type: "string", value: "<n>", description: what }) as const;
 
 // #651: the same rows, two richer presentations. `--wide` stays human (one dim facts line per
@@ -115,11 +115,11 @@ export const inputFlags = [
   onFlag, jsonFlag, plainFlag,
 ] as const satisfies readonly FlagSpec[];
 
-export function managedAgentComplete(argv: string[]): CompletionResult {
-  const flag = completingFlagValue(argv, attachFlags);
+export function managedAgentComplete(argv: string[], flags: readonly FlagSpec[] = attachFlags): CompletionResult {
+  const flag = completingFlagValue(argv, flags);
   if (flag?.name === "name") return { items: [], directive: "nofiles" };
   if (argv.length <= 1)
-    return { items: attachFlags.map((f) => ({ value: `--${f.name}`, description: f.description })), directive: "nofiles" };
+    return { items: flags.map((f) => ({ value: `--${f.name}`, description: f.description })), directive: "nofiles" };
   return { items: [], directive: "nofiles" };
 }
 
@@ -206,7 +206,7 @@ export async function stop(args: ParsedArgs): Promise<void> {
     name = managedTarget(args, "stop");
     refuseControlCreds(v.creds, v.space);
     const refusal = { onRefusal: v.json ? "throw" as const : undefined };
-    pin = await pinForTarget({ ...v, name } as never, "cotal stop", stopRetryWords(v), refusal);
+    pin = await pinForTarget({ ...v, name } as never, "cotal stop", stopRetryWords(v), { ...refusal, includeAsleep: true });
     on = pin.instanceId;
     // A typed pin the registry does not list is refused at once, as spawn refuses it. Stop's admin
     // instrument holds no registry read, so the check uses the one ps reads the registry with.
@@ -338,7 +338,7 @@ function fmtUptime(ms: number): string {
 /** {@link onRerun} for a verb that names an agent: the agent, then the other words as given (#7322). */
 function onRemedyVerb(verb: string, v: { name?: unknown; space?: unknown; server?: unknown }, rest: readonly string[] = []): string {
   const name = String(v.name);
-  const named = name.startsWith("-") && /^(?:cotal )?(?:attach|stop|input)$/.test(verb) ? `--name=${name}` : name;
+  const named = name.startsWith("-") && /^(?:cotal )?(?:attach|stop|input|sleep|wake)$/.test(verb) ? `--name=${name}` : name;
   return onRerun(verb, v, [named, ...rest]);
 }
 

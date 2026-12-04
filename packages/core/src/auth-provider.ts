@@ -559,7 +559,7 @@ export interface AuthProvider extends Extension {
     actor: string;
     actorToken: string;
     sentinelCreds: string;
-    /** Include the current root's expiry from the local auth service, when supported. */
+    /** Require the current root's expiry from the local auth service, or throw if unavailable. */
     includeRootExpiry?: boolean;
   }): Promise<RetainedAgentAuthority>;
   /**

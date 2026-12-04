@@ -2236,7 +2236,7 @@ Registered declaration:
   ],
   "capability": "manager.lifecycle",
   "inputDigest": "sha256:8948b2a9ab3712be1ead1b9a1c854f68ab27a9a1f3edeb6df118929542e0e03b",
-  "outputDigest": "sha256:a0b803504d3caff6af780cae37a9a69f912c88804917809836c53368b7121217"
+  "outputDigest": "sha256:dd2a1c3c79cccd5e44a8b838000c2914d14b68738a999283d5dc3d653c41dc6f"
 }
 ```
 
@@ -2282,10 +2282,6 @@ Output schema:
     "wakeBy": {
       "type": "integer",
       "minimum": 0
-    },
-    "keptUntil": {
-      "type": "integer",
-      "minimum": 0
     }
   }
 }
@@ -2306,7 +2302,7 @@ Registered declaration:
   ],
   "capability": "manager.lifecycle",
   "inputDigest": "sha256:8948b2a9ab3712be1ead1b9a1c854f68ab27a9a1f3edeb6df118929542e0e03b",
-  "outputDigest": "sha256:e63c53c89f1b3b7dfcdf3fe070451f76b7b8f9dd38690e272a7bda7ca4f6eb8b"
+  "outputDigest": "sha256:4310dfc8d543e780e6aaa095c908307648f9dca6d9eb3237c3cb7cb683711667"
 }
 ```
 
@@ -2356,22 +2352,6 @@ Output schema:
         "fresh",
         "copy"
       ]
-    },
-    "interrupted": {
-      "type": "boolean"
-    },
-    "storedCopiesFull": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "limit"
-      ],
-      "properties": {
-        "limit": {
-          "type": "integer",
-          "minimum": 1
-        }
-      }
     }
   }
 }

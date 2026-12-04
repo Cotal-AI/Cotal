@@ -861,8 +861,9 @@ export const cotalAuthProvider: AuthProvider = {
   async validateRetainedAgent(opts) {
     const authority = await validateRetainedManagedAgent(opts);
     if (!opts.includeRootExpiry) return authority;
+    const unavailable = "the auth service cannot provide the retained credential expiry";
     const info = loadAuthServiceInfo(opts.dir);
-    if (!info || !pidAlive(info.pid)) return authority;
+    if (!info || !pidAlive(info.pid)) throw new Error(unavailable);
     const url = new URL(LOCAL_RETAINED_EXPIRY_PATH, info.url);
     if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.username || url.password)
       throw new Error("local retained expiry requires the auth service's loopback listener");
@@ -874,11 +875,12 @@ export const cotalAuthProvider: AuthProvider = {
       signal: AbortSignal.timeout(5_000),
     });
     const result = await readAuthResponseJson(res, "local retained agent expiry") as { lifecycleUid?: unknown; rootExpiresAt?: unknown; error?: string };
-    if (res.status === 404) return authority;
+    if (res.status === 404) throw new Error(unavailable);
     if (!res.ok) throw new Error(result.error ?? `local retained agent expiry returned HTTP ${res.status}`);
     if (result.lifecycleUid !== authority.lifecycleUid) throw new Error("retained agent lifecycle changed while reading root expiry");
     const rootExpiresAt = parseOptionalRootExpiresAt(result.rootExpiresAt, "local retained agent expiry");
-    return rootExpiresAt === undefined ? authority : { ...authority, rootExpiresAt };
+    if (rootExpiresAt === undefined) throw new Error(unavailable);
+    return { ...authority, rootExpiresAt };
   },
 
   agentBearerCommand: "agent-bearer",

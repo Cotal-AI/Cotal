@@ -304,7 +304,7 @@ the reads a launch needs, subject to the execution-mode limit above. It may also
 list the caller's own agents. An `admin` actor's view carries the operator reads there, `slots`
 included. A `run`-only or no-scope agent view gets none of them. A
 person's own view, minted from their sign-in, calls `inspect` and `ps` there whatever its scope,
-with owner-mode `despawn`, `attach`, `input` and `interrupt`
+with owner-mode `despawn`, `attach`, `input`, `interrupt`, `sleep` and `wake`
 ([your own agents](identity-user-auth.mdx#delegation)). When that person's grant holds `spawn`, their
 own view also calls [`harness-sessions`](#harness-sessions) there. No managed agent, static or
 operator view holds it. A user
