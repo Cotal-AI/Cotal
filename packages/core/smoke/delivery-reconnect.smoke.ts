@@ -706,7 +706,8 @@ async function checkLateDeliveryAuthority() {
   } finally { await fixture.close(); }
 }
 
-async function checkHistoryDuringDaemonRouteRead(daemon: CotalEndpoint, reader: CotalEndpoint, channel: string, id: string, records: string) {
+async function checkHistoryDuringDaemonRouteRead(daemon: CotalEndpoint, reader: CotalEndpoint, channel: string, id: string, records: string,
+  publishWhileBlocked: () => Promise<boolean>) {
   const { conn, history } = daemon as unknown as { conn: ConnectionState; history: EndpointHistory };
   const wire = conn.nc!;
   const cid = wire.info!.client_id;
@@ -738,6 +739,8 @@ async function checkHistoryDuringDaemonRouteRead(daemon: CotalEndpoint, reader: 
     check("known-off reserved CHAT readHistory returns the retained page while native authority validation is blocked",
       matched === true && !ready && conn.nc === wire && wire.info?.client_id !== cid && conn.pluginChannelEpoch === 0,
       { matched, ready, cid, current: wire.info?.client_id });
+    check("known-off reserved CHAT fans out during native authority validation without a deferred delivery",
+      await publishWhileBlocked() && !ready);
   } finally {
     history.channelHistory = read;
     wire.request = request;
@@ -750,7 +753,7 @@ async function checkHistoryDuringDaemonRouteRead(daemon: CotalEndpoint, reader: 
 
 async function checkKnownOffDeliveryAuthority(space: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>,
   provisioner: CotalEndpoint, daemon: CotalEndpoint) {
-  const chat = "authority-chat", reserved = `${PLUGIN_CHANNEL_ROOT}.authority.test`;
+  const chat = "authority-chat", reserved = `${PLUGIN_CHANNEL_ROOT}.notes`;
   const readerId = newIdentity(), readerUid = mintLifecycleUid(), writerId = newIdentity(), writerUid = mintLifecycleUid();
   const reader = new CotalEndpoint({ space, servers: SERVERS, lifecycleUid: readerUid,
     creds: await provisionAgent(provisioner, auth, readerId, { lifecycleUid: readerUid, allowSubscribe: [chat, reserved] }),
@@ -796,7 +799,11 @@ async function checkKnownOffDeliveryAuthority(space: string, auth: Awaited<Retur
     if (!(await reader.durableJoinChannel(chat)).durable || !(await reader.readHistory(reserved)).items.some(({ id }) => id === legacy.id))
       throw new Error("known-off authority fixture did not establish CHAT membership and legacy reserved history");
     await reader.durableJoinChannel(reserved);
-    await checkHistoryDuringDaemonRouteRead(daemon, reader, reserved, legacy.id, records);
+    await checkHistoryDuringDaemonRouteRead(daemon, reader, reserved, legacy.id, records, async () => {
+      const start = performance.now();
+      const post = await writer.multicast("ordinary reserved CHAT during a held revalidation", { channel: reserved });
+      return await until(() => received.has(post.id), 18) && performance.now() - start < 1_000;
+    });
 
     // The same native wire rereads a real broker tombstone, not a mocked API failure.
     const state = (daemon as unknown as { conn: ConnectionState }).conn;
