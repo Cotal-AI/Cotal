@@ -219,6 +219,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         child.once("close", code => resolve({ code, output: readOutput() }));
       });
       child = undefined;
+      if (closed && host.node) return;
       const recorded = JSON.parse(readFileSync(join(homeCotalDir(), "update-attempt.json"), "utf8")) as Attempt;
       state = settledAttempt(state, recorded, ended, latest);
       persist(); host.report(state.result);

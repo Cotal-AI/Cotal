@@ -110,6 +110,7 @@ import { peerCredentials } from "@cotal-ai/seat";
 import { connect as connectNats } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { readSvcRecordLeader } from "../../packages/core/src/endpoint-service.js";
+import { describeEndpoint } from "../../packages/core/src/endpoint-caller.js";
 import {
   CotalEndpoint, EpEnvelopeError, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, compileContract, epAuthBucket, epCall, unansweredRequest, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, isReachable, mintCreds, mintLifecycleUid, mkSecretDir, newIdentity, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, issuedUserCaller, resolveService, invokeCommand, partsToText, provisionAgentDurables, type CotalMessage,
@@ -1053,6 +1054,7 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
     const token = await fetchToken();
     let first = true;
     let directCall: (() => ReturnType<typeof epCall>) | undefined;
+    let directDescribe: (() => ReturnType<typeof describeEndpoint>) | undefined;
     const contract = compileContract({ root: VOID_SCHEMA });
     const caller = new CotalEndpoint({ space: ON, servers, sentinelCreds: fixture.sentinelCreds, bearer: async () => {
       if (!first && renewable) return fetchToken();
@@ -1060,10 +1062,12 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
       return token;
     },
       onConnection: (nc) => {
-        if (direct) directCall = () => epCall(nc, ON, { mode: "inst", ...direct }, {
-          endpoint: "ai.cotal.machine", command: "machine-status", contract: { input: contract, output: contract },
-          caller: { owner: fixture.owner, actor: "probe", uid: fixture.callerUid }, bind: direct,
+        if (!direct) return;
+        const principal = { owner: fixture.owner, actor: "probe", uid: fixture.callerUid };
+        directCall = () => epCall(nc, ON, { mode: "inst", ...direct }, {
+          endpoint: "ai.cotal.machine", command: "machine-status", contract: { input: contract, output: contract }, caller: principal, bind: direct,
         }, { deadlineMs: 3000 });
+        directDescribe = () => describeEndpoint(nc, ON, "ai.cotal.machine", principal, { instanceId: direct.instanceId, deadlineMs: 3000 });
       },
       card: { name: "daemon-probe", kind: "endpoint", owner: fixture.owner, actor: "probe" }, lifecycleUid: fixture.callerUid,
       channels: [], registerPresence: false, watchPresence: false, watchChannels: false, consume: false });
@@ -1079,7 +1083,12 @@ child.once('error', error => { console.error(error.message); process.exitCode = 
         }
         return caller.invokeService("ai.cotal.machine", "machine-status", undefined, { instanceId: identityOf(ON)!.instanceId, deadlineMs: 3000 });
       },
-      describe: () => caller.describeService("ai.cotal.machine", { instanceId: direct?.instanceId ?? identityOf(ON)!.instanceId, deadlineMs: 3000, refresh: true }),
+      describe: () => caller.describeService("ai.cotal.machine", { instanceId: direct?.instanceId ?? identityOf(ON)!.instanceId, deadlineMs: 3000 }),
+      async pinnedDescribe() {
+        assert.ok(direct && directDescribe, "fixture caller has no pinned describe transport");
+        const { responder } = await directDescribe();
+        assert.deepEqual(responder, direct);
+      },
       stop: () => caller.stop(),
     };
   };
@@ -6127,12 +6136,12 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   assert.equal(hosted.instanceId, manager.instanceId);
                   assert.equal(hosted.pid, manager.pid);
                  }),
-                 observeAcrossActivation(endObservation.signal, async () => { await probe.describe(); }),
-                observeAcrossActivation(endObservation.signal, async () => {
+                 observeAcrossActivation(endObservation.signal, async () => {
                   const rows = await bindings();
                    assert.ok(renewalReleased || initialBindings.every(row => rows.some(current => current.cid === row.cid && current.subject === row.subject && current.qgroup === row.qgroup)),
                     "machine service changed broker connection or queue membership");
-                }),
+                 }),
+                 observeAcrossActivation(endObservation.signal, () => probe.pinnedDescribe()),
               ];
             }
             const birth = processBirth(previous.pid), managerBirth = processBirth(manager.pid);
@@ -6167,7 +6176,16 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
              if (retainHostedRepro) assert.equal(await retainedSeatReply(caller, previous.id, "retain-hosted:before"), `${previous.pid}:retain-hosted:before`);
              if (retainedWorkerDeath) {
                assert.ok(workerBefore && watcher);
+               const token = updateRequestGate();
+               const checkRequest = updateRequestGate();
+               releaseRequests = () => { token.release(); checkRequest.release(); };
+               deviceTokenGate = token.wait;
+               authorityGates.set(DENY, checkRequest.wait);
+               heldRequests = await holdUpdateRequests(paths, idpUrl, DENY);
+               await heldRequests.prompt();
+               await Promise.race([checkRequest.entered, sleep(5000).then(() => { throw new Error("fixture did not hold the in-flight connect-check"); })]);
                await promisify(execFile)("/usr/bin/systemctl", ["--user", "kill", "--kill-whom=main", "--signal=SIGKILL", workerBefore.unit], { env: realNativeEnv });
+               await heldRequests.interrupted();
                const deadline = Date.now() + 30_000;
                let workerAfter: Awaited<ReturnType<typeof fixtureWorkers>>[number] | undefined;
                while (Date.now() < deadline) {

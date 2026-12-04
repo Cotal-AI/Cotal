@@ -23,6 +23,7 @@ type Pending = {
   connection: Parameters<DaemonRequestWorker["handle"]>[1];
   resolve: () => void;
   timer: ReturnType<typeof setTimeout>;
+  statusOnDisconnect?: () => DaemonStatus;
   login?: string;
   replied?: boolean;
 };
@@ -60,8 +61,12 @@ function finish(peer: Peer, id: number, error?: string): void {
   peer.pending.delete(id);
   clearTimeout(pending.timer);
   if (pending.login) pending.connection.loginFinished(pending.login);
-  if (error && !pending.replied) void pending.connection.write({ v: DAEMON_PROTOCOL_VERSION, id: pending.requestId, ok: false,
-    error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: error } });
+  if (error && !pending.replied) {
+    const base = { v: DAEMON_PROTOCOL_VERSION, id: pending.requestId } as const;
+    void pending.connection.write(pending.statusOnDisconnect
+      ? { ...base, ok: true, result: pending.statusOnDisconnect() }
+      : { ...base, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: error } });
+  }
   pending.resolve();
   if (!peer.pending.size) peer.drained?.();
 }
@@ -180,9 +185,9 @@ function acceptWorker(socket: Socket, options: Options, generations: Map<string,
     clearTimeout(timer);
     if (peer) {
       peer.calls.close(error);
-      for (const id of peer.pending.keys()) finish(peer, id, "the daemon worker exited before confirming this request; the request was not replayed");
       if (generation?.current === peer) generation.current = undefined;
       onClose(peer);
+      for (const id of peer.pending.keys()) finish(peer, id, "the daemon worker exited before confirming this request; the request was not replayed");
     } else if (verified) generation?.failed?.(error ?? new Error("Daemon worker disconnected before authentication"));
   });
   send({ kind: "offer", protocols: DAEMON_OWNER_PROTOCOLS });
@@ -223,6 +228,7 @@ function routeRequests({ active, fenced, ready, retiring, services, status }: {
     if (request.op === "managers-prepare-restart" || request.op === "managers-abort-restart") { try { owner = connection.restartOwner(); } catch {} }
     const login = request.op === "login-start";
     const settled = new Promise<void>(resolve => peer.pending.set(id, { requestId: request.id, connection, resolve,
+      ...(request.op === "status" ? { statusOnDisconnect: status } : {}),
       timer: setTimeout(() => finish(peer, id, "the daemon worker did not confirm the request before its deadline"), login ? 20 * 60_000 : DAEMON_WORKER_CALL_TIMEOUT_MS) }));
     if (!login) connection.replyTask(settled);
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");

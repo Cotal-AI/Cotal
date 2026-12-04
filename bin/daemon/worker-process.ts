@@ -105,7 +105,7 @@ function workerControl(worker: Worker, version: string, startUpdates: () => void
 }
 
 export async function serveWorkerProcess(opts: ServeOptions, home: string, ticket: WorkerLaunchTicket, lifecycle: {
-  start: (worker: Worker, activate: (version: string) => Promise<void>, observeDiskFull: ObserveWrite) => void;
+  start: (worker: Worker, activate: (version: string) => Promise<void>, observeDiskFull: ObserveWrite, verifyOwner: () => Promise<boolean>) => void;
   pause: () => Promise<void>;
 }): Promise<void> {
   const path = workerSocketPath(opts.paths.socket);
@@ -137,15 +137,16 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
       clearTimeout(timer);
       calls = workerCalls(channel.send, message.version);
       const call = calls.call;
+      const verifyOwner = async () => await call("owned", []) === true;
       proxy = serviceProxy(home, (method, args) => call(method, [token, ...args]), message.services);
       const diskFull = createDiskFullState(notify);
       const counters = { requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0,
         cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0 } as ServerCounters;
-      worker = await createDaemonWorker(offered, { opts: { ...opts, stopAllowed: async () => await call("owned", []) === true }, machineHome: home,
+      worker = await createDaemonWorker(offered, { opts: { ...opts, stopAllowed: verifyOwner }, machineHome: home,
         services: proxy.services, diskFull, counters, notifyStatusWatchers: notify, deferWithdrawals: true,
         control: async (space, launch, frame) => await call("manager", [token, space, launch, frame]) as Record<string, unknown>,
       });
-      invoke = workerControl(worker, ticket.version, () => { lifecycle.start(worker!, async version => { await call("replace", [token, version]); }, diskFull.observe); }, lifecycle.pause, value => { token = value; }, writes);
+      invoke = workerControl(worker, ticket.version, () => { lifecycle.start(worker!, async version => { await call("replace", [token, version]); }, diskFull.observe, verifyOwner); }, lifecycle.pause, value => { token = value; }, writes);
       await call("initialized", []);
     };
     const channel = workerChannel(socket, raw => {

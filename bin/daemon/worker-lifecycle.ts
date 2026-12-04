@@ -16,13 +16,16 @@ export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | u
       updateStatus: () => updates?.status() ?? { current: version, automatic: false, failures: 0, lastResult: "starting" },
       updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); },
     }, home ?? homeCotalDir(), ticket, {
-      start(worker, activate, observeDiskFull) {
+      start(worker, activate, observeDiskFull, verifyOwner) {
+        let owned: boolean | "pending" = "pending";
+        void verifyOwner().then(value => { owned = value; }, () => { owned = false; });
         const workflowWait = async () => {
           try { await worker.generationSeats(); }
           catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
         };
-        updates = automaticUpdates({ version, node: executionIdentity()?.daemonRuntimeNode, eligible: () => home === undefined, prepare: async () => {}, workflowWait, abort: async () => {}, report: log }, observeDiskFull);
+        updates = automaticUpdates({ version, node: executionIdentity()?.daemonRuntimeNode, eligible: () => home === undefined && owned, prepare: async () => {}, workflowWait, abort: async () => {}, report: log }, observeDiskFull);
         stopWatching = watchDaemonGeneration(version, async next => {
+          if (!await verifyOwner()) throw new Error("no verified native launch marker; automatic activation is unavailable");
           if (updates?.updating() && !automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");
           await activate(next);
         }, log, (next, reason) => worker.generationPending(next, reason), true, workflowWait);

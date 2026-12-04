@@ -165,6 +165,7 @@ export async function holdUpdateRequests(paths: DaemonPaths, idp: string, space:
   };
   return {
     prompt: () => receive("login prompt", f => f.id === "held-login" && f.ok && "event" in f && f.event === "login-prompt", 10000),
+    interrupted: () => receive("interrupted connect-check", f => f.id === "held-check" && !f.ok && f.error.code === "OPERATION_UNKNOWN", 5000),
     results: () => Promise.all([
       receive("login result", f => f.id === "held-login" && f.ok && "event" in f && f.event === "login-result" && f.result.outcome === "signed-in", 10000),
       receive("connect-check reply", f => f.id === "held-check" && f.ok && "result" in f && "outcome" in f.result && f.result.outcome === "ready-to-register", 10000),
