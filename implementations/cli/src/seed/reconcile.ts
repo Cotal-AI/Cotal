@@ -4,6 +4,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import {
   CommandFailure,
+  assertConnectorWriteGeneration,
   claimUpdateClosureAccess,
   waitForUpdateClosure,
   waitForLocalLaunchClosure,
@@ -28,6 +29,7 @@ import {
   provenance,
   quarantineExtensionsManifest,
   repairConnectorSelection,
+  withConnectorWrite,
   type InstalledExtension,
   type InstalledExtensionPackage,
 } from "@cotal-ai/workspace";
@@ -210,6 +212,7 @@ async function reconcile(mode: Mode, automatic = false, resumeFirstSeed = false,
 }
 
 async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean): Promise<ReconcileResult> {
+  assertConnectorWriteGeneration();
   const generation = seedGeneration();
   const downgrade = seedDowngradeRefusal(generation);
   if (downgrade) throw downgrade;
@@ -225,6 +228,22 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
     } finally { release(); }
   }
   inheritConnectorConfig();
+  // The steady state returns before any write, so an ordinary command never copies the connectors. A write runs on
+  // its own working copy, which new launches switch to only when it finishes: running agents keep theirs.
+  if (mode === "auto" && steadyState(generation)) return NOOP;
+  return withConnectorWrite(() => reconcileWriting(mode, generation, automatic, resumeFirstSeed, selfUpdate, retryFailed));
+}
+
+/** Whether a plain automatic reconcile has nothing to do: no crash state to resume, and a current, healthy stamp. */
+function steadyState(generation: string): boolean {
+  if (readCursor() || recoveryPending()) return false;
+  // Steady state AND no reconcile in flight. The lock check is LAST (immediately before NOOP) so it is the
+  // linearization point: a `--force` that link-publishes the lock during the slower health/stamp reads is still
+  // caught here, and we fall through to acquire/wait rather than racing past into the command while it mutates.
+  return readWitness() !== undefined && authorityIntact() && builtinsAccounted() && builtinsMetadataCurrent() && !extensionsInventoryMissing() && officialExtensionsCurrent(generation) && readStamp()?.generation === generation && !reconcileLockActive();
+}
+
+async function reconcileWriting(mode: Mode, generation: string, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean): Promise<ReconcileResult> {
   // Cheap lock-free pre-check: the steady state (stamp current, authority intact) is the common case
   // on EVERY command and must not pay a lock acquire. Health checks run FIRST so a lost authority or a
   // crashed reconcile is caught before the stamp is trusted.

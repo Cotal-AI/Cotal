@@ -445,6 +445,12 @@ const homeUp = run(["up", "--server", "nats://127.0.0.1:1", "--json"], home);
 check("up in the home folder is one CONFLICT refusal, exit 2, naming a project folder", homeUp.status === 2 && homeUp.envelope?.error?.code === "CONFLICT" && /is your home folder/.test(homeUp.envelope.error.message ?? "") && /space create <space> --root <dir>/.test(homeUp.stdout), shown(homeUp));
 check("the home refusal keeps the startup options and the invoking folder", homeUp.envelope?.error?.remedy?.includes("repeat your original startup command from here with `--root <dir>`") === true && !homeUp.envelope.error.remedy.includes("run `cotal up` there"), shown(homeUp));
 check("it wrote no persona, pidfile or store in the home's .cotal", !existsSync(join(home, ".cotal", "agents")) && !existsSync(join(home, ".cotal", "nats.pid")) && !existsSync(join(home, ".cotal", "nats")), existsSync(join(home, ".cotal")) ? readdirSync(join(home, ".cotal")) : []);
+for (const flag of ["--json", "--plain"]) {
+  const refused = run(["up", "-f", "relative.yaml", flag], home);
+  const advice = refused.envelope?.error?.remedy ?? refused.stderr;
+  check(`home-folder manifest recovery keeps the invoking folder and drops ${flag}`,
+    refused.status === 2 && advice.includes("from here with `--root <dir>`") && advice.includes(`omit ${flag}`), shown(refused));
+}
 // With no stack there and none started or registered on this machine, down and its preview say
 // there is nothing to stop or preview, and name `cotal up` in a project as status does.
 sandbox(home);
@@ -452,6 +458,13 @@ const homeDown = run(["down", "--yes"], home);
 check("down --yes in a home with no stack is TARGET_NOT_FOUND, nothing to stop, and names `cotal up` in a project", homeDown.status === 2 && /there is no stack at this folder's root, and this machine has no stack started or registered, so there is nothing to stop/.test(homeDown.stderr) && /run `(?:pnpm )?cotal up` in a project/.test(homeDown.stderr), shown(homeDown));
 const homePreview = run(["down", "--dry-run", "--json"], home);
 check("down --dry-run in a home with no stack is TARGET_NOT_FOUND, nothing to preview, and names `cotal up` in a project", homePreview.status === 2 && homePreview.envelope?.error?.code === "TARGET_NOT_FOUND" && /no stack started or registered, so there is nothing to preview/.test(homePreview.envelope.error.message ?? "") && /^run `(?:pnpm )?cotal up` in a project$/.test(homePreview.envelope.error.remedy ?? ""), shown(homePreview));
+
+const namedPreview = run(["down", "--dry-run", "--space", "missing-preview", "--json"], home);
+const lookup = /`cotal (space show [^`]+)`/.exec(namedPreview.envelope?.error?.remedy ?? "")?.[1];
+const missing = lookup ? run(lookup.split(" "), folder) : undefined;
+check("the empty-machine preview suggests inspecting the requested space from any folder without starting a stack",
+  namedPreview.status === 2 && namedPreview.envelope?.target?.space === "missing-preview" && lookup === "space show missing-preview --json" &&
+  missing?.status === 2 && missing.envelope?.error?.code === "TARGET_NOT_FOUND" && missing.envelope.error.message?.includes('"missing-preview"') === true, shown(namedPreview));
 
 // A fresh folder under the home, whose only .cotal above it is the home's, becomes its own project
 // root on a bare up, also under a home that holds a stack. A run refused before it writes there leaves

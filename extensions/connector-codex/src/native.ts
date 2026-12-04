@@ -33,11 +33,13 @@ import { NativeRefused, type NativeActRequest, type NativeDispatcher, type Nativ
 import type { NativeKind, NativeSessionRow } from "@cotal-ai/core";
 import { AppServerRpcError } from "./app-server.js";
 import { checkpointPage } from "./checkpoints.js";
+import { activeSubagentRows } from "./native-subagents.js";
 import { accountRows, extensionRows, historyRow, hookRows, limitRows, mcpRows, sessionRow, settingRows, taskRows, type CodexHistoryItem } from "./native-rows.js";
 
 /** The kinds the Codex seat reads. */
 export const CODEX_NATIVE_KINDS: ReadonlySet<NativeKind> = new Set(["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]);
 const WITH_CHECKPOINTS: ReadonlySet<NativeKind> = new Set([...CODEX_NATIVE_KINDS, "checkpoints"]);
+const MAX_MCP_SERVERS = 256;
 /** The one action the Codex seat carries out. */
 export const CODEX_NATIVE_ACTIONS: ReadonlySet<"session-rename"> = new Set(["session-rename"]);
 
@@ -47,6 +49,8 @@ export interface NativeHost {
   readonly thread: string | undefined;
   /** Whether this app-server build has the qualified turn summary view. */
   readonly supportsCheckpoints?: boolean;
+  /** Whether this app-server build has the qualified direct-worker inventory. */
+  readonly supportsSubagentTasks?: boolean;
   /** The seat's working directory, the thread's cwd. */
   readonly cwd: string;
   /** One read request to the seat's own app-server. An error answer throws. */
@@ -86,15 +90,28 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
 
   const readers: Record<string, (q: NativeReadQuery) => Promise<NativeReadPage>> = {
     async mcp(q) {
-      const [status, config] = await Promise.all([
-        ask("mcpServerStatus/list", { threadId: thread(), detail: "toolsAndAuthOnly", limit: 100 }),
+      const [answer, config] = await Promise.all([
+        ask("mcpServerStatus/list", { threadId: thread(), detail: "toolsAndAuthOnly", limit: MAX_MCP_SERVERS }),
         ask("config/read", { includeLayers: false, cwd: host().cwd }),
       ]);
-      return pageOf(mcpRows(status, config, (name) => idOf("mcp", name)), q, snapshot("mcp"));
+      const status = answer as { data?: unknown; nextCursor?: unknown } | undefined;
+      if (!Array.isArray(status?.data) || status.data.length > MAX_MCP_SERVERS || status.nextCursor !== null) {
+        throw new Error("Codex did not return a complete bounded MCP inventory");
+      }
+      const rows = mcpRows(status, config, (name) => idOf("mcp", name));
+      // A local config edit can change the projected rows without a native notification.
+      return pageOf(rows, q, idOf(snapshot("mcp"), JSON.stringify(rows)));
     },
     async extensions(q) {
-      const [plugins, skills] = await Promise.all([ask("plugin/installed", { cwds: [host().cwd] }), ask("skills/list", { cwds: [host().cwd] })]);
-      return pageOf(extensionRows(plugins, skills, (k, n) => idOf(`extensions:${k}`, n)), q, snapshot("extensions"));
+      const cwds = [host().cwd];
+      const [plugins, skills] = await Promise.all([
+        ask("plugin/installed", { cwds }),
+        // In-place skill edits may not notify. Reload discovery on the first page, not every continuation.
+        ask("skills/list", { cwds, ...(q.position === undefined ? { forceReload: true } : {}) }),
+      ]);
+      const rows = extensionRows(plugins, skills, (k, n) => idOf(`extensions:${k}`, n));
+      // A reload can change the inventory without a skills/changed notification.
+      return pageOf(rows, q, idOf(snapshot("extensions"), JSON.stringify(rows)));
     },
     sessions: (q) => readSessions(q),
     async history(q) {
@@ -116,20 +133,23 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     },
     async tasks(q) {
       const live = host(), t = thread();
-      const [terminals, goal] = await Promise.all([
+      const [terminals, goal, subagents] = await Promise.all([
         live.nativeRequest("thread/backgroundTerminals/list", { threadId: t, limit: 100 }),
-        live.nativeRequest("thread/goal/get", { threadId: t }),
+        readTaskGoal(live, t),
+        activeSubagentRows(live, t, id => idOf("tasks:agent", id)),
       ]);
       if (host() !== live || live.thread !== t) throw new Error("the Codex thread changed during the tasks read");
-      const rows = taskRows(terminals, goal, (k, n) => idOf(`tasks:${k}`, n));
-      // A background process can exit without a native view notification. Bind pages to the rows.
+      const rows = [...taskRows(terminals, goal, (k, n) => idOf(`tasks:${k}`, n)), ...subagents];
+      // A background process or worker can end without a native view notification. Bind pages to the rows.
       return pageOf(rows, q, idOf(snapshot("tasks"), JSON.stringify([t, rows])));
     },
     async accounts() {
       return { snapshot: snapshot("accounts"), items: accountRows(await ask("account/read", { refreshToken: false }), idOf("accounts", "codex")) };
     },
     async limits(q) {
-      return pageOf(limitRows(await ask("account/rateLimits/read", { excludeResetCreditDetails: true }), (n) => idOf("limits", n)), q, snapshot("limits"));
+      const rows = limitRows(await ask("account/rateLimits/read", { excludeResetCreditDetails: true }), (n) => idOf("limits", n));
+      // An explicit quota read can change the visible windows without a native notification.
+      return pageOf(rows, q, idOf(snapshot("limits"), JSON.stringify(rows)));
     },
     async hooks(q) {
       return pageOf(hookRows(await ask("hooks/list", { threadId: thread() }), (n) => idOf("hooks", n)), q, snapshot("hooks"));
@@ -262,6 +282,16 @@ function sessionNaming(host: () => NativeHost, threads: ReadonlyMap<string, stri
       for (const w of [...renames]) if (params?.threadId === w.threadId && params.threadName === w.title) w.applied();
     },
   };
+}
+
+/** The pinned app-servers use this exact refusal when their Goals feature is off. */
+async function readTaskGoal(host: NativeHost, threadId: string): Promise<unknown> {
+  try {
+    return await host.nativeRequest("thread/goal/get", { threadId });
+  } catch (error) {
+    if (error instanceof AppServerRpcError && error.code === -32600 && error.message === "goals feature is disabled") return undefined;
+    throw error;
+  }
 }
 
 /** One page of a list read whole: the position is an offset this module issued. */

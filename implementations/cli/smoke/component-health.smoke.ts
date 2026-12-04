@@ -932,7 +932,7 @@ try {
       const from = flags.length && openMesh ? webRoot : cwd;
       const read = cliIn(from, ["status", name, ...flags, "--json"]);
       const error = (JSON.parse(read.stdout) as { error?: { code: string; remedy?: string } }).error;
-      const target = flags.length ? ` ${flags.join(" ")}` : "";
+      const target = ` --json ${flags.length ? flags.join(" ") : `--space ${space}`}`;
       check(`status ${name === "manager" ? "manager" : "manager instance"} keeps its ${flags.length ? "explicit" : "implicit"} target in Manager guidance`,
         read.status === 2 && error?.code === "TARGET_NOT_FOUND" && error.remedy !== undefined
           && error.remedy.includes(`${name} is this space's manager, which is answering, not an agent it runs`)

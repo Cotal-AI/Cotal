@@ -110,7 +110,9 @@ cotal spawn --harness jcode --model <model> --variant high
 The model and effort flags override the persona's `model:` and `variant:` fields.
 Omit the effort to keep Jcode's configured default.
 Cotal verifies the provider route and refuses an unsupported or rejected effort before the first turn.
-The Harness API cannot report the effective effort, so Cotal records the accepted request rather than an observed value.
+The Harness API cannot report the effective effort at launch, so Cotal records the accepted request rather than an observed value.
+
+On Jcode 0.99.0 and 1.3.2, the owner can search an idle seat's running catalog with `model-choices`. It lists available bare model IDs on the seat's current provider and omits IDs that also have an available route on another provider. This read does not switch models or start a turn. Jcode does not report the supported effort levels for each model, so the search does not list efforts.
 
 ### Fork an existing session
 

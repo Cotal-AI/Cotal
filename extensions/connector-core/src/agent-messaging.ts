@@ -3,7 +3,7 @@
  *  remembers who asked what. The mesh agent keeps one forwarder per public member. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  normalizeMentions,
+  normalizeMentions, principalKey, assertLifecycleToken,
   isConcreteChannel,
   resolvePeer as resolvePeerInRoster,
   shownPeerName,
@@ -13,6 +13,7 @@ import {
   type CotalMessage,
 } from "@cotal-ai/core";
 import { attributionSafe } from "./framing.js";
+import type { MeshAgentOptions } from "./agent-support.js";
 import type { InboxItem } from "./agent-inbox.js";
 import type { Correlation, MeshAgent } from "./agent.js";
 
@@ -68,6 +69,7 @@ function editDistanceAtMostOne(a: string, b: string): boolean {
 /** What {@link AgentMessaging} reads from the MeshAgent. Every entry is read at use, so a field the handler
  *  assigns after construction is always current, and a handler method a suite replaces is the one that runs. */
 export interface AgentMessagingDeps {
+  addressAuthority?: () => MeshAgentOptions["ownDmAddress"];
   config: () => MeshAgent["config"];
   ep: () => MeshAgent["ep"];
   id: () => MeshAgent["id"];
@@ -416,7 +418,7 @@ export class AgentMessaging {
     recipient: { id: string; name: string };
     ack: { seq: number; duplicate: boolean };
     /** `unrostered`: the recipient is a peer that messaged us and has no roster row (#384). */
-    recipientStatusAtSend: Presence["status"] | "unrostered";
+    recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved";
   }> {
     await this.requireConnected();
     // #384: a sender's exact id is as unambiguous as a roster id, so it is never read as a roster
@@ -432,13 +434,28 @@ export class AgentMessaging {
       ? undefined
       : this.heldSender(target, !failure, peer);
     if (!peer && !held) {
-      if (!failure) throw new Error(this.noPeer(target));
-      throw this.cannotVerify(`peer "${target}"`, failure, "The DM was not sent.");
+      if (failure) throw this.cannotVerify(`peer "${target}"`, failure, "The DM was not sent.");
+      const authority = this.deps.addressAuthority?.();
+      const name = target.trim();
+      if (authority && this.config.userAuth && /^[A-Za-z0-9_-]{1,64}$/.test(name) && name !== this.ep.card.name) {
+        const { owner } = this.ep.principal;
+        const binding = await authority({ space: this.config.space, owner, name });
+        if (binding) {
+          if (binding.space !== this.config.space || binding.owner !== owner || binding.name !== name)
+            throw new Error("offline recipient binding differs from the requested address; nothing sent");
+          const id = principalKey(binding.owner, binding.actor).key;
+          if (id === this.id) throw new Error(this.noPeer(name));
+          return this.publishDm({ id, name }, text, opts, "unobserved", undefined,
+            { lifecycleUid: assertLifecycleToken(binding.lifecycleUid), sequence: binding.sequence });
+        }
+      }
+      throw new Error(this.noPeer(target));
     }
-    // The only status we can truthfully attribute is the roster snapshot taken right before the
-    // publish: recipient state can change the instant after, and the ack never tells us either way.
-    const recipientStatusAtSend = peer ? peer.status : "unrostered";
-    const recipient = peer ? { id: peer.card.id, name: peer.card.name } : held!;
+    return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
+  }
+
+  private async publishDm(recipient: { id: string; name: string }, text: string, opts: { replyTo?: string },
+    recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved", peer?: Presence, addressFence?: { lifecycleUid: string; sequence: number }) {
     // A DM back to a peer answers the message `replyTo` names, or the oldest one it sent us that no
     // DM has answered yet (see answering()). It counts as answered only once the DM is published,
     // so a failed send leaves it to the retry.
@@ -448,7 +465,7 @@ export class AgentMessaging {
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {
-      const { msg, ack } = await this.ep.unicastAttributed(recipient.id, text, stamp);
+      const { msg, ack } = await this.ep.unicastAttributed(recipient.id, text, addressFence ? { ...stamp, addressFence } : stamp);
       this.recordSentExcerpt(msg, text);
       if (answered) this.unanswered.delete(answered.id);
       return { msg, peer, recipient, ack, recipientStatusAtSend };

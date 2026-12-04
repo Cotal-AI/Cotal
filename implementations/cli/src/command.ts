@@ -66,6 +66,7 @@ import {
   setInstalledExtensionsEnabled,
 } from "./ext-loader.js";
 import { recoverExtensionPromotion } from "./lib/extension-stage.js";
+import { acpLoadFailure } from "./lib/acp-refusal.js";
 import { offlineRemovalNeedsCache } from "./lib/extension-remove-cache.js";
 import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedDowngradeRefusal } from "./seed/reconcile.js";
 import { readStamp } from "./seed/authority.js";
@@ -86,7 +87,7 @@ import { workingFolderRemoved } from "./lib/paths.js";
 import { npmProjectDirectory, preserveUpdatePath } from "./lib/npm-invocation.js";
 import { reportLostOutput, writeWholeSync } from "./lib/stdout-owner.js";
 import { shellWord } from "./lib/endpoint-errors.js";
-import { displayCmd, displayProjectTrustFailure, displayRemedy, hasMovedStackRemedy } from "./lib/self-exec.js";
+import { crossFolderRemedy, displayProjectTrustFailure, displayRemedy, hasMovedStackRemedy } from "./lib/self-exec.js";
 import { asksForHelp, GLOBAL_FLAG_WORDS, leadingInvocation, OUTPUT_FLAG_WORDS, TYPOGRAPHIC_OPTION } from "./lib/leading-flags.js";
 import { takeManagedHandoffCustody } from "./managed-handoff.js";
 import { nearestWords, LEADING_FLAGS, unknownCommandMessage, unknownSubcommandMessage } from "./lib/nearest-word.js";
@@ -393,7 +394,18 @@ function extRemoveKeepsSeed(pkg: string | undefined): boolean {
   }
 }
 
+/** A refusal from the connector seed that runs before a command, classified as a structured command reports it. */
+function seedFailure(error: unknown): CommandFailure {
+  if (isCommandFailure(error)) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", displayRemedy(message),
+    { cause: error, ...(error instanceof SeedChildFailure ? { remedy: displayRemedy("fix that, then run `cotal ext seed --repair`") } : {}) });
+}
+
+/** Print a seed refusal for a command without structured output, and record it as that command's failure. */
 function seedRefusal(error: unknown): void {
+  const failure = seedFailure(error);
+  recordTelemetryFailure(failure.outcome, failure.code, failure);
   if (error instanceof SeedChildFailure && error.lines.length > 1) {
     stderrLine("✗ ", error.summary, c.red);
     for (const line of error.lines) stderrLine("  ", line, c.red);
@@ -1269,8 +1281,12 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
     try {
       cmd = await materializeExtensionCommand(cmd);
     } catch (e) {
-      stderrLine("✗ ", displayRemedy((e as Error).message), c.red);
-      process.exit(1);
+      const why = displayRemedy((e as Error).message);
+      stderrLine("✗ ", why, c.red);
+      const status = await acpLoadFailure((cmd as Command & { extension?: string }).extension, e, rest, why) ?? 1;
+      // The local text can name the extension folder, so the intake gets the class and a fixed line.
+      if (status !== 0) recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the installed extension that provides this command could not be loaded");
+      process.exit(status);
     }
     parsed = parseOrExit(cmd, rest);
   }
@@ -1363,12 +1379,9 @@ function dispatchSeedRefusal(e: unknown, cmd: Command | undefined, parsed: Parse
   // reports the same outcome and exit status in every presentation.
   const sub = parsed?.positionals[0] ?? (cmd && metadataPositionals(cmd, rest).positionals[0]?.value);
   if (cmd && structured(cmd, sub)) {
-    const message = e instanceof Error ? e.message : String(e);
-    const failure = isCommandFailure(e) ? e : new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", displayRemedy(message),
-      { cause: e, ...(e instanceof SeedChildFailure ? { remedy: displayRemedy("fix that, then run `cotal ext seed --repair`") } : {}) });
     const end = rest.indexOf("--");
     const plain = parsed?.values.plain === true || (!parsed && (end === -1 ? rest : rest.slice(0, end)).includes("--plain"));
-    failureExit(cmd, failure, asksForJson(cmd, rest), plain, undefined, rest);
+    failureExit(cmd, seedFailure(e), asksForJson(cmd, rest), plain, undefined, rest);
   }
   seedRefusal(e);
   process.exit(1);
@@ -1436,9 +1449,12 @@ async function executeDispatchedCommand(
     if (structured(cmd, mode)) {
       const targetError = isConnectRefusal(e) ? e.cause : e;
       const spaceRemedy = spaceChoiceRemedy(targetError, cmd.name, parsed, rest);
+      const historyRead = cmd.name === "history" && !["clear", "limit"].includes(parsed.positionals[0] ?? "");
+      const recordedRestart = (cmd.name === "ps" || historyRead) && isConnectRefusal(e) && e.parts?.restartRoot !== undefined;
       const preparedRosterStart = cmd.name === "ps" && isWorkspaceTargetError(targetError) && targetError.code === "not-started" && typeof targetError.details.firstStartServer === "string";
+      const explicitWhoDial = cmd.name === "who" && target.space !== undefined && target.server !== undefined;
       const renderRemedy = spaceRemedy !== undefined ? () => spaceRemedy
-        : preparedRosterStart ? (remedy: string) => displayRemedy(remedy, displayCmd({ fromAnyFolder: true }))
+        : recordedRestart || preparedRosterStart || explicitWhoDial ? crossFolderRemedy
         : hasMovedStackRemedy(targetError) || ["status", "ps", "space", "whoami"].includes(cmd.name) ? displayRemedy : undefined;
       if (isConnectRefusal(e)) {
         const failure = e.failure(renderRemedy), cause = e.cause;

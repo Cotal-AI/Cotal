@@ -1,0 +1,112 @@
+/** The service's one connector writer (`connector-writer.ts`, which `manager.ts` uses): an account's repair
+ *  never makes another account's launch wait on it or take its result, and its update check and hold are one
+ *  step. Running agent hosts, of any account, never refuse it: the repair writes a new connector copy beside
+ *  theirs. Each cell drives the real module with recording reconcile and repair functions it holds open or fails. */
+import assert from "node:assert/strict";
+import { connectorWriter, ConnectorRepairRefusal } from "../daemon/connector-writer.js";
+
+const failed: string[] = [];
+let cells = 0;
+async function cell(name: string, run: () => Promise<void>): Promise<void> {
+  cells++;
+  try { await run(); console.log(`PASS ${name}`); }
+  catch (error) { failed.push(name); console.log(`FAIL ${name}: ${(error as Error).message.split("\n")[0]}`); }
+}
+/** A reconcile or repair that waits until the cell releases or fails it, and counts its runs. */
+function gate() {
+  let runs = 0;
+  const pending: { resolve: () => void; reject: (error: Error) => void }[] = [];
+  const work = () => { runs++; return new Promise<void>((resolve, reject) => pending.push({ resolve, reject })); };
+  return { work, runs: () => runs, release: () => pending.shift()!.resolve(), fail: (message: string) => pending.shift()!.reject(new Error(message)) };
+}
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const settled = async <T>(promise: Promise<T>) => { const state = { done: false, error: undefined as unknown }; promise.then(() => { state.done = true; }, error => { state.done = true; state.error = error; }); await tick(); await tick(); return state; };
+const none = () => false;
+
+await cell("W1 another account's launch during an account repair waits, then runs its own reconcile, and never takes A's failure", async () => {
+  const reconcile = gate(), repair = gate();
+  const writer = connectorWriter({ reconcile: reconcile.work, repair: repair.work });
+  const repairing = writer.repairFor(["team"], none);
+  await tick();
+  assert.equal(repair.runs(), 1, "A's repair runs");
+  const other = writer.reconcile("other");
+  assert.equal((await settled(other)).done, false, "B's launch waits while A's repair runs");
+  assert.equal(reconcile.runs(), 0, "and does not join it");
+  repair.fail("connector repair failed (exit 1)");
+  await assert.rejects(repairing, /connector repair failed/, "A's repair fails");
+  await tick(); await tick();
+  assert.equal(reconcile.runs(), 1, "B then runs its own reconcile");
+  reconcile.release();
+  await other;
+});
+await cell("W2 the account's own launch during its repair joins it and takes its result", async () => {
+  const reconcile = gate(), repair = gate();
+  const writer = connectorWriter({ reconcile: reconcile.work, repair: repair.work });
+  const repairing = writer.repairFor(["team"], none);
+  await tick();
+  const own = writer.reconcile("team");
+  repair.fail("connector repair failed (exit 1)");
+  await assert.rejects(repairing, /connector repair failed/);
+  await assert.rejects(own, /connector repair failed/, "A's own launch takes A's repair result");
+  assert.equal(reconcile.runs(), 0, "no second reconcile for A's own launch");
+});
+await cell("W3 another account's running agent host does not refuse an account repair: it runs, and that host's next launch reconciles after it", async () => {
+  const reconcile = gate(), repair = gate();
+  const writer = connectorWriter({ reconcile: reconcile.work, repair: repair.work });
+  // The writer is never asked who is running: there is no such argument, and the repair starts at once.
+  assert.equal(writer.repairFor.length, 2, "repairFor takes the spaces and the update check only");
+  const repairing = writer.repairFor(["team"], none);
+  await tick();
+  assert.equal(repair.runs(), 1, "the repair runs while another account's host is up");
+  const later = writer.reconcile("other");
+  assert.equal((await settled(later)).done, false, "that account's next launch waits for the repair");
+  repair.release(); await repairing;
+  await tick(); await tick();
+  assert.equal(reconcile.runs(), 1, "then runs its own reconcile");
+  reconcile.release(); await later;
+});
+await cell("W4 an update in progress refuses the account repair as GENERATION_PENDING and runs nothing", async () => {
+  const repair = gate();
+  const writer = connectorWriter({ reconcile: gate().work, repair: repair.work });
+  await assert.rejects(writer.repairFor(["team"], () => true), (error: unknown) => error instanceof ConnectorRepairRefusal && error.code === "GENERATION_PENDING");
+  assert.equal(repair.runs(), 0);
+});
+await cell("W5 the check runs after any reconcile in flight ends, with no wait between the check and the hold", async () => {
+  const reconcile = gate(), repair = gate();
+  const writer = connectorWriter({ reconcile: reconcile.work, repair: repair.work });
+  const launching = writer.reconcile("other");
+  await tick();
+  let checks = 0;
+  const repairing = writer.repairFor(["team"], () => { checks++; return false; });
+  await tick();
+  assert.equal(checks, 0, "no check while B's reconcile is still running");
+  reconcile.release(); await launching;
+  await tick(); await tick();
+  assert.equal(checks, 1, "checked once it ended");
+  assert.equal(repair.runs(), 1, "and the repair started in the same turn");
+  const other = writer.reconcile("other");
+  assert.equal((await settled(other)).done, false, "a launch after the check waits for the repair");
+  repair.release(); await repairing;
+  await tick(); await tick();
+  assert.equal(reconcile.runs(), 2, "then runs its own reconcile");
+  reconcile.release(); await other;
+});
+await cell("W6 the local repair is unchanged: it waits for a reconcile in flight, and later launches join it", async () => {
+  const reconcile = gate(), repair = gate();
+  const writer = connectorWriter({ reconcile: reconcile.work, repair: repair.work });
+  const launching = writer.reconcile("other");
+  await tick();
+  const local = writer.repair();
+  await tick();
+  assert.equal(repair.runs(), 0, "waits for the reconcile");
+  reconcile.release(); await launching;
+  await tick(); await tick();
+  assert.equal(repair.runs(), 1);
+  const after = writer.reconcile("other");
+  repair.fail("connector repair failed (exit 1)");
+  await assert.rejects(local, /connector repair failed/);
+  await assert.rejects(after, /connector repair failed/, "as on main, a launch during the local repair takes its result");
+});
+
+if (failed.length) { console.log(`${failed.length} of ${cells} cells failed`); process.exit(1); }
+console.log(`${cells} of ${cells} cells passed`);

@@ -82,7 +82,7 @@ export async function openAgentEndpoint(
   // connector in place, and detaches when the close starts.
   let showOptions = (): void => {};
   const options = optionLaneFor(ep.runtimeId, { warn });
-  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, exclusive: (fn) => options.runExclusive(fn) });
+  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, authed, exclusive: (fn) => options.runExclusive(fn) });
   // The steer lane is the runtime's: attach once the serve is accepted, detach when the close starts,
   // so no steer is handed over while the serve drains.
   const steerLane = steerLaneFor(ep.runtimeId, warn);
@@ -96,7 +96,10 @@ export async function openAgentEndpoint(
     steer: (req, budget, signal) => steer!.steer(req, budget, signal),
     detach: () => steer?.detach(),
   };
-  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native)] });
+  const serve = ep.servePrincipal({ handlers: [
+    ...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, model.choices,
+    ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native),
+  ] });
   steer = steerLane.attach(opts.dispatcher?.steer);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
   const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());

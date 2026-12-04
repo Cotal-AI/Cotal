@@ -112,11 +112,16 @@ export function sendArguments(args: ParsedArgs): SendInput {
     throw new CommandFailure("refused", "USAGE_INVALID", `${option} is empty; name one ${what === "agent" ? "agent or full instance id" : what}`, { remedy: `set ${option} in the original command and keep the same message body and options` });
   }
   // Body recovery copies the recipient, so refuse a pasted roster label before offering it.
-  if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target))
+  if (destination.mode === "dm" && /[\/\u0000-\u001f\u007f]/u.test(destination.target)) {
+    // Do not copy unchecked broker or credential arguments into an early usage refusal.
+    const space = values.server === undefined && values.creds === undefined ? connectSpace(values) : undefined;
+    const lookup = space ? `run ${codeSpan(`${displayCmd({ fromAnyFolder: true })} who --all --json ${option("space", space)}`)}`
+      : "list all participants with who --all --json in the intended space, using the original broker and credential options";
     throw new CommandFailure("refused", "USAGE_INVALID", "use an agent name or full instance id, not a roster label", {
-      remedy: "run `cotal who --all --json` using the original space, server, and credential options. Find the intended participant in result.items and use its id as the recipient in the original send",
+      remedy: `${lookup}. Find the intended participant in result.items and use its id as the recipient in the original send`,
       selfContained: true,
     });
+  }
   if (destination.mode === "ask" && values["reply-to"] !== undefined)
     throw new CommandFailure("refused", "USAGE_INVALID", "role sends do not take --reply-to", {
       remedy: "To send to the role, remove --reply-to and its value. To reply, replace the role destination with --to or --channel. Keep the other options and include a message body.",

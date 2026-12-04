@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 62 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 63 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -148,6 +148,7 @@ let participant: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let other: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let control: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let nativeClaude: Awaited<ReturnType<typeof claudeSavedSessionFixture>> | undefined;
+let restoreClaudeLaunch: (() => void) | undefined;
 let nativeHermes: Awaited<ReturnType<typeof hermesSavedSessionFixture>> | undefined;
 const callers: Awaited<ReturnType<typeof connect>>[] = [];
 try {
@@ -155,6 +156,7 @@ try {
   if (claudeBin) {
     await import("@cotal-ai/connector-claude-code");
     nativeClaude = await claudeSavedSessionFixture(claudeBin, fx.dir, cwd);
+    restoreClaudeLaunch = nativeClaude.installHandoffProbe(registry.resolve<import("@cotal-ai/core").Connector>("connector", "claude"));
     writeFileSync(join(root, ".cotal", "agents", `${claudeFork}.md`), `---\nname: ${claudeFork}\nagent: claude\ncapabilities: []\nallowSubscribe: []\nallowPublish: []\n---\n`);
   } else {
     console.log("SKIP Claude saved-session owner smoke: COTAL_SMOKE_CLAUDE_SAVED_SESSIONS is unset or empty");
@@ -220,8 +222,15 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 62 under manager.sessions.read",
-    managerClusterDocument().revision === 62 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 63 under manager.sessions.read",
+    managerClusterDocument().revision === 63 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+
+  const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
+  const beforeLive = lists;
+  const wrongLive = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, source: livePin });
+  cell("owner read: a live pin never falls back to a connector's saved store", wrongLive.kind === "answered" && wrongLive.data.sessions.supported === false && lists === beforeLive, wrongLive);
+  const malformedLive = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, source: { ...livePin, owner } });
+  cell("owner read: the caller cannot put an owner override in a live source pin", malformedLive.kind !== "answered" && lists === beforeLive, malformedLive.kind);
 
   const listed = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project });
   const items = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
@@ -235,6 +244,8 @@ try {
     listed.kind === "answered" && JSON.stringify(listed.data.modes) === JSON.stringify([{ id: "interactive", label: "Interactive" }, { id: "structured", label: "Structured" }]), listed);
   const paged = await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, limit: 1 });
   const nextCursor = paged.kind === "answered" ? paged.data.nextCursor : undefined;
+  const mixed = nextCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: nextCursor, source: livePin }) : undefined;
+  cell("owner read: a live source cannot consume a saved-store cursor", mixed?.kind === "manager-refused" && mixed.code === "bad-request", mixed);
   const rest = nextCursor ? await call(launcher, "harness-sessions", { agent: "sessions-probe", cwd: project, cursor: nextCursor }) : undefined;
   cell("owner read: a page of one carries a cursor, and the cursor returns the rest once",
     paged.kind === "answered" && paged.data.sessions.items.length === 1 && rest?.kind === "answered" && rest.data.sessions.items.length === 1 && rest.data.nextCursor === undefined, { paged, rest });
@@ -428,10 +439,10 @@ try {
   const drifted = Object.entries(r58.commands).filter(([name, d]) => {
     const c = current.get(name);
     return !c || (c.inputDigest !== d.input) !== (name === "prepare-preservation")
-      || (c.outputDigest !== d.output) !== (name === "status") || c.capability !== d.capability;
+      || (c.outputDigest !== d.output) !== (name === "status" || name === "show-persona") || c.capability !== d.capability;
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
-  cell("old clients: only the preservation input and status output change, and new commands are additive",
+  cell("old clients: only the preservation input and status and show-persona outputs change, and new commands are additive",
     drifted.length === 0 && added.join(",") === "harness-sessions,set-limits", { drifted, added });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
@@ -442,6 +453,8 @@ try {
   if (nativeClaude) {
     const fixture = nativeClaude;
     const requests = fixture.requestCount();
+    const unsafe = await fixture.withGroupWritableProject(() => call(launcher, "harness-sessions", { agent: "claude", cwd }));
+    cell("Claude owner: a group-writable project does not offer a picker", unsafe.kind === "answered" && unsafe.data.sessions.supported === false);
     const listed = await call(launcher, "harness-sessions", { agent: "claude", cwd });
     const wrongFolder = await call(launcher, "harness-sessions", { agent: "claude", cwd: elsewhere });
     const rows = listed.kind === "answered" && listed.data.sessions.supported ? listed.data.sessions.items : [];
@@ -481,15 +494,83 @@ try {
       { ...launch, resume: await relist(), launchOptions: { "seat-mode": "structured" } }, /requires an interactive seat/);
     cell("Claude owner: refused spawns made no provider requests", fixture.requestCount() === requests);
     cell("Claude owner: refused spawns created no fork and left both originals unchanged", await fixture.onlyOriginals());
+    fixture.replaceAfterBuild();
     const fork = await call(launcher, "spawn", { ...launch, resume: await relist(), prompt: `Reply with ${fixture.forkToken}. ECHO:${fixture.forkToken}` }, 90_000);
+    cell("Claude owner: the source was replaced after launch build and before the native child", fixture.handoffReplaced());
     cell("Claude owner: the handle starts an interactive fork", fork.kind === "answered" && fork.data.name === claudeFork, fork.kind);
     cell("Claude owner: the distinct fork has both assistant replies in order", fork.kind === "answered" && await until(() => fixture.hasFork(), 450));
-    cell("Claude owner: the fork's model request carries the saved prefix", fixture.providerSawPrefix(fixture.forkToken, true));
+    cell("Claude owner: the fork sees the approved prefix and not the post-build replacement", fixture.providerSawPrefix(fixture.forkToken, true));
     cell("Claude owner: the source transcript is byte-for-byte unchanged", await fixture.sourceUnchanged());
     const fresh = await call(launcher, "spawn", { name: claudeFork, identity: claudeFresh, cwd, model: fixture.model, events: false,
       prompt: `Reply with ${fixture.freshToken}. ECHO:${fixture.freshToken}` }, 90_000);
     cell("Claude owner: a fresh launch answers without inheriting the saved prefix", fresh.kind === "answered"
       && await until(() => fixture.hasFreshSession(), 450) && fixture.providerSawPrefix(fixture.freshToken, false) && await fixture.sourceUnchanged());
+    const idleName = "claude_idle_fork";
+    const beforeIdle = fixture.requestCount();
+    await call(launcher, "spawn", { ...launch, identity: idleName, resume: await relist() }, 90_000);
+    async function retainedRef(name: string): Promise<string> {
+      const out = await call(launcher, "inspect", { name });
+      const ref = out.kind === "answered" ? out.data.resume?.source : undefined;
+      assert.match(ref ?? "", /^cfr1_[A-Za-z0-9_-]{24}$/);
+      assert.ok(!JSON.stringify(out).includes(fixture.source));
+      return ref;
+    }
+    const usedRef = await retainedRef(claudeFork), idleRef = await retainedRef(idleName);
+    const idleText = await fixture.retainedText(idleRef);
+    cell("Claude recovery: the idle fork is on disk before a first turn", idleRef !== usedRef && idleText.length > 0 && fixture.requestCount() === beforeIdle);
+    const rejected = await core.submitAndFollowGoal(launcher.nc, a.space, "manager", launcher.issued, 45_000,
+      (signal) => invokeCommand(launcher.nc, a.space, launcher.service, "spawn",
+        { ...launch, identity: "claude_unrelated", resume: usedRef }, { deadlineMs: 30_000, signal }));
+    cell("Claude recovery: a new lifecycle cannot use the retained reference", !rejected.reply.ok &&
+      rejected.reply.error?.code === "failed" && /retained Claude fork.*missing or changed/.test(rejected.reply.error.message), rejected.reply.error);
+    const attempt = "retained-claude-cut";
+    const plan = await participant.manager.preparePreservation(attempt);
+    const entries = plan.inventory.agents.filter((row) => row.name === claudeFork || row.name === idleName);
+    assert.ok(plan.ok && entries.length === 2, "preservation did not prepare both Claude copies");
+    cell("Claude recovery: inventory records just the two new opaque references", entries.every(row =>
+      row.launch.forkSource === (row.name === claudeFork ? usedRef : idleRef)));
+    const watching = control.manager["ep"];
+    await watching.waitForPresenceSnapshot();
+    const live = (name: string) => watching.getRoster().some((row) => row.card.id === `${owner}.${name}` && row.status !== "offline");
+    assert.ok(await until(() => entries.every(({ name }) => live(name))), "both predecessor seats must be observed before the cut");
+    assert.ok((await participant.manager.commitPreservation(attempt)).ok, "fixture did not stop the original Manager children");
+    await fixture.hideOriginals();
+    await participant.manager.stop();
+    // The forced cut proves process exit but does not publish logical leave. Let the real broker
+    // presence age out instead of asking recovery to disregard a still-live row.
+    assert.ok(await until(() => entries.every(({ name }) => !live(name))), "predecessor presence did not expire after the cut");
+    participant = await nativeRemoteManager({ space: a.space, servers: fx.servers, root, exchangeUrl: service.publicUrl!, execution: "runtime", call: humanCall(token) });
+    const inventory = { ...plan.inventory, agents: entries };
+    const ownerAgain = await open("launcher");
+    for (const replace of [false, true]) {
+      const result = await fixture.withChangedFork(idleRef, replace, () => participant!.manager.resumePreserved(inventory));
+      const state = await call(ownerAgain, "inspect", { name: claudeFork });
+      cell(`Claude recovery: ${replace ? "replaced" : "missing"} native copy refuses without launching the batch`,
+        !result.ok && /retained Claude fork.*missing or changed/.test(result.error ?? "") && state.kind !== "answered" &&
+          entries.every(({ name }) => !live(name)), { error: result.error, state });
+    }
+    const restored = await participant.manager.resumePreserved(inventory);
+    cell("Claude recovery: Manager reopens both copies with the original profile history absent", restored.ok, { error: restored.error });
+    if (restored.ok) {
+      for (const entry of entries) {
+        const wasIdle = entry.name === idleName;
+        const ref = wasIdle ? idleRef : usedRef;
+        const state = await call(ownerAgain, "inspect", { name: entry.name });
+        cell(`Claude recovery: ${entry.name} keeps the same lifecycle and reference`, state.kind === "answered" &&
+          state.data.lifecycleUid === entry.identity.lifecycleUid && state.data.resume?.source === ref);
+        const marker = wasIdle ? "CLAUDE-OWNER-FIRST" : "CLAUDE-OWNER-CONTINUED";
+        const input = await invokeCommand(ownerAgain.nc, a.space, ownerAgain.service, "input", { text: `ECHO:${marker}` },
+          { deadlineMs: 30000, target: { mode: "owner", owner, actor: entry.name, lifecycleUid: entry.identity.lifecycleUid } });
+        cell(`Claude recovery: ${entry.name} writes a reply to the same native fork`, input.reply.ok &&
+          await until(() => fixture.retainedReply(ref, marker), 400) && (wasIdle || fixture.providerSawPrefix(marker, true)), input.reply.error);
+      }
+    }
+    await fixture.restoreSource();
+    const explicitMarker = "CLAUDE-OWNER-EXPLICIT";
+    const explicit = await call(ownerAgain, "spawn", { ...launch, identity: "claude_explicit", resume: fixture.source,
+      prompt: `ECHO:${explicitMarker}` }, 90_000);
+    cell("Claude owner: explicit native resume still forks the current source", explicit.kind === "answered" &&
+      await until(() => fixture.sawEditedPrefix(explicitMarker), 450) && await fixture.sourceUnchanged(), explicit.kind);
   }
   if (nativeHermes) {
     const fixture = nativeHermes;
@@ -532,6 +613,7 @@ try {
   try {
     await participant?.manager.stop({ withAgents: true }); await other?.manager.stop({ withAgents: true }); await control?.manager.stop();
   } finally {
+    restoreClaudeLaunch?.();
     try { await nativeHermes?.close(); } finally {
       try { await nativeClaude?.close(); } finally {
         try { await service?.close(); } finally { await delivery?.stop(); await fx.close(); await new Promise<void>((r) => idp.close(() => r())); }

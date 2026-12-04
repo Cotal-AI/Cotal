@@ -425,6 +425,8 @@ export interface IssuedBinding {
 
 /** Options shaping a minted user's permissions. */
 export interface MintOpts {
+  /** Opt-in issuance or teardown write to one offline-address lifecycle marker. */
+  dmAddressFence?: { owner: string; actor: string; lifecycleUid: string };
   /** Routing decision from trusted space state. Omission preserves legacy channel grants. */
   pluginChannelsEnabled?: boolean;
   /** One-shot provisioner mint for creating the disabled channel-routing record. */
@@ -896,7 +898,7 @@ export async function mintPublicUserJwt(
   opts: MintOpts,
 ): Promise<{ jwt: string; exp: number }> {
   if (!isUserNkey(publicId)) throw new Error("mintPublicUserJwt: publicId must be a user nkey");
-  if (!isEnvironmentManagerProfile(profile) && !["remote-manager", "endpoint-serve", "goal-writer", "session-ledger", "session-serving", "retirement-requester", "run-driver", "run-mediator", "run-operator", "transfer-reader"].includes(profile))
+  if (!isEnvironmentManagerProfile(profile) && !["remote-manager", "endpoint-serve", "goal-writer", "session-ledger", "session-serving", "retirement-requester", "presence-keeper", "run-driver", "run-mediator", "run-operator", "transfer-reader"].includes(profile))
     throw new Error(`mintPublicUserJwt: profile "${profile}" is not part of the closed remote manager protocol`);
   const pr: MintPrincipal = {
     owner: opts.principal?.owner ?? DEV_OWNER,

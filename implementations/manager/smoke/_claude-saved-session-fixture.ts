@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, readdir, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmod, copyFile, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import type { Connector } from "@cotal-ai/core";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -75,9 +77,13 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
   };
   try {
     await seedInteractiveClaude({ bin, cwd, profile, model, id: source, token: sourceToken, env: { ...childEnv, ...profileEnv } });
+    await chmod(project, 0o700);
     const sourcePath = join(project, `${source}.jsonl`);
     const hash = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
     const before = await hash(sourcePath);
+    let sourceAtHandoff = before;
+    const laterToken = "CLAUDE-OWNER-EDITED";
+    let moveAtHandoff = false;
     const copyWithMtime = async (target: string) => {
       await copyFile(sourcePath, target);
       await exec("touch", ["-r", sourcePath, target], { cwd, env: childEnv, timeout: 10_000 });
@@ -85,7 +91,7 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
     };
     const otherProfile = join(await realpath(root), "other-claude-profile");
     const otherProject = join(otherProfile, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
-    await mkdir(otherProject, { recursive: true });
+    await mkdir(otherProject, { recursive: true, mode: 0o700 });
     const otherSourcePath = join(otherProject, `${source}.jsonl`);
     await copyWithMtime(otherSourcePath);
 
@@ -100,19 +106,81 @@ export async function claudeSavedSessionFixture(bin: string, root: string, cwd: 
           } catch { return []; }
         });
       }));
+    const retainedPath = async (ref: string) => {
+      assert.match(ref, /^cfr1_[A-Za-z0-9_-]{24}$/);
+      const marker = join(project, `.cotal-${ref}.json`);
+      const text = await readFile(marker, "utf8");
+      assert.equal((await stat(marker)).mode & 0o077, 0);
+      assert.ok(!text.includes(source));
+      const id: string = JSON.parse(text).id;
+      assert.match(id, /^[0-9a-f-]{36}$/i);
+      return join(project, `${id}.jsonl`);
+    };
     Object.assign(process.env, profileEnv);
     return {
       model, profile, source, sourceToken, forkToken, freshToken, close,
+      installHandoffProbe(connector: Connector): () => void {
+        const build = connector.buildLaunch;
+        connector.buildLaunch = (opts) => {
+          const spec = build.call(connector, opts);
+          if (moveAtHandoff && opts.resumeFromHandle && !opts.validateOnly) {
+            moveAtHandoff = false;
+            const current = readFileSync(sourcePath, "utf8");
+            const next = current.replaceAll(sourceToken, laterToken);
+            assert.notEqual(current, next);
+            const pending = `${sourcePath}.handoff`;
+            writeFileSync(pending, next, { mode: 0o600, flag: "wx" });
+            renameSync(pending, sourcePath);
+            sourceAtHandoff = createHash("sha256").update(next).digest("hex");
+          }
+          return spec;
+        };
+        return () => { connector.buildLaunch = build; };
+      },
+      replaceAfterBuild() { moveAtHandoff = true; },
+      handoffReplaced: () => sourceAtHandoff !== before,
       requestCount: () => provider.requests().length,
       providerSawPrefix(turn: string, includeSource: boolean) {
         const requests = provider.requests().filter((request) => request.last.includes(`ECHO:${turn}`));
-        return requests.length > 0 && requests.every((request) => request.text.includes(sourceToken) === includeSource);
+        return requests.length > 0 && requests.every((request) => request.text.includes(sourceToken) === includeSource && !request.text.includes(laterToken));
       },
-      sourceUnchanged: async () => await hash(sourcePath) === before,
+      sourceUnchanged: async () => await hash(sourcePath) === sourceAtHandoff,
+      async hideOriginals() {
+        await rename(sourcePath, `${sourcePath}.held`);
+        await rename(otherSourcePath, `${otherSourcePath}.held`);
+      },
+      async restoreSource() { await rename(`${sourcePath}.held`, sourcePath); },
+      async retainedText(ref: string) { return readFile(await retainedPath(ref), "utf8"); },
+      async retainedReply(ref: string, marker: string) {
+        const text = await readFile(await retainedPath(ref), "utf8");
+        return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).some((line) => {
+          const row = JSON.parse(line);
+          return row.type === "assistant" && JSON.stringify(row.message ?? null).includes(marker);
+        });
+      },
+      sawEditedPrefix(turn: string) {
+        return provider.requests().some((request) => request.last.includes(`ECHO:${turn}`) && request.text.includes(laterToken));
+      },
+      async withChangedFork<T>(ref: string, replacement: boolean, run: () => Promise<T>): Promise<T> {
+        const path = await retainedPath(ref), held = `${path}.held`;
+        await rename(path, held);
+        try {
+          if (replacement) await copyFile(held, path);
+          return await run();
+        } finally {
+          if (replacement) await rm(path);
+          await rename(held, path);
+        }
+      },
       async onlyOriginals() {
         const dirs = await Promise.all([readdir(project), readdir(otherProject)]);
         return dirs.every((names) => names.filter((name) => name.endsWith(".jsonl")).join() === `${source}.jsonl`)
           && await hash(sourcePath) === before && await hash(otherSourcePath) === before;
+      },
+      async withGroupWritableProject<T>(run: () => Promise<T>): Promise<T> {
+        await chmod(project, 0o770);
+        try { return await run(); }
+        finally { await chmod(project, 0o700); }
       },
       async withOtherProfile<T>(run: () => Promise<T>): Promise<T> {
         process.env.CLAUDE_CONFIG_DIR = otherProfile;

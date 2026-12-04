@@ -1,5 +1,5 @@
 /** Settings copy for what the background service is running, and for Restart and Remove.
- *  A failure is one sentence and one button. Nothing here is a command or a path. */
+ *  A failure is one sentence and one button. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
 
 export interface ServiceLine {
@@ -11,6 +11,7 @@ export interface ServiceLine {
 export interface ServicePortrait {
   readonly availability: "running" | "stopped" | "absent" | "unknown";
   readonly version: string | null;
+  readonly location?: string;
   readonly kind: "app" | "cli" | null;
   readonly own: boolean;
   /** False when the installation could not be read. `own` is then not a claim. */
@@ -47,6 +48,7 @@ function shownLabel(value: unknown): value is string {
 
 /** What Restart says. An agent host starts again with the service. An agent does not. */
 export function restartAsk(lines: readonly Pick<ServiceLine, "kind">[]): string {
+  if (!lines.length) return "No agents are running.";
   const hosts = lines.some(line => line.kind === "host");
   const agents = lines.some(line => line.kind !== "host");
   if (hosts && agents) return "These agents stop, and you'll need to start them again. These agent hosts stop, and they start again with the background service:";
@@ -92,7 +94,7 @@ export function serviceSentence(error: unknown, fallback: string): string {
 
 const ASK = {
   restart: { title: "Restart the background service?", copy: "These agents stop, and you'll need to start them again:", confirm: "Restart" },
-  "remove-service": { title: "Remove the background service?", copy: "This stops the background service and every agent it runs, and disconnects this computer from your spaces. Your sign-in and your spaces stay in Cotal. After Set up again, you connect this computer to them again.", confirm: "Remove" },
+  "remove-service": { title: "Remove the background service?", copy: "The background service and the agents it runs on this computer stop. The app and Cotal in the terminal stay available. Agents on other computers keep running. Your sign-in and spaces stay in Cotal. After Set up again, you can reconnect this computer to your spaces.", confirm: "Remove" },
 } as const;
 
 function readPortrait(result: Record<string, unknown>): ServicePortrait {
@@ -101,12 +103,13 @@ function readPortrait(result: Record<string, unknown>): ServicePortrait {
   if (result.identityKnown === false) return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null, ...(result.busy === true ? { busy: true } : {}) };
   if (availability === "absent") return { availability, version: null, kind: null, own: false, identityKnown: true, agents: [], lines: [] };
   const version = typeof result.version === "string" && /^\d+\.\d+\.\d+$/.test(result.version) ? result.version : null;
+  const location = typeof result.location === "string" && result.location && !/[\r\n]/.test(result.location) ? result.location : undefined;
   const kind = result.kind === "app" || result.kind === "cli" ? result.kind : null;
   const agents = result.agents === null ? null : Array.isArray(result.agents) && result.agents.every((name) => shownLabel(name)) ? result.agents as string[] : null;
   if (result.agents !== null && agents === null) throw new Error("The background service reply is unsupported.");
   const lines = result.lines === undefined ? agents?.map((label) => ({ id: label, label, kind: label.endsWith("'s agent host") ? "host" as const : "agent" as const })) ?? null : result.lines === null ? null : readServiceLines(result.lines);
   if (result.lines !== undefined && result.lines !== null && lines === undefined) throw new Error("The background service reply is unsupported.");
-  return { availability, version, kind, own: result.own === true, identityKnown: true, agents, lines: lines ?? null };
+  return { availability, version, location, kind, own: result.own === true, identityKnown: true, agents, lines: lines ?? null };
 }
 
 function shownLines(current: ServicePortrait): ServiceLine[] {
@@ -152,6 +155,9 @@ function paint(): void {
   const fix = offeredFix();
   const label = outcome ? outcome.label : fix === "setup" ? "Set up again" : fix === "check" ? "Check again" : fix === "repair" ? "Repair" : "";
   node("service-portrait").textContent = outcome?.sentence || copy.line;
+  const location = node("service-location");
+  location.textContent = portrait?.location ? `Runs from ${portrait.location}` : "";
+  location.hidden = !location.textContent;
   node("service-agents").textContent = outcome || review ? "" : copy.agents ?? "";
   node("service-agents").hidden = !node("service-agents").textContent;
   const names = node("service-agent-names");
@@ -234,44 +240,30 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
   if (!deps) return;
   deps.clearStop();
   await deps.action(async () => {
-    let pending: Request | undefined = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
-    let retriedEmpty = false;
-    let result: Record<string, unknown> | undefined;
-    while (pending) {
-      const body = pending;
-      pending = undefined;
-      try { result = await deps!.request(body); }
-      catch (error) {
-        const native = error instanceof DaemonRefusal ? error.native ?? error.code : undefined;
-        const fix = serviceFix(native);
-        outcome = { sentence: serviceSentence(error, op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), ...fix };
-        review = undefined;
-        paint();
-        return;
-      }
-      const next = acceptedLines(result);
-      if (next && !next.length && op === "restart" && !retriedEmpty) {
-        retriedEmpty = true;
-        review = undefined;
-        outcome = undefined;
-        paint();
-        pending = { op: "restart" };
-        continue;
-      }
-      if (next?.length) {
-        review = { op, lines: next };
-        outcome = undefined;
-        paint();
-        node("service-manage-title").focus();
-        return;
-      }
+    const body: Request = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
+    let result: Record<string, unknown>;
+    try { result = await deps!.request(body); }
+    catch (error) {
+      const native = error instanceof DaemonRefusal ? error.native ?? error.code : undefined;
+      const fix = serviceFix(native);
+      outcome = { sentence: serviceSentence(error, op === "restart" ? "The background service could not be restarted." : "The background service could not be removed."), ...fix };
+      review = undefined;
+      paint();
+      return;
+    }
+    const next = acceptedLines(result);
+    if (next) {
+      review = { op, lines: next };
+      outcome = undefined;
+      paint();
+      node("service-manage-title").focus();
+      return;
     }
     review = undefined;
     if (op === "remove-service" && (result?.state === "removed" || result?.state === "absent")) {
       outcome = { sentence: result.state === "absent" ? "No background service is set up." : "The background service is removed. Agents won't run on this computer until you set it up again.", label: "Set up again", fix: "setup" };
       deps!.disconnected();
     } else if (result?.state === "kept") outcome = { sentence: "Another copy of Cotal runs the background service, so it was not removed.", label: "Repair", fix: "repair" };
-    else if (op === "restart" && result?.state === "restarted") outcome = { sentence: "The background service restarted.", label: "", fix: null };
     else outcome = undefined;
     shown = false;
     await load();
@@ -300,7 +292,7 @@ export function bindServiceManagement(next: Deps): void {
   deps = next;
   node("restart-service").addEventListener("click", () => {
     const lines = portrait ? shownLines(portrait) : [];
-    if (lines.length) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); return; }
+    if (portrait?.lines) { next.clearStop(); review = { op: "restart", lines }; outcome = undefined; paint(); node("service-manage-title").focus(); return; }
     void submit("restart");
   });
   node("remove-service").addEventListener("click", () => {

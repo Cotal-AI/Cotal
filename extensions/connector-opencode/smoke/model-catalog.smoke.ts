@@ -6,6 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { ModelCatalog, ModelCatalogOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { opencodeConnector } from "../src/extension.js";
+import { listOpenCode2ModelChoices } from "../src/model-choices2.js";
+import type { OpenCodeApi } from "../src/opencode2-http.js";
 
 if (process.platform === "win32") skipSuite("the fake opencode binaries are POSIX shell scripts");
 
@@ -125,6 +127,28 @@ try {
     (listed.catalog?.models.length ?? 0) > 0 && !JSON.stringify(listed.catalog).includes(SECRET),
     listed.catalog,
   );
+
+  const root = { id: "original", directory: "/fixture/project" };
+  const liveCalls: string[] = [];
+  let replaced = false;
+  const liveApi: OpenCodeApi = async <T>(path: string, init?: RequestInit, _timeout?: number, maxBytes?: number): Promise<T> => {
+    liveCalls.push(path);
+    if (init?.method !== "GET" || init.redirect !== "error" || !init.signal || !maxBytes) throw new Error("a catalog read was not bounded");
+    if (path === "/api/plugin") return { data: liveCalls.length === 1 ? [] : [{}] } as T;
+    if (path !== "/api/model") throw new Error("unexpected read");
+    replaced = true;
+    return { ...recorded, location: { directory: root.directory } } as T;
+  };
+  const signal = AbortSignal.timeout(1000);
+  const live = await listOpenCode2ModelChoices(liveApi, () => root, signal);
+  check("live choices use the settled project inventory and project only model and variant IDs",
+    liveCalls.join() === "/api/plugin,/api/plugin,/api/model" && live.length === 3 && live[1]?.model === "opencode/deepseek-v4.1-flash-free" &&
+    live[1].variants.join() === "high,low,max" && live.every(row => Object.keys(row).sort().join() === "model,variants") && !JSON.stringify(live).includes(SECRET));
+  const rejects = (readRoot: () => typeof root) => listOpenCode2ModelChoices(liveApi, readRoot, AbortSignal.timeout(1000))
+    .then(() => false, (err: Error) => err.message.includes("does not match the launch session"));
+  check("a reply from a different directory is refused", await rejects(() => ({ ...root, directory: "/fixture/other" })));
+  replaced = false;
+  check("a replaced root does not retain the old catalog", await rejects(() => replaced ? { ...root, id: "successor" } : root));
 
   const none = await list(fakeServer("oc2-none", { settleMs: 0, modelBody: JSON.stringify({ location: { directory: "/work" }, data: [] }) }).bin);
   check("on 2.x a list still empty once the plugins settled fails the read, not listed empty", failed(none, /no models/), none);

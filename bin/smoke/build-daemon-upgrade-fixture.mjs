@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Run `pnpm build` first, then:
+// Run `pnpm --filter cotal-ai... build` first, then:
 // node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory>
 // Both private fixture versions contain the SAME current source, not historical releases.
 // Requires installed workspace dependencies, pnpm, npm and the local TypeScript compiler.
 // Stages current built-in connector payloads with the binary's prepack step before copying.
 // Deployment is offline. --workspace-source copies the installed workspace dependency closure.
+// On Windows use --workspace-source and Node's bundled npm (no shell shim).
 // Native dependencies remain specific to the build host.
 // No cleanup is performed on failure: retain the output for inspection, then use a new path.
 import {
@@ -17,11 +18,13 @@ import { execFileSync } from 'node:child_process';
 import { buildRetainedWorker } from '../../packages/lang/scripts/build-retained-worker.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
+const windows = process.platform === 'win32';
 const versions = ['0.151.2', '0.151.3'];
 const args = process.argv.slice(2);
 if (args.length < 1 || args.length > 2 || args[0].startsWith('-') || (args[1] !== undefined && args[1] !== '--workspace-source')) {
-  throw new Error('Usage: node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory> [--workspace-source] (run pnpm build first)');
+  throw new Error('Usage: node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory> [--workspace-source] (build cotal-ai and its dependencies first)');
 }
+if (windows && args[1] !== '--workspace-source') throw new Error('Use --workspace-source on Windows');
 const out = resolve(args[0]);
 const json = (path) => JSON.parse(readFileSync(path, 'utf8'));
 function stat(path) {
@@ -190,7 +193,9 @@ for (const version of versions) {
     await materialize(src, dst, closure);
   }
   run(process.execPath, [join(repo, 'node_modules/typescript/bin/tsc'), '-p', join(repo, 'bin/tsconfig.json'), '--outDir', join(build, 'dist')]);
-  run('npm', ['pack', '--ignore-scripts', '--offline', '--pack-destination', out], build);
+  const pack = ['pack', '--ignore-scripts', '--offline', '--pack-destination', out];
+  if (windows) run(process.execPath, [join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), ...pack], build);
+  else run('npm', pack, build);
   const tgz = join(out, `cotal-ai-${version}.tgz`);
   if (!stat(tgz)?.isFile()) throw new Error(`npm pack did not produce ${tgz}`);
   artifacts.push({ version, build, tgz });

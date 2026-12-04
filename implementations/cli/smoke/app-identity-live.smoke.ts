@@ -219,6 +219,18 @@ try {
   // ── a static mesh: the space's own authority issues a scoped terminal seat ──────────────────
   const usage = await run(["open"], {});
   check("an unknown verb answers its usage as one JSON line", usage.code === 1 && usage.reply?.ok === false && /usage/.test(usage.reply.error), usage.out);
+  // Outside both project folders the conversation has no implicit target.
+  const { clearCurrent, readCurrent } = await import("@cotal-ai/workspace");
+  clearCurrent();
+  const priorCwd = process.cwd();
+  try {
+    process.chdir(userRoot);
+    const choice = await run(["provision"], { name: "mesh_choice", session: "choice-session", "require-approval": true });
+    check("an ambiguous conversation issues neither identity nor pending approval", choice.code === 1 && choice.reply.ok === false && !choice.reply.pending && !choice.reply.approval && records(SPACE).length === 0 && records(OPEN).length === 0);
+    check("the caller can choose either registered mesh for this conversation without a default", choice.reply.error.includes(SPACE) && choice.reply.error.includes(OPEN) && choice.reply.error.includes("cotal_connect") && choice.reply.error.includes("space") && /no approval was requested/i.test(choice.reply.error) && !choice.reply.error.includes("cotal use") && !choice.reply.error.includes(root) && !choice.reply.error.includes(openRoot) && readCurrent() === undefined);
+    const unknown = await run(["provision"], { name: "mesh_choice", session: "choice-session", space: "absent_fixture" });
+    check("an unknown explicit mesh stays a distinct refusal", unknown.code === 1 && !unknown.reply.pending && /absent_fixture/.test(unknown.reply.error) && !unknown.reply.error.includes("cotal_connect"));
+  } finally { process.chdir(priorCwd); }
   const nameless = await run(["provision"], { space: SPACE });
   check("provision without a name is refused", nameless.code === 1 && /--name/.test(nameless.reply?.error), nameless.out);
   const bare = await run(["provision"], { space: SPACE, name: "claude_app" });

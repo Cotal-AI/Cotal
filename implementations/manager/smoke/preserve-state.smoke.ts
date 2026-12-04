@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   DEV_OWNER,
   createSpaceAuth,
+  discardLaunchArtifacts,
   mintCreds,
   mintLifecycleUid,
   newIdentity,
@@ -19,6 +20,8 @@ import {
   type LaunchOpts,
   type LaunchSpec,
 } from "@cotal-ai/core";
+import { codexConnector } from "@cotal-ai/connector-codex";
+import { startControlServer, type MeshAgent } from "@cotal-ai/connector-core";
 import { advanceSeatWriterGeneration, agentCredsDir, agentLifecycleSecretFilePaths, canonicalLocalProcessPath, canonicalRoot, inspectManagerMaxAgents, loadSeatWriterGeneration, maintenanceResumeVersion, MANAGER_MAX_AGENTS_RECORD, readSeatCheckpoint, seatCheckpointDir } from "@cotal-ai/workspace";
 // The two shipped entry points the cut and the resume call, so these checks run the operator's
 // path rather than the gates underneath it. Implementations do not depend on each other, so this
@@ -786,6 +789,67 @@ let openInventory: ManagerResumeAgent;
   check("a batch re-checks the seat mode before each launch and refuses one the connector no longer offers",
     !result.ok && started.join(",") === "moded_first" && second?.ok === false && /offers seat modes "structured" on this host, not "interactive"/.test(second.error ?? ""),
     JSON.stringify({ started, result }));
+}
+
+// Use Codex's real launch builder and pointer path. The smoke runtime stands in for the host at the
+// spawn boundary and writes the new proof only after receiving the real, materialized launch spec.
+{
+  const codex = { ...codexConnector, name: "preserve-codex", requires: [] };
+  registry.register(codex);
+  const name = "retained_codex";
+  const lifecycleUid = uidFor(name);
+  const threadId = "01999999-9999-7999-8999-000000000123";
+  const original = codex.buildLaunch({ space: openInventory.space, name, lifecycleUid, workspaceRoot: root, events: false });
+  discardLaunchArtifacts(original.artifacts);
+  const sessionStatePath = original.sessionStatePath!;
+  mkdirSync(dirname(sessionStatePath), { recursive: true });
+  const retained = JSON.stringify({ version: 1, sessionId: threadId, status: "quit" }) + "\n";
+  writeFileSync(sessionStatePath, retained);
+
+  const missingCwd = join(root, "retained-peer-cwd");
+  const inventory = inventoryOf({
+    ...openInventory, name, identity: { mode: "open", id: name, lifecycleUid },
+    launch: { ...openInventory.launch, connector: codex.name, sessionStatePath },
+  }, { ...openInventory, launch: { ...openInventory.launch, cwd: missingCwd } });
+  const unchanged = structuredClone(inventory);
+  const started: string[] = [];
+  let actualSpec: LaunchSpec | undefined;
+  let server: ReturnType<typeof startControlServer> | undefined;
+  let oldPointerCleared = false;
+  const manager = managerWith((seat, spec) => {
+    started.push(seat);
+    if (seat === name) {
+      actualSpec = spec;
+      const resumedThread = spec.env?.COTAL_CODEX_CONTINUE_SESSION;
+      if (spec.control && spec.sessionStatePath && resumedThread) {
+        oldPointerCleared = !existsSync(sessionStatePath);
+        writeFileSync(spec.sessionStatePath, JSON.stringify({ version: 1, sessionId: resumedThread, status: "running" }) + "\n");
+        server = startControlServer({} as MeshAgent, spec.control, async () => ({}), { onSession: () => resumedThread });
+      }
+    }
+    return fakeHandle(seat);
+  });
+  try {
+    const refused = await manager.resumePreserved(inventory);
+    check("a missing retained peer cwd refuses the entire preflight before spawn",
+      !refused.ok && refused.agents.length === 2 && refused.agents[0]?.reply.ok === true &&
+      refused.agents[1]?.reply.ok === false && refused.agents[1].reply.error?.includes(`retained cwd unavailable: ${missingCwd}`) === true && started.length === 0);
+    const preserved = existsSync(sessionStatePath) && readFileSync(sessionStatePath, "utf8") === retained;
+    check("a refused preflight leaves the Codex session pointer byte-for-byte intact", preserved);
+
+    mkdirSync(missingCwd);
+    const retried = await manager.resumePreserved(inventory);
+    check("repairing only the cwd resumes both seats from the unchanged inventory",
+      retried.ok && retried.agents.length === 2 && retried.agents.every(({ reply }) => reply.ok) &&
+      isDeepStrictEqual(started, [name, openInventory.name]) && isDeepStrictEqual(inventory, unchanged), JSON.stringify(retried));
+    check("the Codex runtime receives a real launch spec for the retained thread",
+      actualSpec?.command === original.command && actualSpec.command.length > 0 &&
+      isDeepStrictEqual(actualSpec.args, original.args) && actualSpec.sessionStatePath === sessionStatePath &&
+      actualSpec.env?.COTAL_CODEX_CONTINUE_SESSION === threadId && oldPointerCleared);
+  } finally {
+    server?.close();
+    discardLaunchArtifacts(actualSpec?.artifacts);
+  }
 }
 
 // A manager replacement after the coordinator fsyncs commit evidence re-adopts the inventory,

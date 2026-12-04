@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { displayCmd } from "../lib/self-exec.js";
+import { showSpaceCommand } from "../lib/space-show-command.js";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { type CompletionResult, type ParsedArgs } from "@cotal-ai/core";
@@ -34,6 +35,7 @@ import {
   retainedOpenSpace,
   soleSpaceOf,
   writeResult,
+  type Presentation,
   type Report,
   readMaintenanceJournal,
   readMaintenanceLockHolder,
@@ -259,7 +261,7 @@ function previewWholeStack(args: ParsedArgs): void {
   let otherBrokerRegistrations: Array<{ space: string; root: string; origin: string }>;
   // A root with no control directory, or with no stack registered at it, holds no stack. That is a
   // plain miss, not records that could not be read.
-  const noStack = () => noStackHere(target, "preview");
+  const noStack = () => noStackHere(target, "preview", presentationOf(args.values));
   try {
     try { lstatSync(join(root, ".cotal")); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw noStack(); throw error; }
@@ -395,15 +397,17 @@ function stoppedLegacyStack(values: ParsedArgs["values"]): { root: string; space
   return { root, ...(space === undefined ? {} : { space }), started, retired };
 }
 
-/** The refusal for a folder with no stack. Its next step is the folder that holds one, or, when this
- *  machine has started or registered no stack at all, starting one, as `cotal status` says. A
- *  registry this cannot read may hold one. */
-function noStackHere(target: { root: string; space?: string }, action: "stop" | "preview"): CommandFailure {
+/** Explain a missing local stack without assuming an unreadable registry is empty. */
+function noStackHere(target: { root: string; space?: string }, action: "stop" | "preview", presentation: Presentation = "rich"): CommandFailure {
   const records = recordsElsewhere(target.root, action);
   if (records) return records;
   let elsewhere: boolean;
   try { elsewhere = loadMeshes().some((mesh) => mesh.origin !== "manual" && mesh.origin !== "catalog"); } catch { elsewhere = true; }
-  if (!elsewhere) return new CommandFailure("refused", "TARGET_NOT_FOUND", `there is no stack at this folder's root, and this machine has no stack started or registered, so there is nothing to ${action}`, { target, remedy: `run \`${displayCmd()} up\` in a project` });
+  if (!elsewhere) return new CommandFailure("refused", "TARGET_NOT_FOUND", `there is no stack at this folder's root, and this machine has no stack started or registered, so there is nothing to ${action}`, {
+    target, remedy: action === "preview" && target.space !== undefined
+      ? `check the requested space with ${showSpaceCommand(target.space, presentation)}`
+      : `run \`${displayCmd()} up\` in a project`,
+  });
   return new CommandFailure("refused", "TARGET_NOT_FOUND", `there is no stack at this folder's root, so there is nothing to ${action}`, { target, remedy: `repeat your original command from the folder where \`${displayCmd()} up\` started the stack, keeping the same options` });
 }
 

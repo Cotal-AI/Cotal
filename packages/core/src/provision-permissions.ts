@@ -252,7 +252,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
     // DEV_OWNER) — see {@link deprovisionTargetPrincipal}.
     if (!opts.deprovisionTarget)
       throw new Error("permissionsFor: deprovisioner requires opts.deprovisionTarget ({principal, lifecycleUid} of the departed incarnation)");
-    return deprovisionerPermissions(space, pr, opts.deprovisionTarget);
+    return deprovisionerPermissions(space, pr, opts.deprovisionTarget, opts.dmAddressFence);
   }
   if (profile === "retirement-requester") {
     // Ephemeral request+reply on the AUTH ENDPOINT rail:

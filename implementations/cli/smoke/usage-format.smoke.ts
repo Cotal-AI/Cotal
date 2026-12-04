@@ -1183,7 +1183,7 @@ const confirmShape = (r: ReturnType<typeof run>, message: RegExp, remedy: string
   r.status === 1 && r.stdout === "" && /^✗ /m.test(r.stderr) && message.test(r.stderr) && r.stderr.includes(remedy) && !/Usage|Options/.test(r.stderr);
 for (const [args, message, remedy] of [
   [["persona", "remove", "p1"], /removing 'p1' .* requires --yes/, "confirm with `cotal persona remove p1 --yes`"],
-  [["history", "clear", "--dms"], /history clear requires --yes/, "then confirm it with `cotal history clear --dms --yes`"],
+  [["history", "clear", "--space", "confirmation", "--dms"], /history clear requires --yes/, "then confirm it with `cotal history clear --space confirmation --dms --yes`"],
   [["space", "delete", "delete-target"], /live space deletion requires a terminal/, "then run `cotal space delete delete-target --yes`"],
   [["reset", "store", "nosuch"], /reset store needs a terminal confirmation/, "then run `cotal reset store nosuch --yes`"],
   [["reset", "space", "nosuch"], /reset space needs a terminal confirmation/, "then run `cotal reset space nosuch --yes`"],

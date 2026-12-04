@@ -322,12 +322,16 @@ other Jcode process or daemon to do so.
 | `sessions` | The saved sessions of the seat's private Jcode home in the seat's folder, with Jcode's titles. The session the seat runs comes first, as `active` and `current`. An archived session reads `archived`. |
 | `history` | The user and assistant messages of the session the seat runs, in Jcode's order. Tool output is not returned. A message longer than 4096 characters is cut and marked. |
 | `checkpoints` | On Jcode 0.99.0 and 1.3.2, the idle session's latest 256 confirmed conversation points, newest first. Only final assistant replies with Jcode's recorded completion statistics count. The read refuses a transcript over 4096 messages. |
-| `extensions` | The skills Jcode has loaded, as `skill` rows: `project` for a skill under the folder's `.jcode/skills`, `profile` otherwise. A description that holds a link, an address or a path is left out. Served only while Jcode's bridge advertises `runtime_commands`. |
+| `extensions` | The skills Jcode has loaded, as `skill` rows. A skill from `.jcode/skills`, `.agents/skills` or `.claude/skills` in the seat's working folder reads `project`. Other loaded skills read `profile`. A description that holds a link, an address or a path is left out. Served only while Jcode's bridge advertises `runtime_commands`. |
 | `settings` | Whether memory, automatic review, and automatic judging are enabled for the running session. This read-only view uses explicit `status` calls on an idle seat with `runtime_commands`. It starts no turn and returns no activity or profile details. |
 | `tasks` | The attached idle session's latest recorded Overnight run, from an explicit `overnight status` read with `runtime_commands`. No run gives an empty view. A cancellation request reads `unknown` until Jcode reports a final state. The view offers no actions. |
 
 No row carries a Jcode session id, a working folder or a skill path. Overnight rows carry no
 mission, run ID, log, or provider details.
+
+Cloud Session does not offer Stop for an Overnight run. On Jcode 0.99.0 and 1.3.2, the native
+bridge requests cancellation of the session's latest run and refuses a run ID. It could act on a
+newer run than the owner selected. The reply confirms only that cancellation was requested.
 
 `native-action` offers `session-rename` on the row of the session the seat runs. The title is one
 line of at most 120 characters that does not start with `/` and holds no link. The seat renames
@@ -559,11 +563,17 @@ the readiness proof passes. An inbound peer message then wakes a Harness API tur
 that arrives while the Harness session is busy (a Cotal-owned `run()`, a TUI-owned turn, or an
 advisory idle pulse between tool rounds of a still-open Cotal-owned run) enters Jcode's session-owned
 soft-interrupt queue. Ambient channel traffic stays buffered for the next turn. The host marks
-presence working while the session is busy, publishes `activity` naming the automatic queue depth and
-the time the oldest item arrived while anything remains uncommitted, for example
-`inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z` (the time is left out when it is
-unknown), and acknowledges every initial or soft-interrupted inbox id only
-after that containing turn succeeds. It holds the batch in flight and restarts its native JetStream
+presence working while the session is busy. In Jcode connector 0.192.0, the host’s queue activity
+shows the number of uncommitted messages and the oldest item’s age in seconds when the host publishes it.
+Two changes to that activity were added after 0.192.0:
+
+- The host reports the oldest item’s arrival time instead of its age, for example
+  `inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z`. It omits the time when unknown.
+- If a Cotal-owned turn fails while work remains queued, the host adds `previous Cotal turn failed`.
+  A successful Cotal-owned turn clears the note.
+
+The host acknowledges each initial or soft-interrupted inbox id only after the turn containing it
+succeeds. It holds the batch in flight and restarts its native JetStream
 ack wait while the handover or containing turn is active, so a healthy long turn does not hand the
 same role request to another peer. A failed handover, failed turn, stop or private Harness replacement
 releases that hold without acknowledging the batch. Delivery remains at-least-once if ownership
@@ -573,12 +583,15 @@ provider `rate_limit`, the host relays its error code as the presence `condition
 `cotal ps` read `waiting (rate_limit for 2m)`. A turn the TUI owns is covered too: its failure arrives as an
 unsolicited Harness error frame, and the host relays that the same way. A code outside the closed
 vocabulary reads `failed` with the native code in `condition.source`. The next turn clears it when it
-starts, whether the host or the TUI owns that turn. If the previous Cotal-owned turn failed, the
-queue activity says `previous Cotal turn failed` while work remains queued. A successful Cotal-owned
-turn clears that note. The host also records every work event of its
-session, such as a token or a tool call, as presence `activeAt`, whether the host or the TUI owns the
-turn. A turn that stopped advancing therefore shows the age of its last event, `· active 40m ago`,
-beside a heartbeat that is still fresh. `cotal_inbox` pulls only buffered quiet
+starts, whether the host or the TUI owns that turn.
+
+Compare `activeAt` across two `cotal who --json` samples for the same seat. It advances when
+Jcode reports work such as streamed text or a tool result, whether the host or the TUI owns the
+turn. During a quiet tool call, heartbeats can continue while `activeAt` stays unchanged until
+the result arrives. Queue age tells you how long a message has waited; it can keep growing even
+while a reply is streaming.
+
+`cotal_inbox` pulls only buffered quiet
 ambient from that host-owned queue; its shared optional `peek` argument is supported, so `peek: true`
 shows those messages without clearing them.
 

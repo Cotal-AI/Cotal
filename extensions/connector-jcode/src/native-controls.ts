@@ -322,18 +322,18 @@ function historyRows(messages: readonly { role: string; content: unknown }[], id
   return rows;
 }
 
-/** Skill rows from Jcode's `skills` answer, by title. A skill from the seat's folder
- *  (`.jcode/skills`) is the project's; any other loaded skill is the profile's. The path itself is
- *  never a field. */
+/** Skill rows from Jcode's `skills` answer, by title. All three native skill folders in
+ *  the seat's working folder count as project scope. The path itself is never a field. */
 function skillRows(skills: unknown, cwd: string, idOf: (scope: string, name: string) => string): NativeRows["extensions"][] {
   if (!Array.isArray(skills)) throw new Error("Jcode's `skills` answer has no skill list");
   const rows = new Map<string, NativeRows["extensions"]>();
-  const projectSkills = join(cwd, ".jcode", "skills") + sep;
+  const projectSkills = [".jcode", ".agents", ".claude"].map(folder => join(cwd, folder, "skills") + sep);
   for (const skill of skills as { name?: unknown; description?: unknown; path?: unknown }[]) {
     const name = oneLine(skill?.name, TITLE_MAX);
     if (!name) throw new Error("Jcode listed a skill without a name");
     const description = skillDescription(skill.description);
-    const scope = typeof skill.path === "string" && skill.path.startsWith(projectSkills) ? "project" : "profile";
+    const path = skill.path;
+    const scope = typeof path === "string" && projectSkills.some(folder => path.startsWith(folder)) ? "project" : "profile";
     const id = idOf(scope, name);
     rows.set(id, { id, title: name, ...(description ? { description } : {}), scope, actions: [], category: "skill" });
   }

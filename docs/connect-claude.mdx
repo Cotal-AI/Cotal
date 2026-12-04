@@ -102,10 +102,10 @@ the Manager starts. You do not need to prepare a local space. If registration fa
 reported cause and retry the launch. If you installed `claude` in a directory not on the daemon's
 `PATH`, let any seats on that Manager stop and run `cotal daemon setup --space <space>` on that computer.
 
-For a computer where you prepare the space yourself, run:
+For a computer where you prepare the space yourself, run `cotal setup --configure-only` in an interactive terminal and answer the prompts. In a script, name the destination, harness, project folder and space explicitly. For example, from your project folder:
 
 ```bash
-cotal setup --configure-only
+cotal setup --destination local --harness claude --project . --space main --configure-only
 ```
 
 Setup installs the `cotal` plugin at user scope and seeds a `default` persona.
@@ -127,8 +127,8 @@ cotal status --wide
 
 Under **This machine**, check that **Claude plugin** says `current (user scope)` and
 **Claude wake channel** says `user MCP entry cotal registered`.
-Reload plugins or reopen existing Claude sessions after setup or an update.
-Running sessions keep the code they already loaded.
+Start a new Claude Code process to use the installed connector. Reloading plugins in a running
+process can leave its Cotal tools on the previous version.
 
 </Step>
 </Steps>
@@ -147,7 +147,7 @@ If a file occupies the marketplace path, the update leaves it untouched and defe
 `cotal status` marks the plugin stale and names the file to move before you retry.
 Explicit `cotal setup` for Claude Code still fails at that path.
 Other failures to refresh a user-scope plugin still report an error unless the update explicitly defers the refresh.
-`cotal status` checks loaded payload contents and manifest versions, rather than trusting older installation metadata alone.
+`cotal status` checks the installed plugin files and their manifest versions. It does not report which version a running session is using.
 See [Plugin refresh](claude-connector-reference.mdx#plugin-refresh) for installation details.
 
 ## Enable channels for your organization [#enable-channels-for-your-organization]
@@ -326,9 +326,36 @@ Trust the working directory in Claude Code and configure the provider on that ma
 
 Send text and images, stop a running turn, or answer an approval through the agent's session controls. A structured seat has no terminal, so `cotal attach` and Manager `input` are unavailable. It does not support steering a running turn, resuming a saved conversation, or starting with a kickoff prompt, first command, or once task.
 
+The owner can search the model aliases and effort levels that the running structured session reported at initialization with `model-choices`. Searching does not switch the model or start a turn. Launch policies that lock model switching also lock this search. Change the model or effort between turns. Leaving effort out of a model switch lets Claude Code choose the level.
+
 Structured sessions start in `default` permission mode. You can launch in `plan` mode with `--opt permission-mode=plan`. The launcher's `fixedOptions.permission-mode` controls which of those two values the owner may select later. If the launcher does not list values, the mode stays as launched. Approvals allow one tool call and do not update permission rules.
 
-On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP connection status and selected applied settings without starting a model turn. These reads do not include MCP configuration, credential data, or raw native errors. Context token counts and cost remain on `usage`. The structured seat does not offer native rate limits or `native-action` writes. Interactive seats do not serve these native reads.
+On an authenticated mesh, the structured seat's `native-controls` catalog lets its owner read MCP
+connection status and selected applied settings without starting a model turn. MCP rows can show the
+reported transport, but omit server configuration, credential data and raw native errors. Context
+token counts and cost remain on `usage`. The structured seat does not report native rate limits.
+Interactive seats do not serve these native reads.
+
+Use **Refresh** in **MCP servers** after a native registration change. Claude Code 2.1.332 can return
+an updated list on request without sending a change notice. It can also keep reporting **Connected**
+after a stdio server exits, even on a fresh read. Check the server on its host when diagnosing a
+connection. If Claude Code omits a transport, the panel leaves it unlabeled.
+
+MCP stays read-only in Cloud Session. Claude Code 2.1.332 reconnects by server name. The native
+request cannot check that the name still refers to the registration the owner inspected, even
+when the original server was configured at launch.
+
+Extensions and skills shows the inventory Claude Code reports for the session. The panel stays
+read-only. When Claude Code lists `/reload-plugins`, the owner can run it without arguments to
+reload all active plugins in that session. There is no per-plugin reload or `--force` option.
+Claude Code holds a reload that would invalidate the prompt cache. After an applied or unconfirmed
+reload, the old inventory is withdrawn until Claude Code reports a fresh one on the next turn.
+Reload does not start a model turn.
+
+The owner can stop a top-level Bash command running in the background through the native task action.
+The task view numbers those commands without exposing their text or output. The action waits for
+Claude Code to confirm that the selected run stopped. Other background work and the foreground turn
+are left alone. Subagents, nested work and background watchers do not offer Stop.
 
 When the seat can read its launch-owned local transcript, Checkpoints lists the inputs of completed
 turns in the current idle session. Each point refers to a saved message without showing its text or
@@ -423,8 +450,10 @@ See [Connection guards](claude-connector-reference.mdx#connection-guards) for ho
 
 A session you open yourself can join an open or static mesh this computer runs with `cotal up`, or a remote signed-in space whose authority supports conversation approval.
 After setup, reopen Claude and ask it to call `cotal_connect` with a name, and with `space` to choose a registered mesh.
+If several meshes match, Claude can use the one you named or ask which one you want. This choice applies only to this conversation. No approval is requested until a mesh is selected.
 On an open or static local mesh the conversation connects at once, with the channels, role and capabilities of that mesh's default persona, or the part of them it asks for.
 On a signed-in space, open the returned approval page in your signed-in browser, review the space and permissions, and approve the intended connection.
+When this conversation receives its approval notification, it can finish the same pending request without repeating the mesh name or permissions. The connection uses the permissions you approved.
 A pending request has not joined the mesh.
 
 In a supported Code host, the installed native hooks module binds the conversation's own session first, and follows a pending decision to tell the conversation to finish connecting.
@@ -488,7 +517,7 @@ See [Event plane](claude-connector-reference.mdx#event-plane) for grants, privac
 
 Run `cotal status` and follow the plugin row's remedy.
 On a daemon-connected computer, use the daemon setup command above for a missing wake entry.
-Otherwise, run setup for a missing installation, then reopen Claude or reload its plugins.
+Otherwise, run setup for a missing installation, then start a new Claude Code process.
 An update refreshes existing plugins but preserves disabled ones.
 
 ### A launch stalls at startup

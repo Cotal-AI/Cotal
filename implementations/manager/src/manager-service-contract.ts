@@ -1386,9 +1386,11 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
  *
- *  62 = `show-persona` reports the template's pinned variant when it has one. */
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
+ *
+ *  63 = `show-persona` reports the template's pinned variant when it has one. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 62, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 63, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

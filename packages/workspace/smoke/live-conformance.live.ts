@@ -196,16 +196,17 @@ try {
           ...(provider ? { delayNextMockReply: provider.delayNextReply } : {}),
           seatTmp: sandbox.TMPDIR,
           space,
-          ...(staticAuth ? { nativeObserverRefused: (seat, runtimeId) => nativeObserverRefused(seat, runtimeId) } : {}),
+          ...(staticAuth ? { nativeObserverRefused } : {}),
           ...(h.name === "pi" && provider ? {
             piJournals: () => piJournals(HOME),
           } : {}),
           ...(h.name === "pi" && ["0.84.3", "1.5.2", "1.7.0"].includes(result.version) ? {
             piSettingsExpected: result.version !== "0.84.3",
+            piVersion: result.version,
           } : {}),
           ...(h.name === "codex" ? {
             codexSessionIndex: () => codexSessionIndex(sandbox.ROOT),
-            codexCheckpointsExpected: result.version === "codex-cli 0.172.0",
+            codexVersion: result.version,
           } : {}),
           respawn: ({ name, ...extra }) => launch(name, extra),
         };
@@ -242,13 +243,13 @@ const failed = results.some((r) => r.error && (r.harness === "(suite)" || r.harn
 process.exit(failed ? 1 : 0);
 
 /** Use the sandbox's ordinary observer grant, which is not the owner caller. */
-async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string): Promise<boolean> {
+async function nativeObserverRefused(seat: Pick<SeatRow, "owner" | "actor" | "lifecycleUid">, runtimeId: string, command: "native-controls" | "model-choices" = "native-controls"): Promise<boolean> {
   const target = await resolveTargetOrThrow({ space, server });
   if (!target.auth) return false;
   const identity = newIdentity();
   const uid = mintLifecycleUid();
   const subject = epPrincipalRequestSubject(space, {
-    endpoint: AGENT_ENDPOINT, command: "native-controls", authority: "owner",
+    endpoint: AGENT_ENDPOINT, command, authority: "owner",
     principal: { owner: seat.owner, actor: seat.actor, uid: seat.lifecycleUid, runtimeId },
     caller: { owner: DEV_OWNER, actor: identity.id, uid }, nonce: randomBytes(24).toString("base64url"),
   });

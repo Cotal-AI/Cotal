@@ -636,6 +636,13 @@ export async function matrixCell(options) {
     const sourceInstall = ok(layout === 'installer' ? await installer(report.source) : await npmCall(nextHopMode === 'candidate' ? 'install exact candidate source' : 'install published source', ['install', '-g', '--prefix', prefix, `cotal-ai@${report.source}`, '--no-audit', '--no-fund']), 'source install');
     assert.equal(json(join(pkg, 'package.json')).version, report.source, 'source installed version');
     report.sourceManifestSha256 = digest(readFileSync(join(pkg, 'package.json')));
+    // A native service keeps only PATH from this run, so it reads telemetry.json rather than DO_NOT_TRACK and would
+    // report every version it updates to. Save the opt-out in that file before anything can start a service.
+    // `telemetry off` saves nothing while the environment already opts out, so this one call runs without it.
+    const { DO_NOT_TRACK: _dnt, COTAL_TELEMETRY: _level, ...trackingEnv } = bootstrapEnvironment ?? env;
+    const optOut = await call('save telemetry opt-out', ...(layout === 'installer' ? [launcher, ['telemetry', 'off', '--json']] : [process.execPath, [cli, 'telemetry', 'off', '--json']]), undefined, { cwd: project, env: trackingEnv });
+    const saved = JSON.parse(ok(optOut, 'telemetry opt-out').stdout).result;
+    assert(saved.level === 'off' && saved.source === 'file', 'telemetry opt-out must be saved in the settings file');
     if (process.platform === 'win32') {
       const core = pathToFileURL(join(pkg, 'node_modules/@cotal-ai/core/dist/index.js')).href;
       const prepare = `const {mkSecretDir}=await import(${JSON.stringify(core)});for(const dir of ${JSON.stringify([root, ...(home.startsWith(root) ? [home] : []), project])})mkSecretDir(dir);`;

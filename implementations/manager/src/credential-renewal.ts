@@ -83,6 +83,7 @@ export interface CredentialRenewalDeps {
   mintAndStageSessionLedger: (...args: Parameters<Manager["mintAndStageSessionLedger"]>) => ReturnType<Manager["mintAndStageSessionLedger"]>;
   probeStaticCredential: (...args: Parameters<Manager["probeStaticCredential"]>) => ReturnType<Manager["probeStaticCredential"]>;
   renewManagedStaticCred: (...args: Parameters<Manager["renewManagedStaticCred"]>) => ReturnType<Manager["renewManagedStaticCred"]>;
+  renewSleepingStaticCredentials: (nextPassSec: number) => Promise<void>;
   withEndpointServeExecutor: <T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>) => Promise<T>;
   renewRemoteStandingBundle: (...args: Parameters<Manager["renewRemoteStandingBundle"]>) => ReturnType<Manager["renewRemoteStandingBundle"]>;
 }
@@ -103,6 +104,7 @@ export function credentialRenewalDeps(m: Manager): CredentialRenewalDeps {
     mintAndStageSessionLedger: (...args) => m["mintAndStageSessionLedger"](...args),
     probeStaticCredential: (...args) => m["probeStaticCredential"](...args),
     renewManagedStaticCred: (...args) => m["renewManagedStaticCred"](...args),
+    renewSleepingStaticCredentials: (nextPassSec) => m["sleepComponent"].renewStaticCredentials(nextPassSec),
     withEndpointServeExecutor: (fn) => m["withEndpointServeExecutor"](fn),
     renewRemoteStandingBundle: (...args) => m["renewRemoteStandingBundle"](...args),
   };
@@ -551,6 +553,7 @@ export class CredentialRenewal {
       // expired.
       const nextPassSec = Math.floor(Date.now() / 1000) + Math.ceil(credRenewIntervalMs(STANDING_RENEWABLE_TTL_SEC) / 1000);
       if (!this.userMode) {
+        await this.deps.renewSleepingStaticCredentials(nextPassSec);
         for (const a of [...this.agents.values()]) {
           // The `terminalizing` test here is an OPTIMISATION, NOT THE GUARD. There are awaits below
           // it, so an agent can latch mid-iteration and this filter will have already let it

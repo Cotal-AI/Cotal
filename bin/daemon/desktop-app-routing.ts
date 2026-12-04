@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Socket } from "node:net";
 import { CommandFailure, isCommandFailure } from "@cotal-ai/workspace";
 import { agentApps, agentAppRequest, type AgentAppRequest, type AgentAppResult, type AppManagement, type ServiceAppResult } from "./desktop-agent-apps.js";
-import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, type QueryOptions } from "./client.js";
+import { ClosedPeerRefusal, EmptyLifetimeRefusal, openVerified, queryDaemon, type QueryOptions } from "./client.js";
 import { DAEMON_PROTOCOL_VERSION, EndpointRefusal, ensureStateDir, MAX_LINE_BYTES } from "./endpoint.js";
 import { installationOwner, installedDaemonIdentity, installedDaemonActivity, nativeDaemonPresence, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime, processBirth, readLifetimeRecord } from "./lifetime.js";
@@ -13,7 +13,7 @@ import { discoverDesktopApplicationPath, serviceApplicationPath } from "./deskto
 type Target = Pick<QueryOptions, "paths" | "peerUid" | "peerPid"> & { readonly home?: string; readonly version: string };
 type BlockedManagement = Exclude<AppManagement, "service" | "local">;
 type Generation = { readonly pid: number; readonly start: string; readonly receiptKey: string };
-type ServiceRoute = { management: "service"; socket: Socket; generation: Generation };
+type ServiceRoute = { management: "service"; socket: Socket; generation: Generation; protocolVersion: string };
 type ServiceOwner = NonNullable<AgentAppResult["serviceOwner"]>;
 type Route = ServiceRoute | { management: "local" | BlockedManagement; serviceOwner?: ServiceOwner };
 
@@ -51,12 +51,15 @@ async function route(target: Target): Promise<Route> {
     }
   } catch (error) { return { management: nativeRefusal(error) }; }
   try {
+    const observed = process.platform === "linux" && receiptKey !== undefined ? await queryDaemon({ ...target, timeoutMs: 3000 }) : undefined;
     const before = readLifetimeRecord(paths.lock);
     const socket = await openVerified({ ...target, timeoutMs: 3000 });
     if (receiptKey !== undefined) {
       const after = readLifetimeRecord(paths.lock);
-      if (before?.start && before.pid === after?.pid && before.start === after.start)
-        return { management: "service", socket, generation: { pid: before.pid, start: before.start, receiptKey } };
+      if (before?.start && before.pid === after?.pid && before.start === after.start && (!observed?.ok || observed.result.pid === before.pid)) {
+        const protocolVersion = observed?.ok && observed.result.protocol === DAEMON_PROTOCOL_VERSION ? observed.result.version : target.version;
+        return { management: "service", socket, protocolVersion, generation: { pid: before.pid, start: before.start, receiptKey } };
+      }
       socket.destroy();
       return { management: "checking" };
     }
@@ -165,7 +168,7 @@ async function serviceInventory(target: Target, refresh: boolean, expected?: Gen
   try {
     if (expected && (current.generation.pid !== expected.pid || current.generation.start !== expected.start || current.generation.receiptKey !== expected.receiptKey))
       throw new AppOwnerRefusal("checking");
-    const result = await exchange(current.socket, { op: "agent-apps", ...(refresh ? { refresh: true } : {}) }, target.version, () => {});
+    const result = await exchange(current.socket, { op: "agent-apps", ...(refresh ? { refresh: true } : {}) }, current.protocolVersion, () => {});
     assertGeneration(target, current.generation);
     return { result, generation: current.generation };
   } finally { current.socket.destroy(); }
@@ -193,7 +196,7 @@ async function pickup(target: Target, inventory: Awaited<ReturnType<typeof servi
 async function listApps(target: Target, req: Extract<AgentAppRequest, { op: "agent-apps" }>, progress: Progress): Promise<AgentAppResult> {
   const current = await route(target);
   if (current.management !== "service") return { apps: await agentApps(), management: current.management, ...(current.serviceOwner ? { serviceOwner: current.serviceOwner } : {}) };
-  const result = await exchange(current.socket, req, target.version, progress);
+  const result = await exchange(current.socket, req, current.protocolVersion, progress);
   if (!req.refresh) return publicResult(result);
   if (result.serviceRefreshNeeded !== true) return { ...publicResult(result), serviceRefresh: { state: "refreshed" } };
   // Acquire admission only if a verified daemon actually reports a pickup is needed.
@@ -213,7 +216,7 @@ async function installApp(target: Target, req: Extract<AgentAppRequest, { op: "a
   return withAppMutation(target.paths, async () => {
     const selected = await route(target);
     if (selected.management === "service") {
-      await exchange(selected.socket, { op: "agent-apps" }, target.version, () => {});
+      await exchange(selected.socket, { op: "agent-apps" }, selected.protocolVersion, () => {});
       assertGeneration(target, selected.generation);
     } else if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);
     const result = publicResult(await agentAppRequest(req, selected.management, progress));
@@ -251,7 +254,7 @@ export async function desktopAppRequest(target: Target, req: AgentAppRequest, pr
   if (selected.management === "service") {
     try {
       await serviceInventory(target, false, selected.generation);
-      return publicResult(await exchange(selected.socket, req, target.version, progress));
+      return publicResult(await exchange(selected.socket, req, selected.protocolVersion, progress));
     } finally { selected.socket.destroy(); }
   }
   if (selected.management !== "local") throw new AppOwnerRefusal(selected.management, selected.serviceOwner);

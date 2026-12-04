@@ -30,6 +30,7 @@ export type UpdateAdmission = {
   readonly hostedSpaces: readonly string[];
 } & (
   | { readonly disposition: "restart-empty"; readonly occupied: 0 }
+  | { readonly disposition: "retain-hosted"; readonly occupied: null }
   | { readonly disposition: "deferred"; readonly occupied: number | null; readonly reason: string }
   | { readonly disposition: "consent-stop"; readonly occupied: number; readonly inventory: readonly {
     readonly space: string; readonly instanceId: string;
@@ -43,6 +44,7 @@ export function validUpdateAdmission(value: unknown): value is UpdateAdmission {
   const row = value as UpdateAdmission;
   if (!Array.isArray(row.hostedSpaces) || row.hostedSpaces.some(space => typeof space !== "string" || !space)) return false;
   if (row.disposition === "restart-empty") return row.occupied === 0;
+  if (row.disposition === "retain-hosted") return row.occupied === null;
   if (row.disposition === "deferred") return (row.occupied === null || Number.isSafeInteger(row.occupied) && row.occupied >= 0) && typeof row.reason === "string" && row.reason.length > 0 && row.reason.length <= 2000;
   return row.disposition === "consent-stop" && Number.isSafeInteger(row.occupied) && row.occupied > 0 && Array.isArray(row.inventory)
     && row.inventory.every(manager => manager && typeof manager.space === "string" && !!manager.space && typeof manager.instanceId === "string" && !!manager.instanceId && Array.isArray(manager.agents)

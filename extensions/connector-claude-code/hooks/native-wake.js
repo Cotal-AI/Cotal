@@ -1,3 +1,5 @@
+import { startCommandReader } from './commands.js';
+
 const WAKE = /^Cotal: a new message for connection_id ([A-Za-z0-9_-]{1,128})\. Read it with cotal_inbox\.$/;
 const PREVIEW = /^Cotal preview for connection_id ([A-Za-z0-9_-]{1,128}): (\{.*\})$/;
 const INLINE = /^Cotal: inline messages for connection_id ([A-Za-z0-9_-]{1,128})\.$/;
@@ -323,6 +325,7 @@ export function register(on) {
         nativeBinding = JSON.parse(binding.stdout);
         if (nativeBinding.session_id !== session) throw new Error('native session mismatch');
         await relayNative($, nativeBinding);
+        startCommandReader($);
         void listen($);
       } catch { return { deny: 'Cotal could not bind this native conversation to its local server. No identity was requested.' }; }
       // The bound session is already on the local server. Leaving the tool input unchanged lets a

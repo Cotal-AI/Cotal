@@ -497,7 +497,8 @@ carrying the spawn subject only when the seat's credential holds it. On an open 
 the TLS requirement the mesh records. A managed spawn from a seat's shell never falls back to the
 operator: `--creds` is refused there, and so is a target the seat cannot act on as itself, such as
 `--server` with an unregistered `--space`, a user-auth mesh, or an open mesh that `COTAL_SPACE` does
-not name.
+not name. That refusal launches nothing and points the seat to its `cotal_spawn` tool, which acts
+as the seat in the seat's own space.
 
 
 ### Foreground lifecycle isolation

@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
+import { lstat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import type { SavedSessionList, SavedSessionListOpts } from "@cotal-ai/core";
 import { launchEnv } from "@cotal-ai/connector-core";
 import { CLAUDE_PROVIDER_KEYS } from "./provider-keys.js";
-import { claudeLocalStore, hasClaudeProjectOverride } from "./saved-session-record.js";
+import { claudeLocalStore, hasClaudeProjectOverride, ownsClaudeProject } from "./saved-session-record.js";
 import { listClaudeSavedSessions } from "./saved-sessions.js";
 
 const exec = promisify(execFile);
@@ -32,9 +33,15 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
   if (hasClaudeProjectOverride(env))
     return { supported: false as const, reason: "Saved sessions require the default local Claude Code project store" };
   const storeEnv = readerEnv(env);
-  const store = await claudeLocalStore(opts.cwd, storeEnv);
+  const store = claudeLocalStore(opts.cwd, storeEnv);
   if (!store) return { supported: false as const, reason: "Claude Code does not have a qualified local saved-session store here" };
   try {
+    const project = await lstat(store.project, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (project && !ownsClaudeProject(project))
+      return { supported: false, reason: "Saved sessions require a Claude project store writable only by the host user" };
     const { stdout: version } = await exec(bin, ["--version"], {
       cwd: opts.cwd, env: { ...storeEnv, PATH: env.PATH }, timeout: READ_TIMEOUT_MS, maxBuffer: 4096, windowsHide: true,
     });
@@ -46,7 +53,7 @@ export async function readClaudeSavedSessionProfile(opts: SavedSessionListOpts, 
       });
       return JSON.parse(stdout);
     });
-    if ((await claudeLocalStore(opts.cwd, storeEnv))?.identity !== store.identity) throw new Error("Claude Code changed store during listing");
+    if ((claudeLocalStore(opts.cwd, storeEnv))?.identity !== store.identity) throw new Error("Claude Code changed store during listing");
     return { supported: true as const, store: store.identity, sessions };
   } catch {
     // Subprocess diagnostics can include private paths or output. Do not return them to the caller.

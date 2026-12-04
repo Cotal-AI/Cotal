@@ -8,6 +8,7 @@ import {
   checkServer,
   codeSpan,
   CommandFailure,
+  connectSpace,
   findCotalRoot,
   findMesh,
   instanceIdShaped,
@@ -374,7 +375,7 @@ async function pinForTarget(v: FlagValues<typeof stopFlags>, verb: string, rest:
   if (loc.space !== undefined) recordOperationSpace(loc.space);
   const agent = String(v.name), message = seatMissRefusal(agent, named, loc);
   if (loc.kind === "absent" && verb === "cotal status" && loc.instances.includes(agent))
-    throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { space: loc.space ?? null, name: agent }, remedy: managerItselfRemedy(agent, options.openMesh === true, v) });
+    throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { space: loc.space ?? null, name: agent }, remedy: managerItselfRemedy(agent, options.openMesh === true, v, loc.space) });
   if (loc.kind === "absent")
     throw localDiagnostic(new CommandFailure("refused", "TARGET_NOT_FOUND", message, { target: { space: loc.space ?? null, agent, managerInstanceIds: loc.instances }, remedy: `run ${codeSpan(rosterCommand({ ...v, space: loc.space ?? v.space }))} to see the agents each manager runs` }));
   const shown = oneLine(agent);
@@ -736,8 +737,9 @@ function psRerun(v: FlagValues<typeof psFlags>, slots = false): string {
   return command ? codeSpan(command) : "the same command";
 }
 
-function liveSeatsRemedy(v: FlagValues<typeof psFlags>): string {
-  return `run ${psRerun(v)} without --slots to list live agents`;
+function liveSeatsRemedy(v: FlagValues<typeof psFlags>, resolvedSpace: string | undefined): string {
+  const target = v.space === undefined && v.server === undefined ? { ...v, space: resolvedSpace } : v;
+  return `run ${psRerun(target)} without --slots to list live agents`;
 }
 
 /** Surface an unusable local stack journal when `ps` fails against the local stack or its saved broker address. */
@@ -813,7 +815,8 @@ export async function ps(args: ParsedArgs): Promise<void> {
   let census: SeatCensus;
   try {
     if (v.on !== undefined) {
-      const unpinned = { ...v, on: undefined };
+      const space = v.server === undefined && v.space === undefined && !instanceIdShaped(v.on) ? connectSpace(v) : v.space;
+      const unpinned = { ...v, space, on: undefined };
       const retry = psCommand(unpinned, slots) ?? { remedy: "replace the --on value in the original command with the full manager instance id" };
       on = await managerPin(v, retry, psCommand(unpinned));
     }
@@ -933,11 +936,12 @@ async function readNamedSeat(values: FlagValues<typeof psFlags>, name: string): 
 }
 
 /** Where the state of an answering manager, rather than one of its agents, is read. */
-function managerItselfRemedy(name: string, openMesh: boolean, { space, server }: Pick<ConnectFlags, "space" | "server">): string {
-  const at = space === undefined ? "" : ` --space${space.startsWith("-") ? "=" : " "}${shellWord(space)}`;
-  const read = (verb: string) => server !== undefined && brokerAddressForDisplay(server) !== server
-    ? `${verb} with your original space and broker options`
-    : codeSpan(onRerun(verb + at, { server }));
+function managerItselfRemedy(name: string, openMesh: boolean, v: FlagValues<typeof psFlags>, resolvedSpace: string | undefined): string {
+  const target = { space: v.space ?? (v.server === undefined ? resolvedSpace : undefined), server: v.server };
+  const format = v.json ? ["--json"] : v.plain ? ["--plain"] : [];
+  const read = (verb: string) => v.server !== undefined && brokerAddressForDisplay(v.server) !== v.server
+    ? `${[verb, ...format].join(" ")} with your original space and broker options`
+    : codeSpan(onRerun(verb, target, format));
   const status = `${name} is this space's manager, which is answering, not an agent it runs. ${read("cotal status")} shows the manager's state.`;
   return openMesh ? status : `${status} ${read("cotal endpoint describe manager")} reads its commands.`;
 }
@@ -979,7 +983,7 @@ export async function agentStatus(args: ParsedArgs): Promise<void> {
   // `manager` and an answering manager's instance id name the manager itself, which runs no row of
   // its own, so the refusal says where its state is read.
   const managerItself = name === "manager" || census.managers.some((manager) => manager.state === "answered" && manager.instanceId === name);
-  if (!matches.length && !census.partial) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { ...census.target, name }, ...(managerItself ? { remedy: managerItselfRemedy(name, census.mode === "open", values) } : {}) });
+  if (!matches.length && !census.partial) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the answering managers report no agent with that name or identity", { target: { ...census.target, name }, ...(managerItself ? { remedy: managerItselfRemedy(name, census.mode === "open", values, census.target.space) } : {}) });
   const item = matches[0] ?? null;
   const managerInstanceId = item ? [...census.rowsOf].find(([, rows]) => rows.includes(item))?.[0] ?? census.target.managerInstanceId ?? item.instanceId ?? null : null;
   let managerHint = "";
@@ -1096,7 +1100,7 @@ export async function readSeats(v: ConnectFlags & FlagValues<typeof psFlags>, co
   if (command === "slots" && (t.mode === "open" || t.mode === "user"))
     throw new CommandFailure("refused", "UNSUPPORTED", "--slots applies only to static-auth spaces; open and user-auth managers own no durable static slot rows", {
       target: on !== undefined ? { space: t.space, scope: "manager", managerInstanceId: on } : { space: t.space, scope: t.auth.bearer ? "manager" : "all-managers" },
-      remedy: liveSeatsRemedy(v),
+      remedy: liveSeatsRemedy(v, t.space),
     });
   // A pin the registry does not list is refused at once, as spawn refuses it; only a registered manager is waited on.
   if (on !== undefined && !t.auth.bearer) await refuseUnregisteredManager(t.space, t.server, t.auth, on);
@@ -1285,7 +1289,7 @@ async function readYourManagers(v: ConnectFlags & FlagValues<typeof psFlags>, co
     if (space !== undefined) recordOperationSpace(space);
     throw new CommandFailure("refused", "UNSUPPORTED", "--slots applies only to static-auth spaces; open and user-auth managers own no durable static slot rows", {
       target: { space: space ?? null, scope: "your-managers" },
-      remedy: liveSeatsRemedy(v),
+      remedy: liveSeatsRemedy(v, space),
     });
   }
   const { space, mode, instances } = await askYourManagers(cliControl, v, command, managers);

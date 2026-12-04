@@ -114,8 +114,8 @@ const MCP_DEAD = "\u0000dead";
 /** The app-server methods the native controls may send (native.ts): reads only. Each was measured to
  *  change nothing on codex-cli 0.172.0. `account/read` is sent without a token refresh. */
 export const NATIVE_READ_METHODS: ReadonlySet<string> = new Set([
-  "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/items/list", "thread/turns/list",
-  "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list",
+  "mcpServerStatus/list", "config/read", "plugin/installed", "skills/list", "thread/read", "thread/list", "thread/loaded/list", "thread/items/list", "thread/turns/list",
+  "thread/backgroundTerminals/list", "thread/goal/get", "account/read", "account/rateLimits/read", "hooks/list", "model/list",
 ]);
 /** How long a native read waits for Codex: the native lane's own bound, so the read is given up
  *  when the lane gives up on it. */
@@ -294,6 +294,7 @@ export class AppServerDriver extends EventEmitter {
   private readonly pending = new Map<number, Pending>();
   private threadId?: string;
   private threadBuild?: string;
+  private threadProvider?: string;
   /** Every turn currently running on the thread — OURS and the attached TUI's alike. The
    *  app-server broadcasts turn lifecycle to every client, so with a UI attached this host sees
    *  turns it did not start. A single "the active turn" slot cannot model that: a foreign turn
@@ -446,9 +447,14 @@ export class AppServerDriver extends EventEmitter {
     return this.isCurrent(gen) && this.thread === threadId && result?.thread?.id === threadId && result.thread.status?.type === "idle";
   }
 
-  /** Only the measured build supplies the turn summaries used by Checkpoints. */
+  /** Only qualified builds supply the turn summaries used by Checkpoints. */
   get supportsCheckpoints(): boolean {
-    return !this.terminal && this.threadBuild === "0.172.0";
+    return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0");
+  }
+
+  /** Only qualified builds supply the loaded direct-worker inventory. */
+  get supportsSubagentTasks(): boolean {
+    return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0");
   }
 
   /** The current turn: prefer ours, otherwise return an externally started turn. The host's
@@ -522,6 +528,7 @@ export class AppServerDriver extends EventEmitter {
     this.terminal = false;
     this.threadId = undefined;
     this.threadBuild = undefined;
+    this.threadProvider = undefined;
     this.mcpStatus.clear();
     // A fresh capability token per incarnation: a restarted app-server invalidates the old one,
     // so a stale TUI (or anything that scraped the previous token) cannot drive the new child.
@@ -666,12 +673,13 @@ export class AppServerDriver extends EventEmitter {
       cwd: this.opts.cwd,
       ...(this.opts.developerInstructions ? { developerInstructions: this.opts.developerInstructions } : {}),
       ...this.opts.threadSettings,
-    })) as { thread?: { id?: string; cliVersion?: string }; model?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; sandbox?: { type?: unknown } };
+    })) as { thread?: { id?: string; cliVersion?: string }; model?: string; modelProvider?: string; reasoningEffort?: string | null; approvalPolicy?: unknown; sandbox?: { type?: unknown } };
     const id = started.thread?.id;
     if (typeof id !== "string" || !id.trim()) throw new Error(`${method} returned no thread id`);
     if (threadId !== undefined && id !== threadId) throw new Error(`thread/resume returned thread ${id}, expected ${threadId}`);
     if (!this.isCurrent(gen)) throw new Error("app-server incarnation ended while opening its thread");
     this.threadBuild = started.thread?.cliVersion;
+    this.threadProvider = typeof started.modelProvider === "string" && started.modelProvider ? started.modelProvider : undefined;
     this.threadId = id;
     this.context = undefined;
     this.startedModel = started.model;
@@ -732,16 +740,32 @@ export class AppServerDriver extends EventEmitter {
   /** The owner's last model switch, which outlives the app-server. */
   private selection?: ModelSelection;
 
-  /** Every model this app-server runs, hidden ones included, read page by page from `model/list`. */
-  async listModels(): Promise<CodexModel[]> {
+  /** The provider Codex named when opening this thread, on builds with a qualified native catalog. */
+  get qualifiedModelProvider(): string | undefined {
+    return !this.terminal && (this.threadBuild === "0.172.0" || this.threadBuild === "0.173.0") ? this.threadProvider : undefined;
+  }
+
+  /** A switch validates even hidden models. The owner picker reads only the visible catalog. */
+  async listModels(browse?: { provider: string; signal: AbortSignal }): Promise<CodexModel[]> {
     const models: CodexModel[] = [];
+    const seen = new Set<string>();
+    const gen = this.gen;
+    const modelProvider = browse?.provider ?? this.qualifiedModelProvider;
     let cursor: string | undefined;
     do {
-      const page = (await this.request("model/list", { includeHidden: true, ...(cursor ? { cursor } : {}) })) as { data?: CodexModel[]; nextCursor?: string | null } | undefined;
-      if (!Array.isArray(page?.data)) throw new Error("model/list answered with no data list");
+      browse?.signal.throwIfAborted();
+      if (!this.isCurrent(gen)) throw new Error("the Codex app-server changed");
+      const params = { includeHidden: !browse, ...(modelProvider ? { modelProvider } : {}), ...(cursor ? { cursor } : {}), ...(browse ? { limit: 32 } : {}) };
+      const page = (await (browse ? this.nativeRequest("model/list", params) : this.request("model/list", params))) as
+        { data?: CodexModel[]; nextCursor?: string | null } | undefined;
+      if (!Array.isArray(page?.data) || (browse && page.data.length > 32)) throw new Error("invalid Codex model page");
       models.push(...page.data);
       cursor = page.nextCursor ?? undefined;
+      if (cursor && (typeof cursor !== "string" || seen.has(cursor) || (browse && seen.size >= 31)))
+        throw new Error("invalid Codex model continuation");
+      if (cursor) seen.add(cursor);
     } while (cursor);
+    if (!this.isCurrent(gen)) throw new Error("the Codex app-server changed");
     return models;
   }
 

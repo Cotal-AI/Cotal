@@ -92,13 +92,16 @@ function mcpRows(data: Raw, id: Id, scope: NativeScope): NativeRows["mcp"][] {
 
 function extensionRows(data: Raw, id: Id, scope: NativeScope): NativeRows["extensions"][] {
   return list(data, "extension").map((e): NativeRows["extensions"] => {
-    const description = label(e.description, "", 240);
-    const version = label(e.version, "", 80);
     const plugin = e.category === "plugin";
+    const failed = plugin && e.enabled === false && e.loadFailed === true;
+    const description = failed ? "Failed to load" : label(e.description, "", 240);
+    const version = label(e.version, "", 80);
     return {
       id: id("extension", String(e.key)), title: label(e.name, plugin ? "Plugin" : "Skill"), scope, actions: [],
       ...(description ? { description } : {}), category: plugin ? "plugin" : "skill",
-      ...(plugin ? { enabled: e.enabled === true, origin: e.source === "bundled" ? "builtin" as const : "installed" as const } : {}),
+      ...(plugin && !failed ? { enabled: e.enabled === true } : {}),
+      ...(e.category === "skill" && e.enabled === false ? { enabled: false } : {}),
+      ...(plugin ? { origin: e.source === "bundled" ? "builtin" as const : "installed" as const } : {}),
       ...(plugin && version ? { version } : {}),
     };
   }).sort((a, b) => a.category.localeCompare(b.category) || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
@@ -106,6 +109,10 @@ function extensionRows(data: Raw, id: Id, scope: NativeScope): NativeRows["exten
 
 function settingRows(data: Raw, id: Id, scope: NativeScope): NativeRows["settings"][] {
   return list(data, "setting").map((s): NativeRows["settings"] => {
+    if (s.setting === "auto-compression" && typeof s.value === "boolean" && scope === "managed") {
+      return { id: id("setting", s.setting), title: "Automatic context compression", scope: "session", actions: [],
+        setting: s.setting, value: s.value, editable: false };
+    }
     if (s.setting !== "approval-mode" || typeof s.value !== "string" || !/^[a-z]{1,64}$/.test(s.value)) throw new Error("Hermes answered an unknown setting");
     return {
       id: id("setting", s.setting), title: "Command approvals", scope, actions: [],

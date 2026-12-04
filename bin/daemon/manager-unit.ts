@@ -1,0 +1,250 @@
+import type { ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { existsSync, lstatSync, rmSync } from "node:fs";
+import { writeSecretFileAtomic } from "@cotal-ai/core";
+import { MAX_LINE_BYTES, type DaemonPaths } from "./endpoint.js";
+import { processBirth, readLifetimeRecord } from "./lifetime.js";
+import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js";
+import type { ManagerHost, ManagerIdentity as Identity, ManagerLocation, ManagerTicket as Ticket } from "./manager-host.js";
+import { linuxManagerHost } from "./manager-host-linux.js";
+
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+export const managerStartBudgetMs = 90_000;
+export class ManagerUnitIdentityTimeout extends Error {
+  constructor() { super("The hosted Manager unit did not publish its process identity"); }
+}
+type Frame = Record<string, unknown>;
+export type ManagerChild = ChildProcess | ManagerUnit;
+
+function readTicket(host: ManagerHost, file: string): Ticket {
+  const ticket = host.readRecord(file) as Ticket;
+  if (ticket?.v !== 1 || !/^[a-f0-9]{64}$/.test(ticket.nonce) || typeof ticket.version !== "string") throw new Error("Invalid hosted Manager unit record");
+  return ticket;
+}
+
+function readIdentity(host: ManagerHost, file: string, ticket: Ticket): Identity {
+  const id = host.readRecord(file) as Identity;
+  if (!Number.isSafeInteger(id?.pid) || id.pid <= 0 || typeof id.birth !== "string" || !id.birth || id.launch !== launchId(ticket)) throw new Error("Invalid hosted Manager process identity");
+  return id;
+}
+
+const launchId = (ticket: Ticket) => createHash("sha256").update(ticket.nonce).digest("hex");
+
+export async function assertManagerUserService(): Promise<void> {
+  await linuxManagerHost.assertAvailable();
+}
+
+function readFrame(socket: import("node:net").Socket, ms: number): Promise<Frame> {
+  return new Promise((resolve, reject) => {
+    let bytes = Buffer.alloc(0);
+    const timer = setTimeout(() => finish(new Error("Hosted Manager control timed out")), ms);
+    const closed = () => finish(new Error("Hosted Manager control closed"));
+    const finish = (error?: Error, frame?: Frame) => {
+      clearTimeout(timer);
+      socket.off("data", data).off("close", closed).off("error", closed);
+      if (error) reject(error); else resolve(frame!);
+    };
+    const data = (chunk: Buffer) => {
+      if (bytes.length + chunk.length > MAX_LINE_BYTES) { finish(new Error("Hosted Manager frame too large")); return; }
+      bytes = Buffer.concat([bytes, chunk]);
+      const end = bytes.indexOf(10);
+      if (end < 0) return;
+      try { finish(undefined, JSON.parse(bytes.subarray(0, end).toString("utf8"))); }
+      catch { finish(new Error("Invalid hosted Manager control frame")); }
+    };
+    socket.on("data", data).once("close", closed).once("error", closed);
+  });
+}
+
+export class ManagerUnit extends EventEmitter {
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  connected = true;
+  private readonly watch: ReturnType<typeof setInterval>;
+
+  constructor(private readonly host: ManagerHost, private readonly where: ManagerLocation, private readonly ticket: Ticket, private readonly id: Identity) {
+    super();
+    this.watch = setInterval(() => {
+      try { if (host.alive(id)) return; } catch { return; }
+      this.release();
+      this.exitCode = 1;
+      this.emit("exit", this.exitCode, null);
+    }, 250).unref();
+  }
+
+  get pid(): number { return this.id.pid; }
+  get version(): string { return this.ticket.version; }
+  get stdout(): undefined { return undefined; }
+  get stderr(): undefined { return undefined; }
+
+  async request(frame: object): Promise<Frame> {
+    const socket = await this.host.connect(this.where, this.id);
+    try {
+      const reply = readFrame(socket, 10_000);
+      socket.on("error", () => {});
+      socket.write(`${JSON.stringify({ v: 1, nonce: this.ticket.nonce, frame })}\n`);
+      return await reply;
+    } finally { socket.destroy(); }
+  }
+
+  send(frame: object, callback: (error: Error | null) => void): boolean {
+    void this.request(frame).then(reply => { callback(null); this.emit("message", reply); }, error => callback(error));
+    return true;
+  }
+
+  async stop(): Promise<void> {
+    if (!this.host.alive(this.id)) return;
+    await this.request({ kind: "stop" });
+  }
+
+  async signal(signal: "SIGTERM" | "SIGKILL"): Promise<void> {
+    if (!this.host.alive(this.id)) return;
+    const invocation = await this.verifyNative();
+    await this.host.signal(this.where, signal, this.id, invocation, this.ticket);
+  }
+
+  async stopUnit(expectedInvocation?: string): Promise<void> {
+    if (!this.host.alive(this.id)) return;
+    const invocation = await this.verifyNative();
+    if (expectedInvocation && invocation !== expectedInvocation) throw new Error("The hosted Manager invocation changed before stop");
+    await this.host.stop(this.where, this.id, invocation, this.ticket);
+    if (this.host.alive(this.id)) throw new Error("The hosted Manager unit did not confirm exit");
+  }
+
+  async observations(): Promise<Frame[]> {
+    const reply = await this.request({ kind: "hello" });
+    if (reply.v !== 1 || reply.version !== this.version || reply.launch !== this.id.launch || !Array.isArray(reply.observations)) throw new Error("The hosted Manager did not confirm its generation");
+    return reply.observations as Frame[];
+  }
+
+  verifyNative(): Promise<string> { return this.host.verify(this.where, this.id, this.ticket); }
+
+  async withdrawalTarget(): Promise<ManagerInvocation | undefined> {
+    const invocation = await this.verifyNative();
+    if (!this.ticket.binding) return;
+    if (this.id.invocation !== invocation) throw new Error("The hosted Manager invocation changed");
+    return { unit: this.where.unit, invocation, launch: this.id.launch, binding: this.ticket.binding };
+  }
+
+  async readyInstance(): Promise<string> {
+    const deadline = Date.now() + 15_000;
+    do {
+      const ready = (await this.observations()).find(frame => frame.kind === "manager-ready");
+      if (typeof ready?.instanceId === "string") return ready.instanceId;
+      if (!this.connected) break;
+      await pause(250);
+    } while (Date.now() < deadline);
+    throw new Error("The hosted Manager did not confirm its original instance");
+  }
+
+  release(): void { this.connected = false; clearInterval(this.watch); }
+}
+
+export function recordedManagerInvocation(home: string, space: string, paths: DaemonPaths, host = linuxManagerHost): ManagerInvocation | undefined {
+  const where = host.location(home, space, paths);
+  if (!existsSync(where.file) || !existsSync(where.identity)) return;
+  const ticket = readTicket(host, where.file);
+  const id = readIdentity(host, where.identity, ticket);
+  if (!ticket.binding || !id.invocation) return;
+  return { unit: host.location(home, space, paths, ticket).unit, launch: id.launch, invocation: id.invocation, binding: ticket.binding };
+}
+
+export async function findManagerUnit(home: string, space: string, paths: DaemonPaths, reap = true, host = linuxManagerHost): Promise<ManagerUnit | undefined> {
+  let where = host.location(home, space, paths);
+  if (!lstatSync(where.file, { throwIfNoEntry: false })) return;
+  const ticket = readTicket(host, where.file);
+  where = host.location(home, space, paths, ticket);
+  const deadline = Date.now() + 10_000;
+  do {
+    if (lstatSync(where.identity, { throwIfNoEntry: false })) {
+      const id = readIdentity(host, where.identity, ticket);
+      if (host.alive(id)) return new ManagerUnit(host, where, ticket, id);
+    }
+    if (await host.inactive(where, ticket)) {
+      // Recheck identity after the native lookup; the launch may have reported in the meantime.
+      if (existsSync(where.identity) && host.alive(readIdentity(host, where.identity, ticket))) continue;
+      if (!reap) return;
+      const cleanup = host.reap(where, ticket);
+      if (cleanup) await cleanup;
+      rmSync(where.identity, { force: true });
+      rmSync(where.file);
+      return;
+    }
+    await pause(100);
+  } while (Date.now() < deadline);
+  throw new Error("The hosted Manager unit could not be verified; its registration was kept");
+}
+
+export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv, binding?: ManagerBinding, host = linuxManagerHost): Promise<ManagerUnit> {
+  const ticket: Ticket = { v: 1, nonce: randomBytes(32).toString("hex"), version, binding };
+  const where = host.location(home, space, paths, ticket);
+  const launch = { node, args, root, env };
+  ticket.native = await host.prepareLaunch(where, launch);
+  if (lstatSync(where.file, { throwIfNoEntry: false })) throw new Error("A hosted Manager unit record is already present");
+  writeSecretFileAtomic(where.file, JSON.stringify(ticket));
+  await host.launch(where, launch, ticket);
+  const deadline = Date.now() + managerStartBudgetMs;
+  do {
+    if (existsSync(where.identity)) {
+      const child = new ManagerUnit(host, where, ticket, readIdentity(host, where.identity, ticket));
+      try { await child.verifyNative(); return child; }
+      catch (error) { child.release(); throw error; }
+    }
+    await pause(50);
+  } while (Date.now() < deadline);
+  throw new ManagerUnitIdentityTimeout();
+}
+
+export async function serveManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, unit: string, host = linuxManagerHost) {
+  const ticket = readTicket(host, host.location(home, space, paths).file);
+  const where = host.location(home, space, paths, ticket);
+  const birth = processBirth(process.pid);
+  if (ticket.version !== version || where.unit !== unit || !birth) throw new Error("Cannot verify the hosted Manager unit's generation");
+  if (existsSync(where.identity)) throw new Error("A hosted Manager already owns this control socket");
+  const native = host.ownIdentity(where, ticket);
+  const observations = new Map<string, object>();
+  const pending = new Map<unknown, import("node:net").Socket>();
+  const sockets = new Set<import("node:net").Socket>();
+  let receive: ((frame: unknown) => void) | undefined;
+  let parent: Pick<Identity, "pid" | "birth"> | undefined;
+  const answer = (socket: import("node:net").Socket, frame: object) => socket.end(`${JSON.stringify(frame)}\n`);
+  const closeListener = await host.listen(where, (socket, readPeer) => {
+    if (sockets.size >= 64) { socket.destroy(); return; }
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    void (async () => {
+      const peer = readPeer();
+      if (!peer) return socket.destroy();
+      const request = await readFrame(socket, 1000);
+      if (request?.v !== 1 || request.nonce !== ticket.nonce || !request.frame || typeof request.frame !== "object") return socket.destroy();
+      const frame = request.frame as Frame;
+      const owner = readLifetimeRecord(paths.lock);
+      const daemon = peer.pid === owner?.pid && owner.start && (peer.birth === undefined || peer.birth === owner.start) && processBirth(peer.pid) === owner.start;
+      if (!daemon && frame.kind !== "machine-agents") return socket.destroy();
+      if (daemon && owner?.start) {
+        if (parent && (parent.pid !== owner.pid || parent.birth !== owner.start)) receive?.({ kind: "machine-supervisor-changed" });
+        parent = { pid: owner.pid, birth: owner.start };
+      }
+      if (frame.kind === "hello") return answer(socket, { v: 1, version, launch: launchId(ticket), observations: [...observations.values()] });
+      if (frame.kind === "stop") { answer(socket, { ok: true }); setImmediate(() => process.emit("SIGTERM", "SIGTERM")); return; }
+      if (!receive || typeof frame.attemptId !== "string" || pending.has(frame.attemptId)) return socket.destroy();
+      pending.set(frame.attemptId, socket);
+      socket.once("close", () => { if (pending.get(frame.attemptId) === socket) pending.delete(frame.attemptId); });
+      receive(frame);
+    })().catch(() => socket.destroy());
+  });
+  writeSecretFileAtomic(where.identity, JSON.stringify({ ...native, pid: process.pid, birth, launch: launchId(ticket) }));
+  return {
+    withdrawalTarget: (): ManagerInvocation | undefined => ticket.binding && native.invocation ? { unit, invocation: native.invocation, launch: launchId(ticket), binding: ticket.binding } : undefined,
+    send(frame: object) {
+      const { attemptId, kind } = frame as Frame;
+      const socket = pending.get(attemptId);
+      if (socket) { pending.delete(attemptId); answer(socket, frame); }
+      else if (typeof kind === "string" && kind.startsWith("manager-")) observations.set(kind, frame);
+    },
+    receive(handler: (frame: unknown) => void) { receive = handler; },
+    close() { for (const socket of sockets) socket.destroy(); closeListener(); },
+  };
+}

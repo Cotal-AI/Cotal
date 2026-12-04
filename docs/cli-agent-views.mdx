@@ -181,8 +181,9 @@ It takes no `--all`, `--components`, `--wide` or `--verbose`.
 `cotal status manager` keeps its manager diagnostic census. When a manager answers but runs
 no agent named `manager`, the refusal names the manager and points to `cotal status`.
 On an authenticated space it also points to `cotal endpoint describe manager`.
-Both reads keep the space and broker options you supplied. If the broker address cannot be shown,
-the refusal tells you to reuse those options without printing the address.
+Both reads keep your output format and any explicit space and broker options. With neither option,
+they name the space that answered, even if you select another one before running the read.
+If the broker address cannot be shown, the refusal asks you to reuse it without printing it.
 Passing an answering manager's own instance ID gives the same guidance on static and open spaces.
 A requested model is not provider-confirmed. If a Codex or OpenCode agent has no recorded model
 request, the human view shows the model and optional variant reported by that exact seat in current presence.

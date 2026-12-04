@@ -509,6 +509,9 @@ delivers, the other only wakes:
   still waiting, which remain unacknowledged for another hook or `cotal_inbox`. A message
   too large for one hook is left for the inbox, which can return it in parts. The budget
   includes the orientation card, the session briefing, run turns, repeat labels and waiting notice.
+  A main-conversation `PreToolUse` hook can also deliver a pending `once` task as context alongside
+  the tool result. This lets a turn that starts without `UserPromptSubmit` pick up the task. The
+  task is claimed once and confirmed only on the handoff receipt for the hook that carries it.
   If a channel notice accompanies a batch the hook already delivered, an empty `cotal_inbox`
   reply identifies the most recent confirmed hook handoff by count and event. It does not return
   those bodies again or describe the receipt as a new message. A confirmed handoff means the
@@ -701,7 +704,7 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 |---|---|
 | `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox; captures the live model into `meta.model` when no pin) |
 | `UserPromptSubmit` | `working` (turn starts; surfaces the inbox) |
-| `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`; records only the tool name for a permission wait. A subagent tool does not open the main turn. |
+| `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
 | `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
 | `Notification` (`permission_prompt` / `agent_needs_input`) | `waiting` with condition `approval` / `input` (activity names only the pending tool, e.g. `Bash`, without command text or arguments) |
 | `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary. On the [event plane](#event-plane) it closes the run with `RUN_ERROR`. |
@@ -796,7 +799,7 @@ A seat and a plain Claude Code session run
 `hooks/commands.js`. The mod needs Claude Code 2.1.330 or later with mods on. The session's MCP
 server serves a command socket for its Claude Code process, in a private directory under the
 system temp directory. The mod starts a reader that connects to it and says hello with its
-connector version and Claude Code's version, and each answer goes back through a one-shot helper.
+connector version and Claude Code's version, and each answer goes back through a one-shot helper. Interactive sessions start the reader at startup. A noninteractive SDK conversation starts it when `cotal_connect` binds that native session. An unconnected one-shot run does not start it.
 
 The list is Claude Code's own `/` list, without the entries it hides and the commands that do not
 run remotely. Claude does not say which entries are skills, and it runs a skill the same way as a
@@ -1236,6 +1239,13 @@ into the mesh. It **forks**: Claude mints a *new* session id from that transcrip
 (`--resume <id> --fork-session`), so the meshed agent gets its own session and the
 original is untouched.
 
+The local saved-session picker on Linux with Claude Code 2.1.332 lists sessions with transcripts
+up to 4 MiB from a project store writable only by the host user. The connector checks the
+approved directory, store and revision, then creates the
+new native fork before any model turn. If the source changed before copying, list it again.
+Manager recovery reopens that fork, including one that never took a turn. A missing or replaced
+copy is refused without forking the original again.
+
 - `cotal spawn --resume <id>` (foreground) is the primary surface: the transcript is on
   *your* machine, and errors are Claude's own stderr, inline.
 - `--detach --resume <id> --on <instance>` carries a session held on *your* machine to that
@@ -1449,8 +1459,8 @@ the files Claude loads. Running sessions keep the code they loaded. When a newer
 in the plugin folder, the command hook shows a restart reminder on your next prompt and adds it to
 the conversation so the agent sees it too. The reminder appears once per Claude Code process. Resuming
 in a new process loads the update without a reminder. If the hook cannot identify the Claude Code
-process, it skips the reminder. Existing tools stay available. Reload plugins or reopen Claude to
-load the update.
+process, it skips the reminder. Existing tools stay available. A plugin reload can show the new
+plugin version while its MCP server still runs the previous release.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that

@@ -1,13 +1,12 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { lstatSync } from "node:fs";
-import { AGENT_NATIVE_HISTORY_TEXT_MAX, type NativeActionName, type NativeKind, type NativeRow, type NativeRows } from "@cotal-ai/core";
-import { NativeRefused, type NativeDispatcher, type NativeReadPage, type NativeReadQuery } from "@cotal-ai/connector-core";
+import { AGENT_NATIVE_HISTORY_TEXT_MAX, type NativeKind, type NativeRow, type NativeRows } from "@cotal-ai/core";
+import type { NativeDispatcher, NativeReadPage, NativeReadQuery } from "@cotal-ai/connector-core";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const kinds: ReadonlySet<NativeKind> = new Set(["extensions", "sessions", "history", "checkpoints"]);
 const settingsKinds: ReadonlySet<NativeKind> = new Set([...kinds, "settings"]);
 // Pi's minimum extension types predate the optional native settings getter.
-type PiNativeHost = Pick<ExtensionAPI, "getCommands" | "setSessionName"> & { getSettings?(): unknown };
+type PiNativeHost = Pick<ExtensionAPI, "getCommands"> & { getSettings?(): unknown };
 type Session = ExtensionContext["sessionManager"];
 type Entry = ReturnType<Session["getBranch"]>[number];
 type Id = (...coordinates: string[]) => string;
@@ -16,8 +15,7 @@ interface PiNativeHooks {
   host(): PiNativeHost | undefined;
   context(): ExtensionContext | undefined;
   /** The session the managed launcher selected, never a choice made by a mesh caller. */
-  custody: { id: string; cwd: string; fresh: boolean };
-  idle(): boolean;
+  custody: { id: string; cwd: string };
 }
 
 function display(value: string | undefined, otherwise: string): string {
@@ -38,6 +36,7 @@ function timestamp(value: string): string {
  * command names nor source paths identify a package catalog. */
 function resources(host: Pick<ExtensionAPI, "getCommands">, id: Id): NativeRows["extensions"][] {
   const rows = new Map<string, NativeRows["extensions"]>();
+  const commands = new Map<string, Set<string>>();
   for (const command of host.getCommands()) {
     const source = command.sourceInfo;
     const scope = source?.scope === "project" ? "project" : source?.scope === "user" ? "profile" : "session";
@@ -48,25 +47,26 @@ function resources(host: Pick<ExtensionAPI, "getCommands">, id: Id): NativeRows[
     } else if (command.source === "extension" && source?.path) {
       const key = id("extension", source.path);
       rows.set(key, { id: key, title: "Extension", scope, category: "extension", actions: [] });
+      // A command can have a path-like name. Only short command identifiers are suitable labels.
+      if (/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(command.name)) {
+        const names = commands.get(key) ?? new Set<string>();
+        names.add(command.name);
+        commands.set(key, names);
+      }
     }
+  }
+  for (const [key, names] of commands) {
+    rows.get(key)!.description = `Commands: ${[...names].sort().slice(0, 3).map(name => `/${name}`).join(", ")}`;
   }
   return [...rows.values()].sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
 }
 
-function sessionRow(session: Session, id: string, canRename: boolean, saved: boolean): NativeRows["sessions"] {
+function sessionRow(session: Session, id: string): NativeRows["sessions"] {
   const updated = session.getLeafEntry()?.timestamp ?? session.getHeader()?.timestamp;
-  const actions: NativeRows["sessions"]["actions"] = canRename ? [saved
-    ? { action: "session-rename", availability: "enabled" }
-    : { action: "session-rename", availability: "locked", reason: "pi has no regular saved journal for this session" }] : [];
   return {
-    id, title: display(session.getSessionName(), "Pi session"), scope: "session", actions,
+    id, title: display(session.getSessionName(), "Pi session"), scope: "session", actions: [],
     state: "active", current: true, ...(updated === undefined ? {} : { updatedAt: timestamp(updated) }),
   };
-}
-
-function journalStat(file: string): string {
-  const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  return stat?.isFile() && stat.nlink === 1n ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : "";
 }
 
 /** Only text from native user/assistant entries, never tool, custom, image or thinking payloads. */
@@ -157,19 +157,13 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
   const { custody } = hooks;
   const sessionId = id("session", custody.id);
   let launchFile: string | undefined;
-  let observedSession: string | undefined;
   let notify: (() => void) | undefined;
   const matches = (ctx: ExtensionContext) => ctx.cwd === custody.cwd && ctx.sessionManager.getCwd() === custody.cwd &&
     ctx.sessionManager.getSessionId() === custody.id;
   const ownedFile = (ctx: ExtensionContext) => launchFile && matches(ctx) && ctx.sessionManager.getSessionFile() === launchFile ? launchFile : undefined;
-  const currentSession = (session: Session, file: string) => {
-    const journal = custody.fresh ? journalStat(file) : "";
-    const row = sessionRow(session, sessionId, custody.fresh, journal !== "");
-    return { row, snapshot: id("sessions", session.getLeafId() ?? "", session.getSessionName() ?? "", journal, JSON.stringify(row)) };
-  };
+  // A second stock Pi process can open and write the same journal. The live session has no conditional setter.
   return {
     get kinds() { return typeof hooks.host()?.getSettings === "function" ? settingsKinds : kinds; },
-    ...(custody.fresh ? { actions: new Set<NativeActionName>(["session-rename"]) } : {}),
     watchNative(changed) { notify = changed; },
     changed() { notify?.(); },
     bind(context) {
@@ -194,9 +188,8 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
       const leaf = session.getLeafId() ?? "";
       switch (query.kind) {
         case "sessions": {
-          const { row, snapshot } = currentSession(session, file);
-          observedSession = snapshot;
-          return page(query, snapshot, [row]);
+          const row = sessionRow(session, sessionId);
+          return page(query, id("sessions", leaf, session.getSessionName() ?? "", JSON.stringify(row)), [row]);
         }
         case "history":
           if (query.resourceId !== sessionId) throw new Error("the requested history is not the launch's native session");
@@ -206,29 +199,6 @@ export function piNativeControls(hooks: PiNativeHooks): NativeDispatcher & { cha
         default:
           throw new Error("pi does not serve this native kind");
       }
-    },
-    async act(request) {
-      const ctx = hooks.context();
-      const host = hooks.host();
-      const file = ctx && ownedFile(ctx);
-      if (!custody.fresh || request.action !== "session-rename" || request.resourceId !== sessionId || !ctx || !host || !file)
-        throw new NativeRefused("the requested session is not the launch's native session", "not-found");
-      const title = request.args.title;
-      if (typeof title !== "string" || title !== display(title, "") || !title || title.startsWith("/") || /:\/\//u.test(title))
-        throw new NativeRefused("use a plain session title without leading or trailing whitespace, a slash command or a URL", "bad-request");
-      if (!hooks.idle() || !ctx.isIdle() || ctx.hasPendingMessages()) throw new NativeRefused("wait for pi to finish its turn");
-      const session = ctx.sessionManager;
-      const { row, snapshot } = currentSession(session, file);
-      if (snapshot !== observedSession || row.actions[0]?.availability !== "enabled")
-        throw new NativeRefused("the saved session changed; read it again");
-      // The embedded write and native read-back are synchronous and run against the same open manager.
-      if (session.getSessionName() !== title) {
-        host.setSessionName(title);
-        const entry = session.getLeafEntry();
-        if (entry?.type !== "session_info" || entry.name !== title || session.getSessionName() !== title)
-          throw new Error("pi did not confirm the session rename");
-      }
-      return { status: "applied" };
     },
   };
 }

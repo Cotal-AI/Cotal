@@ -159,7 +159,9 @@ the authority plane, the callout subscription and the loopback listener are boun
 attempts to close its connections and release its plane claim. If closing the plane fails, it logs
 that failure through the context's diagnostic sink (stderr by default) and throws the original
 start error. A claim left held requires liveness adjudication before a later start can reclaim it.
-A fenced plane or
+Closing it stops HTTP admission and withdraws the callout from its queue group. Broker connects the
+callout already accepted still get their replies before the plane claim is released, bounded by the
+broker auth timeout. A fenced plane or
 a lost broker connection makes that context `unavailable` and closes it without exiting the process.
 The host writes no discovery file for it.
 

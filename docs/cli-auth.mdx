@@ -445,7 +445,8 @@ the next connect with no restart, and evicts the principal's live connections. I
 takes no `--yes`, because a later grant gives the actor access again under a new lifecycle. It reports
 `verified gone` only when the delivery daemon's eviction result names the principal and shows a
 complete scan with no connection left; any other result prints `live-connection eviction INCOMPLETE`
-with its counts, or with the reason the result was not accepted. The spawn path writes managed-agent
+with its counts, or with the reason the result was not accepted. A broker connection-list error
+or a missing connection list leaves the scan incomplete. The spawn path writes managed-agent
 rows separately from interactive rows. `cotal actor grant` and `cotal auth grant` cannot replace a
 managed grant. Choose an unused actor name for the interactive grant.
 `actor revoke` and `auth revoke` leave managed grants unchanged
@@ -475,7 +476,7 @@ names the file and provides a recovery step.
 Without `--space`, a root with several
 spaces refuses with `TARGET_AMBIGUOUS` (exit 2) and names them. This includes multiple open spaces
 registered at the same root. With or without `--fix`, stay in that folder and pass `--space` with
-one of the listed names. In a folder whose root holds no space,
+one of the listed names. The suggested command for an open space keeps `--json` or `--plain` and accepts names that start with a dash. In a folder whose root holds no space,
 the report is partial (exit 4) and its next step is to run it in a space's root, which `cotal space`
 lists. If the diagnostic cannot establish the project's space and finds unreadable prepared records,
 it names those records and their recovery steps without assuming which folder they belong to.
@@ -628,14 +629,17 @@ flow requires approval and refuses `--no-input` before requesting a device sessi
 Bare `logout` chooses among cached providers. A single cached provider is unambiguous; scripts
 with multiple providers must select one with `--idp`. `logout --json` and `--plain` report the
 same result. No cached session is a local no-op, not proof that all provider sessions are gone.
+If a newer login replaces the cached session during sign-out, `logout` keeps it and reports
+`localLoginCleared: false`. `serverRevoked` refers to the previous session.
 Sign-out first attempts to retire saved conversations at their spaces, including older approvals
 without a resume proof or a recorded account. Provider revocation
 must return before local login and registry cleanup. If revocation is unconfirmed the login is retained
 for retry, and the refusal names `--local`; a later cleanup failure is partial and keeps the
 confirmed server outcome. `logout --local` clears this machine's cached login and that account's
 discovered registry entries without asking the provider to revoke the session, for a provider that is down or does
-not confirm sign-out. The provider session stays valid until it expires or is revoked at the
-provider, and the receipt says so. `logout` does not seed or refresh connectors, so a connector
+not confirm sign-out. It leaves saved conversations at their space authorities. The provider
+session stays valid until it expires or is revoked at the provider, and the receipt says so.
+`logout` does not seed or refresh connectors, so a connector
 install problem does not keep the cached login.
 
 Signing out on a computer logs that computer out. If agents are running for the account's
@@ -654,7 +658,8 @@ names the file or recovery step (picking an unused `.bak` backup name when sugge
 `cotal logout --local` stops local hosting and clears the cached login while leaving remote
 Manager registrations at the space authority. After all disconnects finish, `cotal logout`
 revokes the provider session and clears the local login. On next sign-in, the spaces enabled
-for this computer reconnect automatically.
+for this computer reconnect automatically after ordinary sign-out. After local-only sign-out,
+explicitly enable the space again to resume hosting its Manager.
 
 
 `endpoints --json` and `endpoints --plain` show the authorized live presence snapshot, including

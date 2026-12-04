@@ -50,6 +50,8 @@ export interface MockProvider {
   close(): Promise<void>;
 }
 
+export const CODEX_HELD_TEST_WORKER = "cotal_fixture_hold";
+
 type Json = Record<string, unknown>;
 const asArray = (v: unknown): unknown[] => (Array.isArray(v) ? v : v === undefined || v === null ? [] : [v]);
 
@@ -104,7 +106,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const parts = contentParts(content);
     texts.push(...parts.texts);
     images.push(...parts.images);
-    if (msg.role === "user" && parts.texts.length && !carriesResult) {
+    if ((msg.role === "user" || t === "agent_message") && parts.texts.length && !carriesResult) {
       users.push(parts.texts.join("\n"));
       lastImages = parts.images.length;
       toolResult = false;
@@ -196,6 +198,9 @@ function plan(seen: SeenRequest, imageUrls: string[]): Plan {
   // The directives it quotes were for the turn that already ran, so it gets a plain answer.
   if (/^User: /.test(seen.last) && /\nAssistant: /.test(seen.last)) return { chunks: ["OK"], delayMs: 0, hold: false };
   const last = seen.last;
+  // The worker's payload can be wrapped separately from its visible task envelope.
+  if (last.startsWith(`Message Type: NEW_TASK\nTask name: /root/${CODEX_HELD_TEST_WORKER}\n`))
+    return { chunks: Array.from({ length: 40 }, () => "Worker reply. "), delayMs: 350, hold: false };
   const echo = /ECHO:([A-Za-z0-9_-]+)/.exec(last)?.[1];
   const slow = Number(/SLOW:(\d+)/.exec(last)?.[1] ?? 0);
   const toolMatch = /TOOL:([A-Za-z0-9_.-]+):(\{.*?\})(?:\s|$)/.exec(last) ?? namedTool(last, seen.tools) ?? imageRead(last, seen.tools);
@@ -240,7 +245,8 @@ async function responses(res: ServerResponse, body: Json, p: Plan): Promise<void
     sse(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: rid, summary: [{ type: "summary_text", text: p.think }] } });
   }
   if (p.tool) {
-    const item = { type: "function_call", id: `fc_${n}`, call_id: `call_${Date.now()}`, name: p.tool.name, arguments: p.tool.args };
+    const [namespace, name] = p.tool.name.startsWith("collaboration.") ? p.tool.name.split(".") : [undefined, p.tool.name];
+    const item = { type: "function_call", id: `fc_${n}`, call_id: `call_${Date.now()}`, name, ...(namespace ? { namespace } : {}), arguments: p.tool.args };
     sse(res, "response.output_item.done", { type: "response.output_item.done", output_index: n, item });
   } else {
     const mid = `msg_${Date.now()}`;

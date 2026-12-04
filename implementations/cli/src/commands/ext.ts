@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import { registry, type Command, type Connector, type Extension, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { CommandFailure, RESERVED_CONNECTOR_NAMES, beginExtensionNpmMutation, bindExtensionPeers, cacheExtensionServiceMetadata, cacheServicePreset, cacheCommand, cacheConnector, cacheExtension, cacheLocalProcess, cmdSpawnSpec, extensionLocalProcesses, extensionPackageDir, extensionProvides, extensionsDir, extensionsManifestPath, importExtensionEntry, installedExtensionPackage, loadExtensionsManifest, loadMeshes, localProcessPath, parsePid, probeLiveness, providedWords, jsonFlag, plainFlag, presentationOf, provenance, saveExtensionsManifest, seededCommandsMismatch, writeResult, type InstalledExtension, type InstalledExtensionPackage, type LocalProcess, type LocalProcessContext, type Presentation, type Report, type ServicePreset } from "@cotal-ai/workspace";
@@ -15,8 +15,8 @@ import { assertExtensionCorePeer } from "../lib/extension-core-peer.js";
 import { readUpdatePending } from "../lib/update-pending.js";
 import { offlineRemovalNeedsCache } from "../lib/extension-remove-cache.js";
 import { assertSeedRemovalIdle, runSeed } from "../seed/reconcile.js";
-import { assertStageVerifier, stageExtensions } from "../lib/extension-stage.js";
-import { connectorConfigDir, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry } from "@cotal-ai/workspace";
+import { assertStageVerifier, createExtensionScratch, stageExtensions } from "../lib/extension-stage.js";
+import { connectorConfigDir, copyConnectorTree, extensionReinstallAdvice, isExtensionPathSpec as isPathSpec, resolveExtensionEntry, withConnectorWrite } from "@cotal-ai/workspace";
 import { codeSpan, CorruptExtensionPackageError, CorruptExtensionsManifestError, ExtensionLoadError, inspectLock, extensionNpmMutationPath, oneLine, windowsShellWord, type OutputWarning } from "@cotal-ai/workspace";
 import { displayCmd, displayRemedy, selfArgv } from "../lib/self-exec.js";
 import { spawnSync } from "node:child_process";
@@ -240,6 +240,11 @@ function linkExtensionPeers(recorded: readonly InstalledExtension[], operationPk
  *  `announce` takes the closing `✓ added` line; `cotal setup` sends it to stderr when stdout carries
  *  a result. A signal during the add rolls it back and throws {@link ExtensionAddInterrupted}. */
 export async function addExtension(spec: string, expectedPkg?: string, borrowMutation = false, announce: (line: string) => void = console.log): Promise<void> {
+  // A seed child writes its parent's working copy; any other add writes its own, published at the end.
+  return withConnectorWrite(() => addExtensionOnCopy(spec, expectedPkg, borrowMutation, announce));
+}
+
+async function addExtensionOnCopy(spec: string, expectedPkg: string | undefined, borrowMutation: boolean, announce: (line: string) => void): Promise<void> {
   const dir = extensionsDir();
   // A file:/path spec is resolved to an absolute path so the prefix install works from any cwd.
   const isPath = isPathSpec(spec);
@@ -423,6 +428,15 @@ export async function installExtensionSet(
   opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean; automatic?: true; verifyOfflineReleases?: boolean },
 ): Promise<void> {
   if (!requests.length) return;
+  // Inside an add, remove or seed this joins that write's copy; called alone (offline update) it writes its own.
+  return withConnectorWrite(() => installExtensionSetOnCopy(requests, announce, opts));
+}
+
+async function installExtensionSetOnCopy(
+  requests: readonly ExtensionInstallRequest[],
+  announce: (line: string) => void,
+  opts?: { isolate?: boolean; localOperand?: string; offline?: true; checkCorePeer?: boolean; automatic?: true; verifyOfflineReleases?: boolean },
+): Promise<void> {
   const ownerConfig = connectorConfigDir();
   const owner = inspectLock(join(ownerConfig, ".extensions.lock"));
   if (owner.state !== "active" || owner.owner.pid !== process.pid) throw new Error("extension set requires its caller's prefix writer lock");
@@ -603,8 +617,8 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
   // can validate it. A failed update must restore the previously working prefix byte-for-byte.
   const updating = manifest.extensions.some((entry) => entry.pkg === pkg) || existsSync(extensionPackageDir(pkg));
   const staging = !seeding && expectedPkg === undefined && !updating && !existsSync(extensionPackageDir(pkg));
-  const rollbackRoot = updating ? mkdtempSync(join(dirname(liveDir), ".extensions.rollback-")) : undefined;
-  const stageRoot = staging ? mkdtempSync(join(dirname(liveDir), ".extensions.stage-")) : undefined;
+  const rollbackRoot = updating ? createExtensionScratch(dirname(liveDir), "rollback") : undefined;
+  const stageRoot = staging ? createExtensionScratch(dirname(liveDir), "stage") : undefined;
   const rollbackDir = rollbackRoot ? join(rollbackRoot, "extensions") : undefined;
   const stageDir = stageRoot ? join(stageRoot, "cotal", "extensions") : undefined;
   if (stageDir) {
@@ -614,7 +628,12 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
   if (rollbackDir) {
     // Snapshot beside the prefix (same filesystem), preserving npm's relative symlinks verbatim.
     // npm mutates the live tree; rollback removes it and atomically renames this snapshot back.
-    cpSync(liveDir, rollbackDir, { recursive: true, verbatimSymlinks: true });
+    try { copyConnectorTree(liveDir, rollbackDir); }
+    catch (error) {
+      if (process.platform === "win32") try { rmSync(rollbackRoot!, { recursive: true, force: true }); }
+      catch { /* Preserve the original snapshot failure. */ }
+      throw error;
+    }
     // npm otherwise treats a same-spec/same-version re-add as already current, even when the
     // installed files are stale or damaged. Remove only the disposable copy's package so install
     // must materialize it again; the untouched snapshot remains the rollback source.
@@ -651,7 +670,7 @@ async function addTransaction(pkg: string, resolved: string, expectedPkg: string
       const liveLock = existsSync(lockPath) ? metadata(lockPath, liveDir) : {};
       const stagedLock = metadata(join(stageDir, "package-lock.json"));
       unlinkReplacedLinks(join(stageDir, "node_modules"), join(liveDir, "node_modules"));
-      cpSync(join(stageDir, "node_modules"), join(liveDir, "node_modules"), { recursive: true, verbatimSymlinks: true });
+      copyConnectorTree(join(stageDir, "node_modules"), join(liveDir, "node_modules"));
       writeFileSync(join(liveDir, "package.json"), JSON.stringify({ ...livePackage, dependencies }, null, 2) + "\n");
       writeFileSync(lockPath, JSON.stringify({ ...liveLock, ...stagedLock,
         packages: { ...liveLock.packages, ...stagedLock.packages, "": { ...stagedLock.packages?.[""], dependencies } },
@@ -879,13 +898,15 @@ function packageNameFromSpec(resolved: string, isPath: boolean): string {
 }
 
 async function remove(pkg: string): Promise<void> {
-  const releaseMutation = claimExtensionMutation();
-  try {
-    assertSeedRemovalIdle();
-    await removeUnlocked(pkg);
-  } finally {
-    releaseMutation();
-  }
+  await withConnectorWrite(async () => {
+    const releaseMutation = claimExtensionMutation();
+    try {
+      assertSeedRemovalIdle();
+      await removeUnlocked(pkg);
+    } finally {
+      releaseMutation();
+    }
+  });
 }
 
 /** A package the extensions prefix lists as its own dependency, still present on disk. A dependency

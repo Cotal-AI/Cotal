@@ -10,6 +10,7 @@ import { HarnessError, type JcodeClient } from "@1jehuang/jcode-sdk";
 import type { CommandEntry, CommandTarget } from "@cotal-ai/core";
 import { CommandRefused, type AgentCommand, type AgentTurn, type CommandDispatcher } from "@cotal-ai/connector-core";
 import type { HostTurnState } from "./host-turns.js";
+import { jcodeModelChoices, servesJcodeModelChoices } from "./model-choices.js";
 import { switchJcodeModel } from "./model-switch.js";
 import { jcodeNativeControls } from "./native-controls.js";
 import { jcodeUsage } from "./usage.js";
@@ -52,12 +53,13 @@ const NATIVE = new Map<string, NativeCommand>(Object.entries({
  *  waited for it. `cwd` is the seat's working folder, which bounds the saved sessions its native
  *  controls show. */
 export function jcodeCommands(
-  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "tokenUsage" | "provider" | "model" | "contextWindow" | "nativeWatch">,
+  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "tokenUsage" | "provider" | "model" | "contextWindow" | "nativeWatch" | "jcodeRelease">,
   startTurn: (turn: AgentTurn) => Promise<void>,
   idle: () => void = () => {},
   cwd: string = process.cwd(),
 ): CommandDispatcher {
   const native = jcodeNativeControls(host, cwd, idle);
+  const modelChoices = jcodeModelChoices(host);
   return {
     targets: new Set<CommandTarget>(["command"]),
     images: true,
@@ -65,6 +67,7 @@ export function jcodeCommands(
     turn: (turn) => startTurn(turn),
     usage: async () => jcodeUsage(host.provider, host.tokenUsage, host.contextWindow, host.model),
     setModel: (model, variant) => switchJcodeModel(host, model, variant, idle),
+    get listModelChoices() { return servesJcodeModelChoices(host.jcodeRelease) ? modelChoices : undefined; },
     async list(): Promise<CommandEntry[]> {
       return [...NATIVE].map(([name, c]) => ({ name, target: "command", description: c.description, ...(c.inputHint ? { inputHint: c.inputHint } : {}) }));
     },

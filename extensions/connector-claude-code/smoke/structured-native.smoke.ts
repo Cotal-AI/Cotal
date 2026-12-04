@@ -3,14 +3,22 @@ import { link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGENT_CONTRACTS, AGENT_NATIVE_HISTORY_TEXT_MAX, nativeRowDefect, type NativeKind, type NativeRow } from "@cotal-ai/core";
-import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot } from "../src/saved-session-record.js";
+import { claudeLocalStore, claudeRecordRevision, claudeRecordSnapshot, MAX_CLAUDE_FORK_BYTES, readClaudeForkSnapshot } from "../src/saved-session-record.js";
 import { claudeCheckpointRow, claudeHistoryRow } from "../src/structured-history-rows.js";
 import { structuredNative } from "../src/structured-native.js";
 import { structuredExtensions } from "../src/structured-extensions.js";
 import { structuredTasks } from "../src/structured-tasks.js";
+import { structuredModelChoices } from "../src/structured-commands.js";
 
 const hidden = "fixture-secret-value";
 const accountKey = { apiKey: hidden };
+const opus = { value: "opus", displayName: "Opus", resolvedModel: "claude-opus-5-5", supportsEffort: true,
+  supportedEffortLevels: ["medium", "high", "unsupported"], provider: accountKey };
+assert.deepEqual(structuredModelChoices([opus, { value: "haiku", supportsEffort: false }]),
+  [{ model: "opus", variants: ["medium", "high"] }, { model: "haiku", variants: [] }]);
+assert.equal(structuredModelChoices([opus, opus]), undefined);
+assert.equal(structuredModelChoices([{ ...opus, value: "claude/opus" }]), undefined);
+assert.equal(structuredModelChoices([{ ...opus, supportedEffortLevels: "high" }]), undefined);
 const mcpServers = [
   { name: "cotal", status: "connected", config: { type: "stdio", command: "/private/bridge", env: accountKey }, tools: [{ description: hidden }] },
   { name: "Unavailable", status: "failed", config: { type: "http", url: `https://example.invalid/${hidden}` }, error: hidden },
@@ -193,6 +201,42 @@ taskSnapshot.observe({ ...taskFrame, tasks: [] });
 assert.deepEqual((await tasks()).items, []);
 assert.equal(taskChanges, 3);
 
+const rootTask = { ...task, parent_task_id: undefined };
+const requests: Record<string, unknown>[] = [];
+const stoppable = structuredTasks("target");
+const stopNative = structuredNative(async request => { requests.push(request); return {}; }, () => "default", undefined, undefined, stoppable);
+const sessionTasks = () => stopNative.read({ kind: "tasks", limit: 10 });
+stoppable.observe({ ...taskFrame, tasks: [rootTask,
+  { ...rootTask, task_id: "nested", parent_task_id: "parent" },
+  { ...rootTask, task_id: "ambient", ambient: true },
+  { ...rootTask, task_id: "agent", task_type: "local_agent" },
+  { ...rootTask, task_id: "no-run", run_id: undefined },
+] });
+const stopPage = await sessionTasks();
+const offers = stopPage.items.filter(row => row.actions.length);
+assert.equal(offers.length, 1, "only the top-level, non-ambient, exact Bash run offers Stop");
+assert.deepEqual(offers[0]?.actions, [{ action: "task-stop", availability: "enabled" }]);
+assert.doesNotMatch(JSON.stringify(stopPage), /private-native|private-parent|private\/task-output/);
+const stopRequest = { action: "task-stop" as const, kind: "tasks" as const, key: "action-key", resourceId: offers[0]!.id, args: {} };
+await assert.rejects(stopNative.act!({ ...stopRequest, resourceId: rootTask.task_id }, () => {}), /no longer available/);
+assert.deepEqual(requests, []);
+let outcome: unknown;
+const runningStop = stopNative.act!(stopRequest, result => { outcome = result; });
+assert.deepEqual(requests, [{ subtype: "stop_task", task_id: rootTask.task_id }]);
+const terminal = { type: "system", subtype: "task_notification", session_id: "target", task_id: rootTask.task_id,
+  run_id: rootTask.run_id, status: "stopped" };
+await Promise.resolve();
+assert.equal(outcome, undefined, "the native ack alone is not proof");
+for (const frame of [{ ...terminal, session_id: "other" }, { ...terminal, run_id: "older" }, { ...terminal, parent_tool_use_id: "subagent" }])
+  stoppable.observe(frame);
+assert.equal(outcome, undefined);
+stoppable.observe(terminal);
+assert.deepEqual(await runningStop, { status: "applying" });
+assert.deepEqual(outcome, { status: "applied" });
+assert.equal((await sessionTasks()).items.some(row => row.id === stopRequest.resourceId), false);
+await assert.rejects(stopNative.act!(stopRequest, () => {}), /no longer available/);
+assert.equal(requests.length, 1);
+
 const sessionId = "aade6c98-ea3f-4f4d-8d37-2b7c0e76a4a8";
 const messageId = "d59fd1fb-b8b5-48ef-b31d-cd76daef67a4";
 const opaqueMessageId = "opaque-history-row-1234";
@@ -259,19 +303,29 @@ if (process.platform === "linux") {
     const snapshot = await claudeRecordSnapshot(store, cwd, sessionId);
     assert.equal(snapshot?.bytes.toString(), clean);
     assert.equal(snapshot?.revision, await claudeRecordRevision(store, cwd, sessionId));
+    assert.ok(snapshot);
+    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, snapshot.revision), clean);
+    assert.equal(readClaudeForkSnapshot(store, otherCwd, sessionId, snapshot.revision), undefined);
 
     const padding = JSON.stringify({ type: "metadata", text: "x".repeat(64 * 1024) });
     for (const foreign of [nativeMessage(otherCwd), nativeMessage(cwd, messageId)]) {
       await writeFile(path, `${clean}${padding}\n${foreign}\n`);
-      assert.ok(await claudeRecordRevision(store, cwd, sessionId));
+      const revision = await claudeRecordRevision(store, cwd, sessionId);
+      assert.ok(revision);
+      assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, revision), undefined);
       assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
     }
     await writeFile(path, clean.trimEnd());
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
-    await writeFile(path, `${clean}${"x".repeat(1024 * 1024)}\n`);
+    await writeFile(path, `${clean}${"x".repeat(MAX_CLAUDE_FORK_BYTES)}\n`);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);
+    const oversized = await claudeRecordRevision(store, cwd, sessionId);
+    assert.ok(oversized);
+    assert.equal(await claudeRecordRevision(store, cwd, sessionId, MAX_CLAUDE_FORK_BYTES), undefined);
+    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, oversized), undefined);
 
     await writeFile(path, clean);
+    assert.equal(readClaudeForkSnapshot(store, cwd, sessionId, snapshot.revision), undefined);
     const alias = join(root, "alias");
     await link(path, alias);
     assert.equal(await claudeRecordSnapshot(store, cwd, sessionId), undefined);

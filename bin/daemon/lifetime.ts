@@ -29,7 +29,8 @@
  * the holder's pid and process-start token, which a client checks without touching the lock: a
  * client that took the lock to test it, even for an instant, would make a legitimate start refuse.
  */
-import { closeSync, fstatSync, ftruncateSync, lstatSync, openSync, readFileSync, writeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, ftruncateSync, linkSync, lstatSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { constants } from "node:fs";
 import { createConnection } from "node:net";
 import { processStartToken } from "@cotal-ai/core";
@@ -86,6 +87,7 @@ export interface HeldLifetime {
   discardPrevious(): void;
   /** Record the socket this daemon is about to publish, before it publishes it. */
   publishing(generation: SocketGeneration): void;
+  restoreUnlinked(generation: SocketGeneration): boolean;
   /** Clear the record and release the lock. A failed start may restore its unconsumed predecessor
    *  before closing the descriptor. Idempotent. */
   release(opts?: { preservePrevious?: boolean }): void;
@@ -133,7 +135,7 @@ export function excludeLifetime(path: string): { release(): void } {
  * is never replaced, so the descriptor every holder locks is the same inode.
  */
 export function holdLifetime(path: string): HeldLifetime {
-  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT, 0o600);
+  let fd = openSync(path, constants.O_RDWR | constants.O_CREAT, 0o600);
   let held: boolean;
   try {
     held = lockExclusiveNb(fd);
@@ -164,10 +166,10 @@ export function holdLifetime(path: string): HeldLifetime {
   const identity = { v: 1 as const, pid: process.pid, ...(token !== undefined ? { start: token } : {}), startedAt };
   let released = false;
   let recoverable = previous;
-  const write = (record: LockRecord): void => {
+  const write = (record: LockRecord, descriptor = fd): void => {
     const bytes = `${JSON.stringify(record)}\n`;
-    ftruncateSync(fd, 0);
-    writeSync(fd, bytes, 0);
+    ftruncateSync(descriptor, 0);
+    writeSync(descriptor, bytes, 0);
   };
   write(identity);
   return {
@@ -178,6 +180,30 @@ export function holdLifetime(path: string): HeldLifetime {
     publishing(generation) {
       recoverable = undefined;
       write({ ...identity, socket: generation });
+    },
+    restoreUnlinked(generation) {
+      if (process.platform !== "linux" || released || !identity.start) return false;
+      const current = lstatSync(path, { throwIfNoEntry: false });
+      const original = fstatSync(fd);
+      if (current?.dev === original.dev && current.ino === original.ino) return true;
+      if (current || original.nlink !== 0) return false;
+      const staging = `${path}.${randomUUID()}.repair`;
+      const replacement = openSync(staging, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try {
+        if (!lockExclusiveNb(replacement)) return false;
+        write({ ...identity, socket: generation }, replacement);
+        linkSync(staging, path);
+        const published = lstatSync(path);
+        const held = fstatSync(replacement);
+        if (held.dev !== published.dev || held.ino !== published.ino) return false;
+        const previous = fd;
+        fd = replacement;
+        closeSync(previous);
+        return true;
+      } finally {
+        try { unlinkSync(staging); } catch { /* The locked record may already have been unlinked. */ }
+        if (fd !== replacement) closeSync(replacement);
+      }
     },
     release(opts = {}) {
       if (released) return;

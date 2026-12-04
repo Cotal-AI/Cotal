@@ -1,5 +1,15 @@
 # @cotal-ai/web
 
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+### Patch Changes
+
+- 77b1120: Keep the mesh's recorded TLS requirement on follow-up connections, including the console observer, and expose an optional `tls` setting on workspace observers and agent callers.
+
 ## 0.192.0
 
 No changes in this release.

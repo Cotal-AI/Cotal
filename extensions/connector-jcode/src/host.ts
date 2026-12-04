@@ -51,7 +51,7 @@ import {
   TUI_STOP_GRACE_MS,
   readinessTurnTimeoutMs,
   requestTimeoutOverrideMs,
-  qualifiedJcodeHistory,
+  probeJcodeRelease,
   privateAgentHome,
   assertNoProjectMcpConfig,
   inboundQueueActivity,
@@ -456,7 +456,7 @@ export async function runJcodeHost(): Promise<void> {
     // created. The next launch of this home reads it to tell an orphan from a live seat (#1211).
     recordLaunch(home, { identity: launchBound.value, host: captureProcessIdentity(process.pid) });
     if (onceUid) recordOnceLaunch(home, onceUid, { identity: launchBound.value, host: captureProcessIdentity(process.pid) });
-    const historyPoints = qualifiedJcodeHistory(binary, remaining());
+    const release = probeJcodeRelease(binary, remaining());
     hostState.instance = await launchInstance({
       binary,
       jcodeHome: socketHome.jcodeHome,
@@ -495,7 +495,8 @@ export async function runJcodeHost(): Promise<void> {
     // a fixture knob must not be able to extend it past that.
     const perRequestMs = remaining() ?? requestTimeoutMs;
     const client = await connectSteerClient(hostState.instance.socketPath, perRequestMs);
-    hostState.historyPoints = await historyPoints;
+    hostState.jcodeRelease = await release;
+    hostState.historyPoints = hostState.jcodeRelease === "0.99.0" || hostState.jcodeRelease === "1.3.2";
     return client;
   };
 
