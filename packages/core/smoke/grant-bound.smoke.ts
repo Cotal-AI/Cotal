@@ -12,6 +12,7 @@ import { channelBucket, channelInAllow, chatHistDurable, chatStream, chatSubject
 import { lowerPersonaEndpoints } from "../src/persona-endpoints.js";
 import { legacyPluginChannelFilters, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
+import { withLegacyPluginChannelDeny } from "../src/provision-permission-builders.js";
 
 let pass = 0;
 let fail = 0;
