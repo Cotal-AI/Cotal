@@ -158,6 +158,7 @@ const retainedRenewal = process.argv.includes("--retained-service-renewal");
 const retainedRequests = process.argv.includes("--retained-service-requests");
 if (retainedRequests) assert.ok(retainedServiceConnection && retainHostedRepro, "held requests require the retained service connection cell");
 const retainedAutoUpdate = process.argv.includes("--retained-auto-update");
+const retainedForeignUpdater = process.argv.includes("--retained-foreign-updater");
 const retainedSlowUpdate = process.argv.includes("--retained-slow-update");
 const retainedOfflineStop = process.argv.includes("--retained-offline-stop");
 const retainedOfflineLogout = process.argv.includes("--retained-offline-logout");
@@ -6439,7 +6440,30 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
               await Promise.race([Promise.all([token.entered, check.entered]), sleep(5000).then(() => { throw new Error("fixture did not hold both local operations"); })]);
             }
             if (retainedNativeIdentity) writeFileSync(join(root, "unit-identity-withheld"), "unknown");
-            if (retainedAutoUpdate) {
+             if (retainedForeignUpdater) {
+               assert.ok(realManagerUnits && retainedAutoUpdate && workerBefore);
+               const scope = `cotal-smoke-outside-worker-${process.pid}.scope`;
+               const { stdout, stderr } = await promisify(execFile)("/usr/bin/systemd-run", ["--user", "--scope", "--quiet", `--unit=${scope}`,
+                 "/usr/bin/env", `XDG_RUNTIME_DIR=${env.XDG_RUNTIME_DIR}`, "COTAL_AUTO_UPDATE=1", cliNode, cliEntry, "update", "--self"],
+               { cwd: root, env: { ...env, XDG_RUNTIME_DIR: realUserRuntime, DBUS_SESSION_BUS_ADDRESS: realUserBus }, timeout: 240_000 }).then(
+                 result => assert.fail(`an updater outside the worker was accepted: ${result.stdout}`),
+                 (error: Error & { code?: number | string; stdout: string; stderr: string }) => {
+                   assert.equal(error.code, 1, `${error.stdout}\n${error.stderr}`);
+                   return error;
+                 });
+               const output = `${stdout}\n${stderr}`;
+               const refusal = output.split("\n").find(line => line.includes("updater pair is neither in its owned service nor its authenticated transaction scope"));
+               assert.ok(refusal?.includes("reconciliation was not started"), output);
+               assert.doesNotMatch(output, /connectors reconciled|connector integrations refreshed/);
+               const current = await probeVerifiedClient(paths);
+               assert.equal(current.version, before.version);
+               assert.equal(current.pid, before.pid);
+               assert.deepEqual((await fixtureWorkers()).find(row => row.unit === workerBefore.unit), workerBefore);
+               console.log("RH foreign updater refusal", refusal);
+               check("RH a same-user updater outside the worker unit cannot reconcile", true);
+               return;
+             }
+             if (retainedAutoUpdate) {
               writeFileSync(join(home, "update-settings.json"), JSON.stringify({ v: 1, auto: true, notify: true }));
               const deadline = Date.now() + 40_000;
               for (;;) {
