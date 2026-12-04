@@ -138,8 +138,9 @@ it, including from older daemons. The local daemon protocol version is unchanged
 > **v0.3 binding revision: channel live delivery.** Channel *live* delivery moves from a single
 > mediated JetStream live-tail durable (`chat_<id>`) to native core-NATS subscriptions bounded by
 > `sub.allow`, with durability provided by an explicit per-channel `live`/`durable` delivery class
-> (§4, §7, §8). Join/leave becomes a direct subscribe/unsubscribe with no privileged mediation,
-> and channel membership moves off consumer topology to a privileged-written registry (§7). This
+> (§4, §7, §8). On CHAT, join/leave becomes a direct subscribe/unsubscribe with no privileged
+> mediation. The later scoped managed-post exception also registers interest (§15.22). Channel
+> membership moves off consumer topology to a privileged-written registry (§7). This
 > supersedes the v0.2 single-durable live-tail. The reference implementation migrates additively
 > (the legacy durable and the new core-sub path coexist behind `id` dedup until the legacy path is
 > removed), but that migration path is not itself normative. The advertised wire `protocolVersion`
@@ -715,7 +716,10 @@ For ordinary CHAT, join subscribes the instance to the channel; leave unsubscrib
 scoped managed posts on the same logical channel, the live join needs both the accepted offer
 subscription and the service-confirmed interest (§15.22). Leave closes that interest and
 removes its subscription when no other join uses it. A native SUB alone never joins the
-managed-post portion. Report a join that established only one portion as partial.
+managed-post portion. If both portions are required but only one is confirmed, report
+`joined partial live` with the confirmed portion (`chat` or `managed-event`) and no claim to
+full live or durable coverage. The set of required portions comes from the caller's admitted
+coverage, not a census of hidden publishers. If neither portion succeeds, report not joined.
 
 A join target MUST be within
 the instance's read ACL (`allowSubscribe`, §9); a join outside it MUST be refused by the broker on
@@ -733,9 +737,9 @@ apply). On a `durable` channel, join additionally establishes durable membership
 durable-join command on the `delivery` endpoint, §13, carrying the channel and its captured join
 cursor) and the daemon writes the membership record. With scoped discovery on, the daemon binds
 the join to its own private membership frontier (§15.23); the caller's visible backfill cursor
-cannot establish or replace that frontier. This is decoupled from the live subscribe, so a self-serve live join never depends
-on it: a `durable` channel still delivers live with no privileged writer present, and only its
-durable backstop requires one. A locally created subscription that the
+cannot establish or replace that frontier. The ordinary CHAT live subscription is independent
+of durable membership and needs no privileged writer. This independence does not remove the
+separate service-confirmed interest needed for scoped managed posts. A locally created subscription that the
 broker later refuses (the permission violation is asynchronous in the NATS binding) is NOT a
 successful join: an instance MUST treat a join as effective only once the broker has accepted the
 subscribe, and MUST drop the channel from its joined set on a late refusal (§12). Leave removes the
@@ -807,7 +811,9 @@ history read (within `allowSubscribe`). A rejoin takes a new join cursor, so mes
 redelivered. A `durable` join is atomic across its two effects: the instance is durable-joined only
 once both the complete applicable live join (including service-confirmed interest for scoped
 managed posts) and the membership write have succeeded, and on a late
-subscribe refusal the membership record MUST be removed. If the live subscribe succeeds but durable
+subscribe or interest refusal, undo only the newly attempted membership generation under the
+§15.23 cleanup fence and report `joined partial live` if a separate live portion succeeded.
+If the complete live join succeeds but durable
 membership cannot be established (for example no privileged writer is present), the instance is
 **`joined live` with the durable backstop unestablished**: it MUST NOT be reported as `joined durable`,
 the live subscription remains active, and the durable shortfall MUST be surfaced as an exceptional
@@ -896,9 +902,9 @@ sub` and an expected last subject sequence. The target manager stages a committe
 against its digest, removes the object whole, and removes any transfer idle for ten minutes; no
 message expires by age.
 
-Channel **live** delivery is a native core-NATS subscription to `cotal.<space>.chat.*.*.<channel>`
-(wildcard sender owner+actor) bounded by `sub.allow` (§9), not a durable consumer; join/leave is the
-subscribe/unsubscribe and needs no privileged mediation. The legacy v0.2 `chat_<owner>-<actor>`
+Ordinary CHAT **live** delivery is a native core-NATS subscription to `cotal.<space>.chat.*.*.<channel>`
+(wildcard sender owner+actor) bounded by `sub.allow` (§9); its join/leave is the subscribe/unsubscribe.
+For scoped managed posts §15.22 additionally requires service-confirmed interest. The legacy v0.2 `chat_<owner>-<actor>`
 live-tail durable is removed from this binding (it MAY coexist transiently during migration behind
 `id` dedup, but is not part of the contract).
 
@@ -1749,11 +1755,11 @@ A conformant authenticated NATS client MUST:
 12. On a `durable` channel, tolerate the at-most-once `live` gap and catch up via the durable
     backstop; deduplicate by `id` across the live, backfill, and durable copies (§4, §8). Receiver
     deduplication MUST NOT coalesce copies solely because `id` is the empty string (§4).
-13. Join and leave a channel's **live** subscription by subscribing/unsubscribing under `sub.allow`
-    with no privileged mediation; treat a live join as effective only once the broker accepts the
-    subscribe, and drop it on a late permission refusal. On a `durable` channel, additionally establish
-    durable membership via the privileged provisioner; if it cannot be established, report `joined live`
-    with the durable backstop unestablished, never `joined durable` (§7, §9).
+13. Join ordinary CHAT live by a broker-accepted subscription under `sub.allow`; undo that
+    portion on a late refusal. For scoped managed posts also confirm the §15.22 interest.
+    Report `joined partial live` when only part of the required live coverage is established
+    (§7). Report `joined live` when all required live portions succeeded; on a `durable` channel
+    report `joined durable` only after the separate privileged membership write also succeeds.
 14. Bound history/backfill reads by the current read ACL, and re-authorize every durable-backstop read
     against the current read ACL before surfacing content. For durable fan-out, also check whether
     the original falls within a covering membership interval, including a closed interval with
@@ -4383,6 +4389,16 @@ incarnation (advanced epoch) refuses old-epoch grants, and a same-name successor
 
 ### 13.7 Contracts and discovery
 
+The proposed scoped `delivery` binding registers these untargeted instance-only commands, all
+on the `ep.v1` `ephemeral` transport. Their complete closed input, output and refusal rules
+are in §15.22; this table creates no stock grant and does not enable scoped discovery.
+
+| Scoped command | Input | Success |
+| --- | --- | --- |
+| `append-event-post` | v1 frozen envelope and expected last subject sequence | v1 ID and confirmed original sequence |
+| `event-post-interest` | v1 join/leave operation, channel and interest ID | v1 confirmed interest ID |
+| `receive-event-post` | v1 offer token | v1 original envelope on the bound reply |
+
 **Clusters.** An endpoint's surface is a set of composable **capability clusters**, each
 `{ urn, revision, attributes[], commands[], events[] }`:
 
@@ -5485,7 +5501,7 @@ keeps the read's result from silently falsifying the CAS or effect it feeds.
 
 | Transition | Writer profile | Exact namespace (per space/endpoint) | Class |
 | --- | --- | --- | --- |
-| Scoped managed event posts | the distinct caller, `evpost-bootstrap`, `evpost-command`, `evpost-fanout`, `evpost-reader`, `evpost-custodian` and operation-scoped maintenance credentials in Appendix B, “Managed event posts” | use that matrix for `evbind`, three versioned instance commands, `evpost`, `evlive`, EVPOST, its `fanout` consumer and private KV `cotal_evstate_<space>`. `evpost-custodian` alone writes binding, ID, body, audience, original, copy, interest, attempt and offer/claim rows. No stock addition or implicit service right. | mediated append, one-use live offer and confined read; dormant under §15.16 |
+| Scoped managed event posts | the distinct caller, `evpost-bootstrap`, `evpost-command`, `evpost-fanout`, `evpost-reader`, `evpost-custodian` and operation-scoped maintenance credentials in Appendix B, “Managed event posts” | use that matrix for `evbind`, three versioned instance commands, `evpost`, `evlive`, EVPOST, its `fanout` consumer and private KV `cotal_evstate_<space>`. `evpost-custodian` alone creates and updates the §15.22 record families. The isolated `evpost-reclaimer` may remove only records independently proved reclaimable. The account observer supplies connection evidence without returning monitoring data to any caller. No stock addition or implicit service right. | mediated append, one-use live offer and confined read; dormant under §15.16 |
 | Native current-connection identity | one-shot `provisioner` | publish only `$SYS.REQ.USER.INFO`, subscribe its existing connection-scoped inbox. The configured NATS system account imports/maps this service to the requesting connection's own account and user; no arbitrary-account/user variant or system credential is granted. Clients compare the response's user/account and serving server with their pinned connection. Response permissions, expiry and metadata are not an issued ceiling, lifecycle or apply authority | native NATS read; own connection only |
 | Request publish | capability holder (agent, per capability) | per §13.2 form: `ep.{one,all}.<endpoint>.<command>[.<mode>[.<target tokens per mode>]].<cO>.<cA>.<cUid>.*` and `ep.inst.<endpoint>.<instanceId>.<command>[.<mode>[.<target tokens per mode>]].<cO>.<cA>.<cUid>.*`, mode/target tokens literal per the minted capability (`handle`: the full redemption-pinned triple) | direct, untrusted input, broker-confined |
 | Reply subscribe (caller) | capability holder | `ep.reply.*.*.*.<cO>.<cA>.<cUid>.*` (exact arity) | direct read; own rail only |
@@ -10509,8 +10525,12 @@ is `{v:1, envelope, expectedLastSubjectSequence}`: `envelope` is the frozen UTF-
 in canonical unpadded base64url; the expectation is a nonnegative safe integer. Before any
 write enforce 256 KiB for the decoded envelope and 384 KiB for the complete encoded §13.3
 request (UTF-8 bytes; 1 KiB = 1024 bytes), as well as any smaller transport or storage limit.
-Count the storage headers against the broker's payload bound. Refuse an enabling cut if the
-replacement cannot carry required held coverage at the verified limits. Return `{v:1, id, sequence}` only for
+Count storage headers against the broker's payload bound. A received command exceeding its
+numeric wire bound is `bad-request`, `not-executed`. If a valid command cannot fit this
+placement, return `failed-precondition`, `not-executed` before any write, or `unavailable` if
+fit is unknown. Use the fixed error message below. A broker can reject an oversized transport
+message before the endpoint sees it; do not promise an endpoint reply in that case. Refuse an
+enabling cut if the replacement cannot carry required held coverage at the verified limits. Return `{v:1, id, sequence}` only for
 this caller's confirmed original. This command admits work only for the authenticated requester;
 it accepts no publisher override, arbitrary headers, storage name, or client reply destination.
 
@@ -10529,7 +10549,8 @@ For this binding the §5 envelope has a single `ag-ui.frame` part and no fields 
 Reject duplicate JSON object keys at every level. The part has only `kind`, `protocol`
 (`ag-ui/0.0.57`), nonempty string `threadId`, `runId` and `epoch`, positive safe integer `seq`,
 and a nonempty `events` array. Use the AG-UI 0.0.57 types and required fields with these closed
-field sets. Every event may also carry `type`, `timestamp` and the public `cotal` metadata below.
+field sets. Every event must carry its `type`; it may also carry a finite numeric `timestamp`
+(epoch milliseconds) and the public `cotal` metadata below.
 
 | Event type | Other permitted fields |
 | --- | --- |
@@ -10554,16 +10575,22 @@ nonnegative `costUsd`. Nested objects are closed. No `rawEvent`, `input`, `resul
 `view`, `TOOL_CALL_ARGS` or `TOOL_CALL_RESULT` is admitted on this binding. This is a structural
 boundary; an authorized publisher can still put arbitrary text in a permitted text field.
 
-Use §13.2 id-token syntax `[A-Za-z0-9_-]{1,64}` for the envelope and transport ID (identical).
-An ID identifies at most one original over the entire EVPOST stream incarnation, across all
-subjects and past message expiry. Before first publish, reserve `(incarnation, id)` create-only
+For a new scoped write, the identical envelope and transport ID is `G_suffix`, where `G` is
+the authenticated publisher connection's own §13.15 generation (32 lowercase hex characters)
+and `suffix` is `[A-Za-z0-9_-]{1,31}`. It fits the §13.2 id token. A caller cannot choose
+another generation's prefix. An ID identifies at most one original over the entire EVPOST
+incarnation across all subjects, even past message expiry. Before first publish, reserve
+`(incarnation, id)` create-only
 with the authenticated publisher lifecycle, subject, frozen expectation, bytes digest and
 admission reference. Reconcile a retry only as the same original; a different frozen write
-cannot use the reservation. Retain the winning ID commitment until the incarnation is permanently
-retired, including across restart or same-incarnation restore. A positive proof of conflicting
-use returns the fixed `conflict` below, even after the broker's two-minute duplicate window;
-missing continuity returns `unavailable`. Neither permits a second append. If the private store
-cannot reserve space, stop new admissions before publish; never evict a live commitment to fit.
+cannot use the reservation. Keep the ID commitment while G can admit a write. Reclaim it only
+after fencing every pending append and permanently closing that generation: §13.15 never
+reissues G and an issuer checks its horizon before reading its rows. A new connection cannot
+publish an old frozen ID. Recovery can verify the old original; it never changes the ID or
+repeats the append under its successor. Preserve original authority and outstanding obligations
+independently of the closed ID namespace. A proved conflicting use while the commitment exists
+returns the fixed `conflict` below, even past broker deduplication. An expired or unproved
+reference returns `unavailable`, never a new reservation. Restore cannot reopen the namespace.
 
 Only the trusted append worker writes the verified bytes, on the **concrete** `P.evpost.O.A`,
 with the stream pinned and the ID and subject expectation frozen. Under the policy and publisher
@@ -10575,7 +10602,7 @@ without an append is not acceptance. Validate the reference against the committe
 source incarnation, stream-wide position and bytes, and persist the winning position once. A
 retry may recover the same reference and position but cannot bind a second original. The
 space authority records the reference, original disposition, audience revision, obligations and
-per-binding attempt/claim markers in its private durable store. Order canonical acceptance against
+per-binding attempt/claim markers in Q below. Order canonical acceptance against
 policy commit; an unresolved write cannot inherit a prior positive decision. Fence the writer
 through reconciliation and withhold the record if its ordering cannot be proved. This does not
 prevent a supported withdrawal from committing (§15.5). Retain evidence while an original, receipt, obligation or
@@ -10583,18 +10610,30 @@ backup depends on it. Do not copy this header to a viewer. Other writers, import
 restores and overlapping credentials must be unable to manufacture an accepted original.
 
 **Private records.** The reference uses file-backed KV `Q = cotal_evstate_<space>`, stream
-`T = KV_cotal_evstate_<space>`, in the space's account. Use one latest revision per key,
-no TTL or age eviction, no Direct Get, mirror, sources, transform, republish or viewer grants.
-Refuse new admissions on storage exhaustion. Never discard an unrelated key to admit a write.
+`T = KV_cotal_evstate_<space>`, in the space's account. Its only capture is `$KV.Q.>` with
+literal bucket Q. Use file storage, one replica, Limits retention, `max_msgs_per_subject=1`,
+`max_msgs=-1`, `discard=New`, `max_age=0`, finite positive `max_bytes` set to the reserved
+physical budget below. No automatic expiry, Direct Get, mirror, sources, subject transform,
+republish, or viewer grant. Refuse admission before the reserved budget is exceeded. Never
+discard an unrelated key to make space. Count headers, keys, pages, copies and outstanding
+writes, not just decoded message bodies.
 `evpost-custodian` owns these private writes; the callout and delivery workers use the trusted
 custodian in their host, not a viewer-callable KV proxy. The space policy authority owns the
 cut and policy commit separately. Storing a row in Q does not commit policy or prove acceptance.
 
-Use disjoint key families `bind`, `id`, `body`, `audience`, `original`, `copy`, `interest`,
-`attempt` and `offer`. For a composite logical key use the lowercase hex SHA-256 of its RFC 8785
+Use these disjoint key families. `bind`, `id`, `body`, `audience`, `original`, `copy`,
+`interest`, `attempt` and `offer` have the coordinates below. `authority` stores immutable
+issuance and policy evidence by admission reference. `manifest` by that reference commits the
+body, complete work set and ordered page digests; `page` adds a page number. `disposition` by
+reference stores the original outcome and winning position or terminal unknown. `copy` is one
+recipient obligation; `receipt` on its logical key stores settlement. Use a distinct receipt
+for the denied-mention notice key in §4. `quota` by charged member and admission class stores
+reserved amounts and outstanding reservation IDs; `reclaim` by manifest or binding ID records
+a fenced cleanup and its progress. For a composite logical key use the lowercase hex SHA-256 of its RFC 8785
 JSON tuple as the final token; store and verify the full coordinates on every lookup. Refuse a
-key collision. Store binding reservations by `X` and index the same immutable association by
-`G` and `B`; do not open any of its routes until all three agree. The ID key covers incarnation
+key collision. Store a binding reservation by `X` and a separate index by `G` (`B` is the
+same token). Use tagged tuple keys `["x",X]` and `["g",G]`. Neither record alone opens a
+route; both must name the same exchange. The ID key covers incarnation
 and ID; body and audience records use the admission reference; the original key covers incarnation
 and sequence. Copy keys use the §8 recipient tuple below. Live interest keys include `B` and
 `interestId`. Use one `attempt` per `(incarnation, sequence, B)` and one `offer` per `(B, offer)`.
@@ -10605,17 +10644,72 @@ For a set too large for one value, write bounded immutable pages and pin their o
 and total cardinality in the private manifest. Bind all prepared keys by the winning original
 and its verified manifest before any release. A crash or partial prepare does not make a
 committed set.
-Full backups classify Q as confidential message **and** authority state, even if a given row
-contains only an ID. Registry-only backups exclude it. Restoring Q never restores active bindings.
+In the §8 backup inventory assign T the single stream class `messages` (full only). Its
+entire contents remain private and require the non-rollback authority check below. Registry-only
+backups exclude it. Restoring Q never restores active bindings.
 
-**Live delivery.** The native subscription carries an offer, not message content. Bind a random
-128-bit lowercase hex token `B` to one accepted physical connection. Use the following
-connection-specific §15.16 bootstrap for participants in these commands, including append-only
-publishers. On a new connection the client chooses a fresh 128-bit lowercase hex inbox nonce
-`X` and presents it as the §13.15 connection name. Before returning the credential, the trusted
-callout reserves `X` create-only, chooses fresh `B` and a fresh §13.15 generation `G`, and
-records the full issued ceiling, broker/account, and the particular broker authentication
-exchange for this credential. Use an issued command generation, not a listing-only generation.
+**Admission budget and reclamation.** At the cut the space authority fixes finite byte and
+entry budgets for each admitted member, including bootstrap candidates, active connections,
+interests, publisher work and recipient fan-out. Charge all of a member's aliases and sessions
+together. Reserve separate operating capacity for withdrawal, settlement, cleanup and restore
+reconciliation. Verify that the sum of all assigned budgets, including accounting and native
+storage overhead, fits the actual account and disk reservation even while other allowed streams
+use their budgets. A stream `max_bytes` alone does not reserve account storage. If capacity
+cannot be isolated or the mandatory existing obligations cannot be bounded, refuse the cut.
+No steady-state admission may consume another member's reservation or the operating reserve.
+
+Allocate each member's finite quota ledger during admission, from the reserved control budget,
+not on first contact with a supplied name. Reserve the complete worst-case charge under a
+durable quota CAS before any request can allocate rows. Include an original's content, recipients, receipts and possible later work in
+the initiating publisher's charge, not an unsuspecting recipient's free budget. Bootstrap and
+interest allocation charge the authenticated member, including abandoned requests and retries.
+A retry finds its reservation rather than paying or allocating twice. Cap operations per member
+per window as well as concurrent records. Refuse an over-budget new operation only for that
+member with the fixed `unavailable` response (no pair for bootstrap); it creates no work.
+Already admitted work uses reserved settlement space. Do not promise unbounded retention or
+turn a storage outage into a successful withdrawal. A budget increase needs the same capacity
+proof. Expose usage only to an authorized operator, never in another caller's refusal.
+
+Before reclaiming a key, the custodian records a revision-checked cleanup intent, fences all
+writers and pending native operations on it, and proves no current or recoverable obligation
+can require or recreate it. Remove a private body/page only after all surviving originals,
+copies, notices, reader checks and backed-up cuts no longer depend on that live copy. A sealed
+independent backup retains its own bytes. Retire original and receipt keys only after the
+fan-out checkpoint and replay fences exclude their re-creation. Release an attempt or spent
+offer after its original live window and all in-flight releases are fenced. A closed interest
+stays closed against join retries until its binding is fenced; a `bind` reservation for X
+also waits for X's bootstrap horizon. The `id` rule above preserves uniqueness without an
+unbounded lifetime list of IDs. A pending or unknown effect is never freed merely by age.
+
+A dedicated reclaimer purges one verified concrete KV key subject under the intent; no
+keyspace wildcard or purge of the whole stream. Verify physical removal before releasing
+its quota. Resume an interrupted cleanup by its intent, without double credit. Remove the
+intent only once the reconciled quota and a forward-only checkpoint exclude repetition.
+Repeated production, expiry and cleanup within one member's budget must work beyond the
+lifetime of a single bank of ID rows. A member whose unresolved obligations fill its reserved
+share remains limited until they settle; independent members and protected control work continue.
+When only live ID commitments prevent a healthy publisher from continuing, its issuer may
+rotate G through ordinary authorized replacement on the same lineage: stop new writes on the
+old G, reconcile or fence its in-flight appends, verify the old credential cannot issue, renew
+or land another append, and admit a fresh connection under current policy and quotas. Reserve
+the replacement and cleanup capacity before retirement. New input uses the new prefix; old WAL
+entries keep their original dispositions. This is not a second start, a rate bypass or a
+reason to disconnect another holder. Where rotation cannot be proved, wait for the bounded
+horizon and complete the same fences before returning capacity.
+
+**Live delivery.** The native subscription carries an offer, not message content. For this
+binding use `B = G`, the fresh per-connection §13.15 generation in its existing 32-lowercase-hex
+encoding; its horizon is the holder's own, and neither value is a secret. The issuer enforces
+single-connection use. Use the following §15.16 bootstrap even for append-only publishers.
+The client chooses a fresh 32-lowercase-hex `X`: the first eight digits are its bootstrap
+expiry (Unix seconds), the last 24 encode 96 fresh random bits. The issuer accepts it
+only before expiry and no more than 600 seconds in advance. Use X as the §13.15 connection
+name. After authenticating the member and reserving capacity, reserve `X` create-only and
+choose fresh G. Pin the broker-signed auth request's issuer/server ID, its live process
+incarnation, account, server-assigned `client_info.id` and `user_nkey`, authenticated principal
+and lifecycle, the exact returned user JWT digest, its effective ceiling and X to that single
+issuance. Verify the signed request and sealed exchange through the broker-only callout path;
+never accept those coordinates from an event command. Use an issued command generation, not a listing-only generation.
 A stock listing row cannot gain these commands by being returned over a new bootstrap. Never renew these command or bootstrap rows on
 a second connection. Including after a lost CONNECT response, a new attempt needs a new `X`,
 `B` and `G`; a stale attempt cannot take them over. A duplicate `X` fails before issuance.
@@ -10623,9 +10717,24 @@ a second connection. Including after a lost CONNECT response, a new attempt need
 The client subscribes to literal `P.evbind.reply.X`, then publishes `{v:1}` on literal
 `P.evbind.get.X` with no headers or reply subject. Only the bootstrap service subscribes to the
 request and publishes the answer, always on the derived reply. Return `{v:1, generation:G,
-binding:B}` only after a trusted broker observation matches the **actual accepted connection**
-to the original exchange and signed credential and exclusive routes have been confirmed. A
-retry on that same live connection yields the same pair; with missing proof send no pair. The
+binding:B}` only before X expires and after both checks below. A retry in that interval on
+the same live connection yields the same pair. After expiry no issuer accepts X, including
+on restart; the established G can continue until its own fence or horizon.
+
+1. Through the trusted account census credential, request account-scoped CONNZ on the pinned
+   broker. Check the replying server ID, account, live CID and broker-authenticated principal
+   against the recorded exchange. Bind the server ID to one process boot: the operator must
+   fence old listeners and pending requests before a server identity can be reused. A CID or
+   timestamp without that boot fence does not suffice. If the broker supplies an effective user
+   key or signed user JWT, also check it against the issuance; a redacted or sentinel value
+   is not evidence that the scoped credential was used. Never send monitoring data to the client.
+2. Receive the actual broker-delivered `get.X` on the unique request route. Its publish right
+   must have been issued **only** in the successful response to that one broker-signed exchange,
+   for its own ephemeral user key, with no static grant, wildcard, import, remap or replayable
+   issuance able to publish there. The broker admitting this publish proves use of that right;
+   CONNZ alone proves only that the attributed connection is live. Recheck both the acceptance
+   and exclusive reply route while releasing the pair. A queued request after loss of the
+   connection cannot pass. An incomplete read or missing exclusivity gives no pair. The
 client checks the closed reply and §13.15 generation grammar before using it. `X`, `G` and `B`
 are identifiers, not bearer proofs. No client chooses another binding by a request field.
 
@@ -10741,7 +10850,9 @@ pending limit (1000), stop issuing pulls. This limit does not stop appends or pr
 retention from expiring originals. Continue accepting only writes with reserved private custody;
 on resumption reconcile committed positions from the private admission records as well as native
 redeliveries. A source expiry cannot settle an unresolved effect. Preserve its evidence, withhold
-unproved results and report unavailable rather than acknowledging it away.
+unproved results and report the checkpoint shortfall to the authorized operator. A sender's
+checked reconciliation can report its own unknown outcome; a missed live offer sends no
+unsolicited recipient notice. Do not acknowledge away unresolved durable work.
 Live offers are independent of durable receipt or downstream acknowledgment. Recovery of a
 durable copy uses §15.23 and never republishes it as a new live post. EVP payloads enter neither
 this fan-out nor its live destination.
@@ -10765,12 +10876,20 @@ duplicate acknowledgment or the latest visible history item cannot substitute.
 | The original append and its authorization are proved | Recover its sequence. Advance the source cursor only after every required sibling settles. Do not send live or write another copy as part of this recovery. |
 | A stream-wide duplicate ID belongs to another original | Record an ID conflict for this attempt. Do not use the other sequence, advance the cursor, or retry with a different ID. |
 | The broker rejected this attempt's expectation | This attempt did not append. If no earlier attempt can have landed or can still land, report the frozen write as rejected and halt it. Do not change the expectation to the current tip. An earlier lost reply still requires reconciliation. |
-| Original missing, expired or unproved; source continuity lost; reply uncertain | Retain unresolved work. Do not report delivery, non-delivery or a collision from that observation. |
+| Original missing, expired or unproved; source continuity lost; reply uncertain | Keep a bounded, charged `unknown` disposition while reconciliation remains possible. Stop admitting later work on that unresolved source transaction. Do not infer either delivery or non-delivery. |
 
 Only the trusted host inspects other candidate records. A proved ID collision returns `conflict`;
 a proved terminal expectation rejection returns `failed-precondition`. Use the same fixed message
 `event post unavailable`; report `not-executed` only after ruling out every attempt for this
 original. An unresolved write returns `unavailable` with unknown outcome, not `not-executed`.
+After G expires, fence all pending writes and effects. If the end of source retention or
+verified loss of source continuity makes a positive or negative decision impossible, persist
+terminal `closed-unknown` in `disposition` and close that WAL transaction to further attempts.
+It remains `unavailable` to the caller: do not advance its input as delivered, repeat a sibling,
+acknowledge a recipient, or start a successor over the gap. A separately authorized new input
+lineage needs an explicit discontinuity recorded for the owner. Any outstanding durable
+obligation, evidence or quota reservation remains until independently settled or its own
+contractual retention ends. Terminal uncertainty is not a successful release.
 Return no other publisher's body, identifier or position to explain a conflict. Uncertain work cannot reopen the next publisher's
 interval or authorize repeating a sibling that may already have landed.
 
@@ -10857,8 +10976,16 @@ Restore with normal listeners closed. Verify the cut, native stream configs, sou
 and authority commitments before installation. The fan-out creation lower bound is the
 inclusive start sequence stored when D was first created (the committed cut head plus one).
 Verify it and the confirmed contiguous acknowledgment floor against this EVPOST incarnation;
-restart at the greatest of that lower bound, the floor plus one and the first retained sequence.
-Reconcile previously copied obligations from their receipts. Do not repeat a live attempt. Keep
+compute the restart sequence as the greatest of that lower bound, the floor plus one and the
+first retained sequence. The full backup takes a stream snapshot without consumers and saves
+D's checkpoint separately. Restore the verified streams offline, require D absent, then create
+D once with §8's config and `ByStartSequence` at this restart sequence. On a lost create
+response bind and verify only that restore operation's D. Refuse an unexpected snapshot-carried
+D or a missing checkpoint; never adopt its delivery counts or discard it to force success.
+Prove private custody or contractual expiry for skipped, no-longer-retained obligations.
+Reconcile previously copied obligations from their receipts. No restored binding is live:
+reject all its old requests, offers and claims even if their wall-clock deadline is in the
+future. Require fresh G on a new acceptance. Do not repeat a live attempt. Keep
 later revocations, spent authorizations and settled obligations effective even when restoring an
 older snapshot; refuse reopening unless that continuity and exclusive server and publisher
 custody can be proved. A native `created` timestamp or matching bytes alone prove neither.
@@ -11253,7 +11380,11 @@ even if the first reply was lost. None of these effects is keyed by the request 
 custody cannot use these rows. Each participating connection also receives publish on
 `P.evbind.get.X` and subscribe on `P.evbind.reply.X`, with its own single-use literal `X`.
 Do not issue the bootstrap rows to another view merely because its owner has one. Count every
-issued row under §15.11, including the bootstrap and reply rows.
+issued row under §15.11, including the bootstrap and reply rows. When authenticated delivery
+registration changes I or E, the space issuer fences the old service and in-flight replies,
+recompiles the affected caller rows and reissues them on fresh accepted connections under
+§§15.5 and 15.10–11. Do not retain both epochs, substitute a class request or retarget an
+outstanding append. Clients re-register live interests only after the new bootstrap.
 
 `L` denotes `P.evlive.O.A.B` for one authorized publisher and the viewer's own binding. A
 permitted own-owner pattern is `P.evlive.<ownOwner>.*.B`; keep it only under §§15.11, 15.18
@@ -11279,19 +11410,21 @@ Replies go only to the operation holder's confined inbox, never a caller-selecte
 | Service operation | Native authority for this binding |
 | --- | --- |
 | `evpost-bootstrap` | Subscribe `P.evbind.get.*`, publish `P.evbind.reply.*` only as the verified literal for the requesting connection. No general inbox responder, event body, KV or listing read. |
-| `evpost-custodian` | Publish `$KV.Q.<family>.>` for the nine named private key families only, `STREAM.INFO.T`, `STREAM.MSG.GET.T` for trusted leader reads via the holder's confined inbox. The stream-level read can return bodies: keep it in trusted custody. No native consumer, delete, purge, rollup request on an arbitrary key, or viewer-facing storage method. Enforce the create/update preconditions in §15.22 at this writer. |
+| Existing account census observer | Request `$SYS.REQ.ACCOUNT.<account>.CONNZ` for this account, with a confined observation reply. Give bootstrap only the verified match to its pending exchange. No viewer grant, general monitoring access, KICK or new callout signing right. |
+| `evpost-custodian` | Publish `$KV.Q.<family>.>` for the named §15.22 families only. `STREAM.INFO.T`, `STREAM.MSG.GET.T` for trusted leader reads via its confined inbox. No viewer-facing storage API or native consumer. The callout and delivery hosts use this custodian rather than obtaining a second native KV read. Its publish right can encode KV delete/rollup headers: correct revision checks and refusing those operations are a trusted-code boundary, not a subject ACL. |
+| `evpost-reclaimer` | Isolated one-operation `STREAM.PURGE.T` on a custodian-verified cleanup intent. Trusted code permits only its one literal subject, holds the writer fence and verifies removal through the custodian. The broker grants the stream operation, not a filter-specific purge. Never combine this credential with a viewer, routine writer or history clear. |
 | `evpost-command` | For each of the three named commands, subscribe only on `P.ep.v1.inst.delivery.I.K.>` and publish on `P.ep.v1.reply.delivery.I.E.*.*.*.*.*`. Verify the accepted caller and use the exact derived reply, not the wildcard as a destination. Its private admission worker alone may append to `P.evpost.*.*`, always as a verified concrete publisher. |
 | `evpost-fanout` | Publish on `P.evlive.*.*.*` only for checked per-binding offers. `CONSUMER.INFO.S.D`, `CONSUMER.MSG.NEXT.S.D`, `$JS.ACK.S.D.>` and the existing private INBOX handoff. No create, delete, purge or arbitrary source read. |
 | `evpost-reader` | `STREAM.INFO.S` and `STREAM.MSG.GET.S` for record verification. No unchecked client proxy, Direct Get, or live publication. |
-| `evpost-provisioner` | `STREAM.CREATE.S`, `STREAM.INFO.S`, `STREAM.CREATE.T`, `STREAM.INFO.T`, `CONSUMER.CREATE.S.D.F`, `CONSUMER.INFO.S.D`. Only the canonical §8 stream and durable and §15.22 private KV config; no arbitrary push configuration, `MSG.NEXT`, `MSG.GET`, ack, delete or purge. Only trusted staging code gets native create. |
+| `evpost-provisioner` | `STREAM.CREATE.S`, `STREAM.INFO.S`, `STREAM.CREATE.T`, `STREAM.INFO.T`, `CONSUMER.CREATE.S.D.F`, `CONSUMER.INFO.S.D`. Only the canonical §8 stream and durable and §15.22 private KV config; no arbitrary push configuration, `MSG.NEXT`, `MSG.GET`, ack, delete or purge. Only trusted staging code gets native create; the broker subject does not constrain stream subjects, republish, mirror, Direct Get or consumer settings in its body. Verify the resulting configuration before admitting use. |
 | `evpost-retention` | `STREAM.INFO.S`, `STREAM.UPDATE.S` only in the trusted retention operation; no change to identity, subjects, capture, or private evidence retention. |
-| `evpost-cut-cleanup` | Isolated abort or repair: `CONSUMER.INFO.S.D`, `CONSUMER.DELETE.S.D`, `STREAM.INFO.S`, `STREAM.DELETE.S`, `STREAM.INFO.T`, `STREAM.DELETE.T` only for proved cut-owned resources, under exclusive creation/deletion custody. Native grants pin names, not incarnations; the custody and identity checks in §15.22 are mandatory. |
+| `evpost-cut-cleanup` | Isolated abort or repair: `CONSUMER.INFO.S.D`, `CONSUMER.DELETE.S.D`, `STREAM.INFO.S`, `STREAM.DELETE.S`, `STREAM.INFO.T`, `STREAM.DELETE.T` only for proved cut-owned resources, under exclusive creation/deletion custody. Native grants pin names, not incarnations; the custody and identity checks in §15.22 are mandatory. Have the separate inventory login (`STREAM.NAMES` plus per-owned-stream info) verify the complete stock inventory after abort; the cleaner itself gets no account listing. |
 | `purger` and `channel-purger` | In a governed history-clear operation, `STREAM.PURGE.S` only on a trusted, one-operation login. Limit the body of a channel clear to the verified concrete event publisher filter; the broker permission alone cannot constrain the filter. No purge of T, no reads, no settlement of durable obligations. Fence affected history readers and record the cutoff: retained private bytes cannot become history again. An ordinary channel with no managed publisher needs no EVPOST purge. |
 | `teardown` | Only for authorized deletion of the whole space, after §13.1 custody fences: `STREAM.INFO.S`, `STREAM.DELETE.S`, `STREAM.INFO.T`, `STREAM.DELETE.T`. Deleting S removes D. No raw read or independent cursor deletion; retain required external audit and non-rollback evidence. |
-| Supervisor, ordinary deprovisioner, other runtime services | No new EVPOST rights. No raw stream totals in a viewer answer. A per-lifecycle retirement may not delete a space-wide fan-out cursor. |
+| Supervisor, ordinary deprovisioner, other runtime services | No new EVPOST rights. Stock supervisor CHAT info counts CHAT, not scoped managed posts. No raw stream totals in a viewer answer. A per-lifecycle retirement may not delete a space-wide fan-out cursor. |
 | `backup` (offline) | Inventory login: `STREAM.NAMES`, `STREAM.INFO.N`, `CONSUMER.LIST.N` for each verified `N` in `{S,T}`. Separate per-stream snapshot login: `STREAM.SNAPSHOT.N`, `$JS.SNAPSHOT.ACK.N.>`, and its operation-bound snapshot destination. No S or T snapshot right for a registry-only backup. |
 | `restore` (isolated) | For each verified `N` in `{S,T}` use separate operation logins: `STREAM.RESTORE.N` to initiate; only the exact server-issued `$JS.SNAPSHOT.RESTORE.N.<uploadId>` to upload; `STREAM.INFO.N` to validate. For S only, `CONSUMER.CREATE.S.D.F` and `CONSUMER.INFO.S.D` restore one verified checkpoint. No consumer on T. No right to serve restored data. |
-| `evpost-cursor-retire` | An isolated maintenance operation may use `CONSUMER.INFO.S.D` and `CONSUMER.DELETE.S.D` only after writer and reader fences, preservation of obligations and checkpoint verification. Recreation uses the separate checkpoint operation. No ordinary process replaces a missing cursor with a fresh one. |
+| `evpost-cursor-retire` | An isolated maintenance operation may use `CONSUMER.INFO.S.D` and `CONSUMER.DELETE.S.D` only after writer and reader fences, preservation of obligations and checkpoint verification. Recreation uses the separate restore checkpoint operation. No ordinary process replaces a missing cursor with a fresh one. |
 
 The space authority retains its admission, interest and release evidence privately. This matrix
 adds no viewer or native client KV access to it. Keep service roles in separate credentials and
