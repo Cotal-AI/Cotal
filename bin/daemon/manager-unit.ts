@@ -10,12 +10,13 @@ import { localPeerCredentials } from "@cotal-ai/seat";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { assertSocketPathFits, checkDir, checkSocket, daemonUserServiceEnv, MAX_LINE_BYTES, type DaemonPaths } from "./endpoint.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
+import type { ManagerBinding, ManagerInvocation } from "./manager-withdrawal.js";
 
 const exec = promisify(execFile);
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const unavailable = "Linux hosted Managers require systemd-run and a running systemd user manager";
-type Ticket = { v: 1; nonce: string; version: string };
-type Identity = { pid: number; birth: string; launch: string };
+type Ticket = { v: 1; nonce: string; version: string; binding?: ManagerBinding };
+type Identity = { pid: number; birth: string; launch: string; invocation?: string };
 type Frame = Record<string, unknown>;
 export type ManagerChild = ChildProcess | ManagerUnit;
 
@@ -154,9 +155,10 @@ export class ManagerUnit extends EventEmitter {
     await native("systemctl", ["kill", "--kill-whom=main", `--signal=${signal}`, this.where.unit]);
   }
 
-  async stopUnit(): Promise<void> {
+  async stopUnit(expectedInvocation?: string): Promise<void> {
     if (!alive(this.id)) return;
-    await this.verifyNative();
+    const invocation = await this.verifyNative();
+    if (expectedInvocation && invocation !== expectedInvocation) throw new Error("The hosted Manager invocation changed before stop");
     await native("systemctl", ["stop", this.where.unit], undefined, 90_000);
     if (alive(this.id)) throw new Error("The hosted Manager unit did not confirm exit");
   }
@@ -167,12 +169,22 @@ export class ManagerUnit extends EventEmitter {
     return reply.observations as Frame[];
   }
 
-  async verifyNative(): Promise<void> {
-    const state = await native("systemctl", ["show", "--property=MainPID,ControlGroup,Transient", this.where.unit]);
+  async verifyNative(): Promise<string> {
+    const state = await native("systemctl", ["show", "--property=MainPID,ControlGroup,Transient,InvocationID", this.where.unit]);
     const properties = new Map(state.split("\n").map(row => { const at = row.indexOf("="); return [row.slice(0, at), row.slice(at + 1)]; }));
     const group = properties.get("ControlGroup");
     if (!group || properties.get("Transient") !== "yes" || properties.get("MainPID") !== String(this.pid) || !alive(this.id) || processGroup(this.pid) !== group)
       throw new Error("systemd did not confirm the hosted Manager unit's process and cgroup");
+    const invocation = properties.get("InvocationID");
+    if (!invocation || !/^[a-f0-9]{32}$/.test(invocation) || /^0+$/.test(invocation)) throw new Error("systemd did not confirm the hosted Manager invocation");
+    return invocation;
+  }
+
+  async withdrawalTarget(): Promise<ManagerInvocation | undefined> {
+    const invocation = await this.verifyNative();
+    if (!this.ticket.binding) return;
+    if (this.id.invocation !== invocation) throw new Error("The hosted Manager invocation changed");
+    return { unit: this.where.unit, invocation, launch: this.id.launch, binding: this.ticket.binding };
   }
 
   async readyInstance(): Promise<string> {
@@ -187,6 +199,15 @@ export class ManagerUnit extends EventEmitter {
   }
 
   release(): void { this.connected = false; clearInterval(this.watch); }
+}
+
+export function recordedManagerInvocation(home: string, space: string, paths: DaemonPaths): ManagerInvocation | undefined {
+  const where = locations(home, space, paths);
+  if (!existsSync(where.file) || !existsSync(where.identity)) return;
+  const ticket = readTicket(where.file);
+  const id = readIdentity(where.identity, ticket);
+  if (!ticket.binding || !id.invocation) return;
+  return { unit: locations(home, space, paths, ticket).unit, launch: id.launch, invocation: id.invocation, binding: ticket.binding };
 }
 
 export async function findManagerUnit(home: string, space: string, paths: DaemonPaths, reap = true): Promise<ManagerUnit | undefined> {
@@ -215,10 +236,10 @@ export async function findManagerUnit(home: string, space: string, paths: Daemon
   throw new Error("The hosted Manager unit could not be verified; its registration was kept");
 }
 
-export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv): Promise<ManagerUnit> {
+export async function launchManagerUnit(home: string, space: string, paths: DaemonPaths, version: string, node: string, args: string[], root: string, env: NodeJS.ProcessEnv, binding?: ManagerBinding): Promise<ManagerUnit> {
   if (!processGroup(process.pid)) throw new Error("Independent hosted Managers require unified cgroup v2");
   await assertManagerUserService();
-  const ticket: Ticket = { v: 1, nonce: randomBytes(32).toString("hex"), version };
+  const ticket: Ticket = { v: 1, nonce: randomBytes(32).toString("hex"), version, binding };
   const where = locations(home, space, paths, ticket);
   if (lstatSync(where.file, { throwIfNoEntry: false })) throw new Error("A hosted Manager unit record is already present");
   writeSecretFileAtomic(where.file, JSON.stringify(ticket));
@@ -280,8 +301,9 @@ export async function serveManagerUnit(home: string, space: string, paths: Daemo
   await once(server, "listening");
   chmodSync(where.socket, 0o600);
   server.unref();
-  writeSecretFileAtomic(where.identity, JSON.stringify({ pid: process.pid, birth, launch: launchId(ticket) }));
+  writeSecretFileAtomic(where.identity, JSON.stringify({ pid: process.pid, birth, launch: launchId(ticket), invocation: process.env.INVOCATION_ID }));
   return {
+    withdrawalTarget: (): ManagerInvocation | undefined => ticket.binding && process.env.INVOCATION_ID ? { unit, invocation: process.env.INVOCATION_ID, launch: launchId(ticket), binding: ticket.binding } : undefined,
     send(frame: object) {
       const { attemptId, kind } = frame as Frame;
       const socket = pending.get(attemptId);

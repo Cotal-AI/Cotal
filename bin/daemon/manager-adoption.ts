@@ -1,32 +1,8 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { writeSecretFileAtomic } from "@cotal-ai/core";
-import { spaceSegment } from "@cotal-ai/workspace";
+import { existsSync } from "node:fs";
 import type { DaemonPaths } from "./endpoint.js";
-import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
+import { readManagerCleanup } from "./manager-cleanup.js";
 import type { Live } from "./manager.js";
 import { assertManagerUserService, findManagerUnit, ManagerUnit } from "./manager-unit.js";
-
-export const withdrawalFile = (intent: string) => `${intent}.withdrawn`;
-export const daemonManagerIntentFile = (space: string, home: string) => join(home, "daemon", spaceSegment(space), "manager-host.json");
-
-export function clearCompletedLocalWithdrawal(home: string, space: string): void {
-  const intent = daemonManagerIntentFile(space, home);
-  if (withdrawalOptions(intent, space)?.local && !existsSync(intent) && !existsSync(managerCleanupFile(home, space))) rmSync(withdrawalFile(intent), { force: true });
-}
-
-export function recordManagerWithdrawal(intent: string, space: string, local: boolean): void {
-  const saved = withdrawalOptions(intent, space);
-  if (!saved || (local && !saved.local)) writeSecretFileAtomic(withdrawalFile(intent), JSON.stringify({ v: 1, space, local }));
-}
-
-export function withdrawalOptions(intent: string, space: string): { local?: boolean } | undefined {
-  const file = withdrawalFile(intent);
-  if (!existsSync(file)) return;
-  const saved = JSON.parse(readFileSync(file, "utf8")) as { v?: unknown; space?: unknown; local?: unknown };
-  if (saved?.v !== 1 || saved.space !== space || (saved.local !== undefined && typeof saved.local !== "boolean")) throw new Error("Invalid hosted Manager withdrawal record");
-  return { local: saved.local === true };
-}
 
 type Adoption = {
   home: string;
@@ -42,16 +18,12 @@ export async function attachHostedManagerUnit(deps: Adoption, space: string, exi
   const { home, version, paths, live, intent, exited, ready } = deps;
   const unit = await findManagerUnit(home, space, paths);
   if (!unit) return false;
-  if (existsSync(withdrawalFile(intent(space)))) {
-    try { await unit.stopUnit(); } finally { unit.release(); }
-    return false;
-  }
   let instanceId: string;
   try {
     await unit.verifyNative();
     instanceId = await unit.readyInstance();
     const cleanup = readManagerCleanup(home, space);
-    if (!existsSync(intent(space)) || existsSync(withdrawalFile(intent(space))) || cleanup?.phase !== "hosted" || cleanup.instanceId !== instanceId || !unit.connected)
+    if (!existsSync(intent(space)) || cleanup?.phase !== "hosted" || cleanup.instanceId !== instanceId || !unit.connected)
       throw new Error("The retained hosted Manager has no matching hosting intent and cleanup record");
   } catch (error) { unit.release(); throw error; }
   if (live.get(space)?.child) { unit.release(); return true; }

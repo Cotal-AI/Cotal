@@ -2,7 +2,9 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { launchManagerUnit, ManagerUnit, type ManagerChild } from "./manager-unit.js";
-import { attachHostedManagerUnit, attachHostedManagerUnits, daemonManagerIntentFile, recordManagerWithdrawal, verifyHostedHandoff, withdrawalFile, withdrawalOptions } from "./manager-adoption.js";
+import { attachHostedManagerUnit, attachHostedManagerUnits, verifyHostedHandoff } from "./manager-adoption.js";
+import { daemonManagerIntentFile, managerLogin, writeManagerWithdrawal, withdrawalFile } from "./manager-withdrawal.js";
+import { readSavedSpaces } from "./account-reconcile.js";
 import type { DaemonPaths } from "./endpoint.js";
 import { appendFileSync, chmodSync, existsSync, lstatSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -39,7 +41,7 @@ import { daemonManagerRoot } from "./manager-root.js";
 const diskFullRestartReason = "The disk is full. Free up space on this computer so Cotal can restart the hosted Manager.";
 
 export { daemonManagerRoot } from "./manager-root.js";
-export { daemonManagerIntentFile } from "./manager-adoption.js";
+export { daemonManagerIntentFile } from "./manager-withdrawal.js";
 
 /** Forget only the daemon's per-space hosting records after its owned service was removed. */
 export function forgetHostedManagerIntents(home: string): void {
@@ -520,7 +522,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   const blockedUnits = new Map<string, string>();
   let attachingUnits: Promise<void> | undefined;
   let adoptionRetry: ReturnType<typeof setTimeout> | undefined;
-  const withdrawing = (space: string) => existsSync(withdrawalFile(daemonManagerIntentFile(space, home)));
   let closed = false;
   let generationPending = false;
   let handoffPending = false;
@@ -832,7 +833,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
   async function launch(l: Live): Promise<HostedManager> {
     const space = l.view.space;
     if (closed || generationPending || l.stopping) return l.view;
-    if (withdrawing(space)) throw new Error("This hosted Manager's withdrawal has not finished");
     if (linuxUnits && await attachUnit(space, l)) return l.view;
     const entry = findMesh(space);
     if (!entry) return refuse(l, "this space is no longer registered on this machine", `run \`cotal daemon setup --space ${space} --idp <url>\` to discover it again`, "space-unavailable");
@@ -931,7 +931,11 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     }
     const args = [...argv, "__machine-manager", "--space", space, "--runtime", "pty", "--console-port", "0", "--session-directory", home, "--expected-connector-generation", version];
     if (linuxUnits) writeSecretFileAtomic(daemonManagerIntentFile(space, home), JSON.stringify({ v: 1, space }));
-    const child = linuxUnits ? await launchManagerUnit(home, space, linuxUnits, version, node!, [...args, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : [])], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }) : spawn(node!, args, {
+    const session = linuxUnits ? loadIdpSession(home, entry.userAuth.idp.url) : undefined;
+    const login = session?.sub ? managerLogin(entry.userAuth.idp.url, session.sub, session.token) : undefined;
+    const savedBinding = login ? readSavedSpaces(join(home, "daemon", "account-spaces.json")).spaces[space] : undefined;
+    const binding = login && { ...login, id: entry.catalogId ?? space, revision: savedBinding?.owner === login.owner ? savedBinding.revision : 0 };
+    const child = linuxUnits ? await launchManagerUnit(home, space, linuxUnits, version, node!, [...args, ...(daemonHome !== undefined ? ["--explicit-daemon-home"] : [])], root, { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, binding) : spawn(node!, args, {
       cwd: root, env: { ...env, COTAL_SKIP_CONNECTOR_SEED: "1" }, windowsHide: true, stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
     l.child = child;
@@ -1055,7 +1059,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     if (attachingUnits) await attachingUnits;
     if (blockedUnits.has(space)) await retryAdoption();
     if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", blockedUnits.get(space)!, "The background service will keep the existing Manager registration.");
-    if (withdrawing(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "This hosted Manager's withdrawal has not finished", "Wait for the background service to complete the withdrawal.");
     if (closed || generationPending) throw new HostedManagerRefusal("GENERATION_PENDING", "the daemon is stopping or preparing an installed generation transition", command(`wait for the installed generation transition, then run \`cotal daemon setup --space ${space}\``));
     let l = live.get(space);
     if (!l) {
@@ -1142,8 +1145,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     return attachingUnits ??= attachHostedManagerUnits(initial ? spaces(true) : [...blockedUnits.keys()], async space => {
       const attached = await attachUnit(space);
       blockedUnits.delete(space);
-      if (!attached && !initial && withdrawing(space)) setImmediate(() => void Promise.resolve().then(() => api.disconnect(space, withdrawalOptions(daemonManagerIntentFile(space, home), space))).catch(() => {}));
-      else if (!attached && !initial && existsSync(daemonManagerIntentFile(space, home))) setImmediate(() => void start(space).catch(() => {}));
+      if (!attached && !initial && existsSync(daemonManagerIntentFile(space, home))) setImmediate(() => void start(space).catch(() => {}));
       return attached;
     }, blockedUnits).finally(() => {
       attachingUnits = undefined;
@@ -1151,6 +1153,18 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
     });
   }
   const api = {
+    async managerSpaces(login: { owner: string } | undefined): Promise<string[]> {
+      await attachingUnits;
+      if (blockedUnits.size) throw new Error("Cannot verify the retained Managers' sign-ins");
+      const spaces: string[] = [];
+      for (const [space, row] of live) {
+        if (!(row.child instanceof ManagerUnit)) continue;
+        const target = await row.child.withdrawalTarget();
+        if (!target || !login) throw new Error("Cannot verify the retained Managers' sign-ins");
+        if (target.binding.owner === login.owner) spaces.push(space);
+      }
+      return spaces;
+    },
     attachUnits() {
       return retryAdoption(true);
     },
@@ -1293,12 +1307,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       if (blockedUnits.has(space)) throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "The retained Manager could not be verified; its registration and hosting intent were kept", "The background service kept the Manager registration.");
       // A crash during child shutdown must not restore a withdrawn hosting intent.
       const intent = daemonManagerIntentFile(space, home);
-      if (withdrawing(space) && !options?.local) options = { ...options, ...withdrawalOptions(intent, space) };
       const { file: cleanupFile, saveCleanup, remove } = observedCleanupWrites(home, space, writes?.failed);
       const hadIntent = existsSync(intent);
-      if (options?.local || (linuxUnits && hadIntent)) recordManagerWithdrawal(intent, space, options?.local === true);
-      remove(intent);
       const l = live.get(space);
+      const target = l?.child instanceof ManagerUnit ? await l.child.withdrawalTarget() : undefined;
+      if (l?.child instanceof ManagerUnit && !target && options?.local) throw new Error("Cannot verify the retained Manager's sign-in");
+      if (target) writeManagerWithdrawal(home, space, target, options?.local === true);
+      remove(intent);
       if (l) {
         l.stopping = true;
         if (l.timer) clearTimeout(l.timer);
@@ -1351,12 +1366,13 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       }
       held.view = { ...held.view, state: "stopped", pid: undefined, reason: undefined, lastRefusal: undefined, next: options?.account ? "enable this space for this computer in the dashboard to host its Manager again" : `run \`cotal daemon setup --space ${space}\` to host its Manager again` };
       held.agents = undefined; held.startupFailure = undefined;
-      if (!options?.local) remove(withdrawalFile(intent));
+      if (target && options?.local) writeManagerWithdrawal(home, space, target, true, true);
+      else if (!options?.local) remove(withdrawalFile(intent));
       remove(refusalFile(space));
       notify();
       return skippedRemoteInstanceId ? { skippedRemoteInstanceId } : undefined;
     },
-    async resume() {
+    async resume(remoteWithdrawals: string[] = []) {
       const recordRefusal = (space: string, error: unknown, code = managerStartupCode(error)) => {
         if (isDiskFull(error)) return writes?.failed(error, writeDirectory(error, dirname(daemonManagerIntentFile(space, home))));
         const reason = safeDiagnostic(`could not resume hosted Manager: ${error instanceof Error ? error.message : String(error)}`).slice(0, 1500);
@@ -1365,7 +1381,6 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       };
       const intended = spaces();
       await Promise.all(intended.map(async (space) => {
-        if (withdrawing(space)) { try { await this.disconnect(space, withdrawalOptions(daemonManagerIntentFile(space, home), space)); } catch (error) { recordRefusal(space, error); } return; }
         if (blockedUnits.has(space)) { if (!live.get(space)?.child) recordRefusal(space, blockedUnits.get(space)); return; }
         if (live.get(space)?.child instanceof ManagerUnit) return;
         const invalid = recordError(space);
@@ -1375,13 +1390,14 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       for (const space of spaces(true).filter(space => !intended.includes(space))) {
         try {
           const cleanup = readManagerCleanup(home, space);
-          if (!cleanup && !withdrawing(space)) continue;
+          const withdrawal = remoteWithdrawals.includes(space);
+          if (!cleanup && !withdrawal) continue;
           if (cleanup?.phase === "unknown") { live.set(space, { view: status(space), stopping: true, failures: 0 }); continue; }
           // Hosted coordinates are retained before launch succeeds and before an intent exists.
           // Their presence alone proves neither withdrawal nor a cleanup request. Keep them
           // for an explicit disconnect, without fencing a machine connection being restored.
-          if (cleanup?.phase === "hosted" && !withdrawing(space)) continue;
-          await this.disconnect(space, withdrawalOptions(daemonManagerIntentFile(space, home), space));
+          if (cleanup?.phase === "hosted" && !withdrawal) continue;
+          await this.disconnect(space);
         } catch (error) {
           if (!(error instanceof HostedManagerRefusal)) recordRefusal(space, error);
         }

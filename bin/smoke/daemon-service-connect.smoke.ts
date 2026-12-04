@@ -127,6 +127,8 @@ import { cachedDaemonStatus } from "../daemon/client.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { managerCleanupFile, writeManagerCleanup } from "../daemon/manager-cleanup.js";
+import { recordedManagerInvocation } from "../daemon/manager-unit.js";
+import { writeManagerWithdrawal } from "../daemon/manager-withdrawal.js";
 import { daemonManagerRoot } from "../daemon/manager-root.js";
 import { daemonConnectIntentFile } from "../daemon/service.js";
 import { runSetup } from "../daemon/setup.js";
@@ -856,6 +858,14 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
   }
   const fs = require('node:fs');
   const file = ${JSON.stringify(native)} + '/' + args.at(-1);
+  if (!args.includes('--value') && args.some(arg => arg.includes('InvocationID'))) console.log('InvocationID=' + require('node:crypto').createHash('sha256').update(args.at(-1)).digest('hex').slice(0,32));
+  try {
+    const pid = Number(fs.readFileSync(file, 'utf8'));
+    if (/\\) [ZX] /.test(fs.readFileSync('/proc/' + pid + '/stat', 'utf8'))) {
+      console.log('LoadState=not-found\\nActiveState=inactive');
+      process.exit(0);
+    }
+  } catch {}
   try { const pid = Number(fs.readFileSync(file, 'utf8')); process.kill(pid, 0); const group = fs.readFileSync('/proc/' + pid + '/cgroup', 'utf8').trim().slice(3); console.log(args.includes('--value') ? pid : 'LoadState=loaded\\nActiveState=active\\nTransient=yes\\nMainPID=' + (fs.existsSync(${JSON.stringify(join(root, "unit-identity-withheld"))}) ? 0 : pid) + '\\nControlGroup=' + group); }
   catch { console.log('LoadState=not-found\\nActiveState=inactive'); }
 } else if (${retainedOfflineStop} && args.includes('disable') && args.at(-1) === 'cotal-daemon.service') {
@@ -865,6 +875,10 @@ if (args.filter(arg => arg !== "--no-ask-password").join(" ") === "--user show-e
 } else if (${retainedOfflineStop || retainedOfflineLogout || retainedWithdrawal} && args.includes('stop') && /^cotal-manager-[a-f0-9-]+\\.service$/.test(args.at(-1))) {
   const fs = require('node:fs');
   const pid = Number(fs.readFileSync(${JSON.stringify(native)} + '/' + args.at(-1), 'utf8'));
+  if (${damagedLogoutCase === "before-stop"}) {
+    const cut = ${JSON.stringify(join(root, "unit-stop-entry-cut"))};
+    if (!fs.existsSync(cut)) { fs.writeFileSync(cut, "1"); process.kill(process.ppid, 'SIGKILL'); process.exit(0); }
+  }
   process.kill(pid, 'SIGTERM');
   const until = Date.now() + 20000;
   for (;;) {
@@ -890,6 +904,7 @@ const fs = require('node:fs');
 const [command, ...argv] = args.slice(sep + 1).map(arg => arg.replaceAll('$$', '$'));
 const file = ${JSON.stringify(native)} + '/' + match[1];
 const env = Object.fromEntries(args.filter(arg => arg.startsWith('--setenv=')).map(arg => [arg.slice(9), process.env[arg.slice(9)]]));
+env.INVOCATION_ID = require('node:crypto').createHash('sha256').update(match[1]).digest('hex').slice(0,32);
 const log = fs.openSync(file + '.log', 'a', 0o600);
 const child = require('node:child_process').spawn(command, argv, { cwd: work.slice(20), env, detached: true, stdio: ['ignore', log, log] });
 child.once('spawn', () => { fs.writeFileSync(file, String(child.pid), { mode: 0o600 }); child.unref(); });
@@ -2810,6 +2825,10 @@ process.stdin.once('data', () => {
          env.npm_config_prefix = globalPrefix;
        }
        if (retainedReadOnlyInstall) chmodSync(join(globalPrefix, "lib/node_modules"), 0o555);
+      if (damagedLogoutCase === "restored" && !damagedLogoutOnMain) {
+        const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+        writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
+      }
       let child = await startDaemon();
       let interferenceAt: number | undefined;
       const capRecord = invalidManagerRepro ? canonicalLocalProcessPath(MANAGER_SEAT_CAP_RECORD, { root: daemonManagerRoot(ON, home), space: ON }) : undefined;
@@ -5980,6 +5999,41 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                   const lifecycle = await openLifecycleRegistry(broker, ON);
                   const seatHead = await readLifecycleHeadForOperation(lifecycle, fixture.owner, name);
                   if (!damagedLogoutOnMain) assert.ok(registration && "revision" in registration, "broker must record the Manager before logout");
+                  const intent = join(daemonDir, spaceSegment(ON), "manager-host.json");
+                  if (damagedLogoutCase === "forged" || damagedLogoutCase === "stale") {
+                    if (damagedLogoutCase === "stale") {
+                      const current = recordedManagerInvocation(home, ON, paths);
+                      assert.ok(current);
+                      writeManagerWithdrawal(home, ON, { ...current, invocation: "f".repeat(32), binding: { ...current.binding, revision: current.binding.revision + 1 } }, true);
+                    } else writeFileSync(`${intent}.withdrawn`, JSON.stringify({ v: 1, space: ON, local: true }), { mode: 0o600 });
+                    child = await startDaemon();
+                    const deadline = Date.now() + 15_000;
+                    let attached = false;
+                    while (Date.now() < deadline && !exited(manager.pid, managerBirth)) {
+                      const status = resultOf(await ask(paths.socket, { op: "status" }));
+                      if (status.managers?.some((row: any) => row.pid === manager.pid && row.state === "answering")) { attached = true; break; }
+                      await sleep(100);
+                    }
+                    assert.ok(attached, "an unbound withdrawal must not stop an answering Manager");
+                    assert.equal(processBirth(previous.pid), birth);
+                    check("RH ignores a fabricated withdrawal", true);
+                    return;
+                  }
+                  if (damagedLogoutCase === "before-stop") {
+                    writeFileSync(accountFile, "{", { mode: 0o600 });
+                    await assert.rejects(desktop({ op: "logout", idp: idpUrl, localOnly: true }));
+                    assert.ok(existsSync(`${intent}.withdrawn`));
+                    assert.equal(processBirth(previous.pid), birth, "the cut must precede unit stop");
+                    const restarting = startDaemon().then(next => { child = next; }, () => {});
+                    const deadline = Date.now() + 20_000;
+                    while (!exited(manager.pid, managerBirth) && Date.now() < deadline) await sleep(100);
+                    await restarting;
+                    assert.ok(exited(manager.pid, managerBirth) && exited(previous.pid, birth), "startup must stop the withdrawn unit even while account state is damaged");
+                    assert.deepEqual(await readRegistration(), registration);
+                    assert.deepEqual((await readLifecycleHeadForOperation(lifecycle, fixture.owner, name))?.mapping, seatHead?.mapping);
+                    check("RH resumes local withdrawal before parsing account state", true);
+                    return;
+                  }
                   if (damagedLogoutCase === "restored") {
                     const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
                     const backup = JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } });
@@ -6012,7 +6066,22 @@ else if (args !== '--user --no-ask-password --no-pager start cotal-daemon.servic
                     check("RH restored account state was reconciled after interrupted local-only sign-out", true);
                     return;
                   }
-                  writeFileSync(accountFile, damagedLogoutCase === "schema" ? '{"v":1,"spaces":[]}' : "{", { mode: 0o600 });
+                  if (damagedLogoutCase === "empty-binding") {
+                    await call("stop", { name });
+                    const spare = `${ON}-unhosted`;
+                    const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+                    writeFileSync(accountFile, JSON.stringify({ v: 1, spaces: { [spare]: { owner, id: spare, revision: 1 } } }), { mode: 0o600 });
+                    const retry = spawn(cliNode, [cliEntry, "logout", "--idp", idpUrl, "--local", "--stop-agents", "--json"], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+                    let output = "";
+                    retry.stdout.on("data", bytes => { output += String(bytes); });
+                    retry.stderr.on("data", bytes => { output += String(bytes); });
+                    const code = await new Promise<number | null>((resolve, reject) => { retry.once("error", reject); retry.once("close", resolve); });
+                    assert.equal(code, 0, output);
+                    check("RH local sign-out handles a binding with no Manager directory", true);
+                    return;
+                  }
+                  if (damagedLogoutCase === "missing-mesh") removeMesh(ON);
+                  writeFileSync(accountFile, damagedLogoutCase === "schema" || damagedLogoutCase === "missing-mesh" ? '{"v":1,"spaces":[]}' : "{", { mode: 0o600 });
                   const signedOut = (await desktop({ op: "logout", idp: idpUrl, localOnly: true })).at(-1);
                   const after = await readRegistration();
                   const seatHeadAfter = await readLifecycleHeadForOperation(lifecycle, fixture.owner, name);
@@ -6199,7 +6268,9 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
               : "RH installed daemon activates B with the same answering Manager and seat", true);
             if (retainedWithdrawal) {
               const intent = join(home, "daemon", spaceSegment(ON), "manager-host.json");
-              writeFileSync(`${intent}.withdrawn`, JSON.stringify({ v: 1, space: ON, local: true }), { mode: 0o600 });
+              const invocation = recordedManagerInvocation(home, ON, paths);
+              assert.ok(invocation);
+              writeManagerWithdrawal(home, ON, invocation, true);
               const remoteBefore = deregisterRequests;
               rmSync(intent);
               await killAndAwaitExit(child, "SIGKILL");

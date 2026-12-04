@@ -35,7 +35,8 @@ import { createDiskFullState, daemonStatusFrame, diskFullRefusal, updateDaemonSe
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { serviceRequest } from "./service-request.js";
 import { createAccountReconciler } from "./account-reconcile.js";
-import { clearCompletedLocalWithdrawal } from "./manager-adoption.js";
+import { clearCompletedLocalWithdrawal } from "./manager-withdrawal.js";
+import { resumeIndependentWithdrawals } from "./manager-unit-offline.js";
 import { createAccountComputer } from "./account.js";
 import { serviceCloudRepair } from "./cloud-repair-service.js";
 import { runDaemonLogout } from "./logout-computer.js";
@@ -223,6 +224,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const counters: ServerCounters = { accepted: 0, peerRejected: 0, framesDecoded: 0, requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0, cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0, socketsRecovered: 0, connectionsResumed: 0 };
   const machineHome = opts.sessionDir ?? homeCotalDir();
   const records = join(machineHome, "daemon");
+  const remoteWithdrawals = opts.linuxManagerUnits ? await resumeIndependentWithdrawals(paths, machineHome, log) : [];
   const diskFull = createDiskFullState(() => notifyStatusWatchers());
   const observeDiskFull = diskFull.observe;
   const observeRequest = (error: unknown, space?: string) => {
@@ -648,7 +650,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
   const resumed = attached.then(() => account.start()).then(() => reconciler.serial(async () => {
     if (closed) return;
     await Promise.all([
-      managers.resume().catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
+      managers.resume(remoteWithdrawals).catch(() => { log("daemon: hosted Manager records could not be resumed; inspect daemon status and the hosting records"); }),
       withIdpSessionDir(machineHome, () => services.resume()).then((spaces) => {
         counters.connectionsResumed = spaces.length;
         if (spaces.length) log(`daemon: resumed ${spaces.length} recorded service connection(s)`);

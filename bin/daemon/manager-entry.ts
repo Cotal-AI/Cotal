@@ -10,7 +10,7 @@ import { daemonCommandCopy } from "./guidance.js";
 import { managerStartupCode } from "./manager-start-failure.js";
 import { serveManagerUnit } from "./manager-unit.js";
 import { logManagerUnit } from "./manager-unit-log.js";
-import { daemonManagerIntentFile, withdrawalOptions } from "./manager-adoption.js";
+import { matchesManagerInvocation, readManagerWithdrawal } from "./manager-withdrawal.js";
 
 // Reports are observational. Teardown still obtains authority directly after its parent leaves.
 function report(frame: object): void {
@@ -48,7 +48,11 @@ const command: Command = {
       args.values["explicit-daemon-home"] === true ? daemonPathsFor(home) : daemonPaths(process.env, home), expected, supervised) : undefined;
     const channel = unit ?? { send: report, receive: (handler: (frame: unknown) => void) => { process.on("message", handler); } };
     const space = args.values.space;
-    const control = { ...channel, localWithdrawal: () => typeof space === "string" && withdrawalOptions(daemonManagerIntentFile(space, home), space)?.local === true };
+    const control = { ...channel, localWithdrawal: () => {
+      const target = unit?.withdrawalTarget();
+      const row = target && typeof space === "string" ? readManagerWithdrawal(home, space) : undefined;
+      return !!(row?.local && !row.completed && target && matchesManagerInvocation(row, target));
+    } };
     if (unit) logManagerUnit(process.cwd());
     provider.managerServiceAuthority = async (request) => {
       bindManagerCleanup(home, request.request.space, request.request.instanceId);

@@ -40,8 +40,8 @@ import { installedGenerationVersion } from "./generation.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime } from "./lifetime.js";
-import { createHostedManagers, daemonManagerIntentFile, HostedManagerRefusal } from "./manager.js";
-import { recordManagerWithdrawal, withdrawalOptions } from "./manager-adoption.js";
+import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
+import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, writeManagerWithdrawal } from "./manager-withdrawal.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import type { LogoutChange, LogoutResult, LogoutRunningAgent } from "./protocol.js";
 import { createServiceConnections } from "./service.js";
@@ -1092,7 +1092,8 @@ async function performLocalOnlyLogoutSteps(opts: {
   const skippedServices: string[] = [];
   let targetSpaces: string[] = [];
   try {
-    targetSpaces = collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler });
+    const verifiedSpaces = await managers.managerSpaces(session && sub ? managerLogin(normalized, sub, session.token) : undefined);
+    targetSpaces = [...new Set([...collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler }), ...verifiedSpaces])];
     if (!stopAgents) {
       const refusal = await checkRunningAgentsForLogout(normalized, targetSpaces, managers);
       if (refusal) return { ok: false, error: refusal };
@@ -1280,6 +1281,7 @@ export async function runDaemonLogout(opts: {
     let spaces: string[];
     try {
       spaces = targetSpacesForLogout(home, normalized, session?.sub, reconciler, managers, services);
+      if (local) spaces = [...new Set([...spaces, ...await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)])];
     } catch (error) {
       if (error instanceof LogoutLocalStateError) {
         return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: error.message, remedy: error.remedy, detail: error.detail } };
@@ -1356,22 +1358,33 @@ async function verifyStoppedDaemonQuiescence(paths: DaemonPaths, daemonHome: str
 }
 
 async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: string, daemonHome: string | undefined) {
-  const { offlineHostedAgents, stopIndependentManager } = await import("./manager-unit-offline.js");
-  const inventory = await offlineHostedAgents(paths, home);
+  const { offlineManagerInventory, stopIndependentManager, finishIndependentWithdrawal } = await import("./manager-unit-offline.js");
+  const { recordedManagerInvocation } = await import("./manager-unit.js");
+  const inventory = await offlineManagerInventory(paths, home);
   const managers = createHostedManagers(home, version, daemonHome);
+  let selectedSpaces: Set<string> | undefined;
   return { ...managers,
     hasLiveChild: (space: string) => inventory.some(row => row.space === space) || managers.hasLiveChild(space),
-    agents: async () => inventory,
+    agents: async () => inventory.map(row => row.agents),
+    async managerSpaces(login: { owner: string } | undefined) {
+      if (inventory.some(row => !row.target) || (!login && inventory.length)) throw new Error("Cannot verify the retained Managers' sign-ins");
+      selectedSpaces = new Set(inventory.filter(row => row.target?.binding.owner === login?.owner).map(row => row.space));
+      return [...selectedSpaces];
+    },
     async disconnect(space: string, options?: { account?: boolean; local?: boolean }) {
-      const intent = daemonManagerIntentFile(space, home);
-      const saved = withdrawalOptions(intent, space);
-      if (inventory.some(row => row.space === space) || saved) {
-        const local = options?.local === true || saved?.local === true;
+      const living = inventory.find(row => row.space === space);
+      if (living && (!living.target || (selectedSpaces && !selectedSpaces.has(space)))) throw new Error("Cannot verify the retained Manager belongs to this sign-in");
+      const saved = readManagerWithdrawal(home, space);
+      const recorded = living?.target ?? (saved && !saved.completed ? recordedManagerInvocation(home, space, paths) : undefined);
+      const pending = saved && recorded && matchesManagerInvocation(saved, recorded) ? saved : undefined;
+      const local = options?.local === true || pending?.local === true;
+      if (living?.target) {
         if (!local) holdOfflineAccountWithdrawal(home, space);
-        recordManagerWithdrawal(intent, space, local);
-      }
-      await stopIndependentManager(paths, home, space);
-      return managers.disconnect(space, { ...options, ...withdrawalOptions(intent, space) });
+        await stopIndependentManager(paths, home, space, local, living.target);
+      } else if (pending && local && !pending.local) writeManagerWithdrawal(home, space, pending, true);
+      const result = await managers.disconnect(space, { ...options, local });
+      if (living || pending) finishIndependentWithdrawal(home, space);
+      return result;
     },
   };
 }
