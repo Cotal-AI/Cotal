@@ -1,8 +1,6 @@
-import { once } from "node:events";
-import { connect } from "node:net";
-import { localPeerCredentials } from "@cotal-ai/seat";
 import { withIdpSessionDir } from "@cotal-ai/auth";
-import { checkSocket, DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
+import { DAEMON_PROTOCOL_VERSION } from "./endpoint.js";
+import { connectUnixManager } from "./manager-host-unix.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { createDiskFullState } from "./disk-state.js";
 import { reconcileHostedConnectors } from "./generation.js";
@@ -109,15 +107,9 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
   pause: () => Promise<void>;
 }): Promise<void> {
   const path = workerSocketPath(opts.paths.socket);
-  checkSocket(path);
-  const socket = connect(path);
-  await once(socket, "connect");
-  const peer = localPeerCredentials(socket);
   const owner = readLifetimeRecord(opts.paths.lock);
-  if (peer.uid !== process.geteuid!() || peer.pid !== owner?.pid || !owner.start || processBirth(peer.pid) !== owner.start) {
-    socket.destroy();
-    throw new Error("Daemon worker socket does not belong to the lifetime lock owner");
-  }
+  if (!owner?.start) throw new Error("Daemon worker has no lifetime lock owner");
+  const socket = await connectUnixManager(path, owner.pid, () => processBirth(owner.pid) === owner.start);
   await new Promise<void>((resolve, reject) => {
     let worker: Worker | undefined;
     let proxy: ReturnType<typeof serviceProxy> | undefined;

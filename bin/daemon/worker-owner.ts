@@ -1,12 +1,12 @@
 import { randomBytes, createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, lstatSync, unlinkSync } from "node:fs";
-import { createServer, type Socket } from "node:net";
+import type { Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { execCurrentProcess, localPeerCredentials } from "@cotal-ai/seat";
+import { execCurrentProcess } from "@cotal-ai/seat";
 import { withIdpSessionDir } from "@cotal-ai/auth";
-import { assertSocketPathFits, checkSocket, DAEMON_PROTOCOL_VERSION, ensureStateDir, type DaemonPaths } from "./endpoint.js";
+import { assertSocketPathFits, DAEMON_PROTOCOL_VERSION, ensureStateDir, type DaemonPaths } from "./endpoint.js";
+import { listenUnixManager, reapUnixManagerSocket } from "./manager-host-unix.js";
 import { processBirth } from "./lifetime.js";
 import { executionIdentity } from "@cotal-ai/workspace";
 import { selectExecutionProgram } from "../cotal.js";
@@ -124,7 +124,7 @@ function stageGeneration(options: Options, generations: Map<string, Generation>,
   });
 }
 
-function acceptWorker(socket: Socket, options: Options, generations: Map<string, Generation>, onCall: (peer: Peer, method: string, args: unknown[]) => unknown,
+function acceptWorker(socket: Socket, readPeer: () => { pid: number } | undefined, options: Options, generations: Map<string, Generation>, onCall: (peer: Peer, method: string, args: unknown[]) => unknown,
   onStatus: (peer: Peer, status: DaemonStatus) => void, onClose: (peer: Peer) => void, projectStatus: (status: DaemonStatus) => DaemonStatus): void {
   let generation: Generation | undefined;
   let verified = false;
@@ -136,9 +136,9 @@ function acceptWorker(socket: Socket, options: Options, generations: Map<string,
     const expected = generations.get(message.unit);
     if (!expected || message.nonce !== expected.ticket.nonce || expected.current)
       throw new Error("Daemon worker is not the expected generation");
-    const identity = localPeerCredentials(socket);
-    const birth = processBirth(identity.pid);
-    if (identity.uid !== process.geteuid!() || !birth) throw new Error("Could not verify daemon worker peer credentials");
+    const identity = readPeer();
+    const birth = identity && processBirth(identity.pid);
+    if (!identity || !birth) throw new Error("Could not verify daemon worker peer credentials");
     await linuxDaemonWorkerHost.verify(message.unit, { pid: identity.pid, birth, invocation: message.invocation });
     generation = expected;
     verified = true;
@@ -322,7 +322,7 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
   const relay = relayManagerControl(machineHome, opts.paths);
   const path = workerSocketPath(opts.paths.socket);
   assertSocketPathFits(path);
-  if (lstatSync(path, { throwIfNoEntry: false })) { checkSocket(path); unlinkSync(path); }
+  reapUnixManagerSocket(path);
   const generations = new Map<string, Generation>();
   const retiring = new Set<Peer>();
   let active: Peer | undefined;
@@ -425,20 +425,17 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
       return replacement;
     },
   });
-  const server = createServer(socket => {
+  const closeListener = await listenUnixManager(path, (socket, readPeer) => {
     if (closed || sockets.size >= 16) { socket.destroy(); return; }
     sockets.add(socket);
     socket.once("close", () => { sockets.delete(socket); });
-    acceptWorker(socket, options, generations, callOwner, publish, peer => {
+    acceptWorker(socket, readPeer, options, generations, callOwner, publish, peer => {
       if (peer === writer) writer = undefined;
       if (peer !== active || closed) return;
       active = undefined;
       state(peer.generation.ticket.version, "worker exited; waiting for systemd to restart it");
     }, project);
   });
-  server.listen(path);
-  await once(server, "listening");
-  chmodSync(path, 0o600);
   return connectionWorker({ active: () => active, fenced: () => switchingWriter, ready: () => authoritative !== undefined,
     retiring, services, status, project, state, admissions, lifecycle: {
       start(_isClosed, resumeServices) {
@@ -463,8 +460,8 @@ export async function createWorkerOwner(options: Options): Promise<DaemonRequest
           await linuxDaemonWorkerHost.stop(generation.ticket.unit).catch(() => {});
         }));
         for (const socket of sockets) socket.destroy();
-        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
-        try { checkSocket(path); unlinkSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+        closeListener();
+        reapUnixManagerSocket(path);
       },
     },
   });
