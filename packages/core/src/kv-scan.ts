@@ -236,10 +236,13 @@ export async function scanKvEntries(kv: KV, filter?: string | string[], opts?: L
         iter.stop(opts?.signal?.reason ?? new Error("scan aborted"));
       };
       opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      if (opts?.signal?.aborted) onAbort();
 
       try {
         for await (const m of iter) {
-          if (opts?.signal?.aborted) break;
+          // The native consumer queues its stop behind buffered messages. Keep reading until
+          // that stop settles, without applying the buffered messages after cancellation.
+          if (opts?.signal?.aborted) continue;
           const e = bucket.jmToWatchEntry(m, false);
           received++;
           lastDelivered = e.revision;
