@@ -120,7 +120,7 @@ import {
   deleteIdpSession, deriveOwnerForIdpSubject, ensureCalloutAuth, ensureIssuer, ensureOwnerSecret, ensurePinnedIdp, grantActor, loadIdpSession, loadOwnerSecret, saveIdpSession,
   saveServiceKeys, startAuthService, cotalAuthProvider, mintServiceCallerPayloadObserverCreds, openSessionAuthStore, type AuthServiceHandle,
 } from "@cotal-ai/auth";
-import { canonicalLocalProcessPath, claimGlobalNpmUpdateLock, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
+import { canonicalLocalProcessPath, claimGlobalNpmUpdateLock, connectionEvictorCredsKey, deliveryCredsKey, MANAGER_SEAT_CAP_RECORD, membershipObserverCredsKey, membershipRwCredsKey, findMesh, meshFile, readUpdateRecovery, removeMesh, recordMesh, resolveControlTarget, SEEDED_EXTENSIONS, spaceSegment, userAuthStateDir, workspaceSecretStore, type MeshEntry } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { startDeliveryService } from "@cotal-ai/delivery";
 import { freePort, killAndAwaitExit, skipSuite, teardownOnSignal, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
@@ -2739,6 +2739,9 @@ process.stdin.once('data', () => {
         seedUnitReceipt(cliEntry, true);
       }
       const connectorUpgrade = process.argv.includes("--upgrade-connectors-repro");
+      let repairedAppSelection: string | undefined;
+      let originalAppSet: string | undefined;
+      const hostedRepairRefusal = process.argv.includes("--hosted-repair-refusal");
       if (retiredAppRuntime) {
         cliEntry = join(retiredAppRuntime, "dist/cotal.js");
         cliNode = join(retiredAppRuntime, "../../MacOS/cotal-node");
@@ -2753,13 +2756,20 @@ process.stdin.once('data', () => {
         console.log("  retired runtime: public ext add exited 0");
         const version = JSON.parse(readFileSync(join(retiredAppRuntime, "package.json"), "utf8")).version;
         const entry = realpathSync(cliEntry);
-        const set = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets", version);
+        const sets = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets");
+        const predecessor = hostedRepairRefusal ? version : "0.151.1";
+        const set = join(sets, predecessor);
         const selection = join(set, "cotal");
+        originalAppSet = selection;
         mkdirSync(selection, { recursive: true, mode: 0o700 });
         cpSync(prefix, join(selection, "extensions"), { recursive: true, verbatimSymlinks: true });
         mkdirSync(join(selection, "seed"), { mode: 0o700 });
-        writeFileSync(join(set, "selection.json"), JSON.stringify({ v: 1, entry, version, root: selection }), { mode: 0o600 });
-        for (const [file, data] of [["stamp.json", { generation: version }], ["witness.json", { initialized: true, firstGeneration: version }]] as const) {
+        const record = JSON.stringify({ v: 1, entry, version: predecessor, root: selection });
+        writeFileSync(join(set, "selection.json"), record, { mode: 0o600 });
+        writeFileSync(join(sets, "current.json"), record, { mode: 0o600 });
+        repairedAppSelection = join(sets, version, "selection.json");
+        assert.equal(existsSync(repairedAppSelection), hostedRepairRefusal);
+        for (const [file, data] of [["stamp.json", { generation: version }], ["witness.json", { initialized: true, firstGeneration: predecessor }], ["authority.json", { everSeeded: Object.keys(SEEDED_EXTENSIONS) }], ["authority.bak.json", { everSeeded: Object.keys(SEEDED_EXTENSIONS) }]] as const) {
           writeFileSync(join(selection, "seed", file), JSON.stringify(data));
         }
         saveIdpSession(home, idpUrl, { token: SESSION, expiresAt: Math.floor(Date.now() / 1000) + 3600, sub: "machine-owner" });
@@ -4617,24 +4627,34 @@ process.stdin.once('data', () => {
           return;
         }
         if (retiredAppRuntime) {
+          assert.ok(repairedAppSelection && existsSync(repairedAppSelection), "the initial hosted start published the current connector selection");
+          const current = JSON.parse(readFileSync(repairedAppSelection, "utf8"));
+          if (!hostedRepairRefusal) {
+            assert.notEqual(current.root, originalAppSet);
+            check("hosted start repaired the predecessor selection and reached answering", manager.state === "answering");
+          }
           assert(manager.connectors?.some((connector: { agent: string; state: string }) => connector.agent === "daemon-smoke" && connector.state === "available"));
-          const entry = realpathSync(cliEntry);
-          const version = JSON.parse(readFileSync(join(retiredAppRuntime, "package.json"), "utf8")).version;
-          const selection = join(root, "config", "cotal", "installs", createHash("sha256").update(entry).digest("hex"), "sets", version, "selection.json");
-          const manifest = join(JSON.parse(readFileSync(selection, "utf8")).root, "extensions", "extensions.json");
-          const inventory = readFileSync(manifest, "utf8");
-          const skew = JSON.parse(inventory);
-          skew.extensions.push({ pkg: "@cotal-ai/connector-claude-code", version: "0.0.0", source: "seeded", commands: [], provides: [{ kind: "connector", name: "claude" }] });
-          writeFileSync(manifest, JSON.stringify(skew));
-          try {
-            const attempted = await ask(paths.socket, { op: "manager-start", space: ON }, 120_000);
-            if (attempted.ok === false) assert.match((attempted.error as { message?: string } | undefined)?.message ?? "", /connector-claude-code@0\.0\.0 does not match/);
-            else assert.equal(resultOf(attempted).pid, manager.pid);
-            const still = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 25_000));
-            assert.equal(still.state, "answering");
-            assert.equal(still.pid, manager.pid);
-            assert.equal(still.restarts, manager.restarts);
-          } finally { writeFileSync(manifest, inventory); }
+          if (hostedRepairRefusal) {
+            const manifest = join(current.root, "extensions", "extensions.json");
+            const stamp = join(current.root, "seed", "stamp.json");
+            const originalStamp = readFileSync(stamp, "utf8");
+            const inventory = readFileSync(manifest, "utf8");
+            const skew = JSON.parse(inventory);
+            skew.extensions.push({ pkg: "@cotal-ai/connector-claude-code", version: "0.0.0", source: "seeded", commands: [], provides: [{ kind: "connector", name: "claude" }] });
+            writeFileSync(manifest, JSON.stringify(skew));
+            // Repair must never move a newer store back to this app's release.
+            writeFileSync(stamp, JSON.stringify({ generation: "999.0.0" }));
+            try {
+              const attempted = await ask(paths.socket, { op: "manager-start", space: ON }, 25_000);
+              assert.equal(attempted.ok, false);
+              const still = resultOf(await ask(paths.socket, { op: "manager-status", space: ON }, 25_000));
+              assert.equal(still.state, "answering");
+              assert.equal(still.pid, manager.pid);
+              assert.equal(still.restarts, manager.restarts);
+              check("failed unattended repair preserved the answering Manager", /connector-claude-code@0\.0\.0 does not match.*Automatic connector repair failed/.test((attempted.error as { message?: string } | undefined)?.message ?? ""));
+            } finally { writeFileSync(manifest, inventory); writeFileSync(stamp, originalStamp); }
+            return;
+          }
           const observeCli = async (...args: string[]) => {
             const command = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 });
             let out = "", err = "";
