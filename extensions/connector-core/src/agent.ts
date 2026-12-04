@@ -245,6 +245,7 @@ export class MeshAgent extends EventEmitter {
       connected: () => this._connected,
       transportConnected: () => this._transportConnected,
       stopping: () => this._stopping,
+      ackHandledDm: (key, delivery) => this.inboxState.ackHandled(key, delivery),
       cancelTurnRetry: () => {
         if (this.turnRetryTimer !== undefined) {
           clearTimeout(this.turnRetryTimer);
@@ -661,7 +662,7 @@ export class MeshAgent extends EventEmitter {
     this._stopping = true;
     this.emit("stopping");
     this.inboxState.stop();
-    this.quiesceGate.stop();
+    const quiesced = this.quiesceGate.stop();
     this.managerCalls.clear();
     if (this.turnRetryTimer !== undefined) {
       clearTimeout(this.turnRetryTimer);
@@ -693,9 +694,10 @@ export class MeshAgent extends EventEmitter {
     // endpoint must still stop, so ep.stop() runs directly once there. Every write admitted AFTER
     // this point is refused at once by inOrder() (see there) rather than queued behind departure,
     // so a straggler cannot land after offline and does not sit out setStatus's connect grace.
-    const departure = this.inOrder(() => this.ep.stop(), true);
+    const stopOptions = quiesced ? { flush: true } : undefined;
+    const departure = this.inOrder(() => this.ep.stop(stopOptions), true);
     await waitForStop(departure);
-    await this.ep.stop();
+    await this.ep.stop(stopOptions);
     await departure;
     // A late initial bind must finish its stopped teardown before custody is released.
     // A permanent startup refusal is reported by start(); stop must still release its custody.

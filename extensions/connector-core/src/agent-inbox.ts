@@ -245,10 +245,7 @@ export class AgentInbox {
     // second copy, arriving after the first was handled). Don't surface it again; if it's the durable
     // copy, ack it so JetStream stops redelivering — safe because the logical message was already
     // handled (handledIds is recorded at drain time, never at receive time).
-    if (key !== undefined && (this.handledIds.has(key) || this.handledIdsPrev.has(key))) {
-      if (delivery.durable) delivery.ack();
-      return;
-    }
+    if (this.ackHandled(key, delivery)) return;
     if (key !== undefined && (this.protectedPullOnlyIds.has(key) || this.protectedDropIds.has(key))) {
       if (delivery.durable) delivery.ack();
       return;
@@ -988,6 +985,12 @@ export class AgentInbox {
     } catch {
       /* connection closed across reconnect; ingest acks the redelivered copy */
     }
+  }
+
+  ackHandled(key: string | undefined, delivery: Delivery): boolean {
+    if (key === undefined || (!this.handledIds.has(key) && !this.handledIdsPrev.has(key))) return false;
+    if (delivery.durable) delivery.ack();
+    return true;
   }
 
   private inScope(p: Pending, scope: InboxScope): boolean {

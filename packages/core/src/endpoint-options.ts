@@ -191,7 +191,7 @@ export interface EndpointOptions {
    *  Requires static or sourced creds or a bearer, `consume` true, `registerPresence`,
    *  `watchPresence` and `watchChannels` false, and no channels, role, `readOnce` or `acceptedToken`. */
   dmOnly?: DmOnlyOptions;
-  /** Buffer up to this many pending DMs before the first full connection is ready. Requires
+  /** Buffer up to this many ready DMs (including broker redeliveries) before the first full connection is ready. Requires
    *  `consume` true and cannot be used with `dmOnly`. */
   initialDmBatch?: number;
   /** Create inbound stream consumers (DM / chat / anycast). Default true; a pure observer sets false. */

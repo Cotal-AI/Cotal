@@ -72,7 +72,7 @@ Both commands also accept `--name <agent>` in place of the positional name.
 On an authenticated mesh, `sleep` stops an idle managed Pi process and keeps its lifecycle,
 name, session and waiting direct messages. Peers see `asleep` while the Manager keeps the
 presence record. A sleeping seat uses no live-agent slot. `wake` starts it on the same Manager,
-and Pi buffers up to 32 waiting direct messages for its first turn. `cotal stop` ends the sleeping lifecycle.
+and Pi buffers up to 32 waiting direct messages for its first turn, including messages handed back by the old process during a clean sleep. `cotal stop` ends the sleeping lifecycle.
 
 Sleep refuses while the agent is in a turn or holds a workflow turn. It also names a harness that
 cannot continue its session. On a user-auth mesh, sleep prints the latest wake time: the earlier

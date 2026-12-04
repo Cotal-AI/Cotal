@@ -18,7 +18,8 @@ import { taskDurableConfig } from "./streams.js";
 import { dmDurable, dmStream, taskStream, taskDurable, type ParsedSubject, parseSubject, chatStream, chatSubject } from "./subjects.js";
 import type { MessageMeta, CotalMessage, Delivery } from "./types.js";
 import { type JetStreamManager, type ConsumerMessages, jetstreamManager, type Consumer, type JsMsg, JetStreamApiCodes, type ConsumerInfo } from "@nats-io/jetstream";
-import { PermissionViolationError } from "@nats-io/transport-node";
+import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
+import { pullReadyDmBatch } from "./endpoint-dm-batch.js";
 
 /** What the consumers component reads from its endpoint. State is read when it is used, never copied, a
  *  field it reassigns is written back through its setter, and every method is looked up on the endpoint
@@ -145,23 +146,15 @@ export class EndpointConsumers {
    *  delivered too: on the DM inbox and the role queue they were addressed to us, so none is an echo,
    *  and acking one unseen on the work queue would delete the only copy of the request. */
   private async pump(stream: string, durable: string, opts: { inbox?: boolean; takeRole?: string } = {}): Promise<void> {
-    if (!this.conn.js) throw new Error(this.notLiveMsg());
+    if (!this.conn.js || !this.conn.nc) throw new Error(this.notLiveMsg());
     const nc = this.conn.nc;
     const consumer = opts.takeRole === undefined
       ? await this.conn.js.consumers.get(stream, durable)
       : await this.bindTaskConsumer(stream, durable);
     const ackWaitMs = await ackWaitOf(consumer);
     const initialBatch = opts.inbox && this.firstConnect ? this.identity.initialDmBatch : undefined;
-    if (initialBatch) {
-      const { num_pending: pending } = await consumer.info();
-      if (pending > 0) {
-        const batch = await consumer.fetch({ max_messages: Math.min(initialBatch, pending), expires: 5_000 });
-        for await (const m of batch) {
-          if (this.conn.nc !== nc || this.lifecycle.stopped) return;
-          this.emitStreamMessage(m, ackWaitMs);
-        }
-      }
-    }
+    if (initialBatch) await this.bufferReadyDms(nc, stream, durable, initialBatch, ackWaitMs);
+    if (this.conn.nc !== nc || this.lifecycle.stopped) return;
     const msgs = await consumer.consume();
     this.delivery.streamMsgs.push(msgs);
     if (opts.inbox) this.watchInbox(msgs, stream, durable);
@@ -173,6 +166,16 @@ export class EndpointConsumers {
     })().catch((e) => {
       if (!this.lifecycle.stopped) this.emit("error", e as Error);
     });
+  }
+
+  private async bufferReadyDms(nc: NatsConnection, stream: string, durable: string, batch: number, ackWaitMs: number): Promise<void> {
+    for await (const { message, delivery, term } of pullReadyDmBatch(nc, stream, durable, batch, ackWaitMs)) {
+      if (this.conn.nc !== nc || this.lifecycle.stopped) return;
+      const { subject, headers } = message;
+      const authed = this.authenticateStreamMsg({ subject, headers, json: () => message.json(), term });
+      if (!authed) continue;
+      this.emit("message", authenticatedMessage(authed.msg, authed.parsed), delivery, { historical: false, kind: "dm" } satisfies MessageMeta);
+    }
   }
 
   private emitStreamMessage(m: JsMsg, ackWaitMs: number, role?: string): void {
@@ -251,7 +254,7 @@ export class EndpointConsumers {
    *  must match, and a missing `from` or an unparseable subject on a delivery is itself an anomaly.
    *  A rejected copy is `term()`ed (permanently invalid, never redelivered) and reported, and
    *  `undefined` returns, so no handler ever sees it. */
-  private authenticateStreamMsg(m: JsMsg): { msg: CotalMessage; parsed: ParsedSubject } | undefined {
+  private authenticateStreamMsg(m: Pick<JsMsg, "headers" | "json" | "subject" | "term">): { msg: CotalMessage; parsed: ParsedSubject } | undefined {
     if (hasStoredOrigin(m.headers)) {
       m.term();
       this.emit("error", new Error("dropped message carrying stored-message headers. Send a fresh message without those headers."));

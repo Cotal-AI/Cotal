@@ -10,6 +10,7 @@ export interface AgentQuiesceDeps {
   connected: () => boolean;
   transportConnected: () => boolean;
   stopping: () => boolean;
+  ackHandledDm: (key: string | undefined, delivery: Delivery) => boolean;
   cancelTurnRetry: () => void;
   inOrder: (write: () => Promise<void>) => Promise<void>;
   ingestMessage: (message: CotalMessage, delivery: Delivery, meta?: MessageMeta) => Promise<void>;
@@ -49,6 +50,10 @@ export class AgentQuiesce {
   /** Intercept an endpoint message while quiesced, leaving its JetStream handle unacked. */
   onMessage(message: CotalMessage, delivery: Delivery, meta?: MessageMeta): boolean {
     if (!this._quiesced) return false;
+    if (this.deps.stopping()) {
+      this.handBackDm(message, delivery, meta);
+      return true;
+    }
     const key = ingestDedupKey(message.id);
     if (key !== undefined) {
       const existing = this.heldDeliveries.find((entry) => ingestDedupKey(entry.message.id) === key);
@@ -75,17 +80,14 @@ export class AgentQuiesce {
   /** Lift the quiesce gate, replay held deliveries, and republish presence when connected. */
   async unquiesce(): Promise<void> {
     if (!this._quiesced) return;
-    if (this.deps.stopping()) {
-      this._quiesced = false;
-      this.heldDeliveries.length = 0;
-      return;
-    }
-    while (this.heldDeliveries.length > 0) {
+    while (!this.deps.stopping() && this.heldDeliveries.length > 0) {
       const held = this.heldDeliveries.splice(0);
       for (const entry of held) {
-        await this.deps.ingestMessage(entry.message, entry.delivery, entry.meta);
+        if (this.deps.stopping()) this.handBackDm(entry.message, entry.delivery, entry.meta);
+        else await this.deps.ingestMessage(entry.message, entry.delivery, entry.meta);
       }
     }
+    if (this.deps.stopping()) return;
     this._quiesced = false;
     if (this.deps.connected() && this.deps.transportConnected() && !this.deps.stopping()) {
       await this.deps.inOrder(() => this.rawPublishPresence()).catch(() => {});
@@ -93,7 +95,15 @@ export class AgentQuiesce {
     this.deps.onResume();
   }
 
-  stop(): void {
-    this.heldDeliveries.length = 0;
+  stop(): boolean {
+    for (const { message, delivery, meta } of this.heldDeliveries.splice(0)) this.handBackDm(message, delivery, meta);
+    return this._quiesced;
+  }
+
+  private handBackDm(message: CotalMessage, delivery: Delivery, meta?: MessageMeta): void {
+    if (!delivery.durable || meta?.kind !== "dm") return;
+    try {
+      if (!this.deps.ackHandledDm(ingestDedupKey(message.id), delivery)) delivery.nak();
+    } catch { /* a closed transport leaves the copy for ack-wait redelivery */ }
   }
 }

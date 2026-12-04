@@ -910,7 +910,7 @@ export class EndpointConnection {
     return true;
   }
 
-  async stopOnce(): Promise<void> {
+  async stopOnce(flush?: boolean): Promise<void> {
     if (this.conn.nc) this.parts.credentials.disableLibraryReconnect(this.conn.nc);
     this.lifecycle.stopped = true;
     this.conn.retiringConnection?.stop.abort();
@@ -979,7 +979,12 @@ export class EndpointConnection {
       dmOnlyUnsettled = await withDeadline(this.delivery.dmOnlyInFlight.then(() => false), settleMs, () => new Error("unsettled"))
         .catch(() => true);
     }
-    await this.parts.credentials.closeWithoutLibraryReconnect(this.conn.nc);
+    const nc = this.conn.nc;
+    if (flush && nc && !nc.isClosed()) {
+      // Give a quiesced caller's negative acknowledgements a chance to leave before closing the wire.
+      await withDeadline(nc.flush(), 1_000, () => new Error("endpoint stop flush timed out")).catch(() => {});
+    }
+    await this.parts.credentials.closeWithoutLibraryReconnect(nc);
     // #1356: stop() does its own teardown and never runs clearConnectionScoped, so clear here too —
     // AFTER the best-effort offline publish above, which would otherwise re-record a refusal on its
     // way out. A stopped endpoint has no live basis for "this bucket is refusing writes", and the
