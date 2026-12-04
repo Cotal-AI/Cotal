@@ -117,6 +117,46 @@ function check(label: string, cond: unknown, extra?: unknown): void {
   }
 }
 
+const shutdownErrors: unknown[] = [];
+
+class FixtureManager extends Manager {
+  private readonly tracked = new Set<ReturnType<Manager["runtimeFor"]>>();
+  private readonly children = new Set<() => Promise<void>>();
+
+  protected override runtimeFor(kind: string | undefined) {
+    const runtime = super.runtimeFor(kind);
+    if (this.tracked.has(runtime)) return runtime;
+    this.tracked.add(runtime);
+    const spawn = runtime.spawn.bind(runtime);
+    runtime.spawn = (...args) => {
+      const handle = spawn(...args);
+      // Some cells replace stop/wait or remove the seat from the Manager. Keep the originals.
+      const stop = handle.stop.bind(handle);
+      const waitForExit = handle.waitForExit?.bind(handle);
+      this.children.add(async () => {
+        if (handle.status() === "exited") return;
+        stop({ graceful: false });
+        await this.awaitHandleExit({ ...handle, waitForExit });
+      });
+      return handle;
+    };
+    return runtime;
+  }
+
+  async shutdown(withAgents: boolean): Promise<void> {
+    try {
+      await this.stop({ withAgents });
+    } catch (error) {
+      shutdownErrors.push(error);
+    } finally {
+      for (const result of await Promise.allSettled([...this.children].map((reap) => reap()))) {
+        if (result.status === "rejected") shutdownErrors.push(result.reason);
+      }
+      this.children.clear();
+    }
+  }
+}
+
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 async function until<T>(fn: () => Promise<T | undefined | false> | T | undefined | false, timeoutMs = 25_000, intervalMs = 150): Promise<T | undefined> {
   const deadline = Date.now() + timeoutMs;
@@ -557,7 +597,7 @@ try {
   );
 
   let staticDelivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
-  let mgr: Manager | undefined;
+  let mgr: FixtureManager | undefined;
   let provEp: CotalEndpoint | undefined;
   let peerA: CotalEndpoint | undefined;
   let peerB: CotalEndpoint | undefined;
@@ -579,7 +619,7 @@ try {
       },
     });
 
-    mgr = new Manager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
+    mgr = new FixtureManager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
     await mgr.start();
 
     check("0b: Manager exposes sleep and wake methods", typeof (mgr as unknown as { sleep?: unknown }).sleep === "function" && typeof (mgr as unknown as { wake?: unknown }).wake === "function");
@@ -1165,8 +1205,13 @@ try {
         mgr["spawnCustodied"] = realSpawn;
         for (const handle of hidden) {
           handle.stop({ graceful: false });
-          await handle.waitForExit!();
+          await mgr["awaitHandleExit"](handle);
         }
+        // The fixture retained the hidden handle, so it can prove exit after both hold checks.
+        const entry = mgr["sleepComponent"].asleep.get("ambiguous-seat");
+      if (entry?.record.state === "waking" && hidden.length > 0) mgr["sleepComponent"]["markAsleep"](entry);
+        const retired = await mgr["opStop"]({ name: "ambiguous-seat" }, "operator", true);
+        assert.ok(retired.ok, JSON.stringify(retired));
       }
     }
 
@@ -1206,11 +1251,11 @@ try {
       writeFileSync(seatRecordPath(staticWs, staticSpace, "expired-cred-seat"), `${JSON.stringify(rawSeatJson)}\n`, { mode: 0o600 });
     }
 
-    await mgr.stop();
+    await mgr.shutdown(false);
     mgr = undefined;
     await wait(2_200); // ensure the 1-second static credential is expired before Manager restarts
 
-    mgr = new Manager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
+    mgr = new FixtureManager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
     await mgr.start();
 
     check("Cell 5b: Restarted Manager neither adopts into live agents nor retires sleeping seats at boot",
@@ -1238,7 +1283,7 @@ try {
     const crashSpawn = await mgr.startAgent({ name: "crash-seat", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
     assert.equal(crashSpawn.ok, true, JSON.stringify(crashSpawn));
     assert.equal((await mgr.sleep("crash-seat")).ok, true);
-    await mgr.stop();
+    await mgr.shutdown(false);
     mgr = undefined;
     const crashCustodyRoot = mkdtempSync(join(tmpdir(), "crash-"));
     const crashCustody = new CustodialPtyRuntime(crashCustodyRoot);
@@ -1262,7 +1307,7 @@ try {
       crashHost.kill("SIGKILL");
       await crashExit;
     }
-    mgr = new Manager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
+    mgr = new FixtureManager({ space: staticSpace, servers: staticBroker.servers, runtime: "pty", workspaceRoot: staticWs });
     const wakeProcessLive = () => {
       const fields = crashEvent?.pid === undefined ? undefined : processStatFields(crashEvent.pid);
       return fields !== undefined && fields[19] === crashEvent?.start && fields[0] !== "Z" && fields[0] !== "X";
@@ -1291,7 +1336,7 @@ try {
     await provEp?.stop().catch(() => {});
     await peerA?.stop().catch(() => {});
     await peerB?.stop().catch(() => {});
-    await mgr?.stop({ withAgents: true }).catch(() => {});
+    await mgr?.shutdown(true);
     await staticDelivery?.stop().catch(() => {});
     await staticBroker.stop().catch(() => {});
   }
@@ -1313,11 +1358,11 @@ try {
     const openWs = realpathSync(mkdtempSync(join(scratch, "ws-open-")));
     const openSpace = `sleep-open-${randomUUID().slice(0, 8)}`;
     writePersona(openWs, "open-pi");
-    let openMgr: Manager | undefined;
+    let openMgr: FixtureManager | undefined;
     try {
       await until(() => isReachable(openServers), 10_000);
       await setupSpaceStreams({ space: openSpace, servers: openServers });
-      openMgr = new Manager({ space: openSpace, servers: openServers, runtime: "pty", workspaceRoot: openWs });
+      openMgr = new FixtureManager({ space: openSpace, servers: openServers, runtime: "pty", workspaceRoot: openWs });
       await openMgr.start();
       const openSpawn = await openMgr.startAgent({ name: "open-pi", agent: "pi", model: "mock/gpt-6.2-sol", events: false });
       check("Cell 19a: Pi seat spawns on open mesh", openSpawn.ok, openSpawn);
@@ -1330,7 +1375,7 @@ try {
         (openMgr as unknown as { agents: Map<string, { handle: AgentHandle }> }).agents.get("open-pi")?.handle.pid === openPid,
         openSleep);
     } finally {
-      await openMgr?.stop({ withAgents: true }).catch(() => {});
+      await openMgr?.shutdown(true);
       await killAndAwaitExit(openSrv).catch(() => {});
       rmSync(openDir, { recursive: true, force: true });
       releaseOpen();
@@ -1408,9 +1453,9 @@ try {
         authService!.platformControlAuthority!({ v: 1, kind: "platform-control-authority", space: acc.space, accountPublicKey: acc.accountPublicKey, assignmentRevision: 1, request });
 
       const { remotePresenceKeeperAuthority } = await import("../src/remote-authority.js");
-      ctlMgr = await nativeRemoteManager({ space: acc.space, servers: fx.servers, root: controlRoot, exchangeUrl: authService.publicUrl!, execution: "none", call: controlCall, ManagerClass: Manager });
+      ctlMgr = await nativeRemoteManager({ space: acc.space, servers: fx.servers, root: controlRoot, exchangeUrl: authService.publicUrl!, execution: "none", call: controlCall, ManagerClass: FixtureManager });
       const maxDurationMs = 7 * 24 * 60 * 60_000;
-      class CappedSleepManager extends Manager {
+      class CappedSleepManager extends FixtureManager {
         constructor(options: ManagerOptions) { super({ ...options, sleepMaxDurationMs: maxDurationMs }); }
       }
       userMgr = await nativeRemoteManager({ space: acc.space, servers: fx.servers, root: userRoot, exchangeUrl: authService.publicUrl!, execution: "runtime", call: humanCall, ManagerClass: CappedSleepManager });
@@ -1641,8 +1686,8 @@ try {
         regrantWake);
     } finally {
       await callerNc?.drain().catch(() => callerNc?.close());
-      await userMgr?.manager.stop({ withAgents: true }).catch(() => {});
-      await ctlMgr?.manager.stop({ withAgents: true }).catch(() => {});
+      await (userMgr?.manager as FixtureManager | undefined)?.shutdown(true);
+      await (ctlMgr?.manager as FixtureManager | undefined)?.shutdown(true);
       await authService?.close().catch(() => {});
       await userDelivery?.stop().catch(() => {});
       await fx.close().catch(() => {});
@@ -1661,8 +1706,11 @@ try {
   if (prevCotalHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevCotalHome;
 }
 
-// 55 baseline + 22a–22i + three checks each for holder, PTY confirmation, artifacts and custody (23–26).
-const EXPECTED_CHECKS = 76;
+check("Fixture shutdown: every Manager stopped and all tracked children exited", shutdownErrors.length === 0,
+  shutdownErrors.map(String));
+
+// 55 baseline + 22a–22i + three checks each for holder, PTY confirmation, artifacts and custody (23–26) + shutdown.
+const EXPECTED_CHECKS = 77;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;
