@@ -164,7 +164,12 @@ async function lockInterruptedRunRecovery(dir: string): Promise<() => void> {
       };
     } catch (error) {
       if ((error as { code?: string }).code !== "EEXIST") throw error;
-      try { if (Date.now() - statSync(path).mtimeMs > 5_000) unlinkSync(path); }
+      try {
+        if (Date.now() - statSync(path).mtimeMs >= 5_000) {
+          unlinkSync(path);
+          continue;
+        }
+      }
       catch { /* the holder released it between the check and the removal */ }
       if (Date.now() >= deadline) throw error;
       await delay(20);
