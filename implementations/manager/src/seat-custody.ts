@@ -154,7 +154,8 @@ export class SeatCustody {
       if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
     } catch (error) {
       // The runtime has already returned a handle; none of its hooks can prove a refusal now.
-      throw new Error(rejectionText(error), { cause: error });
+      if (error instanceof SpawnRefused) throw new Error(rejectionText(error), { cause: error });
+      throw error;
     }
     // A live seat now exists under a reference no durable row names, and the rollback will reap the
     // RESERVED one, which addresses nothing. `handle.stop` cannot close this: it is fire-and-forget

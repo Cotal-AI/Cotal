@@ -221,7 +221,12 @@ function ownLaunchArtifacts(runtime: Runtime): Runtime {
       if (e instanceof SpawnRefused) removeOwned(name, spec.artifacts);
       throw e;
     }
-    if (spec.artifacts?.length) discardOnExit(name, handle, spec.artifacts);
+    try {
+      if (spec.artifacts?.length) discardOnExit(name, handle, spec.artifacts);
+    } catch (error) {
+      if (error instanceof SpawnRefused) throw new Error(rejectionText(error), { cause: error });
+      throw error;
+    }
     return handle;
   };
   return runtime;
