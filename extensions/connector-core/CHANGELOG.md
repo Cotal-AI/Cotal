@@ -1,5 +1,20 @@
 # @cotal-ai/connector-core
 
+## 0.193.0
+
+### Patch Changes
+
+- 4358e36: See the message ID for each successful DM or channel post and a short quote with the original send time when a reply answers a recent message you sent.
+- 3b6f2d8: Keep running Codex conversations able to use their Cotal tools and retire their identities after a plugin update.
+- a7c1568: Keep registered Cotal tools off the event payload rail regardless of the MCP server name, including personal-session tools and deferred Jcode calls.
+- 266fb23: Let owners search a running OpenCode 2.0.20 or 2.4.3 session's model and effort choices without starting a turn or exposing provider configuration. Existing agent commands keep their schemas.
+- de8a8cd: Let qualified managed OpenCode seats capture the exact approved native export over the authenticated local control socket. Refuse changed, moved, running or oversized sources without exposing transcripts on the mesh.
+- fb8b555: Report failed personal Claude Code and Codex connections without closing their tool servers, clean up the managed Codex app-server on startup refusal, and return model presence errors to OpenCode 2.x.
+- 0baafcd: Retry connector event publishes after a temporary failure when another thread has advanced the shared event channel, and keep a damaged thread log from blocking new threads.
+- 5f78961: Let signed-in connectors use an address supplied by their host to store a DM for an agent they never saw online. The broker refuses the send if that address has changed or expired. Hosts must integrate issuance and retirement before enabling lookup.
+- 6ba071c: Add `Connector.supportsSleep`, the authenticated `quiesce` and `unquiesce` control gate in `@cotal-ai/connector-core`, and sleep support for managed Pi seats. While quiesced, a seat suppresses presence writes and holds incoming deliveries unacked across heartbeats and reconnects until `unquiesce` lifts the gate or the seat exits cleanly. A refused `quiesce` never leaves the gate half-raised: a connector handler that fails or throws after latching has the gate lifted again, a held workflow turn or an in-flight turn pull refuses the quiesce, and a Pi seat persists its session id before the gate rises so a failed write answers `{ ok: false }` with the seat still live.
+- f618935: Link the bundled wire specification directly to the CLI reference and MCP tool catalog so both references open offline.
+
 ## 0.192.0
 
 ### Minor Changes

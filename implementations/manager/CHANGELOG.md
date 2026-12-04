@@ -1,5 +1,63 @@
 # @cotal-ai/manager
 
+## 0.193.0
+
+### Minor Changes
+
+- 09db1ee: See where the background service runs and review which agents will stop before stopping, restarting, or removing it in Settings. Stop and Restart now require confirmation even when no agents are running, and Restart can start a stopped service on all three platforms.
+- dc71cca: Use `cotal manager set --max-agents <n>` to save a new slot limit on a running Manager without stopping its agents.
+
+### Patch Changes
+
+- ab23d80: Clarify Claude saved-session reader failures and fork provenance, and report when the optional Claude smoke checks are skipped.
+- 8e93317: List saved Claude Code sessions for one folder and fork them into interactive seats without editing the originals.
+- 253ee13: On a full disk the background service no longer fails a request while writing its own log, its log keeps the latest output instead of the first 64 KiB, the app shows the disk-full message without a terminal step, and status reports the free space the service can actually write.
+- 750d352: Fix `cotal attach` after the manager reconnects its session ledger, without interrupting existing terminal sessions.
+- 75d84a4: Use a local opaque reference for a Hermes fork created from an approved saved-session source. Recover only the retained copy and refuse if it is missing or changed. Explicit ID resumes are unchanged, and the Hermes picker remains unavailable.
+- 19ca372: Honor the selected space in a legacy broker folder with multiple accounts and report ambiguous supervisor targets without guessing a tenant.
+- 54ec683: Retained agents keep their session pointers when a batch resume fails preflight. The manager validates launch options without consuming the pointers and builds each executable launch only when that seat is ready to start. For older inventories, it uses the connector's recorded session pointer and looks in `.cotal/pi-sessions` only for Pi seats. A Codex or OpenCode seat with neither a session ID nor a recorded pointer refuses resume and names the connector.
+- 0649c1b: Let Manager revision 62 offer a pinned live OpenCode session in the saved-session read and launch its approved snapshot in a separate seat. Keep closed OpenCode stores, raw-ID resumes, and transcript bytes off this route.
+- 26d8526: Keep concurrent seat launches within the manager's host seat limit and return the usual at-capacity refusal when no slot remains.
+- 82cdb72: Preserved startup keeps an unverified linked agent on hold without starting it or discarding its link. The manager reads permanent agent IDs only on version 3 transfer entries. Preservation still writes unlinked inventories.
+- 7413e98: Keep workflows and agents running during an update, name the workflow holding activation back, and activate the installed release when the service is idle.
+- 77b1120: Keep the mesh's recorded TLS requirement on follow-up connections, including the console observer, and expose an optional `tls` setting on workspace observers and agent callers.
+- 329441e: Give connectors the approved saved-session directory, store, and revision during launch so they can verify the source when copying a transcript. The source binding stays on the Manager host.
+- 9b67c97: Managers can read a root credential expiry when one is supplied, while stock auth keeps v1 HTTP responses unchanged. The local auth authority can read the retained agent's current root expiry without minting a credential. Readers reject an expiry that is not a positive safe integer in epoch milliseconds.
+- 9725948: Finish updates without rolling back or pausing automatic updates when a hosted Manager cannot reach its broker after restart.
+- Updated dependencies [93b87ad]
+- Updated dependencies [5731bb2]
+- Updated dependencies [3ee646e]
+- Updated dependencies [8e93317]
+- Updated dependencies [442a616]
+- Updated dependencies [340c237]
+- Updated dependencies [2e030f0]
+- Updated dependencies [07a5b9a]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [0bafb85]
+- Updated dependencies [19ca372]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [8847fce]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [1165bfa]
+- Updated dependencies [418acaa]
+- Updated dependencies [b160b3c]
+- Updated dependencies [9cf50b0]
+- Updated dependencies [c5b90f0]
+- Updated dependencies [7413e98]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+- Updated dependencies [0752230]
+  - @cotal-ai/core@0.193.0
+  - @cotal-ai/workspace@0.193.0
+  - @cotal-ai/seat@0.193.0
+
 ## 0.192.0
 
 ### Minor Changes

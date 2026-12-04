@@ -1,5 +1,18 @@
 # @cotal-ai/pi
 
+## 0.193.0
+
+### Minor Changes
+
+- ca06b80: Show a managed pi session's configured automatic compaction and automatic retry preferences when the embedded extension API reports them. The settings are read-only and do not change launch permissions.
+
+### Patch Changes
+
+- fd10eac: Keep Pi sessions read-only in the owner view. Another Pi process can rename the same journal without updating the running seat, so the owner action could overwrite a newer title. Pi's native `/name` command is unchanged.
+- d0046f6: Show a short list of registered command names on each Pi extension row so owners can tell loaded extensions apart without exposing their paths or package metadata.
+- 81f64ce: Search the running Pi 0.84.3 or 1.7.0 session’s available models and thinking levels over the owner route, respecting Pi’s configured model scope.
+- 6ba071c: Add `Connector.supportsSleep`, the authenticated `quiesce` and `unquiesce` control gate in `@cotal-ai/connector-core`, and sleep support for managed Pi seats. While quiesced, a seat suppresses presence writes and holds incoming deliveries unacked across heartbeats and reconnects until `unquiesce` lifts the gate or the seat exits cleanly. A refused `quiesce` never leaves the gate half-raised: a connector handler that fails or throws after latching has the gate lifted again, a held workflow turn or an in-flight turn pull refuses the quiesce, and a Pi seat persists its session id before the gate rises so a failed write answers `{ ok: false }` with the seat still live.
+
 ## 0.192.0
 
 ### Minor Changes

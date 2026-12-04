@@ -1,5 +1,25 @@
 # @cotal-ai/connector-jcode
 
+## 0.193.0
+
+### Minor Changes
+
+- 2b31141: Let owners of Jcode seats read the seat's saved sessions, the running session's history and the skills Jcode has loaded, and rename the running session.
+- 75ac63b: Show whether memory, automatic review, and automatic judging are enabled for a running Jcode session. The owner view uses read-only status requests to the existing bridge.
+
+### Patch Changes
+
+- a7c1568: Keep registered Cotal tools off the event payload rail regardless of the MCP server name, including personal-session tools and deferred Jcode calls.
+- 7dc5ce4: Request no console window for the background Jcode version check.
+- 31f6e1f: Show confirmed conversation points from the current idle Jcode 0.99.0 or 1.3.2 session without exposing message numbers, transcript text, or restore actions.
+- 72a751a: Let owners search selectable models on the running provider of idle Jcode 0.99.0 and 1.3.2 seats. The search omits ambiguous IDs and does not infer effort levels or start a turn.
+- d2be88a: Show the current idle Jcode session's latest Overnight run state in the owner Tasks view, with no actions or private run details.
+- 2e07db6: Keep a previous Cotal-owned turn failure visible in Jcode queue activity during an automatic retry. A successful turn clears the note.
+- a1c0bba: Show Jcode skills from the project’s `.agents/skills` and `.claude/skills` folders as project skills, alongside those from `.jcode/skills`. Skill paths remain private.
+- 1b7e872: Show when the oldest queued message reached a Jcode seat instead of an age that stays on screen while the turn is open.
+  
+  The roster activity now reads `inbound: 2 automatic queued, oldest since <ISO time>`, the same form the Claude Code seat uses, and leaves the time out when it is unknown.
+
 ## 0.192.0
 
 No changes in this release.

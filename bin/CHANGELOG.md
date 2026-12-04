@@ -1,5 +1,156 @@
 # cotal-ai
 
+## 0.193.0
+
+### Minor Changes
+
+- 09db1ee: See where the background service runs and review which agents will stop before stopping, restarting, or removing it in Settings. Stop and Restart now require confirmation even when no agents are running, and Restart can start a stopped service on all three platforms.
+
+### Patch Changes
+
+- 442a616: Connector seeds, repairs, adds and removals no longer change the connectors that running agents use. They work on a copy that new launches switch to when the change is complete, and Cotal removes an earlier copy once no running process uses it.
+- 340c237: An offline update repairs connectors again instead of stopping with "extension set requires its caller's prefix writer lock". A connector change no longer makes the next check treat every built-in connector as damaged.
+- 2e030f0: A connector change from one Cotal home no longer removes the connector copy that a Manager of another home is starting from.
+- 07a5b9a: A connector Repair or extension change that fails because Cotal cannot record which copy the process is using no longer blocks later changes. Before, a long-running host kept the lock after that failure, so the next Repair on the same computer waited for the host to exit, and the host's own next change skipped the side-by-side copy.
+- bbd1df4: Separate automatic update status reporting from the daemon scheduler. Update timing, retry limits, and status output are unchanged.
+- 253ee13: On a full disk the background service no longer fails a request while writing its own log, its log keeps the latest output instead of the first 64 KiB, the app shows the disk-full message without a terminal step, and status reports the free space the service can actually write.
+- 4d487bc: When `--daemon-home` names the shared Cotal home, explain how to select the default daemon or a separate daemon in both text and JSON output.
+- 76facb3: After you add a space in the desktop app, Open dashboard shows computers in that space even if your browser last opened a different one.
+- 3933a76: When the disk is full, setting up the background service from the Cotal app now shows the app's "Your disk is full" screen instead of a general failure that pointed to a log that could not be written. On a new computer with a full disk, Cotal commands no longer crash while saving usage-data settings; that run sends no usage data.
+- afe600e: The app and a new terminal use the same Cotal on macOS and Windows. Opening the app preserves replaced launchers, including local edits. When the background service still uses the terminal installation, that installation and its launchers stay in place.
+- d7375cc: On Linux, the terminal and the Cotal app now run the same Cotal whichever was installed first. The shell installer no longer adds a second copy when the app is installed, and the app points an earlier shell install's `cotal` command at its own installation when it starts. If the background service still runs from the earlier copy, that copy stays in place.
+- 0bafb85: After Cotal sets aside an unreadable connector selection, it no longer removes the connector copy that record named. Before, the next connector change or a rolled-back update deleted that copy. Cleanup now removes only copies that a connector change made or replaced.
+- b160b3c: Reclaim unused older connector sets after an update commits, and explain why any sets stay without asking you to run another command.
+- 9cf50b0: Keep the Manager responsive while a spawn waits for another command to finish changing installed extensions.
+- c5b90f0: Back off after a failed automatic update and stop after two attempts at the same release, even when old recovery records must be retained.
+- 7413e98: Keep workflows and agents running during an update, name the workflow holding activation back, and activate the installed release when the service is idle.
+- 2365009: A busy or failing sign-in provider while a space starts no longer reports that the Manager could not start or offers Repair; it reports that the space can't be used from this computer right now, and the sign-in is kept.
+- 9725948: Finish updates without rolling back or pausing automatic updates when a hosted Manager cannot reach its broker after restart.
+- Updated dependencies [ba05bae]
+- Updated dependencies [93b87ad]
+- Updated dependencies [5b424e5]
+- Updated dependencies [9bed18b]
+- Updated dependencies [5731bb2]
+- Updated dependencies [3ee646e]
+- Updated dependencies [ab23d80]
+- Updated dependencies [8e93317]
+- Updated dependencies [89bc3b4]
+- Updated dependencies [4358e36]
+- Updated dependencies [09db1ee]
+- Updated dependencies [40e467b]
+- Updated dependencies [3b6f2d8]
+- Updated dependencies [2832355]
+- Updated dependencies [442a616]
+- Updated dependencies [340c237]
+- Updated dependencies [2e030f0]
+- Updated dependencies [07a5b9a]
+- Updated dependencies [91f252e]
+- Updated dependencies [427d6c3]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [3933a76]
+- Updated dependencies [fb4ae42]
+- Updated dependencies [b07d1cb]
+- Updated dependencies [6d2c526]
+- Updated dependencies [c276ec7]
+- Updated dependencies [28c5a5c]
+- Updated dependencies [8947cfe]
+- Updated dependencies [b5f211e]
+- Updated dependencies [b67500a]
+- Updated dependencies [a7c1568]
+- Updated dependencies [7bb6047]
+- Updated dependencies [750d352]
+- Updated dependencies [75d84a4]
+- Updated dependencies [05702e9]
+- Updated dependencies [9334036]
+- Updated dependencies [569e8be]
+- Updated dependencies [49dd849]
+- Updated dependencies [9844677]
+- Updated dependencies [bf5de99]
+- Updated dependencies [3f61ea5]
+- Updated dependencies [d7375cc]
+- Updated dependencies [0bafb85]
+- Updated dependencies [e7df3f5]
+- Updated dependencies [19ca372]
+- Updated dependencies [fbcbb1a]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [66118c8]
+- Updated dependencies [8847fce]
+- Updated dependencies [54ec683]
+- Updated dependencies [0649c1b]
+- Updated dependencies [ab5752c]
+- Updated dependencies [4b03153]
+- Updated dependencies [82c8105]
+- Updated dependencies [3af2def]
+- Updated dependencies [a32e986]
+- Updated dependencies [084d8b0]
+- Updated dependencies [7cfb917]
+- Updated dependencies [de8a8cd]
+- Updated dependencies [769b8bb]
+- Updated dependencies [1165bfa]
+- Updated dependencies [418acaa]
+- Updated dependencies [9e65544]
+- Updated dependencies [b5421e8]
+- Updated dependencies [3dbaebb]
+- Updated dependencies [fb8b555]
+- Updated dependencies [b160b3c]
+- Updated dependencies [26d8526]
+- Updated dependencies [82cdb72]
+- Updated dependencies [9cf50b0]
+- Updated dependencies [2052867]
+- Updated dependencies [c5b90f0]
+- Updated dependencies [7413e98]
+- Updated dependencies [77b1120]
+- Updated dependencies [0baafcd]
+- Updated dependencies [0640c1e]
+- Updated dependencies [e74b857]
+- Updated dependencies [2aa7945]
+- Updated dependencies [329441e]
+- Updated dependencies [03863d4]
+- Updated dependencies [31a381e]
+- Updated dependencies [706012d]
+- Updated dependencies [6046ad7]
+- Updated dependencies [b0d4cbd]
+- Updated dependencies [341971c]
+- Updated dependencies [ec74203]
+- Updated dependencies [0971f11]
+- Updated dependencies [888295f]
+- Updated dependencies [afad0ca]
+- Updated dependencies [1305804]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+- Updated dependencies [710fdf8]
+- Updated dependencies [885598d]
+- Updated dependencies [a8e7dc2]
+- Updated dependencies [f618935]
+- Updated dependencies [369dc76]
+- Updated dependencies [baf3acc]
+- Updated dependencies [e3dcf0e]
+- Updated dependencies [34fe55e]
+- Updated dependencies [2365009]
+- Updated dependencies [a8fa85f]
+- Updated dependencies [c56eda0]
+- Updated dependencies [cc379fe]
+- Updated dependencies [0752230]
+- Updated dependencies [9725948]
+- Updated dependencies [95869d7]
+- Updated dependencies [cfe4344]
+- Updated dependencies [b3c7c3b]
+- Updated dependencies [a8c8040]
+  - @cotal-ai/auth@0.193.0
+  - @cotal-ai/core@0.193.0
+  - @cotal-ai/cli@0.193.0
+  - @cotal-ai/workspace@0.193.0
+  - @cotal-ai/manager@0.193.0
+  - @cotal-ai/connector-core@0.193.0
+  - @cotal-ai/delivery@0.193.0
+  - @cotal-ai/owner-session@0.193.0
+  - @cotal-ai/registry@0.193.0
+  - @cotal-ai/runtime@0.193.0
+  - @cotal-ai/seat@0.193.0
+
 ## 0.192.0
 
 ### Minor Changes
