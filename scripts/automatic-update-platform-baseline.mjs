@@ -1481,8 +1481,8 @@ export async function matrixCell(options) {
       if (['npm', 'installer'].includes(options['follow-on-action']) && report.manualServiceFinalState.updateRoute !== 'in-place') report.manualServiceFinalState.passed = false;
       check('independent manual service final state', report.manualServiceFinalState.passed, report.manualServiceFinalState);
       if (!report.manualServiceFinalState.passed) report.result = 'failed';
-      if (nextHopMode) report.nextHop.passed = report.nextHop.passed === true && report.manualServiceFinalState.passed && report.assertions.every(row => row.passed);
-    } else if (nextHopMode && (state === 'recovery' || options['disabled-daemon-before-update'] === 'true' || Boolean(desktopRuntime))) {
+      if (report.nextHop) report.nextHop.passed = report.nextHop.passed === true && report.manualServiceFinalState.passed && report.assertions.every(row => row.passed);
+    } else if (report.nextHop && (state === 'recovery' || options['disabled-daemon-before-update'] === 'true' || Boolean(desktopRuntime))) {
       report.nextHop.passed = report.nextHop.passed === true && report.assertions.every(row => row.passed);
     }
     if (compositionCleanup && !daemonHostedManager) {
