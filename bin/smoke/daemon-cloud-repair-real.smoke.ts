@@ -43,16 +43,21 @@
  *      the service's real connector repair (seeding allowed from this checkout, in this fixture only), the
  *      seed is finished, the service no longer reports A's space stopped on connector setup, and B's records
  *      are byte for byte unchanged.
+ *  R12 (installed CLI only, COTAL_REPAIR_REAL_INSTALLED) a `cotal up` Manager and a seat run on this computer from
+ *      the same installation and config folder. A's space stops on a real connector failure and A asks for the
+ *      connector repair: it is offered, applied and not refused, the seat's connector copy is byte for byte
+ *      unchanged, new launches use the repaired copy, and the Manager and seat keep running.
  *
  * Run: tsx bin/smoke/daemon-cloud-repair-real.smoke.ts
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
@@ -62,11 +67,16 @@ import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
 import { accountRecordDir } from "../daemon/account-identity.js";
 
 if (process.platform !== "linux") skipSuite("daemon cloud repair (real state): recording Linux supervisor required");
-// The service runs from the built CLI, as its native unit runs it, so its own launch is a real one.
+// The service runs from the built CLI, as its native unit runs it, so its own launch is a real one. With
+// COTAL_REPAIR_REAL_INSTALLED=<installed cotal-ai root> (from build-daemon-upgrade-fixture.mjs) it runs from that
+// installed CLI instead, where connector retention is on: R12 needs it. COTAL_REPAIR_REAL_ONLY=<cell id> runs one cell.
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const nativeEntry = join(repo, "bin/dist/daemon-native.js");
+const installedRoot = process.env.COTAL_REPAIR_REAL_INSTALLED ? resolve(process.env.COTAL_REPAIR_REAL_INSTALLED) : undefined;
+const onlyCell = process.env.COTAL_REPAIR_REAL_ONLY ?? (installedRoot ? "R12" : undefined);
+const nativeEntry = installedRoot ? join(installedRoot, "dist/daemon-native.js") : join(repo, "bin/dist/daemon-native.js");
+const cliEntry = installedRoot ? join(installedRoot, "dist/cotal.js") : join(repo, "bin/dist/cotal.js");
 if (!existsSync(nativeEntry)) { console.error(`✗ ${nativeEntry} missing - build first: pnpm --filter cotal-ai... build`); process.exit(1); }
-const version = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")).version as string;
+const version = JSON.parse(readFileSync(join(installedRoot ?? join(repo, "bin"), "package.json"), "utf8")).version as string;
 const root = mkdtempSync(join(tmpdir(), "dcrr-"));
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_") && !["COTAL_TELEMETRY"].includes(key)) delete process.env[key];
 process.env.COTAL_SKIP_CONNECTOR_SEED = "1";
@@ -202,6 +212,7 @@ const unitBytes = () => readFileSync(unitPath, "utf8");
 const failures: string[] = [];
 let passed = 0;
 async function cell(name: string, body: () => Promise<void>) {
+  if (onlyCell && !name.startsWith(`${onlyCell} `)) return;
   try { await body(); passed++; console.log(`PASS ${name}`); }
   catch (error) { failures.push(name); console.log(`FAIL ${name}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`); }
 }
@@ -502,6 +513,96 @@ try {
     assert.notEqual(team?.startupFailure, "connector-setup-failed", "A's space no longer stops on connector setup");
     assert.deepEqual({ other: recordOf("other"), third: recordOf("third") }, before, "B's records are byte for byte unchanged");
   });
+  if (installedRoot) await cell("R12 a remote Repair while a Manager and a seat run on this computer completes, is not refused, and leaves the seat's copy byte for byte", async () => {
+    await stopService();
+    saveCustody();
+    // R12 runs alone (an installed run selects only it): A's one space `team`, and B's `other` not hosted here.
+    // No takeover in the plan, as after R5: a service-owner fix would refuse the whole apply from the account.
+    rmSync(unitPath, { force: true }); rmSync(join(paths.state, "service-unit.json"), { force: true });
+    intend("team", true); userAuthSpace("team"); intend("other", false);
+    const cli = (args: string[], env: NodeJS.ProcessEnv, cwd = root) => {
+      const r = spawnSync(process.execPath, [cliEntry, ...args], { env, cwd, encoding: "utf8", timeout: 600_000 });
+      let doc: { result?: Record<string, unknown> } | undefined; try { doc = JSON.parse(r.stdout); } catch { doc = undefined; }
+      return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`, doc };
+    };
+    const seeded = cli(["ext", "seed"], childEnv);
+    assert.equal(seeded.code, 0, `the installed CLI seeds its connectors: ${seeded.out.trim().split("\n").at(-1)}`);
+    const installs = join(config, "cotal", "installs");
+    const sets = join(installs, readdirSync(installs)[0]!, "sets", version);
+    const selected = () => (JSON.parse(readFileSync(join(sets, "selection.json"), "utf8")) as { root: string }).root;
+    // A Manager and a seat on this computer, from the same installation and config folder, in another Cotal home:
+    // a `cotal up` stack whose seat runs a file inside its connector copy and re-reads it.
+    const stack = join(root, "stack"), stackHome = join(root, "stack-home"), reports = join(root, "seat-reports"), src = join(root, "seat-connector");
+    for (const dir of [stack, stackHome, reports, join(src, "dist")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stackEnv = { ...childEnv, COTAL_HOME: stackHome, PATH: `${dirname(process.execPath)}:/usr/bin:/bin:${process.env.HOME}/.local/bin`, NO_COLOR: "1" };
+    writeFileSync(join(src, "package.json"), JSON.stringify({ name: "repair-seat-connector", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
+    writeFileSync(join(src, "dist/seat.mjs"), "import {readFileSync,writeFileSync} from 'node:fs';import {fileURLToPath} from 'node:url';const me=fileURLToPath(import.meta.url);setInterval(()=>{let ok;try{readFileSync(me);ok=true}catch{ok=false}writeFileSync(process.env.SEAT_REPORT,JSON.stringify({entry:me,ok,t:Date.now()}))},300);process.on('SIGTERM',()=>process.exit(0));");
+    writeFileSync(join(src, "dist/index.js"), `import {registry} from '@cotal-ai/core';import {fileURLToPath} from 'node:url';const SEAT=fileURLToPath(new URL('./seat.mjs',import.meta.url));registry.register({kind:'connector',name:'repair-seat',requires:['node'],buildLaunch:o=>({command:process.execPath,args:[SEAT],env:{PATH:process.env.PATH,HOME:process.env.HOME,SEAT_REPORT:${JSON.stringify(reports)}+'/'+o.name+'.json'}})});`);
+    const added = cli(["ext", "add", src], stackEnv, stack);
+    assert.equal(added.code, 0, `the seat's connector is added: ${added.out.trim().split("\n").at(-1)}`);
+    const stackSpace = `repair-${Date.now().toString(36)}`;
+    cli(["space", "create", stackSpace, "--root", stack, "--json"], stackEnv, stack);
+    const port = await new Promise<number>((ok, no) => { const s = createNetServer(); s.once("error", no); s.listen(0, "127.0.0.1", () => { const p = (s.address() as { port: number }).port; s.close(() => ok(p)); }); });
+    const up = cli(["up", "--server", `nats://127.0.0.1:${port}`, "--detach", "--json"], stackEnv, stack);
+    try {
+      assert.equal(up.code, 0, `the stack Manager starts: ${up.out.trim().split("\n").at(-1)}`);
+      let instance: string | undefined;
+      for (let i = 0; i < 120 && !instance; i++) {
+        const managers = (cli(["ps", "--space", stackSpace, "--json"], stackEnv, stack).doc?.result as { managers?: { state: string; instanceId: string }[] } | undefined)?.managers;
+        instance = managers?.find(m => m.state === "answered")?.instanceId;
+        if (!instance) await sleep(250);
+      }
+      assert.ok(instance, "the stack Manager answers");
+      const spawned = cli(["spawn", "--space", stackSpace, "--on", instance!, "--harness", "repair-seat", "--name", "live_seat", "--no-events", "--detach", "--json"], stackEnv, stack);
+      assert.equal(spawned.code, 0, `the seat starts: ${spawned.out.trim().split("\n").at(-1)}`);
+      const report = () => { try { return JSON.parse(readFileSync(join(reports, "live_seat.json"), "utf8")) as { entry: string; ok: boolean; t: number }; } catch { return undefined; } };
+      for (let i = 0; i < 60 && !report(); i++) await sleep(150);
+      const seatCopy = report()!.entry.split("/extensions/")[0]!;
+      assert.equal(seatCopy, selected(), "the seat runs from the selected copy");
+      const managerPid = (cli(["status", "--space", stackSpace, "--json"], stackEnv, stack).doc?.result as { stackManager?: { pid?: number } } | undefined)?.stackManager?.pid;
+      const tree = (dir: string) => {
+        const out: Record<string, string> = {};
+        const walk = (p: string) => {
+          const s = lstatSync(p);
+          if (s.isSymbolicLink()) out[relative(dir, p)] = "link";
+          else if (s.isDirectory()) for (const n of readdirSync(p).sort()) walk(join(p, n));
+          else out[relative(dir, p)] = `${s.ino}:${createHash("sha256").update(readFileSync(p)).digest("hex").slice(0, 12)}`;
+        };
+        walk(dir);
+        return out;
+      };
+      const seatBefore = tree(join(seatCopy, "extensions"));
+      // A real connector failure for A: the selected copy's last seed was interrupted (its crash cursor is left), so
+      // the service's launch of A's space stops on connector setup.
+      writeFileSync(join(seatCopy, "seed", "reconcile.cursor.json"), JSON.stringify({ nonce: "fixture", package: "claude", phase: "add" }), { mode: 0o600 });
+      await serve();
+      let planned: Ack | undefined;
+      for (let i = 0; i < 6 && planned?.steps?.find(item => item.step === "connectors")?.outcome !== "fix"; i++) planned = await ask("a", { request: "plan" });
+      const offered = planned!.steps?.find(item => item.step === "connectors");
+      const ran = applies(), refusals = refusedOps("connectors-repair");
+      const applied = await ask("a", { request: "apply", digest: planned!.digest, consent: [] }, 600_000);
+      const row = applied.steps?.find(item => item.step === "connectors");
+      await sleep(800);
+      const after = existsSync(seatCopy) ? tree(join(seatCopy, "extensions")) : undefined;
+      const changed = after ? Object.keys({ ...seatBefore, ...after }).filter(k => seatBefore[k] !== after[k]) : ["(copy removed)"];
+      const managerAfter = (cli(["status", "--space", stackSpace, "--json"], stackEnv, stack).doc?.result as { stackManager?: { pid?: number } } | undefined)?.stackManager?.pid;
+      const fixes = (planned!.steps ?? []).filter(item => item.outcome === "fix" || item.outcome === "needs-you").map(item => `${item.step}:${item.outcome}`).join(",");
+      console.log(`  R12 observed: offered ${offered?.outcome ?? "no step"} (plan ${fixes}); answered ${applied.state}${applied.reason ? `/${applied.reason}` : ""}, connectors ${row?.changed ? "changed" : row?.failed ? "failed" : "not run"}, ${applies() - ran} apply, ${refusedOps("connectors-repair") - refusals} refusal(s); seat copy ${changed.length} file(s) changed, selection ${selected() === seatCopy ? "unchanged" : "moved to a new copy"}, seat reads itself ${report()?.ok}, Manager pid ${managerPid} -> ${managerAfter}`);
+      assert.equal(offered?.outcome, "fix", "A is offered the connector repair while a Manager and a seat run here");
+      assert.notEqual(applied.state, "refused", `the repair is not refused (${applied.reason ?? ""})`);
+      assert.equal(applies() - ran, 1, "1 apply");
+      assert.equal(refusedOps("connectors-repair") - refusals, 0, "the service refused nothing");
+      assert.equal(row?.changed, true, "the connector repair ran and succeeded");
+      assert.equal(changed.length, 0, `the running seat's copy is byte for byte unchanged (${changed.slice(0, 2).join(", ")})`);
+      assert.notEqual(selected(), seatCopy, "new launches use the repaired copy");
+      assert.equal(existsSync(join(selected(), "seed", "reconcile.cursor.json")), false, "the interrupted seed is finished in the repaired copy");
+      assert.equal(report()?.ok, true, "the seat still reads its own files");
+      assert.ok(managerPid && managerAfter === managerPid, "the Manager kept running");
+    } finally {
+      cli(["down", "--yes", "--json"], stackEnv, stack);
+    }
+  });
+  else console.log("SKIP R12: set COTAL_REPAIR_REAL_INSTALLED to an installed cotal-ai root (a source checkout keeps one connector copy)");
 } finally {
   await stopService();
   for (const server of servers) { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
