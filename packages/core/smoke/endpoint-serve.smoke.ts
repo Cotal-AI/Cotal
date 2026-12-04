@@ -16,16 +16,16 @@
  * Run: pnpm smoke:ep-serve   (needs nats-server on PATH; part of smoke:ci)
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import {
-  isReachable, EpEnvelopeError, registryReadFailed, unansweredRequest,
+  CotalEndpoint, isReachable, EpEnvelopeError, registryReadFailed, unansweredRequest,
   openRecordsBucket,
   parseServiceSpec, parseServiceStatus, assertServiceNameAuthority,
-  registerServiceInstance, writeServiceStatus, freezeExpectedSet,
+  registerServiceInstance, deregisterServiceInstance, writeServiceStatus, freezeExpectedSet,
   registrationReconciler, serviceEpochReader,
   epCallService, epScatterService, epScatter,
   authorizeServeGrant, assertServeGrantAuthorized,
@@ -34,6 +34,8 @@ import {
   compileContract, contractDigest, VOID_SCHEMA,
   parseClusterDocument, verifyClusterManifest, verifyClusterRoot,
   epRequestSubject, epCallerReplyFilter, parseEpSubject, recordSpecKey, recordStatusKey, RECORD_KINDS,
+  epCallerGrantRows, ensureContractStore, epcStreamName, contractStoreContext, publishContractArtifact,
+  contractArtifactCanonicalBytes, singleDocumentClosure,
   type ServiceSpec, type ServiceNameAuthority, type EpCaller, type EndpointReply,
   type EpCommandDef, type DescribeAnswer, type EpServeGrant, type CompiledContract,
   type EpIssuanceBarrier, type EpVerbOp,
@@ -78,8 +80,10 @@ const OTHER_UID = "e".repeat(26);
 const caller: EpCaller = { owner: "u_abc", actor: "worker", uid: UID };
 
 // Real §13.7 contracts: the closure digests ARE the pinned op digests.
-const argsContract = compileContract({ root: { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false } });
-const outContract = compileContract({ root: { type: "object", properties: { which: { type: "string" } }, required: ["which"], additionalProperties: false } });
+const argsRoot = { type: "object", properties: { name: { type: "string" } }, required: ["name"], additionalProperties: false };
+const outRoot = { type: "object", properties: { which: { type: "string" } }, required: ["which"], additionalProperties: false };
+const argsContract = compileContract({ root: argsRoot });
+const outContract = compileContract({ root: outRoot });
 const voidContract = compileContract({ root: VOID_SCHEMA });
 // A REAL compiled output contract that is legitimately slow on a large payload: 8 pattern
 // properties x 400k items decisively exceeds the fixed 10ms §13.8 budget (measured 112-150ms),
@@ -267,15 +271,38 @@ const freezeErr = async (jsmStub: unknown): Promise<{ code?: string; message: st
 
 // ── live broker ──
 const PORT = await pickFreePort();
+const servers = `nats://127.0.0.1:${PORT}`;
 const sd = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-const broker = spawn("nats-server", ["-js", "-sd", sd, "-p", String(PORT), "-a", "127.0.0.1"], { stdio: "ignore" });
+const confPath = join(sd, "server.conf");
+const replacementCaller = { ...caller, actor: "replacement_caller" };
+const replacementEndpoint = "replacement";
+function writeBrokerConfig(instances: string[]): void {
+  const rows = epCallerGrantRows(SPACE, [
+    { endpoint: replacementEndpoint, command: "describe" },
+    ...instances.flatMap(instanceId => ["describe", "poke"].map(command => ({ endpoint: replacementEndpoint, command, instanceId, instanceOnly: true }))),
+  ], replacementCaller);
+  writeFileSync(confPath, `listen: 127.0.0.1:${PORT}
+jetstream { store_dir: ${JSON.stringify(sd)} }
+authorization { users: [
+  { user: fixture, password: fixture },
+  { user: caller, password: caller, permissions: {
+    publish: ${JSON.stringify([...rows.pub, `$JS.API.DIRECT.GET.${epcStreamName(SPACE)}.>`])},
+    subscribe: ${JSON.stringify([...rows.sub, "_INBOX_replacement_caller.>"])}
+  } }
+] }
+`);
+}
+writeBrokerConfig([IID_A]);
+const broker = spawn("nats-server", ["-c", confPath], { stdio: ["ignore", "ignore", "pipe"] });
+broker.stderr.resume();
 const releaseBroker = teardownOnSignal(broker, sd);
+const connectFixture = () => connect({ servers, user: "fixture", pass: "fixture" });
 
 try {
   let up = false;
   for (let i = 0; i < 50 && !up; i++) { up = await isReachable(`nats://127.0.0.1:${PORT}`); if (!up) await wait(100); }
   if (!up) throw new Error("broker did not come up");
-  const nc = await connect({ servers: `nats://127.0.0.1:${PORT}` });
+  const nc = await connectFixture();
 
   // ---- registry over the records KV ----
   const kv = await openRecordsBucket(nc, SPACE, { create: true });
@@ -1038,7 +1065,7 @@ try {
   // and a connection that closes mid-drain strands that PONG (close() rejects no pending flush), so a
   // stop() racing the connection's close must settle on the close, with its in-flight handlers.
   {
-    const nc2 = await connect({ servers: `nats://127.0.0.1:${PORT}` });
+    const nc2 = await connectFixture();
     const srvMid = serveEndpoint(nc2, SPACE, grantD, fullDefs(), { public: true });
     await nc2.flush();
     const t0 = Date.now();
@@ -1047,12 +1074,85 @@ try {
     const outcome = await Promise.race([stopping, wait(3000).then(() => "hung" as const)]);
     c("stop() settles when the connection closes mid-drain, without waiting for a PONG that never comes",
       outcome === "stopped" && Date.now() - t0 < 3000, JSON.stringify({ outcome, ms: Date.now() - t0 }));
-    const nc3 = await connect({ servers: `nats://127.0.0.1:${PORT}` });
+    const nc3 = await connectFixture();
     const srvGone = serveEndpoint(nc3, SPACE, grantD, fullDefs(), { public: true });
     await nc3.flush();
     await nc3.close();
     const afterClose = await Promise.race([srvGone.stop().then(() => "stopped" as const, (e: Error) => `rejected: ${e.message}`), wait(3000).then(() => "hung" as const)]);
     c("stop() on an already-closed connection settles at once", afterClose === "stopped", afterClose);
+  }
+
+  const input = singleDocumentClosure(argsRoot);
+  const output = singleDocumentClosure(outRoot);
+  const replacementDoc = { urn: "ai.cotal.replacement", revision: 1, attributes: [], events: [], commands: [cmd("poke")] };
+  await ensureContractStore(jsm, SPACE);
+  const contractStore = await contractStoreContext(nc, SPACE);
+  for (const artifact of [input.manifest, argsRoot, output.manifest, outRoot, replacementDoc])
+    await publishContractArtifact(contractStore, contractArtifactCanonicalBytes(artifact));
+  const replacementDigest = register(replacementDoc);
+  await publishContractArtifact(contractStore, contractArtifactCanonicalBytes(store.get(replacementDigest)));
+  const replacementSpec: ServiceSpec = { ...spec, endpoint: replacementEndpoint, clusterDigests: [replacementDigest] };
+  const executions: string[] = [];
+  const startInstance = async (instanceId: string) => {
+    const registration = await reg(kv, { spec: replacementSpec, instanceId, registrant: asOp, authority });
+    const readProcessEpoch = () => gateStates.get(`${replacementEndpoint}/${instanceId}`)!.coord().processEpoch;
+    const epoch = readProcessEpoch();
+    const grant = await authorizeServeGrant(kv, { space: SPACE, endpoint: replacementEndpoint, instanceId, epoch,
+      holder: asOp, authority, readProcessEpoch, readClusterArtifact });
+    const serving = serveEndpoint(nc, SPACE, grant, [def("poke", { handler: () => {
+      executions.push(instanceId);
+      return { which: instanceId };
+    } })], { public: true });
+    await nc.flush();
+    await writeServiceStatus(kv, { endpoint: replacementEndpoint, instanceId, epoch, readProcessEpoch,
+      status: { epoch, state: SERVICE_READY, observedSpecRevision: registration.registrationRevision } });
+    return { serving, registration };
+  };
+  const a = await startInstance(IID_A);
+  let dials = 0;
+  const ep = new CotalEndpoint({ servers, space: SPACE, user: "caller", pass: "caller",
+    card: { name: replacementCaller.actor, id: replacementCaller.actor, owner: replacementCaller.owner, kind: "endpoint" },
+    lifecycleUid: replacementCaller.uid, consume: false, registerPresence: false, watchPresence: false,
+    onConnection: () => { dials++; } });
+  ep.on("error", () => {});
+  try {
+    await ep.start();
+    const invoke = () => ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs: 2000 });
+    const first = await invoke();
+    c("an unaddressed call executes on A with only its instance command grant", first.reply.ok && executions.join() === IID_A);
+    await a.serving.stop();
+    const retired = await deregisterServiceInstance(kv, { endpoint: replacementEndpoint, instanceId: IID_A,
+      registrationRevision: a.registration.registrationRevision,
+      observeGeneration: () => gateStates.get(`${replacementEndpoint}/${IID_A}`)!.coord().generation });
+    c("A is removed from the registry", retired.removed, retired);
+    const b = await startInstance(IID_B);
+    try {
+      // Reload the broker ACL in place: B's instance command row is added on the live connection.
+      // A's row stays, so the dead route answers no-responder, and the class rail stays denied.
+      writeBrokerConfig([IID_A, IID_B]);
+      const reloaded = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("broker did not reload its configuration")), 3000);
+        let log = "";
+        broker.stderr.on("data", (chunk: Buffer) => {
+          log += chunk.toString();
+          if (log.includes("Reloaded server configuration")) { clearTimeout(timer); resolve(); }
+        });
+      });
+      broker.kill("SIGHUP");
+      await reloaded;
+      const next = await invoke().catch((e: unknown) => e);
+      c("the next unaddressed call reaches B on the same connection",
+        !(next instanceof Error) && executions.join() === [IID_A, IID_B].join() && dials === 1,
+        next instanceof EpEnvelopeError ? `${next.code} (${next.outcome}): ${next.message}` : next);
+      const named = await ep.invokeService(replacementEndpoint, "poke", { name: "test" }, { deadlineMs: 2000, instanceId: IID_B })
+        .then((answer) => answer.reply, (e: unknown) => e);
+      c("control: a call naming B is permitted and reaches B after the reload",
+        !(named instanceof Error) && (named as { ok: boolean }).ok, named instanceof Error ? named.message : named);
+    } finally {
+      await b.serving.stop();
+    }
+  } finally {
+    await ep.stop();
   }
 
   await replySub.drain();

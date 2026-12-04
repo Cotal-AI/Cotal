@@ -25,6 +25,11 @@ import { CONTROL_DELIVERY, CONTROL_DELIVERY_ADMIN, controlServiceSubject, parseS
 import type { ControlReply, ControlRequest, ControlRequestInit, EndpointRef } from "./types.js";
 import { withServiceReplyTracking } from "./endpoint-service-replies.js";
 
+/** True for an `unavailable` answer that says the command never ran (nobody was listening). */
+function notExecutedUnavailable(e: unknown): boolean {
+  return e instanceof EpEnvelopeError && e.code === "unavailable" && e.outcome === "not-executed";
+}
+
 /** What the control plane reads from its endpoint. State is read when it is used, never copied, and
  *  every method is looked up on the endpoint at call time. */
 export interface EndpointControlPlaneDeps {
@@ -464,6 +469,19 @@ export class EndpointControlPlane {
     try {
       return await this.invokeServiceOnce(endpoint, command, args, opts, rebuilding ? deadline : undefined);
     } catch (e) {
+      // Nobody listened and nothing ran, so a handle that names no instance may point at one that
+      // has since been replaced. Resolve afresh and call once more on the time left. A second
+      // refusal stands and leaves no handle cached.
+      if (deadline > Date.now() && opts.instanceId === undefined && opts.classInstanceId === undefined && notExecutedUnavailable(e)) {
+        opts.signal?.throwIfAborted();
+        this.clearResolvedService(endpoint);
+        try {
+          return await this.invokeServiceOnce(endpoint, command, args, { ...opts, deadlineMs: deadline - Date.now() }, deadline);
+        } catch (again) {
+          if (notExecutedUnavailable(again)) this.clearResolvedService(endpoint);
+          throw again;
+        }
+      }
       if (!(e instanceof EpEnvelopeError) || e.code !== "permission-denied" || e.outcome !== "not-executed"
         || deadline <= Date.now()) throw e;
       opts.signal?.throwIfAborted();
